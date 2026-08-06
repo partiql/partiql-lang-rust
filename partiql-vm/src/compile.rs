@@ -542,7 +542,7 @@ impl<'q> Emitter<'q> {
     // TODO: a side that does not read the other side is recomputed on every pass. Memoize
     // it instead: build it once per entry into the join, e.g. into a B-tree keyed on the ON
     // equality (a `CreateBTree` / probe instruction pair), then replay or probe it. That
-    // also keeps nondeterministic or remote sources (`rand()`, plugins) from being re-read.
+    // also keeps nondeterministic or remote sources (`curl()`, `exec()`, plugins) from being re-read.
     fn emit_join(&mut self, join: &'q Join, row: Row<'_, 'q>) -> Result<()> {
         match join.kind {
             JoinType::Inner => self.emit_inner_join(join, row),

@@ -24,7 +24,6 @@ bench = false
 smallvec = "1.13"
 rustc-hash = "2.0"
 ion-rs = "0.18.1"
-rand = "0.8"
 partiql-logical = { path = "../partiql-logical" }
 partiql-ast = { path = "../partiql-ast" }
 partiql-ast-passes = { path = "../partiql-ast-passes" }
@@ -49,6 +48,7 @@ thiserror = "1.0"
 nu-ansi-term = "0.50"
 reedline = "0.48.0"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
+ureq = "3"
 
 [dev-dependencies]
 rstest = "0.23"

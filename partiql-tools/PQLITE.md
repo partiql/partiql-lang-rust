@@ -229,7 +229,7 @@ partiql-tools/
 │   ├── storage.rs              # HeedDB: LMDB env, tables, writers
 │   ├── catalog.rs              # HeedTableSource (chunked reader), metadata
 │   ├── row_codec.rs            # tagged binary row format
-│   ├── common.rs               # parse/lower helpers; mem, rand, scan_ion table functions
+│   ├── common.rs               # parse/lower helpers; mem, read, stdin, exec, curl table functions
 │   └── lib.rs
 └── tests/
     ├── pqlite_cli.rs           # CLI integration tests via subprocess
