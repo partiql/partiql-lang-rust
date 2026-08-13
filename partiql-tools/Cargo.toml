@@ -48,7 +48,7 @@ thiserror = "1.0"
 nu-ansi-term = "0.50"
 reedline = "0.48.0"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
-ureq = "3"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "_ring"] }
 
 [dev-dependencies]
 rstest = "0.23"
