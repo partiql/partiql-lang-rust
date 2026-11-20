@@ -19,8 +19,8 @@ pub enum SessionError {
     #[error("Catalog names must be unique: {0}")]
     DuplicateCatalogName(String),
     /// The current catalog is not one of the catalogs (nor the system catalog).
-    #[error("Session catalog does not exist: {0}")]
-    UnknownCatalog(String),
+    #[error("Current catalog does not exist: {0}")]
+    UnknownCurrentCatalog(String),
 }
 
 /// A planning session. Build one with [`Session::builder`].
@@ -204,7 +204,7 @@ impl SessionBuilder {
             return Err(SessionError::DuplicateCatalogName((*clash).to_string()));
         }
         if catalog != self.system.name() && !names.contains(&catalog.as_str()) {
-            return Err(SessionError::UnknownCatalog(catalog));
+            return Err(SessionError::UnknownCurrentCatalog(catalog));
         }
         let system_namespace = Namespace::of([self.system.name()]);
         catalogs.add(self.system);

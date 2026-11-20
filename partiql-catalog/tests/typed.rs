@@ -552,8 +552,8 @@ fn unknown_current_catalog_is_a_build_error() {
         .catalogs([TestCatalog::shared("main", &[&["orders"]])])
         .build()
         .unwrap_err();
-    assert_eq!(err, SessionError::UnknownCatalog("nope".into()));
-    assert_eq!(err.to_string(), "Session catalog does not exist: nope");
+    assert_eq!(err, SessionError::UnknownCurrentCatalog("nope".into()));
+    assert_eq!(err.to_string(), "Current catalog does not exist: nope");
     // The system catalog counts as one of the catalogs.
     assert!(Session::builder()
         .catalog(SYSTEM_CATALOG_NAME)
@@ -1464,7 +1464,7 @@ fn build_compares_catalog_names_exactly() {
         .catalogs([TestCatalog::shared("main", &[])])
         .build()
         .unwrap_err();
-    assert_eq!(err, SessionError::UnknownCatalog("MAIN".into()));
+    assert_eq!(err, SessionError::UnknownCurrentCatalog("MAIN".into()));
     // A catalog that matches the system catalog's name ignoring case is rejected: a regular
     // `$system.t` or `$SYSTEM.t` would match both and be ambiguous.
     let err = Session::builder()
