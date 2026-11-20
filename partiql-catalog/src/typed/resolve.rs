@@ -14,7 +14,10 @@ pub enum ResolveError {
     /// The session's current catalog is not one of its catalogs. A session built with
     /// [`super::SessionBuilder::build`] always has its current catalog, so this does not occur
     /// for one.
-    #[error("Current catalog does not exist: {0}")]
+    #[error(
+        "Current catalog does not exist: {}",
+        super::catalog::quote_name(.0)
+    )]
     MissingCurrentCatalog(String),
     /// A catalog-qualified identifier's first part matches several catalogs ignoring case.
     #[error(transparent)]

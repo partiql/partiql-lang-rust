@@ -16,10 +16,10 @@ pub enum SessionError {
     #[error("Session catalog must be set")]
     MissingCatalog,
     /// Two added catalogs have this name, or this name matches the system catalog's ignoring case.
-    #[error("Catalog names must be unique: {0}")]
+    #[error("Catalog names must be unique: {}", super::catalog::quote_name(.0))]
     DuplicateCatalogName(String),
     /// The current catalog is not one of the catalogs (nor the system catalog).
-    #[error("Current catalog does not exist: {0}")]
+    #[error("Current catalog does not exist: {}", super::catalog::quote_name(.0))]
     UnknownCurrentCatalog(String),
 }
 

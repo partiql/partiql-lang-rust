@@ -190,10 +190,11 @@ impl RoutineCatalog for SystemCatalog {
 /// The error of [`Catalogs::get_catalog`] when a name that ignores case matches several
 /// catalogs: the name as written, and the matching catalogs' names, sorted by exact name
 /// comparing UTF-16 code units, so the list has a stable, documented order. The message shows
-/// each catalog name in its quoted (delimited) form, with embedded `"` doubled.
+/// the name and each match quoted, with embedded `"` doubled and control characters escaped.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[error(
-    "Catalog name '{name}' is ambiguous ignoring case; it matches {}; quote the name to select one",
+    "Catalog name {} is ambiguous ignoring case; it matches {}; quote the name to select one",
+    quote_name(.name),
     quoted(.catalog_names)
 )]
 /// EXPERIMENTAL: may change until the typed-plan RFC settles.
@@ -202,10 +203,26 @@ pub struct CatalogNameAmbiguous {
     catalog_names: Vec<String>,
 }
 
+/// A catalog name for an error message: in double quotes, with `"` doubled and control
+/// characters escaped, so the name cannot change the message's shape.
+pub(crate) fn quote_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('"');
+    for c in name.chars() {
+        match c {
+            '"' => out.push_str("\"\""),
+            c if c.is_control() => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn quoted(names: &[String]) -> String {
     names
         .iter()
-        .map(|n| format!("\"{}\"", n.replace('"', "\"\"")))
+        .map(|n| quote_name(n))
         .collect::<Vec<_>>()
         .join(", ")
 }

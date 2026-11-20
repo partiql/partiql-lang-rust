@@ -553,7 +553,7 @@ fn unknown_current_catalog_is_a_build_error() {
         .build()
         .unwrap_err();
     assert_eq!(err, SessionError::UnknownCurrentCatalog("nope".into()));
-    assert_eq!(err.to_string(), "Current catalog does not exist: nope");
+    assert_eq!(err.to_string(), "Current catalog does not exist: \"nope\"");
     // The system catalog counts as one of the catalogs.
     assert!(Session::builder()
         .catalog(SYSTEM_CATALOG_NAME)
@@ -597,7 +597,7 @@ fn case_insensitive_lookup_reports_all_matches_in_exact_name_order() {
     assert_eq!(err.catalog_names(), strs(&["DEMO", "Demo", "demo"]));
     assert_eq!(
         err.to_string(),
-        "Catalog name 'dEmO' is ambiguous ignoring case; it matches \"DEMO\", \"Demo\", \"demo\"; quote the name to select one"
+        "Catalog name \"dEmO\" is ambiguous ignoring case; it matches \"DEMO\", \"Demo\", \"demo\"; quote the name to select one"
     );
 }
 
@@ -682,7 +682,7 @@ fn session_catalog_names_must_be_unique() {
         .build()
         .unwrap_err();
     assert_eq!(err, SessionError::DuplicateCatalogName("example".into()));
-    assert_eq!(err.to_string(), "Catalog names must be unique: example");
+    assert_eq!(err.to_string(), "Catalog names must be unique: \"example\"");
 }
 
 #[test]
@@ -1077,7 +1077,7 @@ fn catalog_named_like_the_system_catalog_is_a_build_error() {
         err,
         SessionError::DuplicateCatalogName(SYSTEM_CATALOG_NAME.into())
     );
-    assert_eq!(err.to_string(), "Catalog names must be unique: $system");
+    assert_eq!(err.to_string(), "Catalog names must be unique: \"$system\"");
     // Likewise for a custom system catalog.
     let err = Session::builder()
         .catalog("main")
@@ -1500,6 +1500,19 @@ fn ambiguous_catalog_message_quotes_names() {
     let err = CatalogNameAmbiguous::new("a\"b", strs(&["A\"B", "a\"b"]));
     assert_eq!(
         err.to_string(),
-        "Catalog name 'a\"b' is ambiguous ignoring case; it matches \"A\"\"B\", \"a\"\"b\"; quote the name to select one"
+        "Catalog name \"a\"\"b\" is ambiguous ignoring case; it matches \"A\"\"B\", \"a\"\"b\"; quote the name to select one"
     );
+}
+
+/// Catalog names in error messages are quoted, with `"` doubled and control characters escaped,
+/// so a name with a quote or a newline cannot change the message's shape.
+#[test]
+fn catalog_names_in_errors_are_quoted_and_escaped() {
+    let err = CatalogNameAmbiguous::new("x'y\nz", strs(&["X'Y\nZ"]));
+    assert_eq!(
+        err.to_string(),
+        "Catalog name \"x'y\\nz\" is ambiguous ignoring case; it matches \"X'Y\\nZ\"; quote the name to select one"
+    );
+    let err = Session::builder().catalog("a\nb").build().unwrap_err();
+    assert_eq!(err.to_string(), "Current catalog does not exist: \"a\\nb\"");
 }
