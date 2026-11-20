@@ -1428,8 +1428,8 @@ fn path_is_sliced_by_the_table_name() {
     );
 }
 
-/// Resolved tables and signatures compare structurally for id-less shapes; shapes with node ids
-/// compare by id too.
+/// Tables and signatures compare structurally for id-less shapes; shapes with node ids compare
+/// by id too. A resolved table has no equality; its parts are compared instead.
 #[test]
 fn resolved_tables_and_signatures_equality() {
     let s = session(
@@ -1439,8 +1439,11 @@ fn resolved_tables_and_signatures_equality() {
     );
     let a = resolve_table(&s, &reg(&["orders", "x"])).unwrap().unwrap();
     let b = resolve_table(&s, &reg(&["ORDERS", "x"])).unwrap().unwrap();
-    assert_eq!(a, b);
-    assert_ne!(a, resolve_table(&s, &reg(&["orders"])).unwrap().unwrap());
+    assert_eq!(a.table(), b.table());
+    assert_eq!(a.path(), b.path());
+    let c = resolve_table(&s, &reg(&["orders"])).unwrap().unwrap();
+    assert_eq!(a.table(), c.table());
+    assert_ne!(a.path(), c.path());
     let mut bld = PartiqlNoIdShapeBuilder::default();
     let int = type_int!(bld);
     let sig = || RoutineSignature::with_types("f", [int.clone()], int.clone());

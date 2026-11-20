@@ -27,15 +27,14 @@ pub enum ResolveError {
 /// A resolved table: the catalog it is in, the table, and the identifier's parts after the
 /// table's name, which are a path into the table.
 ///
-/// Equality compares the shapes as [`partiql_types::PartiqlShape`] does, including their node
-/// ids: shapes built with an id-generating builder are equal only if they have the same ids.
-/// It is not a "same table, same path" test: the path's [`IdentPart`]s compare by text only, so
-/// `orders.X` and `orders."X"` are equal although one step ignores case and the other does not;
-/// and through [`super::LegacyCatalogAdapter`], whose names are as written, `orders` and `ORDERS`
-/// resolve to the same entry but are unequal. Do not deduplicate or cache on it.
+/// It deliberately has no equality: a derived one would not be a "same table, same path" test.
+/// The path's [`IdentPart`]s compare by text only, so `orders.X` and `orders."X"` would be equal
+/// although one step ignores case and the other does not; and through
+/// [`super::LegacyCatalogAdapter`], whose names are as written, `orders` and `ORDERS` resolve to
+/// the same entry but would be unequal. Compare the fields a use needs instead.
 ///
 /// EXPERIMENTAL: may change until the typed-plan RFC settles.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ResolvedTable {
     catalog: String,
     table: Table,
