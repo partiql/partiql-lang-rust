@@ -28,6 +28,8 @@ use std::hash::{Hash, Hasher};
 ///   older case tables can differ, both for newly added characters and for older characters
 ///   that gained a case mapping later. Tests shared across engines should avoid characters
 ///   whose case mappings are recent.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[must_use]
 pub fn equals_ignore_case(a: &str, b: &str) -> bool {
     let mut a = a.chars();
@@ -81,6 +83,8 @@ fn simple_lower(c: char) -> char {
 ///
 /// Equality and hashing use only the text, not whether the part is regular: `a` and `"a"` are
 /// equal.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, Eq)]
 pub struct IdentPart {
     text: String,
@@ -152,6 +156,8 @@ impl fmt::Display for IdentPart {
 
 /// An identifier as written in a query: one or more [`IdentPart`]s, the last of which is the
 /// identifier itself and the others its qualifier.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Identifier {
     qualifier: Vec<IdentPart>,
@@ -264,6 +270,8 @@ impl fmt::Display for Identifier {
 }
 
 /// A list of names that qualify a [`Name`], e.g. a schema in a catalog.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Namespace {
     levels: Vec<String>,
@@ -322,6 +330,8 @@ impl fmt::Display for Namespace {
 }
 
 /// The canonical, exact name of a catalog object: a [`Namespace`] and a name.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Name {
     namespace: Namespace,
@@ -393,12 +403,16 @@ impl fmt::Display for Name {
 }
 
 /// The ordered list of namespaces that unqualified routine names are searched in.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Path {
     namespaces: Vec<Namespace>,
 }
 
 /// The error of [`Path::promote`] for a namespace that is not in the path.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[error("Cannot promote a path entry that is not present: {0}")]
 pub struct PathEntryNotPresent(Namespace);

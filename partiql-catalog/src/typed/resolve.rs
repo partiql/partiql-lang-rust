@@ -6,6 +6,8 @@ use super::session::Session;
 use std::sync::Arc;
 
 /// The errors of [`resolve_table`].
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResolveError {
@@ -24,6 +26,12 @@ pub enum ResolveError {
 ///
 /// Equality compares the shapes as [`partiql_types::PartiqlShape`] does, including their node
 /// ids: shapes built with an id-generating builder are equal only if they have the same ids.
+/// It is not a "same table, same path" test: the path's [`IdentPart`]s compare by text only, so
+/// `orders.X` and `orders."X"` are equal although one step ignores case and the other does not;
+/// and through [`super::LegacyCatalogAdapter`], whose names are as written, `orders` and `ORDERS`
+/// resolve to the same entry but are unequal. Do not deduplicate or cache on it.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedTable {
     catalog: String,
@@ -74,7 +82,7 @@ pub fn resolve_table(
     session: &Session,
     identifier: &Identifier,
 ) -> Result<Option<ResolvedTable>, ResolveError> {
-    let default = session
+    let current = session
         .catalogs()
         .get_catalog(session.catalog(), false)?
         .ok_or_else(|| ResolveError::MissingCurrentCatalog(session.catalog().to_string()))?;
@@ -82,10 +90,10 @@ pub fn resolve_table(
     // 1. The current catalog and namespace; a catalog without namespaces gets the identifier
     // as written.
     let path = match session.namespace().as_identifier() {
-        Some(namespace) if default.has_namespaces() => namespace.append(identifier),
+        Some(namespace) if current.has_namespaces() => namespace.append(identifier),
         _ => identifier.clone(),
     };
-    if let Some(found) = lookup(session, &default, &path) {
+    if let Some(found) = lookup(session, &current, &path) {
         return Ok(Some(found));
     }
     if !identifier.has_qualifier() {
@@ -93,8 +101,8 @@ pub fn resolve_table(
     }
 
     // 2. A schema-qualified identifier; without a prepended namespace, the same lookup as 1.
-    if !session.namespace().is_empty() && default.has_namespaces() {
-        if let Some(found) = lookup(session, &default, identifier) {
+    if !session.namespace().is_empty() && current.has_namespaces() {
+        if let Some(found) = lookup(session, &current, identifier) {
             return Ok(Some(found));
         }
     }
@@ -128,7 +136,7 @@ fn lookup(
     })
 }
 
-/// The parts of `path` after as many parts as `name` has.
+/// The parts of `path` after as many parts as `name` (the table's name) has.
 fn unmatched(path: &Identifier, name: &Name) -> Vec<IdentPart> {
     path.parts().skip(name.len()).cloned().collect()
 }

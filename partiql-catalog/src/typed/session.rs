@@ -7,6 +7,8 @@ use std::fmt;
 use std::sync::Arc;
 
 /// The errors of [`SessionBuilder::build`].
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionError {
@@ -103,6 +105,8 @@ impl Session {
 /// [`SessionBuilder::build`] checks that the current catalog is set and is one of the catalogs
 /// (the system catalog counts), and that all the catalogs' names, the system catalog's included,
 /// are unique (compared exactly, so `archive` and `ARCHIVE` may coexist).
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Clone)]
 pub struct SessionBuilder {
     identity: String,

@@ -15,6 +15,8 @@ pub const SYSTEM_CATALOG_NAME: &str = "$system";
 ///
 /// Equality compares the shapes as [`partiql_types::PartiqlShape`] does, including their node
 /// ids: shapes built with an id-generating builder are equal only if they have the same ids.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     name: Name,
@@ -73,7 +75,8 @@ pub trait TypedCatalog: Debug + Send + Sync {
     /// - The returned name has exactly as many parts as the prefix it matched.
     /// - [`TypedCatalog::get_table`] of the returned name returns the table it was resolved to,
     ///   whose [`Table::name`] is the returned name. [`super::resolve_table`] takes the parts of
-    ///   `identifier` after as many parts as that name has as the path, so a catalog that resolves
+    ///   `identifier` after as many parts as the table's [`Table::name`] has as the path (so the
+    ///   two names must agree in length), and a catalog that resolves
     ///   bare `orders` to the two-part `public.orders` would make `orders.total` resolve with an
     ///   empty path, dropping `.total`.
     ///
@@ -150,6 +153,8 @@ pub trait RoutineCatalog: TypedCatalog {
 /// The system catalog, named [`SYSTEM_CATALOG_NAME`]: it has no tables, and is where the
 /// builtin routines are served from. It serves no routines yet. Build it with
 /// [`SystemCatalog::default`].
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct SystemCatalog;
@@ -191,6 +196,7 @@ impl RoutineCatalog for SystemCatalog {
     "Catalog name '{name}' is ambiguous ignoring case; it matches {}; quote the name to select one",
     quoted(.catalog_names)
 )]
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 pub struct CatalogNameAmbiguous {
     name: String,
     catalog_names: Vec<String>,
@@ -229,6 +235,8 @@ impl CatalogNameAmbiguous {
 }
 
 /// The catalogs of a session, by name. Its `Debug` output lists the catalogs' names only.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Clone, Default)]
 pub struct Catalogs {
     catalogs: Vec<Arc<dyn TypedCatalog>>,

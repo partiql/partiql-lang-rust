@@ -2,8 +2,6 @@
 //!
 //! Parameter and return types are [`PartiqlShape`]s. These types carry signatures only; choosing
 //! an overload for a call is the planner's job.
-//!
-//! EXPERIMENTAL: may change until the typed-plan RFC settles.
 
 use super::identifier::Name;
 use partiql_types::PartiqlShape;
@@ -11,6 +9,11 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 /// A named, typed routine parameter.
+///
+/// Equality compares the shapes as [`partiql_types::PartiqlShape`] does, including their node
+/// ids. To match overloads, compare parameter types structurally rather than with `==`.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parameter {
     name: String,
@@ -37,6 +40,11 @@ impl Parameter {
 }
 
 /// The signature an overload is declared with: its name and parameter types.
+///
+/// Equality compares the shapes as [`partiql_types::PartiqlShape`] does, including their node
+/// ids. To match overloads, compare parameter types structurally rather than with `==`.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutineOverloadSignature {
     name: String,
@@ -70,15 +78,19 @@ impl RoutineOverloadSignature {
 /// The concrete signature of a routine instance: its parameters, its return type, and two flags
 /// (IS NULL CALL and IS MISSING CALL). With `is_null_call`, a NULL argument makes the call return
 /// NULL without invoking it; with `is_missing_call`, a MISSING argument makes it return MISSING.
-/// With both flags, MISSING takes precedence: `f(NULL, MISSING)` is MISSING. NULL and MISSING
-/// are absent values, not types.
+/// With both flags, MISSING takes precedence, as the PartiQL specification's rules for functions
+/// with wrong inputs require: `f(NULL, MISSING)` is MISSING. NULL and MISSING are absent values,
+/// not types.
 ///
-/// A typer or evaluator must apply the flags to scalar function calls only. The same type is the
-/// instance of an aggregation, where the flags are set by default but must be ignored:
-/// `COUNT(NULL)` is not folded to NULL.
+/// Only scalar function calls use these flags; a typer or evaluator must not apply them to
+/// aggregation calls. The same type is the instance of an aggregation, where the flags are set by
+/// default but ignored: `COUNT(NULL)` is not folded to NULL.
 ///
 /// Equality compares the shapes as [`partiql_types::PartiqlShape`] does, including their node
-/// ids: shapes built with an id-generating builder are equal only if they have the same ids.
+/// ids: shapes built with an id-generating builder are equal only if they have the same ids. To
+/// match overloads, compare parameter types structurally rather than with `==`.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutineSignature {
     name: String,
@@ -167,6 +179,8 @@ impl RoutineSignature {
 }
 
 /// A scalar function overload: a declared signature and, for given argument types, an instance.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 pub trait FnOverload: Debug + Send + Sync {
     /// The signature the overload is declared with.
     fn signature(&self) -> &RoutineOverloadSignature;
@@ -178,6 +192,8 @@ pub trait FnOverload: Debug + Send + Sync {
 }
 
 /// An aggregation overload: a declared signature and, for given argument types, an instance.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 pub trait AggOverload: Debug + Send + Sync {
     /// The signature the overload is declared with.
     fn signature(&self) -> &RoutineOverloadSignature;
@@ -189,6 +205,11 @@ pub trait AggOverload: Debug + Send + Sync {
 }
 
 /// A scalar function overload with one instance for any arguments.
+///
+/// Equality compares the shapes as [`partiql_types::PartiqlShape`] does, including their node
+/// ids. To match overloads, compare parameter types structurally rather than with `==`.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedFnOverload {
     signature: RoutineOverloadSignature,
@@ -216,6 +237,11 @@ impl FnOverload for FixedFnOverload {
 }
 
 /// An aggregation overload with one instance for any arguments.
+///
+/// Equality compares the shapes as [`partiql_types::PartiqlShape`] does, including their node
+/// ids. To match overloads, compare parameter types structurally rather than with `==`.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedAggOverload {
     signature: RoutineOverloadSignature,
@@ -243,6 +269,8 @@ impl AggOverload for FixedAggOverload {
 }
 
 /// The errors of [`RoutineBinding::new`].
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RoutineBindingError {
@@ -255,6 +283,8 @@ pub enum RoutineBindingError {
 }
 
 /// The overloads a routine identifier resolves to, with the routine's canonical name.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug)]
 pub struct RoutineBinding<T: ?Sized> {
     canonical_name: Name,

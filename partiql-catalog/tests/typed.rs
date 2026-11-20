@@ -162,9 +162,6 @@ struct Tree {
     children: Vec<Tree>,
 }
 
-/// A simplified test catalog: it returns the table at the deepest node an identifier reaches
-/// (not the longest prefix that is a table), and the first of several case-insensitive matches
-/// (rather than `None` for an ambiguous prefix). The tests here do not depend on either rule.
 impl Tree {
     /// A regular part matches a child ignoring case (the first in order); a delimited one exactly.
     fn get(&self, part: &IdentPart) -> Option<&Tree> {
@@ -191,6 +188,9 @@ impl Tree {
     }
 }
 
+/// A simplified test catalog: it returns the table at the deepest node an identifier reaches
+/// (not the longest prefix that is a table), and the first of several case-insensitive matches
+/// (rather than `None` for an ambiguous prefix). The tests here do not depend on either rule.
 #[derive(Debug)]
 struct TestCatalog {
     name: String,
@@ -1396,6 +1396,35 @@ fn path_follows_the_resolved_name_length() {
     assert_eq!(
         resolved(&s, &reg(&["orders"])),
         Some(("main".into(), "\"public\".\"orders\"".into(), vec![]))
+    );
+}
+
+/// The path is sliced by the table's name, not the resolved name, when the two differ in length
+/// (against the `resolve_table` contract).
+#[test]
+fn path_is_sliced_by_the_table_name() {
+    #[derive(Debug)]
+    struct Shorter;
+    impl TypedCatalog for Shorter {
+        fn name(&self) -> &str {
+            "main"
+        }
+        fn get_table(&self, _: &Session, _: &Name) -> Option<Table> {
+            Some(Table::dynamic(Name::of(["orders"]).unwrap()))
+        }
+        fn resolve_table(&self, _: &Session, _: &Identifier) -> Option<Name> {
+            Name::of(["public", "orders"])
+        }
+    }
+    let s = session("main", &[], vec![Arc::new(Shorter)]);
+    // The resolved name has two parts and the table's name one: the path starts after one part.
+    assert_eq!(
+        resolved(&s, &reg(&["public", "orders", "total"])),
+        Some((
+            "main".into(),
+            "\"orders\"".into(),
+            strs(&["orders", "total"])
+        ))
     );
 }
 
