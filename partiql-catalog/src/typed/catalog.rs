@@ -9,6 +9,8 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 /// The name of the system catalog, which every [`Session`] has.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 pub const SYSTEM_CATALOG_NAME: &str = "$system";
 
 /// A table: its canonical name and its schema, normally a bag of rows.
@@ -190,27 +192,30 @@ impl RoutineCatalog for SystemCatalog {
 /// The error of [`Catalogs::get_catalog`] when a name that ignores case matches several
 /// catalogs: the name as written, and the matching catalogs' names, sorted by exact name
 /// comparing UTF-16 code units, so the list has a stable, documented order. The message shows
-/// the name and each match quoted, with embedded `"` doubled and control characters escaped.
+/// the name and each match quoted, as [`super::SessionError`]'s messages quote names.
+///
+/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[error(
     "Catalog name {} is ambiguous ignoring case; it matches {}; quote the name to select one",
     quote_name(.name),
     quoted(.catalog_names)
 )]
-/// EXPERIMENTAL: may change until the typed-plan RFC settles.
 pub struct CatalogNameAmbiguous {
     name: String,
     catalog_names: Vec<String>,
 }
 
-/// A catalog name for an error message: in double quotes, with `"` doubled and control
-/// characters escaped, so the name cannot change the message's shape.
+/// A catalog name for an error message: in double quotes, with `"` doubled, and `\` and the
+/// ASCII and C1 control characters escaped (`\\`, `\n`, `\u{7f}`, ...). Other characters,
+/// including Unicode format and separator characters, are kept as they are.
 pub(crate) fn quote_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 2);
     out.push('"');
     for c in name.chars() {
         match c {
             '"' => out.push_str("\"\""),
+            '\\' => out.push_str("\\\\"),
             c if c.is_control() => out.extend(c.escape_default()),
             c => out.push(c),
         }

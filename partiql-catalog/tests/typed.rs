@@ -1460,7 +1460,7 @@ fn resolved_tables_and_signatures_equality() {
 }
 
 #[test]
-fn build_compares_catalog_names_exactly() {
+fn build_catalog_name_rules() {
     // A current catalog differing only in case is not found.
     let err = Session::builder()
         .catalog("MAIN")
@@ -1475,7 +1475,31 @@ fn build_compares_catalog_names_exactly() {
         .catalogs([TestCatalog::shared("$SYSTEM", &[])])
         .build()
         .unwrap_err();
-    assert_eq!(err, SessionError::DuplicateCatalogName("$SYSTEM".into()));
+    assert_eq!(
+        err,
+        SessionError::SystemCatalogNameClash("$SYSTEM".into(), SYSTEM_CATALOG_NAME.into())
+    );
+    assert_eq!(
+        err.to_string(),
+        "Catalog name \"$SYSTEM\" matches the system catalog's name \"$system\" ignoring case"
+    );
+    // With a custom system catalog, the comparison is against its name.
+    let err = Session::builder()
+        .catalog("builtins")
+        .catalogs([TestCatalog::shared("BUILTINS", &[])])
+        .system(TestCatalog::shared("builtins", &[]))
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        err,
+        SessionError::SystemCatalogNameClash("BUILTINS".into(), "builtins".into())
+    );
+    assert!(Session::builder()
+        .catalog("$SYSTEM")
+        .catalogs([TestCatalog::shared("$SYSTEM", &[])])
+        .system(TestCatalog::shared("builtins", &[]))
+        .build()
+        .is_ok());
     // Other user catalogs differing only in case stay separate.
     let s = Session::builder()
         .catalog("main")
@@ -1518,4 +1542,20 @@ fn catalog_names_in_errors_are_quoted_and_escaped() {
     );
     let err = Session::builder().catalog("a\nb").build().unwrap_err();
     assert_eq!(err.to_string(), "Current catalog does not exist: \"a\\nb\"");
+}
+
+#[test]
+fn duplicate_catalog_name_message_is_quoted_and_escaped() {
+    let err = Session::builder()
+        .catalog("a\"b\\c\td")
+        .catalogs([
+            TestCatalog::shared("a\"b\\c\td", &[]),
+            TestCatalog::shared("a\"b\\c\td", &[]),
+        ])
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Catalog names must be unique: \"a\"\"b\\\\c\\td\""
+    );
 }
