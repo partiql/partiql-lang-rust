@@ -206,12 +206,14 @@ impl SessionBuilder {
             catalogs.add(catalog.clone());
         }
         let catalog = self.catalog.ok_or(SessionError::MissingCatalog)?;
-        // A name matching the system catalog's ignoring case would make a regular qualifier
-        // such as `$system.t` ambiguous.
+        // The system catalog's own name is a duplicate; checked first, so it wins over a
+        // case-only clash.
         let system = self.system.name();
         if names.contains(&system) {
             return Err(SessionError::DuplicateCatalogName(system.to_string()));
         }
+        // A name matching the system catalog's only ignoring case would make a regular
+        // qualifier such as `$system.t` ambiguous.
         if let Some(clash) = names
             .iter()
             .find(|name| super::equals_ignore_case(name, system))

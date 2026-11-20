@@ -1531,8 +1531,8 @@ fn ambiguous_catalog_message_quotes_names() {
     );
 }
 
-/// Catalog names in error messages are quoted, with `"` doubled and control characters escaped,
-/// so a name with a quote or a newline cannot change the message's shape.
+/// Catalog names in error messages are quoted, with `"` doubled and `\` and control characters
+/// escaped, so a name with a quote or a newline cannot change the message's shape.
 #[test]
 fn catalog_names_in_errors_are_quoted_and_escaped() {
     let err = CatalogNameAmbiguous::new("x'y\nz", strs(&["X'Y\nZ"]));
@@ -1557,5 +1557,24 @@ fn duplicate_catalog_name_message_is_quoted_and_escaped() {
     assert_eq!(
         err.to_string(),
         "Catalog names must be unique: \"a\"\"b\\\\c\\td\""
+    );
+}
+
+/// When an added catalog has the system catalog's exact name and another matches it ignoring
+/// case, the exact duplicate is reported.
+#[test]
+fn exact_system_name_wins_over_a_case_only_clash() {
+    let err = Session::builder()
+        .catalog("main")
+        .catalogs([
+            TestCatalog::shared("main", &[]),
+            TestCatalog::shared("$SYSTEM", &[]),
+            TestCatalog::shared(SYSTEM_CATALOG_NAME, &[]),
+        ])
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        err,
+        SessionError::DuplicateCatalogName(SYSTEM_CATALOG_NAME.into())
     );
 }
