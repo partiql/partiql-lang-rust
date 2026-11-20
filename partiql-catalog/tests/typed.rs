@@ -1465,13 +1465,27 @@ fn build_compares_catalog_names_exactly() {
         .build()
         .unwrap_err();
     assert_eq!(err, SessionError::UnknownCatalog("MAIN".into()));
-    // A catalog differing in case from the system catalog is allowed.
-    let s = Session::builder()
+    // A catalog that matches the system catalog's name ignoring case is rejected: a regular
+    // `$system.t` or `$SYSTEM.t` would match both and be ambiguous.
+    let err = Session::builder()
         .catalog("$SYSTEM")
         .catalogs([TestCatalog::shared("$SYSTEM", &[])])
         .build()
+        .unwrap_err();
+    assert_eq!(err, SessionError::DuplicateCatalogName("$SYSTEM".into()));
+    // Other user catalogs differing only in case stay separate.
+    let s = Session::builder()
+        .catalog("main")
+        .catalogs([
+            TestCatalog::shared("main", &[]),
+            TestCatalog::shared("MAIN", &[]),
+        ])
+        .build()
         .unwrap();
-    assert_eq!(names(s.catalogs()), strs(&["$SYSTEM", SYSTEM_CATALOG_NAME]));
+    assert_eq!(
+        names(s.catalogs()),
+        strs(&["main", "MAIN", SYSTEM_CATALOG_NAME])
+    );
     // A custom system catalog's name is accepted as the current catalog.
     let s = Session::builder()
         .catalog("builtins")

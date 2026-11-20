@@ -15,7 +15,7 @@ pub enum SessionError {
     /// The current catalog was not set.
     #[error("Session catalog must be set")]
     MissingCatalog,
-    /// Two catalogs, including the system catalog, have this name.
+    /// Two added catalogs have this name, or this name matches the system catalog's ignoring case.
     #[error("Catalog names must be unique: {0}")]
     DuplicateCatalogName(String),
     /// The current catalog is not one of the catalogs (nor the system catalog).
@@ -103,8 +103,10 @@ impl Session {
 /// [`SystemCatalog`]. Its `Debug` output omits the identity and the property values.
 ///
 /// [`SessionBuilder::build`] checks that the current catalog is set and is one of the catalogs
-/// (the system catalog counts), and that all the catalogs' names, the system catalog's included,
-/// are unique (compared exactly, so `archive` and `ARCHIVE` may coexist).
+/// (the system catalog counts), and that all the catalogs' names are unique. Added catalogs are
+/// compared exactly, so `archive` and `ARCHIVE` may coexist; a name that matches the system
+/// catalog's ignoring case (such as `$SYSTEM`) is rejected, because a regular `$system.t` would
+/// match both.
 ///
 /// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Clone)]
@@ -193,10 +195,13 @@ impl SessionBuilder {
             catalogs.add(catalog.clone());
         }
         let catalog = self.catalog.ok_or(SessionError::MissingCatalog)?;
-        if names.contains(&self.system.name()) {
-            return Err(SessionError::DuplicateCatalogName(
-                self.system.name().to_string(),
-            ));
+        // A name matching the system catalog's ignoring case would make a regular qualifier
+        // such as `$system.t` ambiguous.
+        if let Some(clash) = names
+            .iter()
+            .find(|name| super::equals_ignore_case(name, self.system.name()))
+        {
+            return Err(SessionError::DuplicateCatalogName((*clash).to_string()));
         }
         if catalog != self.system.name() && !names.contains(&catalog.as_str()) {
             return Err(SessionError::UnknownCatalog(catalog));
