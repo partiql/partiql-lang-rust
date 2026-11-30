@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796081598055,
+  "lastUpdate": 1796081783748,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -53971,6 +53971,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15553,
             "range": "± 148",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a1008dc11d81a920c854c79ee488d79d9f1196df",
+          "message": "feat(partiql-types): add ShapeKind and the PartiQL type lattice (#754)\n\n* feat(partiql-types): add SQL datetime, interval, map, row and absent-value shapes\n\nExtends PartiqlShape so that it can describe every type of the PartiQL\ntype system as partiql-lang-kotlin plans it, as groundwork for typed\nplanning. All changes are additive: no existing variant, field or public\nsignature changes, and existing shapes keep their Debug text, equality\nand hashing.\n\npartiql-types:\n- Static gains NumericP(p, s), Blob(n), Clob(n), Date, Time(p),\n  TimeTz(p), Timestamp(p), TimestampTz(p), Interval(IntervalType), Null,\n  Missing, Variant(encoding) and Map(MapType); StaticCategory gains Map.\n  IntervalType carries an IntervalQualifier (the 13 SQL qualifiers) and\n  its leading and fractional precisions; IntervalFamily tells year-month\n  from day-time intervals.\n- StructType::new_row builds a closed, ordered struct whose fields keep\n  their order and duplicate names (as in SELECT a, a), held in the new\n  StructConstraint::FieldList; is_row() recognizes closed, ordered\n  structs. fields() and fields_set() also read FieldList fields.\n- TypeParams records which type parameters were left unspecified\n  (VARCHAR vs VARCHAR(1)); StaticType::params, new_static_with_params.\n  TypeParams is non_exhaustive and built with with_* methods. The flags\n  are ignored by PartialEq and Hash, and Debug prints them only when\n  set, so every existing shape prints as before. as_non_nullable keeps\n  them.\n- Display of StringFixed and StringVarying no longer panics (todo!()).\n\npartiql-extension-ddl:\n- DDL text for CHAR(n), VARCHAR(n) and the new kinds, omitting\n  parameters flagged as unspecified (DECIMAL too); a shape with no DDL\n  form (Graph, NULL, MISSING) is an UnsupportedEncoding error instead of\n  a todo!() panic.\n- Field names with a double quote, backslash or control character,\n  Variant encodings with a single quote, backslash or control character,\n  and duplicate top-level column names are UnsupportedEncoding errors.\n  SQL doubles quotes while the PartiQL lexer uses backslash escapes, so\n  no escaping is unambiguous; a name such as a\" INT,\"b used to produce\n  an extra column.\n\n* fix(partiql-types): follow partiql-lang-kotlin for shape kinds; order-independent set hash\n\nAddresses review of the shape kinds:\n\npartiql-types:\n- Static::Variant holds a VariantType whose encoding does not take\n  part in equality or hashing, as partiql-lang-kotlin's VARIANT compares\n  only its type code.\n- MapType::new and ShapeBuilder::new_map return an error for a DYNAMIC\n  key, as partiql-lang-kotlin's PTypeMap does.\n- new_static_with_params keeps a flag only where the kind has that\n  parameter and its payload holds partiql-lang-kotlin's planner default\n  (CHAR/VARCHAR 1, BLOB/CLOB i32::MAX, DECIMAL/NUMERIC 38,0, TIME 0,\n  TIMESTAMP 6, INTERVAL 2/6), so a flagged shape never hides a\n  specified value.\n- is_row() also requires a FieldList, so set-based structs are not\n  rows; rows display as Row{..}.\n- Null and Missing are always nullable, and are documented as the\n  counterparts of partiql-lang-kotlin's UNKNOWN.\n- Interval Display is SQL-like, e.g. Interval(Day(2) To Second(6)).\n- The hash of an IndexSet no longer depends on insertion order: the\n  sorted element hashes are fed to the caller's hasher. It disagreed\n  with IndexSet equality, so equal unions and structs hashed differently\n  and sets nested in sets compared unequal (pre-existing on main).\n- An INTERVAL's unspecified fractional precision flag is kept for every\n  qualifier, as in partiql-lang-kotlin.\n\npartiql-extension-ddl:\n- Duplicate column names are written as on main again, rows included.\n- Only a quote or backslash is rejected in names and Variant\n  encodings; control characters are written as on main.\n\n* feat(partiql-types): ShapeResultError::DynamicMapKey for a DYNAMIC map key\n\nMapType::new and ShapeBuilder::new_map returned UnexpectedType for a\nDYNAMIC key, whose message reads \"... for static type bool\". They now\nreturn the new DynamicMapKey variant (\"MAP key type must not be\nDYNAMIC\", as partiql-lang-kotlin's PTypeMap). ShapeResultError is\nnon_exhaustive, so the variant is additive.\n\n* feat(partiql-types): add ShapeKind and the partiql-lang-kotlin type lattice\n\nAdds `ShapeKind`, a field-less discriminant with one value per\npartiql-lang-kotlin (PLK) `PType` code, with `kind()` on `PartiqlShape`,\n`StaticType` and `Static`. Shapes with no PLK counterpart (`AnyOf`,\n`Undefined`, `Int`, `Decimal`, `DateTime`, `Graph`) have no kind.\n\nAdds `partiql_types::lattice`, a port of PLK v1.6.1's lattice tables,\nkeyed by `ShapeKind`:\n- `CoercionFamily`, `coercion_family`, `can_coerce`\n  (planner `CoercionFamily.kt`)\n- `FN_PRECEDENCE`, `fn_precedence`, `compare_fn_precedence`\n  (planner `FnComparator.kt`)\n- `TYPE_PRECEDENCE`, `type_precedence` (spi `TypePrecedence.kt`)\n- `SqlTypeFamily` (spi `SqlTypeFamily.kt`)\n- `can_cast` (planner `casts/CastTable.kt`)\n\nThe change is additive; no existing item changes and no dependency is\nadded. Tests port PLK's `TypeLatticeTest` (a dump of the cast table)\nand check every table one row per kind.\n\n* fix(partiql-types): every closed struct is a ROW kind; scope lattice docs\n\nAddresses the review of the lattice PR.\n\n- `kind()`: every closed struct is `ShapeKind::Row` and every open one\n  `ShapeKind::Struct`, as partiql-lang-kotlin (PLK) types them\n  (PlanTyper.kt:1434-1437, 1576, 1687-1691; `PType.struct()` has no\n  fields). A closed struct with an unordered `Fields` set, such as a\n  DDL or catalog schema, used to be `Struct`, which gave the wrong cast\n  row and precedence.\n- Docs: the lattice excludes PLK's common-supertype rules for CASE,\n  COALESCE and set operations (DynamicTyper.kt:192-349), which depend on\n  type parameters and belong to the typer; `TYPE_PRECEDENCE` is not a\n  supertype relation; `can_coerce` applies only after DYNAMIC and\n  VARIANT arguments have been dispatched; how PLK types integer and\n  decimal literals and never-succeeding paths; how PLK collapses unions.\n- Tests: closed and open struct kinds (failing before the fix), and an\n  exhaustive check that `compare_fn_precedence` is a partial order.\n\n* docs(partiql-types): correct the PLK typing notes on kind and lattice\n\n- A never-succeeding path is not always DYNAMIC in partiql-lang-kotlin:\n  a key step on a non-struct root or naming a missing field is UNKNOWN\n  (PlanTyper.kt:1099, 1111); index and symbol steps and non-string keys\n  are DYNAMIC.\n- `PlanTyper.anyOf` gives DYNAMIC for several types and nothing for none.\n- Exact-numeric literals keep BigDecimal's precision and scale (0.05 is\n  DECIMAL(1,2)).\n- `ShapeKind::Row`: only a FieldList holds what a PLK ROW holds (ordered,\n  repeatable, never optional fields).\n- The supertype rules widen along a directed relation; TYPE_PRECEDENCE\n  orders only the kinds it lists.\n\n* refactor(partiql-types): NULL and MISSING are absent values, not kinds; address review\n\nNULL and MISSING are absent values in every type's domain (PartiQL\nspec), so they are no longer Static kinds: Static::Null and\nStatic::Missing are removed, with their Display and DDL arms and the\nalways-nullable special case. The static type of a NULL or MISSING\nliteral is the existing PartiqlShape::Undefined (no present value), as\npartiql-logical-planner's typer already types them; its rustdoc now\nsays so and that it plays the role of partiql-lang-kotlin's UNKNOWN.\n\nReview follow-ups:\n- VARIANT equality and hashing include the encoding, so a union of\n  ion and json variants keeps both (a documented divergence from\n  partiql-lang-kotlin v1.6.1). Variant has no DDL form until a syntax\n  is agreed; ddl() returns UnsupportedEncoding for it.\n- A MAP key that is, or is a union containing, DYNAMIC is rejected\n  with DynamicMapKey. Collection keys are allowed, as in\n  partiql-lang-kotlin.\n- TIME and TIME WITH TIME ZONE keep the unspecified-precision flag on\n  precision 0 (the planner's TIME) and 6 (PType.time()).\n- The TypeParams defaults are public DEFAULT_* constants; the docs\n  state the TIME and interval exceptions and that the planner, not the\n  constructors, validates precisions and scales.\n- Map/MapType, TypeParams and FieldList/new_row are marked\n  EXPERIMENTAL; MapType links the MAP RFC.\n- indexset_hash combines element hashes commutatively without\n  allocating.\n- DDL errors name the field name or the kind (\"has no DDL form\").\n- Docs for Date, the interval qualifiers and families and the MapType\n  and IntervalType getters; tests for every interval Display, NOT NULL\n  maps and rows, and descriptive test names. The hash-order tests move\n  to shape_kinds.rs.\n\n* feat(partiql-types): Undefined is the lattice bottom; add common_supertype\n\nNULL and MISSING are absent values, not types (#752): their static type\nis `PartiqlShape::Undefined`, the counterpart of partiql-lang-kotlin's\n(PLK) UNKNOWN, and every type admits them.\n\n- `kind()`: `Undefined` is `ShapeKind::Unknown`; the `Null` / `Missing`\n  entries are gone.\n- `lattice::implicit_coercion` / `Coercion`: UNKNOWN coerces to every\n  type without a cast, and is not counted as an exact match\n  (FnResolver.kt:146-157).\n- `lattice::common_supertype`: a port of PLK's getCommonSuperType,\n  coerceTypeBase and mergeParameterized (DynamicTyper.kt:192-349), with\n  `Undefined` as the bottom for every shape (supertype(T, Undefined) = T).\n  Every result is nullable; rows merge by position only when both are\n  rows (is_row);\n  optional fields stay optional; VARIANTs of different encodings have no\n  supertype, as the encoding is part of the type. PLK's CASE/COALESCE\n  result step and set-op checks stay with the typer.\n- Docs: typing failures and error nodes must be `Dynamic`, never\n  `Undefined`; the legacy typer's `Undefined` may mean a failure.\n- Tests: the bottom (coercion and supertype, including\n  CASE WHEN c THEN 1 ELSE NULL END = INTEGER), the widening table, rows,\n  collections, nullability, VARIANT encodings and symmetry.\n\n* fix(partiql-types): TIME DDL round trip, Undefined map keys; address review round 2\n\n- DDL prints a bare TIME (and TIME WITH TIME ZONE) only for the SQL\n  default precision 0; a flagged TIME(6) is written out, so it reads\n  back as TIME(6), and a flagged and an explicit TIME(6) print the same\n  text in any order.\n- MapType::new and new_map reject a key that is, or is a union\n  containing, Undefined (the type of the NULL and MISSING literals; the\n  MAP RFC disallows NULL and MISSING keys) with the new\n  ShapeResultError::UndefinedMapKey. An Undefined value is allowed.\n- VariantType stores its encoding in ASCII lowercase; Variant and\n  VariantType are marked EXPERIMENTAL.\n- The TypeParams defaults are EXPERIMENTAL associated constants\n  (TypeParams::DEFAULT_CHAR_LENGTH, ...); the factory precision is\n  renamed TIME_MICROSECOND_PRECISION.\n- Docs: PartiqlShape::Undefined cites the data model (absent values\n  NULL and MISSING; nullable excludes NULL only, a field's optional flag\n  covers MISSING), and its legacy meanings in the old typer. union_of\n  says that treating Undefined as the identity belongs to the typed\n  planner's lattice; its behaviour is unchanged. TypeParams and\n  new_static_with_params describe the defaults in one framing.\n- DDL errors for kinds without a DDL form print the kind with Debug.\n- CHANGELOG: the NULL/MISSING note joins the Static kinds entry; the\n  constants have an entry of their own. Test cleanups.\n\n* docs(partiql-types): describe the type lattice on its own terms\n\nComments, rustdoc and the CHANGELOG entries now describe each table and\nrule on its own terms, and state what a typer must do around them. Two\nprivate test functions and one test ignore reason are renamed to match.\nNo code, public API or output changes.\n\n* fix(partiql-types): make common_supertype independent of operand order\n\nSame-kind shapes without an explicit merge kept the left shape, so the\nresult depended on argument order (MAP, INTERVAL, open STRUCT). Every\nStatic variant is now listed in the merge, so a new kind must be handled:\n\n- MAP merges the key and value supertypes.\n- An interval takes the more significant start field, the less\n  significant end field and the larger precisions (SQL:2023 9.5 SR 3e).\n- Two open structs give an open struct with no declared fields.\n- Closed structs that are not both rows merge by field name, in name\n  order; node ids and nullability are no longer compared.\n- ARRAY widens to a BAG of its element, so the element supertype is\n  kept (SQL:2023 9.5 SR 3h, 3i).\n- A nested element, key, value or field stays non-nullable when both\n  inputs are (SQL:2023 7.17 SR 19); the top level stays nullable.\n- When both shapes nest more than 128 levels along a common path there is\n  no supertype, which bounds the merge recursion.\n\nDocs: a total sort key for compare_fn_precedence, the cast table's\nknown limits, Display names are internal kind names, and the decimal\nprecision cap. ShapeKind and lattice are marked EXPERIMENTAL in the\nCHANGELOG, with a known-limits line.\n\nTests: order independence for MAP, INTERVAL and open structs (failing\nbefore the fix), full-shape symmetry, nested nullability, structural\nmerge of closed field sets, and the depth cap.",
+          "timestamp": "2026-11-30T15:21:52-08:00",
+          "tree_id": "6d1e8a6bc6f4ae0c81e73170cb5fc8311411a229",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/a1008dc11d81a920c854c79ee488d79d9f1196df"
+        },
+        "date": 1796081782077,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 529968,
+            "range": "± 5955",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 824890,
+            "range": "± 7787",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 792464,
+            "range": "± 7961",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 819219,
+            "range": "± 6763",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 791958,
+            "range": "± 6914",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 821992,
+            "range": "± 8967",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 803188,
+            "range": "± 9294",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 832588,
+            "range": "± 8949",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 794970,
+            "range": "± 7630",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 826843,
+            "range": "± 7795",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1041155,
+            "range": "± 11949",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1346989,
+            "range": "± 13597",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1875999,
+            "range": "± 20850",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1190530,
+            "range": "± 10362",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1514390,
+            "range": "± 13354",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2042778,
+            "range": "± 19391",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3262,
+            "range": "± 38",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 31438,
+            "range": "± 317",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 59673,
+            "range": "± 484",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1093,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15361,
+            "range": "± 152",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 29723,
+            "range": "± 651",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 47220,
+            "range": "± 456",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 774706,
+            "range": "± 5415",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1575756,
+            "range": "± 20129",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12520675,
+            "range": "± 76316",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 76978923,
+            "range": "± 991237",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 147969519,
+            "range": "± 985064",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 517575631,
+            "range": "± 5777077",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 391837714,
+            "range": "± 1744468",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7711,
+            "range": "± 85",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2233,
+            "range": "± 23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 266,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 478,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1590,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4695,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12114,
+            "range": "± 118",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 16882,
+            "range": "± 155",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 14744,
+            "range": "± 162",
             "unit": "ns/iter"
           }
         ]
