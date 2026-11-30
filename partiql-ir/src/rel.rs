@@ -158,7 +158,7 @@ pub enum RelOp {
     ///
     /// Window functions over `input`, partitioned by `partitions` and sorted by `collations`;
     /// `bindings` name the functions' outputs; a typer may take them from the last field names
-    /// of the input schema, so there can be fewer bindings than functions. Experimental.
+    /// of the input schema, so there can be fewer bindings than functions.
     #[non_exhaustive]
     Window {
         input: Box<Rel>,

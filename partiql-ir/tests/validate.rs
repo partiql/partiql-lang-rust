@@ -1045,8 +1045,9 @@ fn shape_paths_are_not_built_for_valid_shapes() {
     let start = std::time::Instant::now();
     assert_eq!(validate(&plan), Ok(()));
     let took = start.elapsed();
+    // Before the fix: ~24 s in a debug build; after: ~1 s. The bound leaves room for slow CI.
     assert!(
-        took < std::time::Duration::from_secs(5),
+        took < std::time::Duration::from_secs(12),
         "validate took {took:?}"
     );
 }

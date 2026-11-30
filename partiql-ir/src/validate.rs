@@ -72,8 +72,8 @@ pub struct Violation {
 
 impl Violation {
     /// Where: the roles from the plan root to the node, then the shape's place in the node
-    /// (`.type`, `.<attr>`, `.type.fields[<i>:<name>]`, `.element`, `.key`, `.value`). E.g.
-    /// `action.rex.input.rex.type.element.fields[1:b]`.
+    /// (`.type` or `.<attr>`, then for each nested shape `.fields[<i>:<name>]`, `.element`,
+    /// `.key`, `.value` or `.any_of[<i>]`). E.g. `action.rex.input.rex.type.element.fields[1:b]`.
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -281,27 +281,29 @@ enum Nested<'a> {
 /// The shapes nested directly in `shape` (union members, struct fields, collection elements, map
 /// keys and values), in order; empty for scalars and for kinds this crate does not know (which
 /// `check_shape` reports as unsupported).
-fn nested_shapes(shape: &PartiqlShape) -> impl Iterator<Item = (Nested<'_>, &PartiqlShape)> {
-    let v: Vec<(Nested<'_>, &PartiqlShape)> = match shape {
-        PartiqlShape::AnyOf(a) => a
-            .types()
-            .enumerate()
-            .map(|(i, t)| (Nested::AnyOf(i), t))
-            .collect(),
+fn nested_shapes(
+    shape: &PartiqlShape,
+) -> Box<dyn Iterator<Item = (Nested<'_>, &PartiqlShape)> + '_> {
+    // Lazy, so callers that stop at the first hit do not walk the rest.
+    match shape {
+        PartiqlShape::AnyOf(a) => {
+            Box::new(a.types().enumerate().map(|(i, t)| (Nested::AnyOf(i), t)))
+        }
         PartiqlShape::Static(st) => match st.ty() {
-            Static::Struct(s) => s
-                .fields()
-                .enumerate()
-                .map(|(i, f)| (Nested::Field(i, f.name()), f.ty()))
-                .collect(),
-            Static::Bag(b) => vec![(Nested::Element, b.element_type())],
-            Static::Array(a) => vec![(Nested::Element, a.element_type())],
-            Static::Map(m) => vec![(Nested::Key, m.key_type()), (Nested::Value, m.value_type())],
-            _ => vec![],
+            Static::Struct(s) => Box::new(
+                s.fields()
+                    .enumerate()
+                    .map(|(i, f)| (Nested::Field(i, f.name()), f.ty())),
+            ),
+            Static::Bag(b) => Box::new(std::iter::once((Nested::Element, b.element_type()))),
+            Static::Array(a) => Box::new(std::iter::once((Nested::Element, a.element_type()))),
+            Static::Map(m) => {
+                Box::new([(Nested::Key, m.key_type()), (Nested::Value, m.value_type())].into_iter())
+            }
+            _ => Box::new(std::iter::empty()),
         },
-        _ => vec![],
-    };
-    v.into_iter()
+        _ => Box::new(std::iter::empty()),
+    }
 }
 
 /// The nesting height of literal `value` (collections, tuples and graph element values; a

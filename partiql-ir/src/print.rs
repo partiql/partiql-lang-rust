@@ -600,7 +600,8 @@ fn qualified_text(q: &crate::QualifiedName) -> String {
 /// printed element by element, so the printer controls (and [`crate::validate`] bounds) the
 /// recursion. A variant (an embedded document, e.g. Ion) prints only its type, not its
 /// content, which this crate cannot bound: `Variant "ion"`. E.g. `Integer 1`, `Real 1.0`,
-/// `String "a"`, `List [Integer 1, Integer 2]`.
+/// `Decimal 1.50`, `String "a"`, `Blob x'0102ff'`, `DateTime "TIME '1:02:03.0'"`,
+/// `List [Integer 1, Integer 2]`, `Tuple {"a": Integer 1}`.
 pub fn value_text(v: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, v, &mut SeenGraphs::new());
