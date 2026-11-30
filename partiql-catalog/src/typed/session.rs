@@ -13,10 +13,12 @@ use std::sync::Arc;
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionError {
-    /// The current catalog was not set.
+    /// The current catalog was not set (see [`SessionBuilder::catalog`]). Compare
+    /// [`SessionError::UnknownCurrentCatalog`]: set, but not one of the catalogs.
     #[error("Session catalog must be set")]
     MissingCatalog,
-    /// Two added catalogs have this name, or an added catalog has the system catalog's name.
+    /// Two added catalogs have this name, or an added catalog has the system catalog's name
+    /// (which is reserved: a single added catalog named exactly like it reports this too).
     #[error("Catalog names must be unique: {}", super::catalog::quote_name(.0))]
     DuplicateCatalogName(String),
     /// An added catalog's name matches the system catalog's (the second string) ignoring case,
@@ -50,6 +52,7 @@ pub struct Session {
 }
 
 impl Session {
+    /// A builder; see [`SessionBuilder`].
     #[must_use]
     pub fn builder() -> SessionBuilder {
         SessionBuilder::default()
@@ -197,6 +200,11 @@ impl SessionBuilder {
         self
     }
 
+    /// The session. Errors, in the order they are checked:
+    /// [`SessionError::DuplicateCatalogName`] for two added catalogs with one name,
+    /// [`SessionError::MissingCatalog`], [`SessionError::DuplicateCatalogName`] for an added
+    /// catalog with the system catalog's name, [`SessionError::SystemCatalogNameClash`], and
+    /// [`SessionError::UnknownCurrentCatalog`].
     pub fn build(self) -> Result<Session, SessionError> {
         let mut catalogs = Catalogs::default();
         let mut names: Vec<&str> = vec![];

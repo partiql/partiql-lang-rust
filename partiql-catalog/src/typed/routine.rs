@@ -101,7 +101,10 @@ pub struct RoutineSignature {
 }
 
 impl RoutineSignature {
-    /// A signature that is both null-call and missing-call, the default.
+    /// A signature that is both null-call and missing-call (RETURNS NULL ON NULL INPUT), the
+    /// default, which suits the builtin routines. SQL's default for user-defined routines is
+    /// CALLED ON NULL INPUT: a routine that must see NULL arguments (a COALESCE-like function,
+    /// for example) calls [`RoutineSignature::with_null_call`] with `false`.
     pub fn new(name: impl Into<String>, parameters: Vec<Parameter>, returns: PartiqlShape) -> Self {
         RoutineSignature {
             name: name.into(),

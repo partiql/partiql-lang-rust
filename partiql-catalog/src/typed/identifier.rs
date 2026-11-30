@@ -246,6 +246,11 @@ impl Identifier {
 
     /// Whether this unqualified identifier matches `other`: exactly, or, if `ignore_case`,
     /// as its part matches (see [`IdentPart::matches`]). A qualified identifier matches nothing.
+    ///
+    /// `ignore_case = true` means "by the part's own rule": a regular part ignores case, but a
+    /// delimited part still matches exactly, so `Identifier::delimited("orders")` does not match
+    /// `ORDERS` either way. (Contrast [`super::Catalogs::get_catalog`], whose `ignore_case` always
+    /// ignores case.)
     #[must_use]
     pub fn matches(&self, other: &str, ignore_case: bool) -> bool {
         if self.has_qualifier() {
@@ -283,12 +288,14 @@ impl Namespace {
         Namespace::default()
     }
 
+    /// The namespace with these levels, outermost first.
     pub fn of<S: Into<String>>(levels: impl IntoIterator<Item = S>) -> Self {
         Namespace {
             levels: levels.into_iter().map(Into::into).collect(),
         }
     }
 
+    /// The levels, outermost first.
     #[must_use]
     pub fn levels(&self) -> &[String] {
         &self.levels
@@ -339,6 +346,7 @@ pub struct Name {
 }
 
 impl Name {
+    /// The name `name` in `namespace`.
     #[must_use]
     pub fn new(namespace: Namespace, name: impl Into<String>) -> Self {
         Name {

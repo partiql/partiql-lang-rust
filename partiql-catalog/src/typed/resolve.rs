@@ -11,7 +11,8 @@ use std::sync::Arc;
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResolveError {
-    /// The session's current catalog is not one of its catalogs. A session built with
+    /// The session's current catalog is not one of its catalogs: the condition that
+    /// [`super::SessionError::UnknownCurrentCatalog`] reports at build time. A session built with
     /// [`super::SessionBuilder::build`] always has its current catalog, so this does not occur
     /// for one.
     #[error(

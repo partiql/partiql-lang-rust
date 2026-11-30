@@ -102,13 +102,16 @@ pub trait TypedCatalog: Debug + Send + Sync {
     }
 
     /// The scalar function overloads named `name` (lookup by text, for catalogs that do not
-    /// resolve routines by identifier).
+    /// resolve routines by identifier). `name` is the routine's name lowercased with Unicode's
+    /// full lowercase mapping ([`str::to_lowercase`], so `\u{130}` becomes `i` + U+0307, unlike
+    /// [`super::equals_ignore_case`]), whether or not the query quoted it; a catalog keys its
+    /// routines in lowercase. The planner filters the overloads by arity itself.
     fn get_functions(&self, _session: &Session, _name: &str) -> Vec<Arc<dyn FnOverload>> {
         vec![]
     }
 
     /// The aggregation overloads named `name` (lookup by text, for catalogs that do not resolve
-    /// routines by identifier).
+    /// routines by identifier). `name` is lowercased as for [`TypedCatalog::get_functions`].
     fn get_aggregations(&self, _session: &Session, _name: &str) -> Vec<Arc<dyn AggOverload>> {
         vec![]
     }

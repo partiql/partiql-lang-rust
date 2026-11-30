@@ -35,6 +35,7 @@ pub struct LegacyCatalogAdapter<C: ?Sized = dyn SharedCatalog> {
 }
 
 impl<C: ?Sized> LegacyCatalogAdapter<C> {
+    /// The adapter over `inner`.
     pub fn new(inner: Arc<C>) -> Self {
         LegacyCatalogAdapter { inner }
     }
