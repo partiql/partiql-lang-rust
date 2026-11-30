@@ -1368,11 +1368,11 @@ fn step3_catalog_found_without_the_table_is_not_found() {
     );
 }
 
-/// The path is the identifier's parts after as many parts as the resolved name has. A catalog
-/// whose name for a prefix has more parts than the prefix (against the `resolve_table` contract)
-/// loses the path.
+/// The path is the identifier's parts after as many parts as the table's name has (here the
+/// same as the resolved name). A catalog whose name for a prefix has more parts than the prefix
+/// (against the `resolve_table` contract) loses the path.
 #[test]
-fn path_follows_the_resolved_name_length() {
+fn path_follows_the_table_name_length() {
     #[derive(Debug)]
     struct Longer;
     impl TypedCatalog for Longer {
@@ -1576,5 +1576,27 @@ fn exact_system_name_wins_over_a_case_only_clash() {
     assert_eq!(
         err,
         SessionError::DuplicateCatalogName(SYSTEM_CATALOG_NAME.into())
+    );
+}
+
+/// C1 control characters and DEL are escaped too: U+0085 is a line break and U+009B starts a
+/// terminal escape sequence in some viewers.
+#[test]
+fn catalog_names_escape_c1_controls_and_del() {
+    let err = CatalogNameAmbiguous::new("a\u{85}b\u{9b}c\u{7f}", vec![]);
+    assert_eq!(
+        err.to_string(),
+        "Catalog name \"a\\u{85}b\\u{9b}c\\u{7f}\" is ambiguous ignoring case; it matches ; quote the name to select one"
+    );
+}
+
+/// The path-entry error quotes each level of the namespace as catalog-name errors do.
+#[test]
+fn path_entry_error_quotes_levels() {
+    let path = Path::of([ns(&["a"])]);
+    let err = path.promote(&Namespace::of(["q\"x\ny", "z"])).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Cannot promote a path entry that is not present: \"q\"\"x\\ny\".\"z\""
     );
 }

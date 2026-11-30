@@ -410,12 +410,26 @@ pub struct Path {
     namespaces: Vec<Namespace>,
 }
 
-/// The error of [`Path::promote`] for a namespace that is not in the path.
+/// The error of [`Path::promote`] for a namespace that is not in the path. Its message quotes
+/// each level as catalog-name errors do.
 ///
 /// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
-#[error("Cannot promote a path entry that is not present: {0}")]
+#[error(
+    "Cannot promote a path entry that is not present: {}",
+    quoted_levels(.0)
+)]
 pub struct PathEntryNotPresent(Namespace);
+
+/// A namespace for an error message: each level quoted as catalog names are, joined with `.`.
+fn quoted_levels(namespace: &Namespace) -> String {
+    namespace
+        .levels()
+        .iter()
+        .map(|level| super::catalog::quote_name(level))
+        .collect::<Vec<_>>()
+        .join(".")
+}
 
 impl PathEntryNotPresent {
     /// The namespace that is not in the path.
