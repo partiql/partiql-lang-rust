@@ -17,7 +17,8 @@ use thiserror::Error;
 pub enum ShapeResultError {
     #[error("Unexpected type `{0:?}` for static type bool")]
     UnexpectedType(String),
-    /// A map key type was [`PartiqlShape::Dynamic`], which partiql-lang-kotlin also rejects.
+    /// A map key type was [`PartiqlShape::Dynamic`], or a union with a `Dynamic` member, which
+    /// would admit a key of any type.
     #[error("MAP key type must not be DYNAMIC")]
     DynamicMapKey,
     /// A map key type was [`PartiqlShape::Undefined`] (the type of the `NULL` and `MISSING`
@@ -221,7 +222,7 @@ pub enum PartiqlShape {
     /// `nullable` flag says whether that position may hold `NULL` (so `nullable: false` excludes
     /// `NULL` only), and a [`StructField`]'s `optional` flag says whether that field may be
     /// `MISSING`. Whether an absent literal is `NULL` or `MISSING` is a property of the literal
-    /// value, not of its type. `Undefined` plays the role of partiql-lang-kotlin's `UNKNOWN`.
+    /// value, not of its type.
     ///
     /// partiql-logical-planner's legacy typer also uses `Undefined` for "no type information":
     /// an unresolved name in permissive mode, a global lookup miss, and shapes it does not
@@ -660,8 +661,8 @@ impl<Id: NodeIdGenerator> ShapeBuilder<Id> {
 
     /// The union of `types`. [`PartiqlShape::Undefined`] is kept as a member like any other
     /// shape, which the legacy typer relies on ("no type information"). Treating it as the
-    /// identity, as partiql-lang-kotlin's supertype computation treats `UNKNOWN`, belongs to the
-    /// typed planner's lattice, not to this builder.
+    /// identity (so that the union of `Undefined` and `T` is `T`) belongs to the typed planner's
+    /// lattice, not to this builder.
     pub fn union_of<I>(&mut self, types: I) -> PartiqlShape
     where
         I: IntoIterator<Item = PartiqlShape>,
@@ -783,7 +784,7 @@ pub struct StaticType {
     id: NodeId,
     ty: Static,
     nullable: bool,
-    /// Which of `ty`'s parameters the user left unspecified. Like PLK's PType metas, these do
+    /// Which of `ty`'s parameters the user left unspecified. These flags are metadata: they do
     /// not take part in equality or hashing.
     #[educe(PartialEq(ignore), Hash(ignore))]
     params: TypeParams,
@@ -797,9 +798,9 @@ pub struct StaticType {
 /// collections that de-duplicate shapes (e.g. [`AnyOf`] or a set of [`StructField`]s) treat
 /// `VARCHAR` and `VARCHAR(1)` as the same shape and keep whichever was inserted first.
 ///
-/// A set flag means the payload holds a default for that parameter. The defaults are the ones
-/// partiql-lang-kotlin uses for a type written without the parameter (its planner's, plus the
-/// `TIME` factory precision described below):
+/// A set flag means the payload holds a default for that parameter. The defaults are the values
+/// a type written without the parameter is given (plus a second `TIME` precision, described
+/// below):
 ///
 /// | Kind | Default |
 /// |---|---|
@@ -814,18 +815,18 @@ pub struct StaticType {
 /// others).
 ///
 /// [`ShapeBuilder::new_static_with_params`] keeps a flag only where the kind has that parameter
-/// and the payload holds one of the defaults in the table. Two kinds have two defaults, both
-/// following partiql-lang-kotlin:
+/// and the payload holds one of the defaults in the table. Two kinds have two defaults:
 ///
-/// - `TIME` and `TIME WITH TIME ZONE`: 0, the SQL default, is what partiql-lang-kotlin's
-///   planner gives a written `TIME`; 6 ([`TypeParams::TIME_MICROSECOND_PRECISION`]) is what its
-///   `PType.time()` / `PType.timez()` build, with the same unspecified meta. Only `Time(0)`
-///   prints as a bare `TIME` in DDL; a flagged `Time(6)` prints `TIME(6)`, so it reads back as
-///   `TIME(6)`. (As for every flagged kind, a flagged `Time(0)` prints `TIME` while an explicit
-///   `Time(0)` prints `TIME(0)`, although the two compare equal.)
-/// - Intervals: the fractional precision flag is kept for every qualifier, as
-///   partiql-lang-kotlin's `IntervalUtils.kt` sets the meta whenever no fractional precision was
-///   written; without a SECOND field the stored fractional precision is 0.
+/// - `TIME` and `TIME WITH TIME ZONE`: 0, the SQL default, is the precision of a `TIME` written
+///   without one; 6 ([`TypeParams::TIME_MICROSECOND_PRECISION`]) is also accepted as an
+///   unspecified precision, so a time type given microsecond precision when none was written
+///   keeps its flag. Only `Time(0)` prints as a bare `TIME` in DDL; a flagged `Time(6)` prints
+///   `TIME(6)`, so it reads back as `TIME(6)`. (As for every flagged kind, a flagged `Time(0)`
+///   prints `TIME` while an explicit `Time(0)` prints `TIME(0)`, although the two compare equal.)
+/// - Intervals: the fractional precision flag is kept for every qualifier, since it records
+///   that no fractional precision was written. Without a SECOND field the stored fractional
+///   precision is 0 and the flag is always kept; with one, the flag is kept only when the
+///   stored value is the default 6.
 ///
 /// Build one from [`TypeParams::default`] with the `with_*` methods; more flags may be added.
 ///
@@ -848,16 +849,17 @@ pub struct TypeParams {
 impl TypeParams {
     /// Default length of `CHAR` and `VARCHAR`.
     pub const DEFAULT_CHAR_LENGTH: usize = 1;
-    /// Default length of `BLOB` and `CLOB`: partiql-lang-kotlin's `Integer.MAX_VALUE`.
+    /// Default length of `BLOB` and `CLOB`: `i32::MAX` (2147483647).
     pub const DEFAULT_LOB_LENGTH: usize = i32::MAX as usize;
     /// Default precision of `DECIMAL` and `NUMERIC`.
     pub const DEFAULT_DECIMAL_PRECISION: usize = 38;
     /// Default scale of `DECIMAL` and `NUMERIC`.
     pub const DEFAULT_DECIMAL_SCALE: usize = 0;
-    /// Default precision of `TIME` and `TIME WITH TIME ZONE` (SQL; partiql-lang-kotlin's planner).
+    /// Default precision of `TIME` and `TIME WITH TIME ZONE` (the SQL default).
     pub const DEFAULT_TIME_PRECISION: usize = 0;
-    /// Microsecond precision, the other unspecified `TIME` precision partiql-lang-kotlin uses
-    /// (its `PType.time()` and `PType.timez()`).
+    /// Microsecond precision, the other `TIME` and `TIME WITH TIME ZONE` precision that is kept
+    /// as unspecified, for a time type given microsecond precision when none was written (see
+    /// [`TypeParams`]).
     pub const TIME_MICROSECOND_PRECISION: usize = 6;
     /// Default precision of `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`.
     pub const DEFAULT_TIMESTAMP_PRECISION: usize = 6;
@@ -893,8 +895,8 @@ impl TypeParams {
             Static::Timestamp(p) | Static::TimestampTz(p) => {
                 (false, *p == Self::DEFAULT_TIMESTAMP_PRECISION, false, false)
             }
-            // As in partiql-lang-kotlin, an interval written without a fractional precision is
-            // flagged whatever its qualifier; without a SECOND field the stored value is 0.
+            // Without a SECOND field the stored fractional precision is 0 and the fractional
+            // flag is always kept; with one, only when the stored value is the default 6.
             Static::Interval(i) => (
                 false,
                 i.precision() == Self::DEFAULT_INTERVAL_PRECISION,
@@ -1040,8 +1042,7 @@ pub enum Static {
 
     DateTime,
 
-    /// SQL `NUMERIC(p,s)`, distinct from `DECIMAL(p,s)` as in SQL and PLK's type codes. Note that
-    /// partiql-lang-kotlin's planner (v1.6.1) types a `NUMERIC` written in a query as `DECIMAL`.
+    /// SQL `NUMERIC(p,s)`, a kind distinct from `DECIMAL(p,s)`, as in SQL.
     /// Not validated here (e.g. `s <= p`); the planner validates the parameters.
     NumericP(usize, usize),
     /// `BLOB(n)`
@@ -1204,10 +1205,9 @@ impl StructType {
     /// [`StructConstraint::FieldList`], so no-id shapes with the same name and type are kept.
     ///
     /// A row's positions are the positions of its declared fields: field `i` of the type
-    /// describes the `i`-th attribute of each row value. partiql-lang-kotlin's row fields have no
-    /// optionality, so a typer that matches it builds rows from [`StructField::new`] only; a
-    /// field built with [`StructField::new_optional`] (an attribute that may be absent, and so
-    /// shift the later positions) has no partiql-lang-kotlin counterpart.
+    /// describes the `i`-th attribute of each row value. A field built with
+    /// [`StructField::new_optional`] is accepted too; it describes an attribute that may be
+    /// absent, and an absent attribute shifts the positions of the later ones.
     pub fn new_row<I>(fields: I) -> Self
     where
         I: IntoIterator<Item = StructField>,
@@ -1435,9 +1435,8 @@ impl Display for ArrayType {
 /// The type of a map: keys of one shape, values of another.
 ///
 /// EXPERIMENTAL: MAP is specified by the PartiQL MAP type RFC
-/// (<https://github.com/partiql/partiql-lang/blob/main/RFCs/0104-RFC-Map-Type.md>), and
-/// partiql-lang-kotlin v1.6.1 marks its MAP type deprecated/experimental; this type may change
-/// until both settle.
+/// (<https://github.com/partiql/partiql-lang/blob/main/RFCs/0104-RFC-Map-Type.md>); this type
+/// may change until the RFC settles.
 #[derive(Educe, Eq, Debug, Clone)]
 #[educe(PartialEq, Hash)]
 pub struct MapType {
@@ -1446,16 +1445,16 @@ pub struct MapType {
 }
 
 impl MapType {
-    /// A map type. As in partiql-lang-kotlin, the key shape must not be
-    /// [`PartiqlShape::Dynamic`]; neither may it be a union with a `Dynamic` member, which would
-    /// admit any key as well ([`ShapeResultError::DynamicMapKey`]). The MAP type RFC disallows
+    /// A map type. The key shape must not be [`PartiqlShape::Dynamic`], nor a union with a
+    /// `Dynamic` member, since either would admit a key of any type
+    /// ([`ShapeResultError::DynamicMapKey`]). The MAP type RFC disallows
     /// NULL and MISSING keys; accordingly the key type must not be [`PartiqlShape::Undefined`]
     /// (the type of the `NULL` and `MISSING` literals) or a union with such a member
     /// ([`ShapeResultError::UndefinedMapKey`]). The key's own `nullable` flag is not checked, so a
     /// (default, nullable) key type such as `INT` is accepted. Any other key shape is accepted, collections
-    /// such as `MAP<ARRAY<INT>, STRING>` included, as in partiql-lang-kotlin (the MAP RFC lists
-    /// collection keys as future work). Any value shape is accepted, `Undefined` included (the
-    /// RFC allows NULL values).
+    /// such as `MAP<ARRAY<INT>, STRING>` included (the MAP RFC lists collection keys as future
+    /// work; this constructor does not rule them out ahead of it). Any value shape is accepted,
+    /// `Undefined` included (the RFC allows NULL values).
     #[inline]
     pub fn new(key: PartiqlShape, value: PartiqlShape) -> ShapeResult<Self> {
         if contains(&key, &PartiqlShape::Dynamic) {
@@ -1657,13 +1656,12 @@ impl Display for IntervalType {
 
 /// The payload of [`Static::Variant`]: the name of the value's encoding (e.g. `ion`).
 ///
-/// EXPERIMENTAL: `VARIANT` has no agreed DDL syntax yet and its equality differs from
-/// partiql-lang-kotlin's; it may change until the typed-plan RFC settles.
+/// EXPERIMENTAL: `VARIANT` has no agreed DDL syntax yet; this type, its equality included, may
+/// change until the typed-plan RFC settles.
 ///
 /// The encoding takes part in equality and hashing, so `VARIANT` types of different encodings
-/// differ. This deliberately diverges from partiql-lang-kotlin v1.6.1, whose `PTypeVariant`
-/// compares only its type code (its encoding field is marked `TODO: Use this somehow`): there,
-/// a union of `ion` and `json` variants would collapse to one encoding.
+/// differ: a union of an `ion` and a `json` variant keeps both members rather than collapsing
+/// to one encoding.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct VariantType {
     encoding: String,
