@@ -524,6 +524,9 @@ impl PrettyDoc for Lit {
             Lit::Int16Lit(inner) => arena.text(inner.to_string()),
             Lit::Int32Lit(inner) => arena.text(inner.to_string()),
             Lit::Int64Lit(inner) => arena.text(inner.to_string()),
+            // a decimal with no fractional digits prints with a trailing `.`, so that it parses
+            // back to a decimal rather than an integer
+            Lit::DecimalLit(inner) if inner.scale() == 0 => arena.text(format!("{inner}.")),
             Lit::DecimalLit(inner) => inner.pretty_doc(arena),
             Lit::NumericLit(inner) => inner.pretty_doc(arena),
             Lit::RealLit(inner) => arena.text(inner.to_string()),

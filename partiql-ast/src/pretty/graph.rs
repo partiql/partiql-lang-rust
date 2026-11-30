@@ -7,19 +7,15 @@ use partiql_common::pretty::{
 use pretty::{DocAllocator, DocBuilder};
 use std::borrow::Cow;
 
-/// A name in a graph pattern, written as is, or quoted (with `"` doubled) when it contains a `"`
-/// and so cannot be written bare.
+/// A name in a graph pattern, printed like any other name: quoted (with `"` doubled) when it is
+/// case-sensitive, bare otherwise.
 fn graph_name<'b, D, A>(name: &'b SymbolPrimitive, arena: &'b D) -> DocBuilder<'b, D, A>
 where
     D: DocAllocator<'b, A>,
     D::Doc: Clone,
     A: Clone,
 {
-    if name.value.contains('"') {
-        arena.text(format!("\"{}\"", name.value.replace('"', "\"\"")))
-    } else {
-        arena.text(name.value.as_str())
-    }
+    name.pretty_doc(arena)
 }
 
 impl PrettyDoc for GraphMatch {

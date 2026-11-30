@@ -213,6 +213,27 @@ mod tests {
         }
     }
 
+    /// The Debug text of the statement parsed from `q`, without its node ids, so that two
+    /// parses can be compared.
+    fn shape(q: &str) -> String {
+        let debug = format!("{:?}", parse!(q));
+        let mut out = String::with_capacity(debug.len());
+        let mut rest = debug.as_str();
+        while let Some(i) = rest.find("NodeId(") {
+            out.push_str(&rest[..i + "NodeId(".len()]);
+            rest = rest[i + "NodeId(".len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Asserts that `q` pretty-prints to text that parses back to the same tree.
+    fn assert_round_trip(q: &str) {
+        use partiql_common::pretty::ToPretty;
+        let printed = parse!(q).to_pretty_string(80).unwrap();
+        assert_eq!(shape(&printed), shape(q), "{q} -> {printed}");
+    }
+
     /// Parses `q`, a bare literal, and returns that literal.
     fn parse_lit(q: &str) -> ast::Lit {
         match parse_expr(q) {
@@ -285,6 +306,8 @@ mod tests {
         // beyond the range of a decimal.
         #[test]
         fn exponent_is_double() {
+            // smaller than the smallest subnormal: rounds to zero
+            assert_eq!(parse_lit("1e-400"), ast::Lit::DoubleLit(0.0));
             for (text, value) in [
                 ("17e2", 1700.0),
                 ("1.317e-3", 1.317e-3),
@@ -463,6 +486,14 @@ mod tests {
                 stmt.contains(r#"as_alias: Some(SymbolPrimitive { value: "b""#),
                 "{stmt}"
             );
+            // `\"` no longer escapes a quote: the identifier ends at the backslash's quote, so a
+            // name quoted that way can end early (the CHANGELOG warns about this).
+            let stmt = format!("{:?}", parse!(r#"SELECT "x\" FROM secret --" FROM t"#));
+            assert!(
+                stmt.contains(r#"value: "x\\", case: CaseSensitive"#),
+                "{stmt}"
+            );
+            assert!(stmt.contains(r#"value: "secret""#), "{stmt}");
             // An unterminated identifier is still an error.
             assert!(parse_partiql(r#"SELECT "a"""#).is_err());
         }
@@ -487,6 +518,39 @@ mod tests {
                     "{query}: {stmt}"
                 );
                 assert!(stmt.contains(&format!("case: {case} ")), "{query}: {stmt}");
+            }
+        }
+
+        // A pretty-printed decimal or negated literal parses back to the same tree, so a
+        // print-and-reparse never turns a decimal into an integer.
+        #[test]
+        fn numeric_literal_round_trip() {
+            for q in [
+                "-9223372036854775808.",
+                "-(9223372036854775808)",
+                "-9223372036854775808",
+                "9223372036854775808",
+                "-9223372036854775809",
+                "7.",
+                "-7.",
+                "SELECT {'a': -9223372036854775808.} FROM t",
+                "-9223372036854775808. - 1",
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        // A graph-pattern name keeps its quoting when pretty-printed: case-sensitive names
+        // print quoted, so case, spaces and quotes survive the round trip.
+        #[test]
+        fn graph_name_quoting_round_trip() {
+            for q in [
+                r#"SELECT * FROM (g MATCH ("X":"L"))"#,
+                r#"SELECT * FROM (g MATCH ("a b":L))"#,
+                r#"SELECT * FROM (g MATCH (a) -["e f":"L M"]-> (b))"#,
+                "SELECT * FROM (g MATCH (x:L))",
+            ] {
+                assert_round_trip(q);
             }
         }
 
