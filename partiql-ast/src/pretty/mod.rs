@@ -478,7 +478,15 @@ impl PrettyDoc for Path {
         A: Clone,
     {
         let Path { root, steps } = self;
-        let mut path = root.pretty_doc(arena);
+        // a numeric literal or a unary operator as the root is parenthesized: `(7).a` must not
+        // print as `7.a`, which reads as the decimal `7.` with the alias `a`
+        let mut path = if matches!(**root, Expr::UniOp(_))
+            || matches!(&**root, Expr::Lit(l) if is_numeric_lit(&l.node))
+        {
+            pretty_parenthesized_doc(root.pretty_doc(arena), arena)
+        } else {
+            root.pretty_doc(arena)
+        };
         for step in steps {
             path = path.append(match step {
                 PathStep::PathProject(e) => arena.text(".").append(e.index.pretty_doc(arena)),
@@ -526,7 +534,9 @@ impl PrettyDoc for Lit {
             Lit::Int64Lit(inner) => arena.text(inner.to_string()),
             // a decimal with no fractional digits prints with a trailing `.`, so that it parses
             // back to a decimal rather than an integer
-            Lit::DecimalLit(inner) if inner.scale() == 0 => arena.text(format!("{inner}.")),
+            Lit::DecimalLit(inner) | Lit::NumericLit(inner) if inner.scale() == 0 => {
+                arena.text(format!("{inner}."))
+            }
             Lit::DecimalLit(inner) => inner.pretty_doc(arena),
             Lit::NumericLit(inner) => inner.pretty_doc(arena),
             Lit::RealLit(inner) => arena.text(inner.to_string()),
@@ -688,6 +698,9 @@ impl PrettyDoc for UniOp {
             UniOpKind::Not => ("NOT ", true),
         };
         let op = arena.text(sym);
+        // an operand that prints with a leading sign is parenthesized after `-` or `+`, so that
+        // `-(-7)` does not print as `--7`, a line comment
+        let paren = paren || (!matches!(kind, UniOpKind::Not) && starts_with_sign(expr));
         let expr = expr.pretty_doc(arena);
         if paren {
             let open = arena.text("(");
@@ -696,6 +709,41 @@ impl PrettyDoc for UniOp {
         } else {
             arena.concat([op, expr]).group()
         }
+    }
+}
+
+/// Whether `lit` is a numeric literal.
+fn is_numeric_lit(lit: &Lit) -> bool {
+    matches!(
+        lit,
+        Lit::Int8Lit(_)
+            | Lit::Int16Lit(_)
+            | Lit::Int32Lit(_)
+            | Lit::Int64Lit(_)
+            | Lit::DecimalLit(_)
+            | Lit::NumericLit(_)
+            | Lit::RealLit(_)
+            | Lit::FloatLit(_)
+            | Lit::DoubleLit(_)
+    )
+}
+
+/// Whether `expr` pretty-prints starting with a `-` or `+`: a unary sign operator, or a negative
+/// numeric literal.
+fn starts_with_sign(expr: &Expr) -> bool {
+    match expr {
+        Expr::UniOp(u) => matches!(u.node.kind, UniOpKind::Neg | UniOpKind::Pos),
+        Expr::Lit(l) => match &l.node {
+            Lit::Int8Lit(n) => *n < 0,
+            Lit::Int16Lit(n) => *n < 0,
+            Lit::Int32Lit(n) => *n < 0,
+            Lit::Int64Lit(n) => *n < 0,
+            Lit::DecimalLit(d) | Lit::NumericLit(d) => d.is_sign_negative(),
+            Lit::RealLit(f) | Lit::FloatLit(f) => f.is_sign_negative(),
+            Lit::DoubleLit(f) => f.is_sign_negative(),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -1442,4 +1490,17 @@ where
     A: Clone,
 {
     pretty_alias_helper("BY", sym, arena)
+}
+
+#[cfg(test)]
+mod numeric_lit_print_tests {
+    use super::*;
+    use partiql_common::pretty::ToPretty;
+
+    // A scale-0 exact numeric prints with a trailing `.`, as a scale-0 decimal does.
+    #[test]
+    fn scale_zero_numeric_prints_trailing_dot() {
+        let lit = Lit::NumericLit(rust_decimal::Decimal::from(7));
+        assert_eq!(lit.to_pretty_string(80).unwrap(), "7.");
+    }
 }

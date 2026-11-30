@@ -535,6 +535,15 @@ mod tests {
                 "-7.",
                 "SELECT {'a': -9223372036854775808.} FROM t",
                 "-9223372036854775808. - 1",
+                // a negated negative literal, and a path on a numeric literal
+                "SELECT -(-9223372036854775808) AS x FROM t",
+                "- -7",
+                "-(-9223372036854775808.)",
+                "SELECT (-9223372036854775808).a FROM t",
+                "(-9223372036854775808)[0]",
+                "SELECT (7).a FROM t",
+                "(-7).a",
+                "(7.).a",
             ] {
                 assert_round_trip(q);
             }
