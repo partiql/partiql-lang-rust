@@ -68,7 +68,8 @@ impl ResolvedTable {
 /// The lookups are, in order:
 ///
 /// 1. in the current catalog, with the session namespace prepended to `identifier` (as
-///    delimited parts), or, if the current catalog has no namespaces
+///    delimited parts; a table whose name is no longer than the namespace is not a match), or,
+///    if the current catalog has no namespaces
 ///    ([`TypedCatalog::has_namespaces`]), as written, so the namespace is never matched against
 ///    a table name;
 /// 2. if `identifier` is qualified, in the current catalog as written (schema-qualified);
@@ -90,13 +91,17 @@ pub fn resolve_table(
         .ok_or_else(|| ResolveError::MissingCurrentCatalog(session.catalog().to_string()))?;
 
     // 1. The current catalog and namespace; a catalog without namespaces gets the identifier
-    // as written.
-    let path = match session.namespace().as_identifier() {
-        Some(namespace) if current.has_namespaces() => namespace.append(identifier),
-        _ => identifier.clone(),
+    // as written. A match that is only the prepended namespace names no table the query wrote.
+    let (path, prefix) = match session.namespace().as_identifier() {
+        Some(namespace) if current.has_namespaces() => {
+            (namespace.append(identifier), session.namespace().len())
+        }
+        _ => (identifier.clone(), 0),
     };
     if let Some(found) = lookup(session, &current, &path) {
-        return Ok(Some(found));
+        if found.table.name().len() > prefix {
+            return Ok(Some(found));
+        }
     }
     if !identifier.has_qualifier() {
         return Ok(None);

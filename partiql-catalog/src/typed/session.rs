@@ -97,7 +97,11 @@ impl Session {
             None => {
                 let current = Namespace::of([self.catalog.as_str()])
                     .append(self.namespace.levels().iter().cloned());
-                Path::of([current, self.system_namespace.clone()])
+                if current == self.system_namespace {
+                    Path::of([current])
+                } else {
+                    Path::of([current, self.system_namespace.clone()])
+                }
             }
         }
     }

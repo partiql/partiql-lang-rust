@@ -845,7 +845,9 @@ fn fixed_overload_has_one_instance() {
     let f = pow();
     assert_eq!(f.signature().name(), "pow");
     assert_eq!(f.signature().arity(), 2);
-    let instance = f.instance(&[PartiqlShape::Dynamic]).unwrap();
+    let instance = f
+        .instance(&[PartiqlShape::Dynamic, PartiqlShape::Dynamic])
+        .unwrap();
     let params: Vec<&str> = instance.parameters().iter().map(|p| p.name()).collect();
     assert_eq!(params, ["arg0", "arg1"]);
     assert!(instance.is_null_call());
@@ -1216,8 +1218,9 @@ fn fixed_agg_overload_has_one_instance() {
     assert_eq!(binding.overloads().len(), 1);
 }
 
-/// A wrapper that does not forward `has_namespaces` gets the default (namespace prepended), where
-/// the namespace can match a table named like it; one that forwards it does not.
+/// A wrapper that does not forward `has_namespaces` gets the default (namespace prepended); a
+/// match that is only the namespace is rejected, so `orders` resolves to nothing rather than to
+/// the table named like the namespace. One that forwards it finds `orders`.
 #[test]
 fn wrapper_must_forward_has_namespaces() {
     #[derive(Debug)]
@@ -1247,10 +1250,7 @@ fn wrapper_must_forward_has_namespaces() {
         Some(("default".into(), "\"orders\"".into(), vec![]))
     );
     let s = session("default", &["shop"], vec![Arc::new(Wrap(inner(), false))]);
-    assert_eq!(
-        resolved(&s, &reg(&["orders"])),
-        Some(("default".into(), "\"shop\"".into(), strs(&["orders"])))
-    );
+    assert_eq!(resolved(&s, &reg(&["orders"])), None);
 }
 
 /// A table in the current catalog named like a catalog shadows the qualifier (step 1 before
@@ -1599,4 +1599,64 @@ fn path_entry_error_quotes_levels() {
         err.to_string(),
         "Cannot promote a path entry that is not present: \"q\"\"x\\ny\".\"z\""
     );
+}
+
+/// A step-1 match that is only the session namespace is not a table the query named: with
+/// tables `shop` and `shop.customers` and namespace `shop`, `orders` and a misspelled
+/// `no_such_table.x` must not resolve to the table `shop`.
+#[test]
+fn step1_rejects_a_match_that_is_only_the_namespace() {
+    let s = session(
+        "main",
+        &["shop"],
+        vec![TestCatalog::shared(
+            "main",
+            &[&["shop"], &["shop", "customers"]],
+        )],
+    );
+    assert_eq!(resolved(&s, &reg(&["orders"])), None);
+    assert_eq!(resolved(&s, &reg(&["no_such_table", "x"])), None);
+    assert_eq!(
+        resolved(&s, &reg(&["customers"])),
+        Some(("main".into(), "\"shop\".\"customers\"".into(), vec![]))
+    );
+    // Written by the user, `shop.customers` resolves through step 2.
+    assert_eq!(
+        resolved(&s, &reg(&["shop", "customers"])),
+        Some(("main".into(), "\"shop\".\"customers\"".into(), vec![]))
+    );
+}
+
+/// The default routine path lists the system catalog once, also when it is the current catalog.
+#[test]
+fn default_path_lists_the_system_catalog_once() {
+    assert_eq!(
+        Session::empty().path().namespaces(),
+        &[ns(&[SYSTEM_CATALOG_NAME])]
+    );
+    let s = Session::builder()
+        .catalog(SYSTEM_CATALOG_NAME)
+        .namespace(ns(&["x"]))
+        .build()
+        .unwrap();
+    assert_eq!(
+        s.path().namespaces(),
+        &[ns(&[SYSTEM_CATALOG_NAME, "x"]), ns(&[SYSTEM_CATALOG_NAME])]
+    );
+}
+
+/// A fixed overload has no instance for arguments of the wrong arity.
+#[test]
+fn fixed_overloads_check_arity() {
+    let f = pow();
+    assert!(f.instance(&[]).is_none());
+    assert!(f.instance(&[PartiqlShape::Dynamic]).is_none());
+    assert!(f
+        .instance(&[PartiqlShape::Dynamic, PartiqlShape::Dynamic])
+        .is_some());
+    let mut bld = PartiqlNoIdShapeBuilder::default();
+    let int = type_int!(bld);
+    let agg = FixedAggOverload::new(RoutineSignature::with_types("sum", [int.clone()], int));
+    assert!(AggOverload::instance(&agg, &[]).is_none());
+    assert!(AggOverload::instance(&agg, &[PartiqlShape::Dynamic]).is_some());
 }

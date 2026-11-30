@@ -204,7 +204,7 @@ pub trait AggOverload: Debug + Send + Sync {
     fn instance(&self, args: &[PartiqlShape]) -> Option<RoutineSignature>;
 }
 
-/// A scalar function overload with one instance for any arguments.
+/// A scalar function overload with one instance for any arguments of its arity.
 ///
 /// Equality compares the shapes as [`partiql_types::PartiqlShape`] does, including their node
 /// ids. To match overloads, compare parameter types structurally rather than with `==`.
@@ -231,12 +231,13 @@ impl FnOverload for FixedFnOverload {
         &self.signature
     }
 
-    fn instance(&self, _args: &[PartiqlShape]) -> Option<RoutineSignature> {
-        Some(self.instance.clone())
+    /// The one instance, if `args` has the overload's arity.
+    fn instance(&self, args: &[PartiqlShape]) -> Option<RoutineSignature> {
+        (args.len() == self.signature.arity()).then(|| self.instance.clone())
     }
 }
 
-/// An aggregation overload with one instance for any arguments.
+/// An aggregation overload with one instance for any arguments of its arity.
 ///
 /// Equality compares the shapes as [`partiql_types::PartiqlShape`] does, including their node
 /// ids. To match overloads, compare parameter types structurally rather than with `==`.
@@ -263,8 +264,9 @@ impl AggOverload for FixedAggOverload {
         &self.signature
     }
 
-    fn instance(&self, _args: &[PartiqlShape]) -> Option<RoutineSignature> {
-        Some(self.instance.clone())
+    /// The one instance, if `args` has the overload's arity.
+    fn instance(&self, args: &[PartiqlShape]) -> Option<RoutineSignature> {
+        (args.len() == self.signature.arity()).then(|| self.instance.clone())
     }
 }
 
