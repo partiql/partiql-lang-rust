@@ -116,3 +116,77 @@ fn a_pass_changes_only_the_nodes_it_overrides() {
     }
     assert_eq!(Unbump.rewrite_plan(out), plan);
 }
+
+/// A pass that replaces variables does not reach an EXCLUDE path's variable, which is not an
+/// expression; the default rewrites only its type, and a pass can override `rewrite_exclusion`.
+#[test]
+fn passes_replacing_variables_leave_exclusions_well_formed() {
+    use partiql_ir::{Exclusion, Rel};
+    struct InlineVars;
+    impl Rewriter for InlineVars {
+        fn rewrite_rex(&mut self, rex: Rex) -> Rex {
+            match rex.op() {
+                RexOp::Var { .. } => int_lit(1),
+                _ => rewrite_rex(self, rex),
+            }
+        }
+    }
+    let ex = Exclusion::new(
+        dynamic(),
+        0,
+        0,
+        vec![partiql_ir::ExclusionItem::struct_symbol("a", vec![])],
+    )
+    .unwrap();
+    let scan = Rel::scan(rel_type(&[("t", dynamic())]), Rex::var(dynamic(), 0, 0));
+    let plan = Plan::query(Rex::select(
+        bag(dynamic()),
+        Rel::exclude(rel_type(&[("t", dynamic())]), scan, vec![ex.clone()]),
+        Rex::var(dynamic(), 0, 0),
+    ));
+    let out = InlineVars.rewrite_plan(plan);
+    let dump = out.dump();
+    assert!(
+        dump.contains("var: RexVar :: Dynamic {scope: 0, offset: 0}"),
+        "{dump}"
+    );
+}
+
+/// A pass that renumbers variables in `rewrite_rex` moves an `EXCLUDE` path's variable too.
+#[test]
+fn passes_renumbering_variables_move_exclusion_variables() {
+    use partiql_ir::{Exclusion, Rel};
+    struct Renumber;
+    impl Rewriter for Renumber {
+        fn rewrite_rex(&mut self, rex: Rex) -> Rex {
+            match rex.op() {
+                RexOp::Var { scope, offset, .. } => Rex::var(rex.ty().clone(), *scope, offset + 5),
+                _ => rewrite_rex(self, rex),
+            }
+        }
+    }
+    let ex = Exclusion::new(
+        dynamic(),
+        0,
+        0,
+        vec![partiql_ir::ExclusionItem::struct_symbol("a", vec![])],
+    )
+    .unwrap();
+    let scan = Rel::scan(
+        rel_type(&[("t", dynamic())]),
+        Rex::table(
+            bag(dynamic()),
+            partiql_ir::QualifiedName::new("d", Vec::<String>::new(), "T"),
+        ),
+    );
+    let plan = Plan::query(Rex::select(
+        bag(dynamic()),
+        Rel::exclude(rel_type(&[("t", dynamic())]), scan, vec![ex]),
+        Rex::var(dynamic(), 0, 0),
+    ));
+    let dump = Renumber.rewrite_plan(plan).dump();
+    assert!(
+        dump.contains("var: RexVar :: Dynamic {scope: 0, offset: 5}"),
+        "{dump}"
+    );
+}

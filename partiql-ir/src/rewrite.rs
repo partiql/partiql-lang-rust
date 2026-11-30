@@ -15,6 +15,9 @@ use partiql_types::PartiqlShape;
 /// children (in field order) and rebuilds the node from them, keeping every other field. So a
 /// pass overrides only the nodes it changes; the defaults alone return a plan equal to the
 /// input. Types are not recomputed: a pass that changes a node's value changes its type too.
+///
+/// An `EXCLUDE` path's variable is passed to [`Rewriter::rewrite_rex`] and kept only if the
+/// result is still a variable; see [`Rewriter::rewrite_exclusion`].
 pub trait Rewriter {
     fn rewrite_plan(&mut self, plan: Plan) -> Plan {
         walk_plan(self, plan)
@@ -32,6 +35,29 @@ pub trait Rewriter {
     fn rewrite_shape(&mut self, shape: PartiqlShape) -> PartiqlShape {
         shape
     }
+
+    /// Rewrites one `EXCLUDE` path. The default ([`walk_exclusion`]) passes its variable to
+    /// [`Rewriter::rewrite_rex`], so a pass that renumbers or retypes variables moves it too. A
+    /// path must start at a variable, so if the result is not one (e.g. a pass that inlines
+    /// variables), the original variable is kept with only its type rewritten.
+    fn rewrite_exclusion(&mut self, exclusion: Exclusion) -> Exclusion {
+        walk_exclusion(self, exclusion)
+    }
+}
+
+/// Rewrites `exclusion`'s variable with [`Rewriter::rewrite_rex`]; if the result is not a
+/// variable, keeps the original with its type rewritten by [`Rewriter::rewrite_shape`].
+pub fn walk_exclusion<R: Rewriter + ?Sized>(r: &mut R, exclusion: Exclusion) -> Exclusion {
+    let (var, items) = exclusion.into_parts();
+    let rewritten = r.rewrite_rex(var.clone());
+    let var = if matches!(rewritten.op(), RexOp::Var { .. }) {
+        rewritten
+    } else {
+        let (ty, op) = var.into_parts();
+        Rex::from_parts(r.rewrite_shape(ty), op)
+    };
+    Exclusion::from_var(var, items)
+        .expect("an exclusion's variable is a variable and its path is kept, so it is well-formed")
 }
 
 pub fn walk_plan<R: Rewriter + ?Sized>(r: &mut R, plan: Plan) -> Plan {
@@ -263,10 +289,7 @@ pub fn walk_rel<R: Rewriter + ?Sized>(r: &mut R, rel: Rel) -> Rel {
             input: boxed_rel(r, input),
             exclusions: exclusions
                 .into_iter()
-                .map(|e| {
-                    let (var, items) = e.into_parts();
-                    Exclusion::new(r.rewrite_rex(var), items)
-                })
+                .map(|e| r.rewrite_exclusion(e))
                 .collect(),
         },
         RelOp::Filter { input, predicate } => RelOp::Filter {

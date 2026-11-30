@@ -262,20 +262,66 @@ impl Measure {
 }
 
 /// One `EXCLUDE` path: a variable and the steps below it.
+///
+/// The variable is always a [`crate::RexOp::Var`] and the path has at least one step: the
+/// constructors enforce both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exclusion {
     var: Rex,
     items: Vec<ExclusionItem>,
 }
 
-impl Exclusion {
-    /// `var` is a [`crate::RexOp::Var`] (checked by [`crate::validate`]).
-    pub fn new(var: Rex, items: Vec<ExclusionItem>) -> Self {
-        Exclusion { var, items }
+/// An [`Exclusion`] could not be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExclusionError {
+    /// The path has no steps.
+    EmptyPath,
+    /// The variable is not a [`crate::RexOp::Var`].
+    NotAVariable,
+}
+
+impl std::fmt::Display for ExclusionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExclusionError::EmptyPath => write!(f, "an EXCLUDE path needs at least one step"),
+            ExclusionError::NotAVariable => write!(f, "an EXCLUDE path must start at a variable"),
+        }
     }
+}
+
+impl std::error::Error for ExclusionError {}
+
+impl Exclusion {
+    /// The path `items` below the variable at `scope`/`offset` (see [`crate::RexOp::Var`]),
+    /// typed `ty`; an error if `items` is empty.
+    pub fn new(
+        ty: PartiqlShape,
+        scope: u32,
+        offset: u32,
+        items: Vec<ExclusionItem>,
+    ) -> Result<Self, ExclusionError> {
+        Exclusion::from_var(Rex::var(ty, scope, offset), items)
+    }
+
+    /// Like [`Exclusion::new`], from a variable expression (e.g. one taken apart with
+    /// [`Exclusion::into_parts`]); an error if `var` is not a [`crate::RexOp::Var`] or `items`
+    /// is empty.
+    pub fn from_var(var: Rex, items: Vec<ExclusionItem>) -> Result<Self, ExclusionError> {
+        if !matches!(var.op(), crate::RexOp::Var { .. }) {
+            return Err(ExclusionError::NotAVariable);
+        }
+        if items.is_empty() {
+            return Err(ExclusionError::EmptyPath);
+        }
+        Ok(Exclusion { var, items })
+    }
+
+    /// The variable the path starts at; always a [`crate::RexOp::Var`].
     pub fn var(&self) -> &Rex {
         &self.var
     }
+    /// The path's steps; never empty.
     pub fn items(&self) -> &[ExclusionItem] {
         &self.items
     }
