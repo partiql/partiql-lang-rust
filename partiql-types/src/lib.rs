@@ -818,15 +818,19 @@ pub struct StaticType {
 /// and the payload holds one of the defaults in the table. Two kinds have two defaults:
 ///
 /// - `TIME` and `TIME WITH TIME ZONE`: 0, the SQL default, is the precision of a `TIME` written
-///   without one; 6 ([`TypeParams::TIME_MICROSECOND_PRECISION`]) is also accepted as an
-///   unspecified precision, so a time type given microsecond precision when none was written
-///   keeps its flag. Only `Time(0)` prints as a bare `TIME` in DDL; a flagged `Time(6)` prints
-///   `TIME(6)`, so it reads back as `TIME(6)`. (As for every flagged kind, a flagged `Time(0)`
-///   prints `TIME` while an explicit `Time(0)` prints `TIME(0)`, although the two compare equal.)
-/// - Intervals: the fractional precision flag is kept for every qualifier, since it records
-///   that no fractional precision was written. Without a SECOND field the stored fractional
-///   precision is 0 and the flag is always kept; with one, the flag is kept only when the
-///   stored value is the default 6.
+///   without one; 6 ([`TypeParams::TIME_MICROSECOND_PRECISION`]) is accepted as well, for a
+///   producer that gives a `TIME` written without a precision microsecond precision instead of
+///   the SQL default 0 (this crate builds no such value). Other precisions, such as 3, are
+///   never a default, so their flag is dropped. Only `Time(0)` prints as a bare `TIME` in DDL;
+///   a flagged `Time(6)` prints `TIME(6)`, so the precision reads back unchanged. (As for every
+///   flagged kind, a flagged `Time(0)` prints `TIME` while an explicit `Time(0)` prints
+///   `TIME(0)`, although the two compare equal.)
+/// - Intervals: the fractional precision flag is kept when the stored fractional precision is
+///   its default: 6 with a SECOND field; without one, [`IntervalType::new`] always stores 0, so
+///   the flag is always kept. This is the one flag kept for a parameter the kind lacks (every
+///   other such flag is dropped, see above), so that a consumer can read "no fractional
+///   precision was written" the same way for every qualifier, without first checking whether
+///   the qualifier has a SECOND field.
 ///
 /// Build one from [`TypeParams::default`] with the `with_*` methods; more flags may be added.
 ///
@@ -857,8 +861,9 @@ impl TypeParams {
     pub const DEFAULT_DECIMAL_SCALE: usize = 0;
     /// Default precision of `TIME` and `TIME WITH TIME ZONE` (the SQL default).
     pub const DEFAULT_TIME_PRECISION: usize = 0;
-    /// Microsecond precision, the other `TIME` and `TIME WITH TIME ZONE` precision that is kept
-    /// as unspecified, for a time type given microsecond precision when none was written (see
+    /// Microsecond precision, the other `TIME` and `TIME WITH TIME ZONE` precision kept as
+    /// unspecified: for a producer that gives a `TIME` written without a precision microsecond
+    /// precision instead of the SQL default 0 (this crate builds no such value; see
     /// [`TypeParams`]).
     pub const TIME_MICROSECOND_PRECISION: usize = 6;
     /// Default precision of `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`.
@@ -1205,9 +1210,11 @@ impl StructType {
     /// [`StructConstraint::FieldList`], so no-id shapes with the same name and type are kept.
     ///
     /// A row's positions are the positions of its declared fields: field `i` of the type
-    /// describes the `i`-th attribute of each row value. A field built with
-    /// [`StructField::new_optional`] is accepted too; it describes an attribute that may be
-    /// absent, and an absent attribute shifts the positions of the later ones.
+    /// describes the `i`-th attribute of each row value. Row fields are normally not optional,
+    /// so a typer builds rows from [`StructField::new`] only. A field built with
+    /// [`StructField::new_optional`] is accepted, but then field `i` describes attribute `i` only
+    /// while every earlier optional attribute is present, since an absent attribute shifts the
+    /// positions of the later ones.
     pub fn new_row<I>(fields: I) -> Self
     where
         I: IntoIterator<Item = StructField>,

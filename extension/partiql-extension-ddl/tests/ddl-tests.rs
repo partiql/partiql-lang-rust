@@ -259,7 +259,8 @@ fn ddl_keeps_parameters_whose_flag_does_not_match_the_payload() {
     let int = bld.new_static_with_params(Static::Int32, all);
     assert!(int.expect_static().unwrap().params().is_default());
     // The exception: an interval keeps the fractional flag for every qualifier, even YEAR,
-    // which has no fractional field.
+    // which has no fractional field, so that "no fractional precision was written" reads the
+    // same way for every qualifier.
     let year = Static::Interval(IntervalType::new(IntervalQualifier::Year, 2, 0));
     let year = bld.new_static_with_params(year, all);
     let params = *year.expect_static().unwrap().params();
