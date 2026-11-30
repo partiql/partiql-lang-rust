@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795124717185,
+  "lastUpdate": 1796081598055,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -53707,6 +53707,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15231,
             "range": "± 147",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cd22e435dc3db6fc855aee49c6dd5d0fc114be49",
+          "message": "feat(partiql-ir): typed plan nodes, visitor, rewriter, printer and validator (#755)\n\n* feat(partiql-types): add SQL datetime, interval, map, row and absent-value shapes\n\nExtends PartiqlShape so that it can describe every type of the PartiQL\ntype system as partiql-lang-kotlin plans it, as groundwork for typed\nplanning. All changes are additive: no existing variant, field or public\nsignature changes, and existing shapes keep their Debug text, equality\nand hashing.\n\npartiql-types:\n- Static gains NumericP(p, s), Blob(n), Clob(n), Date, Time(p),\n  TimeTz(p), Timestamp(p), TimestampTz(p), Interval(IntervalType), Null,\n  Missing, Variant(encoding) and Map(MapType); StaticCategory gains Map.\n  IntervalType carries an IntervalQualifier (the 13 SQL qualifiers) and\n  its leading and fractional precisions; IntervalFamily tells year-month\n  from day-time intervals.\n- StructType::new_row builds a closed, ordered struct whose fields keep\n  their order and duplicate names (as in SELECT a, a), held in the new\n  StructConstraint::FieldList; is_row() recognizes closed, ordered\n  structs. fields() and fields_set() also read FieldList fields.\n- TypeParams records which type parameters were left unspecified\n  (VARCHAR vs VARCHAR(1)); StaticType::params, new_static_with_params.\n  TypeParams is non_exhaustive and built with with_* methods. The flags\n  are ignored by PartialEq and Hash, and Debug prints them only when\n  set, so every existing shape prints as before. as_non_nullable keeps\n  them.\n- Display of StringFixed and StringVarying no longer panics (todo!()).\n\npartiql-extension-ddl:\n- DDL text for CHAR(n), VARCHAR(n) and the new kinds, omitting\n  parameters flagged as unspecified (DECIMAL too); a shape with no DDL\n  form (Graph, NULL, MISSING) is an UnsupportedEncoding error instead of\n  a todo!() panic.\n- Field names with a double quote, backslash or control character,\n  Variant encodings with a single quote, backslash or control character,\n  and duplicate top-level column names are UnsupportedEncoding errors.\n  SQL doubles quotes while the PartiQL lexer uses backslash escapes, so\n  no escaping is unambiguous; a name such as a\" INT,\"b used to produce\n  an extra column.\n\n* fix(partiql-types): follow partiql-lang-kotlin for shape kinds; order-independent set hash\n\nAddresses review of the shape kinds:\n\npartiql-types:\n- Static::Variant holds a VariantType whose encoding does not take\n  part in equality or hashing, as partiql-lang-kotlin's VARIANT compares\n  only its type code.\n- MapType::new and ShapeBuilder::new_map return an error for a DYNAMIC\n  key, as partiql-lang-kotlin's PTypeMap does.\n- new_static_with_params keeps a flag only where the kind has that\n  parameter and its payload holds partiql-lang-kotlin's planner default\n  (CHAR/VARCHAR 1, BLOB/CLOB i32::MAX, DECIMAL/NUMERIC 38,0, TIME 0,\n  TIMESTAMP 6, INTERVAL 2/6), so a flagged shape never hides a\n  specified value.\n- is_row() also requires a FieldList, so set-based structs are not\n  rows; rows display as Row{..}.\n- Null and Missing are always nullable, and are documented as the\n  counterparts of partiql-lang-kotlin's UNKNOWN.\n- Interval Display is SQL-like, e.g. Interval(Day(2) To Second(6)).\n- The hash of an IndexSet no longer depends on insertion order: the\n  sorted element hashes are fed to the caller's hasher. It disagreed\n  with IndexSet equality, so equal unions and structs hashed differently\n  and sets nested in sets compared unequal (pre-existing on main).\n- An INTERVAL's unspecified fractional precision flag is kept for every\n  qualifier, as in partiql-lang-kotlin.\n\npartiql-extension-ddl:\n- Duplicate column names are written as on main again, rows included.\n- Only a quote or backslash is rejected in names and Variant\n  encodings; control characters are written as on main.\n\n* feat(partiql-types): ShapeResultError::DynamicMapKey for a DYNAMIC map key\n\nMapType::new and ShapeBuilder::new_map returned UnexpectedType for a\nDYNAMIC key, whose message reads \"... for static type bool\". They now\nreturn the new DynamicMapKey variant (\"MAP key type must not be\nDYNAMIC\", as partiql-lang-kotlin's PTypeMap). ShapeResultError is\nnon_exhaustive, so the variant is additive.\n\n* feat(partiql-ir): typed plan nodes, visitor, rewriter, printer and validator\n\nFills the partiql-ir stub with a typed plan that sits beside\npartiql-logical's LogicalPlan (which evaluation and the VM keep using).\nNothing produces it yet; a typed planner will.\n\n- Rex (a RexOp and the PartiqlShape it produces) and Rel (a RelOp and\n  its ordered RelType schema), one variant per public Rex*/Rel* class\n  of partiql-lang-kotlin v1.6.1's org.partiql.plan (26 Rex, 18 Rel),\n  plus Plan/Action/Version. Nodes are immutable: private fields,\n  constructors and getters; into_parts/from_parts build changed copies.\n  Variants and enums are non_exhaustive so fields can be added.\n- Catalog objects are referenced as data (QualifiedName, RoutineRef\n  with the resolved signature), so the crate depends only on\n  partiql-types and partiql-value.\n- Visitor and a fold-style Rewriter whose defaults rebuild the plan\n  unchanged; both reach every attached shape in the same order.\n- tree() gives the plan as data (kind, type, attributes, children by\n  role); Plan::dump prints it, with a pluggable shape renderer.\n- validate() rejects what a partiql-lang-kotlin-compatible typer never\n  produces: shapes with a node id, AnyOf, Undefined, non-nullable\n  shapes (also when nested), and an Exclusion whose variable is not a\n  RexVar.\n\nTests: insta snapshots of two hand-built plans (one uses all 44 node\nkinds), rewriter identity round-trip, and validator rejections.\n\n* fix(partiql-ir): address review of the typed plan\n\nvalidate:\n- Also rejects shapes with no partiql-lang-kotlin counterpart (Int,\n  Decimal, DateTime, Graph, optional struct fields, structs that are\n  neither a ROW nor the field-less open STRUCT) and Static kinds added\n  later.\n- Checks the two types PLK derives in the node itself: a RexCast's\n  type is its target, a RexMap's type is MAP<key_type, value_type>\n  with a non-DYNAMIC key; both compared with == plus the\n  unspecified-parameter flags position by position, and skipped when\n  ids are present (reported on their own).\n- PLK's STRUCT is accepted only as StructType::new_any(), so equal\n  plans are structurally equal; a typer normalizes catalog schemas.\n- Rejects an Exclusion without items (PLK Exclusion.kt:15). RelWindow\n  bindings are not checked: PLK takes them as the last names of the\n  window's input schema, possibly fewer than its functions\n  (PlanTransform.kt:280).\n- A ROW must be exactly StructType::new_row(fields); members of an\n  AnyOf are checked too.\n- The Exclusion checks work on the typed node (TreeNode::source), not\n  on printer strings. Violation paths name fields by position and name\n  (fields[1:a]), so repeated names are told apart.\n- Documented: it does not range-check RexVar scopes (that needs the\n  typer's scoping rules).\n\nPrinter: QualifiedName prints every part double-quoted; field names,\nsymbols, keys, binding, dispatch and overload names are quoted unless\nsimple (name_text), also in violation paths; literals print their\nkind and escape strings (value_text, e.g. Integer 1, String \"a\"); a\nstruct that is neither a row nor new_any() prints its constraints. So\nunequal plans print differently.\n\nAPI: the default walks are partiql_ir::visit::walk_* and\npartiql_ir::rewrite::walk_*, replacing the walk module whose names\nshadowed the Rewriter methods; into_parts is public on every node\nhelper, so a rewriter can rebuild them without cloning. Docs note that\nplan equality ignores TypeParams, that plans are not Send/Sync, and\nthat RexTableRef indexes a symbol table outside this crate.\n\nTests: the every-node fixture has one schema field per projection and\ndistinct overload names; the visitor is checked to reach every Rex and\nRel; new validator and printer cases.\n\n* refactor(partiql-types): NULL and MISSING are absent values, not kinds; address review\n\nNULL and MISSING are absent values in every type's domain (PartiQL\nspec), so they are no longer Static kinds: Static::Null and\nStatic::Missing are removed, with their Display and DDL arms and the\nalways-nullable special case. The static type of a NULL or MISSING\nliteral is the existing PartiqlShape::Undefined (no present value), as\npartiql-logical-planner's typer already types them; its rustdoc now\nsays so and that it plays the role of partiql-lang-kotlin's UNKNOWN.\n\nReview follow-ups:\n- VARIANT equality and hashing include the encoding, so a union of\n  ion and json variants keeps both (a documented divergence from\n  partiql-lang-kotlin v1.6.1). Variant has no DDL form until a syntax\n  is agreed; ddl() returns UnsupportedEncoding for it.\n- A MAP key that is, or is a union containing, DYNAMIC is rejected\n  with DynamicMapKey. Collection keys are allowed, as in\n  partiql-lang-kotlin.\n- TIME and TIME WITH TIME ZONE keep the unspecified-precision flag on\n  precision 0 (the planner's TIME) and 6 (PType.time()).\n- The TypeParams defaults are public DEFAULT_* constants; the docs\n  state the TIME and interval exceptions and that the planner, not the\n  constructors, validates precisions and scales.\n- Map/MapType, TypeParams and FieldList/new_row are marked\n  EXPERIMENTAL; MapType links the MAP RFC.\n- indexset_hash combines element hashes commutatively without\n  allocating.\n- DDL errors name the field name or the kind (\"has no DDL form\").\n- Docs for Date, the interval qualifiers and families and the MapType\n  and IntervalType getters; tests for every interval Display, NOT NULL\n  maps and rows, and descriptive test names. The hash-order tests move\n  to shape_kinds.rs.\n\n* feat(partiql-ir): type absent-value literals as Undefined; errors as Dynamic\n\nNULL and MISSING are absent values, not types (partiql-types no longer\nhas Static::Null / Static::Missing). In the typed plan:\n\n- A NULL or MISSING literal is a RexLit whose value is the absent value\n  and whose type is PartiqlShape::Undefined, the bottom type (\"no\n  present value\", partiql-lang-kotlin's UNKNOWN).\n- A failed expression is a RexError typed Dynamic (Rex::error() takes\n  no type), so Undefined always means an absent value.\n  partiql-lang-kotlin types some errors UNKNOWN, and that UNKNOWN can\n  propagate into parents; a typer matching PLK keeps those parent\n  types, and a conformance comparison maps the error nodes.\n\nvalidate accepts Undefined wherever an absent value's type flows: an\nexpression that can only produce absent values, nested in rows,\ncollections and maps, in schemas, in resolved routine signatures (PLK\nresolves upper(NULL) with an UNKNOWN parameter), and nested in a cast\ntarget (PLK coerces NULL to e.g. ARRAY<UNKNOWN> in set operations and\nmap constructors). An absent literal (Datum::is_absent) may also carry a concrete type, as\nPLK types the NULL branches of CASE and COALESCE with their supertype\n(DynamicTyper.kt:107). validate rejects a literal typed Undefined that\nholds a present value, a RexError not typed Dynamic, Undefined as a\ncast target, and Undefined on a constructor, a table reference, a\nnon-scalar subquery or EXISTS/UNIQUE (checked before, not instead of, their other checks). A\ncast's type is still checked against its target either way.\nStatic::Null / Static::Missing are no longer referenced.\n\n#752 also makes a Variant's encoding part of equality, so the Plan\nequality doc no longer says it is ignored, and the cast-check test now\nexpects a variant cast to another encoding to be a mismatch.\n\nTests: acceptance and rejection cases for Undefined, including PLK's\ntyped NULLs, nested-UNKNOWN cast targets, MAP{NULL: 1}, all-NULL\nCASE/COALESCE/NULLIF and scalar subqueries over NULL; shape tests carry their\nshapes on RexVar; the every-node plan has a NULL literal.\n\n* fix(partiql-types): TIME DDL round trip, Undefined map keys; address review round 2\n\n- DDL prints a bare TIME (and TIME WITH TIME ZONE) only for the SQL\n  default precision 0; a flagged TIME(6) is written out, so it reads\n  back as TIME(6), and a flagged and an explicit TIME(6) print the same\n  text in any order.\n- MapType::new and new_map reject a key that is, or is a union\n  containing, Undefined (the type of the NULL and MISSING literals; the\n  MAP RFC disallows NULL and MISSING keys) with the new\n  ShapeResultError::UndefinedMapKey. An Undefined value is allowed.\n- VariantType stores its encoding in ASCII lowercase; Variant and\n  VariantType are marked EXPERIMENTAL.\n- The TypeParams defaults are EXPERIMENTAL associated constants\n  (TypeParams::DEFAULT_CHAR_LENGTH, ...); the factory precision is\n  renamed TIME_MICROSECOND_PRECISION.\n- Docs: PartiqlShape::Undefined cites the data model (absent values\n  NULL and MISSING; nullable excludes NULL only, a field's optional flag\n  covers MISSING), and its legacy meanings in the old typer. union_of\n  says that treating Undefined as the identity belongs to the typed\n  planner's lattice; its behaviour is unchanged. TypeParams and\n  new_static_with_params describe the defaults in one framing.\n- DDL errors for kinds without a DDL form print the kind with Debug.\n- CHANGELOG: the NULL/MISSING note joins the Static kinds entry; the\n  constants have an entry of their own. Test cleanups.\n\n* fix(partiql-ir): follow MapType::new for map keys\n\n#752 now makes MapType::new / ShapeBuilder::new_map refuse a key that\nis or contains Undefined (UndefinedMapKey; the MAP type RFC disallows\nNULL and MISSING keys), as it already refused DYNAMIC keys.\n\nvalidate takes the key rules from new_map itself: a RexMap whose\nkey_type new_map refuses reports DynamicMapKey or the new\nUndefinedMapKey at key_type (a key that is DYNAMIC or Undefined, or a\nunion with such a member); otherwise its type must equal the declared\nmap.\nThis departs from partiql-lang-kotlin, which types MAP{NULL: 1} as\nMAP<UNKNOWN, INT>; a typer reports such a map as an error instead.\nUndefined stays allowed as a map value type. The CHANGELOG entry\nstates the deviation; the crate doc names the from_parts constructors.\n\nTests: the PLK-legal-Undefined case uses a NULL map value instead of a\nNULL key; new test for an Undefined key.\n\n* fix(partiql-ir): address review of the typed plan (escaping, depth, absent literals)\n\nPrinter:\n- Names (field names, symbols, keys, WITH and window names, qualified\n  name parts, overload and dispatch names) that are not plain\n  identifiers print as escaped string literals (Rust escaping), so a\n  newline or other control character cannot forge a dump line or a\n  violation path. Variant encodings are escaped the same way.\n  QualifiedName's own Display keeps SQL delimited-identifier quoting.\n- Plan::dump prints a one-line notice instead of a plan nested deeper\n  than MAX_DEPTH; Plan::dump_with_max_depth follows a raised limit.\n- Literals print through the dump's own printer (List/Bag/Tuple and\n  graph element values element by element, graph labels sorted, every\n  directed and undirected connection listed, unknown labels marked\n  instead of panicking, all escaped), not Value's Debug, so the printer's recursion is the one validate bounds; a\n  variant literal prints only its type, since its content cannot be\n  bounded here.\n- The tree view, dump format and text helpers are documented as\n  EXPERIMENTAL, and the dump as order-preserving, not canonical: data\n  whose equality ignores order prints in insertion order, so == plans\n  can dump differently; compare plans with ==.\n\nvalidate:\n- Rejects a plan nested deeper than MAX_DEPTH (128 levels, counting\n  Rex/Rel nodes, nested container shapes, nested literal values\n  including graph element values, and EXCLUDE path steps) with\n  TooDeep before any recursive check, using a walk that stops\n  descending past the limit, so validating (and then printing) cannot\n  overflow the stack. Graph values are reference-counted and may be\n  shared: the walk measures each distinct graph's height once\n  (memoised) and checks it at every occurrence, and the dump prints it\n  in full once and as `Graph #n` afterwards, so neither becomes\n  exponential and no occurrence escapes the bound. validate_with_max_depth raises the limit for\n  callers with more stack (measured: the printer's recursion reaches\n  about 190 nested calls on a 2 MiB thread in a debug build, about\n  1500 in a release build).\n- Documents that an absent literal with a concrete type is accepted\n  anywhere: partiql-lang-kotlin produces them not only in CASE/COALESCE\n  rewrites (DynamicTyper.kt:107) but also after folding a constant CASE\n  (PlanTyper.kt:1296) and as the INT length NULL of x IS VARCHAR\n  (RexConverter.kt:1392), so a positional rule would reject its plans.\n\nTests: escaped names and paths, variant encodings, order-preserving\ndump, depth limit (at, over, raised; a 200000-deep plan, a 100000-deep\ntype, literal, graph element value and EXCLUDE path on a 1 MiB\nstack), and PLK's typed\nabsent literals.\n\n* docs(partiql-ir): describe the typed plan on its own terms\n\nRewrites the crate's comments, rustdoc, test comments and the CHANGELOG\nentry so they describe the plan's nodes and validation rules directly,\nwithout citing another implementation's source files or classes.\nRenames a crate-private struct-kind helper and a few test-only names\nto match. No behaviour, public API or output change.\n\n* refactor(partiql-ir): rename the out-of-type-set violation to NoCanonicalForm\n\nRenames the validator's violation for a shape outside the typed\nplanner's type set to ViolationKind::NoCanonicalForm and rewords its\nmessage to \"shape has no canonical form in the typed plan\". The crate\nis unreleased, so no user is affected; behaviour is otherwise\nunchanged.\n\n* fix(partiql-ir): build validate's shape paths only for violations\n\ncheck_shape formatted a new path string for every nested shape, so each\nlevel copied its parent's whole path (escaped field names included)\nwhether or not anything was wrong. A valid plan with one long field\nname over a wide row took 24 s to validate in a debug build.\n\ncheck_shape now extends one path buffer for each nested shape and\ntruncates it afterwards, so a path string is copied only when a\nviolation is pushed (same test: about 1 s). The shapes nested in a\nshape are now listed by one helper, nested_shapes, which the depth\npre-check and the id check use too. Violations and their order are\nunchanged.\n\nTest: shape_paths_are_not_built_for_valid_shapes (fails before, passes\nafter).\n\n* docs(partiql-ir): address review nits; print blob and datetime literals by kind\n\n- The dump prints a blob literal as `Blob x'..'` and a datetime literal\n  as `DateTime \"<text>\"` instead of the generic fallback, so both show\n  their kind; the fallback remains for kinds added to Value later.\n- The literal printer test is a table: integers, reals, decimals,\n  strings, blobs, datetimes, tuple keys with escapes, NULL and MISSING.\n- Messages spell the type DYNAMIC consistently; the Undefined\n  violation's doc lists the non-scalar subquery case.\n- Docs no longer refer to a planner listener or symbol table that do\n  not exist yet; the window types carry an EXPERIMENTAL lead line; the\n  Var, Join and Correlate docs say what scope and offset mean and which\n  scoping rules are still to be fixed with the typed planner.\n- The CHANGELOG entry is a short line with known-limit sub-bullets,\n  including that == panics on plans holding graph literals.\n\n* refactor(partiql-ir): make nested_shapes lazy; follow up on review\n\n- nested_shapes returns a lazy iterator again, so the depth pre-check\n  and the id check stop at the first hit without collecting children.\n- Violation::path documents the .any_of[<i>] segment.\n- value_text documents the decimal, blob, datetime and tuple forms.\n- The window doc no longer says \"Experimental\" twice.\n- The path-building timing test allows 12 s (was 5 s) so slow CI\n  runners do not fail it; the unfixed code took about 24 s.",
+          "timestamp": "2026-11-30T15:18:53-08:00",
+          "tree_id": "96304d497d9e94b7926351c7ab49f5c395520640",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/cd22e435dc3db6fc855aee49c6dd5d0fc114be49"
+        },
+        "date": 1796081596070,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 552782,
+            "range": "± 4388",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 858424,
+            "range": "± 7183",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 824855,
+            "range": "± 7164",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 854273,
+            "range": "± 6220",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 826817,
+            "range": "± 6133",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 855888,
+            "range": "± 6738",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 832140,
+            "range": "± 7336",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 862910,
+            "range": "± 7672",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 829533,
+            "range": "± 5572",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 857140,
+            "range": "± 7083",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1082074,
+            "range": "± 11683",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1402778,
+            "range": "± 14494",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1951555,
+            "range": "± 15450",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1239327,
+            "range": "± 8766",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1576206,
+            "range": "± 12104",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2119715,
+            "range": "± 16734",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3396,
+            "range": "± 38",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 32316,
+            "range": "± 514",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 64209,
+            "range": "± 772",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1161,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16087,
+            "range": "± 208",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 32593,
+            "range": "± 323",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 53250,
+            "range": "± 498",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 833404,
+            "range": "± 8220",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1674662,
+            "range": "± 12347",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13436186,
+            "range": "± 97835",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 83076299,
+            "range": "± 589566",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 163373781,
+            "range": "± 1012940",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 492188890,
+            "range": "± 8977340",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 417191201,
+            "range": "± 1428715",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8327,
+            "range": "± 77",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2542,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 271,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 24,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 511,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1738,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4844,
+            "range": "± 45",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12485,
+            "range": "± 100",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 17881,
+            "range": "± 154",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15553,
+            "range": "± 148",
             "unit": "ns/iter"
           }
         ]
