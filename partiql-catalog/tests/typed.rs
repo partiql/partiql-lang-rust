@@ -1663,3 +1663,28 @@ fn fixed_overloads_check_arity() {
     assert!(AggOverload::instance(&agg, &[]).is_none());
     assert!(AggOverload::instance(&agg, &[PartiqlShape::Dynamic]).is_some());
 }
+
+/// An overload's specific name defaults to the routine's name and can be set per overload.
+#[test]
+fn overload_specific_names() {
+    let mut bld = PartiqlNoIdShapeBuilder::default();
+    let (int, string) = (type_int!(bld), type_string!(bld));
+    let by_int = FixedFnOverload::new(RoutineSignature::with_types(
+        "f",
+        [int.clone()],
+        int.clone(),
+    ));
+    assert_eq!(FnOverload::specific(&by_int), "f");
+    let by_int = by_int.with_specific("f_int");
+    let by_string =
+        FixedFnOverload::new(RoutineSignature::with_types("f", [string.clone()], string))
+            .with_specific("f_string");
+    assert_eq!(FnOverload::specific(&by_int), "f_int");
+    assert_eq!(FnOverload::specific(&by_string), "f_string");
+    let agg = FixedAggOverload::new(RoutineSignature::with_types("sum", [int.clone()], int))
+        .with_specific("sum_int");
+    assert_eq!(AggOverload::specific(&agg), "sum_int");
+    // A trait object uses the overload's own specific name.
+    let dyn_f: Arc<dyn FnOverload> = Arc::new(by_int);
+    assert_eq!(dyn_f.specific(), "f_int");
+}

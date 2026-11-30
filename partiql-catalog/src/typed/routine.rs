@@ -188,6 +188,15 @@ pub trait FnOverload: Debug + Send + Sync {
     /// The signature the overload is declared with.
     fn signature(&self) -> &RoutineOverloadSignature;
 
+    /// The overload's specific name: the catalog's unique name for this overload, as SQL gives
+    /// every SQL-invoked routine one. A plan refers to the chosen overload by it. The default is
+    /// the routine's name, which is unique only for a routine with one overload; a catalog with
+    /// several overloads of one name must give each its own (see
+    /// [`FixedFnOverload::with_specific`]).
+    fn specific(&self) -> &str {
+        self.signature().name()
+    }
+
     /// The concrete instance for arguments of types `args`, or `None` if there is none. An
     /// argument with no present value, such as a NULL or MISSING literal, has the type
     /// [`PartiqlShape::Undefined`].
@@ -200,6 +209,15 @@ pub trait FnOverload: Debug + Send + Sync {
 pub trait AggOverload: Debug + Send + Sync {
     /// The signature the overload is declared with.
     fn signature(&self) -> &RoutineOverloadSignature;
+
+    /// The overload's specific name: the catalog's unique name for this overload, as SQL gives
+    /// every SQL-invoked routine one. A plan refers to the chosen overload by it. The default is
+    /// the routine's name, which is unique only for a routine with one overload; a catalog with
+    /// several overloads of one name must give each its own (see
+    /// [`FixedFnOverload::with_specific`]).
+    fn specific(&self) -> &str {
+        self.signature().name()
+    }
 
     /// The concrete instance for arguments of types `args`, or `None` if there is none. An
     /// argument with no present value, such as a NULL or MISSING literal, has the type
@@ -217,21 +235,37 @@ pub trait AggOverload: Debug + Send + Sync {
 pub struct FixedFnOverload {
     signature: RoutineOverloadSignature,
     instance: RoutineSignature,
+    specific: Option<String>,
 }
 
 impl FixedFnOverload {
+    /// The overload with one instance; its specific name is the routine's name.
     #[must_use]
     pub fn new(instance: RoutineSignature) -> Self {
         FixedFnOverload {
             signature: instance.overload_signature(),
             instance,
+            specific: None,
         }
+    }
+
+    /// This overload with the specific name `specific`.
+    #[must_use]
+    pub fn with_specific(mut self, specific: impl Into<String>) -> Self {
+        self.specific = Some(specific.into());
+        self
     }
 }
 
 impl FnOverload for FixedFnOverload {
     fn signature(&self) -> &RoutineOverloadSignature {
         &self.signature
+    }
+
+    fn specific(&self) -> &str {
+        self.specific
+            .as_deref()
+            .unwrap_or_else(|| self.signature.name())
     }
 
     /// The one instance, if `args` has the overload's arity.
@@ -250,21 +284,37 @@ impl FnOverload for FixedFnOverload {
 pub struct FixedAggOverload {
     signature: RoutineOverloadSignature,
     instance: RoutineSignature,
+    specific: Option<String>,
 }
 
 impl FixedAggOverload {
+    /// The overload with one instance; its specific name is the routine's name.
     #[must_use]
     pub fn new(instance: RoutineSignature) -> Self {
         FixedAggOverload {
             signature: instance.overload_signature(),
             instance,
+            specific: None,
         }
+    }
+
+    /// This overload with the specific name `specific`.
+    #[must_use]
+    pub fn with_specific(mut self, specific: impl Into<String>) -> Self {
+        self.specific = Some(specific.into());
+        self
     }
 }
 
 impl AggOverload for FixedAggOverload {
     fn signature(&self) -> &RoutineOverloadSignature {
         &self.signature
+    }
+
+    fn specific(&self) -> &str {
+        self.specific
+            .as_deref()
+            .unwrap_or_else(|| self.signature.name())
     }
 
     /// The one instance, if `args` has the overload's arity.
