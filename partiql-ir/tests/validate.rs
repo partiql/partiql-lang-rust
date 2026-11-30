@@ -1029,3 +1029,24 @@ fn shared_graph_is_checked_at_every_occurrence() {
         ViolationKind::TooDeep { .. }
     ));
 }
+
+/// Paths are built only for violations: a valid plan with a long field name over a wide row
+/// validates quickly (each nested shape used to copy its parent's whole path, escaped name
+/// included).
+#[test]
+fn shape_paths_are_not_built_for_valid_shapes() {
+    let inner: Vec<(String, PartiqlShape)> =
+        (0..200_000).map(|i| (format!("c{i}"), int())).collect();
+    let inner: Vec<(&str, PartiqlShape)> =
+        inner.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+    let long = "n".repeat(1 << 20);
+    let ty = row(&[(long.as_str(), row(&inner))]);
+    let plan = Plan::query(Rex::var(ty, 0, 0));
+    let start = std::time::Instant::now();
+    assert_eq!(validate(&plan), Ok(()));
+    let took = start.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "validate took {took:?}"
+    );
+}

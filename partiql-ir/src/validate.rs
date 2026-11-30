@@ -53,8 +53,7 @@
 //! offset are in range, and that a `Rel`'s schema matches its operator.
 
 use crate::plan::Plan;
-use crate::print::{is_canonical_struct, name_text};
-use crate::print::{tree, Attr, NodeType, Source, TreeNode};
+use crate::print::{is_canonical_struct, name_text, tree, Attr, NodeType, Source, TreeNode};
 use crate::rel::{Rel, RelOp};
 use crate::rex::{Rex, RexOp};
 use crate::visit::{walk_rel, walk_rex, Visitor};
@@ -62,7 +61,7 @@ use partiql_types::{PartiqlNoIdShapeBuilder, PartiqlShape, ShapeResultError, Sta
 use partiql_value::datum::Datum;
 use partiql_value::{Graph, Value};
 use std::collections::HashMap;
-use std::fmt::{Display, Formatter};
+use std::fmt::{Display, Formatter, Write};
 
 /// One broken invariant, at a path from the plan root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,20 +260,48 @@ impl Visitor for Depth {
 /// Whether `shape` nests containers (rows, collections, maps, unions) deeper than `budget`
 /// levels; a leaf shape costs nothing. Recurses at most `budget + 1` deep.
 fn shape_deeper_than(shape: &PartiqlShape, budget: usize) -> bool {
-    // `Some(b)`: the children get budget `b`; `None`: no budget left for any child.
-    let child = budget.checked_sub(1);
-    let deeper = |t: &PartiqlShape| child.is_none_or(|b| shape_deeper_than(t, b));
-    match shape {
-        PartiqlShape::AnyOf(a) => a.types().any(deeper),
-        PartiqlShape::Static(st) => match st.ty() {
-            Static::Struct(s) => s.fields().any(|f| deeper(f.ty())),
-            Static::Bag(b) => deeper(b.element_type()),
-            Static::Array(a) => deeper(a.element_type()),
-            Static::Map(m) => deeper(m.key_type()) || deeper(m.value_type()),
-            _ => false,
-        },
-        _ => false,
+    let mut children = nested_shapes(shape).peekable();
+    match budget.checked_sub(1) {
+        // No budget left: too deep if there is any child.
+        None => children.peek().is_some(),
+        Some(b) => children.any(|(_, t)| shape_deeper_than(t, b)),
     }
+}
+
+/// Where a shape nested in another sits, for violation paths.
+#[derive(Clone, Copy)]
+enum Nested<'a> {
+    AnyOf(usize),
+    Field(usize, &'a str),
+    Element,
+    Key,
+    Value,
+}
+
+/// The shapes nested directly in `shape` (union members, struct fields, collection elements, map
+/// keys and values), in order; empty for scalars and for kinds this crate does not know (which
+/// `check_shape` reports as unsupported).
+fn nested_shapes(shape: &PartiqlShape) -> impl Iterator<Item = (Nested<'_>, &PartiqlShape)> {
+    let v: Vec<(Nested<'_>, &PartiqlShape)> = match shape {
+        PartiqlShape::AnyOf(a) => a
+            .types()
+            .enumerate()
+            .map(|(i, t)| (Nested::AnyOf(i), t))
+            .collect(),
+        PartiqlShape::Static(st) => match st.ty() {
+            Static::Struct(s) => s
+                .fields()
+                .enumerate()
+                .map(|(i, f)| (Nested::Field(i, f.name()), f.ty()))
+                .collect(),
+            Static::Bag(b) => vec![(Nested::Element, b.element_type())],
+            Static::Array(a) => vec![(Nested::Element, a.element_type())],
+            Static::Map(m) => vec![(Nested::Key, m.key_type()), (Nested::Value, m.value_type())],
+            _ => vec![],
+        },
+        _ => vec![],
+    };
+    v.into_iter()
 }
 
 /// The nesting height of literal `value` (collections, tuples and graph element values; a
@@ -371,18 +398,18 @@ fn push(out: &mut Vec<Violation>, path: String, kind: ViolationKind) {
 
 fn check_node(node: &TreeNode<'_>, path: &str, out: &mut Vec<Violation>) {
     match node.ty {
-        Some(NodeType::Rex(t)) => check_shape(t, &join(path, "type"), out),
+        Some(NodeType::Rex(t)) => check_shape(t, &mut join(path, "type"), out),
         Some(NodeType::Rel(t)) => {
             for (i, f) in t.fields().iter().enumerate() {
-                let p = join(path, &format!("type.fields[{i}:{}]", name_text(f.name())));
-                check_shape(f.ty(), &p, out);
+                let mut p = join(path, &format!("type.fields[{i}:{}]", name_text(f.name())));
+                check_shape(f.ty(), &mut p, out);
             }
         }
         None => {}
     }
     for (name, attr) in &node.attrs {
         if let Attr::Shape(s) = attr {
-            check_shape(s, &join(path, name), out);
+            check_shape(s, &mut join(path, name), out);
         }
     }
     // Constructors, table references, non-scalar subqueries and EXISTS/UNIQUE always produce a
@@ -502,40 +529,26 @@ fn same_params(a: &PartiqlShape, b: &PartiqlShape) -> bool {
 
 /// Whether `shape` or a shape nested in it has a node id.
 fn has_id(shape: &PartiqlShape) -> bool {
-    let st = match shape {
-        PartiqlShape::Static(st) => st,
-        PartiqlShape::AnyOf(a) => return a.types().any(has_id),
-        _ => return false,
-    };
-    st.ty_id().0 != 0
-        || match st.ty() {
-            Static::Struct(s) => s.fields().any(|f| has_id(f.ty())),
-            Static::Bag(b) => has_id(b.element_type()),
-            Static::Array(a) => has_id(a.element_type()),
-            Static::Map(m) => has_id(m.key_type()) || has_id(m.value_type()),
-            _ => false,
-        }
+    let own = matches!(shape, PartiqlShape::Static(st) if st.ty_id().0 != 0);
+    own || nested_shapes(shape).any(|(_, t)| has_id(t))
 }
 
-fn check_shape(shape: &PartiqlShape, path: &str, out: &mut Vec<Violation>) {
-    let here = |out: &mut Vec<Violation>, kind| push(out, path.to_string(), kind);
+/// Checks `shape` and every shape nested in it. `path` is the shape's place; it is extended for
+/// each nested shape and restored afterwards, so a path string is built only for a violation.
+fn check_shape(shape: &PartiqlShape, path: &mut String, out: &mut Vec<Violation>) {
+    let here = |out: &mut Vec<Violation>, path: &str, kind| push(out, path.to_string(), kind);
     match shape {
         PartiqlShape::Dynamic => {}
-        PartiqlShape::AnyOf(a) => {
-            here(out, ViolationKind::AnyOf);
-            for (i, t) in a.types().enumerate() {
-                check_shape(t, &format!("{path}.any_of[{i}]"), out);
-            }
-        }
+        PartiqlShape::AnyOf(_) => here(out, path, ViolationKind::AnyOf),
         // The bottom type; where it may not appear is checked per node (see the module docs).
         PartiqlShape::Undefined => {}
         PartiqlShape::Static(st) => {
             let id = st.ty_id().0;
             if id != 0 {
-                here(out, ViolationKind::ShapeWithId { id });
+                here(out, path, ViolationKind::ShapeWithId { id });
             }
             if st.is_not_nullable() {
-                here(out, ViolationKind::NotNullable);
+                here(out, path, ViolationKind::NotNullable);
             }
             match st.ty() {
                 Static::Int8
@@ -558,35 +571,50 @@ fn check_shape(shape: &PartiqlShape, path: &str, out: &mut Vec<Violation>) {
                 | Static::Timestamp(_)
                 | Static::TimestampTz(_)
                 | Static::Interval(_)
-                | Static::Variant(_) => {}
+                | Static::Variant(_)
+                | Static::Bag(_)
+                | Static::Array(_)
+                | Static::Map(_) => {}
                 Static::Int | Static::Decimal | Static::DateTime | Static::Graph() => {
-                    here(out, ViolationKind::NoCanonicalForm)
+                    here(out, path, ViolationKind::NoCanonicalForm)
                 }
                 Static::Struct(s) => {
                     // `STRUCT` is the one canonical open struct, `StructType::new_any()`.
-                    let canonical_struct = is_canonical_struct(s);
-                    if !canonical_struct {
-                        here(out, ViolationKind::NoCanonicalForm);
+                    if !is_canonical_struct(s) {
+                        here(out, path, ViolationKind::NoCanonicalForm);
                     }
-                    for (i, f) in s.fields().enumerate() {
-                        let p = format!("{path}.fields[{i}:{}]", name_text(f.name()));
-                        if f.is_optional() {
-                            push(out, p.clone(), ViolationKind::NoCanonicalForm);
-                        }
-                        check_shape(f.ty(), &p, out);
-                    }
-                }
-                Static::Bag(b) => check_shape(b.element_type(), &format!("{path}.element"), out),
-                Static::Array(a) => check_shape(a.element_type(), &format!("{path}.element"), out),
-                Static::Map(m) => {
-                    check_shape(m.key_type(), &format!("{path}.key"), out);
-                    check_shape(m.value_type(), &format!("{path}.value"), out);
                 }
                 // `Static` is non-exhaustive: a kind added later may nest shapes this check
                 // cannot see, and is not in the typed planner's type set.
-                _ => here(out, ViolationKind::UnsupportedShape),
+                _ => here(out, path, ViolationKind::UnsupportedShape),
             }
         }
-        _ => here(out, ViolationKind::UnsupportedShape),
+        _ => here(out, path, ViolationKind::UnsupportedShape),
+    }
+    let optional: Vec<bool> = match shape {
+        PartiqlShape::Static(st) => match st.ty() {
+            Static::Struct(s) => s.fields().map(|f| f.is_optional()).collect(),
+            _ => vec![],
+        },
+        _ => vec![],
+    };
+    for (nested, t) in nested_shapes(shape) {
+        let len = path.len();
+        match nested {
+            Nested::AnyOf(i) => {
+                let _ = write!(path, ".any_of[{i}]");
+            }
+            Nested::Field(i, name) => {
+                let _ = write!(path, ".fields[{i}:{}]", name_text(name));
+                if optional[i] {
+                    push(out, path.clone(), ViolationKind::NoCanonicalForm);
+                }
+            }
+            Nested::Element => path.push_str(".element"),
+            Nested::Key => path.push_str(".key"),
+            Nested::Value => path.push_str(".value"),
+        }
+        check_shape(t, path, out);
+        path.truncate(len);
     }
 }
