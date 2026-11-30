@@ -12,14 +12,14 @@ use std::sync::Arc;
 #[non_exhaustive]
 pub enum ResolveError {
     /// The session's current catalog is not one of its catalogs: the condition that
-    /// [`super::SessionError::UnknownCurrentCatalog`] reports at build time. A session built with
+    /// [`super::SessionError::UnknownCurrentCatalog`], of the same name, reports at build time. A session built with
     /// [`super::SessionBuilder::build`] always has its current catalog, so this does not occur
     /// for one.
     #[error(
         "Current catalog does not exist: {}",
         super::catalog::quote_name(.0)
     )]
-    MissingCurrentCatalog(String),
+    UnknownCurrentCatalog(String),
     /// A catalog-qualified identifier's first part matches several catalogs ignoring case.
     #[error(transparent)]
     CatalogNameAmbiguous(#[from] CatalogNameAmbiguous),
@@ -90,7 +90,7 @@ pub fn resolve_table(
     let current = session
         .catalogs()
         .get_catalog(session.catalog(), false)?
-        .ok_or_else(|| ResolveError::MissingCurrentCatalog(session.catalog().to_string()))?;
+        .ok_or_else(|| ResolveError::UnknownCurrentCatalog(session.catalog().to_string()))?;
 
     // 1. The current catalog and namespace; a catalog without namespaces gets the identifier
     // as written. A match that is only the prepended namespace names no table the query wrote.

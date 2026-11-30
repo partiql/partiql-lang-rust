@@ -669,7 +669,7 @@ fn session_defaults() {
 fn session_requires_a_catalog() {
     assert_eq!(
         Session::builder().catalogs(example()).build().unwrap_err(),
-        SessionError::MissingCatalog
+        SessionError::CurrentCatalogNotSet
     );
 }
 
@@ -1077,9 +1077,12 @@ fn catalog_named_like_the_system_catalog_is_a_build_error() {
         .unwrap_err();
     assert_eq!(
         err,
-        SessionError::DuplicateCatalogName(SYSTEM_CATALOG_NAME.into())
+        SessionError::ReservedCatalogName(SYSTEM_CATALOG_NAME.into())
     );
-    assert_eq!(err.to_string(), "Catalog names must be unique: \"$system\"");
+    assert_eq!(
+        err.to_string(),
+        "Catalog name \"$system\" is reserved for the system catalog"
+    );
     // Likewise for a custom system catalog.
     let err = Session::builder()
         .catalog("main")
@@ -1090,7 +1093,7 @@ fn catalog_named_like_the_system_catalog_is_a_build_error() {
         .system(TestCatalog::shared("builtins", &[]))
         .build()
         .unwrap_err();
-    assert_eq!(err, SessionError::DuplicateCatalogName("builtins".into()));
+    assert_eq!(err, SessionError::ReservedCatalogName("builtins".into()));
 }
 
 fn adapter_over(names: &[&str]) -> Arc<dyn TypedCatalog> {
@@ -1575,7 +1578,7 @@ fn exact_system_name_wins_over_a_case_only_clash() {
         .unwrap_err();
     assert_eq!(
         err,
-        SessionError::DuplicateCatalogName(SYSTEM_CATALOG_NAME.into())
+        SessionError::ReservedCatalogName(SYSTEM_CATALOG_NAME.into())
     );
 }
 

@@ -15,12 +15,17 @@ use std::sync::Arc;
 pub enum SessionError {
     /// The current catalog was not set (see [`SessionBuilder::catalog`]). Compare
     /// [`SessionError::UnknownCurrentCatalog`]: set, but not one of the catalogs.
-    #[error("Session catalog must be set")]
-    MissingCatalog,
-    /// Two added catalogs have this name, or an added catalog has the system catalog's name
-    /// (which is reserved: a single added catalog named exactly like it reports this too).
+    #[error("Current catalog must be set")]
+    CurrentCatalogNotSet,
+    /// Two added catalogs have this name.
     #[error("Catalog names must be unique: {}", super::catalog::quote_name(.0))]
     DuplicateCatalogName(String),
+    /// An added catalog has the system catalog's name, which is reserved for it.
+    #[error(
+        "Catalog name {} is reserved for the system catalog",
+        super::catalog::quote_name(.0)
+    )]
+    ReservedCatalogName(String),
     /// An added catalog's name matches the system catalog's (the second string) ignoring case,
     /// which would make a regular qualifier such as `$system.t` ambiguous.
     #[error(
@@ -122,7 +127,7 @@ impl Session {
 /// [`SessionBuilder::build`] checks that the current catalog is set and is one of the catalogs
 /// (the system catalog counts), and that all the catalogs' names are unique. Added catalogs are
 /// compared exactly, so `archive` and `ARCHIVE` may coexist; the system catalog's own name is
-/// [`SessionError::DuplicateCatalogName`], and a name that matches it only ignoring case (such as
+/// [`SessionError::ReservedCatalogName`], and a name that matches it only ignoring case (such as
 /// `$SYSTEM`) is [`SessionError::SystemCatalogNameClash`], because a regular `$system.t` would
 /// match both.
 ///
@@ -203,8 +208,8 @@ impl SessionBuilder {
 
     /// The session. Errors, in the order they are checked:
     /// [`SessionError::DuplicateCatalogName`] for two added catalogs with one name,
-    /// [`SessionError::MissingCatalog`], [`SessionError::DuplicateCatalogName`] for an added
-    /// catalog with the system catalog's name, [`SessionError::SystemCatalogNameClash`], and
+    /// [`SessionError::CurrentCatalogNotSet`], [`SessionError::ReservedCatalogName`] for an
+    /// added catalog with the system catalog's name, [`SessionError::SystemCatalogNameClash`], and
     /// [`SessionError::UnknownCurrentCatalog`].
     pub fn build(self) -> Result<Session, SessionError> {
         let mut catalogs = Catalogs::default();
@@ -218,12 +223,12 @@ impl SessionBuilder {
             names.push(catalog.name());
             catalogs.add(catalog.clone());
         }
-        let catalog = self.catalog.ok_or(SessionError::MissingCatalog)?;
-        // The system catalog's own name is a duplicate; checked first, so it wins over a
+        let catalog = self.catalog.ok_or(SessionError::CurrentCatalogNotSet)?;
+        // The system catalog's own name is reserved; checked first, so it wins over a
         // case-only clash.
         let system = self.system.name();
         if names.contains(&system) {
-            return Err(SessionError::DuplicateCatalogName(system.to_string()));
+            return Err(SessionError::ReservedCatalogName(system.to_string()));
         }
         // A name matching the system catalog's only ignoring case would make a regular
         // qualifier such as `$system.t` ambiguous.
