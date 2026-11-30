@@ -9,4 +9,6 @@ pub mod catalog;
 pub mod extension;
 pub mod scalar_fn;
 pub mod table_fn;
+// EXPERIMENTAL: the typed planning API, behind the `experimental` feature.
+#[cfg(feature = "experimental")]
 pub mod typed;

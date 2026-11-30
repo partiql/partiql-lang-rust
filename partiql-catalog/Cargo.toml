@@ -33,3 +33,16 @@ unicase = "2.7"
 rustc-hash = "2"
 delegate = "0.13"
 dyn-clone = "1"
+
+[features]
+default = []
+# EXPERIMENTAL: the `typed` module (typed planning API); may change until the typed-plan RFC
+# settles.
+experimental = []
+
+[[test]]
+name = "typed"
+required-features = ["experimental"]
+
+[package.metadata.docs.rs]
+all-features = true
