@@ -98,7 +98,7 @@ pub enum ViolationKind {
     /// An `AnyOf` union.
     AnyOf,
     /// `Undefined` where no absent value can be: a cast target, a literal with a present value,
-    /// or a constructor, table reference or `EXISTS`/`UNIQUE`.
+    /// or a constructor, table reference, non-scalar subquery or `EXISTS`/`UNIQUE`.
     Undefined,
     /// The plan nests deeper than the limit ([`MAX_DEPTH`] by default), counting `Rex`/`Rel`
     /// nodes, nested shapes, nested literal values and EXCLUDE path steps; nothing else was
@@ -138,7 +138,7 @@ impl Display for ViolationKind {
                 f,
                 "plan nests deeper than {max} levels (nodes, nested types, nested literal values and EXCLUDE path steps)"
             ),
-            ViolationKind::ErrorNotDynamic => write!(f, "error node is not typed Dynamic"),
+            ViolationKind::ErrorNotDynamic => write!(f, "error node is not typed DYNAMIC"),
             ViolationKind::NotNullable => write!(f, "non-nullable shape"),
             ViolationKind::NoCanonicalForm => {
                 write!(f, "shape has no canonical form in the typed plan")

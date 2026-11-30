@@ -671,8 +671,19 @@ fn write_value(out: &mut String, v: &Value, seen: &mut SeenGraphs) {
         Value::Variant(x) => {
             let _ = write!(out, "Variant {:?}", x.type_tag().name());
         }
-        // Scalars with no nesting (datetime, blob, and kinds added later): their Debug text,
-        // escaped.
+        Value::Blob(b) => {
+            out.push_str("Blob x'");
+            for byte in b.iter() {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out.push('\'');
+        }
+        // partiql-value gives datetimes only a `Debug` text (e.g. `TIME '1:02:03.0'`), so the
+        // dump follows it, escaped.
+        Value::DateTime(d) => {
+            let _ = write!(out, "DateTime {:?}", format!("{d:?}"));
+        }
+        // `Value` is non-exhaustive: a kind added later prints its `Debug` text, escaped.
         other => {
             let _ = write!(out, "Value {:?}", format!("{other:?}"));
         }

@@ -58,7 +58,8 @@ pub enum RexOp {
         functions: Vec<RoutineRef>,
         args: Vec<Rex>,
     },
-    /// An expression that failed to plan; the problem is reported to the planner's listener.
+    /// An expression that failed to plan; the problem is reported by the typed planner
+    /// (planned, not yet in this repository), not carried in the node.
     #[non_exhaustive]
     Error {},
     /// A literal, typed by its [`Rex`]'s shape.
@@ -127,11 +128,17 @@ pub enum RexOp {
     /// A catalog table, by name; its shape is the [`Rex`]'s.
     #[non_exhaustive]
     Table { table: QualifiedName },
-    /// A table by catalog and table id, indexes into a symbol table that the planner returns
-    /// beside the plan (not part of this crate).
+    /// A table by catalog and table id: indexes into a symbol table kept beside the plan by its
+    /// producer (the typed planner, planned, not yet in this repository; not part of this
+    /// crate).
     #[non_exhaustive]
     TableRef { catalog_id: u32, table_id: u32 },
-    /// A variable: field `offset` of the scope `scope` levels out (0 = innermost).
+    /// A variable: field `offset` of the scope `scope` levels out (0 = innermost). A scope is the
+    /// schema of a relational input: `offset` indexes the fields of that input's [`crate::RelType`]
+    /// ([`crate::RelType::fields`]). Which operators open a scope, and whether a `Join`'s right
+    /// side sees its left's fields, are fixed together with the typed planner (planned, not yet
+    /// in this repository); until then [`crate::validate`] does not check `scope` or `offset`.
+    /// A [`crate::RelOp::Correlate`]'s right side does see its left.
     #[non_exhaustive]
     Var { scope: u32, offset: u32 },
 }

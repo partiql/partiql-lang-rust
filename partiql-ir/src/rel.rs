@@ -118,6 +118,9 @@ pub enum RelOp {
     /// Iterates a collection, binding each element (`FROM x AS v` over a non-table value).
     #[non_exhaustive]
     Iterate { rex: Rex },
+    /// A join of `left` and `right` on `condition`. Whether `right` and `condition` see
+    /// `left`'s fields as an outer scope is fixed with the typed planner (see
+    /// [`crate::RexOp::Var`]).
     #[non_exhaustive]
     Join {
         left: Box<Rel>,
@@ -151,6 +154,8 @@ pub enum RelOp {
     /// `UNPIVOT`: binds each (value, key) of a struct.
     #[non_exhaustive]
     Unpivot { rex: Rex },
+    /// EXPERIMENTAL: may change.
+    ///
     /// Window functions over `input`, partitioned by `partitions` and sorted by `collations`;
     /// `bindings` name the functions' outputs; a typer may take them from the last field names
     /// of the input schema, so there can be fewer bindings than functions. Experimental.
@@ -344,7 +349,7 @@ impl ExclusionItem {
     }
 }
 
-/// A window function call of [`RelOp::Window`].
+/// EXPERIMENTAL: may change. A window function call of [`RelOp::Window`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowFunction {
     signature: WindowSignature,
@@ -366,7 +371,7 @@ impl WindowFunction {
     }
 }
 
-/// The signature of a [`WindowFunction`].
+/// EXPERIMENTAL: may change. The signature of a [`WindowFunction`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowSignature {
     name: String,

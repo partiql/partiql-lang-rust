@@ -94,13 +94,26 @@ fn dispatch_and_signature_names_are_quoted() {
 #[test]
 fn literals_print_kind_and_escape() {
     use partiql_ir::value_text;
-    use partiql_value::Value;
-    assert_eq!(value_text(&Value::from(1)), "Integer 1");
-    assert_eq!(value_text(&Value::from(1.0)), "Real 1.0");
-    assert_eq!(
-        value_text(&Value::from("x', b: 'y\nz")),
-        r#"String "x', b: 'y\nz""#
-    );
+    use partiql_value::{DateTime, Tuple, Value};
+    let mut tuple = Tuple::new();
+    tuple.insert("a\n\"b", Value::from(1));
+    let cases: Vec<(Value, &str)> = vec![
+        (Value::from(1), "Integer 1"),
+        (Value::from(1.0), "Real 1.0"),
+        (Value::from(12345i128), "Decimal 12345"),
+        (Value::from("x', b: 'y\nz"), r#"String "x', b: 'y\nz""#),
+        (Value::Blob(Box::new(vec![1, 2, 255])), "Blob x'0102ff'"),
+        (
+            Value::from(DateTime::from_hms(1, 2, 3)),
+            r#"DateTime "TIME '1:02:03.0'""#,
+        ),
+        (Value::from(tuple), r#"Tuple {"a\n\"b": Integer 1}"#),
+        (Value::Null, "NULL"),
+        (Value::Missing, "MISSING"),
+    ];
+    for (value, want) in cases {
+        assert_eq!(value_text(&value), want);
+    }
 }
 
 /// A struct that is neither a row nor `new_any()` prints its constraints.
