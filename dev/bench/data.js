@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796081783748,
+  "lastUpdate": 1796081823495,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -54235,6 +54235,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 14744,
             "range": "± 162",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "84595e68222e5fd411ad79e3d611d300f20aab43",
+          "message": "feat(parser): parse \"\" in quoted identifiers, integers beyond i64, exponent literals (#756)\n\n* feat(parser): parse \"\" in quoted identifiers, integers beyond i64, exponent literals\n\n- A double-quoted identifier follows SQL and PartiQL Kotlin's\n  IDENTIFIER_QUOTED: `\"\"` is an escaped `\"` (`\"a\"\"b\"` names `a\"b`) and\n  every other character, a backslash included, stands for itself. The\n  token strips exactly one quote on each side. Before, `\"a\"\"b\"` lexed as\n  two identifiers, so `t.\"e\"\"),f\"` parsed as `t.\"e\"` with the alias\n  `),f`.\n- A case-sensitive identifier pretty-prints its `\"` doubled, so it\n  parses back.\n- An integer literal that does not fit in i64 parses as an exact\n  DecimalLit with scale 0, instead of failing.\n- A literal with an exponent is an approximate DoubleLit, as in SQL and\n  PartiQL Kotlin, so values beyond the decimal range (e.g.\n  1.7976931348623157E308) parse; one larger than the largest finite f64\n  is a syntax error.\n- DoubleLit pretty-prints in exponent notation so it parses back to a\n  DoubleLit.\n\n* fix(parser): address review of #756\n\n- `-9223372036854775808` is Int64Lit(i64::MIN), a BIGINT, as PartiQL\n  Kotlin folds the sign into the integer literal. Only that literal,\n  written as digits after a minus sign, is folded; other negative\n  literals stay UniOp(Neg, ...).\n- A graph-pattern name that contains `\"` pretty-prints quoted with the\n  quote doubled, so it parses back; other graph names print as before.\n- Tests assert the exact names in identifier positions, and lexer tests\n  cover the raw text of quoted-identifier tokens.\n- CHANGELOG: over-range integers are indistinguishable from exact\n  decimals and are limited to the decimal range; `1e309` is rejected,\n  unlike PartiQL Kotlin.\n\n* docs(parser): describe the parsed forms on their own terms\n\nComments, rustdoc, test comments and CHANGELOG entries now state what\nis parsed and why, without citing another implementation. No code,\noutput or behaviour change.\n\n* fix(ast): keep decimals and graph names intact on print-and-reparse\n\n- A Lit::DecimalLit with no fractional digits pretty-prints with a\n  trailing `.`, so it parses back to a decimal. Before,\n  `-9223372036854775808.` and `-(9223372036854775808)` printed as\n  `-9223372036854775808`, which the new i64::MIN fold reads back as\n  Int64Lit, and `7.` printed as `7`, an integer.\n- Graph-pattern names print through SymbolPrimitive's printer: quoted\n  when case-sensitive, so `MATCH (\"X\":\"L\")` and `MATCH (\"a b\":L)` keep\n  their case and spaces.\n- Tests compare trees after a round trip for these inputs, pin\n  `1e-400` as DoubleLit(0.0) and the `\\\"` pitfall in identifiers.\n- CHANGELOG: result change of exponent literals and how to keep a\n  decimal, how to write a quote in an identifier, the decimal and graph\n  printing, and that only finite, non-negative doubles round-trip.\n\n* fix(ast): parenthesize signed operands and numeric path roots when printing\n\nFrom the adversarial review of the round-trip fix:\n- A unary `-` or `+` whose operand prints with a leading sign\n  parenthesizes it, so `-(-9223372036854775808)` and `-(-7)` no longer\n  print as `--...`, which lexes as a line comment.\n- A path whose root is a numeric literal or a unary operator\n  parenthesizes the root, so `(7).a` and `(-9223372036854775808).a` no\n  longer print as `7.a`, which reads back as the decimal `7.` aliased\n  `a`.\n- A scale-0 NumericLit prints with a trailing `.`, as a scale-0\n  DecimalLit does.\n- Tests pin these round trips; CHANGELOG states them and words the\n  i64::MIN fold precisely.",
+          "timestamp": "2026-11-30T15:22:29-08:00",
+          "tree_id": "b5cba6d5cdb81350d284a8648992cc5b750bd383",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/84595e68222e5fd411ad79e3d611d300f20aab43"
+        },
+        "date": 1796081822324,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 521028,
+            "range": "± 9702",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 818055,
+            "range": "± 18393",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 787033,
+            "range": "± 16756",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 822215,
+            "range": "± 14258",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 792777,
+            "range": "± 17184",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 819429,
+            "range": "± 14006",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 795853,
+            "range": "± 15446",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 822756,
+            "range": "± 12542",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 791519,
+            "range": "± 20665",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 813776,
+            "range": "± 13209",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1047907,
+            "range": "± 22875",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1340616,
+            "range": "± 31025",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1862186,
+            "range": "± 30037",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1175614,
+            "range": "± 21373",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1499504,
+            "range": "± 34136",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2034537,
+            "range": "± 39577",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3317,
+            "range": "± 60",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 31485,
+            "range": "± 573",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 61690,
+            "range": "± 1107",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1104,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14993,
+            "range": "± 242",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 30830,
+            "range": "± 783",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 45525,
+            "range": "± 698",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 756126,
+            "range": "± 14388",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1543676,
+            "range": "± 24466",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12973158,
+            "range": "± 292698",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 79722233,
+            "range": "± 1445385",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 154877888,
+            "range": "± 2545332",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 534650033,
+            "range": "± 4167702",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 396816511,
+            "range": "± 4883698",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7816,
+            "range": "± 151",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2334,
+            "range": "± 45",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 276,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 506,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1695,
+            "range": "± 29",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4987,
+            "range": "± 113",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12504,
+            "range": "± 197",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 17728,
+            "range": "± 297",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 14991,
+            "range": "± 244",
             "unit": "ns/iter"
           }
         ]
