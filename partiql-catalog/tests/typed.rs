@@ -1355,7 +1355,8 @@ fn adapter_resolves_to_the_registered_name() {
 }
 
 /// `PartiqlCatalog` reports the name an entry was registered under, not an alias, and nothing
-/// for an id from another catalog.
+/// for an id with a different catalog id. (Ids are not unique across `PartiqlCatalog`s, which
+/// all have catalog id 1; see `adapter_ignores_a_registered_name_that_does_not_round_trip`.)
 #[test]
 fn partiql_catalog_reports_registered_names() {
     let shared = legacy();
@@ -1713,4 +1714,60 @@ fn overload_specific_names() {
     // A trait object uses the overload's own specific name.
     let dyn_f: Arc<dyn FnOverload> = Arc::new(by_int);
     assert_eq!(dyn_f.specific(), "f_int");
+}
+
+/// A registered name is used only if it finds the same entry again. A wrapper that forwards
+/// `type_entry_name` to a catalog it does not look types up in (against that method's contract)
+/// can report a name the adapter cannot find; the adapter then keeps the name as written rather
+/// than return a name with no table.
+#[test]
+fn adapter_ignores_a_registered_name_that_does_not_round_trip() {
+    use partiql_catalog::catalog::{FunctionEntry, ReadOnlyCatalog, TypeEntry};
+    use partiql_common::catalog::ObjectId;
+    use partiql_value::BindingsName;
+
+    fn one(name: &str) -> Arc<dyn SharedCatalog> {
+        let mut c = PartiqlCatalog::default();
+        c.add_type_entry(TypeEnvEntry::new(name, &[], PartiqlShape::Dynamic))
+            .unwrap();
+        Arc::new(c.to_shared_catalog())
+    }
+    /// Looks types up in `types` but reports names from `names`.
+    #[derive(Debug)]
+    struct Misforwarding {
+        names: Arc<dyn SharedCatalog>,
+        types: Arc<dyn SharedCatalog>,
+    }
+    impl ReadOnlyCatalog for Misforwarding {
+        fn name(&self) -> &str {
+            "misforwarding"
+        }
+        fn get_function(&self, _: &str) -> Option<FunctionEntry<'_>> {
+            None
+        }
+        fn get_function_by_id(&self, _: ObjectId) -> Option<FunctionEntry<'_>> {
+            None
+        }
+        fn resolve_type(&self, name: &str) -> Option<TypeEntry> {
+            self.types.resolve_type(name)
+        }
+        fn resolve_binding_type(&self, name: &BindingsName<'_>) -> Option<TypeEntry> {
+            self.types.resolve_binding_type(name)
+        }
+        fn type_entry_name(&self, id: ObjectId) -> Option<String> {
+            self.names.type_entry_name(id)
+        }
+    }
+    impl SharedCatalog for Misforwarding {}
+
+    let shared: Arc<dyn SharedCatalog> = Arc::new(Misforwarding {
+        names: one("alpha"),
+        types: one("beta"),
+    });
+    let adapter = LegacyCatalogAdapter::new(shared);
+    let s = Session::empty();
+    // `beta`'s id is reported as `alpha`, which the wrapper cannot find.
+    let name = adapter.resolve_table(&s, &reg(&["beta"])).unwrap();
+    assert_eq!(name, Name::of(["beta"]).unwrap());
+    assert!(adapter.get_table(&s, &name).is_some());
 }

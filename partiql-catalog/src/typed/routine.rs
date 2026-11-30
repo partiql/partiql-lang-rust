@@ -191,7 +191,7 @@ pub trait FnOverload: Debug + Send + Sync {
     /// The overload's specific name: the catalog's unique name for this overload, as SQL gives
     /// every SQL-invoked routine one. A plan refers to the chosen overload by it. The default is
     /// the routine's name, which is unique only for a routine with one overload; a catalog with
-    /// several overloads of one name must give each its own (see
+    /// several overloads of one name must give each its own; nothing checks this (see
     /// [`FixedFnOverload::with_specific`]).
     fn specific(&self) -> &str {
         self.signature().name()
@@ -213,8 +213,8 @@ pub trait AggOverload: Debug + Send + Sync {
     /// The overload's specific name: the catalog's unique name for this overload, as SQL gives
     /// every SQL-invoked routine one. A plan refers to the chosen overload by it. The default is
     /// the routine's name, which is unique only for a routine with one overload; a catalog with
-    /// several overloads of one name must give each its own (see
-    /// [`FixedFnOverload::with_specific`]).
+    /// several overloads of one name must give each its own; nothing checks this (see
+    /// [`FixedAggOverload::with_specific`]).
     fn specific(&self) -> &str {
         self.signature().name()
     }
@@ -249,7 +249,8 @@ impl FixedFnOverload {
         }
     }
 
-    /// This overload with the specific name `specific`.
+    /// This overload with the specific name `specific`. Equality compares the stored name, so an
+    /// overload given its routine's name explicitly is not equal to one left at the default.
     #[must_use]
     pub fn with_specific(mut self, specific: impl Into<String>) -> Self {
         self.specific = Some(specific.into());
@@ -298,7 +299,8 @@ impl FixedAggOverload {
         }
     }
 
-    /// This overload with the specific name `specific`.
+    /// This overload with the specific name `specific`. Equality compares the stored name, so an
+    /// overload given its routine's name explicitly is not equal to one left at the default.
     #[must_use]
     pub fn with_specific(mut self, specific: impl Into<String>) -> Self {
         self.specific = Some(specific.into());

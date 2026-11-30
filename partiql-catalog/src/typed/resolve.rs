@@ -12,9 +12,9 @@ use std::sync::Arc;
 #[non_exhaustive]
 pub enum ResolveError {
     /// The session's current catalog is not one of its catalogs: the condition that
-    /// [`super::SessionError::UnknownCurrentCatalog`], of the same name, reports at build time. A session built with
-    /// [`super::SessionBuilder::build`] always has its current catalog, so this does not occur
-    /// for one.
+    /// [`super::SessionError::UnknownCurrentCatalog`] (same name) reports at build time. A
+    /// session built with [`super::SessionBuilder::build`] always has its current catalog, so
+    /// this does not occur for one.
     #[error(
         "Current catalog does not exist: {}",
         super::catalog::quote_name(.0)

@@ -71,8 +71,10 @@ pub trait ReadOnlyCatalog: Debug {
 
     /// The name the type entry `id` was registered under, exactly as registered, if the catalog
     /// knows it. A lookup that ignores case finds an entry by any spelling; this gives the one
-    /// canonical spelling. The default is `None`, for catalogs that cannot report it; a catalog
-    /// that wraps another forwards this too.
+    /// canonical spelling. The default is `None`, for catalogs that cannot report it. Ids are
+    /// scoped to one catalog and need not be unique across catalogs (every [`PartiqlCatalog`]
+    /// has catalog id 1), so a catalog that wraps another forwards this only if it also forwards
+    /// the type lookups to that same catalog; otherwise it may report another entry's name.
     fn type_entry_name(&self, _id: ObjectId) -> Option<String> {
         None
     }
