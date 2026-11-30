@@ -31,8 +31,9 @@ pub enum ResolveError {
 /// It deliberately has no equality: a derived one would not be a "same table, same path" test.
 /// The path's [`IdentPart`]s compare by text only, so `orders.X` and `orders."X"` would be equal
 /// although one step ignores case and the other does not; and through
-/// [`super::LegacyCatalogAdapter`], whose names are as written, `orders` and `ORDERS` resolve to
-/// the same entry but would be unequal. Compare the fields a use needs instead.
+/// [`super::LegacyCatalogAdapter`] over a catalog that does not report registered names, whose
+/// names are then as written, `orders` and `ORDERS` resolve to the same entry but would be
+/// unequal. Compare the fields a use needs instead.
 ///
 /// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone)]

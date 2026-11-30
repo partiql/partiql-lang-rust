@@ -68,6 +68,14 @@ pub trait ReadOnlyCatalog: Debug {
             _ => None,
         }
     }
+
+    /// The name the type entry `id` was registered under, exactly as registered, if the catalog
+    /// knows it. A lookup that ignores case finds an entry by any spelling; this gives the one
+    /// canonical spelling. The default is `None`, for catalogs that cannot report it; a catalog
+    /// that wraps another forwards this too.
+    fn type_entry_name(&self, _id: ObjectId) -> Option<String> {
+        None
+    }
 }
 
 pub trait SharedCatalog: ReadOnlyCatalog + Send + Sync {}
@@ -243,6 +251,13 @@ impl ReadOnlyCatalog for PartiqlCatalog {
             ty: entry.clone(),
         })
     }
+
+    fn type_entry_name(&self, id: ObjectId) -> Option<String> {
+        if id.catalog_id() != self.id {
+            return None;
+        }
+        self.types.name_by_id(&id.entry_id()).map(str::to_string)
+    }
 }
 
 impl ReadOnlyCatalog for PartiqlSharedCatalog {
@@ -252,6 +267,7 @@ impl ReadOnlyCatalog for PartiqlSharedCatalog {
             fn get_function(&self, name: &str) -> Option<FunctionEntry<'_>>;
             fn get_function_by_id(&self, id: ObjectId) -> Option<FunctionEntry<'_>>;
             fn resolve_type(&self, name: &str) -> Option<TypeEntry>;
+            fn type_entry_name(&self, id: ObjectId) -> Option<String>;
         }
     }
 }
@@ -276,6 +292,7 @@ struct CatalogEntrySet<T> {
     entries: FxHashMap<EntryId, T>,
     by_name: FxHashMap<UniCase<String>, EntryId>,
     by_alias: FxHashMap<UniCase<String>, EntryId>,
+    names: FxHashMap<EntryId, String>,
 
     next_id: AtomicU64,
 }
@@ -286,6 +303,7 @@ impl<T> Default for CatalogEntrySet<T> {
             entries: Default::default(),
             by_name: Default::default(),
             by_alias: Default::default(),
+            names: Default::default(),
             next_id: 1.into(),
         }
     }
@@ -318,6 +336,7 @@ impl<T> CatalogEntrySet<T> {
 
         match errors.is_empty() {
             true => {
+                self.names.insert(id, name.to_string());
                 self.by_name.insert(name, id);
 
                 for a in aliases {
@@ -332,6 +351,11 @@ impl<T> CatalogEntrySet<T> {
 
     fn find_by_id(&self, eid: &EntryId) -> Option<(EntryId, &T)> {
         self.entries.get(eid).map(|e| (*eid, e))
+    }
+
+    /// The name the entry `eid` was registered under, as registered (not an alias).
+    fn name_by_id(&self, eid: &EntryId) -> Option<&str> {
+        self.names.get(eid).map(String::as_str)
     }
 
     fn find_by_name(&self, name: &str) -> Option<(EntryId, &T)> {

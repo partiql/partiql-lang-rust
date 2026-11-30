@@ -23,12 +23,15 @@ use std::sync::Arc;
 ///   [`TypedCatalog::has_namespaces`] is `false`, so [`super::resolve_table`] does not prepend
 ///   a session namespace to identifiers looked up in it: under any namespace, `orders` and
 ///   `default.orders` both find the table `orders` (see there).
-/// - A [`SharedCatalog`] does not report the name an entry was registered under, so the resolved
-///   [`Name`] is the part's text as written, and [`TypedCatalog::get_table`] looks a name up as
-///   written ([`BindingsName::CaseSensitive`]) and, failing that, ignoring case
-///   ([`BindingsName::CaseInsensitive`]); a name with a namespace has no table. So that the
-///   resolved name always gets back the entry it was resolved to, a regular part that matches
-///   one entry ignoring case while its exact text names a different entry resolves to nothing.
+/// - The resolved [`Name`] is the name the entry was registered under, as
+///   [`crate::catalog::ReadOnlyCatalog::type_entry_name`] reports it
+///   ([`crate::catalog::PartiqlCatalog`] does), so every spelling that finds one entry, alias
+///   included, gets the same name. For a catalog that does not report it, the name is the part's
+///   text as written, and a regular part that matches one entry ignoring case while its exact
+///   text names a different entry resolves to nothing, so that the name always gets back the
+///   entry it was resolved to. [`TypedCatalog::get_table`] looks a name up as written
+///   ([`BindingsName::CaseSensitive`]) and, failing that, ignoring case
+///   ([`BindingsName::CaseInsensitive`]); a name with a namespace has no table.
 /// - The inner catalog's functions are untyped, so this catalog has no routines.
 pub struct LegacyCatalogAdapter<C: ?Sized = dyn SharedCatalog> {
     inner: Arc<C>,
@@ -93,16 +96,19 @@ impl<C: SharedCatalog + ?Sized> TypedCatalog for LegacyCatalogAdapter<C> {
         let exact = self
             .inner
             .resolve_binding_type(&BindingsName::CaseSensitive(text.into()));
-        if first.is_regular() {
-            let entry = self
-                .inner
-                .resolve_binding_type(&BindingsName::CaseInsensitive(text.into()))?;
-            if exact.is_some_and(|exact| exact.id() != entry.id()) {
-                // `get_table` of the text as written would find the exact entry instead.
-                return None;
-            }
+        let entry = if first.is_regular() {
+            self.inner
+                .resolve_binding_type(&BindingsName::CaseInsensitive(text.into()))?
         } else {
-            exact?;
+            exact.clone()?
+        };
+        if let Some(registered) = self.inner.type_entry_name(*entry.id()) {
+            // The canonical spelling: every spelling that finds this entry gets one name.
+            return Name::of([registered]);
+        }
+        if exact.is_some_and(|exact| exact.id() != entry.id()) {
+            // `get_table` of the text as written would find the exact entry instead.
+            return None;
         }
         Name::of([text])
     }

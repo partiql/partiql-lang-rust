@@ -883,7 +883,7 @@ fn adapter_name_and_tables() {
     assert_eq!(adapter.name(), "default");
 
     let name = adapter.resolve_table(&s, &reg(&["ORDERS"])).unwrap();
-    assert_eq!(name, Name::of(["ORDERS"]).unwrap());
+    assert_eq!(name, Name::of(["orders"]).unwrap());
     let table = adapter.get_table(&s, &name).unwrap();
     assert!(table.schema().is_bag());
     assert_eq!(table.name(), &name);
@@ -994,7 +994,7 @@ fn adapter_in_a_session_resolves_through_lookup_order() {
     let s = session("default", &[], vec![adapter]);
     assert_eq!(
         resolved(&s, &reg(&["Orders", "total"])),
-        Some(("default".into(), "\"Orders\"".into(), strs(&["total"])))
+        Some(("default".into(), "\"orders\"".into(), strs(&["total"])))
     );
     // Catalog-qualified through the adapter's name.
     assert_eq!(
@@ -1332,14 +1332,40 @@ fn regular_matching_edge_cases() {
     assert!(!equals_ignore_case("e\u{301}", "\u{e9}"));
 }
 
+/// Through `PartiqlCatalog`, which reports registered names, every spelling of an entry, alias
+/// included, resolves to the name it was registered under.
 #[test]
-fn adapter_alias_resolves_to_the_name_as_written() {
+fn adapter_resolves_to_the_registered_name() {
     let adapter = LegacyCatalogAdapter::new(legacy());
     let s = Session::empty();
+    let orders = Some(Name::of(["orders"]).unwrap());
+    for spelling in ["orders", "ORDERS", "Orders", "purchases", "PURCHASES"] {
+        assert_eq!(
+            adapter.resolve_table(&s, &reg(&[spelling])),
+            orders,
+            "{spelling}"
+        );
+    }
     assert_eq!(
-        adapter.resolve_table(&s, &reg(&["PURCHASES"])),
-        Some(Name::of(["PURCHASES"]).unwrap())
+        adapter.resolve_table(&s, &Identifier::delimited("ORDERS")),
+        orders
     );
+    let table = adapter.get_table(&s, orders.as_ref().unwrap()).unwrap();
+    assert_eq!(table.name(), orders.as_ref().unwrap());
+}
+
+/// `PartiqlCatalog` reports the name an entry was registered under, not an alias, and nothing
+/// for an id from another catalog.
+#[test]
+fn partiql_catalog_reports_registered_names() {
+    let shared = legacy();
+    let entry = shared.resolve_type("PURCHASES").unwrap();
+    assert_eq!(
+        shared.type_entry_name(*entry.id()).as_deref(),
+        Some("orders")
+    );
+    let other = partiql_common::catalog::ObjectId::new(99u64.into(), 1u64.into());
+    assert_eq!(shared.type_entry_name(other), None);
 }
 
 #[test]

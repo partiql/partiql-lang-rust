@@ -19,7 +19,8 @@ use std::hash::{Hash, Hasher};
 ///   long s `\u{17F}` matches `s`, and `\u{130}` (capital I with dot above) matches `i`. An
 ///   allow-list of names should therefore not compare the query text: it should check the
 ///   object that was resolved. (Through [`super::LegacyCatalogAdapter`], a resolved table's
-///   [`Name`] is the text as written, so it should check the inner catalog's entry.)
+///   [`Name`] is the registered name when the inner catalog reports it, and otherwise the text
+///   as written, in which case it should check the inner catalog's entry.)
 /// - This rule decides [`IdentPart::matches`] and catalog names; each catalog decides how its
 ///   own table names match.
 /// - There is no Unicode normalization: a decomposed `e` + U+0301 does not match a precomposed
