@@ -51,8 +51,7 @@ pub struct Session {
     catalog: String,
     catalogs: Catalogs,
     namespace: Namespace,
-    system_namespace: Namespace,
-    path: Option<Path>,
+    path: Path,
     properties: BTreeMap<String, String>,
 }
 
@@ -99,20 +98,10 @@ impl Session {
     /// the system catalog (only once, when the current catalog is the system catalog and the
     /// namespace is empty); a path that was set has the system catalog appended unless it
     /// already contains it.
+    /// It is computed once, when the session is built.
     #[must_use]
-    pub fn path(&self) -> Path {
-        match &self.path {
-            Some(path) => path.clone(),
-            None => {
-                let current = Namespace::of([self.catalog.as_str()])
-                    .append(self.namespace.levels().iter().cloned());
-                if current == self.system_namespace {
-                    Path::of([current])
-                } else {
-                    Path::of([current, self.system_namespace.clone()])
-                }
-            }
-        }
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     #[must_use]
@@ -246,24 +235,29 @@ impl SessionBuilder {
         }
         let system_namespace = Namespace::of([self.system.name()]);
         catalogs.add(self.system);
-        let path = self.path.map(|path| {
-            if path.contains(&system_namespace) {
-                path
-            } else {
-                Path::of(
-                    path.namespaces()
-                        .iter()
-                        .cloned()
-                        .chain([system_namespace.clone()]),
-                )
+        let path = match self.path {
+            Some(path) if path.contains(&system_namespace) => path,
+            Some(path) => Path::of(
+                path.namespaces()
+                    .iter()
+                    .cloned()
+                    .chain([system_namespace.clone()]),
+            ),
+            None => {
+                let current = Namespace::of([catalog.as_str()])
+                    .append(self.namespace.levels().iter().cloned());
+                if current == system_namespace {
+                    Path::of([current])
+                } else {
+                    Path::of([current, system_namespace])
+                }
             }
-        });
+        };
         Ok(Session {
             identity: self.identity,
             catalog,
             catalogs,
             namespace: self.namespace,
-            system_namespace,
             path,
             properties: self.properties,
         })

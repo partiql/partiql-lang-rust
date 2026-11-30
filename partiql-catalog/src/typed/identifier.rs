@@ -244,19 +244,19 @@ impl Identifier {
         Identifier::of(parts).expect("an identifier has at least one part")
     }
 
-    /// Whether this unqualified identifier matches `other`: exactly, or, if `ignore_case`,
+    /// Whether this unqualified identifier matches `other`: exactly, or, if `by_part_rule`,
     /// as its part matches (see [`IdentPart::matches`]). A qualified identifier matches nothing.
     ///
-    /// `ignore_case = true` means "by the part's own rule": a regular part ignores case, but a
+    /// `by_part_rule = true` applies the part's own rule: a regular part ignores case, but a
     /// delimited part still matches exactly, so `Identifier::delimited("orders")` does not match
     /// `ORDERS` either way. (Contrast [`super::Catalogs::get_catalog`], whose `ignore_case` always
     /// ignores case.)
     #[must_use]
-    pub fn matches(&self, other: &str, ignore_case: bool) -> bool {
+    pub fn matches(&self, other: &str, by_part_rule: bool) -> bool {
         if self.has_qualifier() {
             return false;
         }
-        if ignore_case {
+        if by_part_rule {
             self.identifier.matches(other)
         } else {
             self.identifier.text == other

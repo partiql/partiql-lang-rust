@@ -787,8 +787,8 @@ fn custom_system_is_independent_of_builder_order_and_appended_when_missing() {
         .path(path.clone())
         .build()
         .unwrap();
-    assert_eq!(a.path(), path);
-    assert_eq!(b.path(), path);
+    assert_eq!(a.path(), &path);
+    assert_eq!(b.path(), &path);
     assert_eq!(names(a.catalogs()), strs(&["example", "builtins"]));
 
     let s = Session::builder()
