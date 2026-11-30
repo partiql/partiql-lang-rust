@@ -91,8 +91,9 @@ impl Session {
     }
 
     /// The routine path. If none was set, it is the current catalog and namespace followed by
-    /// the system catalog; a path that was set has the system catalog appended unless it already
-    /// contains it.
+    /// the system catalog (only once, when the current catalog is the system catalog and the
+    /// namespace is empty); a path that was set has the system catalog appended unless it
+    /// already contains it.
     #[must_use]
     pub fn path(&self) -> Path {
         match &self.path {

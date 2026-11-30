@@ -95,23 +95,27 @@ pub trait TypedCatalog: Debug + Send + Sync {
     /// namespace is prepended. A catalog that wraps another must forward this.
     ///
     /// This is deliberate: a catalog whose names have no namespaces cannot hold `shop.orders`,
-    /// so prepending a namespace `shop` to `orders` and matching only the first part would
-    /// resolve the table `shop`, a different object, with the path `orders`.
+    /// so prepending a namespace `shop` to `orders` could only match the table `shop` itself,
+    /// which [`super::resolve_table`] rejects as a namespace-only match. A wrapper that does not
+    /// forward this therefore fails closed: its unqualified tables are not found under a
+    /// namespace.
     fn has_namespaces(&self) -> bool {
         true
     }
 
     /// The scalar function overloads named `name` (lookup by text, for catalogs that do not
-    /// resolve routines by identifier). `name` is the routine's name lowercased with Unicode's
-    /// full lowercase mapping ([`str::to_lowercase`], so `\u{130}` becomes `i` + U+0307, unlike
-    /// [`super::equals_ignore_case`]), whether or not the query quoted it; a catalog keys its
-    /// routines in lowercase. The planner filters the overloads by arity itself.
+    /// resolve routines by identifier). The contract the planner will follow: it passes `name`
+    /// as the routine's name lowercased with Unicode's full lowercase mapping
+    /// ([`str::to_lowercase`], so `İ` (U+0130) becomes `i` + U+0307, unlike
+    /// [`super::equals_ignore_case`]), whether or not the query quoted it, and it filters the
+    /// returned overloads by arity itself. A catalog keys its routines in lowercase.
     fn get_functions(&self, _session: &Session, _name: &str) -> Vec<Arc<dyn FnOverload>> {
         vec![]
     }
 
     /// The aggregation overloads named `name` (lookup by text, for catalogs that do not resolve
-    /// routines by identifier). `name` is lowercased as for [`TypedCatalog::get_functions`].
+    /// routines by identifier). The planner will pass `name` lowercased as for
+    /// [`TypedCatalog::get_functions`].
     fn get_aggregations(&self, _session: &Session, _name: &str) -> Vec<Arc<dyn AggOverload>> {
         vec![]
     }
