@@ -3,8 +3,9 @@
 
 use partiql_types::lattice::{can_coerce, common_supertype, implicit_coercion, Coercion};
 use partiql_types::{
-    ArrayType, BagType, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeKind as K, Static,
-    StructConstraint, StructField, StructType, VariantType,
+    ArrayType, BagType, IntervalQualifier, IntervalType, PartiqlNoIdShapeBuilder, PartiqlShape,
+    PartiqlShapeBuilder, ShapeKind as K, Static, StructConstraint, StructField, StructType,
+    VariantType,
 };
 
 fn s(ty: Static) -> PartiqlShape {
@@ -258,10 +259,15 @@ fn collections_and_rows() {
         common_supertype(&array(int()), &array(s(Static::String))),
         None
     );
-    // `ARRAY` widens to `BAG<DYNAMIC>`, whose element absorbs.
+    // `ARRAY` widens to a `BAG` of its element, and the bag merge computes the element
+    // supertype.
     assert_eq!(
         common_supertype(&array(int()), &bag(int())),
-        Some(bag(PartiqlShape::Dynamic))
+        Some(bag(int()))
+    );
+    assert_eq!(
+        common_supertype(&array(int()), &bag(s(Static::Int64))),
+        Some(bag(s(Static::Int64)))
     );
     // Rows merge field by field; differing names become `_`.
     assert_eq!(
@@ -279,8 +285,8 @@ fn collections_and_rows() {
         common_supertype(&row(&[("a", Static::Int32)]), &row(&[])),
         None
     );
-    // A closed struct with an unordered field set has no field order to merge by: it has a
-    // supertype only with an equal struct, also when the sets were built in another order.
+    // A closed struct with an unordered field set merges with another closed struct by field
+    // name, also when the sets were built in another order.
     let closed = |fields: Vec<StructField>| {
         s(Static::Struct(StructType::new(
             [
@@ -304,7 +310,44 @@ fn collections_and_rows() {
             &closed(vec![StructField::new("a", int())]),
             &row(&[("a", Static::Int64)])
         ),
+        Some(closed(vec![StructField::new("a", s(Static::Int64))]))
+    );
+    // Different field names: no supertype.
+    assert_eq!(
+        common_supertype(
+            &closed(vec![StructField::new("a", int())]),
+            &closed(vec![StructField::new("b", int())])
+        ),
         None
+    );
+    // Equal structs from an id-generating builder, or differing only in a field's
+    // nullability, merge structurally (node ids and nullability are not compared).
+    let mut ids = PartiqlShapeBuilder::default();
+    let with_ids = |b: &mut PartiqlShapeBuilder, nn: bool| {
+        let a = if nn {
+            b.new_non_nullable_static(Static::Int32)
+        } else {
+            b.new_static(Static::Int32)
+        };
+        let fields = [StructField::new("a", a)].into_iter().collect();
+        b.new_struct(StructType::new(
+            [
+                StructConstraint::Open(false),
+                StructConstraint::Fields(fields),
+            ]
+            .into(),
+        ))
+    };
+    let (x, y) = (with_ids(&mut ids, false), with_ids(&mut ids, false));
+    assert_ne!(x, y);
+    assert_eq!(
+        common_supertype(&x, &y),
+        Some(closed(vec![StructField::new("a", int())]))
+    );
+    let (nn, n) = (with_ids(&mut ids, true), with_ids(&mut ids, false));
+    assert_eq!(
+        common_supertype(&nn, &n),
+        Some(closed(vec![StructField::new("a", int())]))
     );
     // An optional field stays optional.
     let opt = s(Static::Struct(StructType::new_row([
@@ -317,7 +360,8 @@ fn collections_and_rows() {
             StructField::new_optional("a", s(Static::Int64))
         ])))
     );
-    // `ROW` and `STRUCT` have no supertype; two `STRUCT`s keep the left one.
+    // `ROW` and `STRUCT` have no supertype; two open structs give an open struct with no
+    // declared fields.
     let open = s(Static::Struct(StructType::new_any()));
     assert_eq!(common_supertype(&row(&[]), &open), None);
     assert_eq!(common_supertype(&open, &open), Some(open.clone()));
@@ -384,4 +428,192 @@ fn variant_supertype_follows_its_encoding() {
         common_supertype(&ion, &PartiqlShape::Dynamic),
         Some(PartiqlShape::Dynamic)
     );
+}
+
+fn map(k: Static, v: Static) -> PartiqlShape {
+    PartiqlNoIdShapeBuilder::default()
+        .new_map(s(k), s(v))
+        .unwrap()
+}
+
+fn interval(q: IntervalQualifier, p: usize, f: usize) -> PartiqlShape {
+    s(Static::Interval(IntervalType::new(q, p, f)))
+}
+
+fn open(fields: &[(&str, Static)]) -> PartiqlShape {
+    s(Static::Struct(StructType::new(
+        [
+            StructConstraint::Open(true),
+            StructConstraint::Fields(
+                fields
+                    .iter()
+                    .map(|(n, t)| StructField::new(n, s(t.clone())))
+                    .collect(),
+            ),
+        ]
+        .into(),
+    )))
+}
+
+/// `common_supertype(a, b) == expected` and `common_supertype(b, a) == expected`.
+fn both_orders(a: &PartiqlShape, b: &PartiqlShape, expected: Option<PartiqlShape>) {
+    assert_eq!(common_supertype(a, b), expected, "{a} with {b}");
+    assert_eq!(common_supertype(b, a), expected, "{b} with {a}");
+}
+
+/// Same-kind shapes merge their parameters whatever the order of the operands: a MAP merges its
+/// key and value types, an interval takes the widest qualifier and the larger precisions, and two
+/// open structs give an open struct with no declared fields.
+#[test]
+fn same_kind_supertype_merges_parameters_in_either_order() {
+    use IntervalQualifier as Q;
+    both_orders(
+        &map(Static::String, Static::Int32),
+        &map(Static::String, Static::Int64),
+        Some(map(Static::String, Static::Int64)),
+    );
+    both_orders(
+        &map(Static::String, Static::Int32),
+        &map(Static::String, Static::String),
+        None,
+    );
+    both_orders(
+        &interval(Q::Day, 2, 0),
+        &interval(Q::HourToMinute, 3, 0),
+        Some(interval(Q::DayToMinute, 3, 0)),
+    );
+    both_orders(
+        &interval(Q::Minute, 2, 0),
+        &interval(Q::Second, 2, 6),
+        Some(interval(Q::MinuteToSecond, 2, 6)),
+    );
+    both_orders(
+        &interval(Q::Year, 4, 0),
+        &interval(Q::Month, 2, 0),
+        Some(interval(Q::YearToMonth, 4, 0)),
+    );
+    both_orders(
+        &open(&[("a", Static::Int32)]),
+        &open(&[("b", Static::String)]),
+        Some(s(Static::Struct(StructType::new_any()))),
+    );
+}
+
+/// The full supertype, not only its kind, does not depend on the order of the operands, also for
+/// maps, intervals, open structs with declared fields and closed field sets.
+#[test]
+fn supertype_is_symmetric() {
+    use IntervalQualifier as Q;
+    let mut all = sample();
+    all.extend([
+        map(Static::String, Static::Int32),
+        map(Static::String, Static::Int64),
+        map(Static::String, Static::String),
+        interval(Q::Day, 2, 0),
+        interval(Q::HourToMinute, 3, 0),
+        interval(Q::Second, 2, 6),
+        interval(Q::YearToMonth, 4, 0),
+        open(&[("a", Static::Int32)]),
+        open(&[("b", Static::String)]),
+        s(Static::Struct(StructType::new(
+            [
+                StructConstraint::Open(false),
+                StructConstraint::Fields([StructField::new("a", s(Static::Int8))].into()),
+            ]
+            .into(),
+        ))),
+        row(&[("b", Static::Int64)]),
+        s(Static::Variant(VariantType::new("ion"))),
+        s(Static::Variant(VariantType::new("json"))),
+        undefined(),
+    ]);
+    for a in &all {
+        for b in &all {
+            assert_eq!(
+                common_supertype(a, b),
+                common_supertype(b, a),
+                "{a} with {b}"
+            );
+        }
+    }
+}
+
+/// A nested element or field stays non-nullable when both inputs are (SQL:2023 7.17 SR 19); the
+/// top level is always nullable.
+#[test]
+fn nested_nullability_follows_the_inputs() {
+    let mut b = PartiqlNoIdShapeBuilder::default();
+    let nn = b.new_non_nullable_static(Static::Int32);
+    let row_of = |t: PartiqlShape| {
+        s(Static::Struct(StructType::new_row([StructField::new(
+            "a", t,
+        )])))
+    };
+    let array_of = |t: PartiqlShape| s(Static::Array(ArrayType::new(Box::new(t))));
+    assert_eq!(
+        common_supertype(&row_of(nn.clone()), &row_of(nn.clone())),
+        Some(row_of(nn.clone()))
+    );
+    assert_eq!(
+        common_supertype(&row_of(nn.clone()), &row_of(s(Static::Int32))),
+        Some(row_of(s(Static::Int32)))
+    );
+    assert_eq!(
+        common_supertype(&array_of(nn.clone()), &array_of(nn.clone())),
+        Some(array_of(nn.clone()))
+    );
+    // A non-nullable element with the bottom is nullable: the bottom is an absent value.
+    assert_eq!(
+        common_supertype(&array_of(nn.clone()), &array_of(undefined())),
+        Some(array_of(s(Static::Int32)))
+    );
+}
+
+/// Deeply nested shapes give `None` instead of overflowing the stack.
+#[test]
+fn deep_nesting_gives_none() {
+    let nest = |depth: usize| {
+        let mut t = s(Static::Int32);
+        for _ in 0..depth {
+            t = s(Static::Array(ArrayType::new(Box::new(t))));
+        }
+        t
+    };
+    let shallow = nest(100);
+    assert_eq!(common_supertype(&shallow, &shallow), Some(shallow.clone()));
+    let deep = nest(1_000);
+    assert_eq!(common_supertype(&deep, &deep), None);
+    // The bottom gives the other shape however deep it is, also as a nested element.
+    assert_eq!(common_supertype(&deep, &undefined()), Some(deep.clone()));
+    let array_of = |t: PartiqlShape| s(Static::Array(ArrayType::new(Box::new(t))));
+    assert_eq!(
+        common_supertype(&array_of(deep.clone()), &array_of(undefined())),
+        Some(array_of(deep.clone()))
+    );
+}
+
+/// A by-name merge of closed field sets prints the same in either order.
+#[test]
+fn by_name_merge_is_canonical() {
+    let closed = |fields: &[(&str, Static)]| {
+        s(Static::Struct(StructType::new(
+            [
+                StructConstraint::Open(false),
+                StructConstraint::Fields(
+                    fields
+                        .iter()
+                        .map(|(n, t)| StructField::new(n, s(t.clone())))
+                        .collect(),
+                ),
+            ]
+            .into(),
+        )))
+    };
+    let ab = closed(&[("a", Static::Int32), ("b", Static::String)]);
+    let ba = closed(&[("b", Static::String), ("a", Static::Int64)]);
+    let (x, y) = (
+        common_supertype(&ab, &ba).unwrap(),
+        common_supertype(&ba, &ab).unwrap(),
+    );
+    assert_eq!(format!("{x:?}"), format!("{y:?}"));
 }

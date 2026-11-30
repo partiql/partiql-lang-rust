@@ -8,8 +8,12 @@ use std::fmt::{Display, Formatter};
 ///
 /// It is a discriminant, not a second type model: the parameters (lengths, precisions, element
 /// and field types) stay in the [`PartiqlShape`]. The tables in [`crate::lattice`] are keyed by
-/// it. [`ShapeKind::ALL`] lists the kinds in a fixed order and [`Display`] prints the kind's type
-/// name (e.g. `TIMESTAMPZ`, `INTERVAL_DT`).
+/// it. [`ShapeKind::ALL`] lists the kinds in a fixed order and [`Display`] prints the kind's
+/// internal name (e.g. `TIMESTAMPZ`, `INTERVAL_DT`). These names are not type syntax the parser
+/// accepts (that is `TIMESTAMP WITH TIME ZONE`, `INTERVAL DAY TO SECOND`, ...), so a message to
+/// a user should spell the type in SQL rather than print the kind.
+///
+/// EXPERIMENTAL: may change until the typed planner that uses it lands.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum ShapeKind {
@@ -119,7 +123,7 @@ impl ShapeKind {
         ShapeKind::Map,
     ];
 
-    /// The PartiQL type name of this kind (e.g. `TIMEZ`, `INTERVAL_YM`).
+    /// The internal name of this kind (e.g. `TIMEZ`, `INTERVAL_YM`); not SQL type syntax.
     pub fn name(&self) -> &'static str {
         match self {
             ShapeKind::Dynamic => "DYNAMIC",

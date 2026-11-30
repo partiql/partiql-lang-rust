@@ -2,6 +2,9 @@
 //! precedence orders used for function and operator resolution, the SQL type families used by
 //! the builtin operators, and the table of allowed `CAST`s.
 //!
+//! EXPERIMENTAL: the tables, and [`common_supertype`], may change until the typed planner that
+//! uses them lands; nothing in the workspace calls them yet.
+//!
 //! The tables are keyed by kind only: type parameters never take part.
 //!
 //! It also gives the common supertype of two types ([`common_supertype`]). Out of scope here, and
@@ -18,9 +21,11 @@
 //! cast ([`implicit_coercion`]), and its supertype with any shape is that shape.
 
 use crate::{
-    ArrayType, BagType, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeKind, Static, StructField,
-    StructType,
+    ArrayType, BagType, IntervalFamily, IntervalQualifier, IntervalType, MapType,
+    PartiqlNoIdShapeBuilder, PartiqlShape, ShapeKind, Static, StructConstraint, StructField,
+    StructType, TypeParams,
 };
+use indexmap::IndexSet;
 use std::cmp::Ordering;
 
 /// A group of kinds whose values may be implicitly coerced to one another (SQL:1999 section
@@ -210,6 +215,10 @@ pub fn type_precedence(kind: ShapeKind) -> Option<usize> {
 ///
 /// This is not a total order over all kinds: a caller that sorts with it must leave out
 /// `UNKNOWN` and `VARIANT` (no builtin signature uses them as parameters) or handle `None`.
+/// Mapping `None` to `Equal` is not a total order either (`VARIANT` would equal both `BOOL` and
+/// `DOUBLE`), and `sort_by` may panic on it. For a total order, sort by the key
+/// `fn_precedence(k).unwrap_or(FN_PRECEDENCE.len())`, a total preorder that places `UNKNOWN` and
+/// `VARIANT` last (tied with each other).
 /// Equal kinds give `Equal`, whatever their parameters.
 ///
 /// A resolver orders overloads by arity first, then by this comparison of their parameters,
@@ -327,9 +336,11 @@ impl SqlTypeFamily {
 /// planner's table, used to resolve a `CAST`; an evaluator's runtime casts are a separate
 /// matter.
 ///
-/// A cast is either allowed or not. The table has known gaps, kept as they are: e.g. `DATE`
-/// casts to `TIMEZ` but not to `TIME`, the character strings do not cast to `DYNAMIC`, and
-/// `BLOB` casts to nothing, not even itself.
+/// A cast is either allowed or not. Only `UNKNOWN`, `VARIANT` and `DYNAMIC` cast to `DYNAMIC`.
+///
+/// Known limits, kept as they are for now: `BLOB` casts to nothing, not even to `BLOB`, and
+/// `DATE` casts to `TIMEZ` but not to `TIME`. SQL:2023 6.13 SR 7 allows `BLOB` to `BLOB` and
+/// allows neither `DATE` to `TIME` nor `DATE` to `TIMEZ`.
 pub fn can_cast(operand: ShapeKind, target: ShapeKind) -> bool {
     use ShapeKind as K;
     // Rows of `BOOL` and of every number.
@@ -424,63 +435,108 @@ pub fn can_cast(operand: ShapeKind, target: ShapeKind) -> bool {
 /// supertype is `None` or contains `DYNAMIC`.
 ///
 /// The rules, in order:
-/// 1. Shapes of the same kind merge their parameters: the larger length or precision, the
-///    decimal rule `DECIMAL(min(38, max(p1 - s1, p2 - s2) + max(s1, s2)), max(s1, s2))`, the
-///    supertype of collection elements, and for rows of equal arity the field-wise supertype
-///    (a field whose names differ is named `_`). Any other kind keeps the left shape.
-/// 2. `UNKNOWN` ([`PartiqlShape::Undefined`], the bottom) gives the other shape.
+/// 1. `UNKNOWN` ([`PartiqlShape::Undefined`], the bottom) gives the other shape, for every
+///    shape, also one without a kind; apart from that, shapes without a kind (see
+///    [`PartiqlShape::kind`]) have no supertype.
+/// 2. Shapes of the same kind merge their parameters, whatever the order of the operands:
+///    - the larger length or precision;
+///    - decimals: `DECIMAL(min(38, max(p1 - s1, p2 - s2) + max(s1, s2)), max(s1, s2))`;
+///    - intervals: from the more significant start field to the less significant end field,
+///      with the larger precisions (`INTERVAL DAY` with `INTERVAL HOUR TO MINUTE` is
+///      `INTERVAL DAY TO MINUTE`);
+///    - collections: the supertype of the elements; maps: of the keys and of the values;
+///    - rows ([`crate::StructType::is_row`]) of equal arity: field by field, by position (a
+///      field whose names differ is named `_`); any other closed structs: by field name, when
+///      both have the same unique names; two open structs: an open struct with no declared
+///      fields (declared fields are not part of the `STRUCT` kind);
+///    - `VARIANT`s: only if their encodings are equal, since the encoding is part of the type.
 /// 3. `DYNAMIC` on either side gives `DYNAMIC`.
 /// 4. Otherwise one side is widened to the other's kind (in either direction) along
 ///    `TINYINT < SMALLINT < INTEGER < BIGINT < NUMERIC/DECIMAL(p,0) < REAL < DOUBLE`,
 ///    `NUMERIC < DECIMAL`, `CHAR < VARCHAR < STRING < CLOB`, `DATE < TIMESTAMP(0)`,
-///    `DATE < TIMESTAMPZ(0)`, `TIME < TIMEZ`, `TIMESTAMP < TIMESTAMPZ` and `ARRAY < BAG` (as
-///    `BAG<DYNAMIC>`), and the result merged as in 1.
+///    `DATE < TIMESTAMPZ(0)`, `TIME < TIMEZ`, `TIMESTAMP < TIMESTAMPZ` and `ARRAY < BAG` (to a
+///    bag of the array's element), and the result merged as in 2.
 ///
-/// [`PartiqlShape::Undefined`] is the bottom for every shape, also one without a kind; apart from
-/// that, shapes without a kind (see [`PartiqlShape::kind`]) have no supertype. Rows merge by
-/// position only when both are rows ([`crate::StructType::is_row`]); any other closed struct (e.g.
-/// one whose fields are an unordered `Fields` set) has no field order to merge by, so it only has a
-/// supertype with an equal struct, where equality includes node ids and nullability (shapes built
-/// with [`crate::PartiqlNoIdShapeBuilder`] have no ids). A merged field is optional if either input
-/// field is. Two `VARIANT`s have a supertype only if their encodings are equal, since the encoding
-/// is part of the type. Every result is nullable at the top level, since every type admits the
-/// absent values. A result may be one of the inputs (with its node id and unspecified-parameter
+/// A merged field is optional if either input field is. Every result is nullable at the top
+/// level, since every type admits the absent values; a nested element, key, value or field is
+/// non-nullable only if both inputs are (SQL:2023 7.17 SR 19). Node ids and nullability are not
+/// compared. A result may be one of the inputs (with its node id and unspecified-parameter
 /// flags), e.g. for the bottom; a shape built here is fresh, with no node id and no flags.
+///
+/// Known limits: the decimal rule caps the precision at 38 but keeps the full scale, so
+/// `DECIMAL(38,38)` with `DECIMAL(38,0)` is `DECIMAL(38,38)` (SQL:2023 9.5 SR 3c lets an
+/// implementation choose how to reduce it). When both shapes nest more than 128 levels along a
+/// common path the result is `None`, which bounds the merge recursion; the bottom still gives
+/// the other shape however deep that shape is.
 pub fn common_supertype(lhs: &PartiqlShape, rhs: &PartiqlShape) -> Option<PartiqlShape> {
-    supertype(lhs, rhs).map(nullable)
+    supertype(lhs, rhs, 0).map(|t| with_nullable(t, true))
 }
 
-/// `shape`, nullable at the top level (nested shapes are not changed here).
-fn nullable(shape: PartiqlShape) -> PartiqlShape {
-    match &shape {
-        PartiqlShape::Static(st) if st.is_not_nullable() => {
-            PartiqlNoIdShapeBuilder::default().new_static_with_params(st.ty().clone(), *st.params())
-        }
-        _ => shape,
+/// How deeply both shapes may nest along a common path (collection elements, map keys and
+/// values, struct fields) before [`common_supertype`] gives up and returns `None`, which bounds
+/// the depth of its merge recursion.
+const MAX_SUPERTYPE_DEPTH: usize = 128;
+
+/// The largest precision of a `DECIMAL` or `NUMERIC`.
+const MAX_DECIMAL_PRECISION: usize = 38;
+
+/// `shape` with the given top-level nullability; shapes that are not static are returned as
+/// they are.
+fn with_nullable(shape: PartiqlShape, nullable: bool) -> PartiqlShape {
+    let PartiqlShape::Static(st) = &shape else {
+        return shape;
+    };
+    if st.is_nullable() == nullable {
+        return shape;
+    }
+    let mut builder = PartiqlNoIdShapeBuilder::default();
+    if nullable {
+        builder.new_static_with_params(st.ty().clone(), *st.params())
+    } else {
+        builder.as_non_nullable(&shape).unwrap_or(shape)
     }
 }
 
-fn supertype(lhs: &PartiqlShape, rhs: &PartiqlShape) -> Option<PartiqlShape> {
-    // The bottom first, so that it holds also for shapes without a kind (and `UNKNOWN` with
-    // `UNKNOWN` is `UNKNOWN`, as a same-kind merge would give).
+/// Whether `shape` is a static shape that does not admit `NULL`.
+fn is_non_nullable(shape: &PartiqlShape) -> bool {
+    matches!(shape, PartiqlShape::Static(st) if st.is_not_nullable())
+}
+
+/// The supertype of two nested shapes (elements, keys, values or fields): non-nullable only if
+/// both are, as for the columns of a set operation (SQL:2023 7.17 SR 19).
+fn nested_supertype(a: &PartiqlShape, b: &PartiqlShape, depth: usize) -> Option<PartiqlShape> {
+    let t = supertype(a, b, depth + 1)?;
+    Some(with_nullable(
+        t,
+        !(is_non_nullable(a) && is_non_nullable(b)),
+    ))
+}
+
+fn supertype(lhs: &PartiqlShape, rhs: &PartiqlShape, depth: usize) -> Option<PartiqlShape> {
+    // The bottom first, so that it holds also for shapes without a kind and however deep the
+    // other shape is (and `UNKNOWN` with `UNKNOWN` is `UNKNOWN`, as a same-kind merge would
+    // give).
     if lhs.is_undefined() {
         return Some(rhs.clone());
     }
     if rhs.is_undefined() {
         return Some(lhs.clone());
     }
+    if depth > MAX_SUPERTYPE_DEPTH {
+        return None;
+    }
     let (lk, rk) = (lhs.kind()?, rhs.kind()?);
     if lk == rk {
-        return merge_parameterized(lhs, rhs);
+        return merge_parameterized(lhs, rhs, depth);
     }
     if lk == ShapeKind::Dynamic || rk == ShapeKind::Dynamic {
         return Some(PartiqlShape::Dynamic);
     }
     if let Some(coerced) = coerce_type_base(lhs, rk) {
-        return supertype(&coerced, rhs);
+        return supertype(&coerced, rhs, depth);
     }
     if let Some(coerced) = coerce_type_base(rhs, lk) {
-        return supertype(lhs, &coerced);
+        return supertype(lhs, &coerced, depth);
     }
     None
 }
@@ -537,20 +593,114 @@ fn coerce_type_base(source: &PartiqlShape, target: ShapeKind) -> Option<PartiqlS
         (Static::StringFixed(n), K::Varchar) => Static::StringVarying(*n),
         (Static::StringFixed(_) | Static::StringVarying(_), K::String) => Static::String,
         (Static::StringFixed(n) | Static::StringVarying(n), K::Clob) => Static::Clob(*n),
-        (Static::String, K::Clob) => Static::Clob(i32::MAX as usize),
+        (Static::String, K::Clob) => Static::Clob(TypeParams::DEFAULT_LOB_LENGTH),
         (Static::Date, K::Timestamp) => Static::Timestamp(0),
         (Static::Date, K::TimestampTz) => Static::TimestampTz(0),
         (Static::Time(p), K::TimeTz) => Static::TimeTz(*p),
         (Static::Timestamp(p), K::TimestampTz) => Static::TimestampTz(*p),
-        (Static::Array(_), K::Bag) => Static::Bag(BagType::new_any()),
+        // The bag keeps the array's element, so that the bag merge computes the element
+        // supertype (SQL:2023 9.5 SR 3h, 3i).
+        (Static::Array(a), K::Bag) => Static::Bag(BagType::new(Box::new(a.element_type().clone()))),
         _ => return None,
     };
     Some(new_shape(ty))
 }
 
-/// The merge of the parameters of two shapes of one kind.
-fn merge_parameterized(a: &PartiqlShape, b: &PartiqlShape) -> Option<PartiqlShape> {
+/// The start and end fields of an interval qualifier, numbered from the most significant field
+/// of its family (`YEAR`, `MONTH`; `DAY`, `HOUR`, `MINUTE`, `SECOND`).
+fn interval_fields(q: IntervalQualifier) -> (u8, u8) {
+    use IntervalQualifier as Q;
+    match q {
+        Q::Year | Q::Day => (0, 0),
+        Q::Month | Q::Hour => (1, 1),
+        Q::Minute => (2, 2),
+        Q::Second => (3, 3),
+        Q::YearToMonth | Q::DayToHour => (0, 1),
+        Q::DayToMinute => (0, 2),
+        Q::DayToSecond => (0, 3),
+        Q::HourToMinute => (1, 2),
+        Q::HourToSecond => (1, 3),
+        Q::MinuteToSecond => (2, 3),
+    }
+}
+
+/// The qualifier of `family` from field `start` to field `end` (see [`interval_fields`]).
+fn interval_qualifier(family: IntervalFamily, start: u8, end: u8) -> Option<IntervalQualifier> {
+    use IntervalQualifier as Q;
+    let q = match (family, start, end) {
+        (IntervalFamily::YearMonth, 0, 0) => Q::Year,
+        (IntervalFamily::YearMonth, 1, 1) => Q::Month,
+        (IntervalFamily::YearMonth, 0, 1) => Q::YearToMonth,
+        (IntervalFamily::DayTime, 0, 0) => Q::Day,
+        (IntervalFamily::DayTime, 1, 1) => Q::Hour,
+        (IntervalFamily::DayTime, 2, 2) => Q::Minute,
+        (IntervalFamily::DayTime, 3, 3) => Q::Second,
+        (IntervalFamily::DayTime, 0, 1) => Q::DayToHour,
+        (IntervalFamily::DayTime, 0, 2) => Q::DayToMinute,
+        (IntervalFamily::DayTime, 0, 3) => Q::DayToSecond,
+        (IntervalFamily::DayTime, 1, 2) => Q::HourToMinute,
+        (IntervalFamily::DayTime, 1, 3) => Q::HourToSecond,
+        (IntervalFamily::DayTime, 2, 3) => Q::MinuteToSecond,
+        _ => return None,
+    };
+    Some(q)
+}
+
+/// Two intervals of one family: from the more significant start field to the less significant
+/// end field, with the larger precisions (SQL:2023 9.5 SR 3e).
+fn merge_intervals(x: &IntervalType, y: &IntervalType) -> Option<IntervalType> {
+    let ((xs, xe), (ys, ye)) = (
+        interval_fields(x.qualifier()),
+        interval_fields(y.qualifier()),
+    );
+    let q = interval_qualifier(x.family(), xs.min(ys), xe.max(ye))?;
+    Some(IntervalType::new(
+        q,
+        x.precision().max(y.precision()),
+        x.fractional_precision().max(y.fractional_precision()),
+    ))
+}
+
+/// Two closed structs merged by field name: both must have unique names and the same set of
+/// names; each merged field is the supertype of the two, optional if either is. The fields are
+/// built in name order, so the result does not depend on the order of the operands.
+fn merge_fields_by_name(x: &StructType, y: &StructType, depth: usize) -> Option<StructType> {
+    let unique = |s: &StructType| {
+        let mut names: Vec<&str> = s.fields().map(|f| f.name()).collect();
+        let n = names.len();
+        names.sort_unstable();
+        names.dedup();
+        names.len() == n
+    };
+    if !unique(x) || !unique(y) || x.fields().count() != y.fields().count() {
+        return None;
+    }
+    let mut xs: Vec<&StructField> = x.fields().collect();
+    xs.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+    let mut fields = IndexSet::new();
+    for f in xs {
+        let g = y.fields().find(|g| g.name() == f.name())?;
+        let ty = nested_supertype(f.ty(), g.ty(), depth)?;
+        fields.insert(if f.is_optional() || g.is_optional() {
+            StructField::new_optional(f.name(), ty)
+        } else {
+            StructField::new(f.name(), ty)
+        });
+    }
+    Some(StructType::new(
+        [
+            StructConstraint::Open(false),
+            StructConstraint::Fields(fields),
+        ]
+        .into(),
+    ))
+}
+
+/// The merge of the parameters of two shapes of one kind. Every variant is listed, so that a
+/// new one must be handled here.
+fn merge_parameterized(a: &PartiqlShape, b: &PartiqlShape, depth: usize) -> Option<PartiqlShape> {
     let (Some(sa), Some(sb)) = (static_of(a), static_of(b)) else {
+        // One kind and no static payload: both are `DYNAMIC`.
         return Some(a.clone());
     };
     // `min(38, max(p1 - s1, p2 - s2) + max(s1, s2))`, in signed arithmetic, since a scale may
@@ -558,9 +708,22 @@ fn merge_parameterized(a: &PartiqlShape, b: &PartiqlShape) -> Option<PartiqlShap
     let decimal = |(p1, s1): (usize, usize), (p2, s2): (usize, usize)| {
         let scale = s1.max(s2);
         let digits = (p1 as i128 - s1 as i128).max(p2 as i128 - s2 as i128) + scale as i128;
-        (digits.clamp(0, 38) as usize, scale)
+        (
+            digits.clamp(0, MAX_DECIMAL_PRECISION as i128) as usize,
+            scale,
+        )
     };
     let ty = match (sa, sb) {
+        // No parameters: the type itself, built fresh so that neither side's id is kept.
+        (Static::Bool, _)
+        | (Static::Int8, _)
+        | (Static::Int16, _)
+        | (Static::Int32, _)
+        | (Static::Int64, _)
+        | (Static::Float32, _)
+        | (Static::Float64, _)
+        | (Static::String, _)
+        | (Static::Date, _) => sa.clone(),
         (Static::DecimalP(p1, s1), Static::DecimalP(p2, s2)) => {
             let (p, s) = decimal((*p1, *s1), (*p2, *s2));
             Static::DecimalP(p, s)
@@ -577,38 +740,75 @@ fn merge_parameterized(a: &PartiqlShape, b: &PartiqlShape) -> Option<PartiqlShap
         (Static::TimeTz(x), Static::TimeTz(y)) => Static::TimeTz(*x.max(y)),
         (Static::Timestamp(x), Static::Timestamp(y)) => Static::Timestamp(*x.max(y)),
         (Static::TimestampTz(x), Static::TimestampTz(y)) => Static::TimestampTz(*x.max(y)),
+        (Static::Interval(x), Static::Interval(y)) => Static::Interval(merge_intervals(x, y)?),
         (Static::Array(x), Static::Array(y)) => {
-            let e = common_supertype(x.element_type(), y.element_type())?;
+            let e = nested_supertype(x.element_type(), y.element_type(), depth)?;
             Static::Array(ArrayType::new(Box::new(e)))
         }
         (Static::Bag(x), Static::Bag(y)) => {
-            let e = common_supertype(x.element_type(), y.element_type())?;
+            let e = nested_supertype(x.element_type(), y.element_type(), depth)?;
             Static::Bag(BagType::new(Box::new(e)))
         }
+        (Static::Map(x), Static::Map(y)) => {
+            let k = nested_supertype(x.key_type(), y.key_type(), depth)?;
+            let v = nested_supertype(x.value_type(), y.value_type(), depth)?;
+            // Map keys are never `DYNAMIC` or `UNKNOWN`, so neither is their supertype; the
+            // check of `MapType::new` still applies.
+            Static::Map(MapType::new(k, v).ok()?)
+        }
         // VARIANTs of different encodings are different types.
-        (Static::Variant(x), Static::Variant(y)) => return (x == y).then(|| a.clone()),
-        (Static::Struct(x), Static::Struct(y)) if x.is_closed() && y.is_closed() => {
-            if !(x.is_row() && y.is_row()) {
-                // A `Fields` set has no order to merge by.
-                return (x == y).then(|| a.clone());
-            }
-            let (xf, yf): (Vec<_>, Vec<_>) = (x.fields().collect(), y.fields().collect());
-            if xf.len() != yf.len() {
+        (Static::Variant(x), Static::Variant(y)) => {
+            if x != y {
                 return None;
             }
-            let mut fields = Vec::with_capacity(xf.len());
-            for (f, g) in xf.into_iter().zip(yf) {
-                let ty = common_supertype(f.ty(), g.ty())?;
-                let name = if f.name() == g.name() { f.name() } else { "_" };
-                fields.push(if f.is_optional() || g.is_optional() {
-                    StructField::new_optional(name, ty)
-                } else {
-                    StructField::new(name, ty)
-                });
-            }
-            Static::Struct(StructType::new_row(fields))
+            sa.clone()
         }
-        _ => return Some(a.clone()),
+        (Static::Struct(x), Static::Struct(y)) => {
+            if !x.is_closed() && !y.is_closed() {
+                // Two open structs: an open struct; declared fields are not part of the kind.
+                Static::Struct(StructType::new_any())
+            } else if x.is_row() && y.is_row() {
+                let (xf, yf): (Vec<_>, Vec<_>) = (x.fields().collect(), y.fields().collect());
+                if xf.len() != yf.len() {
+                    return None;
+                }
+                let mut fields = Vec::with_capacity(xf.len());
+                for (f, g) in xf.into_iter().zip(yf) {
+                    let ty = nested_supertype(f.ty(), g.ty(), depth)?;
+                    let name = if f.name() == g.name() { f.name() } else { "_" };
+                    fields.push(if f.is_optional() || g.is_optional() {
+                        StructField::new_optional(name, ty)
+                    } else {
+                        StructField::new(name, ty)
+                    });
+                }
+                Static::Struct(StructType::new_row(fields))
+            } else {
+                // A closed struct whose fields are not an ordered list has no order to merge by.
+                Static::Struct(merge_fields_by_name(x, y, depth)?)
+            }
+        }
+        // Shapes without a kind never reach here; mismatched variants of one kind do not exist.
+        (Static::Int, _)
+        | (Static::Decimal, _)
+        | (Static::DateTime, _)
+        | (Static::Graph(), _)
+        | (Static::DecimalP(..), _)
+        | (Static::NumericP(..), _)
+        | (Static::StringFixed(_), _)
+        | (Static::StringVarying(_), _)
+        | (Static::Clob(_), _)
+        | (Static::Blob(_), _)
+        | (Static::Time(_), _)
+        | (Static::TimeTz(_), _)
+        | (Static::Timestamp(_), _)
+        | (Static::TimestampTz(_), _)
+        | (Static::Interval(_), _)
+        | (Static::Array(_), _)
+        | (Static::Bag(_), _)
+        | (Static::Map(_), _)
+        | (Static::Variant(_), _)
+        | (Static::Struct(_), _) => return None,
     };
     Some(new_shape(ty))
 }
