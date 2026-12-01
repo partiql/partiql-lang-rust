@@ -1296,6 +1296,14 @@ ExprPrecedence09: Synth<ast::Expr> = {
            }, lo..hi)
        ))
     },
+    // `<period> OVERLAPS <period>`, at the level of BETWEEN, IN and LIKE
+    <lo:@L> <l:ExprPrecedence09> "OVERLAPS" <r:ExprPrecedence08> <hi:@R> =>
+       Synth::empty(ast::Expr::Overlaps(
+           state.node(ast::Overlaps {
+               lhs: Box::new(l.data),
+               rhs: Box::new(r.data),
+           }, lo..hi)
+       )),
     // PartiQL extension to treat `(<g>MATCH <patt>)` as an expression.
     <gm:ParenGraphMatch> => Synth::empty(gm),
     <ExprPrecedence08>,
@@ -2157,6 +2165,7 @@ NonReservedKeyword: &'input str = {
     "ANY",
     "SIMPLE",
     "TO",
+    "OVERLAPS",
     <GraphNonReservedKeyword>
 }
 
@@ -2371,6 +2380,7 @@ extern {
         "THEN" => lexer::Token::Then,
         "INTERVAL" => lexer::Token::Interval,
         "TO" => lexer::Token::To(<&'input str>),
+        "OVERLAPS" => lexer::Token::Overlaps(<&'input str>),
         "TRUE" => lexer::Token::True,
         "UNION" => lexer::Token::Union,
         "UNPIVOT" => lexer::Token::Unpivot,

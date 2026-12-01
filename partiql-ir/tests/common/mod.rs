@@ -35,6 +35,11 @@ pub fn row(fields: &[(&str, PartiqlShape)]) -> PartiqlShape {
     b().new_row(fields.iter().map(|(n, t)| StructField::new(n, t.clone())))
 }
 
+/// `ARRAY<DYNAMIC>`, the type of a test-only array of mixed expressions.
+pub fn array_of_dynamic() -> PartiqlShape {
+    b().new_array_of(PartiqlShape::Dynamic)
+}
+
 pub fn bag(elem: PartiqlShape) -> PartiqlShape {
     b().new_bag_of(elem)
 }
@@ -161,7 +166,9 @@ pub fn every_node() -> Plan {
         distinct.ty().clone(),
         distinct,
         vec![Exclusion::new(
-            var(),
+            t.clone(),
+            0,
+            0,
             vec![
                 ExclusionItem::struct_symbol(
                     "a",
@@ -172,7 +179,8 @@ pub fn every_node() -> Plan {
                 ),
                 ExclusionItem::struct_key("B", vec![ExclusionItem::struct_wildcard(vec![])]),
             ],
-        )],
+        )
+        .unwrap()],
     );
     let sort_key = || Collation::new(Rex::var(bool_(), 0, 1), Order::Desc, Nulls::Last);
     let sort = Rel::sort(exclude.ty().clone(), exclude, vec![sort_key()]);

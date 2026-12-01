@@ -241,7 +241,6 @@ mod tests {
             other => panic!("{q}: not a literal: {other:?}"),
         }
     }
-
     mod literals {
         use super::*;
 
@@ -705,10 +704,26 @@ mod tests {
             assert!(parse_partiql("SELECT t.to\u{20ac} FROM t").is_err());
         }
 
-        // Any non-reserved keyword may name a function argument, as an identifier may.
+        // INTERVAL and OVERLAPS together: intervals as period bounds, and TO and OVERLAPS as
+        // names in one query.
         #[test]
-        fn non_reserved_keyword_argument_name() {
-            for query in ["f(to: 1)", "f(any: 1)", "f(simple: 1, to: 2)"] {
+        fn interval_with_overlaps() {
+            let q = "(t.a, t.a + INTERVAL '1' DAY) OVERLAPS (t.b, INTERVAL '2:30' HOUR TO MINUTE)";
+            match parse_expr(q) {
+                ast::Expr::Overlaps(o) => {
+                    assert!(matches!(*o.node.lhs, ast::Expr::List(_)), "{q}");
+                }
+                other => panic!("{q}: {other:?}"),
+            }
+            assert_round_trip(q);
+            assert_round_trip("SELECT to, overlaps, f(to: 1, overlaps: 2) FROM t");
+            assert_round_trip("(x, INTERVAL -'1' DAY) OVERLAPS (y, z) AND t.to");
+        }
+
+        // `TO`, like the other non-reserved keywords, may name a function argument.
+        #[test]
+        fn to_argument_name() {
+            for query in ["f(to: 1)", "f(simple: 1, to: 2)"] {
                 parse!(query);
             }
         }
@@ -790,6 +805,192 @@ mod tests {
             ] {
                 let printed = parse!(text).to_pretty_string(80).unwrap();
                 assert_eq!(shape(&printed), shape(text), "{text} -> {printed}");
+            }
+        }
+    }
+
+    mod overlaps {
+        use super::*;
+
+        fn bin(q: &str) -> ast::BinOp {
+            match parse_expr(q) {
+                ast::Expr::BinOp(b) => b.node,
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        /// The `Overlaps` node parsed from `q`.
+        fn ovl(q: &str) -> ast::Overlaps {
+            match parse_expr(q) {
+                ast::Expr::Overlaps(o) => o.node,
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        fn is_ovl(e: &ast::Expr) -> bool {
+            matches!(e, ast::Expr::Overlaps(_))
+        }
+
+        // `<period> OVERLAPS <period>`
+        #[test]
+        fn overlaps() {
+            for query in [
+                "(DATE '2023-01-01', DATE '2023-01-10') OVERLAPS (DATE '2023-01-05', DATE '2023-01-15')",
+                "(TIME '10:00:00', TIME '12:00:00') OVERLAPS (TIME '11:00:00', TIME '13:00:00')",
+                "(t.a, t.b) overlaps (t.c, t.d)",
+                "[DATE '2023-01-01', DATE '2023-01-10'] OVERLAPS <<DATE '2023-01-05', DATE '2023-01-15'>>",
+            ] {
+                ovl(query);
+            }
+            // binds tighter than `AND` and `=`, looser than `||`
+            let b = bin("(a, b) OVERLAPS (c, d) AND x");
+            assert_eq!(b.kind, ast::BinOpKind::And);
+            assert!(is_ovl(&b.lhs));
+            let b = bin("(a, b) OVERLAPS (c, d) = TRUE");
+            assert_eq!(b.kind, ast::BinOpKind::Eq);
+            let b = ovl("a || b OVERLAPS c || d");
+            assert!(
+                matches!(*b.lhs, ast::Expr::BinOp(ref l) if l.node.kind == ast::BinOpKind::Concat)
+            );
+            assert!(
+                matches!(*b.rhs, ast::Expr::BinOp(ref r) if r.node.kind == ast::BinOpKind::Concat)
+            );
+            // left-associative
+            let b = ovl("a OVERLAPS b OVERLAPS c");
+            assert!(is_ovl(&b.lhs));
+            for query in [
+                "SELECT (DATE '2023-01-01', DATE '2023-01-10') OVERLAPS (DATE '2023-01-05', DATE '2023-01-15') FROM T",
+                "SELECT * FROM T WHERE (T.a, T.b) OVERLAPS (T.c, T.d) AND T.e",
+                "SELECT (T.col_date, T.col_date) OVERLAPS (DATE '2023-01-01', DATE '2023-12-31') FROM T_INTERVALS as T",
+            ] {
+                parse!(query);
+            }
+            // `OVERLAPS` is non-reserved: it still names a variable.
+            parse!("SELECT overlaps FROM t");
+            parse!("(overlaps, b) OVERLAPS (c, overlaps)");
+            parse!("SELECT CAST(t.overlaps AS INT), COUNT(DISTINCT t.overlaps) FROM t");
+            parse!("SELECT f(overlaps: 1) FROM t");
+            assert!(parse_partiql("(a, b) OVERLAPS").is_err());
+        }
+
+        // Comparisons and `IS` keep their own levels, looser than OVERLAPS, so these trees
+        // nest OVERLAPS inside them.
+        #[test]
+        fn overlaps_precedence_vs_comparisons() {
+            // `x = ((a, b) OVERLAPS (c, d))`
+            let b = bin("x = (a, b) OVERLAPS (c, d)");
+            assert_eq!(b.kind, ast::BinOpKind::Eq);
+            assert!(is_ovl(&b.rhs));
+            // `x IS (NULL OVERLAPS y)`
+            let b = bin("x IS NULL OVERLAPS y");
+            assert_eq!(b.kind, ast::BinOpKind::Is);
+            assert!(is_ovl(&b.rhs));
+            // `(p AND ((a, b) OVERLAPS (c, d))) OR q`
+            let b = bin("p AND (a, b) OVERLAPS (c, d) OR q");
+            assert_eq!(b.kind, ast::BinOpKind::Or);
+            match *b.lhs {
+                ast::Expr::BinOp(ref l) => {
+                    assert_eq!(l.node.kind, ast::BinOpKind::And);
+                    assert!(is_ovl(&l.node.rhs));
+                }
+                ref other => panic!("{other:?}"),
+            }
+        }
+
+        // `OVERLAPS` is a keyword, so it no longer names an alias, a table or an EXCLUDE path
+        // step unless quoted; these parsed before.
+        #[test]
+        fn overlaps_as_name_needs_quotes() {
+            for (bare, quoted) in [
+                (
+                    "SELECT x AS overlaps FROM t",
+                    r#"SELECT x AS "overlaps" FROM t"#,
+                ),
+                ("SELECT x overlaps FROM t", r#"SELECT x "overlaps" FROM t"#),
+                (
+                    "SELECT * FROM t AS overlaps",
+                    r#"SELECT * FROM t AS "overlaps""#,
+                ),
+                (
+                    "SELECT * FROM t AS x AT overlaps",
+                    r#"SELECT * FROM t AS x AT "overlaps""#,
+                ),
+                (
+                    "SELECT * EXCLUDE t.overlaps FROM t AS t",
+                    r#"SELECT * EXCLUDE t."overlaps" FROM t AS t"#,
+                ),
+                (
+                    "SELECT x FROM t GROUP BY x GROUP AS overlaps",
+                    r#"SELECT x FROM t GROUP BY x GROUP AS "overlaps""#,
+                ),
+                ("CREATE TABLE overlaps", r#"CREATE TABLE "overlaps""#),
+                (
+                    "INSERT INTO overlaps SELECT * FROM t",
+                    r#"INSERT INTO "overlaps" SELECT * FROM t"#,
+                ),
+            ] {
+                assert!(parse_partiql(bare).is_err(), "{bare}");
+                parse!(quoted);
+            }
+        }
+
+        // A lexing error right after OVERLAPS is reported, not dropped.
+        #[test]
+        fn overlaps_lex_error_after() {
+            assert!(parse_partiql("a OVERLAPS\u{20ac} b").is_err());
+            assert!(parse_partiql("SELECT t.overlaps\u{20ac} FROM t").is_err());
+        }
+
+        // `overlaps` as a function name and OVERLAPS inside a special form still parse.
+        #[test]
+        fn overlaps_in_calls() {
+            match parse_expr("overlaps(1, 2)") {
+                ast::Expr::Call(c) => assert_eq!(c.node.func_name.value, "overlaps"),
+                other => panic!("{other:?}"),
+            }
+            match parse_expr("CAST((a, b) OVERLAPS (c, d) AS BOOL)") {
+                ast::Expr::Call(c) => match &c.node.args[0].node {
+                    ast::CallArg::Positional(e) => assert!(is_ovl(e), "{e:?}"),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // Known gap, recorded here: a lexing error right after a function argument's name is
+        // dropped by the special-form preprocessor's look-ahead (`parse_fn_expr` in
+        // preprocessor.rs discards the error it peeks past), so the bad character vanishes
+        // (`f(any\u{20ac}: 1)` parses as `f(any: 1)`). The same happens on main for an
+        // identifier (`f(foo\u{20ac}: 1)`). When the look-ahead re-emits the error, these become
+        // errors and this test changes.
+        #[test]
+        fn lex_error_after_argument_name_is_dropped() {
+            for (bad, good) in [
+                ("f(any\u{20ac}: 1)", "f(any: 1)"),
+                ("f(foo\u{20ac}: 1)", "f(foo: 1)"),
+            ] {
+                assert_eq!(shape(bad), shape(good), "{bad}");
+            }
+        }
+
+        // Any non-reserved keyword may name a function argument, as an identifier may.
+        #[test]
+        fn non_reserved_keyword_argument_name() {
+            for query in ["f(overlaps: 1)", "f(any: 1)", "f(simple: 1, overlaps: 2)"] {
+                parse!(query);
+            }
+        }
+
+        // The pretty-printed predicate parses back to the same operator.
+        #[test]
+        fn overlaps_pretty_round_trip() {
+            for q in [
+                "(a, b) OVERLAPS (c, d)",
+                "(DATE '2023-01-01', x) OVERLAPS [y, z]",
+                "(a, b) OVERLAPS (c, d) OVERLAPS (e, f)",
+                "x = (a, b) OVERLAPS (c, d)",
+            ] {
+                assert_round_trip(q);
             }
         }
     }

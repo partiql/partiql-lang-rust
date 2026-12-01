@@ -40,10 +40,19 @@
 //! map of its key and value types, whose key is neither `DYNAMIC` nor `Undefined`, nor a union
 //! with such a member, as `MapType::new` requires (the MAP type RFC disallows NULL and MISSING
 //! keys); so `MAP{NULL: 1}` has no map type, and a typer reports such a map as an error. Other
-//! types (e.g. a `RexCall`'s, a `RexLit`'s) are set by the typer and are not compared.
-//! Structurally: an `Exclusion` has a `RexVar` variable and at least one item. A `RelWindow`'s
-//! `bindings` are not checked (see [`crate::RelOp::Window`]): there may be fewer of them than
-//! functions.
+//! types (e.g. a `RexCall`'s) are set by the typer and are only checked for their kind, below.
+//!
+//! A node whose operator fixes its type's kind has a type of that kind, and not `DYNAMIC`:
+//! `EXISTS`/`UNIQUE`, `IN` and quantified comparisons with a subquery are `BOOL`; struct, spread
+//! and pivot constructors are structs (or rows); array and bag constructors are an `ARRAY` and a
+//! `BAG`; `SELECT` and a non-scalar subquery are a `BAG` or `ARRAY`. A literal with a present
+//! value has a type that can hold it: `DYNAMIC` holds any value, an integer may be typed as any
+//! numeric type, a tuple as a struct or map, and a variant (an embedded document) as any type;
+//! an absent literal may have any type. Integer ranges and datetime precision are not checked.
+//!
+//! An `Exclusion` always has a `RexVar` variable and at least one item: its constructors enforce
+//! that. A `RelWindow`'s `bindings` are not checked (see [`crate::RelOp::Window`]): there may be
+//! fewer of them than functions.
 //!
 //! A plan nesting deeper than [`MAX_DEPTH`] (counting `Rex`/`Rel` nodes, nested shapes, nested
 //! literal values and EXCLUDE path steps) is rejected before anything else is checked, without
@@ -59,7 +68,7 @@ use crate::rex::{Rex, RexOp};
 use crate::visit::{walk_rel, walk_rex, Visitor};
 use partiql_types::{PartiqlNoIdShapeBuilder, PartiqlShape, ShapeResultError, Static};
 use partiql_value::datum::Datum;
-use partiql_value::{Graph, Value};
+use partiql_value::{DateTime, Graph, Value};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter, Write};
 
@@ -86,6 +95,37 @@ impl Violation {
 impl Display for Violation {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.path, self.kind)
+    }
+}
+
+/// The kind a [`ViolationKind::KindMismatch`] node's type should have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExpectedKind {
+    /// `BOOL` (subquery tests, IN and quantified comparisons).
+    Bool,
+    /// A struct or row (struct, spread and pivot).
+    Struct,
+    /// `ARRAY` (array constructors).
+    Array,
+    /// `BAG` (bag constructors).
+    Bag,
+    /// A `BAG` or `ARRAY` (SELECT and non-scalar subqueries).
+    Collection,
+    /// A type that can hold the literal's value.
+    LiteralValue,
+}
+
+impl Display for ExpectedKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ExpectedKind::Bool => "BOOL",
+            ExpectedKind::Struct => "a struct or row",
+            ExpectedKind::Array => "an ARRAY",
+            ExpectedKind::Bag => "a BAG",
+            ExpectedKind::Collection => "a BAG or ARRAY",
+            ExpectedKind::LiteralValue => "able to hold the literal's value",
+        })
     }
 }
 
@@ -117,15 +157,14 @@ pub enum ViolationKind {
     CastTypeNotTarget,
     /// A `RexMap` whose type is not the map of its key and value types.
     MapTypeNotDeclared,
+    /// A node whose type is not of the kind its operator produces (e.g. `EXISTS` typed other
+    /// than `BOOL`), or a literal whose type cannot hold its value. `expected` names the kind.
+    KindMismatch { expected: ExpectedKind },
     /// A `RexMap` whose key type is `DYNAMIC` (or a union with that member).
     DynamicMapKey,
     /// A `RexMap` whose key type is `Undefined` (or a union with that member); the MAP type RFC
     /// disallows NULL and MISSING keys.
     UndefinedMapKey,
-    /// An `Exclusion` whose variable is not a `RexVar`.
-    ExclusionVarNotVar,
-    /// An `Exclusion` without items.
-    ExclusionWithoutItems,
 }
 
 impl Display for ViolationKind {
@@ -148,12 +187,11 @@ impl Display for ViolationKind {
             ViolationKind::MapTypeNotDeclared => {
                 write!(f, "map type is not MAP<key_type, value_type>")
             }
+            ViolationKind::KindMismatch { expected } => write!(f, "type is not {expected}"),
             ViolationKind::DynamicMapKey => write!(f, "map key type is DYNAMIC"),
             ViolationKind::UndefinedMapKey => {
                 write!(f, "map key type is Undefined")
             }
-            ViolationKind::ExclusionVarNotVar => write!(f, "exclusion variable is not a RexVar"),
-            ViolationKind::ExclusionWithoutItems => write!(f, "exclusion has no items"),
         }
     }
 }
@@ -437,6 +475,13 @@ fn check_node(node: &TreeNode<'_>, path: &str, out: &mut Vec<Violation>) {
         if present && rex.ty().is_undefined() {
             push(out, join(path, "type"), ViolationKind::Undefined)
         }
+        if let Some(expected) = kind_mismatch(rex) {
+            push(
+                out,
+                join(path, "type"),
+                ViolationKind::KindMismatch { expected },
+            )
+        }
     }
     match node.source {
         Some(Source::Rex(rex)) => match rex.op() {
@@ -480,24 +525,118 @@ fn check_node(node: &TreeNode<'_>, path: &str, out: &mut Vec<Violation>) {
             }
             _ => {}
         },
-        Some(Source::Rel(rel)) => {
-            if let RelOp::Exclude { exclusions, .. } = rel.op() {
-                for (i, e) in exclusions.iter().enumerate() {
-                    if !matches!(e.var().op(), RexOp::Var { .. }) {
-                        let p = join(path, &format!("exclusions[{i}].var"));
-                        push(out, p, ViolationKind::ExclusionVarNotVar);
-                    }
-                    if e.items().is_empty() {
-                        let p = join(path, &format!("exclusions[{i}]"));
-                        push(out, p, ViolationKind::ExclusionWithoutItems);
-                    }
-                }
-            }
-        }
+        Some(Source::Rel(_)) => {}
         None => {}
     }
     for (role, child) in &node.children {
         check_node(child, &join(path, role), out);
+    }
+}
+
+/// The kind `rex`'s operator fixes, if its type is not of that kind; `None` when the type fits,
+/// the operator fixes no kind, or the type is `Undefined` or a union (reported elsewhere).
+fn kind_mismatch(rex: &Rex) -> Option<ExpectedKind> {
+    let ty = rex.ty();
+    if ty.is_undefined() || matches!(ty, PartiqlShape::AnyOf(_)) {
+        return None;
+    }
+    let st = match ty {
+        PartiqlShape::Static(st) => Some(st.ty()),
+        _ => None,
+    };
+    let is = |f: fn(&Static) -> bool| st.is_some_and(f);
+    let (ok, expected) = match rex.op() {
+        RexOp::SubqueryTest { .. } | RexOp::SubqueryIn { .. } | RexOp::SubqueryComp { .. } => {
+            (is(|s| matches!(s, Static::Bool)), ExpectedKind::Bool)
+        }
+        RexOp::Struct { .. } | RexOp::Spread { .. } | RexOp::Pivot { .. } => {
+            (is(|s| matches!(s, Static::Struct(_))), ExpectedKind::Struct)
+        }
+        RexOp::Array { .. } => (is(|s| matches!(s, Static::Array(_))), ExpectedKind::Array),
+        RexOp::Bag { .. } => (is(|s| matches!(s, Static::Bag(_))), ExpectedKind::Bag),
+        RexOp::Select { .. } | RexOp::Subquery { scalar: false, .. } => (
+            is(|s| matches!(s, Static::Bag(_) | Static::Array(_))),
+            ExpectedKind::Collection,
+        ),
+        RexOp::Lit { value } => (literal_fits(value, ty), ExpectedKind::LiteralValue),
+        _ => return None,
+    };
+    (!ok).then_some(expected)
+}
+
+/// Whether a literal with `value` may be typed `ty`: an absent value fits any type (typed plans
+/// carry typed absent literals), `DYNAMIC` holds anything, and otherwise the value's kind must
+/// be the type's kind (an integer may also be typed as any numeric type, a tuple as a map with
+/// a string key type, and a variant as any type; a datetime must have its own datetime kind,
+/// e.g. a TIME value is not a DATE).
+fn literal_fits(value: &Value, ty: &PartiqlShape) -> bool {
+    if value.is_absent() {
+        return true;
+    }
+    let st = match ty {
+        PartiqlShape::Dynamic => return true,
+        PartiqlShape::Static(st) => st.ty(),
+        _ => return true,
+    };
+    // A VARIANT may hold any value (e.g. a decoded embedded document).
+    if matches!(st, Static::Variant(_)) {
+        return true;
+    }
+    match value {
+        Value::Boolean(_) => matches!(st, Static::Bool),
+        Value::Integer(_) => matches!(
+            st,
+            Static::Float32
+                | Static::Float64
+                | Static::Int
+                | Static::Int8
+                | Static::Int16
+                | Static::Int32
+                | Static::Int64
+                | Static::Decimal
+                | Static::DecimalP(..)
+                | Static::NumericP(..)
+        ),
+        Value::Real(_) => matches!(st, Static::Float32 | Static::Float64),
+        Value::Decimal(_) => {
+            matches!(
+                st,
+                Static::Decimal | Static::DecimalP(..) | Static::NumericP(..)
+            )
+        }
+        Value::String(_) => matches!(
+            st,
+            Static::String | Static::StringFixed(_) | Static::StringVarying(_) | Static::Clob(_)
+        ),
+        Value::Blob(_) => matches!(st, Static::Blob(_)),
+        Value::DateTime(d) => match **d {
+            DateTime::Date(_) => matches!(st, Static::Date),
+            DateTime::Time(_) => matches!(st, Static::Time(_)),
+            DateTime::TimeWithTz(..) => matches!(st, Static::TimeTz(_)),
+            DateTime::Timestamp(_) => matches!(st, Static::Timestamp(_)),
+            DateTime::TimestampWithTz(_) => matches!(st, Static::TimestampTz(_)),
+            // `DateTime` is non-exhaustive: a kind added later is not checked.
+            _ => true,
+        },
+        Value::List(_) => matches!(st, Static::Array(_)),
+        Value::Bag(_) => matches!(st, Static::Bag(_)),
+        // A tuple's keys are strings, so only a map with a string key type can hold it.
+        Value::Tuple(_) => match st {
+            Static::Struct(_) => true,
+            Static::Map(m) => matches!(
+                m.key_type(),
+                PartiqlShape::Static(k) if matches!(
+                    k.ty(),
+                    Static::String | Static::StringFixed(_) | Static::StringVarying(_)
+                )
+            ),
+            _ => false,
+        },
+        Value::Graph(_) => matches!(st, Static::Graph()),
+        // An embedded document may be typed by its content.
+        Value::Variant(_) => true,
+        // `Value` is non-exhaustive: a kind added later is not checked.
+        _ => true,
     }
 }
 

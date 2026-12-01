@@ -120,6 +120,7 @@ fn category(tok: &Token<'_>) -> Category {
         Any(_)
         | Simple(_)
         | To(_)
+        | Overlaps(_)
         | Acyclic(_)
         | Bindings(_)
         | Bound(_)
@@ -465,6 +466,23 @@ mod tests {
                 ("c", Identifier),
                 ("->", Operator),
                 ("label", NonReservedKeyword),
+            ]
+        );
+    }
+
+    // INTERVAL is reserved; TO and OVERLAPS are non-reserved keywords.
+    #[test]
+    fn interval_and_overlaps_keywords() {
+        use Category::*;
+        assert_eq!(
+            kinds("INTERVAL '1' DAY TO HOUR overlaps"),
+            vec![
+                ("INTERVAL", Keyword),
+                ("'1'", String),
+                ("DAY", Identifier),
+                ("TO", NonReservedKeyword),
+                ("HOUR", Identifier),
+                ("overlaps", NonReservedKeyword),
             ]
         );
     }

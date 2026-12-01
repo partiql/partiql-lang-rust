@@ -413,6 +413,8 @@ pub enum Expr {
     Like(AstNode<Like>),
     Between(AstNode<Between>),
     In(AstNode<In>),
+    /// `<period> OVERLAPS <period>`
+    Overlaps(AstNode<Overlaps>),
     Case(AstNode<Case>),
     /// Constructors
     Struct(AstNode<Struct>),
@@ -443,6 +445,7 @@ impl IdAnnotated<NodeId> for Expr {
             Expr::Like(l) => l.id(),
             Expr::Between(l) => l.id(),
             Expr::In(l) => l.id(),
+            Expr::Overlaps(o) => o.id(),
             Expr::Case(c) => c.id(),
             Expr::Struct(s) => s.id(),
             Expr::Bag(b) => b.id(),
@@ -628,6 +631,17 @@ pub struct Between {
     pub value: Box<Expr>,
     pub from: Box<Expr>,
     pub to: Box<Expr>,
+}
+
+/// The `OVERLAPS` predicate, `<lhs> OVERLAPS <rhs>`, e.g. `(d1, d2) OVERLAPS (d3, d4)`. Each
+/// side is a period, written as any expression (a pair, a list or a bag); it is a predicate of
+/// its own, like `Between`, so that lowering can treat its operands as periods rather than as
+/// scalar values.
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Overlaps {
+    pub lhs: Box<Expr>,
+    pub rhs: Box<Expr>,
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]
