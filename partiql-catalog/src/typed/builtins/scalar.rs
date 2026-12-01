@@ -117,7 +117,7 @@ fn is_type(name: &str) -> Arc<dyn FnOverload> {
     hidden_fn(&format!("is_{name}"), [dynamic()], bool_())
 }
 
-/// `coll_<agg>_<set>(value: BAG) -> DYNAMIC`, an aggregation over a collection value: declared
+/// `coll_<agg>_<set>(value: BAG<DYNAMIC>) -> DYNAMIC`, an aggregation over a collection value: declared
 /// under its hidden name, while its one instance has the unhidden name.
 #[derive(Debug)]
 struct CollectionAggregation {

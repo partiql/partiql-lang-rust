@@ -133,9 +133,20 @@ fn inst(f: &Arc<dyn FnOverload>, args: &[PartiqlShape]) -> String {
 /// instantiated under the unhidden one.
 fn instance_name(name: &str) -> String {
     match name.strip_prefix(HIDDEN_ROUTINE_PREFIX) {
-        Some(rest) if rest.starts_with("coll_") => rest.to_string(),
+        Some(rest) if collection_aggregations().iter().any(|c| c == rest) => rest.to_string(),
         _ => name.to_string(),
     }
+}
+
+/// The sixteen collection aggregations, `coll_<agg>_<set>`.
+fn collection_aggregations() -> Vec<String> {
+    let mut out = vec![];
+    for set in ["all", "distinct"] {
+        for agg in ["any", "avg", "count", "every", "max", "min", "some", "sum"] {
+            out.push(format!("coll_{agg}_{set}"));
+        }
+    }
+    out
 }
 
 fn u() -> PartiqlShape {
@@ -1704,21 +1715,53 @@ fn dynamic_arguments_are_dispatched_not_instantiated() {
 
 #[test]
 fn collection_aggregations_are_instantiated_under_their_unhidden_names() {
-    for agg in ["any", "avg", "count", "every", "max", "min", "some", "sum"] {
-        for set in ["all", "distinct"] {
-            let name = format!("coll_{agg}_{set}");
-            let f = one(&name, true);
-            assert_eq!(f.signature().name(), hidden_routine_name(&name));
-            let sig = f.instance(&[bag()]).unwrap();
-            assert_eq!(sig.name(), name);
-        }
+    for name in collection_aggregations() {
+        let f = one(&name, true);
+        assert_eq!(f.signature().name(), hidden_routine_name(&name));
+        assert_eq!(f.specific(), format!("{HIDDEN_ROUTINE_PREFIX}{name}(BAG)"));
+        let sig = f.instance(&[bag()]).unwrap();
+        assert_eq!(sig.name(), name);
     }
-    // Only these routines differ between declared and instance names.
+    // Exactly these sixteen overloads have an instance name other than their declared name.
+    // Each overload is instantiated at its declared types and, where that gives none (a
+    // computed overload declaring DYNAMIC), at a sample of concrete types of its arity.
+    let samples = [
+        integer(),
+        string(),
+        decimal(5, 2),
+        date(),
+        timestamp(3),
+        interval(Q::Day, 2, 0),
+        bag(),
+        map_string_dynamic(),
+        PartiqlShape::Undefined,
+    ];
+    let mut differing = vec![];
     for b in system().functions() {
         for o in b.overloads() {
-            if let Some(sig) = o.instance(o.signature().parameter_types()) {
+            let declared = o.signature().parameter_types().to_vec();
+            let arity = declared.len();
+            let mut tried = vec![declared];
+            for s in &samples {
+                tried.push(vec![s.clone(); arity]);
+            }
+            let found: Vec<_> = tried.iter().filter_map(|a| o.instance(a)).collect();
+            assert!(
+                !found.is_empty() || arity == 0,
+                "{} has no sampled instance",
+                o.specific()
+            );
+            for sig in found {
+                if sig.name() != o.signature().name() {
+                    differing.push(sig.name().to_string());
+                }
                 assert_eq!(sig.name(), instance_name(o.signature().name()));
             }
         }
     }
+    differing.sort();
+    differing.dedup();
+    let mut expected = collection_aggregations();
+    expected.sort();
+    assert_eq!(differing, expected);
 }

@@ -22,6 +22,12 @@
 //! (`lower(DYNAMIC)`, `DYNAMIC + INTEGER`, `DYNAMIC < DYNAMIC`): a planner types such a call by
 //! dispatching it at run time over the candidate overloads, not through `instance`.
 //!
+//! An instance has its overload's name, with one exception: the sixteen collection
+//! aggregations `coll_<agg>_<set>` (`<agg>` one of `any`, `avg`, `count`, `every`, `max`, `min`,
+//! `some`, `sum`; `<set>` one of `all`, `distinct`) are registered and declared under their
+//! hidden name, and their instance has the name without [`HIDDEN_ROUTINE_PREFIX`]. A planner
+//! that refers to a routine by name takes it from the overload's signature, not its instance.
+//!
 //! The null-call and missing-call flags of an aggregation instance are set but carry no meaning:
 //! an aggregation sees absent values itself (see [`super::RoutineSignature`]).
 
