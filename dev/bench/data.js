@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796161277739,
+  "lastUpdate": 1796164171116,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -56347,6 +56347,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 14133,
             "range": "± 48",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1a6a5f8f5a8339a1e7529a57f95996e8956ff37f",
+          "message": "feat(parser): parse window functions with OVER (#760)\n\n* feat(parser): parse window functions with OVER\n\nFollowing PartiQL Kotlin's windowFunction rule,\n`<function> [RESPECT NULLS | IGNORE NULLS] OVER <window>` is a new\nExpr::WindowCall. The window is a name or an in-line specification,\n`( [<existing window name>] [PARTITION BY <expr>, ...] [ORDER BY ...] )`\n(new ast::WindowNameOrSpec and ast::WindowSpec).\n\nAs in PartiQL Kotlin, the function is RANK(), DENSE_RANK(),\nPERCENT_RANK(), CUME_DIST(), ROW_NUMBER(), or LEAD/LAG(<expr>\n[, <integer offset> [, <default>]]) with an unquoted name, and only\nLEAD and LAG take a null treatment (new ast::NullTreatment); other calls\nbefore OVER, and ORDER BY PRESERVE in a window, are syntax errors.\nPARTITION BY takes expressions, a superset of Kotlin's column names.\nThe WINDOW clause and window frames are not supported.\n\nOVER, PARTITION, IGNORE and RESPECT are new non-reserved keywords. They,\nand NULLS, are not keywords to the special-form preprocessor, so `CAST(t.over AS\nINT)` and a window call inside CAST or COUNT(DISTINCT ...) parse, and\nnon-reserved keywords may now name a function argument (`f(over: 1)`).\n\n* fix(parser): address review of #760\n\n- IGNORE and RESPECT are no longer keyword tokens. As in PartiQL\n  Kotlin's nonReserved, they lex as identifiers and name aliases,\n  tables and EXCLUDE path steps again (`SELECT a AS ignore FROM t`,\n  `CREATE TABLE respect`), which parsed before. A new\n  NullTreatmentLexer, after comment skipping, joins `IGNORE NULLS` or\n  `RESPECT NULLS` into one token when NULLS is not followed by FIRST or\n  LAST, so the grammar tells a null treatment from an alias without\n  more look-ahead and `ORDER BY ignore NULLS FIRST` still sorts by\n  `ignore`.\n- OVER and PARTITION are no longer candidate names for the special-form\n  preprocessor, so a lexing error right after them is reported.\n- Tests pin the positions where `over` and `partition` now need quotes\n  and PARTITION BY with expressions, a superset of PartiQL Kotlin.\n- WindowCall documents that its `call` is not a scalar call; the\n  CHANGELOG lists every affected name position, the missing WINDOW\n  clause and the argument-name rule.\n\n* docs(parser): describe the parsed forms on their own terms\n\nComments, rustdoc, test comments and CHANGELOG entries now state what\nis parsed and why, without citing another implementation. No code,\noutput or behaviour change.\n\n* partiql-parser: reject a negative LEAD/LAG offset written as one literal\n\nThe unary minus rule on main folds `-9223372036854775808` (with or\nwithout a space after the sign) into the integer literal i64::MIN, so\n`LAG(a, -9223372036854775808) OVER (...)` passed the offset check,\nwhich only asked for an integer literal, while `LAG(a, -1)` (a unary\nminus) was rejected. The offset must now be a non-negative integer\nliteral; the doc, the CHANGELOG and window_function_errors say so.\n\n* partiql-parser: window tests check the error and pin unchecked positions\n\n- window_function_errors now asserts the error each input gives (the\n  window-function syntax error, ORDER BY PRESERVE, end of input, or\n  an invalid literal) instead of only is_err(), and adds the offset\n  boundaries: 1.5, an integer beyond i64, one beyond a decimal, and\n  the accepted 0 and i64::MAX.\n- window_positions_not_checked records that a window call parses in\n  WHERE, GROUP BY, inside an aggregate, another window call or a\n  PARTITION BY, and that a spec may name an existing window and\n  partition; SQL rules these out and planning is to reject them. The\n  aggregate-over-window cases move there from window_non_reserved,\n  which keeps the special-form cases. The CHANGELOG says so.\n- partiql/tests/pretty.rs snapshots two window queries at every width.\n\n* partiql-ast, partiql-parser: non_exhaustive window structs, clearer error\n\n- `ast::WindowCall` and `ast::WindowSpec` are `#[non_exhaustive]`, so\n  that fields such as a window frame can be added later without a\n  break; `WindowCall::new` and `WindowSpec::new` build them, and the\n  grammar uses them. A test outside the crate builds both.\n- The parser keeps its list of window functions. A call before OVER\n  that is not on it now fails with \"unsupported window function: only\n  ... are supported before OVER\", which no longer reads as if\n  `SUM(a) OVER (...)` were invalid SQL. The CHANGELOG says aggregates\n  and the other window functions are not supported yet, and issue\n  #783 tracks accepting any call before OVER.",
+          "timestamp": "2026-12-01T14:15:09-08:00",
+          "tree_id": "d0d4ec20b9b5bc65e67aa1ed5fd45b3f50e954a0",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/1a6a5f8f5a8339a1e7529a57f95996e8956ff37f"
+        },
+        "date": 1796164169717,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 538788,
+            "range": "± 3993",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 843942,
+            "range": "± 3802",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 811032,
+            "range": "± 3083",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 812490,
+            "range": "± 4043",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 787444,
+            "range": "± 9451",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 818197,
+            "range": "± 8180",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 797620,
+            "range": "± 4421",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 829313,
+            "range": "± 4487",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 790295,
+            "range": "± 5547",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 824269,
+            "range": "± 8397",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1062850,
+            "range": "± 6053",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1381069,
+            "range": "± 6191",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1911470,
+            "range": "± 9727",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1210693,
+            "range": "± 6038",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1538481,
+            "range": "± 7232",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2066974,
+            "range": "± 11766",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3701,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 35418,
+            "range": "± 256",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 70944,
+            "range": "± 637",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1123,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15075,
+            "range": "± 207",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 30134,
+            "range": "± 192",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 50491,
+            "range": "± 279",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 780676,
+            "range": "± 4045",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1627976,
+            "range": "± 25265",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12816228,
+            "range": "± 125650",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 78052912,
+            "range": "± 677519",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 148979830,
+            "range": "± 1698875",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 496710787,
+            "range": "± 8808205",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 390816384,
+            "range": "± 6612390",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8025,
+            "range": "± 53",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2352,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 278,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 24,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 595,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1844,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5376,
+            "range": "± 33",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13891,
+            "range": "± 68",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 19817,
+            "range": "± 210",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17451,
+            "range": "± 90",
             "unit": "ns/iter"
           }
         ]
