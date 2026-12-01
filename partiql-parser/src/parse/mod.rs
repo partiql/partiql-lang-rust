@@ -722,6 +722,40 @@ mod tests {
             }
         }
 
+        // A hand-built qualifier the parser does not make prints as text that parses to the
+        // qualifier it means (a `SECOND` with only a fractional precision gets the default
+        // leading precision, 2) or, if no text means it, fails to parse.
+        #[test]
+        fn hand_built_interval_qualifier_prints() {
+            use partiql_common::pretty::ToPretty;
+            let print = |q: ast::IntervalQualifier| {
+                format!("INTERVAL '1' {}", q.to_pretty_string(80).unwrap())
+            };
+            let printed = print(ast::IntervalQualifier::Single {
+                field: ast::DatetimeField::Second,
+                precision: None,
+                fractional_precision: Some(3),
+            });
+            assert_eq!(shape(&printed), shape("INTERVAL '1' SECOND(2, 3)"));
+            for q in [
+                ast::IntervalQualifier::Single {
+                    field: ast::DatetimeField::Day,
+                    precision: None,
+                    fractional_precision: Some(3),
+                },
+                ast::IntervalQualifier::Range {
+                    start: ast::DatetimeField::Day,
+                    start_precision: None,
+                    end: ast::DatetimeField::Hour,
+                    end_fractional_precision: Some(3),
+                },
+            ] {
+                let printed = print(q);
+                let res = parse_partiql(&printed);
+                assert!(res.is_err(), "{printed}");
+            }
+        }
+
         // A type argument of a call pretty-prints (it panicked in `todo!` before) and parses back.
         #[test]
         fn type_argument_pretty_round_trip() {

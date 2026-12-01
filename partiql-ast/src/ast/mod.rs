@@ -1007,7 +1007,10 @@ pub enum Type {
 /// The `<interval qualifier>` of an interval type or literal (SQL:2023 10.1),
 /// e.g. `DAY(2)`, `SECOND(2, 3)` or `HOUR TO SECOND(3)`. A single field's
 /// `fractional_precision` is only set together with its `precision`, and a range's
-/// `end_fractional_precision` only when its `end` is `SECOND`.
+/// `end_fractional_precision` only when its `end` is `SECOND`. The parser builds no other
+/// qualifier. Built by hand, a `fractional_precision` without a `precision` pretty-prints with
+/// SQL's default leading precision, 2 (`SECOND(2, 3)`), and a fractional precision on a field
+/// other than `SECOND` is printed as given, as text that does not parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]

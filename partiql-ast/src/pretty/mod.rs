@@ -626,10 +626,15 @@ impl PrettyDoc for IntervalQualifier {
                 DatetimeField::Minute => "MINUTE",
                 DatetimeField::Second => "SECOND",
             };
+            // A fractional seconds precision needs a leading precision before it; without
+            // one, print SQL's default leading precision, 2. A fractional precision on a field
+            // other than SECOND (which the parser does not build) is printed too, so that the
+            // text fails to parse rather than reading as a different qualifier.
             match (p, s) {
                 (Some(p), Some(s)) => format!("{name}({p}, {s})"),
+                (None, Some(s)) => format!("{name}(2, {s})"),
                 (Some(p), None) => format!("{name}({p})"),
-                _ => name.to_string(),
+                (None, None) => name.to_string(),
             }
         };
         match self {
@@ -1555,5 +1560,81 @@ mod numeric_lit_print_tests {
     fn scale_zero_numeric_prints_trailing_dot() {
         let lit = Lit::NumericLit(rust_decimal::Decimal::from(7));
         assert_eq!(lit.to_pretty_string(80).unwrap(), "7.");
+    }
+}
+
+#[cfg(test)]
+mod interval_qualifier_print_tests {
+    use super::*;
+    use partiql_common::pretty::ToPretty;
+
+    fn print(q: IntervalQualifier) -> String {
+        q.to_pretty_string(80).unwrap()
+    }
+
+    // A fractional seconds precision without a leading precision prints with the default
+    // leading precision 2, as the syntax needs one before it.
+    #[test]
+    fn single_second_fractional_precision_only() {
+        let q = IntervalQualifier::Single {
+            field: DatetimeField::Second,
+            precision: None,
+            fractional_precision: Some(3),
+        };
+        assert_eq!(print(q), "SECOND(2, 3)");
+    }
+
+    #[test]
+    fn single_field_precisions() {
+        let single = |field, precision, fractional_precision| {
+            print(IntervalQualifier::Single {
+                field,
+                precision,
+                fractional_precision,
+            })
+        };
+        assert_eq!(single(DatetimeField::Day, None, None), "DAY");
+        assert_eq!(single(DatetimeField::Day, Some(5), None), "DAY(5)");
+        assert_eq!(
+            single(DatetimeField::Second, Some(4), Some(6)),
+            "SECOND(4, 6)"
+        );
+    }
+
+    // A precision that only SECOND takes is printed, not dropped, on any field: such a
+    // qualifier prints text the parser rejects rather than a different qualifier.
+    #[test]
+    fn fractional_precision_on_other_fields_is_kept() {
+        let q = IntervalQualifier::Single {
+            field: DatetimeField::Day,
+            precision: None,
+            fractional_precision: Some(3),
+        };
+        assert_eq!(print(q), "DAY(2, 3)");
+        let q = IntervalQualifier::Range {
+            start: DatetimeField::Day,
+            start_precision: None,
+            end: DatetimeField::Hour,
+            end_fractional_precision: Some(3),
+        };
+        assert_eq!(print(q), "DAY TO HOUR(3)");
+    }
+
+    #[test]
+    fn range_precisions() {
+        let q = IntervalQualifier::Range {
+            start: DatetimeField::Day,
+            start_precision: Some(3),
+            end: DatetimeField::Second,
+            end_fractional_precision: Some(6),
+        };
+        assert_eq!(print(q), "DAY(3) TO SECOND(6)");
+        let q = IntervalQualifier::Range {
+            start: DatetimeField::Year,
+            start_precision: None,
+            end: DatetimeField::Month,
+            end_fractional_precision: None,
+        };
+        assert_eq!(print(q), "YEAR TO MONTH");
     }
 }
