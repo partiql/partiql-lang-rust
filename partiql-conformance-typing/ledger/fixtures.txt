@@ -1,0 +1,1 @@
+# Fixture inputs a producer passes (see src/ledger.rs). Empty until a typer is plugged in.

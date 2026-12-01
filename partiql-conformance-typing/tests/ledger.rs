@@ -1,0 +1,88 @@
+//! Ledger controls: the ratchet fails on each kind of drift, and the pass lists hold only
+//! known ids.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use partiql_conformance_typing::golden::{self, Suite};
+use partiql_conformance_typing::ledger::{self, parse, ratchet};
+
+fn set(ids: &[&str]) -> BTreeSet<String> {
+    ids.iter().map(|s| s.to_string()).collect()
+}
+
+fn listed(ids: &[&str]) -> BTreeMap<String, String> {
+    ids.iter().map(|s| (s.to_string(), String::new())).collect()
+}
+
+#[test]
+fn ratchet_holds_when_the_list_is_exact() {
+    let known = set(&["a/1", "a/2", "a/3"]);
+    assert!(ratchet(&listed(&["a/1"]), &known, &known, &set(&["a/1"])).is_ok());
+    assert!(ratchet(&listed(&[]), &known, &known, &set(&[])).is_ok());
+}
+
+#[test]
+fn ratchet_fails_on_a_listed_case_that_fails() {
+    let known = set(&["a/1", "a/2"]);
+    let e = ratchet(&listed(&["a/1", "a/2"]), &known, &known, &set(&["a/1"])).unwrap_err();
+    assert_eq!(e, ["a/2: listed as passing, but fails"]);
+}
+
+#[test]
+fn ratchet_fails_on_a_passing_case_that_is_not_listed() {
+    let known = set(&["a/1", "a/2"]);
+    let e = ratchet(&listed(&["a/1"]), &known, &known, &set(&["a/1", "a/2"])).unwrap_err();
+    assert_eq!(e, ["a/2: passes, but is not listed; add it"]);
+}
+
+#[test]
+fn ratchet_fails_on_an_unknown_id() {
+    let known = set(&["a/1"]);
+    let e = ratchet(&listed(&["a/9"]), &known, &known, &set(&[])).unwrap_err();
+    assert_eq!(e, ["a/9: listed, but no such case"]);
+}
+
+#[test]
+fn a_filtered_run_judges_only_the_cases_it_ran() {
+    let known = set(&["a/1", "a/2"]);
+    // a/2 is listed but did not run under the filter: no verdict on it.
+    assert!(ratchet(
+        &listed(&["a/1", "a/2"]),
+        &known,
+        &set(&["a/1"]),
+        &set(&["a/1"])
+    )
+    .is_ok());
+}
+
+#[test]
+fn parse_rejects_a_duplicate_and_reads_reasons() {
+    let e = parse("a/1\n# comment\n\na/1\n").unwrap_err();
+    assert!(e.0.contains("duplicate id a/1"), "{e}");
+    let m = parse("a/1: why it is listed\na/2\n").expect("parses");
+    assert_eq!(m["a/1"], "why it is listed");
+    assert_eq!(m["a/2"], "");
+    assert!(parse("a b\n").is_err());
+}
+
+#[test]
+fn the_ledgers_name_only_known_cases() {
+    let g = golden::load().expect("data loads");
+    for suite in [Suite::Typer, Suite::Fixtures] {
+        let known: BTreeSet<String> = g.records(suite).iter().map(|r| r.id.clone()).collect();
+        let l = ledger::read(&ledger::pass_list_path(suite)).expect("ledger");
+        for id in l.keys() {
+            assert!(known.contains(id), "{}: unknown {id}", suite.name());
+        }
+    }
+    let rt = ledger::read(&ledger::ledger_root().join("round-trip.txt")).expect("ledger");
+    for k in rt.keys() {
+        let (s, id) = k.split_once(':').expect("suite:id");
+        let suite = match s {
+            "typer" => Suite::Typer,
+            "fixtures" => Suite::Fixtures,
+            o => panic!("{k}: suite {o}"),
+        };
+        assert!(g.records(suite).iter().any(|r| r.id == id), "{k}: unknown");
+    }
+}
