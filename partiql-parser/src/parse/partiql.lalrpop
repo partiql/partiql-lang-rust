@@ -1449,12 +1449,12 @@ ExprPrecedence01: Synth<ast::Expr> = {
         .filter(|call| is_window_function(call, null_treatment.is_some()))
         .ok_or_else(|| lpop::ParseError::User{
             error: ParseError::SyntaxError(
-                "expected a window function: RANK(), DENSE_RANK(), PERCENT_RANK(), CUME_DIST(), ROW_NUMBER(), or LEAD/LAG(<expr> [, <offset> [, <default>]]) [RESPECT NULLS | IGNORE NULLS]"
+                "unsupported window function: only RANK(), DENSE_RANK(), PERCENT_RANK(), CUME_DIST(), ROW_NUMBER() and LEAD/LAG(<expr> [, <non-negative integer offset> [, <default>]]) [RESPECT NULLS | IGNORE NULLS] are supported before OVER"
                     .to_string().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
         })?;
         let call = state.node(call, lo..call_hi);
         Ok(Synth::empty(ast::Expr::WindowCall(
-            state.node(ast::WindowCall{ call, null_treatment, window }, lo..hi)
+            state.node(ast::WindowCall::new(call, null_treatment, window), lo..hi)
         )))
     },
     <ExprTerm>,
@@ -1476,11 +1476,11 @@ WindowNameOrSpec: ast::WindowNameOrSpec = {
                         .to_located(BytePosition::from(lo)..BytePosition::from(hi)))
             });
         }
-        Ok(ast::WindowNameOrSpec::Spec(state.node(ast::WindowSpec{
+        Ok(ast::WindowNameOrSpec::Spec(state.node(ast::WindowSpec::new(
             existing_name,
-            partition_by: partition_by.unwrap_or_default(),
+            partition_by.unwrap_or_default(),
             order_by,
-        }, lo..hi)))
+        ), lo..hi)))
     },
 }
 

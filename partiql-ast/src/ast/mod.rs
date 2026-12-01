@@ -730,13 +730,30 @@ pub struct Call {
 /// `call` names the window function; it is not a scalar function call, though a visitor's
 /// `enter_call` sees it as one (inside `enter_window_call`). A pass that resolves function names
 /// should handle `WindowCall` before descending into it.
+///
+/// `#[non_exhaustive]`, so that fields can be added; build one with [`WindowCall::new`].
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct WindowCall {
     pub call: AstNode<Call>,
     #[visit(skip)]
     pub null_treatment: Option<NullTreatment>,
     pub window: WindowNameOrSpec,
+}
+
+impl WindowCall {
+    pub fn new(
+        call: AstNode<Call>,
+        null_treatment: Option<NullTreatment>,
+        window: WindowNameOrSpec,
+    ) -> Self {
+        Self {
+            call,
+            null_treatment,
+            window,
+        }
+    }
 }
 
 /// `RESPECT NULLS` or `IGNORE NULLS` of a `LEAD` or `LAG` window function
@@ -760,13 +777,31 @@ pub enum WindowNameOrSpec {
 }
 
 /// A window specification, `( [<existing window name>] [PARTITION BY <expr>, ...] [ORDER BY ...] )`
+///
+/// `#[non_exhaustive]`, so that fields (e.g. a window frame) can be added; build one with
+/// [`WindowSpec::new`].
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct WindowSpec {
     #[visit(skip)]
     pub existing_name: Option<SymbolPrimitive>,
     pub partition_by: Vec<Box<Expr>>,
     pub order_by: Option<Box<AstNode<OrderByExpr>>>,
+}
+
+impl WindowSpec {
+    pub fn new(
+        existing_name: Option<SymbolPrimitive>,
+        partition_by: Vec<Box<Expr>>,
+        order_by: Option<Box<AstNode<OrderByExpr>>>,
+    ) -> Self {
+        Self {
+            existing_name,
+            partition_by,
+            order_by,
+        }
+    }
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]

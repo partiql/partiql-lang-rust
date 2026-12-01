@@ -1190,10 +1190,11 @@ mod tests {
         }
 
         // Only the window functions listed on `WindowCall`, with their arguments; each input
-        // fails with the error named beside it.
+        // fails with the error named beside it. Aggregates and other functions before OVER are
+        // not supported yet (https://github.com/partiql/partiql-lang-rust/issues/783).
         #[test]
         fn window_function_errors() {
-            const WINDOW: &str = "expected a window function";
+            const WINDOW: &str = "unsupported window function";
             const PRESERVE: &str = "ORDER BY PRESERVE is not allowed in a window specification";
             let error = |q: &str| {
                 let errors = parse_partiql(q).unwrap_err().errors;
