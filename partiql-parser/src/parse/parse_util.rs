@@ -505,3 +505,15 @@ pub(crate) fn named_type(
     };
     ast::Type::CustomType(ast::CustomType { parts: vec![part] })
 }
+
+/// The variable reference `MAP`, the right side of a bare `IS MAP` (no key and value types).
+/// `MAP` is a keyword, so this is the tree `x IS map` had before it was reserved.
+pub(crate) fn bare_map_var() -> ast::VarRef {
+    ast::VarRef {
+        name: ast::SymbolPrimitive {
+            value: "MAP".to_string(),
+            case: ast::CaseSensitivity::CaseInsensitive,
+        },
+        qualifier: ast::ScopeQualifier::Unqualified,
+    }
+}

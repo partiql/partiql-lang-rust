@@ -1679,6 +1679,40 @@ mod tests {
             assert!(stmt.contains(r#"value: "PRECISION""#), "{stmt}");
         }
 
+        // A bare `MAP` after `IS` (no key and value types) keeps the tree it had before MAP was
+        // reserved: `IS <expr>` with the name MAP, as for `x IS INT`; `IS NOT MAP` is its NOT.
+        #[test]
+        fn is_bare_map() {
+            let is_map = |e: &ast::Expr| match e {
+                ast::Expr::BinOp(b) => {
+                    b.node.kind == ast::BinOpKind::Is
+                        && matches!(&*b.node.rhs, ast::Expr::VarRef(v)
+                            if v.node.name.value.eq_ignore_ascii_case("MAP")
+                                && v.node.name.case == ast::CaseSensitivity::CaseInsensitive)
+                }
+                _ => false,
+            };
+            for query in ["x IS MAP", "NULL IS MAP", "MISSING IS MAP", "t.m IS map"] {
+                let e = parse_expr(query);
+                assert!(is_map(&e), "{query}: {e:?}");
+                assert_round_trip(query);
+            }
+            match parse_expr("x IS NOT MAP") {
+                ast::Expr::UniOp(u) => {
+                    assert_eq!(u.node.kind, ast::UniOpKind::Not);
+                    assert!(is_map(&u.node.expr), "{u:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_round_trip("x IS NOT MAP");
+            parse!("SELECT my_map IS MAP AND x IS NOT MAP FROM t");
+            // with key and value types it is still a type test
+            assert!(matches!(
+                parse_expr("x IS MAP<INT, INT>"),
+                ast::Expr::IsType(_)
+            ));
+        }
+
         // MAP is reserved: `map` needs quotes wherever it names something.
         // These parsed before.
         #[test]
@@ -1689,6 +1723,11 @@ mod tests {
                 ("SELECT map(1) FROM t", r#"SELECT "map"(1) FROM t"#),
                 ("SELECT * FROM map", r#"SELECT * FROM "map""#),
                 ("SELECT x AS map FROM t", r#"SELECT x AS "map" FROM t"#),
+                // also as the name of a function argument
+                (
+                    "SELECT map_keys(map: t.m) FROM t",
+                    r#"SELECT map_keys("map": t.m) FROM t"#,
+                ),
             ] {
                 assert!(parse_partiql(bare).is_err(), "{bare}");
                 parse!(quoted);

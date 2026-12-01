@@ -26,6 +26,7 @@ use crate::parse::parse_util::{
     is_window_function,
     is_datetime_type,
     named_type,
+    bare_map_var,
     two_word_type,
     CallSite,
     Attrs,
@@ -1193,6 +1194,34 @@ ExprPrecedence12: Synth<ast::Expr> = {
        Synth::empty(ast::Expr::IsType(
            state.node(ast::IsType { value: Box::new(l.data), ty, not: true }, lo..hi)
        )),
+    // A bare `MAP` (no key and value types) keeps the tree it had before MAP was reserved:
+    // `IS <expr>` with the name MAP, as for `x IS INT`
+    <lo:@L> <l:ExprPrecedence12> "IS" <ml:@L> "MAP" <mh:@R> <hi:@R> => {
+       let rhs = ast::Expr::VarRef(state.node(bare_map_var(), ml..mh));
+       Synth::empty(ast::Expr::BinOp(
+           state.node(ast::BinOp {
+               kind: ast::BinOpKind::Is,
+               lhs: Box::new(l.data),
+               rhs: Box::new(rhs),
+           }, lo..hi)
+       ))
+    },
+    <lo:@L> <l:ExprPrecedence12> "IS" "NOT" <ml:@L> "MAP" <mh:@R> <hi:@R> => {
+       let rhs = ast::Expr::VarRef(state.node(bare_map_var(), ml..mh));
+       let is = ast::Expr::BinOp(
+           state.node(ast::BinOp {
+               kind: ast::BinOpKind::Is,
+               lhs: Box::new(l.data),
+               rhs: Box::new(rhs),
+           }, lo..hi)
+       );
+       Synth::empty(ast::Expr::UniOp(
+           state.node(ast::UniOp {
+               kind: ast::UniOpKind::Not,
+               expr: Box::new(is),
+           }, lo..hi)
+       ))
+    },
     <lo:@L> <l:ExprPrecedence12> "IS" "NOT" <r:ExprPrecedence11> <hi:@R> => {
        let is =  ast::Expr::BinOp(
            state.node(ast::BinOp {
