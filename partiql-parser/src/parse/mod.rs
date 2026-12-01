@@ -567,7 +567,7 @@ mod tests {
             }
         }
 
-        // A precision beyond 32 bits is an error that says so.
+        // A precision beyond 32 bits is an error that gives the maximum, 9.
         #[test]
         fn interval_precision_error_message() {
             for query in [
@@ -577,7 +577,7 @@ mod tests {
             ] {
                 let errors = format!("{:?}", parse_partiql(query).unwrap_err().errors);
                 assert!(
-                    errors.contains("an interval precision must be at most 2147483647"),
+                    errors.contains("an interval precision must be at most 9"),
                     "{query}: {errors}"
                 );
             }

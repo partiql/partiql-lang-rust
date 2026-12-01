@@ -258,8 +258,8 @@ pub(crate) fn datetime_field(name: &str) -> Option<ast::DatetimeField> {
 }
 
 /// The largest leading field precision and fractional seconds precision of an interval
-/// qualifier, single field or range. SQL:2023 10.1 SR 5-6 leave the maximum to the
-/// implementation and use one maximum for every position.
+/// qualifier, single field or range. SQL:2023 10.1 SR 5-6 leave both maxima to the
+/// implementation; here both are 9.
 const MAX_INTERVAL_PRECISION: u32 = 9;
 
 /// The parenthesized `(<precision> [, <fractional precision>])` after an interval field.
