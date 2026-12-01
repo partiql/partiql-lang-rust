@@ -304,7 +304,7 @@ fn no_id_builder_makes_nested_new_kinds_structurally_equal() {
 
 #[test]
 fn map_key_must_not_be_dynamic() {
-    // As partiql-lang-kotlin's `PTypeMap`: "MAP key type must not be DYNAMIC".
+    // A `Dynamic` key would admit a key of any type, so it is rejected.
     let mut bld = PartiqlNoIdShapeBuilder::default();
     let err = MapType::new(PartiqlShape::Dynamic, type_int32!(bld)).expect_err("dynamic key");
     assert_eq!(err, ShapeResultError::DynamicMapKey);
@@ -414,14 +414,14 @@ fn flags_are_kept_only_on_default_payloads() {
     assert!(kept.expect_static().unwrap().params().unspecified_length);
     let cleared = bld.new_static_with_params(Static::StringVarying(50), length);
     assert!(cleared.expect_static().unwrap().params().is_default());
-    // partiql-lang-kotlin's defaults: BLOB/CLOB i32::MAX, TIME 0 or 6, TIMESTAMP 6.
+    // The unspecified defaults: BLOB/CLOB i32::MAX, TIME 0 or 6, TIMESTAMP 6.
     let blob = bld.new_static_with_params(Static::Blob(TypeParams::DEFAULT_LOB_LENGTH), length);
     assert!(blob.expect_static().unwrap().params().unspecified_length);
     let blob_1 = bld.new_static_with_params(Static::Blob(1), length);
     assert!(blob_1.expect_static().unwrap().params().is_default());
     let precision = TypeParams::default().with_unspecified_precision(true);
     for (kind, kept) in [
-        // TIME keeps the flag on both 0 (the planner's `TIME`) and 6 (`PType.time()`).
+        // TIME keeps the flag on both 0 (the SQL default) and 6 (microsecond precision).
         (Static::Time(TypeParams::DEFAULT_TIME_PRECISION), true),
         (Static::Time(TypeParams::TIME_MICROSECOND_PRECISION), true),
         (Static::Time(3), false),
