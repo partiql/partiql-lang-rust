@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796151643834,
+  "lastUpdate": 1796153633313,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -55555,6 +55555,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15429,
             "range": "± 175",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a62a843b442089bfc15f85fa5e152ef9c86660f",
+          "message": "feat(parser): parse INTERVAL literals and types (#759)\n\n* feat(parser): parse INTERVAL literals and types\n\nFollowing PartiQL Kotlin's intervalLiteral, intervalType and\nintervalQualifier rules:\n- `INTERVAL '<string>' <qualifier>` is a Lit::TypedLit of the new\n  Type::IntervalType, e.g. INTERVAL '10 3:4:5.678' DAY TO SECOND. A sign\n  before the string applies to the literal: `INTERVAL -'1' DAY` is\n  `-(INTERVAL '1' DAY)` (PartiQL Kotlin accepts and drops the sign).\n- `INTERVAL <qualifier>` is a type, usable as a CAST target.\n- A qualifier is the new ast::IntervalQualifier: a single field (YEAR,\n  MONTH, DAY, HOUR or MINUTE with an optional precision, or SECOND with\n  an optional precision and fractional seconds precision), or a range\n  `<field> [(<p>)] TO <field>` whose end field SECOND may take a\n  fractional seconds precision. Other precisions are syntax errors.\n\nINTERVAL becomes a reserved keyword, as in PartiQL Kotlin, so that\n`INTERVAL -'1' DAY` cannot read as a subtraction from a variable. TO is\na new non-reserved keyword. Neither is a keyword to the special-form\npreprocessor, so `CAST(t.to AS INT)` and\n`CAST(t.a + INTERVAL '1' DAY AS STRING)` parse, and non-reserved\nkeywords may now name a function argument (`f(to: 1)`). The field names\nstay ordinary identifiers. A type argument of a call (e.g. of CAST) now\npretty-prints instead of hitting `todo!`.\n\n* fix(parser): address review of #759\n\n- Interval precisions are bounded as in PartiQL Kotlin's\n  IntervalQualifier: a single field's precision is at least 1, a\n  range's start precision 1 to 9 and its end fractional seconds\n  precision 0 to 9, and every precision fits a 32-bit integer (PartiQL\n  Kotlin reads it with toInt()). `INTERVAL '1' DAY(0)`,\n  `YEAR(0) TO MONTH`, `DAY(10) TO HOUR` and `DAY TO SECOND(10)` are\n  syntax errors.\n- A plus sign before an interval string is dropped instead of adding a\n  UniOp(Pos) node.\n- TO is no longer a candidate name for the special-form preprocessor,\n  so a lexing error right after it is reported.\n- Tests: round trips re-parse and compare the trees, including the\n  signed form, a CAST to an interval type, MONTH TO YEAR and other type\n  arguments; the name positions where `to` and `interval` now need\n  quotes are pinned; any non-reserved keyword names an argument.\n- CHANGELOG lists every affected name position, the bounds and the\n  argument-name rule.\n\n* docs(parser): describe the parsed forms on their own terms\n\nComments, rustdoc, test comments and CHANGELOG entries now state what\nis parsed and why, without citing another implementation. No code,\noutput or behaviour change.\n\n* partiql-ast: print an interval fractional precision without a precision\n\nA hand-built `IntervalQualifier::Single` with a `fractional_precision`\nbut no `precision` printed the bare field, dropping the fractional\nprecision. It now prints SQL's default leading precision, 2\n(`SECOND(2, 3)`), which parses back to the same qualifier meaning. A\nfractional precision on a field other than SECOND, which the parser\ndoes not build, is printed as given, so the text fails to parse\ninstead of reading as a different qualifier.\n\n* partiql-parser: say which interval precisions are allowed\n\nA precision that does not fit a 32-bit integer now fails with \"an\ninterval precision must be an integer from 0 to 2147483647\" instead of\n\"invalid interval precision\". The grammar's IntervalPrecision reuses\nthe FieldPrecision alias from parse_util.rs.\n\n* partiql: pretty-print tests for interval literals and types\n\nSnapshots at every width plus the print-and-reparse check for single\nfields with precisions, a range, the signed form -INTERVAL -'1' DAY,\nand intervals inside a query (arithmetic and a CAST target).\n\n* partiql-parser: interval precision error says the 32-bit limit\n\nThe parser rejects other precisions later with their own messages (a\nrange's start precision must be 1 to 9, for one), so \"an integer from\n0 to 2147483647\" promised more than is allowed. The message is now \"an\ninterval precision must be at most 2147483647\". Also drops a stray\nblank line the merge left in the CHANGELOG.\n\n* CHANGELOG: leave shared entries to #761 and #758\n\nThe entry for non-reserved keywords as function argument names is\nowned by #761, and the entry for printing a call's type argument by\n#758. This PR keeps the code changes, which it needs on its own, but\nno longer repeats their CHANGELOG lines.\n\n* partiql-parser: cap single-field interval precisions at 9\n\nA single field's leading precision is now 1 to 9 and a SECOND field's\nfractional seconds precision 0 to 9, the same limits as a range, as\nSQL:2023 10.1 SR 5-6 use one maximum for every position. `DAY(12)`,\n`SECOND(2, 100)` and `SECOND(2147483647, 2147483647)`, which parsed,\nare now syntax errors.\n\nThe qualifier docs and the CHANGELOG also say that the order of a\nrange's fields (10.1 SR 2) and the match of a literal's string to its\nqualifier (5.3 SR 42) are left to lowering, tracked in issue #768.\n\n* partiql-parser: interval precision messages and docs give the 9 cap\n\nA precision too large for 32 bits now fails with \"an interval precision\nmust be at most 9\", the real maximum, instead of giving 2147483647.\nThe IntervalQualifier doc states the 1 to 9 and 0 to 9 bounds, and the\nMAX_INTERVAL_PRECISION doc says SQL:2023 10.1 SR 5-6 set two maxima,\nboth 9 here.\n\n* partiql-parser: check that OVERLAPS binds tighter than AND next to an interval\n\ninterval_with_overlaps now asserts the tree of its third query, And(Overlaps, t.to), instead of only round-tripping it.",
+          "timestamp": "2026-12-01T11:19:44-08:00",
+          "tree_id": "256a323f6d412f19656f3fc3707e4458ddd3677a",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/5a62a843b442089bfc15f85fa5e152ef9c86660f"
+        },
+        "date": 1796153631168,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 555396,
+            "range": "± 29511",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 863340,
+            "range": "± 3045",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 832777,
+            "range": "± 5846",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 845923,
+            "range": "± 5394",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 792229,
+            "range": "± 5259",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 809518,
+            "range": "± 4231",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 787542,
+            "range": "± 6484",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 818647,
+            "range": "± 2794",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 779102,
+            "range": "± 2250",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 806838,
+            "range": "± 3020",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1020997,
+            "range": "± 4701",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1309761,
+            "range": "± 7123",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1826970,
+            "range": "± 36319",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1231646,
+            "range": "± 19051",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1502042,
+            "range": "± 7999",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2014495,
+            "range": "± 5375",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3352,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 31342,
+            "range": "± 137",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 62053,
+            "range": "± 230",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1057,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14516,
+            "range": "± 56",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 29477,
+            "range": "± 297",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 48017,
+            "range": "± 288",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 749123,
+            "range": "± 2623",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1499421,
+            "range": "± 9983",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12403428,
+            "range": "± 40350",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 78691795,
+            "range": "± 851449",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 155422573,
+            "range": "± 539360",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 529619634,
+            "range": "± 7190141",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 422248338,
+            "range": "± 3885763",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8404,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2438,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 288,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 545,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1739,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5014,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12902,
+            "range": "± 117",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18244,
+            "range": "± 137",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15688,
+            "range": "± 76",
             "unit": "ns/iter"
           }
         ]
