@@ -410,6 +410,18 @@ mod tests {
             }
         }
 
+        /// The `Overlaps` node parsed from `q`.
+        fn ovl(q: &str) -> ast::Overlaps {
+            match parse_expr(q) {
+                ast::Expr::Overlaps(o) => o.node,
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        fn is_ovl(e: &ast::Expr) -> bool {
+            matches!(e, ast::Expr::Overlaps(_))
+        }
+
         // `<period> OVERLAPS <period>`
         #[test]
         fn overlaps() {
@@ -419,18 +431,15 @@ mod tests {
                 "(t.a, t.b) overlaps (t.c, t.d)",
                 "[DATE '2023-01-01', DATE '2023-01-10'] OVERLAPS <<DATE '2023-01-05', DATE '2023-01-15'>>",
             ] {
-                assert_eq!(bin(query).kind, ast::BinOpKind::Overlaps, "{query}");
+                ovl(query);
             }
             // binds tighter than `AND` and `=`, looser than `||`
             let b = bin("(a, b) OVERLAPS (c, d) AND x");
             assert_eq!(b.kind, ast::BinOpKind::And);
-            assert!(
-                matches!(*b.lhs, ast::Expr::BinOp(ref l) if l.node.kind == ast::BinOpKind::Overlaps)
-            );
+            assert!(is_ovl(&b.lhs));
             let b = bin("(a, b) OVERLAPS (c, d) = TRUE");
             assert_eq!(b.kind, ast::BinOpKind::Eq);
-            let b = bin("a || b OVERLAPS c || d");
-            assert_eq!(b.kind, ast::BinOpKind::Overlaps);
+            let b = ovl("a || b OVERLAPS c || d");
             assert!(
                 matches!(*b.lhs, ast::Expr::BinOp(ref l) if l.node.kind == ast::BinOpKind::Concat)
             );
@@ -438,10 +447,8 @@ mod tests {
                 matches!(*b.rhs, ast::Expr::BinOp(ref r) if r.node.kind == ast::BinOpKind::Concat)
             );
             // left-associative
-            let b = bin("a OVERLAPS b OVERLAPS c");
-            assert!(
-                matches!(*b.lhs, ast::Expr::BinOp(ref l) if l.node.kind == ast::BinOpKind::Overlaps)
-            );
+            let b = ovl("a OVERLAPS b OVERLAPS c");
+            assert!(is_ovl(&b.lhs));
             for query in [
                 "SELECT (DATE '2023-01-01', DATE '2023-01-10') OVERLAPS (DATE '2023-01-05', DATE '2023-01-15') FROM T",
                 "SELECT * FROM T WHERE (T.a, T.b) OVERLAPS (T.c, T.d) AND T.e",
@@ -464,24 +471,18 @@ mod tests {
             // `x = ((a, b) OVERLAPS (c, d))`
             let b = bin("x = (a, b) OVERLAPS (c, d)");
             assert_eq!(b.kind, ast::BinOpKind::Eq);
-            assert!(
-                matches!(*b.rhs, ast::Expr::BinOp(ref r) if r.node.kind == ast::BinOpKind::Overlaps)
-            );
+            assert!(is_ovl(&b.rhs));
             // `x IS (NULL OVERLAPS y)`
             let b = bin("x IS NULL OVERLAPS y");
             assert_eq!(b.kind, ast::BinOpKind::Is);
-            assert!(
-                matches!(*b.rhs, ast::Expr::BinOp(ref r) if r.node.kind == ast::BinOpKind::Overlaps)
-            );
+            assert!(is_ovl(&b.rhs));
             // `(p AND ((a, b) OVERLAPS (c, d))) OR q`
             let b = bin("p AND (a, b) OVERLAPS (c, d) OR q");
             assert_eq!(b.kind, ast::BinOpKind::Or);
             match *b.lhs {
                 ast::Expr::BinOp(ref l) => {
                     assert_eq!(l.node.kind, ast::BinOpKind::And);
-                    assert!(
-                        matches!(*l.node.rhs, ast::Expr::BinOp(ref r) if r.node.kind == ast::BinOpKind::Overlaps)
-                    );
+                    assert!(is_ovl(&l.node.rhs));
                 }
                 ref other => panic!("{other:?}"),
             }
@@ -540,10 +541,7 @@ mod tests {
             }
             match parse_expr("CAST((a, b) OVERLAPS (c, d) AS BOOL)") {
                 ast::Expr::Call(c) => match &c.node.args[0].node {
-                    ast::CallArg::Positional(e) => assert!(
-                        matches!(e.as_ref(), ast::Expr::BinOp(b) if b.node.kind == ast::BinOpKind::Overlaps),
-                        "{e:?}"
-                    ),
+                    ast::CallArg::Positional(e) => assert!(is_ovl(e), "{e:?}"),
                     other => panic!("{other:?}"),
                 },
                 other => panic!("{other:?}"),
@@ -581,7 +579,7 @@ mod tests {
             let printed = parse_expr("(a, b) OVERLAPS (c, d)")
                 .to_pretty_string(80)
                 .unwrap();
-            assert_eq!(bin(&printed).kind, ast::BinOpKind::Overlaps, "{printed}");
+            ovl(&printed);
         }
     }
 

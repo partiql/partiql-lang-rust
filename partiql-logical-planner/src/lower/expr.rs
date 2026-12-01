@@ -58,6 +58,14 @@ impl Lowerer<'_> {
                     to: Box::new(self.lower_expr(&between.node.to, cx)?),
                 })
             }
+            Expr::Overlaps(overlaps) => {
+                // Each side is a period, not a single value; lowering is not implemented yet,
+                // but the operands are lowered first so that their own errors surface too.
+                let cx = cx.coerce(false);
+                self.lower_expr(&overlaps.node.lhs, cx)?;
+                self.lower_expr(&overlaps.node.rhs, cx)?;
+                return Err(nyi("OVERLAPS predicate"));
+            }
             Expr::In(in_expr) => {
                 // The right side is a collection; neither side is coerced.
                 let cx = cx.coerce(false);
@@ -155,7 +163,6 @@ impl Lowerer<'_> {
             BinOpKind::Lt => logical::BinaryOp::Lt,
             BinOpKind::Lte => logical::BinaryOp::Lteq,
             BinOpKind::Ne => logical::BinaryOp::Neq,
-            BinOpKind::Overlaps => return Err(nyi("OVERLAPS predicate")),
             _ => return Err(nyi("Unsupported binary operator")),
         };
         Ok(ValueExpr::BinaryExpr(op, Box::new(lhs), Box::new(rhs)))

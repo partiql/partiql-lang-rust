@@ -155,6 +155,7 @@ impl ToDot<ast::Expr> for AstToDot {
             Expr::Like(like) => self.to_dot(&mut expr_subgraph, like),
             Expr::Between(btwn) => self.to_dot(&mut expr_subgraph, btwn),
             Expr::In(in_expr) => self.to_dot(&mut expr_subgraph, in_expr),
+            Expr::Overlaps(overlaps) => self.to_dot(&mut expr_subgraph, overlaps),
             Expr::Case(_) => todo!(),
             Expr::Struct(_) => todo!(),
             Expr::Bag(_) => todo!(),
@@ -274,7 +275,6 @@ impl ToDot<ast::BinOp> for AstToDot {
             BinOpKind::Lte => "<=",
             BinOpKind::Ne => "<>",
             BinOpKind::Is => "IS",
-            BinOpKind::Overlaps => "OVERLAPS",
             _ => "Unknown binary operator",
         };
         let id = out.node_auto_labelled(lbl).id();
@@ -322,6 +322,17 @@ impl ToDot<ast::Between> for AstToDot {
         self.to_dot(out, &ast.value).edges(out, &id, "value");
         self.to_dot(out, &ast.from).edges(out, &id, "from");
         self.to_dot(out, &ast.to).edges(out, &id, "to");
+
+        vec![id]
+    }
+}
+
+impl ToDot<ast::Overlaps> for AstToDot {
+    fn to_dot(&mut self, out: &mut Scope<'_, '_>, ast: &ast::Overlaps) -> Targets {
+        let id = out.node_auto_labelled("OVERLAPS").id();
+
+        self.to_dot(out, &ast.lhs).edges(out, &id, "");
+        self.to_dot(out, &ast.rhs).edges(out, &id, "");
 
         vec![id]
     }

@@ -447,6 +447,7 @@ impl PrettyDoc for Expr {
             Expr::Like(inner) => inner.pretty_doc(arena),
             Expr::Between(inner) => inner.pretty_doc(arena),
             Expr::In(inner) => inner.pretty_doc(arena),
+            Expr::Overlaps(inner) => inner.pretty_doc(arena),
             Expr::Case(inner) => inner.pretty_doc(arena),
             Expr::Struct(inner) => inner.pretty_doc(arena),
             Expr::Bag(inner) => inner.pretty_doc(arena),
@@ -669,7 +670,6 @@ impl PrettyDoc for BinOp {
             BinOpKind::Lte => (0, "<="),
             BinOpKind::Ne => (0, "<>"),
             BinOpKind::Is => (0, "IS"),
-            BinOpKind::Overlaps => (0, "OVERLAPS"),
         };
         let op = arena.text(sym);
         let lhs = lhs.pretty_doc(arena).nest(nest);
@@ -773,6 +773,28 @@ impl PrettyDoc for Like {
             arena.intersperse([value, kw_like, pattern], sep)
         }
         .group()
+    }
+}
+
+impl PrettyDoc for Overlaps {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let Overlaps { lhs, rhs } = self;
+        let expr = arena
+            .intersperse(
+                [
+                    lhs.pretty_doc(arena),
+                    arena.text("OVERLAPS"),
+                    rhs.pretty_doc(arena),
+                ],
+                arena.space(),
+            )
+            .group();
+        pretty_parenthesized_doc(expr, arena).group()
     }
 }
 
