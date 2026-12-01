@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796151626931,
+  "lastUpdate": 1796151643834,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -55291,6 +55291,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 14721,
             "range": "± 43",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "def0fa52b8148d37568531cdf7142f2545cd3447",
+          "message": "feat(parser): parse the OVERLAPS predicate (#761)\n\n* feat(parser): parse the OVERLAPS predicate\n\n`<period> OVERLAPS <period>` is a new BinOpKind::Overlaps, at the\nprecedence of BETWEEN, IN and LIKE, left-associative with a right\noperand at the level of `||`, as in PartiQL Kotlin's\n`lhs=exprPredicate OVERLAPS rhs=mathOp00` (PredicateOverlaps). A period\nis any expression, e.g. `(DATE '2023-01-01', DATE '2023-01-10')`, a\nlist or a bag.\n\nOVERLAPS is a new non-reserved keyword, so it still names variables; it\nis not a keyword to the special-form preprocessor, so\n`CAST(t.overlaps AS INT)` still parses, and non-reserved keywords may\nnow name a function argument (`f(overlaps: 1)`). The visualizer names\nthe new operator.\n\n* fix(parser): address review of #761\n\n- OVERLAPS is no longer a candidate name for the special-form\n  preprocessor (it names no special form), so a lexing error right\n  after it is reported instead of being dropped by the look-ahead.\n- Tests pin the trees that differ from PartiQL Kotlin on purpose\n  (`x = (a, b) OVERLAPS (c, d)`, `x IS NULL OVERLAPS y`), the\n  precedence against AND/OR, the name positions where `overlaps` now\n  needs quotes, any non-reserved keyword as an argument name, and that\n  lowering reports OVERLAPS as not yet implemented.\n- CHANGELOG lists every affected name position, the two trees, and the\n  wider argument-name rule.\n\n* docs(parser): describe the parsed forms on their own terms\n\nComments, rustdoc, test comments and CHANGELOG entries now state what\nis parsed and why, without citing another implementation. One private\ntest function is renamed to match. No code, output or behaviour change.\n\n* fix(planner): name OVERLAPS in its lowering error; address review of #761\n\n- Lowering an OVERLAPS predicate reports NotYetImplemented(\"OVERLAPS\n  predicate\") instead of the generic \"Unsupported binary operator\"; the\n  test asserts the message.\n- Tests pin `overlaps(1, 2)` as a function call and\n  `CAST((a, b) OVERLAPS (c, d) AS BOOL)`, and record a known gap: a\n  lexing error right after a function argument's name is dropped by the\n  special-form preprocessor's look-ahead (`f(any\\u{20ac}: 1)`).\n- BinOpKind::Overlaps documents why it is a binary operator for now.\n- CHANGELOG: the non-reserved choice is deliberate and has a\n  before/after query; the precedence is stated with one example; the\n  lowering error matches the CTAS wording.\n\n* test: pin the OVERLAPS lowering error exactly; name the dropping function\n\n- The lowering test uses operands that lower, `(1, 2) OVERLAPS (3, 4)`,\n  and asserts that NotYetImplemented(\"OVERLAPS predicate\") is the only\n  error.\n- The known-gap comment names `parse_fn_expr` in preprocessor.rs, which\n  discards the lexing error it peeks past.\n\n* feat(ast): give OVERLAPS its own AST node\n\n`<lhs> OVERLAPS <rhs>` is now Expr::Overlaps(AstNode<Overlaps>), with\n`ast::Overlaps { lhs, rhs }`, instead of a BinOp with\nBinOpKind::Overlaps (removed; it was added by this PR). OVERLAPS is a\npredicate of its own, like Between and In, so lowering can treat its\noperands as periods rather than single values.\n\n- Parsing, precedence and pretty-printing are unchanged (printed as\n  `(<lhs> OVERLAPS <rhs>)`).\n- New Visitor hooks enter_overlaps / exit_overlaps.\n- Lowering lowers both operands as non-scalar contexts and still reports\n  NotYetImplemented(\"OVERLAPS predicate\").\n- The visualizer draws an OVERLAPS node.\n- Tests check the new node; CHANGELOG names it.\n\n* test: tighten the OVERLAPS round trip; label its operands\n\n- overlaps_pretty_round_trip compares trees after a print-and-reparse\n  for four inputs instead of only checking the node kind.\n- The visualizer labels the OVERLAPS operands `lhs` and `rhs`.\n- The lowering comment says an operand error takes precedence over the\n  not-implemented error.\n\n* docs(changelog): link the OVERLAPS follow-up issue\n\nThe OVERLAPS entry now links #765, which tracks lowering, evaluation\nand the conformance cases for the predicate.",
+          "timestamp": "2026-12-01T10:46:31-08:00",
+          "tree_id": "a8e18027bd293a3c728287a85eede187ffa6cf58",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/def0fa52b8148d37568531cdf7142f2545cd3447"
+        },
+        "date": 1796151641793,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 524394,
+            "range": "± 5291",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 815257,
+            "range": "± 9253",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 777692,
+            "range": "± 8094",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 805739,
+            "range": "± 7017",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 782133,
+            "range": "± 6849",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 817482,
+            "range": "± 10576",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 800901,
+            "range": "± 8996",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 837613,
+            "range": "± 8008",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 798433,
+            "range": "± 7104",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 818371,
+            "range": "± 7107",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1026660,
+            "range": "± 7672",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1330743,
+            "range": "± 12724",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1844347,
+            "range": "± 14862",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1160640,
+            "range": "± 12472",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1485820,
+            "range": "± 8610",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2009859,
+            "range": "± 15967",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3286,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 32138,
+            "range": "± 274",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 62412,
+            "range": "± 594",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1099,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14988,
+            "range": "± 127",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 30940,
+            "range": "± 437",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 50160,
+            "range": "± 539",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 788269,
+            "range": "± 10047",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1574898,
+            "range": "± 13762",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12730705,
+            "range": "± 119954",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 79943060,
+            "range": "± 933556",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 158489511,
+            "range": "± 1189737",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 519615802,
+            "range": "± 9481007",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 390453597,
+            "range": "± 2370739",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7705,
+            "range": "± 84",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2274,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 253,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 499,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1644,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4858,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12306,
+            "range": "± 130",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 17893,
+            "range": "± 204",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15429,
+            "range": "± 175",
             "unit": "ns/iter"
           }
         ]
