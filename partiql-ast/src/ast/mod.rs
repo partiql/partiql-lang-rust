@@ -593,7 +593,11 @@ pub enum BinOpKind {
     Lte,
     Ne,
     Is,
-    /// `<period> OVERLAPS <period>`, e.g. `(d1, d2) OVERLAPS (d3, d4)`
+    /// `<period> OVERLAPS <period>`, e.g. `(d1, d2) OVERLAPS (d3, d4)`.
+    ///
+    /// A binary operator for now, as it parses at the level of `BETWEEN`, `IN` and `LIKE` and
+    /// takes two operands; lowering does not support it yet. A dedicated predicate node, like
+    /// `Like` or `Between`, would give lowering a place to treat the operands as periods.
     Overlaps,
 }
 

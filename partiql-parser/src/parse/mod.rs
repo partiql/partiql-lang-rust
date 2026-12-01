@@ -531,6 +531,40 @@ mod tests {
             assert!(parse_partiql("SELECT t.overlaps\u{20ac} FROM t").is_err());
         }
 
+        // `overlaps` as a function name and OVERLAPS inside a special form still parse.
+        #[test]
+        fn overlaps_in_calls() {
+            match parse_expr("overlaps(1, 2)") {
+                ast::Expr::Call(c) => assert_eq!(c.node.func_name.value, "overlaps"),
+                other => panic!("{other:?}"),
+            }
+            match parse_expr("CAST((a, b) OVERLAPS (c, d) AS BOOL)") {
+                ast::Expr::Call(c) => match &c.node.args[0].node {
+                    ast::CallArg::Positional(e) => assert!(
+                        matches!(e.as_ref(), ast::Expr::BinOp(b) if b.node.kind == ast::BinOpKind::Overlaps),
+                        "{e:?}"
+                    ),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // Known gap, recorded here: a lexing error right after a function argument's name is
+        // dropped by the special-form preprocessor's look-ahead, so the bad character vanishes
+        // (`f(any\u{20ac}: 1)` parses as `f(any: 1)`). The same happens on main for an
+        // identifier (`f(foo\u{20ac}: 1)`). When the look-ahead re-emits the error, these become
+        // errors and this test changes.
+        #[test]
+        fn lex_error_after_argument_name_is_dropped() {
+            for (bad, good) in [
+                ("f(any\u{20ac}: 1)", "f(any: 1)"),
+                ("f(foo\u{20ac}: 1)", "f(foo: 1)"),
+            ] {
+                assert_eq!(shape(bad), shape(good), "{bad}");
+            }
+        }
+
         // Any non-reserved keyword may name a function argument, as an identifier may.
         #[test]
         fn non_reserved_keyword_argument_name() {

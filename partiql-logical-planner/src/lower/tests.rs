@@ -976,7 +976,7 @@ fn test_plan_overlaps_not_yet_implemented() {
     let errs = planner.lower(&parsed).expect_err("Expect errs").errors;
     assert!(
         errs.iter()
-            .any(|e| matches!(e, AstTransformError::NotYetImplemented(_))),
+            .any(|e| matches!(e, AstTransformError::NotYetImplemented(msg) if msg == "OVERLAPS predicate")),
         "{errs:?}"
     );
 }

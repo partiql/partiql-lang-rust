@@ -155,6 +155,7 @@ impl Lowerer<'_> {
             BinOpKind::Lt => logical::BinaryOp::Lt,
             BinOpKind::Lte => logical::BinaryOp::Lteq,
             BinOpKind::Ne => logical::BinaryOp::Neq,
+            BinOpKind::Overlaps => return Err(nyi("OVERLAPS predicate")),
             _ => return Err(nyi("Unsupported binary operator")),
         };
         Ok(ValueExpr::BinaryExpr(op, Box::new(lhs), Box::new(rhs)))
