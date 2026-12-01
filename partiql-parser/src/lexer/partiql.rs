@@ -309,9 +309,10 @@ pub enum Token<'input> {
     #[regex("\\.[0-9]+", |lex| lex.slice())]
     Real(&'input str),
 
-    // strings are single-quoted in SQL/PartiQL
-    #[regex(r#"'([^'\\]|\\t|\\u|\\n|\\'|\\|(?:''))*'"#,
-        |lex| lex.slice().trim_matches('\''))]
+    // strings are single-quoted in SQL/PartiQL; `''` is an escaped `'` and every other
+    // character, a backslash included, stands for itself (as in SQL)
+    #[regex(r#"'([^']|'')*'"#,
+        |lex| { let s = lex.slice(); &s[1..s.len() - 1] })]
     String(&'input str),
 
     // An embed open/close tag is a (greedily-captured) odd-number of backticks
@@ -595,8 +596,7 @@ impl Token<'_> {
 
     #[inline]
     pub fn is_fn_non_reserved(&self) -> bool {
-        // `TO` and `OVERLAPS` are left out: they name no special form, and the preprocessor's
-        // look-ahead after a candidate would hide a lexing error that follows them
+        // `TO` and `OVERLAPS` are left out: they name no special form
         matches!(self, Token::Any(_) | Token::Simple(_)) || self.is_graph_non_reserved()
     }
 
