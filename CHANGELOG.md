@@ -63,7 +63,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-types: the hash of an `IndexSet` (struct constraints, struct fields, `AnyOf` members) no longer depends on insertion order, matching `IndexSet` equality. Equal sets built in different orders now hash equally, and sets nested in other sets (e.g. a reordered `Fields` constraint) now also compare equal.
 - partiql-ast: a type argument of a function call (`CallArg::PositionalType`, `CallArg::NamedType`, e.g. the target of `CAST(x AS DATE)`) now pretty-prints instead of panicking with `todo!`.
 
-
 ### Removed
 
 ## [0.15.0]
