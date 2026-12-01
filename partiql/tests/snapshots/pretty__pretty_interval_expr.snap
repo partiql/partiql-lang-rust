@@ -1,0 +1,45 @@
+---
+source: partiql/tests/pretty.rs
+expression: doc
+---
+========================================================================================================================================================================================================
+SELECT t.d + INTERVAL '1' DAY AS next_day, t.d - INTERVAL -'1:30' HOUR TO MINUTE AS later FROM t WHERE CAST(t.dur AS INTERVAL DAY(2) TO SECOND(3)) > INTERVAL '1' DAY
+========================================================================================================================================================================================================
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+SELECT (t.d + INTERVAL '1' DAY) AS next_day, (t.d - -INTERVAL '1:30' HOUR TO MINUTE) AS later FROM t WHERE (CAST(t.dur, "AS":INTERVAL DAY(2) TO SECOND(3)) > INTERVAL '1' DAY)
+
+------------------------------------------------------------------------------------------------------------------------
+SELECT (t.d + INTERVAL '1' DAY) AS next_day, (t.d - -INTERVAL '1:30' HOUR TO MINUTE) AS later FROM t WHERE (CAST(t.dur,
+    "AS":INTERVAL DAY(2) TO SECOND(3)) > INTERVAL '1' DAY)
+
+--------------------------------------------------------------------------------
+SELECT (t.d + INTERVAL '1' DAY) AS next_day,
+  (t.d - -INTERVAL '1:30' HOUR TO MINUTE) AS later
+FROM t WHERE (CAST(t.dur, "AS":INTERVAL DAY(2) TO SECOND(3)) > INTERVAL '1' DAY)
+
+----------------------------------------
+SELECT (t.d + INTERVAL '1' DAY) AS next_day,
+  (t.d - -INTERVAL '1:30' HOUR TO MINUTE) AS later
+FROM t WHERE (CAST(t.dur,
+    "AS":INTERVAL DAY(2) TO SECOND(3)) > INTERVAL '1' DAY)
+
+------------------------------
+SELECT (t.d + INTERVAL '1' DAY) AS next_day,
+  (t.d - -INTERVAL '1:30' HOUR TO MINUTE) AS later
+FROM t WHERE (CAST(t.dur,
+    "AS":INTERVAL DAY(2) TO SECOND(3)) > INTERVAL '1' DAY)
+
+--------------------
+SELECT (t.d + INTERVAL '1' DAY) AS next_day,
+  (t.d - -INTERVAL '1:30' HOUR TO MINUTE) AS later
+FROM t
+WHERE (CAST(t.dur,
+    "AS":INTERVAL DAY(2) TO SECOND(3)) > INTERVAL '1' DAY)
+
+----------
+SELECT (t.d + INTERVAL '1' DAY) AS next_day,
+  (t.d - -INTERVAL '1:30' HOUR TO MINUTE) AS later
+FROM t
+WHERE (CAST(t.dur,
+    "AS":INTERVAL DAY(2) TO SECOND(3)) > INTERVAL '1' DAY)

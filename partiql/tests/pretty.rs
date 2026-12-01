@@ -270,6 +270,37 @@ fn pretty_typed_lits() {
 }
 
 #[test]
+fn pretty_interval() {
+    pretty_print_test("pretty_interval_year", "INTERVAL '10' YEAR(2)");
+    pretty_print_test("pretty_interval_second", "INTERVAL '10.234' SECOND(2, 3)");
+    pretty_print_test(
+        "pretty_interval_day_to_second",
+        "INTERVAL '2 3:4:5.000006' DAY(2) TO SECOND(6)",
+    );
+    pretty_print_test(
+        "pretty_interval_year_to_month",
+        "INTERVAL '10-3' YEAR TO MONTH",
+    );
+    pretty_print_test("pretty_interval_signed", "-INTERVAL -'1' DAY");
+    pretty_print_test(
+        "pretty_interval_expr",
+        "SELECT t.d + INTERVAL '1' DAY AS next_day, t.d - INTERVAL -'1:30' HOUR TO MINUTE AS later FROM t WHERE CAST(t.dur AS INTERVAL DAY(2) TO SECOND(3)) > INTERVAL '1' DAY",
+    );
+}
+
+#[test]
+fn pretty_window() {
+    pretty_print_test(
+        "pretty_window_rank",
+        "SELECT RANK() OVER (PARTITION BY t.k ORDER BY t.d DESC) AS r FROM t",
+    );
+    pretty_print_test(
+        "pretty_window_lag",
+        "SELECT LAG(t.v, 1, 0) IGNORE NULLS OVER (PARTITION BY t.k, t.j ORDER BY t.d) AS prev, LEAD(t.v) RESPECT NULLS OVER w AS next FROM t",
+    );
+}
+
+#[test]
 fn pretty_case() {
     pretty_print_test("pretty_case_1", "SELECT VALUE CASE WHEN x + 1 < i THEN '< ONE' WHEN x + 1 = f THEN 'TWO' WHEN (x + 1 > d) AND (x + 1 < 100) THEN '>= THREE < 100' ELSE '?' END FROM << -1.0000, i, f, d, 100e0, null, missing >> AS x");
     pretty_print_test("pretty_case_2","SELECT VALUE CASE x + 1 WHEN NULL THEN 'shouldnt be null' WHEN MISSING THEN 'shouldnt be missing' WHEN i THEN 'ONE' WHEN f THEN 'TWO' WHEN d THEN 'THREE' END FROM << i, f, d, null, missing >> AS x");

@@ -58,6 +58,15 @@ impl Lowerer<'_> {
                     to: Box::new(self.lower_expr(&between.node.to, cx)?),
                 })
             }
+            Expr::Overlaps(overlaps) => {
+                // Each side is a period, not a single value. Lowering is not implemented yet;
+                // the operands are lowered first, so an operand error takes precedence over
+                // the not-implemented error.
+                let cx = cx.coerce(false);
+                self.lower_expr(&overlaps.node.lhs, cx)?;
+                self.lower_expr(&overlaps.node.rhs, cx)?;
+                return Err(nyi("OVERLAPS predicate"));
+            }
             Expr::In(in_expr) => {
                 // The right side is a collection; neither side is coerced.
                 let cx = cx.coerce(false);

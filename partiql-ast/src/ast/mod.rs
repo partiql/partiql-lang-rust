@@ -413,6 +413,8 @@ pub enum Expr {
     Like(AstNode<Like>),
     Between(AstNode<Between>),
     In(AstNode<In>),
+    /// `<period> OVERLAPS <period>`
+    Overlaps(AstNode<Overlaps>),
     /// `<expr> IS <type>`, e.g. `x IS DATE`
     IsType(AstNode<IsType>),
     Case(AstNode<Case>),
@@ -426,6 +428,8 @@ pub enum Expr {
     Path(AstNode<Path>),
     Call(AstNode<Call>),
     CallAgg(AstNode<CallAgg>),
+    /// A window function, `<call> [RESPECT | IGNORE NULLS] OVER <window>`
+    WindowCall(AstNode<WindowCall>),
     /// <expr> MATCH <graph_pattern>
     GraphMatch(Box<AstNode<GraphMatch>>),
 
@@ -447,6 +451,7 @@ impl IdAnnotated<NodeId> for Expr {
             Expr::Like(l) => l.id(),
             Expr::Between(l) => l.id(),
             Expr::In(l) => l.id(),
+            Expr::Overlaps(o) => o.id(),
             Expr::IsType(l) => l.id(),
             Expr::Case(c) => c.id(),
             Expr::Struct(s) => s.id(),
@@ -456,6 +461,7 @@ impl IdAnnotated<NodeId> for Expr {
             Expr::Path(p) => p.id(),
             Expr::Call(c) => c.id(),
             Expr::CallAgg(c) => c.id(),
+            Expr::WindowCall(w) => w.id(),
             Expr::GraphMatch(g) => g.id(),
             Expr::Query(q) => q.id(),
             Expr::Error => unreachable!(),
@@ -513,7 +519,9 @@ pub enum Lit {
     BagLit(AstNode<BagLit>),
     #[visit(skip)]
     ListLit(AstNode<ListLit>),
-    /// E.g. `TIME WITH TIME ZONE` in `SELECT TIME WITH TIME ZONE '12:00' FROM ...`
+    /// E.g. `TIME WITH TIME ZONE` in `SELECT TIME WITH TIME ZONE '12:00' FROM ...`;
+    /// an interval literal such as `INTERVAL '1-2' YEAR TO MONTH` is a `TypedLit` of
+    /// [`Type::IntervalType`]
     #[visit(skip)]
     TypedLit(String, Type),
 }
@@ -638,6 +646,17 @@ pub struct Between {
     pub to: Box<Expr>,
 }
 
+/// The `OVERLAPS` predicate, `<lhs> OVERLAPS <rhs>`, e.g. `(d1, d2) OVERLAPS (d3, d4)`. Each
+/// side is a period, written as any expression (a pair, a list or a bag); it is a predicate of
+/// its own, like `Between`, so that lowering can treat its operands as periods rather than as
+/// scalar values.
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Overlaps {
+    pub lhs: Box<Expr>,
+    pub rhs: Box<Expr>,
+}
+
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct In {
@@ -730,6 +749,88 @@ pub struct Call {
     #[visit(skip)]
     pub func_name: SymbolPrimitive,
     pub args: Vec<AstNode<CallArg>>,
+}
+
+/// A window function call, `<call> [RESPECT | IGNORE NULLS] OVER <window>`, e.g.
+/// `LAG(a, 1) IGNORE NULLS OVER (PARTITION BY b ORDER BY c)`. `call` is
+/// one of `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`, `CUME_DIST()`, `ROW_NUMBER()`, or
+/// `LEAD`/`LAG(<expr> [, <offset> [, <default>]])`; only `LEAD` and `LAG` take a null treatment.
+///
+/// `call` names the window function; it is not a scalar function call, though a visitor's
+/// `enter_call` sees it as one (inside `enter_window_call`). A pass that resolves function names
+/// should handle `WindowCall` before descending into it.
+///
+/// `#[non_exhaustive]`, so that fields can be added; build one with [`WindowCall::new`].
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct WindowCall {
+    pub call: AstNode<Call>,
+    #[visit(skip)]
+    pub null_treatment: Option<NullTreatment>,
+    pub window: WindowNameOrSpec,
+}
+
+impl WindowCall {
+    pub fn new(
+        call: AstNode<Call>,
+        null_treatment: Option<NullTreatment>,
+        window: WindowNameOrSpec,
+    ) -> Self {
+        Self {
+            call,
+            null_treatment,
+            window,
+        }
+    }
+}
+
+/// `RESPECT NULLS` or `IGNORE NULLS` of a `LEAD` or `LAG` window function
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum NullTreatment {
+    RespectNulls,
+    IgnoreNulls,
+}
+
+/// The window of a window function: a window name (`OVER w`) or an in-line specification
+/// (`OVER (...)`)
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum WindowNameOrSpec {
+    #[visit(skip)]
+    Name(SymbolPrimitive),
+    Spec(AstNode<WindowSpec>),
+}
+
+/// A window specification, `( [<existing window name>] [PARTITION BY <expr>, ...] [ORDER BY ...] )`
+///
+/// `#[non_exhaustive]`, so that fields (e.g. a window frame) can be added; build one with
+/// [`WindowSpec::new`].
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct WindowSpec {
+    #[visit(skip)]
+    pub existing_name: Option<SymbolPrimitive>,
+    pub partition_by: Vec<Box<Expr>>,
+    pub order_by: Option<Box<AstNode<OrderByExpr>>>,
+}
+
+impl WindowSpec {
+    pub fn new(
+        existing_name: Option<SymbolPrimitive>,
+        partition_by: Vec<Box<Expr>>,
+        order_by: Option<Box<AstNode<OrderByExpr>>>,
+    ) -> Self {
+        Self {
+            existing_name,
+            partition_by,
+            order_by,
+        }
+    }
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]
@@ -1025,10 +1126,53 @@ pub enum Type {
     ListType,
     BagType,
     AnyType,
+    /// `INTERVAL <qualifier>`, e.g. `INTERVAL DAY TO SECOND(3)`
+    IntervalType(IntervalQualifier),
     /// `MAP<key, value>`
     MapType(Box<Type>, Box<Type>),
 
     CustomType(CustomType),
+}
+
+/// The `<interval qualifier>` of an interval type or literal (SQL:2023 10.1),
+/// e.g. `DAY(2)`, `SECOND(2, 3)` or `HOUR TO SECOND(3)`. A single field's
+/// `fractional_precision` is only set together with its `precision`, and a range's
+/// `end_fractional_precision` only when its `end` is `SECOND`. The parser accepts a leading
+/// precision of 1 to 9 and a fractional seconds precision of 0 to 9, and builds no other
+/// qualifier. Built by hand, a `fractional_precision` without a `precision` pretty-prints with
+/// SQL's default leading precision, 2 (`SECOND(2, 3)`), and a fractional precision on a field
+/// other than `SECOND` is printed as given, as text that does not parse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum IntervalQualifier {
+    /// A single field: `<field> [(<precision>)]`, or `SECOND [(<precision> [, <fractional precision>])]`
+    Single {
+        field: DatetimeField,
+        precision: Option<u32>,
+        fractional_precision: Option<u32>,
+    },
+    /// `<start field> [(<precision>)] TO <end field>`, where an end field of `SECOND` may have
+    /// a fractional precision: `SECOND [(<fractional precision>)]`
+    Range {
+        start: DatetimeField,
+        start_precision: Option<u32>,
+        end: DatetimeField,
+        end_fractional_precision: Option<u32>,
+    },
+}
+
+/// A datetime field of an interval qualifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum DatetimeField {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
 }
 
 #[derive(Clone, Debug, PartialEq)]
