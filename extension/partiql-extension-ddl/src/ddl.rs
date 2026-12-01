@@ -237,8 +237,8 @@ fn quoted_identifier(name: &str) -> ShapeDdlEncodeResult<String> {
 }
 
 /// `TIME(p)`, or a bare `TIME` when the precision was not specified and is the SQL default 0. A
-/// flagged non-default precision (partiql-lang-kotlin's `PType.time()` uses 6) is written, so the
-/// text reads back as the same precision.
+/// flagged precision of 6 (microsecond precision, the other precision [`TypeParams`] keeps
+/// flagged) is written, so the text reads back as the same precision.
 fn with_time_precision(p: usize, params: &TypeParams) -> String {
     if params.unspecified_precision && p == TypeParams::DEFAULT_TIME_PRECISION {
         "TIME".to_string()
