@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796087242134,
+  "lastUpdate": 1796090726741,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -54763,6 +54763,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15841,
             "range": "± 46",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e1120580abe15282321ba6556d525041626af34c",
+          "message": "feat(partiql-catalog): typed catalog, session and routine-signature API (#753)\n\n* feat(partiql-types): add SQL datetime, interval, map, row and absent-value shapes\n\nExtends PartiqlShape so that it can describe every type of the PartiQL\ntype system as partiql-lang-kotlin plans it, as groundwork for typed\nplanning. All changes are additive: no existing variant, field or public\nsignature changes, and existing shapes keep their Debug text, equality\nand hashing.\n\npartiql-types:\n- Static gains NumericP(p, s), Blob(n), Clob(n), Date, Time(p),\n  TimeTz(p), Timestamp(p), TimestampTz(p), Interval(IntervalType), Null,\n  Missing, Variant(encoding) and Map(MapType); StaticCategory gains Map.\n  IntervalType carries an IntervalQualifier (the 13 SQL qualifiers) and\n  its leading and fractional precisions; IntervalFamily tells year-month\n  from day-time intervals.\n- StructType::new_row builds a closed, ordered struct whose fields keep\n  their order and duplicate names (as in SELECT a, a), held in the new\n  StructConstraint::FieldList; is_row() recognizes closed, ordered\n  structs. fields() and fields_set() also read FieldList fields.\n- TypeParams records which type parameters were left unspecified\n  (VARCHAR vs VARCHAR(1)); StaticType::params, new_static_with_params.\n  TypeParams is non_exhaustive and built with with_* methods. The flags\n  are ignored by PartialEq and Hash, and Debug prints them only when\n  set, so every existing shape prints as before. as_non_nullable keeps\n  them.\n- Display of StringFixed and StringVarying no longer panics (todo!()).\n\npartiql-extension-ddl:\n- DDL text for CHAR(n), VARCHAR(n) and the new kinds, omitting\n  parameters flagged as unspecified (DECIMAL too); a shape with no DDL\n  form (Graph, NULL, MISSING) is an UnsupportedEncoding error instead of\n  a todo!() panic.\n- Field names with a double quote, backslash or control character,\n  Variant encodings with a single quote, backslash or control character,\n  and duplicate top-level column names are UnsupportedEncoding errors.\n  SQL doubles quotes while the PartiQL lexer uses backslash escapes, so\n  no escaping is unambiguous; a name such as a\" INT,\"b used to produce\n  an extra column.\n\n* fix(partiql-types): follow partiql-lang-kotlin for shape kinds; order-independent set hash\n\nAddresses review of the shape kinds:\n\npartiql-types:\n- Static::Variant holds a VariantType whose encoding does not take\n  part in equality or hashing, as partiql-lang-kotlin's VARIANT compares\n  only its type code.\n- MapType::new and ShapeBuilder::new_map return an error for a DYNAMIC\n  key, as partiql-lang-kotlin's PTypeMap does.\n- new_static_with_params keeps a flag only where the kind has that\n  parameter and its payload holds partiql-lang-kotlin's planner default\n  (CHAR/VARCHAR 1, BLOB/CLOB i32::MAX, DECIMAL/NUMERIC 38,0, TIME 0,\n  TIMESTAMP 6, INTERVAL 2/6), so a flagged shape never hides a\n  specified value.\n- is_row() also requires a FieldList, so set-based structs are not\n  rows; rows display as Row{..}.\n- Null and Missing are always nullable, and are documented as the\n  counterparts of partiql-lang-kotlin's UNKNOWN.\n- Interval Display is SQL-like, e.g. Interval(Day(2) To Second(6)).\n- The hash of an IndexSet no longer depends on insertion order: the\n  sorted element hashes are fed to the caller's hasher. It disagreed\n  with IndexSet equality, so equal unions and structs hashed differently\n  and sets nested in sets compared unequal (pre-existing on main).\n- An INTERVAL's unspecified fractional precision flag is kept for every\n  qualifier, as in partiql-lang-kotlin.\n\npartiql-extension-ddl:\n- Duplicate column names are written as on main again, rows included.\n- Only a quote or backslash is rejected in names and Variant\n  encodings; control characters are written as on main.\n\n* feat(partiql-types): ShapeResultError::DynamicMapKey for a DYNAMIC map key\n\nMapType::new and ShapeBuilder::new_map returned UnexpectedType for a\nDYNAMIC key, whose message reads \"... for static type bool\". They now\nreturn the new DynamicMapKey variant (\"MAP key type must not be\nDYNAMIC\", as partiql-lang-kotlin's PTypeMap). ShapeResultError is\nnon_exhaustive, so the variant is additive.\n\n* feat(partiql-catalog): typed catalog, session and routine-signature API\n\nAdds the `partiql_catalog::typed` module, a port of partiql-lang-kotlin\nv1.6.1's catalog SPI (org.partiql.spi.catalog and the signatures of\norg.partiql.spi.function) with PartiqlShape as the type model:\n\n- Identifier / IdentPart: a regular part matches ignoring case with the\n  semantics of Java's String.equalsIgnoreCase (Identifier.kt:148-150), a\n  delimited part exactly. Name, Namespace and Path as in PLK.\n- TypedCatalog and RoutineCatalog (Catalog.kt, RoutineCatalog.kt), Table,\n  Catalogs with PLK's ambiguous case-insensitive lookup\n  (StandardCatalogs.kt:29-38), and SystemCatalog (\"$system\", no routines yet).\n- Session and its builder, with PLK's routine path rules (Session.kt:160-201).\n- Parameter, RoutineOverloadSignature, RoutineSignature, FnOverload,\n  AggOverload, FixedOverload and RoutineBinding; overload selection is left\n  to the planner.\n- resolve_table: PLK Env.resolveTable's order (Env.kt:210-248): current\n  catalog and namespace, then schema-qualified, then catalog-qualified, with\n  the leftover identifier parts as a path.\n- LegacyCatalogAdapter: any SharedCatalog as a TypedCatalog, over\n  resolve_binding_type.\n\nAdditive: no existing API changes and no new dependencies.\n\n* fix(partiql-catalog): address review of the typed catalog module\n\n- resolve_table: skip step 2 when the session namespace is empty (it is the\n  same lookup as step 1; results are unchanged).\n- PathEntryNotPresent keeps its namespace private, with an accessor.\n- Document that LegacyCatalogAdapter matches by the inner catalog's case\n  rules (PartiqlCatalog folds case fully) and how a session namespace\n  applies, that a RoutineCatalog must return itself from\n  as_routine_catalog, that the system catalog replaces a same-named\n  catalog (as in partiql-lang-kotlin), and the leftover path rule.\n- Tests: the adapter's full folding and session namespace, a step-3\n  ambiguity that earlier steps make moot, and the system catalog\n  replacing a same-named catalog.\n\n* refactor(partiql-types): NULL and MISSING are absent values, not kinds; address review\n\nNULL and MISSING are absent values in every type's domain (PartiQL\nspec), so they are no longer Static kinds: Static::Null and\nStatic::Missing are removed, with their Display and DDL arms and the\nalways-nullable special case. The static type of a NULL or MISSING\nliteral is the existing PartiqlShape::Undefined (no present value), as\npartiql-logical-planner's typer already types them; its rustdoc now\nsays so and that it plays the role of partiql-lang-kotlin's UNKNOWN.\n\nReview follow-ups:\n- VARIANT equality and hashing include the encoding, so a union of\n  ion and json variants keeps both (a documented divergence from\n  partiql-lang-kotlin v1.6.1). Variant has no DDL form until a syntax\n  is agreed; ddl() returns UnsupportedEncoding for it.\n- A MAP key that is, or is a union containing, DYNAMIC is rejected\n  with DynamicMapKey. Collection keys are allowed, as in\n  partiql-lang-kotlin.\n- TIME and TIME WITH TIME ZONE keep the unspecified-precision flag on\n  precision 0 (the planner's TIME) and 6 (PType.time()).\n- The TypeParams defaults are public DEFAULT_* constants; the docs\n  state the TIME and interval exceptions and that the planner, not the\n  constructors, validates precisions and scales.\n- Map/MapType, TypeParams and FieldList/new_row are marked\n  EXPERIMENTAL; MapType links the MAP RFC.\n- indexset_hash combines element hashes commutatively without\n  allocating.\n- DDL errors name the field name or the kind (\"has no DDL form\").\n- Docs for Date, the interval qualifiers and families and the MapType\n  and IntervalType getters; tests for every interval Display, NOT NULL\n  maps and rows, and descriptive test names. The hash-order tests move\n  to shape_kinds.rs.\n\n* docs(partiql-catalog): NULL and MISSING are absent values in routine docs\n\nRoutineSignature states each flag separately (IS NULL CALL returns NULL\nfor a NULL argument, IS MISSING CALL returns MISSING for a MISSING one)\nand that NULL and MISSING are absent values, not types. FnOverload and\nAggOverload::instance note that an argument with no present value is\ntyped PartiqlShape::Undefined, following the base branch's change.\n\n* fix(partiql-catalog): address the PR review of the typed catalog module\n\n- LegacyCatalogAdapter: when the adapter is the current catalog and the\n  session has a namespace, an identifier that resolve_table prefixed with\n  that namespace resolves to nothing, rather than to a table named like\n  the namespace (a SharedCatalog has no namespaces).\n- LegacyCatalogAdapter's Debug shows the inner catalog's name only; Session\n  and SessionBuilder's Debug omit the identity and property values.\n- SystemCatalog is #[non_exhaustive] and no longer Copy; build it with\n  Default.\n- FixedOverload is split into FixedFnOverload and FixedAggOverload, so one\n  value cannot be both and method calls are unambiguous.\n- Docs: TypedCatalog::resolve_table says the case rules are the\n  implementation's (the adapter folds delimited parts over PartiqlCatalog);\n  the module docs say routine lookup order (RoutineResolver) and overload\n  selection are deferred to the builtins PR.\n\n* fix(partiql-types): TIME DDL round trip, Undefined map keys; address review round 2\n\n- DDL prints a bare TIME (and TIME WITH TIME ZONE) only for the SQL\n  default precision 0; a flagged TIME(6) is written out, so it reads\n  back as TIME(6), and a flagged and an explicit TIME(6) print the same\n  text in any order.\n- MapType::new and new_map reject a key that is, or is a union\n  containing, Undefined (the type of the NULL and MISSING literals; the\n  MAP RFC disallows NULL and MISSING keys) with the new\n  ShapeResultError::UndefinedMapKey. An Undefined value is allowed.\n- VariantType stores its encoding in ASCII lowercase; Variant and\n  VariantType are marked EXPERIMENTAL.\n- The TypeParams defaults are EXPERIMENTAL associated constants\n  (TypeParams::DEFAULT_CHAR_LENGTH, ...); the factory precision is\n  renamed TIME_MICROSECOND_PRECISION.\n- Docs: PartiqlShape::Undefined cites the data model (absent values\n  NULL and MISSING; nullable excludes NULL only, a field's optional flag\n  covers MISSING), and its legacy meanings in the old typer. union_of\n  says that treating Undefined as the identity belongs to the typed\n  planner's lattice; its behaviour is unchanged. TypeParams and\n  new_static_with_params describe the defaults in one framing.\n- DDL errors for kinds without a DDL form print the kind with Debug.\n- CHANGELOG: the NULL/MISSING note joins the Static kinds entry; the\n  constants have an entry of their own. Test cleanups.\n\n* fix(partiql-catalog): skip the namespace lookup for catalogs without namespaces\n\nReplaces the adapter's namespace guard from the previous commit, which\ndecided from an identifier's shape and so also hid user-written\n`\"shop\".orders` and `default.\"shop\".orders` when the session namespace was\n`shop`.\n\n- TypedCatalog::has_namespaces (default true). resolve_table skips step 1\n  (the session namespace prepended) when there is a namespace and the\n  current catalog has none; steps 2 and 3 are unchanged. Catalogs that keep\n  the default behave exactly as partiql-lang-kotlin's Env.resolveTable.\n- LegacyCatalogAdapter returns false and no longer looks at the session, so\n  an identifier resolves the same quoted or not, catalog-qualified or not,\n  current catalog or not.\n- Catalogs' Debug lists catalog names only; Session and SessionBuilder\n  each have their own Debug (the builder shows its system catalog\n  separately).\n- Tests: quoted, catalog-qualified, dotted and bare names under empty,\n  single, case-different and multi-level namespaces; the adapter as a\n  non-current catalog; the PLK order kept for namespaced catalogs.\n\n* fix(partiql-catalog): look a name up as written in a catalog without namespaces\n\nFollow-up to the previous commit, whose step-1 skip left a bare name\nunresolvable under a session namespace while the same name qualified by\nthe catalog resolved.\n\n- resolve_table: when the current catalog has no namespaces, step 1 looks\n  the identifier up as written (the namespace is not prepended) and step 2,\n  then the same lookup, is skipped. Under namespace `shop`, `orders` and\n  `default.orders` both find the table `orders` through the adapter;\n  catalogs with namespaces keep partiql-lang-kotlin's order exactly. A\n  wrapper that does not forward has_namespaces falls back to that order.\n- Docs: wrappers must forward has_namespaces; Session's Debug shows\n  property keys, so keys should not hold secrets; Session's Debug shows\n  the path as set.\n- Tests: bare and catalog-qualified names under each namespace, and a\n  wrapper that forwards has_namespaces or not.\n\n* test(partiql-catalog): a table named like the current catalog shadows its qualifier\n\nDocuments on resolve_table that the first lookup to find a table wins, so\na table in the current catalog named like a catalog shadows that\ncatalog's qualifier, as in partiql-lang-kotlin, and pins it with a test\nwith and without a session namespace.\n\n* test(partiql-catalog): shadowing of a catalog qualifier in step 2\n\nPins that in a catalog with namespaces a table named like the current\ncatalog shadows its qualifier through step 2, and that step 3 is reached\nwithout that table; re-wraps the resolve_table doc paragraph.\n\n* docs(partiql-catalog): describe the typed catalog module on its own terms\n\nRewrites the module, item and test comments and the CHANGELOG entry to\nstate what each item does (matching rules, lookup order, defaults) without\nciting another implementation. Two private test functions are renamed to\nmatch. Comments and private test names only; no behavior, public API or\noutput string changes.\n\n* docs(partiql-catalog): tighten the typed module's rewritten comments\n\nRe-wraps lines over 100 columns, states that the single-character case\nmappings fall back to the character itself, documents the UTF-16 order of\nan ambiguous-catalog error's names on the type, and fixes a doubled phrase.\nComments only.\n\n* docs(partiql-catalog): state the typed catalog contracts; fill test gaps\n\nDoc comments, a doc example and tests only; no behavior or API change.\n\n- TypedCatalog::resolve_table: longest prefix wins, an ambiguous prefix\n  is None, and the returned name has as many parts as the prefix it\n  matched (the path depends on it). has_namespaces: why a catalog without\n  namespaces is searched as written.\n- RoutineCatalog: identifiers are catalog-local, match at full depth,\n  regular parts ignore case, and results are authoritative.\n  RoutineBinding's canonical name excludes the catalog name.\n- RoutineSignature: IS NULL CALL / IS MISSING CALL apply to scalar calls\n  only, and MISSING is checked first.\n- equals_ignore_case: why it is not the full-uppercase rule, which\n  non-ASCII characters match ASCII names, no normalization, and the\n  dependence on the toolchain's Unicode version.\n- SessionBuilder: what build() checks and what it does not.\n- A module example (a session over LegacyCatalogAdapter, then\n  resolve_table) and doc comments on undocumented public items.\n- Tests: UTF-16 order of ambiguous catalog names, case-mapping edge\n  cases, the adapter alias name, Path::promote with duplicates, step 3\n  finding the catalog but not the table, and the path for a resolved name\n  as long as or longer than the identifier.\n\n* docs(partiql-catalog): correct the new contract docs; tighten their tests\n\nFollow-up to the previous commit; doc comments and tests only.\n\n- resolve_table contract: ambiguity is judged under the catalog's own case\n  rules, and LegacyCatalogAdapter cannot detect it; the path rule is stated\n  against get_table's Table::name.\n- equals_ignore_case: an allow-list should check the resolved object (the\n  adapter's names are as written), the rule covers identifier parts and\n  catalog names only, and the Unicode-version note no longer names a\n  cutoff.\n- IS NULL / IS MISSING CALL: worded as a requirement on typers and\n  evaluators; aggregation instances carry the flags but must ignore them.\n- RoutineCatalog: names the case rule a regular part uses.\n- Tests: the simplified test catalog and the contract-breaking test\n  catalog are labelled; U+0130 matches `i`; the alias is resolved in a\n  different case; step 3 is shown to find a table; the doctest checks the\n  path length; a test name no longer refers to another codebase's class.\n\n* feat(partiql-catalog): mark the typed module EXPERIMENTAL; tighten its API\n\nMaintainer decisions on the second review, before the module's first\nrelease:\n\n- The module and its main types are EXPERIMENTAL (docs and the CHANGELOG\n  entry): they may change until the typed-plan RFC settles.\n- SessionBuilder::build rejects a current catalog that is not one of the\n  catalogs (new SessionError::UnknownCatalog; the system catalog counts)\n  and a catalog sharing the system catalog's name (DuplicateCatalogName),\n  where the system catalog used to replace it silently.\n- ResolveError::MissingDefaultCatalog is renamed MissingCurrentCatalog;\n  it no longer occurs for a built session.\n- CatalogNameAmbiguous carries the name as written: \"Catalog name 'x' is\n  ambiguous ignoring case; it matches \"X\", \"x\"; quote the name to select\n  one\". CatalogNameAmbiguous::new takes the name.\n- Table, ResolvedTable, Parameter, RoutineOverloadSignature,\n  RoutineSignature, FixedFnOverload and FixedAggOverload derive PartialEq\n  and Eq.\n- resolve_table's catalog-qualified step uses split_first instead of an\n  index and an expect.\n\nThe module is unreleased, so none of this breaks a released API.\n\n* fix(partiql-catalog): quote names in the ambiguity message; pin the build checks\n\nFollow-up to the previous commit.\n\n- The ambiguous-catalog message shows each name in its delimited form,\n  with embedded double quotes doubled.\n- Docs: equality of Table, ResolvedTable and RoutineSignature includes the\n  shapes' node ids; SessionBuilder::catalog names an added or the system\n  catalog; Catalogs::of still replaces same-named catalogs, which a\n  Session never has; Session::empty's expect message.\n- Tests: build() compares names exactly (a case-different current catalog\n  is unknown; `$SYSTEM` beside `$system` is allowed); a custom system\n  catalog can be current; the system-name clash message; quoted names in\n  the ambiguity message; equality with id-generating shapes.\n\n* docs(partiql-catalog): EXPERIMENTAL on every public item; equality caveats\n\nSecond review, doc and test part (no behavior or API change):\n\n- Each public type, trait and function of the typed module carries the\n  EXPERIMENTAL line, so rustdoc shows it on the re-exported items; the\n  module line ends at \"settles\".\n- ResolvedTable: equality is not a same-table test (path parts compare by\n  text; the adapter's names are as written). Parameter,\n  RoutineOverloadSignature, RoutineSignature and the fixed overloads note\n  that equality includes node ids and that overloads should be matched\n  structurally.\n- RoutineSignature: only scalar calls use the IS NULL / IS MISSING CALL\n  flags; MISSING precedence is the specification's rule.\n- The path is sliced by the table's name; a test pins it with a table\n  name shorter than the resolved name. The test catalog's doc moves to\n  the type it describes. A local in resolve_table is renamed.\n\n* fix(partiql-catalog): reject a catalog named like the system catalog ignoring case\n\nA session with a user catalog `$SYSTEM` beside the system catalog\n`$system` made both regular `$SYSTEM.t` and `$system.t` ambiguous,\nalthough the user added only one of them. SessionBuilder::build now\nrejects an added catalog whose name matches the system catalog's\nignoring case (DuplicateCatalogName); other added catalogs are still\ncompared exactly. The test was red first.\n\n* refactor(partiql-catalog): name the unknown current catalog consistently\n\nSessionError::UnknownCatalog is renamed UnknownCurrentCatalog, and its\nmessage becomes \"Current catalog does not exist: {0}\", matching\nResolveError::MissingCurrentCatalog for the same condition.\n\n* fix(partiql-catalog): quote catalog names in every catalog-name error\n\nThe ambiguity message printed the name as written raw inside single\nquotes while the matches were quoted, and the other catalog-name errors\nprinted names raw, so a quote or newline in a name could change a\nmessage's shape. All of them now quote names the same way: in double\nquotes, with `\"` doubled and control characters escaped.\n\n- CatalogNameAmbiguous: Catalog name \"x\" is ambiguous ignoring case; ...\n- SessionError::DuplicateCatalogName, SessionError::UnknownCurrentCatalog\n  and ResolveError::MissingCurrentCatalog quote their name.\n\nThe new test was red first.\n\n* refactor(partiql-catalog): ResolvedTable no longer derives equality\n\nA derived equality on ResolvedTable was not a same-table test: its path\nparts compare by text only, so `orders.X` and `orders.\"X\"` were equal,\nwhile the adapter's as-written names made `orders` and `ORDERS` unequal\nfor one entry. It now has no PartialEq/Eq; the docs say to compare the\nfields a use needs. Table and the signature types keep theirs.\n\n* fix(partiql-catalog): a distinct error for a system-catalog name clash\n\nFollow-up to the previous four commits, from their review:\n\n- A name matching the system catalog's only ignoring case is now\n  SessionError::SystemCatalogNameClash (\"Catalog name \"$SYSTEM\" matches\n  the system catalog's name \"$system\" ignoring case\"), not\n  DuplicateCatalogName, whose \"must be unique\" message was misleading\n  for two exactly-unique names. The exact system name stays\n  DuplicateCatalogName.\n- Quoted names also escape `\\`, so a real newline and the two characters\n  `\\` `n` print differently; the doc states which characters are escaped.\n- EXPERIMENTAL on SYSTEM_CATALOG_NAME, and as its own paragraph on\n  CatalogNameAmbiguous; SessionBuilder::catalogs doc corrected.\n- Tests: a custom system catalog compared ignoring case, the clash\n  message, and quoting in DuplicateCatalogName; a test renamed.\n\n* test(partiql-catalog): pin the system-name check order; comment fixes\n\nThe exact system catalog name is reported before a case-only clash; a\ntest pins it. The build() comments and a test doc now match the checks\nand the quoting rule. Comments and tests only.\n\n* fix(partiql-catalog): quote namespace levels in the path-entry error\n\nThe PathEntryNotPresent message printed its namespace through Display,\nwhose delimited form does not double embedded quotes or escape control\ncharacters, so a catalog name in a path could still change the message's\nshape. It now quotes each level as the catalog-name errors do. Its test\nwas red first. Also adds a test for C1 and DEL escaping in quoted names,\nand corrects a test's doc (the path follows the table's name).\n\n* fix(partiql-catalog): reject a namespace-only match; dedupe the path; check arity\n\nThree defects from the third review, each with a test that was red first:\n\n- resolve_table step 1 accepted a table whose name is only the prepended\n  session namespace. With tables `shop` and `shop.customers` and namespace\n  `shop`, `orders` and a misspelled `no_such_table.x` resolved to the\n  table `shop` with a path. A step-1 match must now have more parts than\n  the namespace; otherwise the lookup goes on to steps 2 and 3. A wrapper\n  that does not forward has_namespaces now fails closed the same way.\n- The default routine path listed the system catalog twice when it is the\n  current catalog (Session::empty()); it is listed once.\n- FixedFnOverload and FixedAggOverload returned their instance for any\n  arguments; they now return None for the wrong arity, as the trait doc\n  says.\n\n* docs(partiql-catalog): routine-name form, null-call defaults, error docs\n\nThird review, docs only:\n\n- get_functions / get_aggregations: the name a catalog receives is\n  lowercased with Unicode's full lowercase mapping, whatever the quoting;\n  the planner filters by arity.\n- RoutineSignature::new: the null-call defaults suit the builtins; a user\n  routine that must see NULL arguments opts out with with_null_call.\n- Identifier::matches: what `ignore_case = true` means for a delimited\n  part.\n- SessionError::MissingCatalog (not set) versus UnknownCurrentCatalog\n  (set, not among the catalogs); the reserved system-catalog name;\n  ResolveError::MissingCurrentCatalog's relation to them; build() lists\n  its errors in check order.\n- Doc comments on Namespace::of / levels, Name::new, Session::builder,\n  SessionBuilder::build and LegacyCatalogAdapter::new.\n- CHANGELOG: the adapter's known limits.\n\n* docs(partiql-catalog): align docs with the namespace-only rejection\n\nFrom the review of the previous two commits; docs only:\n\n- has_namespaces: a wrapper that does not forward it now fails closed\n  (its unqualified tables are not found under a namespace) rather than\n  resolving a different table.\n- get_functions / get_aggregations: the name form and arity filtering are\n  stated as the contract the planner will follow, not as current\n  behavior; U+0130 is shown as a character.\n- Session::path: the system catalog is listed once when it is current.\n- resolve_table: the \"first lookup wins\" summary names the skipped\n  step-1 match.\n\n* refactor(partiql-catalog): clearer session and resolve error names\n\nHuman-approved API change from the third review (the module is\nEXPERIMENTAL and unreleased):\n\n- SessionError::MissingCatalog is renamed CurrentCatalogNotSet, with the\n  message \"Current catalog must be set\".\n- ResolveError::MissingCurrentCatalog is renamed UnknownCurrentCatalog,\n  matching SessionError::UnknownCurrentCatalog for the same condition.\n- An added catalog with the system catalog's exact name is now\n  SessionError::ReservedCatalogName (\"Catalog name \"$system\" is reserved\n  for the system catalog\") instead of DuplicateCatalogName, whose \"must be\n  unique\" message pointed at the wrong cause for a single catalog.\n\n* refactor(partiql-catalog): Session::path returns &Path; clearer matches flag\n\nHuman-approved API change from the third review:\n\n- Session::path returns &Path, computed once in SessionBuilder::build,\n  instead of building a new Path on every call. Its Debug output shows\n  the computed path.\n- Identifier::matches' second parameter is renamed by_part_rule: `true`\n  applies the part's own rule (a delimited part still matches exactly),\n  unlike Catalogs::get_catalog's ignore_case.\n\n* feat(partiql-catalog): specific names for routine overloads\n\nHuman-approved API change from the third review: FnOverload and\nAggOverload gain `fn specific(&self) -> &str`, the catalog's unique name\nfor an overload, by which a plan can refer to the chosen overload. It is\ndefaulted to the routine's name (unique only for a routine with one\noverload), so existing implementors keep compiling. FixedFnOverload and\nFixedAggOverload store an optional specific name, set with\n`with_specific`.\n\n* feat(partiql-catalog): report registered type-entry names; adapter uses them\n\nHuman-approved API change from the third review:\n\n- ReadOnlyCatalog gains a defaulted `type_entry_name(&self, id) ->\n  Option<String>`: the name a type entry was registered under, exactly as\n  registered. The default is None, so existing implementors keep\n  compiling; PartiqlCatalog records names at registration and reports\n  them, and PartiqlSharedCatalog forwards it.\n- LegacyCatalogAdapter resolves to the registered name when the inner\n  catalog reports one, so `orders`, `ORDERS` and an alias `purchases` all\n  get one canonical Name and one plan name. For a catalog that does not\n  report names, the earlier as-written behavior is kept.\n- Docs and the CHANGELOG are updated.\n\n* feat(partiql-catalog): put the typed module behind an experimental feature\n\nHuman-approved change from the third review: `partiql_catalog::typed` is\ncompiled only with the new, non-default `experimental` feature, so the\nEXPERIMENTAL API has semver room instead of only a doc marker. The\nmodule's integration tests require the feature (`[[test]]\nrequired-features`), and docs.rs builds with all features. No dependency\nchanges; Cargo.lock is untouched. No crate in the workspace uses the\nmodule yet.\n\n* fix(partiql-catalog): use a registered name only if it finds the entry again\n\nFrom the review of the five API changes:\n\n- LegacyCatalogAdapter uses a reported registered name only if looking it\n  up as written finds the same entry; otherwise it keeps the name as\n  written. A wrapper that reports names from a catalog it does not look\n  types up in could otherwise make the adapter return a name with no\n  table. Test red first.\n- ReadOnlyCatalog::type_entry_name documents that ids are scoped to one\n  catalog (every PartiqlCatalog has catalog id 1), so a wrapper forwards\n  it only together with the type lookups to the same catalog.\n- CI runs `cargo test -p partiql-catalog --features experimental`, since\n  the workspace test step no longer builds the typed tests.\n- Docs: the AggOverload::specific link, that nothing checks specific-name\n  uniqueness, how with_specific affects equality, and a re-wrapped line.",
+          "timestamp": "2026-11-30T17:51:38-08:00",
+          "tree_id": "8a5ec8eb075a161dd9d94a59b68f88bc5a399263",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/e1120580abe15282321ba6556d525041626af34c"
+        },
+        "date": 1796090725215,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 494815,
+            "range": "± 4117",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 767103,
+            "range": "± 3455",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 737553,
+            "range": "± 2835",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 763857,
+            "range": "± 3561",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 738698,
+            "range": "± 4178",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 765016,
+            "range": "± 3169",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 745381,
+            "range": "± 3952",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 770711,
+            "range": "± 2592",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 739445,
+            "range": "± 3569",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 765741,
+            "range": "± 3658",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 968647,
+            "range": "± 3614",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1256410,
+            "range": "± 6834",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1746124,
+            "range": "± 8170",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1109978,
+            "range": "± 5283",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1408961,
+            "range": "± 4279",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1896014,
+            "range": "± 8582",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3156,
+            "range": "± 15",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 29744,
+            "range": "± 149",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 59342,
+            "range": "± 347",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1085,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14492,
+            "range": "± 111",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 29416,
+            "range": "± 184",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 45144,
+            "range": "± 339",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 712542,
+            "range": "± 4566",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1431065,
+            "range": "± 9112",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11990661,
+            "range": "± 27885",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 73800065,
+            "range": "± 230394",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 145105245,
+            "range": "± 346302",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 480832540,
+            "range": "± 4642006",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 373054257,
+            "range": "± 493009",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7295,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2079,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 228,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 458,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1550,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4440,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 11292,
+            "range": "± 55",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 16313,
+            "range": "± 180",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 13884,
+            "range": "± 66",
             "unit": "ns/iter"
           }
         ]
