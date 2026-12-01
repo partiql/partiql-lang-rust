@@ -717,7 +717,15 @@ mod tests {
             }
             assert_round_trip(q);
             assert_round_trip("SELECT to, overlaps, f(to: 1, overlaps: 2) FROM t");
-            assert_round_trip("(x, INTERVAL -'1' DAY) OVERLAPS (y, z) AND t.to");
+            let q = "(x, INTERVAL -'1' DAY) OVERLAPS (y, z) AND t.to";
+            match parse_expr(q) {
+                ast::Expr::BinOp(b) => {
+                    assert_eq!(b.node.kind, ast::BinOpKind::And, "{q}");
+                    assert!(matches!(*b.node.lhs, ast::Expr::Overlaps(_)), "{q}");
+                }
+                other => panic!("{q}: {other:?}"),
+            }
+            assert_round_trip(q);
         }
 
         // `TO`, like the other non-reserved keywords, may name a function argument.
