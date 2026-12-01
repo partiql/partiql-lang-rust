@@ -385,6 +385,17 @@ mod tests {
             assert!(parse_partiql(r"SELECT 'O\'Brien' AS v FROM t").is_err());
         }
 
+        // A string that ends in a backslash as an EXCLUDE step prints as a quoted identifier
+        // that parses back, now that a backslash stands for itself in both.
+        #[test]
+        fn exclude_string_step_with_backslash() {
+            use partiql_common::pretty::ToPretty;
+            let q = r"SELECT * EXCLUDE t['a\'] FROM t AS t";
+            let printed = parse!(q).to_pretty_string(80).unwrap();
+            assert_eq!(printed, r#"SELECT * EXCLUDE t."a\" FROM t AS t"#);
+            parse!(&printed);
+        }
+
         // A lexing error right after an identifier is reported, not dropped by the look-ahead
         // for a special form such as `TRIM(`, which used to end the input there silently.
         #[test]

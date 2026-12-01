@@ -64,7 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-extension-ddl: a shape with no DDL form (e.g. `Graph`) returns `ShapeEncodingError::UnsupportedEncoding` instead of panicking.
 - partiql-extension-ddl: a field name containing `"` or `\` is an `UnsupportedEncoding` error; a name such as `a" INT,"b` used to produce an extra column. Other characters, including control characters, are written as before.
 - partiql-types: the hash of an `IndexSet` (struct constraints, struct fields, `AnyOf` members) no longer depends on insertion order, matching `IndexSet` equality. Equal sets built in different orders now hash equally, and sets nested in other sets (e.g. a reordered `Fields` constraint) now also compare equal.
-- partiql-parser: a lexing error right after an identifier (e.g. the unterminated string in `SELECT a ' FROM t`) is now reported; before, the look-ahead for special forms such as `TRIM(` dropped it and the query parsed as if it ended there, or, after a function argument's name (`f(foo<invalid character>: 1)`), as if the character were not there ([#766](https://github.com/partiql/partiql-lang-rust/issues/766)).
+- partiql-parser: a lexing error right after an identifier or a non-reserved keyword such as `any` (e.g. the unterminated string in `SELECT a ' FROM t`) is now reported; before, the look-ahead for special forms such as `TRIM(` dropped it and the query parsed as if it ended there, or, after a function argument's name (`f(foo<invalid character>: 1)`), as if the character were not there ([#766](https://github.com/partiql/partiql-lang-rust/issues/766)).
 
 ### Removed
 
