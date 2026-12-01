@@ -257,7 +257,9 @@ pub(crate) fn datetime_field(name: &str) -> Option<ast::DatetimeField> {
     .find_map(|(n, f)| n.eq_ignore_ascii_case(name).then_some(f))
 }
 
-/// The largest start precision and end fractional seconds precision of an interval range.
+/// The largest leading field precision and fractional seconds precision of an interval
+/// qualifier, single field or range. SQL:2023 10.1 SR 5-6 leave the maximum to the
+/// implementation and use one maximum for every position.
 const MAX_INTERVAL_PRECISION: u32 = 9;
 
 /// The parenthesized `(<precision> [, <fractional precision>])` after an interval field.
@@ -266,9 +268,11 @@ pub(crate) type FieldPrecision = (u32, Option<u32>);
 /// Builds an interval qualifier: a single field takes a
 /// precision, and `SECOND` also a fractional precision; in a range, the start field is not
 /// `SECOND` and takes a precision, and the end field takes a (fractional) precision only when
-/// it is `SECOND`. The values are bounded: a single
-/// field's precision is at least 1, and a range's start precision is 1 to 9 and its end
-/// fractional seconds precision 0 to 9. It does not check the order of the fields of a range.
+/// it is `SECOND`. The values are bounded: a leading field precision is 1 to 9 and a
+/// fractional seconds precision 0 to 9, for a single field and a range alike.
+/// It does not check that a range's start field is more significant than its end field
+/// (SQL:2023 10.1 SR 2) or that a literal's string matches its qualifier (5.3 SR 42):
+/// lowering is to check both, see <https://github.com/partiql/partiql-lang-rust/issues/768>.
 pub(crate) fn interval_qualifier(
     start: ast::DatetimeField,
     start_precision: Option<FieldPrecision>,
@@ -284,8 +288,15 @@ pub(crate) fn interval_qualifier(
             if fractional_precision.is_some() && start != Second {
                 return Err("only SECOND takes a fractional seconds precision".to_string());
             }
-            if precision == Some(0) {
-                return Err("an interval field's precision must be at least 1".to_string());
+            if precision.is_some_and(|p| !(1..=MAX_INTERVAL_PRECISION).contains(&p)) {
+                return Err(format!(
+                    "an interval field's precision must be 1 to {MAX_INTERVAL_PRECISION}"
+                ));
+            }
+            if fractional_precision.is_some_and(|s| s > MAX_INTERVAL_PRECISION) {
+                return Err(format!(
+                    "the fractional seconds precision of an interval must be 0 to {MAX_INTERVAL_PRECISION}"
+                ));
             }
             Ok(ast::IntervalQualifier::Single {
                 field: start,

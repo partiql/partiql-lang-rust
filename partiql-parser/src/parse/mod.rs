@@ -632,9 +632,8 @@ mod tests {
             parse!("SELECT INTERVAL -'1' DAY AS d FROM t");
         }
 
-        // Precisions in their allowed ranges: a single
-        // field's precision at least 1, a range's start precision 1 to 9 and its end
-        // fractional precision 0 to 9, and every precision a 32-bit integer.
+        // Precisions in their allowed ranges: a leading field precision 1 to 9 and a
+        // fractional seconds precision 0 to 9, for a single field and a range alike.
         #[test]
         fn interval_precision_bounds() {
             for query in [
@@ -646,13 +645,21 @@ mod tests {
                 "INTERVAL '1' DAY(3000000000)",
                 "INTERVAL '1' SECOND(2, 3000000000)",
                 "CAST(x AS INTERVAL DAY(0))",
+                "INTERVAL '1' DAY(10)",
+                "INTERVAL '1' DAY(12)",
+                "INTERVAL '1' SECOND(10)",
+                "INTERVAL '1' SECOND(2, 10)",
+                "INTERVAL '1' SECOND(2, 100)",
+                "INTERVAL '1' SECOND(2147483647, 2147483647)",
+                "CAST(x AS INTERVAL YEAR(10))",
             ] {
                 assert!(parse_partiql(query).is_err(), "{query}");
             }
             for query in [
                 "INTERVAL '1' DAY(1)",
-                "INTERVAL '1' DAY(12)",
+                "INTERVAL '1' DAY(9)",
                 "INTERVAL '1' SECOND(1, 0)",
+                "INTERVAL '1' SECOND(9, 9)",
                 "INTERVAL '1' YEAR(1) TO MONTH",
                 "INTERVAL '1' DAY(9) TO HOUR",
                 "INTERVAL '1' DAY TO SECOND(0)",
@@ -724,7 +731,7 @@ mod tests {
                     "INTERVAL '10-3' YEAR TO MONTH",
                     "INTERVAL '10-3' YEAR TO MONTH",
                 ),
-                // no field-order check
+                // no field-order check in the parser; see issue #768
                 ("INTERVAL '1' MONTH TO YEAR", "INTERVAL '1' MONTH TO YEAR"),
                 ("INTERVAL -'1' DAY", "-INTERVAL '1' DAY"),
                 (
