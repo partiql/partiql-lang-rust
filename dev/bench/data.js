@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796153633313,
+  "lastUpdate": 1796161086626,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -55819,6 +55819,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15688,
             "range": "± 76",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "93f52e3f8e950b0184aab97463461e7e5a567637",
+          "message": "fix(parser): treat a backslash in a string literal as itself (#757)\n\n* fix(parser): treat a backslash in a string literal as itself, as PartiQL Kotlin does\n\nA single-quoted string is now `'` ( `''` | any other character )* `'`,\nthe rule of SQL and of PartiQL Kotlin's LITERAL_STRING. Before, the lexer\ntreated `\\'` as an escaped quote, so a string ending in a backslash\n(`'\\'`, `REPLACE(s, '\\', '/')`) ran on to the next quote and failed.\n\n`'it\\'s'` now ends after `it\\`, leaving an unterminated string; write\n`'it''s'`. The token also strips exactly one quote on each side, so\n`'a'''` keeps its trailing escaped quote. The literal still holds the\ntext between the quotes as written.\n\nThe token parser under the preprocessor dropped a lexing error met\nwhile peeking ahead (e.g. for `TRIM(` after an identifier), so input\nsuch as `SELECT 'O\\'Brien' AS v FROM t` or `SELECT a ' FROM t` parsed as\nif it ended at the error. It now keeps the error until a consume\nreaches it.\n\n* test(parser): address review of #757\n\n- The string test lists first the queries that were lexing errors\n  before (a string ending in a backslash followed by another quote),\n  then the literal values, and pins the one input whose meaning changes\n  without an error: `SELECT '\\' FROM t --'` is now a query over `t`.\n- CHANGELOG: a backslash was never an escape sequence; `\\'` only kept\n  the string open, so `'it\\'s'` held `it\\'s`, never `it's`. It also\n  names the line-comment case and PartiQL Kotlin's value of `'it''s'`.\n\n* docs(parser): describe the parsed forms on their own terms\n\nComments, rustdoc, test comments and CHANGELOG entries now state what\nis parsed and why, without citing another implementation. No code,\noutput or behaviour change.\n\n* partiql-parser: update the look-ahead notes after the merge\n\nWith the look-ahead now reporting a lexing error it peeks past, the\nreason given for leaving TO and OVERLAPS out of the special-form\ncandidates is only that they name no special form. The CHANGELOG entry\nfor the fix names non-reserved keywords such as `any` as well as\nidentifiers. A new test pins that `EXCLUDE t['a\\']` prints as\n`t.\"a\\\"` and parses back.\n\n* partiql-parser: string escape review follow-ups\n\n- CHANGELOG: the string entry is split by kind of change (now parses,\n  now an error, changes meaning or value without an error). It lists\n  every value that changes silently ('a''', '''a', '''' and a LIKE\n  escape of '''') and warns that code escaping a quote as \\' must\n  double it instead, with an example where the rest of the text becomes\n  a live condition.\n- The parser tests mark the rows that keep '' unescaped as current\n  behaviour, linking issue #679, and add '''a' and the injection\n  example.\n- lex_error_after_identifier asserts a single LexicalError, and covers\n  two cases inside a special form (TRIM, SUBSTRING), where the error\n  used to surface as an unexpected end of input.\n- A unit test in token_parser.rs pins that a lexing error met while\n  peeking is returned once, by the consume that reaches it.\n- Doc wording in TokenParser::buffer.",
+          "timestamp": "2026-12-01T13:24:00-08:00",
+          "tree_id": "f2981175386cdeefc7a765b8555d445e3d445907",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/93f52e3f8e950b0184aab97463461e7e5a567637"
+        },
+        "date": 1796161085422,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 484675,
+            "range": "± 877",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 750371,
+            "range": "± 1121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 721338,
+            "range": "± 811",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 747123,
+            "range": "± 1422",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 723203,
+            "range": "± 1002",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 748954,
+            "range": "± 1286",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 729740,
+            "range": "± 890",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 755319,
+            "range": "± 2443",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 723492,
+            "range": "± 1415",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 750060,
+            "range": "± 1207",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 946733,
+            "range": "± 1643",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1229539,
+            "range": "± 3997",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1708342,
+            "range": "± 3081",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1081890,
+            "range": "± 1163",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1373993,
+            "range": "± 1707",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1851083,
+            "range": "± 5052",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3098,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 28895,
+            "range": "± 38",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 57084,
+            "range": "± 96",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1020,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 13552,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 27530,
+            "range": "± 104",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 42037,
+            "range": "± 110",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 688392,
+            "range": "± 2140",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1391973,
+            "range": "± 2134",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11764810,
+            "range": "± 14702",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 72004333,
+            "range": "± 521978",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 142181461,
+            "range": "± 398263",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 469108073,
+            "range": "± 9980343",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 364554608,
+            "range": "± 277837",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7287,
+            "range": "± 31",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2156,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 249,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 454,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1710,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5822,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 15284,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21158,
+            "range": "± 27",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 18907,
+            "range": "± 24",
             "unit": "ns/iter"
           }
         ]
