@@ -1580,9 +1580,16 @@ mod tests {
                 "CAST(x AS MAP<INT, CHARACTER VARYING(3)>)",
                 "CAST(x AS MAP<DATE, TIME(3) WITH TIME ZONE>)",
                 "CAST(x AS MAP<BIGINT, MAP<SYMBOL, DOUBLE PRECISION>>)",
+                // an INTERVAL type, as a key or a value
+                "CAST(x AS MAP<STRING, INTERVAL DAY>)",
+                "CAST(x AS MAP<INTERVAL YEAR TO MONTH, INTERVAL DAY(2) TO SECOND(3)>)",
+                "x IS MAP<STRING, INTERVAL HOUR>",
             ] {
                 parse!(query);
             }
+            assert_round_trip(
+                "CAST(x AS MAP<INTERVAL YEAR TO MONTH, INTERVAL DAY(2) TO SECOND(3)>)",
+            );
             // A time precision is 0 to 9.
             for query in ["x IS TIME(10)", "x IS TIMESTAMP(12) WITH TIME ZONE"] {
                 assert!(parse_partiql(query).is_err(), "{query}");

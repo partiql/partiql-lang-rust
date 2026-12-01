@@ -2114,10 +2114,11 @@ MapTypeName: ast::Type = {
 }
 
 // The key or value type of a `MAP<key, value>`: one of a fixed list of type names (see
-// `map_arg_type`), DATE/TIME/TIMESTAMP, a two-word type or a MAP; not BAG and not a user-defined
-// (unknown or quoted) name
+// `map_arg_type`), DATE/TIME/TIMESTAMP, an INTERVAL type, a two-word type or a MAP; not BAG and
+// not a user-defined (unknown or quoted) name
 MapTypeArg: ast::Type = {
     <DatetimeTypeName>,
+    <IntervalTypeName>,
     <MapTypeName>,
     <TwoWordTypeName>,
     <lo:@L> <name:TypeIdent> <args:("(" <CommaSepPlus<TypeParam>> ")")?> <hi:@R> =>? map_arg_type(name, args)
