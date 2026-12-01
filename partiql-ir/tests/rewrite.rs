@@ -117,8 +117,9 @@ fn a_pass_changes_only_the_nodes_it_overrides() {
     assert_eq!(Unbump.rewrite_plan(out), plan);
 }
 
-/// A pass that replaces variables does not reach an EXCLUDE path's variable, which is not an
-/// expression; the default rewrites only its type, and a pass can override `rewrite_exclusion`.
+/// A pass that replaces variables with non-variables leaves an EXCLUDE path's variable in
+/// place, retyped only (see `walk_exclusion`): the path stays well-formed, though the binding it
+/// names may be gone; such a pass overrides `rewrite_exclusion` to fix it.
 #[test]
 fn passes_replacing_variables_leave_exclusions_well_formed() {
     use partiql_ir::{Exclusion, Rel};

@@ -1031,28 +1031,88 @@ fn shape_paths_are_not_built_for_valid_shapes() {
 /// holds its value.
 #[test]
 fn rejects_types_of_the_wrong_kind() {
-    use partiql_ir::SubqueryTest;
-    use partiql_value::Value;
+    use partiql_ir::{Comparison, ExpectedKind as K, Quantifier, SubqueryTest};
+    use partiql_value::{Bag, DateTime, List, Tuple, Value};
     let scan = || Rel::scan(rel_type(&[("t", dynamic())]), Rex::var(dynamic(), 0, 0));
-    let nodes = vec![
-        Rex::subquery_test(string(), scan(), SubqueryTest::Exists),
-        Rex::subquery_in(b().new_array_of(int()), scan(), vec![int_lit(1)]),
-        Rex::struct_(bool_(), vec![]),
-        Rex::array(bag(int()), vec![]),
-        Rex::select(int(), scan(), Rex::var(dynamic(), 0, 0)),
-        Rex::lit(string(), Value::from(1)),
+    let tuple = || {
+        let mut t = Tuple::new();
+        t.insert("a", Value::from(1));
+        Value::from(t)
+    };
+    let int_map = b().new_map(int(), int()).unwrap();
+    let (nodes, want): (Vec<Rex>, Vec<K>) = [
+        (
+            Rex::subquery_test(string(), scan(), SubqueryTest::Exists),
+            K::Bool,
+        ),
+        (
+            Rex::subquery_test(int(), scan(), SubqueryTest::Unique),
+            K::Bool,
+        ),
+        (
+            Rex::subquery_in(b().new_array_of(int()), scan(), vec![int_lit(1)]),
+            K::Bool,
+        ),
+        (
+            Rex::subquery_comp(
+                int(),
+                scan(),
+                vec![int_lit(1)],
+                Comparison::Eq,
+                Quantifier::Any,
+            ),
+            K::Bool,
+        ),
+        (Rex::struct_(bool_(), vec![]), K::Struct),
+        (Rex::spread(bool_(), vec![]), K::Struct),
+        (
+            Rex::pivot(int(), scan(), str_lit("k"), int_lit(1)),
+            K::Struct,
+        ),
+        (Rex::array(bag(int()), vec![]), K::Array),
+        (Rex::bag(b().new_array_of(int()), vec![]), K::Bag),
         // DYNAMIC does not stand in for a fixed kind either.
-        Rex::bag(dynamic(), vec![]),
-    ];
-    let want = [
-        "BOOL",
-        "BOOL",
-        "a struct or row",
-        "an ARRAY",
-        "a BAG or ARRAY",
-        "able to hold the literal's value",
-        "a BAG",
-    ];
+        (Rex::bag(dynamic(), vec![]), K::Bag),
+        (
+            Rex::select(int(), scan(), Rex::var(dynamic(), 0, 0)),
+            K::Collection,
+        ),
+        (Rex::lit(string(), Value::from(1)), K::LiteralValue),
+        (Rex::lit(int(), Value::from(true)), K::LiteralValue),
+        (
+            Rex::lit(bag(int()), Value::from(List::from(vec![Value::from(1)]))),
+            K::LiteralValue,
+        ),
+        (
+            Rex::lit(
+                b().new_array_of(int()),
+                Value::from(Bag::from(vec![Value::from(1)])),
+            ),
+            K::LiteralValue,
+        ),
+        (
+            Rex::lit(s(Static::Float64), Value::from(12345i128)),
+            K::LiteralValue,
+        ),
+        (
+            Rex::lit(s(Static::DecimalP(38, 0)), Value::from(1.0)),
+            K::LiteralValue,
+        ),
+        (
+            Rex::lit(string(), Value::Blob(Box::new(vec![1]))),
+            K::LiteralValue,
+        ),
+        (Rex::lit(array_of_dynamic(), tuple()), K::LiteralValue),
+        // A datetime value has one datetime kind: a TIME is not a DATE.
+        (
+            Rex::lit(s(Static::Date), Value::from(DateTime::from_hms(1, 2, 3))),
+            K::LiteralValue,
+        ),
+        // A tuple's keys are strings, so it is no MAP<INT, INT>.
+        (Rex::lit(int_map, tuple()), K::LiteralValue),
+    ]
+    .into_iter()
+    .unzip();
     let got = kinds(&Plan::query(Rex::array(array_of_dynamic(), nodes)));
     let expected: Vec<(String, ViolationKind)> = want
         .iter()
@@ -1060,7 +1120,7 @@ fn rejects_types_of_the_wrong_kind() {
         .map(|(i, e)| {
             (
                 format!("action.rex.values[{i}].type"),
-                ViolationKind::KindMismatch { expected: e },
+                ViolationKind::KindMismatch { expected: *e },
             )
         })
         .collect();
@@ -1085,10 +1145,17 @@ fn accepts_types_of_the_right_kind() {
         Rex::lit(s(Static::Int64), Value::from(1)),
         Rex::lit(s(Static::DecimalP(38, 0)), Value::from(1)),
         Rex::lit(dynamic(), Value::from("any")),
+        Rex::lit(s(Static::Time(0)), Value::from(DateTime::from_hms(1, 2, 3))),
         Rex::lit(
-            s(Static::Timestamp(6)),
-            Value::from(DateTime::from_hms(1, 2, 3)),
+            s(Static::Date),
+            Value::from(DateTime::from_ymd(
+                2020,
+                std::num::NonZeroU8::new(1).unwrap(),
+                2,
+            )),
         ),
+        // A scalar subquery's type is its value's, so any kind fits.
+        Rex::subquery(int(), scan(), int_lit(1), true),
         // An absent literal may carry any type.
         Rex::lit(string(), Value::Null),
     ];
@@ -1130,7 +1197,7 @@ fn rejects_a_non_scalar_subquery_of_the_wrong_kind() {
         [(
             "action.rex.type".to_string(),
             ViolationKind::KindMismatch {
-                expected: "a BAG or ARRAY"
+                expected: partiql_ir::ExpectedKind::Collection
             }
         )]
     );

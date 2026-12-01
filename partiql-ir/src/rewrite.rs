@@ -39,14 +39,20 @@ pub trait Rewriter {
     /// Rewrites one `EXCLUDE` path. The default ([`walk_exclusion`]) passes its variable to
     /// [`Rewriter::rewrite_rex`], so a pass that renumbers or retypes variables moves it too. A
     /// path must start at a variable, so if the result is not one (e.g. a pass that inlines
-    /// variables), the original variable is kept with only its type rewritten.
+    /// variables), the original variable is kept with only its type rewritten: the path stays
+    /// well-formed but may name a binding the rest of the plan no longer has. A pass that
+    /// removes or replaces bindings must override this method to move, drop or report such
+    /// paths; the default cannot tell which is right. Since the default calls `rewrite_rex` once
+    /// per path even when it discards the result, a pass that keeps state in `rewrite_rex`
+    /// (e.g. counting uses) should override it too.
     fn rewrite_exclusion(&mut self, exclusion: Exclusion) -> Exclusion {
         walk_exclusion(self, exclusion)
     }
 }
 
 /// Rewrites `exclusion`'s variable with [`Rewriter::rewrite_rex`]; if the result is not a
-/// variable, keeps the original with its type rewritten by [`Rewriter::rewrite_shape`].
+/// variable, keeps the original with its type rewritten by [`Rewriter::rewrite_shape`] (the
+/// path stays well-formed, not necessarily correct; see [`Rewriter::rewrite_exclusion`]).
 pub fn walk_exclusion<R: Rewriter + ?Sized>(r: &mut R, exclusion: Exclusion) -> Exclusion {
     let (var, items) = exclusion.into_parts();
     let rewritten = r.rewrite_rex(var.clone());

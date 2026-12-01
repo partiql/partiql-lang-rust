@@ -52,5 +52,7 @@ pub use rewrite::Rewriter;
 pub use rex::{
     CaseBranch, Comparison, MapEntry, Quantifier, Rex, RexOp, StructEntry, SubqueryTest,
 };
-pub use validate::{validate, validate_with_max_depth, Violation, ViolationKind, MAX_DEPTH};
+pub use validate::{
+    validate, validate_with_max_depth, ExpectedKind, Violation, ViolationKind, MAX_DEPTH,
+};
 pub use visit::Visitor;
