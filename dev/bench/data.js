@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796161086626,
+  "lastUpdate": 1796161277739,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -56083,6 +56083,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 18907,
             "range": "± 24",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "41c72da15f67f383fd95867bd937cdffca77263c",
+          "message": "feat(partiql-catalog): builtin routine signatures of the $system catalog (#767)\n\n* feat(partiql-catalog): builtin routine signatures of the $system catalog\n\nThe typed module's SystemCatalog now serves the builtin routines: 200\nscalar function overloads (operators included) in 115 routines and 43\naggregation overloads in 9 routines, each with its declared signature, a\nunique specific name and an instance() that gives the concrete parameter\nand return types for given argument types.\n\n- Operators and routines reached only through syntax have a hidden name:\n  HIDDEN_ROUTINE_PREFIX (U+FDEF) and the operator's name, built with\n  hidden_routine_name. Routines called by name keep their own name.\n- The binary operators widen operands of one SQL type family to the one\n  of higher type precedence, and compute the precision and scale of exact\n  numeric results; datetime and interval arithmetic follow SQL's rules.\n- The string functions keep or sum their arguments' lengths; the map,\n  BETWEEN and OVERLAPS instances depend on the argument kinds.\n- SystemCatalog resolves a one-part identifier as a RoutineCatalog\n  (regular parts ignore case, delimited parts match exactly) and serves\n  the by-text lookup; functions() and aggregations() list the bindings.\n\nSignatures only: choosing an overload for a call and evaluating it are\nleft to the typed planner.\n\n* fix(partiql-catalog): exact numeric operator results for huge precisions\n\nThe precision and scale formulas of the exact numeric results of +, -,\n*, / and MOD cast caller-supplied DECIMAL/NUMERIC parameters to i64 and\nused unchecked arithmetic: DECIMAL(i64::MAX,0) * DECIMAL(1,0) panicked\nin debug builds, and a precision above i64::MAX wrapped in any build\n(DECIMAL(i64::MAX+1,0) + DECIMAL(5,2) gave DECIMAL(6,2)). When a widened\noperand's precision or scale is above i32::MAX, the exact result now has\nno instance; up to i32::MAX the results are unchanged.\n\nTests: pin the i32 boundary for each operator, DECIMAL op NUMERIC,\nBITWISE AND of NUMERIC, more widening and absent-operand cases,\nregistration order within names, nested shapes having no ids, and\nregular-identifier matching of hidden names.\n\n* docs(partiql-catalog): state the builtin table's limits and contracts\n\nAnswers review comments on the builtin routine signatures:\n- the table is closed (no routine for <> / !=, CHARACTER_LENGTH,\n  CURRENT_TIME, CURRENT_TIMESTAMP, LOCALTIME, LOCALTIMESTAMP);\n- computed overloads have no instance for DYNAMIC or VARIANT arguments,\n  which a planner dispatches at run time; a fixed overload returns its\n  one instance for any arguments of its arity (new test pins both);\n- aggregation instances' null-call and missing-call flags carry no\n  meaning;\n- the hidden-name prefix hides by convention only: a delimited or\n  regular identifier starting with U+FDEF resolves to a hidden routine;\n- the ABS(DECIMAL) comment no longer gives a false reason for its\n  precision-39 result.\n\n* fix(partiql-catalog): collection aggregations' instances use the unhidden name\n\nThe sixteen coll_<agg>_<set> routines are declared under their hidden\nname, but their one instance is named coll_<agg>_<set> without the\nprefix. They were built as fixed overloads, whose instance always has\nthe declared name. A dedicated overload type now gives the declared\nsignature the hidden name and the instance the unhidden one.\n\nFound by an exhaustive comparison of every builtin overload's declared\nsignature and instance over a matrix of 50 argument types (24 for\nthree-argument overloads), 301,288 cases, against the expected table;\nall other cases already matched. A new test pins the instance names.\n\n* test(partiql-catalog): pin exactly which builtin instances are renamed\n\nThe collection aggregations' instance-name test now checks every scalar\noverload, including computed ones that have no instance at their\ndeclared DYNAMIC types (sampled at concrete types instead), and asserts\nthat exactly the sixteen coll_<agg>_<set> routines have an instance name\nother than their declared name. It also pins their specific names. The\nbuiltins module docs state the exception.\n\n* docs(partiql-catalog): state the builtin table's known limits; name its constants\n\n- The builtins module docs say the table is fixed on purpose and pinned\n  by tests, and list the typing rules that differ from SQL:2023 and are\n  kept so that planned types stay the same.\n- LOWER / UPPER document that case mapping is not length-preserving, so\n  a folded CHAR(n) or VARCHAR(n) value can exceed n.\n- The CHANGELOG entry gains a Known limits list and says which routines\n  give no instance for an absent argument.\n- The integer precision table, the 38-digit cap, the minimum divide\n  scale and the (38,19) exact numeric types are named once in types.rs.\n  No behaviour change: every overload's declared signature and instance\n  over the same 301,288 argument cases is unchanged.",
+          "timestamp": "2026-12-01T13:26:41-08:00",
+          "tree_id": "e3201c913e8377edcc41ceef4222082247e09858",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/41c72da15f67f383fd95867bd937cdffca77263c"
+        },
+        "date": 1796161275735,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 483732,
+            "range": "± 1203",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 748958,
+            "range": "± 4763",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 719690,
+            "range": "± 762",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 745716,
+            "range": "± 1680",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 721427,
+            "range": "± 833",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 746765,
+            "range": "± 1261",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 727860,
+            "range": "± 774",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 753522,
+            "range": "± 930",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 722186,
+            "range": "± 1812",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 748369,
+            "range": "± 1105",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 945602,
+            "range": "± 1317",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1226993,
+            "range": "± 2006",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1708040,
+            "range": "± 3433",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1079209,
+            "range": "± 2939",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1372920,
+            "range": "± 4807",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1847706,
+            "range": "± 7660",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3082,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 28901,
+            "range": "± 55",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 57776,
+            "range": "± 92",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 994,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 13445,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 27495,
+            "range": "± 80",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 44566,
+            "range": "± 70",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 688721,
+            "range": "± 1403",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1385482,
+            "range": "± 2571",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11662749,
+            "range": "± 18881",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 72483192,
+            "range": "± 360398",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 142437341,
+            "range": "± 400735",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 498350346,
+            "range": "± 6846643",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 364890298,
+            "range": "± 382342",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7410,
+            "range": "± 98",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2120,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 228,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 578,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1810,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4609,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 11632,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 16334,
+            "range": "± 26",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 14133,
+            "range": "± 48",
             "unit": "ns/iter"
           }
         ]
