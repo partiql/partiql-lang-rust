@@ -498,11 +498,19 @@ impl DiadicOperator {
     ///   otherwise to 6;
     /// - `MOD`: `p = min(p1-s1, p2-s2) + max(s1,s2)`, `s = max(s1,s2)`.
     ///
-    /// For every operator but `/`, the scale is then capped at the uncapped precision.
+    /// For every operator but `/`, the scale is then capped at the uncapped precision. `None`
+    /// (no instance) when a precision or scale of `l` or `r`, the operands after widening, is
+    /// above `i32::MAX`.
     fn exact_precision_scale(&self, l: &PartiqlShape, r: &PartiqlShape) -> Option<(usize, usize)> {
         let (p1, s1) = precision_scale(l)?;
         let (p2, s2) = precision_scale(r)?;
-        let [p1, s1, p2, s2] = [p1, s1, p2, s2].map(|v| v as i64);
+        // A precision or scale beyond `i32::MAX` has no instance; below it, the formulas cannot
+        // overflow `i64`.
+        let mut v = [0i64; 4];
+        for (slot, x) in v.iter_mut().zip([p1, s1, p2, s2]) {
+            *slot = i64::from(i32::try_from(x).ok()?);
+        }
+        let [p1, s1, p2, s2] = v;
         let (p, s) = match self.op {
             Op::Plus | Op::Minus => {
                 let p = s1.max(s2) + (p1 - s1).max(p2 - s2) + 1;

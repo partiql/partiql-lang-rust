@@ -57,6 +57,7 @@ fn r(shape: &PartiqlShape) -> String {
         Static::Map(m) => format!("MAP<{},{}>", r(m.key_type()), r(m.value_type())),
         Static::Struct(st) if st.is_closed() => "ROW".into(),
         Static::Struct(_) => "STRUCT".into(),
+        Static::Variant(_) => "VARIANT".into(),
         other => format!("{other:?}"),
     };
     let p = s.params();
@@ -369,9 +370,19 @@ fn resolution_by_identifier() {
     // A qualified identifier names no builtin.
     let qualified = Identifier::new(vec![IdentPart::regular("x")], IdentPart::regular("abs"));
     assert!(rc.resolve_functions(&s, &qualified).is_empty());
-    // A hidden name matches only as written.
+    // A hidden name is matched like any other: a regular identifier ignoring case, a delimited
+    // one exactly; the name without its prefix does not match.
     let plus = rc.resolve_functions(&s, &Identifier::delimited(hidden_routine_name("plus")));
     assert_eq!(plus.len(), 1);
+    let upper = rc.resolve_functions(&s, &Identifier::regular(hidden_routine_name("PLUS")));
+    assert_eq!(upper.len(), 1);
+    assert_eq!(
+        upper[0].canonical_name().name(),
+        hidden_routine_name("plus")
+    );
+    assert!(rc
+        .resolve_functions(&s, &Identifier::delimited(hidden_routine_name("PLUS")))
+        .is_empty());
     assert!(rc
         .resolve_functions(&s, &Identifier::regular("plus"))
         .is_empty());
@@ -687,8 +698,19 @@ fn shapes_have_no_ids_and_are_nullable() {
         if let PartiqlShape::Static(s) = shape {
             assert_eq!(s.ty_id().0, 0);
             assert!(s.is_nullable());
+            match s.ty() {
+                Static::Bag(b) => walk(b.element_type()),
+                Static::Array(a) => walk(a.element_type()),
+                Static::Map(m) => {
+                    walk(m.key_type());
+                    walk(m.value_type());
+                }
+                _ => {}
+            }
         }
     }
+    let split = one("split", false).instance(&[char_(3), string()]).unwrap();
+    walk(split.returns());
     for b in system().functions() {
         for o in b.overloads() {
             o.signature().parameter_types().iter().for_each(walk);
@@ -1455,4 +1477,191 @@ fn kinds_of_declared_parameters() {
             }
         }
     }
+}
+
+#[test]
+fn exact_numeric_precision_beyond_i32_has_no_instance() {
+    // Precisions and scales are not validated by the shape types. Up to i32::MAX the formulas
+    // apply as for any other operand; beyond it the exact result has no instance, and nothing
+    // panics or wraps.
+    let max = i32::MAX as usize;
+    let d1 = || decimal(1, 0);
+    check(
+        &one("times", true),
+        &[
+            (
+                &[decimal(max, 0), d1()],
+                "(lhs: DECIMAL(2147483647,0), rhs: DECIMAL(1,0)) -> DECIMAL(38,0)",
+            ),
+            (&[decimal(max + 1, 0), d1()], "NONE"),
+            (&[d1(), decimal(0, max + 1)], "NONE"),
+        ],
+    );
+    check(
+        &one("plus", true),
+        &[
+            (
+                &[decimal(max, max), d1()],
+                "(lhs: DECIMAL(2147483647,2147483647), rhs: DECIMAL(1,0)) -> DECIMAL(38,2147483647)",
+            ),
+            (&[decimal(max + 1, 0), decimal(5, 2)], "NONE"),
+        ],
+    );
+    for name in ["minus", "divide"] {
+        let f = one(name, true);
+        assert_eq!(inst(&f, &[decimal(max + 1, 0), d1()]), "NONE", "{name}");
+        assert_eq!(inst(&f, &[d1(), decimal(max + 1, 0)]), "NONE", "{name}");
+    }
+    let m = one("mod", false);
+    assert_eq!(inst(&m, &[decimal(max + 1, 0), decimal(5, 2)]), "NONE");
+    assert_eq!(
+        inst(&m, &[decimal(max, 0), decimal(5, 2)]),
+        "(lhs: DECIMAL(2147483647,0), rhs: DECIMAL(5,2)) -> DECIMAL(5,2)"
+    );
+}
+
+#[test]
+fn decimal_with_numeric_on_the_right() {
+    // DECIMAL op NUMERIC is computed as the DECIMAL operand's type, as NUMERIC op DECIMAL is.
+    check(
+        &one("plus", true),
+        &[(
+            &[decimal(5, 2), numeric(10, 3)],
+            "(lhs: DECIMAL(5,2), rhs: DECIMAL(5,2)) -> DECIMAL(6,2)",
+        )],
+    );
+}
+
+#[test]
+fn bitwise_and_of_numeric() {
+    check(
+        &one("bitwise_and", true),
+        &[(
+            &[numeric(5, 2), integer()],
+            "(lhs: BIGINT, rhs: BIGINT) -> BIGINT",
+        )],
+    );
+}
+
+#[test]
+fn more_widening_and_absent_operands() {
+    let plus = one("plus", true);
+    let minus = one("minus", true);
+    let lt = one("lt", true);
+    check(
+        &minus,
+        &[(
+            &[timestampz(2), timestamp(3)],
+            "(lhs: TIMESTAMPZ(2), rhs: TIMESTAMPZ(2)) -> INTERVAL DayToSecond(9,9)",
+        )],
+    );
+    check(
+        &plus,
+        &[
+            (
+                &[u(), timez(2)],
+                "(lhs: UNKNOWN, rhs: TIMEZ(2)) -> TIMEZ(2)",
+            ),
+            (
+                &[interval(Q::Day, 2, 0), u()],
+                "(lhs: INTERVAL Day(2,0), rhs: UNKNOWN) -> INTERVAL Day(2,0)",
+            ),
+        ],
+    );
+    let variant = st(Static::Variant(partiql_types::VariantType::new("ion")));
+    check(
+        &lt,
+        &[
+            (&[u(), variant], "(lhs: UNKNOWN, rhs: VARIANT) -> BOOL"),
+            (&[row(), u()], "(lhs: ROW, rhs: UNKNOWN) -> BOOL"),
+            (&[u(), struct_()], "(lhs: UNKNOWN, rhs: STRUCT) -> BOOL"),
+            (&[bag(), u()], "(lhs: BAG<DYNAMIC>, rhs: UNKNOWN) -> BOOL"),
+        ],
+    );
+}
+
+#[test]
+fn registration_order_within_names() {
+    let first_params = |name: &str| -> Vec<String> {
+        functions(&hidden_routine_name(name))
+            .iter()
+            .map(|f| {
+                f.signature()
+                    .parameter_types()
+                    .iter()
+                    .map(r)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .collect()
+    };
+    assert_eq!(first_params("is_char"), ["INTEGER, DYNAMIC", "DYNAMIC"]);
+    assert_eq!(first_params("is_string"), ["INTEGER, DYNAMIC", "DYNAMIC"]);
+    assert_eq!(
+        first_params("is_time"),
+        ["BOOL, INTEGER, DYNAMIC", "DYNAMIC"]
+    );
+    for field in ["day", "month", "year"] {
+        assert_eq!(
+            first_params(&format!("date_add_{field}")),
+            [
+                "INTEGER, DATE",
+                "INTEGER, TIMESTAMP(6)",
+                "BIGINT, DATE",
+                "BIGINT, TIMESTAMP(6)"
+            ],
+            "{field}"
+        );
+    }
+    for field in ["hour", "minute", "second"] {
+        assert_eq!(
+            first_params(&format!("date_add_{field}")),
+            [
+                "INTEGER, TIME(6)",
+                "INTEGER, TIMESTAMP(6)",
+                "BIGINT, TIME(6)",
+                "BIGINT, TIMESTAMP(6)"
+            ],
+            "{field}"
+        );
+        assert_eq!(
+            first_params(&format!("date_diff_{field}")),
+            [
+                "TIME(6), TIME(6)",
+                "TIMEZ(6), TIMEZ(6)",
+                "TIMESTAMP(6), TIMESTAMP(6)",
+                "TIMESTAMPZ(6){P}, TIMESTAMPZ(6){P}"
+            ],
+            "{field}"
+        );
+    }
+    for field in ["day", "month", "year"] {
+        assert_eq!(
+            first_params(&format!("date_diff_{field}")),
+            [
+                "DATE, DATE",
+                "TIMESTAMP(6), TIMESTAMP(6)",
+                "TIMESTAMPZ(6){P}, TIMESTAMPZ(6){P}"
+            ],
+            "{field}"
+        );
+    }
+    for (field, interval) in [("day", "INTERVAL Day(6,0)"), ("year", "INTERVAL Year(6,0)")] {
+        assert_eq!(
+            first_params(&format!("extract_{field}")),
+            ["DATE", "TIMESTAMP(6)", interval],
+            "{field}"
+        );
+    }
+    for field in ["hour", "minute"] {
+        assert_eq!(
+            first_params(&format!("extract_{field}")),
+            ["TIME(6)", "TIMESTAMP(6)", "INTERVAL Day(6,0)"],
+            "{field}"
+        );
+    }
+    assert_eq!(
+        first_params("extract_timezone_hour"),
+        ["TIMEZ(6)", "TIMESTAMPZ(6)"]
+    );
 }

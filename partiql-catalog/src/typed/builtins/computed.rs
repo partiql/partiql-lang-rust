@@ -128,7 +128,7 @@ impl Computed {
     /// `map_get` (`returns_value`) and `map_contains_key`: a `MAP`, `DYNAMIC` or `UNKNOWN`
     /// first argument. The key parameter has the map's key type if the key argument can be
     /// coerced to it, and otherwise the argument's own type (so the call resolves and fails when
-    /// evaluated).
+    /// evaluated). A key or map key type with no kind (such as a union) has no instance.
     fn map_lookup(
         &self,
         map: &PartiqlShape,
