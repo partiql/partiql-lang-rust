@@ -1590,6 +1590,19 @@ mod tests {
             assert_round_trip(
                 "CAST(x AS MAP<INTERVAL YEAR TO MONTH, INTERVAL DAY(2) TO SECOND(3)>)",
             );
+            // also inside a nested map that closes with `>>`
+            parse!("CAST(x AS MAP<INT, MAP<INT, INTERVAL DAY TO HOUR>>)");
+            // the value type is the interval type, not a custom type
+            match parse_expr("CAST(x AS MAP<STRING, INTERVAL DAY>)") {
+                ast::Expr::Call(c) => match &c.node.args[1].node {
+                    ast::CallArg::NamedType(t) => assert!(
+                        matches!(&t.ty, ast::Type::MapType(_, v) if matches!(**v, ast::Type::IntervalType(_))),
+                        "{t:?}"
+                    ),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
             // A time precision is 0 to 9.
             for query in ["x IS TIME(10)", "x IS TIMESTAMP(12) WITH TIME ZONE"] {
                 assert!(parse_partiql(query).is_err(), "{query}");
