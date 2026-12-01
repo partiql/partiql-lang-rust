@@ -554,6 +554,15 @@ impl PrettyDoc for Lit {
             Lit::StructLit(inner) => inner.pretty_doc(arena),
             Lit::BagLit(inner) => inner.pretty_doc(arena),
             Lit::ListLit(inner) => inner.pretty_doc(arena),
+            Lit::TypedLit(s, Type::IntervalType(q)) => {
+                let s = s.pretty_doc(arena);
+                pretty_seperated_doc(
+                    arena.space(),
+                    [arena.text("INTERVAL"), s, q.pretty_doc(arena)],
+                    0,
+                    arena,
+                )
+            }
             Lit::TypedLit(s, ty) => {
                 let ty = ty.pretty_doc(arena);
                 let s = s.pretty_doc(arena);
@@ -597,6 +606,54 @@ impl PrettyDoc for Type {
             Type::ListType => arena.text("LIST"),
             Type::BagType => arena.text("BAG"),
             Type::AnyType => arena.text("ANY"),
+            Type::IntervalType(q) => arena.text("INTERVAL ").append(q.pretty_doc(arena)),
+        }
+    }
+}
+
+impl PrettyDoc for IntervalQualifier {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let field = |f: &DatetimeField, p: &Option<u32>, s: &Option<u32>| {
+            let name = match f {
+                DatetimeField::Year => "YEAR",
+                DatetimeField::Month => "MONTH",
+                DatetimeField::Day => "DAY",
+                DatetimeField::Hour => "HOUR",
+                DatetimeField::Minute => "MINUTE",
+                DatetimeField::Second => "SECOND",
+            };
+            // A fractional seconds precision needs a leading precision before it; without
+            // one, print SQL's default leading precision, 2. A fractional precision on a field
+            // other than SECOND (which the parser does not build) is printed too, so that the
+            // text fails to parse rather than reading as a different qualifier.
+            match (p, s) {
+                (Some(p), Some(s)) => format!("{name}({p}, {s})"),
+                (None, Some(s)) => format!("{name}(2, {s})"),
+                (Some(p), None) => format!("{name}({p})"),
+                (None, None) => name.to_string(),
+            }
+        };
+        match self {
+            IntervalQualifier::Single {
+                field: f,
+                precision,
+                fractional_precision,
+            } => arena.text(field(f, precision, fractional_precision)),
+            IntervalQualifier::Range {
+                start,
+                start_precision,
+                end,
+                end_fractional_precision,
+            } => arena.text(format!(
+                "{} TO {}",
+                field(start, start_precision, &None),
+                field(end, end_fractional_precision, &None)
+            )),
         }
     }
 }
@@ -1035,13 +1092,14 @@ impl PrettyDoc for CallArg {
         match self {
             CallArg::Star() => arena.text("*"),
             CallArg::Positional(arg) => arg.pretty_doc(arena),
-            CallArg::PositionalType(_) => {
-                todo!("CallArg::PositionalType")
-            }
+            CallArg::PositionalType(ty) => ty.pretty_doc(arena),
             CallArg::Named(arg) => arg.pretty_doc(arena),
-            CallArg::NamedType(_) => {
-                todo!("CallArg::NamedType")
-            }
+            CallArg::NamedType(CallArgNamedType { name, ty }) => pretty_seperated_doc(
+                ":",
+                [name.pretty_doc(arena), ty.pretty_doc(arena)],
+                0,
+                arena,
+            ),
         }
     }
 }
@@ -1525,5 +1583,81 @@ mod numeric_lit_print_tests {
     fn scale_zero_numeric_prints_trailing_dot() {
         let lit = Lit::NumericLit(rust_decimal::Decimal::from(7));
         assert_eq!(lit.to_pretty_string(80).unwrap(), "7.");
+    }
+}
+
+#[cfg(test)]
+mod interval_qualifier_print_tests {
+    use super::*;
+    use partiql_common::pretty::ToPretty;
+
+    fn print(q: IntervalQualifier) -> String {
+        q.to_pretty_string(80).unwrap()
+    }
+
+    // A fractional seconds precision without a leading precision prints with the default
+    // leading precision 2, as the syntax needs one before it.
+    #[test]
+    fn single_second_fractional_precision_only() {
+        let q = IntervalQualifier::Single {
+            field: DatetimeField::Second,
+            precision: None,
+            fractional_precision: Some(3),
+        };
+        assert_eq!(print(q), "SECOND(2, 3)");
+    }
+
+    #[test]
+    fn single_field_precisions() {
+        let single = |field, precision, fractional_precision| {
+            print(IntervalQualifier::Single {
+                field,
+                precision,
+                fractional_precision,
+            })
+        };
+        assert_eq!(single(DatetimeField::Day, None, None), "DAY");
+        assert_eq!(single(DatetimeField::Day, Some(5), None), "DAY(5)");
+        assert_eq!(
+            single(DatetimeField::Second, Some(4), Some(6)),
+            "SECOND(4, 6)"
+        );
+    }
+
+    // A precision that only SECOND takes is printed, not dropped, on any field: such a
+    // qualifier prints text the parser rejects rather than a different qualifier.
+    #[test]
+    fn fractional_precision_on_other_fields_is_kept() {
+        let q = IntervalQualifier::Single {
+            field: DatetimeField::Day,
+            precision: None,
+            fractional_precision: Some(3),
+        };
+        assert_eq!(print(q), "DAY(2, 3)");
+        let q = IntervalQualifier::Range {
+            start: DatetimeField::Day,
+            start_precision: None,
+            end: DatetimeField::Hour,
+            end_fractional_precision: Some(3),
+        };
+        assert_eq!(print(q), "DAY TO HOUR(3)");
+    }
+
+    #[test]
+    fn range_precisions() {
+        let q = IntervalQualifier::Range {
+            start: DatetimeField::Day,
+            start_precision: Some(3),
+            end: DatetimeField::Second,
+            end_fractional_precision: Some(6),
+        };
+        assert_eq!(print(q), "DAY(3) TO SECOND(6)");
+        let q = IntervalQualifier::Range {
+            start: DatetimeField::Year,
+            start_precision: None,
+            end: DatetimeField::Month,
+            end_fractional_precision: None,
+        };
+        assert_eq!(print(q), "YEAR TO MONTH");
     }
 }
