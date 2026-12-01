@@ -182,7 +182,8 @@ impl SystemCatalog {
         Builtins::get().functions()
     }
 
-    /// The aggregation bindings, one per routine name, in a fixed order.
+    /// The aggregation bindings, one per routine name, in a fixed order. The null-call and
+    /// missing-call flags of their instances carry no meaning (see [`super::RoutineSignature`]).
     pub fn aggregations(&self) -> &[RoutineBinding<dyn AggOverload>] {
         Builtins::get().aggregations()
     }

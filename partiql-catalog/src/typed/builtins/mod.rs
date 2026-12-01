@@ -8,6 +8,22 @@
 //!
 //! Every name is lowercase and has one part. Within a name the overloads keep their registration
 //! order.
+//!
+//! The table is closed: a routine not registered here has no builtin. In particular there is no
+//! routine for `<>` / `!=`, `CHARACTER_LENGTH`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`
+//! or `LOCALTIMESTAMP`; a planner that accepts that syntax must express it with the routines
+//! that are here, or report it.
+//!
+//! An overload with one fixed instance (`ABS(TINYINT)`, `=`, `IS NULL`, the aggregations, ...)
+//! returns it for any arguments of its arity; choosing among such overloads is the planner's
+//! job. An overload whose instance is computed from the argument types (the binary operators,
+//! the string functions, `BETWEEN`, `OVERLAPS`, the map lookups) has no instance for an argument
+//! of type `DYNAMIC` or `VARIANT`, even where it declares the parameter `DYNAMIC`
+//! (`lower(DYNAMIC)`, `DYNAMIC + INTEGER`, `DYNAMIC < DYNAMIC`): a planner types such a call by
+//! dispatching it at run time over the candidate overloads, not through `instance`.
+//!
+//! The null-call and missing-call flags of an aggregation instance are set but carry no meaning:
+//! an aggregation sees absent values itself (see [`super::RoutineSignature`]).
 
 mod aggregate;
 mod computed;
@@ -22,9 +38,14 @@ use super::identifier::{Identifier, Name};
 use super::routine::{AggOverload, FnOverload, RoutineBinding, RoutineOverloadSignature};
 use std::sync::{Arc, OnceLock};
 
-/// The prefix of the hidden names of builtin routines: U+FDEF, a Unicode noncharacter, which is
-/// reserved for internal use and so does not occur in query text written to call a function.
-/// `a + b` is a call of the routine named [`hidden_routine_name`]`("plus")`.
+/// The prefix of the hidden names of builtin routines: U+FDEF, a Unicode noncharacter, reserved
+/// for internal use, so that an ordinary function call does not name a hidden routine by
+/// accident. `a + b` is a call of the routine named [`hidden_routine_name`]`("plus")`.
+///
+/// The prefix hides a name only by convention: [`super::SystemCatalog`] resolves a hidden name
+/// like any other, so an identifier whose text starts with U+FDEF (a delimited one, or a
+/// regular one ignoring case) reaches it. A planner that must keep operators out of reach of
+/// query text rejects such identifiers.
 ///
 /// EXPERIMENTAL: may change until the typed-plan RFC settles.
 pub const HIDDEN_ROUTINE_PREFIX: &str = "\u{FDEF}";

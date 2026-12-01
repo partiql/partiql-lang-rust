@@ -131,7 +131,7 @@ pub(super) fn functions() -> Vec<Arc<dyn FnOverload>> {
     ] {
         f.push(named("abs", [("value", t.clone())], t));
     }
-    // The absolute value of the most negative DECIMAL(38,19) needs one more digit.
+    // The DECIMAL overload is declared with a result of precision 39, one above its parameter.
     f.push(named("abs", [("value", decimal_any())], decimal(39, 19)));
     for t in [interval_ym_max(), interval_dt_max()] {
         f.push(named("abs", [("value", t.clone())], t));

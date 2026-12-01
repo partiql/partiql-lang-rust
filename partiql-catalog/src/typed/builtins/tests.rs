@@ -1665,3 +1665,29 @@ fn registration_order_within_names() {
         ["TIMEZ(6)", "TIMESTAMPZ(6)"]
     );
 }
+
+#[test]
+fn dynamic_arguments_are_dispatched_not_instantiated() {
+    // Computed overloads have no instance for a DYNAMIC or VARIANT argument, even for their own
+    // declared parameter types; a fixed overload returns its one instance for any arguments.
+    let variant = st(Static::Variant(partiql_types::VariantType::new("ion")));
+    for (f, args) in [
+        (one("lower", false), vec![d()]),
+        (one("concat", true), vec![d(), string()]),
+        (one("between", true), vec![d(), integer(), integer()]),
+        (one("plus", true), vec![d(), integer()]),
+        (one("plus", true), vec![variant.clone(), integer()]),
+        (one("lt", true), vec![d(), d()]),
+        (one("trim", true), vec![variant]),
+    ] {
+        assert_eq!(inst(&f, &args), "NONE", "{}", f.specific());
+    }
+    let lower = one("lower", false);
+    assert!(lower
+        .instance(lower.signature().parameter_types())
+        .is_none());
+    assert_eq!(
+        inst(&functions("abs")[0], &[d()]),
+        "(value: TINYINT) -> TINYINT"
+    );
+}
