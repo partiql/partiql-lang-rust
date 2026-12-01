@@ -241,3 +241,144 @@ pub(crate) fn expr_to_lit<'a>(expr: ast::Expr) -> LitFlattenResult<'a, ast::AstN
         _ => illegal_literal(),
     }
 }
+
+/// The interval field named `name` (case-insensitive), e.g. `DAY`.
+pub(crate) fn datetime_field(name: &str) -> Option<ast::DatetimeField> {
+    use ast::DatetimeField as F;
+    [
+        ("YEAR", F::Year),
+        ("MONTH", F::Month),
+        ("DAY", F::Day),
+        ("HOUR", F::Hour),
+        ("MINUTE", F::Minute),
+        ("SECOND", F::Second),
+    ]
+    .into_iter()
+    .find_map(|(n, f)| n.eq_ignore_ascii_case(name).then_some(f))
+}
+
+/// The largest leading field precision and fractional seconds precision of an interval
+/// qualifier, single field or range. SQL:2023 10.1 SR 5-6 leave both maxima to the
+/// implementation; here both are 9.
+const MAX_INTERVAL_PRECISION: u32 = 9;
+
+/// The parenthesized `(<precision> [, <fractional precision>])` after an interval field.
+pub(crate) type FieldPrecision = (u32, Option<u32>);
+
+/// Builds an interval qualifier: a single field takes a
+/// precision, and `SECOND` also a fractional precision; in a range, the start field is not
+/// `SECOND` and takes a precision, and the end field takes a (fractional) precision only when
+/// it is `SECOND`. The values are bounded: a leading field precision is 1 to 9 and a
+/// fractional seconds precision 0 to 9, for a single field and a range alike.
+/// It does not check that a range's start field is more significant than its end field
+/// (SQL:2023 10.1 SR 2) or that a literal's string matches its qualifier (5.3 SR 42):
+/// lowering is to check both, see <https://github.com/partiql/partiql-lang-rust/issues/768>.
+pub(crate) fn interval_qualifier(
+    start: ast::DatetimeField,
+    start_precision: Option<FieldPrecision>,
+    end: Option<(ast::DatetimeField, Option<FieldPrecision>)>,
+) -> Result<ast::IntervalQualifier, String> {
+    use ast::DatetimeField::Second;
+    match end {
+        None => {
+            let (precision, fractional_precision) = match start_precision {
+                Some((p, s)) => (Some(p), s),
+                None => (None, None),
+            };
+            if fractional_precision.is_some() && start != Second {
+                return Err("only SECOND takes a fractional seconds precision".to_string());
+            }
+            if precision.is_some_and(|p| !(1..=MAX_INTERVAL_PRECISION).contains(&p)) {
+                return Err(format!(
+                    "an interval field's precision must be 1 to {MAX_INTERVAL_PRECISION}"
+                ));
+            }
+            if fractional_precision.is_some_and(|s| s > MAX_INTERVAL_PRECISION) {
+                return Err(format!(
+                    "the fractional seconds precision of an interval must be 0 to {MAX_INTERVAL_PRECISION}"
+                ));
+            }
+            Ok(ast::IntervalQualifier::Single {
+                field: start,
+                precision,
+                fractional_precision,
+            })
+        }
+        Some((end, end_precision)) => {
+            if start == Second {
+                return Err("an interval range cannot start with SECOND".to_string());
+            }
+            let start_precision = match start_precision {
+                Some((_, Some(_))) => {
+                    return Err(
+                        "the start field of an interval range takes one precision".to_string()
+                    )
+                }
+                Some((p, None)) if (1..=MAX_INTERVAL_PRECISION).contains(&p) => Some(p),
+                Some((_, None)) => {
+                    return Err(format!(
+                        "the start precision of an interval range must be 1 to {MAX_INTERVAL_PRECISION}"
+                    ))
+                }
+                None => None,
+            };
+            let end_fractional_precision = match end_precision {
+                None => None,
+                Some((s, None)) if end == Second && s <= MAX_INTERVAL_PRECISION => Some(s),
+                Some((_, None)) if end == Second => {
+                    return Err(format!(
+                        "the fractional seconds precision of an interval range must be 0 to {MAX_INTERVAL_PRECISION}"
+                    ))
+                }
+                Some(_) => {
+                    return Err(
+                        "only an end field of SECOND takes a precision, its fractional seconds precision"
+                            .to_string(),
+                    )
+                }
+            };
+            Ok(ast::IntervalQualifier::Range {
+                start,
+                start_precision,
+                end,
+                end_fractional_precision,
+            })
+        }
+    }
+}
+
+/// Unescapes the text between the quotes of a quoted identifier: `""` stands for `"`.
+#[inline]
+pub(crate) fn unescape_quoted_ident(raw: &str) -> String {
+    raw.replace("\"\"", "\"")
+}
+
+/// An integer literal: an `Int64Lit` when it fits in `i64`, else an exact `DecimalLit`
+/// (scale 0), or `None` when it is too large for a decimal as well.
+pub(crate) fn int_literal(digits: &str) -> Option<Lit> {
+    match digits.parse::<i64>() {
+        Ok(n) => Some(Lit::Int64Lit(n)),
+        Err(_) => rust_decimal::Decimal::from_str_exact(digits)
+            .ok()
+            .map(Lit::DecimalLit),
+    }
+}
+
+/// A numeric literal with an exponent (e.g. `1.5E3`): an approximate `DoubleLit`, or
+/// `None` when it is outside the finite range of `f64`.
+pub(crate) fn exp_literal(text: &str) -> Option<Lit> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite())
+        .map(Lit::DoubleLit)
+}
+
+/// Whether `expr`, written as `text`, is the integer literal 9223372036854775808 (the magnitude
+/// of `i64::MIN`) spelled with digits only, so that a minus sign before it makes `i64::MIN`.
+pub(crate) fn is_i64_min_magnitude(expr: &Expr, text: &str) -> bool {
+    const I64_MIN_MAGNITUDE: rust_decimal::Decimal =
+        rust_decimal::Decimal::from_parts(0, 0x8000_0000, 0, false, 0);
+    matches!(expr, Expr::Lit(l) if l.node == Lit::DecimalLit(I64_MIN_MAGNITUDE))
+        && !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_digit())
+}
