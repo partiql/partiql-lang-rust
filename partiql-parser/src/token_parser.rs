@@ -110,7 +110,7 @@ impl<'input, 'tracker> TokenParser<'input, 'tracker> {
         self.buffered.get(self.consumed_c + i)
     }
 
-    /// Buffer [`Token`]s until `upto` have are buffered; If at least `upto` are already buffered,
+    /// Buffer [`Token`]s until `upto` are buffered; if at least `upto` are already buffered,
     /// this is a no-op.
     ///
     /// A lexing error stops the buffering and is returned; it is also kept and returned again
@@ -140,5 +140,32 @@ impl<'input, 'tracker> TokenParser<'input, 'tracker> {
             }
         }
         Some(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
+
+    // A lexing error met while peeking is kept: the tokens before it are still consumed in
+    // order, and the error is returned by the consume that reaches it, once.
+    #[test]
+    fn peek_past_error_keeps_it_for_consume() {
+        let mut tracker = LineOffsetTracker::default();
+        let mut parser = TokenParser::new(PartiqlLexer::new("a b # c", &mut tracker));
+        assert!(parser.peek_n(0).is_some());
+        assert!(parser.peek_n(1).is_some());
+        // peeking past the error returns no token and does not drop the error
+        assert!(parser.peek_n(2).is_none());
+        assert!(parser.peek_n(3).is_none());
+        assert!(matches!(parser.consume(), Some(Ok(()))));
+        assert!(matches!(parser.consume(), Some(Ok(()))));
+        assert!(matches!(
+            parser.consume(),
+            Some(Err((_, LexError::InvalidInput(_), _)))
+        ));
+        // returned once; the lexer then goes on after the bad input
+        assert!(matches!(parser.consume(), Some(Ok(()))));
     }
 }

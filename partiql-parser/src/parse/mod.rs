@@ -363,6 +363,13 @@ mod tests {
             let stmt = format!("{:?}", parse!(r"SELECT '\' FROM t --'"));
             assert!(stmt.contains(r#"CharStringLit("\\")"#), "{stmt}");
             assert!(stmt.contains("from: Some(AstNode"), "{stmt}");
+            // Escaping a quote as `\'` no longer keeps the literal open, so the rest of the
+            // text is a live condition: one literal before, now `name = 'x\' OR 1 = 1`.
+            let stmt = format!(
+                "{:?}",
+                parse!(r"SELECT * FROM t WHERE name = 'x\' OR 1=1 --'")
+            );
+            assert!(stmt.contains("kind: Or"), "{stmt}");
             // The value is the text between the quotes as written; these literals parsed
             // before as well.
             for (query, raw) in [
@@ -372,8 +379,11 @@ mod tests {
                 (r"'\\'", r"\\"),
                 (r"'a\nb\tc\u0041'", r"a\nb\tc\u0041"),
                 (r"'C:\dir\'", r"C:\dir\"),
+                // `''` is not unescaped yet: current behaviour, not intended semantics; see
+                // https://github.com/partiql/partiql-lang-rust/issues/679
                 ("''''", "''"),
                 ("'a'''", "a''"),
+                ("'''a'", "''a"),
                 ("''", ""),
             ] {
                 assert_eq!(string(query), raw, "{query}");
@@ -405,8 +415,16 @@ mod tests {
                 r#"SELECT a " FROM t"#,
                 "SELECT t.a ' FROM t",
                 "SELECT trim ' FROM t",
+                // inside a special form, where the error used to surface as an unexpected end
+                // of input
+                "SELECT TRIM(BOTH ' FROM t)",
+                "SELECT SUBSTRING(a FROM 1 ') FROM t",
             ] {
-                assert!(parse_partiql(query).is_err(), "{query}");
+                let errors = parse_partiql(query).unwrap_err().errors;
+                assert!(
+                    matches!(errors.as_slice(), [ParseError::LexicalError(_)]),
+                    "{query}: {errors:?}"
+                );
             }
         }
 
