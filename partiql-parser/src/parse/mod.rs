@@ -1189,28 +1189,74 @@ mod tests {
             }
         }
 
-        // Only the window functions listed on `WindowCall`, with their arguments.
+        // Only the window functions listed on `WindowCall`, with their arguments; each input
+        // fails with the error named beside it.
         #[test]
         fn window_function_errors() {
-            for query in [
-                "SUM(a) OVER (ORDER BY a)",
-                "COUNT(*) OVER (ORDER BY a)",
-                "foo(a) OVER (ORDER BY a)",
-                "RANK(a) OVER (ORDER BY a)",
-                "ROW_NUMBER() IGNORE NULLS OVER (ORDER BY a)",
-                "LAG() OVER (ORDER BY a)",
-                "LAG(a, b) OVER (ORDER BY a)",
-                "LAG(a, 1, 2, 3) OVER (ORDER BY a)",
-                // a negative offset, also the one a minus sign folds into an integer literal
-                "LAG(a, -1) OVER (ORDER BY a)",
-                "LAG(a, -9223372036854775808) OVER (ORDER BY a)",
-                "LEAD(a, - 9223372036854775808, 0) OVER (ORDER BY a)",
-                "ROW_NUMBER() OVER (ORDER BY a",
-                "ROW_NUMBER() OVER",
-                r#""LAG"(a) OVER (ORDER BY a)"#,
-                "ROW_NUMBER() OVER (ORDER BY PRESERVE)",
+            const WINDOW: &str = "expected a window function";
+            const PRESERVE: &str = "ORDER BY PRESERVE is not allowed in a window specification";
+            let error = |q: &str| {
+                let errors = parse_partiql(q).unwrap_err().errors;
+                match errors.as_slice() {
+                    [ParseError::SyntaxError(e)] => e.inner.clone(),
+                    [ParseError::UnexpectedEndOfInput(_)] => "end of input".to_string(),
+                    other => panic!("{q}: {other:?}"),
+                }
+            };
+            for (query, expected) in [
+                ("SUM(a) OVER (ORDER BY a)", WINDOW),
+                ("COUNT(*) OVER (ORDER BY a)", WINDOW),
+                ("foo(a) OVER (ORDER BY a)", WINDOW),
+                ("RANK(a) OVER (ORDER BY a)", WINDOW),
+                ("ROW_NUMBER() IGNORE NULLS OVER (ORDER BY a)", WINDOW),
+                ("LAG() OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, b) OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, 1, 2, 3) OVER (ORDER BY a)", WINDOW),
+                // the offset must be a non-negative integer literal, also when a minus sign
+                // folds into the literal, and an integer beyond i64 (a decimal) is not one
+                ("LAG(a, -1) OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, -9223372036854775808) OVER (ORDER BY a)", WINDOW),
+                (
+                    "LEAD(a, - 9223372036854775808, 0) OVER (ORDER BY a)",
+                    WINDOW,
+                ),
+                ("LAG(a, 1.5) OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, 99999999999999999999) OVER (ORDER BY a)", WINDOW),
+                // beyond the range of a decimal, the literal itself is the error
+                (
+                    "LAG(a, 79228162514264337593543950336) OVER (ORDER BY a)",
+                    "invalid literal",
+                ),
+                (r#""LAG"(a) OVER (ORDER BY a)"#, WINDOW),
+                ("ROW_NUMBER() OVER (ORDER BY PRESERVE)", PRESERVE),
+                ("ROW_NUMBER() OVER (ORDER BY a", "end of input"),
+                ("ROW_NUMBER() OVER", "end of input"),
             ] {
-                assert!(parse_partiql(query).is_err(), "{query}");
+                let got = error(query);
+                assert!(got.starts_with(expected), "{query}: {got}");
+            }
+            // the largest offset and offset 0 are accepted
+            parse!("LAG(a, 9223372036854775807) OVER (ORDER BY a)");
+            parse!("LEAD(a, 0, a) OVER (ORDER BY a)");
+        }
+
+        // The parser does not check where a window call appears or how a window spec combines
+        // an existing window name with PARTITION BY: SQL:2023 6.10 SR 2 and 7.15 rule out each
+        // of these, and planning is to reject them (lowering does not support window
+        // functions yet). This test records what parses today, not intended semantics.
+        #[test]
+        fn window_positions_not_checked() {
+            for query in [
+                "SELECT a FROM t WHERE RANK() OVER (ORDER BY a) > 1",
+                "SELECT a FROM t GROUP BY RANK() OVER (ORDER BY a)",
+                "SELECT RANK() OVER (PARTITION BY ROW_NUMBER() OVER (ORDER BY b) ORDER BY a) FROM t",
+                "SELECT RANK() OVER (w PARTITION BY b ORDER BY a) FROM t",
+                "SELECT LAG(LAG(a) OVER (ORDER BY a)) OVER (ORDER BY a) FROM t",
+                "SELECT SUM(RANK() OVER (ORDER BY a)) FROM t",
+                "SELECT COUNT(DISTINCT RANK() OVER (ORDER BY a)) FROM t",
+                "SELECT COUNT(DISTINCT LAG(a) RESPECT NULLS OVER (ORDER BY a)) FROM t",
+            ] {
+                parse!(query);
             }
         }
 
@@ -1224,13 +1270,11 @@ mod tests {
                 "SELECT CAST(t.over AS INT), COUNT(DISTINCT t.partition) FROM t",
                 "SELECT TRIM(LEADING ' ' FROM t.partition), SUBSTRING(t.over FROM 1) FROM t",
                 "SELECT f(over: 1) FROM t",
-                // and a window call inside a special form
+                // and a window call inside a special form (CAST, SUBSTRING)
                 "SELECT CAST(LAG(a) OVER (ORDER BY a) AS STRING) FROM t",
-                "SELECT COUNT(DISTINCT RANK() OVER (ORDER BY a)) FROM t",
                 "SELECT SUBSTRING(x FROM ROW_NUMBER() OVER (ORDER BY a)) FROM t",
                 // with a null treatment, whose NULLS used to stop the special-form rewrite
                 "SELECT CAST(LAG(a) IGNORE NULLS OVER (ORDER BY a) AS STRING) FROM t",
-                "SELECT COUNT(DISTINCT LAG(a) RESPECT NULLS OVER (ORDER BY a)) FROM t",
                 "SELECT SUBSTRING(x FROM LAG(a) IGNORE NULLS OVER w) FROM t",
             ] {
                 parse!(query);

@@ -289,6 +289,18 @@ fn pretty_interval() {
 }
 
 #[test]
+fn pretty_window() {
+    pretty_print_test(
+        "pretty_window_rank",
+        "SELECT RANK() OVER (PARTITION BY t.k ORDER BY t.d DESC) AS r FROM t",
+    );
+    pretty_print_test(
+        "pretty_window_lag",
+        "SELECT LAG(t.v, 1, 0) IGNORE NULLS OVER (PARTITION BY t.k, t.j ORDER BY t.d) AS prev, LEAD(t.v) RESPECT NULLS OVER w AS next FROM t",
+    );
+}
+
+#[test]
 fn pretty_case() {
     pretty_print_test("pretty_case_1", "SELECT VALUE CASE WHEN x + 1 < i THEN '< ONE' WHEN x + 1 = f THEN 'TWO' WHEN (x + 1 > d) AND (x + 1 < 100) THEN '>= THREE < 100' ELSE '?' END FROM << -1.0000, i, f, d, 100e0, null, missing >> AS x");
     pretty_print_test("pretty_case_2","SELECT VALUE CASE x + 1 WHEN NULL THEN 'shouldnt be null' WHEN MISSING THEN 'shouldnt be missing' WHEN i THEN 'ONE' WHEN f THEN 'TWO' WHEN d THEN 'THREE' END FROM << i, f, d, null, missing >> AS x");
