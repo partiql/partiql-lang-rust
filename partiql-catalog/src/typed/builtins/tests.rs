@@ -121,10 +121,20 @@ fn one(name: &str, hidden: bool) -> Arc<dyn FnOverload> {
 fn inst(f: &Arc<dyn FnOverload>, args: &[PartiqlShape]) -> String {
     match f.instance(args) {
         Some(sig) => {
-            assert_eq!(sig.name(), f.signature().name());
+            assert_eq!(sig.name(), instance_name(f.signature().name()));
             ri(&sig)
         }
         None => "NONE".into(),
+    }
+}
+
+/// The name an instance of the routine `name` has: the routine's own name, except that the
+/// collection aggregations (`coll_<agg>_<set>`) are declared under a hidden name and
+/// instantiated under the unhidden one.
+fn instance_name(name: &str) -> String {
+    match name.strip_prefix(HIDDEN_ROUTINE_PREFIX) {
+        Some(rest) if rest.starts_with("coll_") => rest.to_string(),
+        _ => name.to_string(),
     }
 }
 
@@ -1690,4 +1700,25 @@ fn dynamic_arguments_are_dispatched_not_instantiated() {
         inst(&functions("abs")[0], &[d()]),
         "(value: TINYINT) -> TINYINT"
     );
+}
+
+#[test]
+fn collection_aggregations_are_instantiated_under_their_unhidden_names() {
+    for agg in ["any", "avg", "count", "every", "max", "min", "some", "sum"] {
+        for set in ["all", "distinct"] {
+            let name = format!("coll_{agg}_{set}");
+            let f = one(&name, true);
+            assert_eq!(f.signature().name(), hidden_routine_name(&name));
+            let sig = f.instance(&[bag()]).unwrap();
+            assert_eq!(sig.name(), name);
+        }
+    }
+    // Only these routines differ between declared and instance names.
+    for b in system().functions() {
+        for o in b.overloads() {
+            if let Some(sig) = o.instance(o.signature().parameter_types()) {
+                assert_eq!(sig.name(), instance_name(o.signature().name()));
+            }
+        }
+    }
 }

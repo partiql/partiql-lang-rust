@@ -4,7 +4,9 @@ use super::computed::{overload as computed, Rule};
 use super::diadic::{DiadicOperator, Op};
 use super::types::*;
 use super::{hidden, specific_name};
-use crate::typed::routine::{FixedFnOverload, FnOverload, RoutineSignature};
+use crate::typed::routine::{
+    FixedFnOverload, FnOverload, RoutineOverloadSignature, RoutineSignature,
+};
 use partiql_types::{IntervalQualifier as Q, PartiqlShape};
 use std::sync::Arc;
 
@@ -115,6 +117,40 @@ fn is_type(name: &str) -> Arc<dyn FnOverload> {
     hidden_fn(&format!("is_{name}"), [dynamic()], bool_())
 }
 
+/// `coll_<agg>_<set>(value: BAG) -> DYNAMIC`, an aggregation over a collection value: declared
+/// under its hidden name, while its one instance has the unhidden name.
+#[derive(Debug)]
+struct CollectionAggregation {
+    signature: RoutineOverloadSignature,
+    specific: String,
+    instance: RoutineSignature,
+}
+
+impl CollectionAggregation {
+    fn new(name: &str) -> Self {
+        let signature = RoutineOverloadSignature::new(hidden(name), vec![bag()]);
+        CollectionAggregation {
+            specific: specific_name(&signature),
+            signature,
+            instance: sig(name, [("value", bag())], dynamic()),
+        }
+    }
+}
+
+impl FnOverload for CollectionAggregation {
+    fn signature(&self) -> &RoutineOverloadSignature {
+        &self.signature
+    }
+
+    fn specific(&self) -> &str {
+        &self.specific
+    }
+
+    fn instance(&self, args: &[PartiqlShape]) -> Option<RoutineSignature> {
+        (args.len() == 1).then(|| self.instance.clone())
+    }
+}
+
 /// The scalar function overloads, in registration order.
 pub(super) fn functions() -> Vec<Arc<dyn FnOverload>> {
     let mut f: Vec<Arc<dyn FnOverload>> = Vec::with_capacity(200);
@@ -156,11 +192,9 @@ pub(super) fn functions() -> Vec<Arc<dyn FnOverload>> {
     // Aggregations over a collection value (`SELECT VALUE` over a bag): COLL_<AGG>.
     for set in ["all", "distinct"] {
         for agg in ["any", "avg", "count", "every", "max", "min", "some", "sum"] {
-            f.push(fixed(sig(
-                &hidden(&format!("coll_{agg}_{set}")),
-                [("value", bag())],
-                dynamic(),
-            )));
+            f.push(Arc::new(CollectionAggregation::new(&format!(
+                "coll_{agg}_{set}"
+            ))));
         }
     }
     f.push(c(Rule::Concat, "concat"));
