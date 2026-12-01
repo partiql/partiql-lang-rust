@@ -331,8 +331,8 @@ impl ToDot<ast::Overlaps> for AstToDot {
     fn to_dot(&mut self, out: &mut Scope<'_, '_>, ast: &ast::Overlaps) -> Targets {
         let id = out.node_auto_labelled("OVERLAPS").id();
 
-        self.to_dot(out, &ast.lhs).edges(out, &id, "");
-        self.to_dot(out, &ast.rhs).edges(out, &id, "");
+        self.to_dot(out, &ast.lhs).edges(out, &id, "lhs");
+        self.to_dot(out, &ast.rhs).edges(out, &id, "rhs");
 
         vec![id]
     }

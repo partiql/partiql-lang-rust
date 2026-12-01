@@ -59,8 +59,9 @@ impl Lowerer<'_> {
                 })
             }
             Expr::Overlaps(overlaps) => {
-                // Each side is a period, not a single value; lowering is not implemented yet,
-                // but the operands are lowered first so that their own errors surface too.
+                // Each side is a period, not a single value. Lowering is not implemented yet;
+                // the operands are lowered first, so an operand error takes precedence over
+                // the not-implemented error.
                 let cx = cx.coerce(false);
                 self.lower_expr(&overlaps.node.lhs, cx)?;
                 self.lower_expr(&overlaps.node.rhs, cx)?;

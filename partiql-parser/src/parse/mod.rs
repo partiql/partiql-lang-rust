@@ -575,11 +575,14 @@ mod tests {
         // The pretty-printed predicate parses back to the same operator.
         #[test]
         fn overlaps_pretty_round_trip() {
-            use partiql_common::pretty::ToPretty;
-            let printed = parse_expr("(a, b) OVERLAPS (c, d)")
-                .to_pretty_string(80)
-                .unwrap();
-            ovl(&printed);
+            for q in [
+                "(a, b) OVERLAPS (c, d)",
+                "(DATE '2023-01-01', x) OVERLAPS [y, z]",
+                "(a, b) OVERLAPS (c, d) OVERLAPS (e, f)",
+                "x = (a, b) OVERLAPS (c, d)",
+            ] {
+                assert_round_trip(q);
+            }
         }
     }
 
