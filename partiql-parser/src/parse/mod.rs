@@ -1201,6 +1201,10 @@ mod tests {
                 "LAG() OVER (ORDER BY a)",
                 "LAG(a, b) OVER (ORDER BY a)",
                 "LAG(a, 1, 2, 3) OVER (ORDER BY a)",
+                // a negative offset, also the one a minus sign folds into an integer literal
+                "LAG(a, -1) OVER (ORDER BY a)",
+                "LAG(a, -9223372036854775808) OVER (ORDER BY a)",
+                "LEAD(a, - 9223372036854775808, 0) OVER (ORDER BY a)",
                 "ROW_NUMBER() OVER (ORDER BY a",
                 "ROW_NUMBER() OVER",
                 r#""LAG"(a) OVER (ORDER BY a)"#,
@@ -1318,8 +1322,8 @@ mod tests {
             }
         }
 
-        // Window functions next to INTERVAL, OVERLAPS, TO and a backslash in a string, which
-        // main added: each still parses and pretty-prints back to the same tree.
+        // Window functions next to INTERVAL, OVERLAPS, TO and a string ending in a backslash:
+        // each parses and pretty-prints back to the same tree.
         #[test]
         fn window_with_other_new_syntax() {
             for q in [
