@@ -1561,16 +1561,50 @@ mod tests {
                 cast_type("CAST('a' AS char varying)"),
                 ast::Type::CharacterVaryingType
             );
-            // A map's key and value types come from a fixed list of type names, without BAG or
-            // a user-defined (unknown or quoted) name, and with their own parameters only.
+            // A map's key and value types are any type name a CAST target may be, with any
+            // parameters; which key types are valid is left to planning.
+            let named = |value: &str, case| {
+                ast::Type::CustomType(ast::CustomType {
+                    parts: vec![ast::CustomTypePart::Name(ast::SymbolPrimitive {
+                        value: value.to_string(),
+                        case,
+                    })],
+                })
+            };
+            let ci = || ast::CaseSensitivity::CaseInsensitive;
+            let map = |k, v| ast::Type::MapType(Box::new(k), Box::new(v));
+            assert_eq!(
+                cast_type("CAST(x AS MAP<STRING, DYNAMIC>)"),
+                map(named("STRING", ci()), named("DYNAMIC", ci()))
+            );
+            assert_eq!(
+                cast_type("CAST(x AS MAP<INT, BAG>)"),
+                map(named("INT", ci()), named("BAG", ci()))
+            );
+            assert_eq!(
+                cast_type(r#"CAST(x AS MAP<"s", foo>)"#),
+                map(
+                    named("s", ast::CaseSensitivity::CaseSensitive),
+                    named("foo", ci())
+                )
+            );
             for query in [
-                "CAST(x AS MAP<BAG, INT>)",
-                "CAST(x AS MAP<INT, BAG>)",
-                "CAST(x AS MAP<foo, bar>)",
-                r#"CAST(x AS MAP<"s", INT>)"#,
-                "CAST(x AS MAP<INT(3), INT>)",
-                "CAST(x AS MAP<STRING, ZONE>)",
+                "CAST(x AS MAP<BAG, DYNAMIC>)",
+                "CAST(x AS MAP<INT(3), VARCHAR(3, 4)>)",
                 "x IS MAP<STRING, TIME(10)>",
+                "x IS MAP<STRING, DYNAMIC>",
+            ] {
+                parse!(query);
+            }
+            assert_round_trip(r#"CAST(x AS MAP<"s", MAP<BAG, DYNAMIC>>)"#);
+            // Still a type: one key and one value type, each a type name, not a literal or an
+            // expression.
+            for query in [
+                "CAST(x AS MAP<STRING>)",
+                "CAST(x AS MAP<, INT>)",
+                "CAST(x AS MAP<INT, 1>)",
+                "CAST(x AS MAP<INT, a + b>)",
+                "CAST(x AS MAP<INT, INT, INT>)",
             ] {
                 assert!(parse_partiql(query).is_err(), "{query}");
             }

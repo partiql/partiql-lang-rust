@@ -25,7 +25,7 @@ use crate::parse::parse_util::{
     unescape_quoted_ident,
     is_window_function,
     is_datetime_type,
-    map_arg_type,
+    named_type,
     two_word_type,
     CallSite,
     Attrs,
@@ -2113,23 +2113,21 @@ MapTypeName: ast::Type = {
         ast::Type::MapType(Box::new(k), Box::new(ast::Type::MapType(Box::new(k2), Box::new(v2)))),
 }
 
-// The key or value type of a `MAP<key, value>`: one of a fixed list of type names (see
-// `map_arg_type`), DATE/TIME/TIMESTAMP, an INTERVAL type, a two-word type or a MAP; not BAG and
-// not a user-defined (unknown or quoted) name
+// The key or value type of a `MAP<key, value>`: any type a CAST target may name, i.e. DATE,
+// TIME or TIMESTAMP, an INTERVAL type, a MAP, a two-word type, or a type name (unquoted, quoted
+// or `ANY`) with optional parameters. Which types a key may have is left to planning.
 MapTypeArg: ast::Type = {
-    <DatetimeTypeName>,
+    <TypeName>,
     <IntervalTypeName>,
     <MapTypeName>,
     <TwoWordTypeName>,
-    <lo:@L> <name:TypeIdent> <args:("(" <CommaSepPlus<TypeParam>> ")")?> <hi:@R> =>? map_arg_type(name, args)
-        .map_err(|msg| lpop::ParseError::User{
-            error: ParseError::SyntaxError(msg.to_located(BytePosition::from(lo)..BytePosition::from(hi)))
-        }),
+    <name:TypeIdent> <args:("(" <CommaSepPlus<TypeParam>> ")")?> => named_type(name, args),
 }
 
 #[inline]
 TypeIdent: ast::SymbolPrimitive = {
     <id:"UnquotedIdent"> => ast::SymbolPrimitive { value: id.to_owned(), case: ast::CaseSensitivity::CaseInsensitive },
+    <id:"QuotedIdent"> => ast::SymbolPrimitive { value: unescape_quoted_ident(id), case: ast::CaseSensitivity::CaseSensitive },
     <id:"ANY"> => ast::SymbolPrimitive { value: id.to_owned(), case: ast::CaseSensitivity::CaseInsensitive },
 }
 

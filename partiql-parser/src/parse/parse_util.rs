@@ -492,44 +492,16 @@ pub(crate) fn is_datetime_type(ty: &ast::Type) -> bool {
     }
 }
 
-/// A key or value type of a `MAP<key, value>` written as a name with optional parameters: one of
-/// a fixed list of type names, with the parameters each takes; not BAG and not a user-defined
-/// (unknown or quoted) name.
-pub(crate) fn map_arg_type(
+/// A type written as a name with optional parenthesized parameters, e.g. `DYNAMIC` or
+/// `VARCHAR(3)`, as a one-part [`ast::Type::CustomType`]. Any name is accepted; what it means is
+/// left to planning.
+pub(crate) fn named_type(
     name: ast::SymbolPrimitive,
     args: Option<Vec<ast::CustomTypeParam>>,
-) -> Result<ast::Type, String> {
-    const NO_PARAMS: &[&str] = &[
-        "BOOL", "BOOLEAN", "TINYINT", "SMALLINT", "INTEGER2", "INT2", "INTEGER", "INT", "INTEGER4",
-        "INT4", "INTEGER8", "INT8", "BIGINT", "REAL", "STRING", "SYMBOL", "ANY", "STRUCT", "TUPLE",
-        "LIST", "ARRAY", "SEXP",
-    ];
-    const ONE_PARAM: &[&str] = &["CHAR", "CHARACTER", "FLOAT", "VARCHAR", "CLOB", "BLOB"];
-    const TWO_PARAMS: &[&str] = &["DECIMAL", "DEC", "NUMERIC"];
-    let upper = name.value.to_ascii_uppercase();
-    let max_params = if NO_PARAMS.contains(&upper.as_str()) {
-        0
-    } else if ONE_PARAM.contains(&upper.as_str()) {
-        1
-    } else if TWO_PARAMS.contains(&upper.as_str()) {
-        2
-    } else {
-        return Err(format!(
-            "`{}` is not a type a MAP may hold as its key or value",
-            name.value
-        ));
-    };
+) -> ast::Type {
     let part = match args {
         None => ast::CustomTypePart::Name(name),
-        Some(args) => {
-            let all_ints = args
-                .iter()
-                .all(|a| matches!(a, ast::CustomTypeParam::Lit(Lit::Int64Lit(_))));
-            if args.len() > max_params || !all_ints {
-                return Err(format!("invalid parameters for the type `{}`", name.value));
-            }
-            ast::CustomTypePart::Parameterized(name, args)
-        }
+        Some(args) => ast::CustomTypePart::Parameterized(name, args),
     };
-    Ok(ast::Type::CustomType(ast::CustomType { parts: vec![part] }))
+    ast::Type::CustomType(ast::CustomType { parts: vec![part] })
 }
