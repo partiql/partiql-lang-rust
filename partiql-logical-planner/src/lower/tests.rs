@@ -967,16 +967,15 @@ fn test_aggregate_without_group_by_has_no_keys() {
 #[test]
 fn test_plan_overlaps_not_yet_implemented() {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let statement =
-        "(DATE '2023-01-01', DATE '2023-01-10') OVERLAPS (DATE '2023-01-05', DATE '2023-01-15')";
+    // operands that lower, so the OVERLAPS error is the only one
+    let statement = "(1, 2) OVERLAPS (3, 4)";
     let parsed = partiql_parser::Parser::default()
         .parse(statement)
         .expect("Expect successful parse");
     let planner = LogicalPlanner::new(&catalog);
     let errs = planner.lower(&parsed).expect_err("Expect errs").errors;
-    assert!(
-        errs.iter()
-            .any(|e| matches!(e, AstTransformError::NotYetImplemented(msg) if msg == "OVERLAPS predicate")),
-        "{errs:?}"
+    assert_matches!(
+        errs.as_slice(),
+        [AstTransformError::NotYetImplemented(msg)] if msg == "OVERLAPS predicate"
     );
 }

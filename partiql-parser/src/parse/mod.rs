@@ -551,7 +551,8 @@ mod tests {
         }
 
         // Known gap, recorded here: a lexing error right after a function argument's name is
-        // dropped by the special-form preprocessor's look-ahead, so the bad character vanishes
+        // dropped by the special-form preprocessor's look-ahead (`parse_fn_expr` in
+        // preprocessor.rs discards the error it peeks past), so the bad character vanishes
         // (`f(any\u{20ac}: 1)` parses as `f(any: 1)`). The same happens on main for an
         // identifier (`f(foo\u{20ac}: 1)`). When the look-ahead re-emits the error, these become
         // errors and this test changes.
