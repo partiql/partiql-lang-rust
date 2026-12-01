@@ -962,3 +962,20 @@ fn test_aggregate_without_group_by_has_no_keys() {
     assert!(group_by.exprs.is_empty(), "{:?}", group_by.exprs);
     assert_eq!(group_by.aggregate_exprs.len(), 2);
 }
+
+// OVERLAPS parses but does not lower yet: lowering reports it, without panicking.
+#[test]
+fn test_plan_overlaps_not_yet_implemented() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    // operands that lower, so the OVERLAPS error is the only one
+    let statement = "(1, 2) OVERLAPS (3, 4)";
+    let parsed = partiql_parser::Parser::default()
+        .parse(statement)
+        .expect("Expect successful parse");
+    let planner = LogicalPlanner::new(&catalog);
+    let errs = planner.lower(&parsed).expect_err("Expect errs").errors;
+    assert_matches!(
+        errs.as_slice(),
+        [AstTransformError::NotYetImplemented(msg)] if msg == "OVERLAPS predicate"
+    );
+}
