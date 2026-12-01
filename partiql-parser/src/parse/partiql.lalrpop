@@ -18,6 +18,7 @@ use crate::parse::parse_util::{
     list_to_lit,
     datetime_field,
     interval_qualifier,
+    FieldPrecision,
     exp_literal,
     int_literal,
     is_i64_min_magnitude,
@@ -1975,7 +1976,7 @@ IntervalSign: bool = {
     "-" => true,
 }
 
-IntervalPrecision: (u32, Option<u32>) = {
+IntervalPrecision: FieldPrecision = {
     "(" <p:IntervalPrecisionValue> <s:("," <IntervalPrecisionValue>)?> ")" => (p, s),
 }
 
@@ -1984,7 +1985,7 @@ IntervalPrecisionValue: u32 = {
     <lo:@L> <n:"Int"> <hi:@R> =>? n.parse::<i32>().ok().and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| lpop::ParseError::User{
             error: ParseError::SyntaxError(
-                "invalid interval precision".to_string().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+                "an interval precision must be an integer from 0 to 2147483647".to_string().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
         }),
 }
 

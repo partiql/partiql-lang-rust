@@ -567,6 +567,23 @@ mod tests {
             }
         }
 
+        // A precision beyond 32 bits is an error that says which values are allowed.
+        #[test]
+        fn interval_precision_error_message() {
+            for query in [
+                "INTERVAL '1' DAY(3000000000)",
+                "INTERVAL '1' SECOND(2, 2147483648)",
+                "CAST(x AS INTERVAL DAY(99999999999) TO HOUR)",
+            ] {
+                let errors = format!("{:?}", parse_partiql(query).unwrap_err().errors);
+                assert!(
+                    errors
+                        .contains("an interval precision must be an integer from 0 to 2147483647"),
+                    "{query}: {errors}"
+                );
+            }
+        }
+
         // `INTERVAL` is reserved; `TO` is non-reserved and still names
         // a variable, also inside special forms and as a named argument.
         #[test]
