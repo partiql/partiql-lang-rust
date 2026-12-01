@@ -415,7 +415,7 @@ pub enum Expr {
     In(AstNode<In>),
     /// `<period> OVERLAPS <period>`
     Overlaps(AstNode<Overlaps>),
-    /// `<expr> IS <type>`, e.g. `x IS DATE`
+    /// `<expr> IS [NOT] <type>`, e.g. `x IS DATE` or `x IS NOT MAP<STRING, INT>`
     IsType(AstNode<IsType>),
     Case(AstNode<Case>),
     /// Constructors

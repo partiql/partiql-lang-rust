@@ -301,6 +301,30 @@ fn pretty_window() {
 }
 
 #[test]
+fn pretty_map_and_types() {
+    pretty_print_test(
+        "pretty_map_constructor",
+        "SELECT MAP {'alpha': t.a, 'beta': MAP {'nested': t.b, 'other': [1, 2, 3]}, t.k || 'x': t.c} AS m FROM t",
+    );
+    pretty_print_test(
+        "pretty_map_type",
+        "SELECT CAST(t.m AS MAP<STRING, MAP<VARCHAR(10), DECIMAL(5, 2)>>) AS m, CAST(t.n AS MAP<\"key\", DYNAMIC>) AS n FROM t",
+    );
+    pretty_print_test(
+        "pretty_is_type",
+        "SELECT * FROM t WHERE t.a IS DATE AND t.b IS NOT TIMESTAMP(3) WITH TIME ZONE AND t.m IS MAP<STRING, INT> AND t.n IS MAP",
+    );
+    pretty_print_test(
+        "pretty_two_word_types",
+        "SELECT CAST(t.a AS CHARACTER VARYING(20)) AS a, CAST(t.b AS DOUBLE PRECISION) AS b, CAST(t.c AS CHAR VARYING) AS c FROM t",
+    );
+    pretty_print_test(
+        "pretty_ampersand",
+        "SELECT t.a & t.b & 255 AS masked, (t.c || 'x') & t.d AS mixed FROM t",
+    );
+}
+
+#[test]
 fn pretty_case() {
     pretty_print_test("pretty_case_1", "SELECT VALUE CASE WHEN x + 1 < i THEN '< ONE' WHEN x + 1 = f THEN 'TWO' WHEN (x + 1 > d) AND (x + 1 < 100) THEN '>= THREE < 100' ELSE '?' END FROM << -1.0000, i, f, d, 100e0, null, missing >> AS x");
     pretty_print_test("pretty_case_2","SELECT VALUE CASE x + 1 WHEN NULL THEN 'shouldnt be null' WHEN MISSING THEN 'shouldnt be missing' WHEN i THEN 'ONE' WHEN f THEN 'TWO' WHEN d THEN 'THREE' END FROM << i, f, d, null, missing >> AS x");

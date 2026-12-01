@@ -446,13 +446,12 @@ pub(crate) fn two_word_type(
         value,
         case: ast::CaseSensitivity::CaseInsensitive,
     };
-    let last = if args.is_empty() {
-        ast::CustomTypePart::Name(word(b))
-    } else {
-        ast::CustomTypePart::Parameterized(word(b), args)
-    };
+    // with a length (`args` is not empty here)
     Some(ast::Type::CustomType(ast::CustomType {
-        parts: vec![ast::CustomTypePart::Name(word(a)), last],
+        parts: vec![
+            ast::CustomTypePart::Name(word(a)),
+            ast::CustomTypePart::Parameterized(word(b), args),
+        ],
     }))
 }
 

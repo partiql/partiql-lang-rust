@@ -1390,8 +1390,32 @@ mod tests {
     mod map_and_type_tests {
         use super::*;
 
-        fn name(t: &ast::Type) -> String {
-            format!("{t:?}")
+        /// `t` written out in full: each word of a custom type with its parameter values, and
+        /// a map's key and value types, so that a test sees every part of the type.
+        fn type_text(t: &ast::Type) -> String {
+            let param = |p: &ast::CustomTypeParam| match p {
+                ast::CustomTypeParam::Lit(ast::Lit::Int64Lit(n)) => n.to_string(),
+                ast::CustomTypeParam::Type(t) => type_text(t),
+                other => format!("{other:?}"),
+            };
+            match t {
+                ast::Type::CustomType(c) => c
+                    .parts
+                    .iter()
+                    .map(|p| match p {
+                        ast::CustomTypePart::Name(n) => n.value.clone(),
+                        ast::CustomTypePart::Parameterized(n, args) => format!(
+                            "{}({})",
+                            n.value,
+                            args.iter().map(param).collect::<Vec<_>>().join(", ")
+                        ),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                ast::Type::MapType(k, v) => format!("MAP<{}, {}>", type_text(k), type_text(v)),
+                other => format!("{other:?}"),
+            }
         }
 
         // `MAP { <key>: <value>, ... }`
@@ -1427,29 +1451,41 @@ mod tests {
                 ("t1 IS NOT TIME", true, "TIME"),
                 ("t1 IS TIMESTAMP", false, "TIMESTAMP"),
                 ("t1 IS NOT TIMESTAMP", true, "TIMESTAMP"),
-                ("t1 IS TIME WITH TIME ZONE", false, "ZONE"),
-                ("t1 IS TIMESTAMP(3) WITHOUT TIME ZONE", false, "ZONE"),
-                ("t1 IS MAP<STRING, INT>", false, "MapType"),
-                ("t1 IS NOT MAP<STRING, MAP<STRING, INT>>", true, "MapType"),
+                ("t1 IS TIME WITH TIME ZONE", false, "TIME WITH TIME ZONE"),
+                (
+                    "t1 IS TIMESTAMP(3) WITHOUT TIME ZONE",
+                    false,
+                    "TIMESTAMP(3) WITHOUT TIME ZONE",
+                ),
+                ("t1 IS MAP<STRING, INT>", false, "MAP<STRING, INT>"),
+                (
+                    "t1 IS NOT MAP<STRING, MAP<STRING, INT>>",
+                    true,
+                    "MAP<STRING, MAP<STRING, INT>>",
+                ),
             ] {
                 match parse_expr(query) {
                     ast::Expr::IsType(i) => {
-                        assert!(name(&i.node.ty).contains(ty), "{query}: {:?}", i.node.ty);
+                        assert_eq!(type_text(&i.node.ty), ty, "{query}");
                         assert_eq!(i.node.not, not, "{query}");
                     }
                     other => panic!("{query}: {other:?}"),
                 }
             }
-            // The other `IS` forms are unchanged.
+            // The other `IS` forms are unchanged: `IS <expr>`, or its NOT.
             for query in [
                 "t1 IS NULL",
                 "t1 IS NOT MISSING",
                 "t1 IS DATE '2023-01-01'",
                 "t1 IS INT",
             ] {
+                let e = match parse_expr(query) {
+                    ast::Expr::UniOp(u) if u.node.kind == ast::UniOpKind::Not => *u.node.expr,
+                    e => e,
+                };
                 assert!(
-                    !format!("{:?}", parse_expr(query)).contains("IsType"),
-                    "{query}"
+                    matches!(&e, ast::Expr::BinOp(b) if b.node.kind == ast::BinOpKind::Is),
+                    "{query}: {e:?}"
                 );
             }
             parse!("SELECT T.col_map_str_key IS MAP<STRING, INT> FROM T_ALL_TYPES AS T");
@@ -1475,27 +1511,13 @@ mod tests {
                 },
                 other => panic!("{q}: {other:?}"),
             };
-            let words = |t: &ast::Type| match t {
-                ast::Type::CustomType(c) => c
-                    .parts
-                    .iter()
-                    .map(|p| match p {
-                        ast::CustomTypePart::Name(n) => n.value.clone(),
-                        ast::CustomTypePart::Parameterized(n, args) => {
-                            format!("{}({})", n.value, args.len())
-                        }
-                        other => panic!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                other => panic!("{other:?}"),
-            };
+            let words = type_text;
             for (query, expected) in [
                 (
                     "CAST('abc' AS character varying(5))",
-                    "CHARACTER VARYING(1)",
+                    "CHARACTER VARYING(5)",
                 ),
-                ("CAST('abc' AS CHAR VARYING(5))", "CHAR VARYING(1)"),
+                ("CAST('abc' AS CHAR VARYING(5))", "CHAR VARYING(5)"),
             ] {
                 assert_eq!(words(&cast_type(query)), expected, "{query}");
             }
@@ -1508,7 +1530,7 @@ mod tests {
             }
             match cast_type("CAST(x AS MAP<VARCHAR(3), MAP<STRING, BIGINT>>)") {
                 ast::Type::MapType(k, v) => {
-                    assert_eq!(words(&k), "VARCHAR(1)");
+                    assert_eq!(words(&k), "VARCHAR(3)");
                     assert!(matches!(*v, ast::Type::MapType(_, _)));
                 }
                 other => panic!("{other:?}"),
@@ -1711,6 +1733,31 @@ mod tests {
                 parse_expr("x IS MAP<INT, INT>"),
                 ast::Expr::IsType(_)
             ));
+        }
+
+        // Known limits, pinned so that they keep failing closed:
+        // - an unparenthesized `IS` as CAST's first argument is an error for every `IS` form
+        //   (`CAST(x IS NULL AS BOOL)` too, as before this change); parenthesized, it parses;
+        // - when `>>` closes the last open `MAP<`, the special-form preprocessor counts only one
+        //   `>`, so a `>>>` that also closes an outer `<<` is an error.
+        #[test]
+        fn cast_known_limits() {
+            for query in [
+                "CAST(x IS DATE AS BOOL)",
+                "CAST(x IS MAP<INT, INT> AS BOOL)",
+                "CAST(x IS NULL AS BOOL)",
+                "CAST(<<x IS MAP<INT,INT>>> AS BAG)",
+                "CAST(x AS MAP<INT,INT>>1)",
+            ] {
+                assert!(parse_partiql(query).is_err(), "{query}");
+            }
+            for query in [
+                "CAST((x IS DATE) AS BOOL)",
+                "CAST((x IS MAP<INT, INT>) AS BOOL)",
+                "CAST(<<(x IS MAP<INT, INT>)>> AS BAG)",
+            ] {
+                assert_round_trip(query);
+            }
         }
 
         // MAP is reserved: `map` needs quotes wherever it names something.

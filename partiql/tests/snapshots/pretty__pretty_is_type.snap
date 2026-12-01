@@ -1,0 +1,54 @@
+---
+source: partiql/tests/pretty.rs
+expression: doc
+---
+========================================================================================================================================================================================================
+SELECT * FROM t WHERE t.a IS DATE AND t.b IS NOT TIMESTAMP(3) WITH TIME ZONE AND t.m IS MAP<STRING, INT> AND t.n IS MAP
+========================================================================================================================================================================================================
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+SELECT * FROM t WHERE ((((t.a IS DATE) AND (t.b IS NOT TIMESTAMP(3) WITH TIME ZONE)) AND (t.m IS MAP<STRING, INT>)) AND (t.n IS MAP))
+
+------------------------------------------------------------------------------------------------------------------------
+SELECT * FROM t WHERE ((((t.a IS DATE) AND (t.b IS NOT TIMESTAMP(3) WITH TIME ZONE)) AND (t.m IS MAP<STRING, INT>)) AND
+  (t.n IS MAP))
+
+--------------------------------------------------------------------------------
+SELECT * FROM t WHERE ((((t.a IS DATE) AND
+      (t.b IS NOT TIMESTAMP(3) WITH TIME ZONE)) AND (t.m IS MAP<STRING, INT>))
+  AND (t.n IS MAP))
+
+----------------------------------------
+SELECT * FROM t WHERE ((((t.a IS DATE)
+      AND
+      (t.b IS NOT TIMESTAMP(3) WITH TIME ZONE))
+    AND (t.m IS MAP<STRING, INT>)) AND
+  (t.n IS MAP))
+
+------------------------------
+SELECT * FROM t
+WHERE ((((t.a IS DATE) AND
+      (t.b IS NOT TIMESTAMP(3) WITH TIME ZONE))
+    AND
+    (t.m IS MAP<STRING, INT>))
+  AND (t.n IS MAP))
+
+--------------------
+SELECT * FROM t
+WHERE ((((t.a IS DATE)
+      AND
+      (t.b IS NOT TIMESTAMP(3) WITH TIME ZONE))
+    AND
+    (t.m IS MAP<STRING, INT>))
+  AND (t.n IS MAP))
+
+----------
+SELECT *
+FROM t
+WHERE ((((t.a IS DATE)
+      AND
+      (t.b IS NOT TIMESTAMP(3) WITH TIME ZONE))
+    AND
+    (t.m IS MAP<STRING, INT>))
+  AND
+  (t.n IS MAP))
