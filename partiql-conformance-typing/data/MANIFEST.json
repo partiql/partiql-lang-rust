@@ -1,0 +1,400 @@
+{
+ "format": "typed-plan/1",
+ "generator": {
+  "name": "typed-plan exporter",
+  "revision": "81737124d9736edf598c868e0924f6eb438e2ed4",
+  "mode": "typing-suite",
+  "maintained": "outside this repository"
+ },
+ "reference": {
+  "partiql": "1.6.1",
+  "commit": "6c6e2225b1f2dbe0592c9844337bf65bedd052ee"
+ },
+ "suite": {
+  "totals": {
+   "records": 351,
+   "planned": 337,
+   "plan_error": 14,
+   "parse_error": 0,
+   "exception": 0,
+   "exporter_error": 0
+  },
+  "providers": {
+   "TestProvider": 67,
+   "aggregationCases": 4,
+   "bitwiseAnd": 13,
+   "caseWhens": 52,
+   "castCases": 6,
+   "coalesce": 18,
+   "collections": 5,
+   "decimalCastCases": 14,
+   "distinctClauseCases": 6,
+   "dynamicCalls": 8,
+   "exceptSchemaCases": 9,
+   "excludeCases": 37,
+   "intersectSchemaCases": 9,
+   "isTypeCases": 9,
+   "joinCases": 11,
+   "mapCases": 1,
+   "nullIf": 18,
+   "orderByCases": 3,
+   "pathExpressions": 12,
+   "pivotCases": 1,
+   "scalarFunctions": 7,
+   "scanCases": 1,
+   "selectStar": 4,
+   "sessionVariables": 6,
+   "subqueryCases": 4,
+   "tupleUnionCases": 8,
+   "unionSchemaCases": 17,
+   "unpivotCases": 1
+  },
+  "inline_test_methods_not_exported": [
+   {
+    "method": "developmentTest",
+    "disabled": true
+   },
+   {
+    "method": "developmentTest3",
+    "disabled": false
+   },
+   {
+    "method": "developmentTest4",
+    "disabled": false
+   },
+   {
+    "method": "excludeWithShadowedGlobalName",
+    "disabled": true
+   },
+   {
+    "method": "excludeWithShadowedGlobalName2",
+    "disabled": true
+   },
+   {
+    "method": "failingTest",
+    "disabled": true
+   },
+   {
+    "method": "orderedTuple",
+    "disabled": true
+   },
+   {
+    "method": "testCteWithDegreeGtOne",
+    "disabled": false
+   }
+  ]
+ },
+ "fixtures": {
+  "totals": {
+   "records": 412,
+   "planned": 349,
+   "plan_error": 30,
+   "parse_error": 33,
+   "exception": 0,
+   "exporter_error": 0
+  },
+  "groups": {
+   "basics": {
+    "records": 197,
+    "planned": 196,
+    "plan_error": 1,
+    "parse_error": 0,
+    "exception": 0,
+    "exporter_error": 0
+   },
+   "schema_inferencer": {
+    "records": 91,
+    "planned": 91,
+    "plan_error": 0,
+    "parse_error": 0,
+    "exception": 0,
+    "exporter_error": 0
+   },
+   "subquery": {
+    "records": 4,
+    "planned": 4,
+    "plan_error": 0,
+    "parse_error": 0,
+    "exception": 0,
+    "exporter_error": 0
+   },
+   "tpc_ds": {
+    "records": 99,
+    "planned": 52,
+    "plan_error": 21,
+    "parse_error": 26,
+    "exception": 0,
+    "exporter_error": 0
+   },
+   "tpc_h": {
+    "records": 21,
+    "planned": 6,
+    "plan_error": 8,
+    "parse_error": 7,
+    "exception": 0,
+    "exporter_error": 0
+   }
+  },
+  "tpc_ds_file_cases": 98
+ },
+ "catalogs": [
+  {
+   "path": "catalogs/default/aggregations/T.ion",
+   "sha256": "996eea3b06818612c0c839f874209d2dcd67f63aa25628fe56d3f096ede4c965"
+  },
+  {
+   "path": "catalogs/default/aggregations/T1.ion",
+   "sha256": "e09457daa3afe86c4e072631fc2232dac122226a3164adb92a5516583159fa4c"
+  },
+  {
+   "path": "catalogs/default/aggregations/T2.ion",
+   "sha256": "496738e9eccb3b6b7244a2d4e40c57885ccca5afc14a52beccd72c7244a64424"
+  },
+  {
+   "path": "catalogs/default/aggregations/T3.ion",
+   "sha256": "809605e36a614f8d5349f740ed0271f7c51f10454a1abfa53256f5057cbc05c6"
+  },
+  {
+   "path": "catalogs/default/aws/b/b.ion",
+   "sha256": "ba4cd468bae193fda00d17e3c5a3c3c696e43b88286fe40c732bd2f84a3e0eba"
+  },
+  {
+   "path": "catalogs/default/aws/ddb/b.ion",
+   "sha256": "33e72df1f3aa97d0369b665efe61fb5d6ac68e63da5d485679e39e3bd5740046"
+  },
+  {
+   "path": "catalogs/default/aws/ddb/persons.ion",
+   "sha256": "a0d788ba619b468ef743362557879d2a28780a2627c5289fc0b1c4f1f4f579fb"
+  },
+  {
+   "path": "catalogs/default/aws/ddb/pets.ion",
+   "sha256": "8733ac83dc62e3b6388bf0942de09df043bd0e5be8c487c8d7a3949815b9dbc2"
+  },
+  {
+   "path": "catalogs/default/b/b/b.ion",
+   "sha256": "a1fbb951f680052685eb1103d295fb6dc5fd2db6ac89922f46ef6ee92ef2ecc8"
+  },
+  {
+   "path": "catalogs/default/b/b/b_open.ion",
+   "sha256": "a8c8057dfed44af1b04b1eda7583129439a4397593c907233d57e0f469b0d4e6"
+  },
+  {
+   "path": "catalogs/default/b/b/c.ion",
+   "sha256": "8a8d9e064265525c4b97e70ca986cd2e8cfb45e88c07b84575667aed7fdff297"
+  },
+  {
+   "path": "catalogs/default/b/b/d.ion",
+   "sha256": "948aa5cf299ebccf859514d372656c636d315b3e1141a58c2b60974328a1d8f2"
+  },
+  {
+   "path": "catalogs/default/b/c/c.ion",
+   "sha256": "1edeb5f4a365ebd159e12c6057819d35c7c2a15cfd362a29271aca73574a35f8"
+  },
+  {
+   "path": "catalogs/default/db/markets/order_info.ion",
+   "sha256": "a1143f0d0247622821162df9f0b7e70a097541af982ac980e737e070e3041d2c"
+  },
+  {
+   "path": "catalogs/default/db/markets/orders.ion",
+   "sha256": "6d86dd7a88636bf25743e5fcf2cd0c64c2623a6845254c056a9355e1be7ced7a"
+  },
+  {
+   "path": "catalogs/default/pql/main/T.ion",
+   "sha256": "4d4387c5fabc2e36cfa63da6fc9f65a86949c5acad9f3c2bb63437f6cead4016"
+  },
+  {
+   "path": "catalogs/default/pql/main/closed_duplicates_struct.ion",
+   "sha256": "9446322549ac011171b47ff26ec3a8eebe11313fe702991dffc6b63f23db3b41"
+  },
+  {
+   "path": "catalogs/default/pql/main/closed_ordered_duplicates_struct.ion",
+   "sha256": "891f2ea69dc98aee55496ecadea92cfa86d046a26aafa88e93cdcc47b3282955"
+  },
+  {
+   "path": "catalogs/default/pql/main/closed_union_duplicates_struct.ion",
+   "sha256": "943062d7ad9aed8c31824b1ab56f97a75c4d0ecaf4a1b6fb1228ced44124fcc0"
+  },
+  {
+   "path": "catalogs/default/pql/main/dogs.ion",
+   "sha256": "6c3a355ca376b92c8ae2c5515d65c8426ed8084572c3860fd741874044b0976d"
+  },
+  {
+   "path": "catalogs/default/pql/main/employer.ion",
+   "sha256": "96e16b4fd11bd3417fe0fbf63b29e633671398f25ee7f338a14347c5962a1eb0"
+  },
+  {
+   "path": "catalogs/default/pql/main/item.ion",
+   "sha256": "4b57b34c9eb38323f7d595654f98f0a3ca41ccfa0b7b1de99c37ffb18702381a"
+  },
+  {
+   "path": "catalogs/default/pql/main/open_duplicates_struct.ion",
+   "sha256": "667065fe2193304cc55d41b41d2e948f967525d7bb006a9b69fce7f7bbdeafdb"
+  },
+  {
+   "path": "catalogs/default/pql/main/os.ion",
+   "sha256": "eb159c0a46af7e8d0471ea6a734c51c90ff6201aefae434bfc108c6ed5c4d229"
+  },
+  {
+   "path": "catalogs/default/pql/main/person.ion",
+   "sha256": "f6401a576d9b81a3935f405a47256d01385335c8ae7e26dc3c8e24b07a5b7f5b"
+  },
+  {
+   "path": "catalogs/default/pql/numbers.ion",
+   "sha256": "a217022f78c76b49f152dba472d8ad6036586e92991b8415884a7ad6f0aee511"
+  },
+  {
+   "path": "catalogs/default/pql/points.ion",
+   "sha256": "36368284c617d0d13f2ab56050496414d3ba4f3062fd3bf85ba464a5da80691b"
+  },
+  {
+   "path": "catalogs/default/pql/t_item.ion",
+   "sha256": "5452efdb8d0b4688bb845401593e20b2d087aff7b0b505efa9252a85525923b0"
+  },
+  {
+   "path": "catalogs/default/subqueries/S.ion",
+   "sha256": "aa61202553145c80392508f56033306ab2bffed9920e50c9aa9478b85ed4a1c2"
+  },
+  {
+   "path": "catalogs/default/subqueries/T.ion",
+   "sha256": "cae409879af9c46dd3dd66b8df305ebc03f5bb66e65bfaa38d712fb393d12350"
+  },
+  {
+   "path": "catalogs/tpc_ds/call_center.ion",
+   "sha256": "fd8f81066a65f2eae547bbaedfffa33118d3603ce8ac6a774ff21130c31b4496"
+  },
+  {
+   "path": "catalogs/tpc_ds/catalog_page.ion",
+   "sha256": "31906f27e7c2abb2489a473ae741594bfaf14be5a97f3a83728408a643a2f5ef"
+  },
+  {
+   "path": "catalogs/tpc_ds/catalog_returns.ion",
+   "sha256": "48a680c95c33ce644a3bac5db4f8a069b8229554f3c6ced2e8b8e5a4f9dc22cb"
+  },
+  {
+   "path": "catalogs/tpc_ds/catalog_sales.ion",
+   "sha256": "1d5b560c6cab486cdacfe2ae8bcbb9cf0d774d57876e7f376716e7ced5c108e9"
+  },
+  {
+   "path": "catalogs/tpc_ds/customer.ion",
+   "sha256": "4d213bcd54b90a0700faf9451b1bb7bcc2e461949c46c989fd798b3d8a25906b"
+  },
+  {
+   "path": "catalogs/tpc_ds/customer_address.ion",
+   "sha256": "1b39d1b4aa891f2e4eb425fc08a52fb31c8cf46ef0460b41ebf9072374acd417"
+  },
+  {
+   "path": "catalogs/tpc_ds/customer_demographics.ion",
+   "sha256": "54950998aa77856bc9cce0776d467bbe739be1667d4f48ef7b6db3177e6549ac"
+  },
+  {
+   "path": "catalogs/tpc_ds/date_dim.ion",
+   "sha256": "b5583e2cd35b834f0c45b3c1c511847cb26b5fd07ac77af7119ae924b870a81d"
+  },
+  {
+   "path": "catalogs/tpc_ds/dbgen_version.ion",
+   "sha256": "da1143a9ac57c298c226cb529b987cf02ae0be308f533257fac843eb8c8a8e62"
+  },
+  {
+   "path": "catalogs/tpc_ds/household_demographics.ion",
+   "sha256": "4442931e416adba27af1d81d26d241bea7eb26c828c1b2682212495b36b220e8"
+  },
+  {
+   "path": "catalogs/tpc_ds/income_band.ion",
+   "sha256": "b9614166d639f485c0c69f4b968f7e6c3cdf4012207afac99b9d401e975129a7"
+  },
+  {
+   "path": "catalogs/tpc_ds/inventory.ion",
+   "sha256": "f899cefdf4303c54741ef9f9d904f45ac9d3fc0a07a77e8b5b48c79cd11b6db4"
+  },
+  {
+   "path": "catalogs/tpc_ds/item.ion",
+   "sha256": "f07861094083950080b1ddc04ed0b3f644d244d31a5380487662f5577722e019"
+  },
+  {
+   "path": "catalogs/tpc_ds/promotion.ion",
+   "sha256": "3ac76e3dd6415a5205820098632f113912dfef8b23258c818b83faa04e66a2c5"
+  },
+  {
+   "path": "catalogs/tpc_ds/reason.ion",
+   "sha256": "db08e6f46e922786c567de8da7b38407edc616882b0f482a096441e8c8a6bc20"
+  },
+  {
+   "path": "catalogs/tpc_ds/ship_mode.ion",
+   "sha256": "a03fd7418d50aa58b97a710dc32c59ac221509f5377f80f29c0f31895518f6c2"
+  },
+  {
+   "path": "catalogs/tpc_ds/store.ion",
+   "sha256": "0f10fb5ec96fb9cf42377eb6831bc6d748d51f3e975513518fa33a9176c3c1c6"
+  },
+  {
+   "path": "catalogs/tpc_ds/store_returns.ion",
+   "sha256": "5d3a070133d3f521d8616398d163f0b7d3a0ae99424973eb528837a478515433"
+  },
+  {
+   "path": "catalogs/tpc_ds/store_sales.ion",
+   "sha256": "9f1c90c54d45578d01a3b898ffa6d4ff213e3fd0b7c1615197d14b49cd331bbb"
+  },
+  {
+   "path": "catalogs/tpc_ds/time_dim.ion",
+   "sha256": "cb85a873a0a048b509599c6aaf504495b1b0c84b7a596c13881f550bb7dcf49c"
+  },
+  {
+   "path": "catalogs/tpc_ds/warehouse.ion",
+   "sha256": "a6e410e956917ea5a58cf4d0839cf8f62e38ff657fde5f1fdbdd22b165dfb38c"
+  },
+  {
+   "path": "catalogs/tpc_ds/web_page.ion",
+   "sha256": "209447b17620dc717b12053452f0c13703c9a371978e25adfadb57450ca3e8cf"
+  },
+  {
+   "path": "catalogs/tpc_ds/web_returns.ion",
+   "sha256": "e97b223bb1446a5c8f3032055b5772b3090d8a83eddaa4a524f3ee8d6605ed8a"
+  },
+  {
+   "path": "catalogs/tpc_ds/web_sales.ion",
+   "sha256": "e08ad5a72ba0573f3faef33a4a257c15ea560040b8e1ebf1532885988bf0431c"
+  },
+  {
+   "path": "catalogs/tpc_ds/web_site.ion",
+   "sha256": "04d12fd94bd5dd2d6d8e96b6717b7f544602ad5cee5923c5243925e11cd44bda"
+  }
+ ],
+ "files": [
+  {
+   "path": "suite.jsonl",
+   "records": 351,
+   "bytes": 760476,
+   "sha256": "ef3195c26220c1e4ca19df8c7cfeb60e25145b563062d84570a0a1a6bc2d51ee"
+  },
+  {
+   "path": "fixtures/basics.jsonl",
+   "records": 197,
+   "bytes": 343350,
+   "sha256": "696ed3be94ea3a2de1587164f35d7e3bbc62e99e7a4e02b8a6512da754c34bef"
+  },
+  {
+   "path": "fixtures/schema_inferencer.jsonl",
+   "records": 91,
+   "bytes": 258525,
+   "sha256": "db87ee3200bba6da105ec19df01e5e637a4e790e238fcc837ec1e6e8db7ac344"
+  },
+  {
+   "path": "fixtures/subquery.jsonl",
+   "records": 4,
+   "bytes": 11489,
+   "sha256": "dc33b2800b1cedf7259c0b852b0c4c20b96a9f21b45460324c7e114b5c4a812a"
+  },
+  {
+   "path": "fixtures/tpc_ds.jsonl",
+   "records": 99,
+   "bytes": 2036590,
+   "sha256": "29d0e016df15569617df86f9d32e70e3273ed6a7da2c91fc1da697fa57536022"
+  },
+  {
+   "path": "fixtures/tpc_h.jsonl",
+   "records": 21,
+   "bytes": 96455,
+   "sha256": "473f459e28c0d085ac02a7097f86121bca1d9e1f665cc3682f25c6749e609664"
+  }
+ ]
+}

@@ -1,0 +1,163 @@
+// simple item which various types for testing
+{
+  type: "struct",
+  constraints: [ closed, unique ],
+  fields: [
+    // Boolean
+    {
+      name: "t_bool",
+      type: "bool",
+    },
+    // Exact Numeric
+//    {
+//      name: "t_int8",
+//      type: "int8",
+//    },
+    {
+      name: "t_int16",
+      type: "int16",
+    },
+    {
+      name: "t_int32",
+      type: "int32",
+    },
+    {
+      name: "t_int64",
+      type: "int64",
+    },
+    {
+      name: "t_int",
+      type: "int",
+    },
+    {
+      name: "t_decimal",
+      type: "decimal",
+    },
+    // Approximate Numeric
+    {
+      name: "t_float32",
+      type: "float32",
+    },
+    {
+      name: "t_float64",
+      type: "float64",
+    },
+    // Strings
+    {
+      name: "t_string",
+      type: "string",
+    },
+    {
+      name: "t_clob",
+      type: "clob",
+    },
+    // collections
+    {
+      name: "t_bag",
+      type: {
+        type: "bag",
+        items: "any",
+      },
+    },
+    {
+      name: "t_list",
+      type: {
+        type: "list",
+        items: "any",
+      }
+    },
+    // structs
+    {
+      name: "t_struct_a",
+      type: {
+        type: "struct",
+        fields: [
+          {
+            name: "x",
+            type: "int32",
+          },
+          {
+            name: "y",
+            type: "int32",
+          },
+        ]
+      },
+    },
+    {
+      name: "t_struct_b",
+      type: {
+        type: "struct",
+        fields: [
+          {
+            name: "x",
+            type: "int64",
+          },
+          {
+            name: "y",
+            type: "int64",
+          },
+        ]
+      },
+    },
+    {
+      name: "t_any",
+      type: "any",
+    },
+    // unions
+    {
+      name: "t_num_exact",
+      type: [ "int16", "int32", "int64", "int", "decimal" ],
+    },
+    {
+      name: "t_str",
+      type: [ "clob", "string" ],
+    },
+    // fixed precision decimal
+    {
+      name: "t_decimal_10_5",
+      type: {
+        type: "decimal",
+        precision: 10,
+        scale: 5
+      }
+    },
+    {
+      name: "t_decimal_5_3",
+      type: {
+        type: "decimal",
+        precision: 10,
+        scale: 5
+      }
+    },
+    {
+      name: "t_varchar_10",
+      type: {
+        type: "string",
+        max_length: 10,
+      }
+    },
+    {
+      name: "t_varchar_5",
+      type: {
+        type: "string",
+        max_length: 5,
+      }
+    },
+    {
+      name: "t_char_10",
+      type: {
+        type: "string",
+        max_length: 10,
+        min_length: 10,
+      }
+    },
+    {
+      name: "t_char_5",
+      type: {
+        type: "string",
+        max_length: 5,
+        min_length: 5,
+      }
+    },
+  ]
+}

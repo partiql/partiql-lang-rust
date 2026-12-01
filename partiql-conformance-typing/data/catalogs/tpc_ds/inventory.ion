@@ -1,0 +1,24 @@
+inventory::{
+  type: "bag",
+  items: {
+    type: "struct",
+    fields: [
+      {
+        name: "inv_date_sk",
+        type: "string"
+      },
+      {
+        name: "inv_item_sk",
+        type: "string"
+      },
+      {
+        name: "inv_warehouse_sk",
+        type: "string"
+      },
+      {
+        name: "inv_quantity_on_hand",
+        type: "int32"
+      }
+    ]
+  }
+}

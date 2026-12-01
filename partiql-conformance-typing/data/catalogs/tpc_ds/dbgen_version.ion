@@ -1,0 +1,24 @@
+dbgen_version::{
+  type: "bag",
+  items: {
+    type: "struct",
+    fields: [
+      {
+        name: "dv_version",
+        type: "string"
+      },
+      {
+        name: "dv_create_date",
+        type: "int64"
+      },
+      {
+        name: "dv_create_time",
+        type: "int64"
+      },
+      {
+        name: "dv_cmdline_args",
+        type: "string"
+      }
+    ]
+  }
+}
