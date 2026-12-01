@@ -45,12 +45,14 @@ pub use print::{
 };
 pub use refs::{QualifiedName, RoutineRef};
 pub use rel::{
-    Collation, Exclusion, ExclusionItem, JoinType, Measure, Nulls, Order, Rel, RelField, RelOp,
-    RelType, WindowFunction, WindowSignature, WithElement,
+    Collation, Exclusion, ExclusionError, ExclusionItem, JoinType, Measure, Nulls, Order, Rel,
+    RelField, RelOp, RelType, WindowFunction, WindowSignature, WithElement,
 };
 pub use rewrite::Rewriter;
 pub use rex::{
     CaseBranch, Comparison, MapEntry, Quantifier, Rex, RexOp, StructEntry, SubqueryTest,
 };
-pub use validate::{validate, validate_with_max_depth, Violation, ViolationKind, MAX_DEPTH};
+pub use validate::{
+    validate, validate_with_max_depth, ExpectedKind, Violation, ViolationKind, MAX_DEPTH,
+};
 pub use visit::Visitor;

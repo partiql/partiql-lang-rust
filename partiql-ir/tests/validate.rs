@@ -173,7 +173,7 @@ fn rejects_undefined_where_no_absent_value_can_be() {
     use partiql_value::Value;
     let undef = || PartiqlShape::Undefined;
     let plan = Plan::query(Rex::array(
-        dynamic(),
+        array_of_dynamic(),
         vec![
             Rex::lit(undef(), Value::from(1)),
             Rex::from_parts(undef(), partiql_ir::Rex::error().into_parts().1),
@@ -215,29 +215,24 @@ fn rejects_undefined_where_no_absent_value_can_be() {
     );
 }
 
+/// An EXCLUDE path must start at a variable and have a step: the constructors enforce it.
 #[test]
-fn rejects_an_exclusion_whose_variable_is_not_a_var() {
-    let scan = || Rel::scan(rel_type(&[("t", dynamic())]), Rex::var(dynamic(), 0, 0));
-    let exclude = Rel::exclude(
-        rel_type(&[("t", dynamic())]),
-        scan(),
-        vec![Exclusion::new(
-            str_lit("t"),
-            vec![ExclusionItem::struct_symbol("a", vec![])],
-        )],
-    );
-    let plan = Plan::query(Rex::select(
-        bag(dynamic()),
-        exclude,
-        Rex::var(dynamic(), 0, 0),
-    ));
+fn exclusion_constructors_reject_malformed_paths() {
+    use partiql_ir::ExclusionError;
+    let step = || vec![ExclusionItem::struct_symbol("a", vec![])];
+    assert!(Exclusion::new(dynamic(), 0, 0, step()).is_ok());
     assert_eq!(
-        kinds(&plan),
-        [(
-            "action.rex.input.exclusions[0].var".to_string(),
-            ViolationKind::ExclusionVarNotVar
-        )]
+        Exclusion::new(dynamic(), 0, 0, vec![]),
+        Err(ExclusionError::EmptyPath)
     );
+    assert_eq!(
+        Exclusion::from_var(str_lit("t"), step()),
+        Err(ExclusionError::NotAVariable)
+    );
+    let ok = Exclusion::new(int(), 1, 2, step()).unwrap();
+    assert_eq!(ok.var(), &Rex::var(int(), 1, 2));
+    let (var, items) = ok.clone().into_parts();
+    assert_eq!(Exclusion::from_var(var, items), Ok(ok));
 }
 
 /// Every shape slot the visitor reaches is checked: replacing each attached shape by an id'd
@@ -327,7 +322,7 @@ fn rejects_shapes_outside_the_type_set() {
 fn rejects_a_cast_or_map_whose_type_disagrees_with_its_declared_types() {
     let map = b().new_map(string(), int()).unwrap();
     let plan = Plan::query(Rex::array(
-        dynamic(),
+        array_of_dynamic(),
         vec![
             Rex::cast(s(Static::Int64), int_lit(1), string()),
             Rex::map(map.clone(), string(), string(), vec![]),
@@ -356,28 +351,6 @@ fn paths_name_duplicate_fields_by_position() {
     let plan = Plan::query(Rex::var(row(&[("a", int()), ("a", idd)]), 0, 0));
     let paths: Vec<String> = kinds(&plan).into_iter().map(|(p, _)| p).collect();
     assert_eq!(paths, ["action.rex.type.fields[1:a]"]);
-}
-
-#[test]
-fn rejects_an_exclusion_without_items() {
-    let scan = || Rel::scan(rel_type(&[("t", dynamic())]), Rex::var(dynamic(), 0, 0));
-    let exclude = Rel::exclude(
-        rel_type(&[("t", dynamic())]),
-        scan(),
-        vec![Exclusion::new(Rex::var(dynamic(), 0, 0), vec![])],
-    );
-    let plan = Plan::query(Rex::select(
-        bag(dynamic()),
-        exclude,
-        Rex::var(dynamic(), 0, 0),
-    ));
-    assert_eq!(
-        kinds(&plan),
-        [(
-            "action.rex.input.exclusions[0]".to_string(),
-            ViolationKind::ExclusionWithoutItems
-        )]
-    );
 }
 
 /// Window bindings taken from the last fields of the window's input, possibly fewer names than
@@ -469,7 +442,7 @@ fn cast_check_compares_shapes_not_their_construction() {
     let ion = || s(Static::Variant(VariantType::new("ion")));
     let json = s(Static::Variant(VariantType::new("json")));
     let plan = Plan::query(Rex::array(
-        dynamic(),
+        array_of_dynamic(),
         vec![
             Rex::cast(row_fwd, str_lit("x"), row_rev),
             Rex::cast(ion(), str_lit("x"), ion()),
@@ -493,7 +466,7 @@ fn only_the_canonical_open_struct_is_accepted() {
     ));
     let any = b().new_struct(StructType::new_any());
     let plan = Plan::query(Rex::array(
-        dynamic(),
+        array_of_dynamic(),
         vec![Rex::var(open, 0, 0), Rex::var(any, 0, 0)],
     ));
     assert_eq!(
@@ -568,7 +541,7 @@ fn present_value_nodes_reject_undefined() {
         Rex::subquery(u(), scan(), Rex::var(dynamic(), 0, 0), false),
     ];
     let n = nodes.len();
-    let got = kinds(&Plan::query(Rex::array(dynamic(), nodes)));
+    let got = kinds(&Plan::query(Rex::array(array_of_dynamic(), nodes)));
     let undefined: Vec<String> = got
         .iter()
         .filter(|(_, k)| *k == ViolationKind::Undefined)
@@ -623,7 +596,7 @@ fn accepts_legal_undefined_placements() {
         // A scalar subquery over SELECT NULL.
         Rex::subquery(u(), scan(), null(), true),
     ];
-    let plan = Plan::query(Rex::array(dynamic(), nodes));
+    let plan = Plan::query(Rex::array(array_of_dynamic(), nodes));
     assert_eq!(validate(&plan), Ok(()));
 }
 
@@ -666,7 +639,7 @@ fn accepts_typed_absent_literals_anywhere() {
         bool_(),
     );
     let plan = Plan::query(Rex::array(
-        dynamic(),
+        array_of_dynamic(),
         vec![
             Rex::call(
                 bool_(),
@@ -751,7 +724,7 @@ fn deep_shapes_and_exclusion_paths_are_bounded() {
             let exclude = Rel::exclude(
                 rel_type(&[("t", dynamic())]),
                 scan,
-                vec![Exclusion::new(Rex::var(dynamic(), 0, 0), items)],
+                vec![Exclusion::new(dynamic(), 0, 0, items).unwrap()],
             );
             let plan = std::mem::ManuallyDrop::new(Plan::query(Rex::select(
                 bag(dynamic()),
@@ -976,7 +949,7 @@ fn shared_graph_literals_are_walked_once() {
     let lits = (0..100)
         .map(|_| Rex::lit(dynamic(), Value::from(List::from(vec![big.clone(); 5_000]))))
         .collect();
-    let plan = Plan::query(Rex::array(dynamic(), lits));
+    let plan = Plan::query(Rex::array(array_of_dynamic(), lits));
     assert_eq!(validate(&plan), Ok(()));
     // Linear: the graph once (~150 KB) plus 500000 short back-references; printing the graph
     // at every reference would be ~75 GB.
@@ -1023,7 +996,7 @@ fn shared_graph_is_checked_at_every_occurrence() {
     }
     // Either occurrence alone fits only if shallow; together the deep one exceeds the limit.
     assert_eq!(validate(&Plan::query(shallow.clone())), Ok(()));
-    let plan = Plan::query(Rex::array(dynamic(), vec![shallow, deep]));
+    let plan = Plan::query(Rex::array(array_of_dynamic(), vec![shallow, deep]));
     assert!(matches!(
         validate(&plan).unwrap_err()[0].kind(),
         ViolationKind::TooDeep { .. }
@@ -1049,5 +1022,183 @@ fn shape_paths_are_not_built_for_valid_shapes() {
     assert!(
         took < std::time::Duration::from_secs(12),
         "validate took {took:?}"
+    );
+}
+
+/// Nodes whose operator fixes their type's kind are checked against it: EXISTS/IN/comparison
+/// subqueries are BOOL, struct/spread/pivot constructors are structs, array and bag
+/// constructors are ARRAY and BAG, SELECT is a BAG or ARRAY, and a present-value literal's type
+/// holds its value.
+#[test]
+fn rejects_types_of_the_wrong_kind() {
+    use partiql_ir::{Comparison, ExpectedKind as K, Quantifier, SubqueryTest};
+    use partiql_value::{Bag, DateTime, List, Tuple, Value};
+    let scan = || Rel::scan(rel_type(&[("t", dynamic())]), Rex::var(dynamic(), 0, 0));
+    let tuple = || {
+        let mut t = Tuple::new();
+        t.insert("a", Value::from(1));
+        Value::from(t)
+    };
+    let int_map = b().new_map(int(), int()).unwrap();
+    let (nodes, want): (Vec<Rex>, Vec<K>) = [
+        (
+            Rex::subquery_test(string(), scan(), SubqueryTest::Exists),
+            K::Bool,
+        ),
+        (
+            Rex::subquery_test(int(), scan(), SubqueryTest::Unique),
+            K::Bool,
+        ),
+        (
+            Rex::subquery_in(b().new_array_of(int()), scan(), vec![int_lit(1)]),
+            K::Bool,
+        ),
+        (
+            Rex::subquery_comp(
+                int(),
+                scan(),
+                vec![int_lit(1)],
+                Comparison::Eq,
+                Quantifier::Any,
+            ),
+            K::Bool,
+        ),
+        (Rex::struct_(bool_(), vec![]), K::Struct),
+        (Rex::spread(bool_(), vec![]), K::Struct),
+        (
+            Rex::pivot(int(), scan(), str_lit("k"), int_lit(1)),
+            K::Struct,
+        ),
+        (Rex::array(bag(int()), vec![]), K::Array),
+        (Rex::bag(b().new_array_of(int()), vec![]), K::Bag),
+        // DYNAMIC does not stand in for a fixed kind either.
+        (Rex::bag(dynamic(), vec![]), K::Bag),
+        (
+            Rex::select(int(), scan(), Rex::var(dynamic(), 0, 0)),
+            K::Collection,
+        ),
+        (Rex::lit(string(), Value::from(1)), K::LiteralValue),
+        (Rex::lit(int(), Value::from(true)), K::LiteralValue),
+        (
+            Rex::lit(bag(int()), Value::from(List::from(vec![Value::from(1)]))),
+            K::LiteralValue,
+        ),
+        (
+            Rex::lit(
+                b().new_array_of(int()),
+                Value::from(Bag::from(vec![Value::from(1)])),
+            ),
+            K::LiteralValue,
+        ),
+        (
+            Rex::lit(s(Static::Float64), Value::from(12345i128)),
+            K::LiteralValue,
+        ),
+        (
+            Rex::lit(s(Static::DecimalP(38, 0)), Value::from(1.0)),
+            K::LiteralValue,
+        ),
+        (
+            Rex::lit(string(), Value::Blob(Box::new(vec![1]))),
+            K::LiteralValue,
+        ),
+        (Rex::lit(array_of_dynamic(), tuple()), K::LiteralValue),
+        // A datetime value has one datetime kind: a TIME is not a DATE.
+        (
+            Rex::lit(s(Static::Date), Value::from(DateTime::from_hms(1, 2, 3))),
+            K::LiteralValue,
+        ),
+        // A tuple's keys are strings, so it is no MAP<INT, INT>.
+        (Rex::lit(int_map, tuple()), K::LiteralValue),
+    ]
+    .into_iter()
+    .unzip();
+    let got = kinds(&Plan::query(Rex::array(array_of_dynamic(), nodes)));
+    let expected: Vec<(String, ViolationKind)> = want
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            (
+                format!("action.rex.values[{i}].type"),
+                ViolationKind::KindMismatch { expected: *e },
+            )
+        })
+        .collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn accepts_types_of_the_right_kind() {
+    use partiql_types::StructType;
+    use partiql_value::{DateTime, Value};
+    let scan = || Rel::scan(rel_type(&[("t", dynamic())]), Rex::var(dynamic(), 0, 0));
+    let open = b().new_struct(StructType::new_any());
+    let nodes = vec![
+        Rex::subquery_in(bool_(), scan(), vec![int_lit(1)]),
+        // The typer may refine STRUCT to a row.
+        Rex::struct_(
+            row(&[("a", int())]),
+            vec![partiql_ir::StructEntry::new(str_lit("a"), int_lit(1))],
+        ),
+        Rex::spread(open.clone(), vec![]),
+        Rex::select(b().new_array_of(int()), scan(), int_lit(1)),
+        Rex::lit(s(Static::Int64), Value::from(1)),
+        Rex::lit(s(Static::DecimalP(38, 0)), Value::from(1)),
+        Rex::lit(dynamic(), Value::from("any")),
+        Rex::lit(s(Static::Time(0)), Value::from(DateTime::from_hms(1, 2, 3))),
+        Rex::lit(
+            s(Static::Date),
+            Value::from(DateTime::from_ymd(
+                2020,
+                std::num::NonZeroU8::new(1).unwrap(),
+                2,
+            )),
+        ),
+        // A scalar subquery's type is its value's, so any kind fits.
+        Rex::subquery(int(), scan(), int_lit(1), true),
+        // An absent literal may carry any type.
+        Rex::lit(string(), Value::Null),
+    ];
+    assert_eq!(
+        validate(&Plan::query(Rex::array(array_of_dynamic(), nodes))),
+        Ok(())
+    );
+}
+
+/// Literals a typer may type more broadly than their value's own kind are accepted: an integer
+/// as a float, a tuple as a map.
+#[test]
+fn accepts_literals_typed_more_broadly() {
+    use partiql_value::{Tuple, Value};
+    let mut t = Tuple::new();
+    t.insert("a", Value::from(1));
+    let map = b().new_map(string(), int()).unwrap();
+    let nodes = vec![
+        Rex::lit(s(Static::Float64), Value::from(1)),
+        Rex::lit(map, Value::from(t)),
+        Rex::lit(
+            s(Static::Variant(partiql_types::VariantType::new("ion"))),
+            Value::from(1),
+        ),
+    ];
+    assert_eq!(
+        validate(&Plan::query(Rex::array(array_of_dynamic(), nodes))),
+        Ok(())
+    );
+}
+
+/// A non-scalar subquery builds a collection.
+#[test]
+fn rejects_a_non_scalar_subquery_of_the_wrong_kind() {
+    let scan = Rel::scan(rel_type(&[("t", dynamic())]), Rex::var(dynamic(), 0, 0));
+    let plan = Plan::query(Rex::subquery(int(), scan, int_lit(1), false));
+    assert_eq!(
+        kinds(&plan),
+        [(
+            "action.rex.type".to_string(),
+            ViolationKind::KindMismatch {
+                expected: partiql_ir::ExpectedKind::Collection
+            }
+        )]
     );
 }
