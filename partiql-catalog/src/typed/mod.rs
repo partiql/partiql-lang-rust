@@ -15,10 +15,13 @@
 //! - [`Session`]: the current catalog and namespace, the [`Catalogs`], and the routine [`Path`].
 //! - [`resolve_table`]: the planner's lookup order for a table identifier.
 //!
+//! - [`SystemCatalog`]: the builtin routines, with operators under hidden names
+//!   ([`HIDDEN_ROUTINE_PREFIX`], [`hidden_routine_name`]).
+//!
 //! Routine lookup (walking [`Session::path`], qualified calls, the by-text fallback,
 //! scalar-versus-aggregate classification) and overload selection are not here yet; they come
-//! with the builtin routines. [`Session::path`] and [`RoutineCatalog`] are the
-//! inputs they will use.
+//! with the typed planner. [`Session::path`] and [`RoutineCatalog`] are the inputs they will
+//! use.
 //!
 //! # Example
 //!
@@ -51,6 +54,7 @@
 //! assert_eq!(found.path()[0].text(), "total");
 //! ```
 
+mod builtins;
 mod catalog;
 mod identifier;
 mod legacy;
@@ -58,6 +62,7 @@ mod resolve;
 mod routine;
 mod session;
 
+pub use builtins::{hidden_routine_name, HIDDEN_ROUTINE_PREFIX};
 pub use catalog::{
     CatalogNameAmbiguous, Catalogs, RoutineCatalog, SystemCatalog, Table, TypedCatalog,
     SYSTEM_CATALOG_NAME,

@@ -1,6 +1,7 @@
 //! Typed catalogs: tables with [`PartiqlShape`] schemas, routine signatures, the set of catalogs
 //! a session can see, and the system catalog.
 
+use super::builtins::Builtins;
 use super::identifier::{Identifier, Name};
 use super::routine::{AggOverload, FnOverload, RoutineBinding};
 use super::session::Session;
@@ -160,17 +161,45 @@ pub trait RoutineCatalog: TypedCatalog {
 }
 
 /// The system catalog, named [`SYSTEM_CATALOG_NAME`]: it has no tables, and is where the
-/// builtin routines are served from. It serves no routines yet. Build it with
-/// [`SystemCatalog::default`].
+/// builtin routines are served from: 200 scalar function overloads (operators included) and 43
+/// aggregation overloads. Build it with [`SystemCatalog::default`].
+///
+/// Each builtin routine has a one-part, lowercase name. Operators and the routines a query
+/// reaches through syntax rather than by name have a hidden name (see
+/// [`super::HIDDEN_ROUTINE_PREFIX`]): `a + b` calls the routine named
+/// [`super::hidden_routine_name`]`("plus")`. As a [`RoutineCatalog`] it resolves a one-part
+/// identifier to at most one binding; the by-text lookup ([`TypedCatalog::get_functions`])
+/// matches the name exactly.
 ///
 /// EXPERIMENTAL: may change until the typed-plan RFC settles.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct SystemCatalog;
 
+impl SystemCatalog {
+    /// The scalar function bindings, one per routine name, in a fixed order.
+    pub fn functions(&self) -> &[RoutineBinding<dyn FnOverload>] {
+        Builtins::get().functions()
+    }
+
+    /// The aggregation bindings, one per routine name, in a fixed order. The null-call and
+    /// missing-call flags of their instances carry no meaning (see [`super::RoutineSignature`]).
+    pub fn aggregations(&self) -> &[RoutineBinding<dyn AggOverload>] {
+        Builtins::get().aggregations()
+    }
+}
+
 impl TypedCatalog for SystemCatalog {
     fn name(&self) -> &str {
         SYSTEM_CATALOG_NAME
+    }
+
+    fn get_functions(&self, _session: &Session, name: &str) -> Vec<Arc<dyn FnOverload>> {
+        Builtins::get().get_functions(name)
+    }
+
+    fn get_aggregations(&self, _session: &Session, name: &str) -> Vec<Arc<dyn AggOverload>> {
+        Builtins::get().get_aggregations(name)
     }
 
     fn as_routine_catalog(&self) -> Option<&dyn RoutineCatalog> {
@@ -182,17 +211,17 @@ impl RoutineCatalog for SystemCatalog {
     fn resolve_functions(
         &self,
         _session: &Session,
-        _identifier: &Identifier,
+        identifier: &Identifier,
     ) -> Vec<RoutineBinding<dyn FnOverload>> {
-        vec![]
+        Builtins::get().resolve_functions(identifier)
     }
 
     fn resolve_aggregations(
         &self,
         _session: &Session,
-        _identifier: &Identifier,
+        identifier: &Identifier,
     ) -> Vec<RoutineBinding<dyn AggOverload>> {
-        vec![]
+        Builtins::get().resolve_aggregations(identifier)
     }
 }
 
