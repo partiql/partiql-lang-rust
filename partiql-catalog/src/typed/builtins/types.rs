@@ -16,6 +16,21 @@ pub(super) const INTERVAL_MAX_PRECISION: usize = 9;
 pub(super) const NANO_MAX_PRECISION: usize = 9;
 /// The largest length of a character string or large object type: `i32::MAX`.
 pub(super) const MAX_LENGTH: usize = i32::MAX as usize;
+/// The largest precision of an exact numeric result of an operator.
+pub(super) const MAX_EXACT_PRECISION: usize = 38;
+/// The smallest scale of an exact numeric quotient.
+pub(super) const MIN_DIVIDE_SCALE: usize = 6;
+/// The precision and scale the exact numeric overloads declared for any precision and scale
+/// use: `DECIMAL(38,19)` and `NUMERIC(38,19)`.
+pub(super) const ANY_EXACT_PRECISION: usize = 38;
+pub(super) const ANY_EXACT_SCALE: usize = 19;
+/// The precision of the exact numeric that holds every value of each integer kind.
+pub(super) const INTEGER_PRECISIONS: [(ShapeKind, usize); 4] = [
+    (ShapeKind::TinyInt, 3),
+    (ShapeKind::SmallInt, 5),
+    (ShapeKind::Integer, 10),
+    (ShapeKind::BigInt, 19),
+];
 
 pub(super) fn st(ty: Static) -> PartiqlShape {
     PartiqlNoIdShapeBuilder::default().new_static(ty)
@@ -51,6 +66,16 @@ pub(super) fn decimal(p: usize, s: usize) -> PartiqlShape {
 
 pub(super) fn numeric(p: usize, s: usize) -> PartiqlShape {
     st(Static::NumericP(p, s))
+}
+
+/// `DECIMAL(38,19)`, see [`ANY_EXACT_PRECISION`].
+pub(super) fn decimal_any() -> PartiqlShape {
+    decimal(ANY_EXACT_PRECISION, ANY_EXACT_SCALE)
+}
+
+/// `NUMERIC(38,19)`, see [`ANY_EXACT_PRECISION`].
+pub(super) fn numeric_any() -> PartiqlShape {
+    numeric(ANY_EXACT_PRECISION, ANY_EXACT_SCALE)
 }
 
 pub(super) fn real() -> PartiqlShape {

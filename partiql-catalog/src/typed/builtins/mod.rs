@@ -9,6 +9,25 @@
 //! Every name is lowercase and has one part. Within a name the overloads keep their registration
 //! order.
 //!
+//! The table is fixed on purpose: every overload, parameter type, flag and instance rule is the
+//! one the typed planner's expected plans are built against, and the tests pin them. Where it
+//! differs from what SQL:2023 would give, it is kept so that planned types stay the same; such a
+//! difference is a later, separate change. The known ones:
+//! - exact numeric overloads declared for any precision and scale use `DECIMAL(38,19)` /
+//!   `NUMERIC(38,19)` (`ABS(DECIMAL)` returns `DECIMAL(39,19)`; `ABS`, unary `-` and `+`,
+//!   `SUM`, `AVG`, `MAX` and `MIN` have fixed instances rather than the argument's type);
+//! - `NUMERIC op DECIMAL` takes the `DECIMAL` operand's precision and scale; the 38-digit cap
+//!   of `+`, `-`, `*` and `MOD` keeps the full scale (so `*` can give a scale above the
+//!   precision); a comparison compares `NUMERIC` operands as `NUMERIC(38,19)`;
+//! - binary operators widen to the higher-precedence operand's type, parameters included;
+//! - no comparison instance for two intervals or two absent operands; an absent operand of an
+//!   arithmetic operator is accepted with any number, datetime or interval;
+//! - `BETWEEN` is null-call and has no instance for an absent argument;
+//! - `EXTRACT(HOUR | MINUTE | SECOND)` is declared over `INTERVAL DAY` and `EXTRACT(MONTH)`
+//!   over `INTERVAL YEAR`; `date_add_*` has no `TIMESTAMP WITH TIME ZONE` overload;
+//! - `LOWER` / `UPPER` keep the argument's length (see below); `ANY` has no `DYNAMIC`
+//!   overload while `EVERY` and `SOME` do; `coll_*` routines return `DYNAMIC`.
+//!
 //! The table is closed: a routine not registered here has no builtin. In particular there is no
 //! routine for `<>` / `!=`, `CHARACTER_LENGTH`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`
 //! or `LOCALTIMESTAMP`; a planner that accepts that syntax must express it with the routines

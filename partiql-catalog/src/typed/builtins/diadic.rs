@@ -190,12 +190,7 @@ impl DiadicOperator {
         self.fill_prioritized(K::BigInt, &number, Hook::BigInt);
 
         // DECIMAL with an integer or NUMERIC operand.
-        for (int, p) in [
-            (K::TinyInt, 3),
-            (K::SmallInt, 5),
-            (K::Integer, 10),
-            (K::BigInt, 19),
-        ] {
+        for (int, p) in INTEGER_PRECISIONS {
             self.set(int, K::Decimal, Hook::Decimal, Args::DecimalLeft(p));
             self.set(K::Decimal, int, Hook::Decimal, Args::DecimalRight(p));
         }
@@ -204,12 +199,7 @@ impl DiadicOperator {
         self.set(K::Decimal, K::Decimal, Hook::Decimal, Args::Both);
 
         // NUMERIC with an integer operand.
-        for (int, p) in [
-            (K::TinyInt, 3),
-            (K::SmallInt, 5),
-            (K::Integer, 10),
-            (K::BigInt, 19),
-        ] {
+        for (int, p) in INTEGER_PRECISIONS {
             self.set(int, K::Numeric, Hook::Numeric, Args::NumericLeft(p));
             self.set(K::Numeric, int, Hook::Numeric, Args::NumericRight(p));
         }
@@ -357,7 +347,7 @@ impl DiadicOperator {
             Hook::SmallInt => self.basic(b(), smallint(), smallint()),
             Hook::Integer => self.basic(b(), integer(), integer()),
             Hook::BigInt => self.basic(b(), bigint(), bigint()),
-            Hook::Numeric => self.basic(b(), numeric(38, 19), numeric(38, 19)),
+            Hook::Numeric => self.basic(b(), numeric_any(), numeric_any()),
             Hook::Real => self.basic(b(), real(), real()),
             Hook::Double => self.basic(b(), double(), double()),
             Hook::String => self.basic(b(), string(), string()),
@@ -511,35 +501,37 @@ impl DiadicOperator {
             *slot = i64::from(i32::try_from(x).ok()?);
         }
         let [p1, s1, p2, s2] = v;
+        let max = MAX_EXACT_PRECISION as i64;
+        let min_scale = MIN_DIVIDE_SCALE as i64;
         let (p, s) = match self.op {
             Op::Plus | Op::Minus => {
                 let p = s1.max(s2) + (p1 - s1).max(p2 - s2) + 1;
                 let s = s1.max(s2);
-                (p.min(38), s.min(p))
+                (p.min(max), s.min(p))
             }
             Op::Times => {
                 let p = p1 + p2 + 1;
                 let s = s1 + s2;
-                (p.min(38), s.min(p))
+                (p.min(max), s.min(p))
             }
             Op::Divide => {
-                let s = 6.max(s1 + p2 + 1);
+                let s = min_scale.max(s1 + p2 + 1);
                 let p = p1 - s1 + s2 + s;
-                let capped = p.min(38);
-                let remaining = 38 - (p - s);
-                let scale = if p <= 38 {
+                let capped = p.min(max);
+                let remaining = max - (p - s);
+                let scale = if p <= max {
                     s
-                } else if remaining >= 6 {
+                } else if remaining >= min_scale {
                     s.min(remaining)
                 } else {
-                    6
+                    min_scale
                 };
                 (capped, scale.min(capped))
             }
             Op::Modulo => {
                 let p = (p1 - s1).min(p2 - s2) + s1.max(s2);
                 let s = s1.max(s2);
-                (p.min(38), s.min(p))
+                (p.min(max), s.min(p))
             }
             Op::BitwiseAnd | Op::Comparison => return None,
         };

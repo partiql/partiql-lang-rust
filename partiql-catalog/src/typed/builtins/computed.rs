@@ -12,7 +12,10 @@ use partiql_types::{PartiqlShape, ShapeKind, Static};
 pub(super) enum Rule {
     /// `char_length`, `bit_length`, `octet_length`: a string to `INTEGER`.
     TextLength,
-    /// `lower`, `upper`: the result has the argument's type.
+    /// `lower`, `upper`: the result has the argument's type, length included. Known issue:
+    /// case mapping is not length-preserving (`'\u{130}'`, LATIN CAPITAL LETTER I WITH DOT
+    /// ABOVE, lowercases to two characters), so the folded value of a `CHAR(n)` or `VARCHAR(n)`
+    /// argument can be longer than `n`.
     CaseFold,
     /// `||`.
     Concat,

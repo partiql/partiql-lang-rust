@@ -15,10 +15,6 @@ fn agg(name: &str, param: PartiqlShape, returns: PartiqlShape) -> Arc<dyn AggOve
 
 /// The aggregation overloads, in registration order.
 pub(super) fn aggregations() -> Vec<Arc<dyn AggOverload>> {
-    // The exact numeric types the overloads declare for any precision and scale.
-    let numeric_any = || numeric(38, 19);
-    let decimal_any = || decimal(38, 19);
-
     let mut a: Vec<Arc<dyn AggOverload>> = Vec::with_capacity(43);
     a.push(agg("any", bool_(), bool_()));
 

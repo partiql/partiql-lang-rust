@@ -66,16 +66,6 @@ fn interval_dt_max() -> PartiqlShape {
     interval(Q::DayToSecond, INTERVAL_MAX_PRECISION, NANO_MAX_PRECISION)
 }
 
-/// `NUMERIC` and `DECIMAL` of precision 38 and scale 19, the types of the numeric overloads
-/// that are declared for any precision and scale.
-fn numeric_any() -> PartiqlShape {
-    numeric(38, 19)
-}
-
-fn decimal_any() -> PartiqlShape {
-    decimal(38, 19)
-}
-
 /// `date_add_<field>(interval, datetime)` over `INTEGER` and `BIGINT` amounts, in the order
 /// (INTEGER, a), (INTEGER, b), (BIGINT, a), (BIGINT, b).
 fn date_add(out: &mut Vec<Arc<dyn FnOverload>>, field: &str, a: PartiqlShape, b: PartiqlShape) {
