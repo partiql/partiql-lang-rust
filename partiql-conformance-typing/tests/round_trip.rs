@@ -110,9 +110,10 @@ fn golden_plans_round_trip_through_partiql_ir() {
 struct Golden;
 
 impl Producer for Golden {
-    fn produce(&self, r: &Record, _session: &Session) -> Option<Output> {
+    fn produce(&self, r: &Record, session: &Session) -> Option<Output> {
+        let catalogs: Vec<_> = session.catalogs().iter().cloned().collect();
         let plan = match r.status.has_plan() {
-            true => Some(ir::build_plan(r).ok()?),
+            true => Some(ir::build_plan_in(r, &catalogs).ok()?),
             false => None,
         };
         Some(Output {

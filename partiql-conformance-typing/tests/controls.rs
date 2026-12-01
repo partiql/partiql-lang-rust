@@ -619,3 +619,106 @@ fn dispatch_candidates_compare_on_what_the_record_holds() {
     }
     assert!(applied > 50, "{applied}");
 }
+
+/// The planner details that a shared full-plan check would leave out are still checked here,
+/// wherever the record holds them.
+#[test]
+fn rejects_an_operator_without_its_internal_prefix() {
+    control("strip the operator name prefix", |raw| {
+        edit_node(raw, &mut |n| {
+            if n["k"] != "RoutineRef" {
+                return false;
+            }
+            let Some(name) = n["a"]["name"].as_str() else {
+                return false;
+            };
+            let Some(bare) = name.strip_prefix('\u{fdef}') else {
+                return false;
+            };
+            let bare = bare.to_string();
+            n["a"]["name"] = json!(bare);
+            if let Some(p) = n["a"].get_mut("path").and_then(J::as_array_mut) {
+                if let Some(last) = p.last_mut() {
+                    *last = json!(bare);
+                }
+            }
+            true
+        })
+    });
+}
+
+#[test]
+fn rejects_a_star_projection_without_its_struct_check() {
+    // `SELECT *` plans each spread argument as CASE WHEN is_struct(v) THEN v ELSE {'_1': v}
+    // END; a plan that spreads `v` directly differs.
+    control("replace the CASE of a spread by its value", |raw| {
+        edit_node(raw, &mut |n| {
+            if n["k"] != "RexSpread" {
+                return false;
+            }
+            let Some(c) = n["c"].as_array_mut() else {
+                return false;
+            };
+            let Some(arg) = c.iter_mut().find(|c| c[1]["k"] == "RexCase") else {
+                return false;
+            };
+            let branch = arg[1]["c"]
+                .as_array()
+                .and_then(|b| b.iter().find(|x| x[0] == "branches[0]"))
+                .map(|b| b[1].clone());
+            let Some(result) = branch.and_then(|b| {
+                b["c"]
+                    .as_array()
+                    .and_then(|r| r.iter().find(|x| x[0] == "result"))
+                    .map(|x| x[1].clone())
+            }) else {
+                return false;
+            };
+            arg[1] = result;
+            true
+        })
+    });
+}
+
+/// A produced table in another catalog than the one that holds it is rejected by the
+/// runner's catalog check (the reference records no catalog, so the plan comparison cannot).
+#[test]
+fn rejects_a_table_in_the_wrong_catalog() {
+    use partiql_conformance_typing::{catalog, runner};
+    let g = golden();
+    let cats = runner::shared_catalogs(catalog::load().expect("catalogs"));
+    let mut applied = 0;
+    for r in planned(&g) {
+        let plan = ir::build_plan_in(r, &cats).expect("builds");
+        if let Err(e) = compare::table_catalogs(r, &plan, &cats) {
+            panic!(
+                "{}: the reference plan's tables fail the catalog check: {e}",
+                r.id
+            );
+        }
+        let mut wrong = r.clone();
+        wrong.catalog = "placeholder_catalog".to_string();
+        let mut moved = false;
+        let plan = match ir::build_plan(&wrong) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let tree = partiql_ir::tree(&plan);
+        fn has_table(n: &partiql_ir::TreeNode<'_>) -> bool {
+            n.kind == "RexTable" || n.children.iter().any(|(_, c)| has_table(c))
+        }
+        if has_table(&tree) {
+            moved = true;
+        }
+        if !moved {
+            continue;
+        }
+        applied += 1;
+        assert!(
+            compare::table_catalogs(r, &plan, &cats).is_err(),
+            "{}: a table in a catalog that does not hold it was accepted",
+            r.id
+        );
+    }
+    assert!(applied > 100, "{applied}");
+}

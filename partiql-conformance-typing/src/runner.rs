@@ -58,7 +58,10 @@ pub fn run(
         let session =
             catalog::session(r, catalogs).map_err(|e| err(format!("{}: session: {e:?}", r.id)))?;
         let outcome = match producer.produce(r, &session) {
-            Some(o) => compare::output(r, &o),
+            Some(o) => compare::output(r, &o).and_then(|()| match &o.plan {
+                Some(p) => compare::table_catalogs(r, p, catalogs),
+                None => Ok(()),
+            }),
             None => Err("not produced".to_string()),
         };
         out.insert(r.id.clone(), outcome);

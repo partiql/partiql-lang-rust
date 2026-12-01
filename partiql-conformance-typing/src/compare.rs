@@ -590,6 +590,59 @@ pub fn expectations(
     Ok(())
 }
 
+/// Checks the catalog of every table `plan` scans, which the reference does not record:
+/// the session's catalog if it has a table of that name, otherwise one of the catalogs among
+/// `catalogs` that do. A table no catalog holds is a difference. Returns the first.
+pub fn table_catalogs(
+    record: &Record,
+    plan: &Plan,
+    catalogs: &[std::sync::Arc<dyn partiql_catalog::typed::TypedCatalog>],
+) -> Result<(), String> {
+    use partiql_catalog::typed::{Name, Session};
+    fn walk<'a>(n: &TreeNode<'a>, out: &mut Vec<&'a partiql_ir::QualifiedName>) {
+        if let Some(Source::Rex(rex)) = n.source {
+            if let RexOp::Table { table, .. } = rex.op() {
+                out.push(table);
+            }
+        }
+        for (_, c) in &n.children {
+            walk(c, out);
+        }
+    }
+    let tree = partiql_ir::tree(plan);
+    let mut tables = Vec::new();
+    walk(&tree, &mut tables);
+    let session = Session::empty();
+    for t in tables {
+        let parts = t
+            .namespace()
+            .iter()
+            .cloned()
+            .chain(std::iter::once(t.name().to_string()));
+        let Some(name) = Name::of(parts) else {
+            return Err(format!("table {t:?}: empty name"));
+        };
+        let holders: Vec<&str> = catalogs
+            .iter()
+            .filter(|c| c.get_table(&session, &name).is_some())
+            .map(|c| c.name())
+            .collect();
+        let ok = if holders.contains(&record.catalog.as_str()) {
+            t.catalog() == record.catalog
+        } else {
+            holders.contains(&t.catalog())
+        };
+        if !ok {
+            return Err(format!(
+                "table {t:?}: catalog {:?}, but the table is in {holders:?} (session {:?})",
+                t.catalog(),
+                record.catalog
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Compares a producer's output with the golden record: a plan exactly when the reference
 /// has one, equal trees ([`plan_tree`]), equal problems ([`problems`]), and the case's own
 /// expectations ([`expectations`]). Returns the first difference.

@@ -528,6 +528,9 @@ struct Builder<'a> {
     /// When set, a literal `partiql_value` cannot hold becomes NULL and its
     /// reason is recorded here, so the rest of the plan is still built.
     substituted: Option<std::cell::RefCell<Vec<String>>>,
+    /// When set, a table is put in the catalog that holds it (see
+    /// [`build_plan_in`]) rather than in the session's.
+    catalogs: Option<&'a [std::sync::Arc<dyn partiql_catalog::typed::TypedCatalog>]>,
 }
 
 type Children<'n> = Vec<(&'n str, &'n J)>;
@@ -649,6 +652,26 @@ fn routine_name(n: &Node<'_>, default_catalog: &str) -> BResult<(QualifiedName, 
 }
 
 impl Builder<'_> {
+    fn table_catalog(&self, parts: &[String]) -> String {
+        let Some(catalogs) = self.catalogs else {
+            return self.catalog.to_string();
+        };
+        let session = partiql_catalog::typed::Session::empty();
+        let Some(name) = partiql_catalog::typed::Name::of(parts.iter().cloned()) else {
+            return self.catalog.to_string();
+        };
+        let holders: Vec<&str> = catalogs
+            .iter()
+            .filter(|c| c.get_table(&session, &name).is_some())
+            .map(|c| c.name())
+            .collect();
+        if holders.contains(&self.catalog) {
+            self.catalog.to_string()
+        } else {
+            holders.first().map_or(self.catalog, |c| c).to_string()
+        }
+    }
+
     fn ty(&self, n: &Node<'_>) -> BResult<PartiqlShape> {
         match n.ty {
             Some(t) => self.types.shape(t, &n.what),
@@ -886,7 +909,7 @@ impl Builder<'_> {
                 };
                 Rex::table(
                     ty()?,
-                    QualifiedName::new(self.catalog, ns.to_vec(), last.clone()),
+                    QualifiedName::new(self.table_catalog(&parts), ns.to_vec(), last.clone()),
                 )
             }
             "RexTableRef" => {
@@ -1177,12 +1200,31 @@ pub fn build_plan_substituting(record: &Record) -> Result<(Plan, Vec<String>), B
     build(record, true)
 }
 
+/// [`build_plan`], with each table in the catalog among `catalogs` that holds it: the
+/// session's catalog if it has the table, otherwise the first catalog that does (the session's
+/// when none does). The plan a correct typer produces, for checks of a table's catalog.
+pub fn build_plan_in(
+    record: &Record,
+    catalogs: &[std::sync::Arc<dyn partiql_catalog::typed::TypedCatalog>],
+) -> Result<Plan, BuildError> {
+    build_with(record, false, Some(catalogs)).map(|(p, _)| p)
+}
+
 fn build(record: &Record, substitute: bool) -> BResult<(Plan, Vec<String>)> {
+    build_with(record, substitute, None)
+}
+
+fn build_with(
+    record: &Record,
+    substitute: bool,
+    catalogs: Option<&[std::sync::Arc<dyn partiql_catalog::typed::TypedCatalog>]>,
+) -> BResult<(Plan, Vec<String>)> {
     let o = obj(&record.raw, "record")?;
     let b = Builder {
         types: Types::new(o)?,
         catalog: &record.catalog,
         substituted: substitute.then(Default::default),
+        catalogs,
     };
     let root = Node::of(get(o, "plan", "record")?, "")?;
     if root.kind != "Plan" || text(root.attr("version")?, "version")? != "V1" {
