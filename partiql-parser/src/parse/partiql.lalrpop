@@ -23,6 +23,7 @@ use crate::parse::parse_util::{
     int_literal,
     is_i64_min_magnitude,
     unescape_quoted_ident,
+    is_window_function,
     CallSite,
     Attrs,
     Synth
@@ -1439,7 +1440,53 @@ ExprPrecedence01: Synth<ast::Expr> = {
         };
         Synth::empty(call)
     },
+    // A window function
+    <lo:@L> <call:FunctionCall> <call_hi:@R> <null_treatment:NullTreatment?> "OVER" <window:WindowNameOrSpec> <hi:@R> =>? {
+        let call = match call {
+            CallSite::Call(call) => Some(call),
+            CallSite::CallAgg(_) => None,
+        }
+        .filter(|call| is_window_function(call, null_treatment.is_some()))
+        .ok_or_else(|| lpop::ParseError::User{
+            error: ParseError::SyntaxError(
+                "unsupported window function: only RANK(), DENSE_RANK(), PERCENT_RANK(), CUME_DIST(), ROW_NUMBER() and LEAD/LAG(<expr> [, <non-negative integer offset> [, <default>]]) [RESPECT NULLS | IGNORE NULLS] are supported before OVER"
+                    .to_string().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        })?;
+        let call = state.node(call, lo..call_hi);
+        Ok(Synth::empty(ast::Expr::WindowCall(
+            state.node(ast::WindowCall::new(call, null_treatment, window), lo..hi)
+        )))
+    },
     <ExprTerm>,
+}
+
+NullTreatment: ast::NullTreatment = {
+    "RESPECT_NULLS" => ast::NullTreatment::RespectNulls,
+    "IGNORE_NULLS" => ast::NullTreatment::IgnoreNulls,
+}
+
+WindowNameOrSpec: ast::WindowNameOrSpec = {
+    <name:SymbolPrimitive> => ast::WindowNameOrSpec::Name(name),
+    <lo:@L> "(" <existing_name:SymbolPrimitive?> <partition_by:WindowPartitionBy?> <order_by:OrderByClause?> ")" <hi:@R> =>? {
+        // `ORDER BY PRESERVE` orders a query's output, not a window
+        if order_by.as_ref().is_some_and(|o| o.node.sort_specs.is_empty()) {
+            return Err(lpop::ParseError::User{
+                error: ParseError::SyntaxError(
+                    "ORDER BY PRESERVE is not allowed in a window specification".to_string()
+                        .to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            });
+        }
+        Ok(ast::WindowNameOrSpec::Spec(state.node(ast::WindowSpec::new(
+            existing_name,
+            partition_by.unwrap_or_default(),
+            order_by,
+        ), lo..hi)))
+    },
+}
+
+#[inline]
+WindowPartitionBy: Vec<Box<ast::Expr>> = {
+    "PARTITION" "BY" <CommaSepPlus<ExprQuery>>,
 }
 
 ExprTerm: Synth<ast::Expr> = {
@@ -2166,6 +2213,8 @@ NonReservedKeyword: &'input str = {
     "SIMPLE",
     "TO",
     "OVERLAPS",
+    "OVER",
+    "PARTITION",
     <GraphNonReservedKeyword>
 }
 
@@ -2381,6 +2430,10 @@ extern {
         "INTERVAL" => lexer::Token::Interval,
         "TO" => lexer::Token::To(<&'input str>),
         "OVERLAPS" => lexer::Token::Overlaps(<&'input str>),
+        "OVER" => lexer::Token::Over(<&'input str>),
+        "PARTITION" => lexer::Token::Partition(<&'input str>),
+        "IGNORE_NULLS" => lexer::Token::IgnoreNulls,
+        "RESPECT_NULLS" => lexer::Token::RespectNulls,
         "TRUE" => lexer::Token::True,
         "UNION" => lexer::Token::Union,
         "UNPIVOT" => lexer::Token::Unpivot,

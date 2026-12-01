@@ -242,6 +242,35 @@ pub(crate) fn expr_to_lit<'a>(expr: ast::Expr) -> LitFlattenResult<'a, ast::AstN
     }
 }
 
+/// Whether `call` is one of the window functions (any case):
+/// `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`, `CUME_DIST()` or `ROW_NUMBER()`, or `LEAD` or
+/// `LAG` of an expression with an optional non-negative integer-literal offset and an optional
+/// default.
+/// Only `LEAD` and `LAG` take a null treatment (`with_null_treatment`).
+pub(crate) fn is_window_function(call: &ast::Call, with_null_treatment: bool) -> bool {
+    // a quoted name such as `"LAG"` is a user function, not a window function
+    if call.func_name.case != ast::CaseSensitivity::CaseInsensitive {
+        return false;
+    }
+    let positional = call
+        .args
+        .iter()
+        .all(|a| matches!(a.node, ast::CallArg::Positional(_)));
+    match call.func_name.value.to_ascii_uppercase().as_str() {
+        "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" | "ROW_NUMBER" => {
+            call.args.is_empty() && !with_null_treatment
+        }
+        "LEAD" | "LAG" => {
+            let offset_ok = call.args.get(1).is_none_or(|a| {
+                matches!(&a.node, ast::CallArg::Positional(e)
+                    if matches!(e.as_ref(), Expr::Lit(l) if matches!(l.node, Lit::Int64Lit(n) if n >= 0)))
+            });
+            positional && (1..=3).contains(&call.args.len()) && offset_ok
+        }
+        _ => false,
+    }
+}
+
 /// The interval field named `name` (case-insensitive), e.g. `DAY`.
 pub(crate) fn datetime_field(name: &str) -> Option<ast::DatetimeField> {
     use ast::DatetimeField as F;

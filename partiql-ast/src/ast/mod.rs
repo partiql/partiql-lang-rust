@@ -424,6 +424,8 @@ pub enum Expr {
     Path(AstNode<Path>),
     Call(AstNode<Call>),
     CallAgg(AstNode<CallAgg>),
+    /// A window function, `<call> [RESPECT | IGNORE NULLS] OVER <window>`
+    WindowCall(AstNode<WindowCall>),
     /// <expr> MATCH <graph_pattern>
     GraphMatch(Box<AstNode<GraphMatch>>),
 
@@ -453,6 +455,7 @@ impl IdAnnotated<NodeId> for Expr {
             Expr::Path(p) => p.id(),
             Expr::Call(c) => c.id(),
             Expr::CallAgg(c) => c.id(),
+            Expr::WindowCall(w) => w.id(),
             Expr::GraphMatch(g) => g.id(),
             Expr::Query(q) => q.id(),
             Expr::Error => unreachable!(),
@@ -717,6 +720,88 @@ pub struct Call {
     #[visit(skip)]
     pub func_name: SymbolPrimitive,
     pub args: Vec<AstNode<CallArg>>,
+}
+
+/// A window function call, `<call> [RESPECT | IGNORE NULLS] OVER <window>`, e.g.
+/// `LAG(a, 1) IGNORE NULLS OVER (PARTITION BY b ORDER BY c)`. `call` is
+/// one of `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`, `CUME_DIST()`, `ROW_NUMBER()`, or
+/// `LEAD`/`LAG(<expr> [, <offset> [, <default>]])`; only `LEAD` and `LAG` take a null treatment.
+///
+/// `call` names the window function; it is not a scalar function call, though a visitor's
+/// `enter_call` sees it as one (inside `enter_window_call`). A pass that resolves function names
+/// should handle `WindowCall` before descending into it.
+///
+/// `#[non_exhaustive]`, so that fields can be added; build one with [`WindowCall::new`].
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct WindowCall {
+    pub call: AstNode<Call>,
+    #[visit(skip)]
+    pub null_treatment: Option<NullTreatment>,
+    pub window: WindowNameOrSpec,
+}
+
+impl WindowCall {
+    pub fn new(
+        call: AstNode<Call>,
+        null_treatment: Option<NullTreatment>,
+        window: WindowNameOrSpec,
+    ) -> Self {
+        Self {
+            call,
+            null_treatment,
+            window,
+        }
+    }
+}
+
+/// `RESPECT NULLS` or `IGNORE NULLS` of a `LEAD` or `LAG` window function
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum NullTreatment {
+    RespectNulls,
+    IgnoreNulls,
+}
+
+/// The window of a window function: a window name (`OVER w`) or an in-line specification
+/// (`OVER (...)`)
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum WindowNameOrSpec {
+    #[visit(skip)]
+    Name(SymbolPrimitive),
+    Spec(AstNode<WindowSpec>),
+}
+
+/// A window specification, `( [<existing window name>] [PARTITION BY <expr>, ...] [ORDER BY ...] )`
+///
+/// `#[non_exhaustive]`, so that fields (e.g. a window frame) can be added; build one with
+/// [`WindowSpec::new`].
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct WindowSpec {
+    #[visit(skip)]
+    pub existing_name: Option<SymbolPrimitive>,
+    pub partition_by: Vec<Box<Expr>>,
+    pub order_by: Option<Box<AstNode<OrderByExpr>>>,
+}
+
+impl WindowSpec {
+    pub fn new(
+        existing_name: Option<SymbolPrimitive>,
+        partition_by: Vec<Box<Expr>>,
+        order_by: Option<Box<AstNode<OrderByExpr>>>,
+    ) -> Self {
+        Self {
+            existing_name,
+            partition_by,
+            order_by,
+        }
+    }
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]

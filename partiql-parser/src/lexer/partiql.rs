@@ -470,6 +470,16 @@ pub enum Token<'input> {
     Simple(&'input str),
     #[regex("(?i:Then)")]
     Then,
+    // `OVER` and `PARTITION` are non-reserved: they may still name variables
+    #[regex("(?i:Over)", |lex| lex.slice())]
+    Over(&'input str),
+    #[regex("(?i:Partition)", |lex| lex.slice())]
+    Partition(&'input str),
+    // `IGNORE NULLS` and `RESPECT NULLS`, a window function's null treatment. `IGNORE` and
+    // `RESPECT` lex as identifiers; [`crate::lexer::NullTreatmentLexer`] joins one with a
+    // following `NULLS` into these tokens.
+    IgnoreNulls,
+    RespectNulls,
     // `INTERVAL` is reserved: `INTERVAL -'1' DAY` must not read as a
     // subtraction from a variable named `interval`
     #[regex("(?i:Interval)")]
@@ -590,13 +600,18 @@ impl Token<'_> {
     pub fn is_var_non_reserved(&self) -> bool {
         matches!(
             self,
-            Token::Any(_) | Token::Simple(_) | Token::To(_) | Token::Overlaps(_)
+            Token::Any(_)
+                | Token::Simple(_)
+                | Token::To(_)
+                | Token::Overlaps(_)
+                | Token::Over(_)
+                | Token::Partition(_)
         ) || self.is_graph_non_reserved()
     }
 
     #[inline]
     pub fn is_fn_non_reserved(&self) -> bool {
-        // `TO` and `OVERLAPS` are left out: they name no special form
+        // `TO`, `OVERLAPS`, `OVER` and `PARTITION` are left out: they name no special form
         matches!(self, Token::Any(_) | Token::Simple(_)) || self.is_graph_non_reserved()
     }
 
@@ -699,7 +714,6 @@ impl Token<'_> {
                 | Token::Natural
                 | Token::Not
                 | Token::Null
-                | Token::Nulls
                 | Token::Offset
                 | Token::On
                 | Token::Or
@@ -807,6 +821,8 @@ impl fmt::Display for Token<'_> {
             Token::String(txt) => write!(f, "<{txt}:STRING>"),
             Token::EmbeddedDocQuote => write!(f, "<DOC>"),
             Token::EmbeddedDoc(txt) => write!(f, "<```{txt}```:DOC>"),
+            Token::IgnoreNulls => write!(f, "IGNORE NULLS"),
+            Token::RespectNulls => write!(f, "RESPECT NULLS"),
             Token::EmptyEmbeddedDocQuote => write!(f, "<``:DOC>"),
             // keywords
             _ => {
