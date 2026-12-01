@@ -25,21 +25,36 @@ fn ratchet_holds_when_the_list_is_exact() {
 fn ratchet_fails_on_a_listed_case_that_fails() {
     let known = set(&["a/1", "a/2"]);
     let e = ratchet(&listed(&["a/1", "a/2"]), &known, &known, &set(&["a/1"])).unwrap_err();
-    assert_eq!(e, ["a/2: listed as passing, but fails"]);
+    assert_eq!(
+        e,
+        [(
+            "a/2".to_string(),
+            "listed as passing, but fails".to_string()
+        )]
+    );
 }
 
 #[test]
 fn ratchet_fails_on_a_passing_case_that_is_not_listed() {
     let known = set(&["a/1", "a/2"]);
     let e = ratchet(&listed(&["a/1"]), &known, &known, &set(&["a/1", "a/2"])).unwrap_err();
-    assert_eq!(e, ["a/2: passes, but is not listed; add it"]);
+    assert_eq!(
+        e,
+        [(
+            "a/2".to_string(),
+            "passes, but is not listed; add it".to_string()
+        )]
+    );
 }
 
 #[test]
 fn ratchet_fails_on_an_unknown_id() {
     let known = set(&["a/1"]);
     let e = ratchet(&listed(&["a/9"]), &known, &known, &set(&[])).unwrap_err();
-    assert_eq!(e, ["a/9: listed, but no such case"]);
+    assert_eq!(
+        e,
+        [("a/9".to_string(), "listed, but no such case".to_string())]
+    );
 }
 
 #[test]
@@ -63,6 +78,12 @@ fn parse_rejects_a_duplicate_and_reads_reasons() {
     assert_eq!(m["a/1"], "why it is listed");
     assert_eq!(m["a/2"], "");
     assert!(parse("a b\n").is_err());
+    // An empty reason, and an id that holds `:` (as the round-trip ledger's do).
+    let m = parse("a/1: \na/2:\ntyper:a/3: why\ntyper:a/4\n").expect("parses");
+    let ids: Vec<&str> = m.keys().map(String::as_str).collect();
+    assert_eq!(ids, ["a/1", "a/2", "typer:a/3", "typer:a/4"]);
+    assert_eq!(m["typer:a/3"], "why");
+    assert_eq!(m["a/1"], "");
 }
 
 #[test]

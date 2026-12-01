@@ -1,0 +1,3 @@
+# The data is checked byte for byte against MANIFEST.json (size and SHA-256): never convert
+# line endings.
+data/** -text

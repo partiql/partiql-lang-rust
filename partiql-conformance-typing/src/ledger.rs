@@ -29,9 +29,10 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, String>, Error> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        // `<id>: <reason>`, `<id>:` (an empty reason) or `<id>`; an id may itself hold `:`.
         let (id, reason) = match line.split_once(": ") {
             Some((id, r)) => (id.trim(), r.trim()),
-            None => (line, ""),
+            None => (line.strip_suffix(':').unwrap_or(line).trim(), ""),
         };
         if id.is_empty() || id.contains(char::is_whitespace) {
             return Err(err(format!("ledger line {}: bad id {id:?}", n + 1)));
@@ -52,24 +53,25 @@ pub fn read(path: &Path) -> Result<BTreeMap<String, String>, Error> {
 
 /// Checks `listed` (a pass list) against the run: every listed id is one of `known`, and the
 /// listed ids among `run` are exactly the ones in `passing`. `run` is the ids that were run
-/// (all of `known`, or those a case filter selected). Returns every difference.
+/// (all of `known`, or those a case filter selected). Returns every difference, as the case
+/// id and what is wrong.
 pub fn ratchet(
     listed: &BTreeMap<String, String>,
     known: &BTreeSet<String>,
     run: &BTreeSet<String>,
     passing: &BTreeSet<String>,
-) -> Result<(), Vec<String>> {
+) -> Result<(), Vec<(String, String)>> {
     let mut problems = Vec::new();
     for id in listed.keys() {
         if !known.contains(id) {
-            problems.push(format!("{id}: listed, but no such case"));
+            problems.push((id.clone(), "listed, but no such case".to_string()));
         } else if run.contains(id) && !passing.contains(id) {
-            problems.push(format!("{id}: listed as passing, but fails"));
+            problems.push((id.clone(), "listed as passing, but fails".to_string()));
         }
     }
     for id in passing {
         if !listed.contains_key(id) {
-            problems.push(format!("{id}: passes, but is not listed; add it"));
+            problems.push((id.clone(), "passes, but is not listed; add it".to_string()));
         }
     }
     if problems.is_empty() {

@@ -59,6 +59,35 @@ const NAME_ATTRS: [(&str, &str); 7] = [
     ("RelWindow", "name"),
 ];
 
+/// The parts of `partiql_ir`'s spelling of a qualified name (each part a Rust string literal,
+/// joined by `.`), each still quoted and escaped; `None` when the text is not such a spelling.
+fn split_qualified(text: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    loop {
+        if b.get(i) != Some(&b'"') {
+            return None;
+        }
+        let start = i;
+        i += 1;
+        loop {
+            match b.get(i)? {
+                b'\\' => i += 2,
+                b'"' => break,
+                _ => i += 1,
+            }
+        }
+        i += 1;
+        out.push(text.get(start..i)?.to_string());
+        match b.get(i) {
+            None => return Some(out),
+            Some(b'.') => i += 1,
+            Some(_) => return None,
+        }
+    }
+}
+
 fn attr_text(v: &J) -> Option<String> {
     match v {
         J::Bool(b) => Some(b.to_string()),
@@ -66,15 +95,6 @@ fn attr_text(v: &J) -> Option<String> {
         J::String(s) => Some(s.clone()),
         _ => None,
     }
-}
-
-/// `partiql_ir`'s spelling of a qualified name: each part as a Rust string literal, joined by `.`.
-fn qualified(parts: &[&str]) -> String {
-    parts
-        .iter()
-        .map(|p| format!("{p:?}"))
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 /// Checks every entry of the record's `types` against [`canonical_shape`] of
@@ -259,22 +279,40 @@ impl Cx<'_> {
             }
         }
         if n.kind == "RoutineRef" {
-            let name = n
-                .opt_attr("name")
-                .and_then(J::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let mut p = parts(n.opt_attr("path"));
-            if p.is_empty() {
-                p.push(name);
-            }
-            let cat = n.opt_attr("catalog").and_then(J::as_str).unwrap_or("");
-            let mut all = vec![cat];
-            all.extend(p.iter().map(String::as_str));
-            if Some(qualified(&all)) != theirs_text("name") {
+            // A dispatch candidate in the records has only a name: no catalog, path or return
+            // type. What the record does not say is not compared.
+            let name = n.opt_attr("name").and_then(J::as_str).unwrap_or_default();
+            let got = theirs_text("name").as_deref().and_then(split_qualified);
+            let Some(got) = got else {
+                return Err(format!("{at}: routine name {:?}", theirs_text("name")));
+            };
+            let quoted = |s: &str| format!("{s:?}");
+            let ok = match (
+                n.opt_attr("catalog").and_then(J::as_str),
+                n.opt_attr("path"),
+            ) {
+                (Some(cat), Some(_)) => {
+                    let mut all = vec![quoted(cat)];
+                    all.extend(parts(n.opt_attr("path")).iter().map(|p| quoted(p)));
+                    got == all
+                }
+                (Some(cat), None) => {
+                    got.first() == Some(&quoted(cat)) && got.last() == Some(&quoted(name))
+                }
+                (None, Some(_)) => {
+                    let want: Vec<String> = parts(n.opt_attr("path"))
+                        .iter()
+                        .map(|p| quoted(p))
+                        .collect();
+                    got.len() == want.len() + 1 && got[1..] == want[..]
+                }
+                (None, None) => got.len() >= 2 && got.last() == Some(&quoted(name)),
+            };
+            if !ok {
                 return Err(format!(
-                    "{at}: routine {all:?} vs {:?}",
-                    theirs_text("name")
+                    "{at}: routine {name:?} (catalog {:?}, path {:?}) vs {got:?}",
+                    n.opt_attr("catalog"),
+                    n.opt_attr("path")
                 ));
             }
         }
@@ -290,8 +328,8 @@ impl Cx<'_> {
                     };
                     let want = match ours {
                         Some(t) => self.ty(t)?,
-                        // A dispatch candidate carries no return type; the deserializer uses DYNAMIC.
-                        None if k == "returns" => json_obj([("code", J::from("DYNAMIC"))]),
+                        // A dispatch candidate carries no return type: not compared.
+                        None if k == "returns" && n.kind == "RoutineRef" => continue,
                         None => return Err(format!("{at}: record has no {k}")),
                     };
                     let got = canonical_shape(shape);
@@ -537,15 +575,14 @@ pub fn expectations(
             None => return Err(format!("root type {want} vs no plan")),
         }
     }
-    let (listed, warnings_only) = match &e.problems {
-        Some(ExpectedProblems::Contains(l)) => (l, false),
-        Some(ExpectedProblems::WarningsContain(l)) => (l, true),
+    // A warnings assertion lists only WARNING problems (checked on load), so matching on
+    // (code, severity, location) finds them among the warnings.
+    let listed = match &e.problems {
+        Some(ExpectedProblems::Contains(l) | ExpectedProblems::WarningsContain(l)) => l,
         Some(ExpectedProblems::Custom) | None => return Ok(()),
     };
     for p in listed {
-        let found = problems
-            .iter()
-            .any(|q| key(q) == key(p) && (!warnings_only || q.severity == "WARNING"));
+        let found = problems.iter().any(|q| key(q) == key(p));
         if !found {
             return Err(format!("expected problem {:?} not reported", key(p)));
         }
@@ -572,4 +609,45 @@ pub fn output(record: &Record, out: &Output) -> Result<(), String> {
     }
     problems(&record.problems, &out.problems)?;
     expectations(record, out.plan.as_ref().and_then(root_type), &out.problems)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_literal_json;
+    use partiql_value::{DateTime, List, Tuple, Value};
+    use serde_json::json;
+    use std::num::NonZeroU8;
+
+    /// The literal re-check stands on its own: a value that differs from the record in one
+    /// component fails it, whatever the literal mapping produced.
+    #[test]
+    fn literal_recheck_catches_a_wrong_component() {
+        let date = json!({"t": 0, "v": "2024-02-29"});
+        let good = Value::from(DateTime::from_ymd(2024, NonZeroU8::new(2).unwrap(), 29));
+        let bad = Value::from(DateTime::from_ymd(2024, NonZeroU8::new(2).unwrap(), 28));
+        assert!(check_literal_json(&date, &good, "t").is_ok());
+        assert!(check_literal_json(&date, &bad, "t").is_err());
+
+        let time = json!({"t": 0, "v": "01:02:03.5"});
+        let good = Value::from(DateTime::from_hms_nano(1, 2, 3, 500_000_000));
+        let bad = Value::from(DateTime::from_hms_nano(1, 2, 4, 500_000_000));
+        assert!(check_literal_json(&time, &good, "t").is_ok());
+        assert!(check_literal_json(&time, &bad, "t").is_err());
+
+        let row = json!({"t": 0, "v": [["a", {"t": 1, "v": "1"}], ["b", {"t": 1, "v": "2"}]]});
+        let mut ab = Tuple::new();
+        ab.insert("a", Value::from(1));
+        ab.insert("b", Value::from(2));
+        let mut ba = Tuple::new();
+        ba.insert("b", Value::from(2));
+        ba.insert("a", Value::from(1));
+        assert!(check_literal_json(&row, &Value::from(ab), "t").is_ok());
+        assert!(check_literal_json(&row, &Value::from(ba), "t").is_err());
+
+        let list = json!({"t": 0, "v": [{"t": 1, "v": "1"}, {"t": 1, "v": "2"}]});
+        let good = Value::from(List::from(vec![Value::from(1), Value::from(2)]));
+        let swapped = Value::from(List::from(vec![Value::from(2), Value::from(1)]));
+        assert!(check_literal_json(&list, &good, "t").is_ok());
+        assert!(check_literal_json(&list, &swapped, "t").is_err());
+    }
 }

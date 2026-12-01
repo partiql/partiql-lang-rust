@@ -524,3 +524,98 @@ fn a_substituted_literal_passes_only_the_round_trip() {
     }
     assert!(applied > 0);
 }
+
+#[test]
+fn rejects_a_flipped_relation_order() {
+    control("flip a relation's ordered flag", |raw| {
+        let mut used = BTreeSet::new();
+        first_node(&mut raw["plan"].clone(), &mut |n| {
+            let kind = n["k"].as_str().unwrap_or_default();
+            if kind.starts_with("Rel") && !kind.contains('.') {
+                if let Some(t) = n.get("t").and_then(J::as_u64) {
+                    used.insert(t as usize);
+                }
+            }
+            false
+        });
+        let Some(&i) = used.iter().next() else {
+            return false;
+        };
+        let o = raw["rel_types"][i]["ordered"].as_bool().expect("ordered");
+        raw["rel_types"][i]["ordered"] = json!(!o);
+        true
+    });
+}
+
+/// What a dispatch candidate's record leaves out (catalog, path, return type) is not
+/// compared: a typer that fills them in still matches. Its name and parameters still are.
+#[test]
+fn dispatch_candidates_compare_on_what_the_record_holds() {
+    let g = golden();
+    let mut applied = 0;
+    for r in planned(&g) {
+        let mut raw = r.raw.clone();
+        let mut changed = false;
+        first_node(&mut raw["plan"], &mut |n| {
+            if n["k"] == "RexDispatch" {
+                for c in n["c"].as_array_mut().into_iter().flatten() {
+                    if !c[0].as_str().is_some_and(|r| r.starts_with("functions[")) {
+                        continue;
+                    }
+                    let f = &mut c[1];
+                    let a = f.get_mut("a").and_then(J::as_object_mut);
+                    if let Some(a) = a.filter(|a| !a.contains_key("catalog")) {
+                        let name = a["name"].clone();
+                        a.insert("catalog".into(), json!("placeholder_catalog"));
+                        a.insert("path".into(), json!(["placeholder_ns", name]));
+                        // Return type: the record's first type, whatever it is.
+                        a.insert("returns".into(), json!(0));
+                        changed = true;
+                    }
+                }
+            }
+            false
+        });
+        if !changed || raw["types"].as_array().is_none_or(Vec::is_empty) {
+            continue;
+        }
+        let filled = Record { raw, ..r.clone() };
+        let plan = ir::build_plan(&filled).expect("builds");
+        applied += 1;
+        let tree = partiql_ir::tree(&plan);
+        assert!(
+            compare::plan_tree(r, &tree).is_ok(),
+            "{}: {:?}",
+            r.id,
+            compare::plan_tree(r, &tree)
+        );
+        // The candidate's name is still compared.
+        let mut renamed = filled.raw.clone();
+        first_node(&mut renamed["plan"], &mut |n| {
+            if n["k"] != "RexDispatch" {
+                return false;
+            }
+            let c = n["c"]
+                .as_array_mut()
+                .expect("children")
+                .iter_mut()
+                .find(|c| c[0] == "functions[0]")
+                .expect("a candidate");
+            let c = &mut c[1];
+            c["a"]["name"] = json!("placeholder_routine");
+            c["a"]["path"] = json!(["placeholder_ns", "placeholder_routine"]);
+            true
+        });
+        let renamed = Record {
+            raw: renamed,
+            ..r.clone()
+        };
+        let plan = ir::build_plan(&renamed).expect("builds");
+        assert!(
+            compare::plan_tree(r, &partiql_ir::tree(&plan)).is_err(),
+            "{}",
+            r.id
+        );
+    }
+    assert!(applied > 50, "{applied}");
+}

@@ -585,13 +585,6 @@ impl<'n> Node<'n> {
         }
     }
 
-    fn opt(&self, role: &str) -> Option<&'n J> {
-        self.children
-            .iter()
-            .find(|(r, _)| *r == role)
-            .map(|(_, n)| *n)
-    }
-
     /// `role[0]`, `role[1]`, .. in order; a gap or a repeat is malformed.
     fn many(&self, role: &str) -> BResult<Vec<&'n J>> {
         let mut out = Vec::new();
@@ -608,6 +601,15 @@ impl<'n> Node<'n> {
             }
         }
         Ok(out)
+    }
+
+    /// The child with `role`, if any; a repeated role is malformed.
+    fn opt_one(&self, role: &str) -> BResult<Option<&'n J>> {
+        let mut it = self.children.iter().filter(|(r, _)| *r == role);
+        match (it.next(), it.next()) {
+            (first, None) => Ok(first.map(|(_, n)| *n)),
+            _ => bad(format!("{}: {role} repeated", self.what)),
+        }
     }
 
     /// Every child role is one of `allowed` (a list role as `name[]`).
@@ -743,8 +745,8 @@ impl Builder<'_> {
                             .map(|(c, r)| CaseBranch::new(c, r))
                     })
                     .collect::<BResult<_>>()?;
-                let m = n.opt("match").map(|m| self.rex(m, w)).transpose()?;
-                let d = n.opt("default").map(|d| self.rex(d, w)).transpose()?;
+                let m = n.opt_one("match")?.map(|m| self.rex(m, w)).transpose()?;
+                let d = n.opt_one("default")?.map(|d| self.rex(d, w)).transpose()?;
                 Rex::case(ty()?, m, branches, d)
             }
             "RexCast" => {

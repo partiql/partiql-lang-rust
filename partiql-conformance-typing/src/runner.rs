@@ -84,10 +84,9 @@ pub fn check_suite(suite: Suite, producer: &dyn Producer) -> Result<(usize, usiz
         .collect();
     ledger::ratchet(&listed, &known, &run, &passing).map_err(|p| {
         let mut msg = format!("{} ledger:\n", suite.name());
-        for line in p {
-            msg.push_str("  ");
-            msg.push_str(&line);
-            if let Some(Err(why)) = line.split(':').next().and_then(|id| outcomes.get(id)) {
+        for (id, what) in p {
+            msg.push_str(&format!("  {id}: {what}"));
+            if let Some(Err(why)) = outcomes.get(&id) {
                 msg.push_str(" (");
                 msg.push_str(why);
                 msg.push(')');

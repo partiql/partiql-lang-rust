@@ -277,7 +277,15 @@ fn expected(v: &J, what: &str, n_types: usize) -> Result<Expected, Error> {
             let fld = as_str(field(p, "field", what)?, what)?;
             Some(match (fld, as_str(field(p, "assert", what)?, what)?) {
                 ("problemHandler", "contains") => ExpectedProblems::Contains(listed),
-                ("warnings", "contains") => ExpectedProblems::WarningsContain(listed),
+                ("warnings", "contains") => {
+                    if let Some(p) = listed.iter().find(|p| p.severity != "WARNING") {
+                        return Err(err(format!(
+                            "{what}: warnings assertion lists a {} problem",
+                            p.severity
+                        )));
+                    }
+                    ExpectedProblems::WarningsContain(listed)
+                }
                 ("problemHandler", "custom") if listed.is_empty() => ExpectedProblems::Custom,
                 (f, a) => return Err(err(format!("{what}: problem assertion {f}/{a}"))),
             })
