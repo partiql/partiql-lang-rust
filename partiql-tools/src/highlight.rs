@@ -110,15 +110,17 @@ fn category(tok: &Token<'_>) -> Category {
         All | Asc | And | As | At | Between | By | Case | Columns | Create | Cross | Cycle
         | Date | Desc | Distinct | Element | Else | End | Escape | Except | Exclude | Export
         | First | For | Full | From | Group | Groups | Having | In | Inner | Insert | Into | Is
-        | Intersect | Join | Keep | Last | Lateral | Left | Like | Limit | Match | Natural | No
-        | Not | Nulls | Offset | On | One | Or | Order | Outer | Path | Partial | Per | Pivot
-        | Preserve | Recursive | Repeatable | Right | Row | Select | Search | Table | Time
-        | Timestamp | Then | Union | Unpivot | Using | Value | Values | When | Where | With
-        | Without | Zone | AllDifferent | BindingCount | ElementId | ElementNumber | Graph
-        | GraphTable | MatchNum | PathLength | PathName | PropertyExists | Same | IgnoreNulls
-        | RespectNulls => Category::Keyword,
+        | Intersect | Interval | Join | Keep | Last | Lateral | Left | Like | Limit | Match
+        | Natural | No | Not | Nulls | Offset | On | One | Or | Order | Outer | Path | Partial
+        | Per | Pivot | Preserve | Recursive | Repeatable | Right | Row | Select | Search
+        | Table | Time | Timestamp | Then | Union | Unpivot | Using | Value | Values | When
+        | Where | With | Without | Zone | AllDifferent | BindingCount | ElementId
+        | ElementNumber | Graph | GraphTable | MatchNum | PathLength | PathName
+        | PropertyExists | Same | IgnoreNulls | RespectNulls => Category::Keyword,
         Any(_)
         | Simple(_)
+        | To(_)
+        | Overlaps(_)
         | Over(_)
         | Partition(_)
         | Acyclic(_)
@@ -468,6 +470,39 @@ mod tests {
                 ("label", NonReservedKeyword),
             ]
         );
+    }
+
+    // INTERVAL is reserved; TO and OVERLAPS are non-reserved keywords.
+    #[test]
+    fn interval_and_overlaps_keywords() {
+        use Category::*;
+        assert_eq!(
+            kinds("INTERVAL '1' DAY TO HOUR overlaps"),
+            vec![
+                ("INTERVAL", Keyword),
+                ("'1'", String),
+                ("DAY", Identifier),
+                ("TO", NonReservedKeyword),
+                ("HOUR", Identifier),
+                ("overlaps", NonReservedKeyword),
+            ]
+        );
+    }
+
+    // OVER and PARTITION are non-reserved keywords. The highlighter sees the raw tokens, so
+    // `IGNORE` is an identifier and `NULLS` a keyword (only the parser joins them).
+    #[test]
+    fn window_keywords() {
+        use Category::*;
+        let k = kinds("LAG(x) IGNORE NULLS OVER (PARTITION BY y)");
+        for (text, category) in [
+            ("IGNORE", Identifier),
+            ("NULLS", Keyword),
+            ("OVER", NonReservedKeyword),
+            ("PARTITION", NonReservedKeyword),
+        ] {
+            assert!(k.contains(&(text, category)), "{text}: {k:?}");
+        }
     }
 
     #[test]

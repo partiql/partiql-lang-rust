@@ -413,6 +413,8 @@ pub enum Expr {
     Like(AstNode<Like>),
     Between(AstNode<Between>),
     In(AstNode<In>),
+    /// `<period> OVERLAPS <period>`
+    Overlaps(AstNode<Overlaps>),
     Case(AstNode<Case>),
     /// Constructors
     Struct(AstNode<Struct>),
@@ -445,6 +447,7 @@ impl IdAnnotated<NodeId> for Expr {
             Expr::Like(l) => l.id(),
             Expr::Between(l) => l.id(),
             Expr::In(l) => l.id(),
+            Expr::Overlaps(o) => o.id(),
             Expr::Case(c) => c.id(),
             Expr::Struct(s) => s.id(),
             Expr::Bag(b) => b.id(),
@@ -510,7 +513,9 @@ pub enum Lit {
     BagLit(AstNode<BagLit>),
     #[visit(skip)]
     ListLit(AstNode<ListLit>),
-    /// E.g. `TIME WITH TIME ZONE` in `SELECT TIME WITH TIME ZONE '12:00' FROM ...`
+    /// E.g. `TIME WITH TIME ZONE` in `SELECT TIME WITH TIME ZONE '12:00' FROM ...`;
+    /// an interval literal such as `INTERVAL '1-2' YEAR TO MONTH` is a `TypedLit` of
+    /// [`Type::IntervalType`]
     #[visit(skip)]
     TypedLit(String, Type),
 }
@@ -629,6 +634,17 @@ pub struct Between {
     pub value: Box<Expr>,
     pub from: Box<Expr>,
     pub to: Box<Expr>,
+}
+
+/// The `OVERLAPS` predicate, `<lhs> OVERLAPS <rhs>`, e.g. `(d1, d2) OVERLAPS (d3, d4)`. Each
+/// side is a period, written as any expression (a pair, a list or a bag); it is a predicate of
+/// its own, like `Between`, so that lowering can treat its operands as periods rather than as
+/// scalar values.
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Overlaps {
+    pub lhs: Box<Expr>,
+    pub rhs: Box<Expr>,
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]
@@ -1046,8 +1062,51 @@ pub enum Type {
     ListType,
     BagType,
     AnyType,
+    /// `INTERVAL <qualifier>`, e.g. `INTERVAL DAY TO SECOND(3)`
+    IntervalType(IntervalQualifier),
 
     CustomType(CustomType),
+}
+
+/// The `<interval qualifier>` of an interval type or literal (SQL:2023 10.1),
+/// e.g. `DAY(2)`, `SECOND(2, 3)` or `HOUR TO SECOND(3)`. A single field's
+/// `fractional_precision` is only set together with its `precision`, and a range's
+/// `end_fractional_precision` only when its `end` is `SECOND`. The parser accepts a leading
+/// precision of 1 to 9 and a fractional seconds precision of 0 to 9, and builds no other
+/// qualifier. Built by hand, a `fractional_precision` without a `precision` pretty-prints with
+/// SQL's default leading precision, 2 (`SECOND(2, 3)`), and a fractional precision on a field
+/// other than `SECOND` is printed as given, as text that does not parse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum IntervalQualifier {
+    /// A single field: `<field> [(<precision>)]`, or `SECOND [(<precision> [, <fractional precision>])]`
+    Single {
+        field: DatetimeField,
+        precision: Option<u32>,
+        fractional_precision: Option<u32>,
+    },
+    /// `<start field> [(<precision>)] TO <end field>`, where an end field of `SECOND` may have
+    /// a fractional precision: `SECOND [(<fractional precision>)]`
+    Range {
+        start: DatetimeField,
+        start_precision: Option<u32>,
+        end: DatetimeField,
+        end_fractional_precision: Option<u32>,
+    },
+}
+
+/// A datetime field of an interval qualifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum DatetimeField {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
 }
 
 #[derive(Clone, Debug, PartialEq)]

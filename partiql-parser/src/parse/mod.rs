@@ -213,8 +213,220 @@ mod tests {
         }
     }
 
+    /// The Debug text of the statement parsed from `q`, without its node ids, so that two
+    /// parses can be compared.
+    fn shape(q: &str) -> String {
+        let debug = format!("{:?}", parse!(q));
+        let mut out = String::with_capacity(debug.len());
+        let mut rest = debug.as_str();
+        while let Some(i) = rest.find("NodeId(") {
+            out.push_str(&rest[..i + "NodeId(".len()]);
+            rest = rest[i + "NodeId(".len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Asserts that `q` pretty-prints to text that parses back to the same tree.
+    fn assert_round_trip(q: &str) {
+        use partiql_common::pretty::ToPretty;
+        let printed = parse!(q).to_pretty_string(80).unwrap();
+        assert_eq!(shape(&printed), shape(q), "{q} -> {printed}");
+    }
+
+    /// Parses `q`, a bare literal, and returns that literal.
+    fn parse_lit(q: &str) -> ast::Lit {
+        match parse_expr(q) {
+            ast::Expr::Lit(l) => l.node,
+            other => panic!("{q}: not a literal: {other:?}"),
+        }
+    }
     mod literals {
         use super::*;
+
+        // An integer literal that does not fit in `i64` is an exact decimal; one beyond the
+        // range of a decimal is still an error.
+        #[test]
+        fn integer_beyond_i64() {
+            use std::str::FromStr;
+            let dec = |s: &str| ast::Lit::DecimalLit(rust_decimal::Decimal::from_str(s).unwrap());
+            assert_eq!(
+                parse_lit("9223372036854775807"),
+                ast::Lit::Int64Lit(i64::MAX)
+            );
+            for digits in [
+                "9223372036854775808",
+                "9223372036854775809",
+                "79228162514264337593543950335",
+            ] {
+                assert_eq!(parse_lit(digits), dec(digits), "{digits}");
+            }
+            // A minus sign directly before 9223372036854775808 makes i64::MIN, a BIGINT: the
+            // sign is folded into the integer literal.
+            assert_eq!(
+                parse_lit("-9223372036854775808"),
+                ast::Lit::Int64Lit(i64::MIN)
+            );
+            assert_eq!(
+                parse_lit("- 9223372036854775808"),
+                ast::Lit::Int64Lit(i64::MIN)
+            );
+            // Otherwise the minus sign stays a unary operator over the literal.
+            for (query, inner) in [
+                ("-9223372036854775808.", dec("9223372036854775808")),
+                ("-9223372036854775808.0", dec("9223372036854775808.0")),
+            ] {
+                match parse_expr(query) {
+                    ast::Expr::UniOp(u) => {
+                        assert_eq!(u.node.kind, ast::UniOpKind::Neg, "{query}");
+                        assert!(
+                            matches!(*u.node.expr, ast::Expr::Lit(ref l) if l.node == inner),
+                            "{query}"
+                        );
+                    }
+                    other => panic!("{query}: {other:?}"),
+                }
+            }
+            match parse_expr("-9223372036854775809") {
+                ast::Expr::UniOp(u) => {
+                    assert_eq!(u.node.kind, ast::UniOpKind::Neg);
+                    assert!(
+                        matches!(*u.node.expr, ast::Expr::Lit(ref l) if l.node == dec("9223372036854775809"))
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+            parse!(
+                "SELECT da FROM t WHERE da BETWEEN -9223372036854775809 AND 9223372036854775808"
+            );
+            assert!(parse_partiql("79228162514264337593543950336").is_err());
+        }
+
+        // A literal with an exponent is an approximate numeric, as in SQL, including values
+        // beyond the range of a decimal.
+        #[test]
+        fn exponent_is_double() {
+            // smaller than the smallest subnormal: rounds to zero
+            assert_eq!(parse_lit("1e-400"), ast::Lit::DoubleLit(0.0));
+            for (text, value) in [
+                ("17e2", 1700.0),
+                ("1.317e-3", 1.317e-3),
+                ("1234.5e-03", 1.2345),
+                (".5E1", 5.0),
+                ("1.7976931348623157E308", f64::MAX),
+                ("3.4028235E38", 3.4028235E38),
+                ("4.9E-324", 4.9E-324),
+            ] {
+                assert_eq!(parse_lit(text), ast::Lit::DoubleLit(value), "{text}");
+            }
+            parse!("ABS(-1.7976931348623157E308)");
+            // The pretty-printed literal parses back to the same value.
+            for text in ["17e2", "1.7976931348623157E308", "4.9E-324", "0.5e0"] {
+                use partiql_common::pretty::ToPretty;
+                let printed = parse_lit(text).to_pretty_string(80).unwrap();
+                assert_eq!(parse_lit(&printed), parse_lit(text), "{text} -> {printed}");
+            }
+            // Beyond the finite range of `f64`.
+            assert!(parse_partiql("1e309").is_err());
+            assert!(parse_partiql("-1.8E308").is_err());
+        }
+
+        // A backslash in a string stands for itself, as in SQL; only
+        // `''` is an escape. The literal keeps the text between the quotes as written.
+        #[test]
+        fn string_backslash() {
+            let string = |q: &str| match parse_expr(q) {
+                ast::Expr::Lit(l) => match l.node {
+                    ast::Lit::CharStringLit(s) => s,
+                    other => panic!("{q}: {other:?}"),
+                },
+                other => panic!("{q}: {other:?}"),
+            };
+            // A string ending in a backslash followed later by another quote: a lexing error
+            // before, as `\'` kept the string open.
+            for query in [
+                r"SELECT 'C:\dir\' AS p FROM t",
+                r"SELECT REPLACE(t.c, '\', '/') AS v FROM T AS t",
+                r"SELECT TRIM(BOTH '\' FROM t.c) AS v FROM T AS t",
+                r"SELECT POSITION('\' IN t.c) AS v FROM T AS t",
+                r"SELECT {'k\': t.c} AS v FROM T AS t",
+                r"SELECT 'a\''' || t.c AS v FROM T AS t",
+                r"SELECT t.c AS c FROM T AS t WHERE t.c IN ('a\', 'b')",
+                r"SELECT ['a\', t.c] AS v FROM T AS t",
+                r"SELECT split(c, '\') FROM T",
+                r"SELECT '\' AS v FROM T",
+            ] {
+                parse!(query);
+            }
+            // A later quote in a line comment no longer continues the string: this is a query
+            // over `t`, where it was a single string.
+            let stmt = format!("{:?}", parse!(r"SELECT '\' FROM t --'"));
+            assert!(stmt.contains(r#"CharStringLit("\\")"#), "{stmt}");
+            assert!(stmt.contains("from: Some(AstNode"), "{stmt}");
+            // Escaping a quote as `\'` no longer keeps the literal open, so the rest of the
+            // text is a live condition: one literal before, now `name = 'x\' OR 1 = 1`.
+            let stmt = format!(
+                "{:?}",
+                parse!(r"SELECT * FROM t WHERE name = 'x\' OR 1=1 --'")
+            );
+            assert!(stmt.contains("kind: Or"), "{stmt}");
+            // The value is the text between the quotes as written; these literals parsed
+            // before as well.
+            for (query, raw) in [
+                (r"'\'", r"\"),
+                (r"'it''s \'", r"it''s \"),
+                (r"'a\'''", r"a\''"),
+                (r"'\\'", r"\\"),
+                (r"'a\nb\tc\u0041'", r"a\nb\tc\u0041"),
+                (r"'C:\dir\'", r"C:\dir\"),
+                // `''` is not unescaped yet: current behaviour, not intended semantics; see
+                // https://github.com/partiql/partiql-lang-rust/issues/679
+                ("''''", "''"),
+                ("'a'''", "a''"),
+                ("'''a'", "''a"),
+                ("''", ""),
+            ] {
+                assert_eq!(string(query), raw, "{query}");
+            }
+            // `\'` no longer escapes a quote: the string ends at the quote, and what follows
+            // is an unterminated string, which is an error wherever it is.
+            assert!(parse_partiql(r"'it\'s'").is_err());
+            assert!(parse_partiql(r"'\''").is_err());
+            assert!(parse_partiql(r"SELECT 'O\'Brien' AS v FROM t").is_err());
+        }
+
+        // A string that ends in a backslash as an EXCLUDE step prints as a quoted identifier
+        // that parses back, now that a backslash stands for itself in both.
+        #[test]
+        fn exclude_string_step_with_backslash() {
+            use partiql_common::pretty::ToPretty;
+            let q = r"SELECT * EXCLUDE t['a\'] FROM t AS t";
+            let printed = parse!(q).to_pretty_string(80).unwrap();
+            assert_eq!(printed, r#"SELECT * EXCLUDE t."a\" FROM t AS t"#);
+            parse!(&printed);
+        }
+
+        // A lexing error right after an identifier is reported, not dropped by the look-ahead
+        // for a special form such as `TRIM(`, which used to end the input there silently.
+        #[test]
+        fn lex_error_after_identifier() {
+            for query in [
+                "SELECT a ' FROM t",
+                r#"SELECT a " FROM t"#,
+                "SELECT t.a ' FROM t",
+                "SELECT trim ' FROM t",
+                // inside a special form, where the error used to surface as an unexpected end
+                // of input
+                "SELECT TRIM(BOTH ' FROM t)",
+                "SELECT SUBSTRING(a FROM 1 ') FROM t",
+            ] {
+                let errors = parse_partiql(query).unwrap_err().errors;
+                assert!(
+                    matches!(errors.as_slice(), [ParseError::LexicalError(_)]),
+                    "{query}: {errors:?}"
+                );
+            }
+        }
 
         #[test]
         fn null() {
@@ -282,6 +494,606 @@ mod tests {
                               */
                       'b':1} ` "#
             );
+        }
+    }
+
+    mod interval {
+        use super::*;
+        use ast::DatetimeField::*;
+        use ast::IntervalQualifier::{Range, Single};
+
+        fn single(
+            field: ast::DatetimeField,
+            p: Option<u32>,
+            s: Option<u32>,
+        ) -> ast::IntervalQualifier {
+            Single {
+                field,
+                precision: p,
+                fractional_precision: s,
+            }
+        }
+
+        fn range(
+            start: ast::DatetimeField,
+            p: Option<u32>,
+            end: ast::DatetimeField,
+            s: Option<u32>,
+        ) -> ast::IntervalQualifier {
+            Range {
+                start,
+                start_precision: p,
+                end,
+                end_fractional_precision: s,
+            }
+        }
+
+        // `INTERVAL <string> <qualifier>`
+        #[test]
+        fn interval_literal() {
+            for (query, text, qualifier) in [
+                ("INTERVAL '10' YEAR", "10", single(Year, None, None)),
+                ("interval '-3' month", "-3", single(Month, None, None)),
+                ("INTERVAL '5' DAY", "5", single(Day, None, None)),
+                ("INTERVAL '8' HOUR", "8", single(Hour, None, None)),
+                ("INTERVAL '45' MINUTE", "45", single(Minute, None, None)),
+                (
+                    "INTERVAL '10.234' SECOND",
+                    "10.234",
+                    single(Second, None, None),
+                ),
+                ("INTERVAL '10' YEAR (2)", "10", single(Year, Some(2), None)),
+                (
+                    "INTERVAL '10.234' SECOND (2, 3)",
+                    "10.234",
+                    single(Second, Some(2), Some(3)),
+                ),
+                (
+                    "INTERVAL '10-3' YEAR TO MONTH",
+                    "10-3",
+                    range(Year, None, Month, None),
+                ),
+                (
+                    "INTERVAL '10-3' YEAR (2) TO MONTH",
+                    "10-3",
+                    range(Year, Some(2), Month, None),
+                ),
+                (
+                    "INTERVAL '10 3' DAY TO HOUR",
+                    "10 3",
+                    range(Day, None, Hour, None),
+                ),
+                (
+                    "INTERVAL '10 3:4' DAY TO MINUTE",
+                    "10 3:4",
+                    range(Day, None, Minute, None),
+                ),
+                (
+                    "INTERVAL '10 3:4:5.678' DAY TO SECOND",
+                    "10 3:4:5.678",
+                    range(Day, None, Second, None),
+                ),
+                (
+                    "INTERVAL '2 3:4:5.000006' DAY (2) TO SECOND (6)",
+                    "2 3:4:5.000006",
+                    range(Day, Some(2), Second, Some(6)),
+                ),
+                (
+                    "INTERVAL '10:30' HOUR TO MINUTE",
+                    "10:30",
+                    range(Hour, None, Minute, None),
+                ),
+                (
+                    "INTERVAL '3:4.567' MINUTE (2) TO SECOND (3)",
+                    "3:4.567",
+                    range(Minute, Some(2), Second, Some(3)),
+                ),
+            ] {
+                match parse_expr(query) {
+                    ast::Expr::Lit(l) => assert_eq!(
+                        l.node,
+                        ast::Lit::TypedLit(text.to_string(), ast::Type::IntervalType(qualifier)),
+                        "{query}"
+                    ),
+                    other => panic!("{query}: {other:?}"),
+                }
+            }
+            parse!("SELECT INTERVAL '10' YEAR AS i FROM T");
+            parse!("SELECT INTERVAL '1' DAY d FROM T");
+            parse!("SELECT t.a + INTERVAL '1-6' YEAR TO MONTH FROM t WHERE t.b > INTERVAL '5' DAY");
+        }
+
+        // `INTERVAL <qualifier>` as a type
+        #[test]
+        fn interval_type() {
+            let cast_type = |q: &str| match parse_expr(q) {
+                ast::Expr::Call(c) => match &c.node.args[1].node {
+                    ast::CallArg::NamedType(t) => t.ty.clone(),
+                    other => panic!("{q}: {other:?}"),
+                },
+                other => panic!("{q}: {other:?}"),
+            };
+            for (query, qualifier) in [
+                ("CAST(t.a AS INTERVAL YEAR)", single(Year, None, None)),
+                (
+                    "CAST(t.a AS INTERVAL MONTH (2))",
+                    single(Month, Some(2), None),
+                ),
+                (
+                    "CAST(t.a AS INTERVAL SECOND (2, 3))",
+                    single(Second, Some(2), Some(3)),
+                ),
+                (
+                    "CAST(t.a AS INTERVAL YEAR TO MONTH)",
+                    range(Year, None, Month, None),
+                ),
+                (
+                    "CAST(t.a AS INTERVAL DAY TO SECOND (9))",
+                    range(Day, None, Second, Some(9)),
+                ),
+                (
+                    "CAST(t.a AS interval hour(2) to second(3))",
+                    range(Hour, Some(2), Second, Some(3)),
+                ),
+            ] {
+                assert_eq!(
+                    cast_type(query),
+                    ast::Type::IntervalType(qualifier),
+                    "{query}"
+                );
+            }
+        }
+
+        // Malformed qualifiers are errors: a missing or unknown field, SECOND as a range start,
+        // a precision where none is allowed or too many, and a precision beyond 32 bits.
+        #[test]
+        fn interval_errors() {
+            for query in [
+                "INTERVAL '1' WEEK",
+                "INTERVAL '1'",
+                "INTERVAL '1' MONTH (2, 3)",
+                "INTERVAL '1' SECOND TO MINUTE",
+                "INTERVAL '1' YEAR TO MONTH (2)",
+                "INTERVAL '1' DAY (2, 3) TO HOUR",
+                "INTERVAL '1' DAY TO SECOND (2, 3)",
+                "INTERVAL '1' DAY (99999999999)",
+                "CAST(t.a AS INTERVAL fortnight)",
+            ] {
+                assert!(parse_partiql(query).is_err(), "{query}");
+            }
+        }
+
+        // A precision beyond 32 bits is an error that gives the maximum, 9.
+        #[test]
+        fn interval_precision_error_message() {
+            for query in [
+                "INTERVAL '1' DAY(3000000000)",
+                "INTERVAL '1' SECOND(2, 2147483648)",
+                "CAST(x AS INTERVAL DAY(99999999999) TO HOUR)",
+            ] {
+                let errors = format!("{:?}", parse_partiql(query).unwrap_err().errors);
+                assert!(
+                    errors.contains("an interval precision must be at most 9"),
+                    "{query}: {errors}"
+                );
+            }
+        }
+
+        // `INTERVAL` is reserved; `TO` is non-reserved and still names
+        // a variable, also inside special forms and as a named argument.
+        #[test]
+        fn interval_keywords() {
+            for query in [
+                "to",
+                "SELECT to, t.to FROM t",
+                "SELECT CAST(t.to AS INT) FROM t",
+                "SELECT COUNT(DISTINCT t.to) FROM t",
+                "SELECT SUBSTRING(t.to FROM 2) FROM t",
+                "SELECT TRIM(LEADING 'a' FROM t.to) FROM t",
+                "SELECT f(to: 1) FROM t",
+                // an interval literal after the first token of a special form's argument
+                "SELECT CAST(t.a + INTERVAL '1' DAY AS STRING) FROM t",
+                "SELECT CAST(-INTERVAL '1' DAY AS STRING) FROM t",
+                "SELECT COUNT(DISTINCT t.d + INTERVAL '1' DAY) FROM t",
+                r#"SELECT "interval" FROM t"#,
+            ] {
+                parse!(query);
+            }
+            for query in ["SELECT interval FROM t", "interval - '1'"] {
+                assert!(parse_partiql(query).is_err(), "{query}");
+            }
+        }
+
+        // A minus sign before the string applies to the literal: `INTERVAL -'1' DAY` is
+        // `-(INTERVAL '1' DAY)`, the same as a minus sign before INTERVAL; a plus sign is
+        // dropped.
+        #[test]
+        fn interval_signed() {
+            match parse_expr("INTERVAL -'1' DAY") {
+                ast::Expr::UniOp(u) => {
+                    assert_eq!(u.node.kind, ast::UniOpKind::Neg);
+                    assert!(
+                        matches!(*u.node.expr, ast::Expr::Lit(ref l) if matches!(l.node, ast::Lit::TypedLit(_, ast::Type::IntervalType(_)))),
+                        "{u:?}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(
+                shape("INTERVAL + '1-2' YEAR TO MONTH"),
+                shape("INTERVAL '1-2' YEAR TO MONTH")
+            );
+            // the minus sign is then the same as one before INTERVAL
+            assert_eq!(shape("INTERVAL -'1' DAY"), shape("-INTERVAL '1' DAY"));
+            parse!("SELECT INTERVAL -'1' DAY AS d FROM t");
+        }
+
+        // Precisions in their allowed ranges: a leading field precision 1 to 9 and a
+        // fractional seconds precision 0 to 9, for a single field and a range alike.
+        #[test]
+        fn interval_precision_bounds() {
+            for query in [
+                "INTERVAL '1' DAY(0)",
+                "INTERVAL '1' SECOND(0)",
+                "INTERVAL '1' YEAR(0) TO MONTH",
+                "INTERVAL '1' DAY(10) TO HOUR",
+                "INTERVAL '1' DAY TO SECOND(10)",
+                "INTERVAL '1' DAY(3000000000)",
+                "INTERVAL '1' SECOND(2, 3000000000)",
+                "CAST(x AS INTERVAL DAY(0))",
+                "INTERVAL '1' DAY(10)",
+                "INTERVAL '1' DAY(12)",
+                "INTERVAL '1' SECOND(10)",
+                "INTERVAL '1' SECOND(2, 10)",
+                "INTERVAL '1' SECOND(2, 100)",
+                "INTERVAL '1' SECOND(2147483647, 2147483647)",
+                "CAST(x AS INTERVAL YEAR(10))",
+            ] {
+                assert!(parse_partiql(query).is_err(), "{query}");
+            }
+            for query in [
+                "INTERVAL '1' DAY(1)",
+                "INTERVAL '1' DAY(9)",
+                "INTERVAL '1' SECOND(1, 0)",
+                "INTERVAL '1' SECOND(9, 9)",
+                "INTERVAL '1' YEAR(1) TO MONTH",
+                "INTERVAL '1' DAY(9) TO HOUR",
+                "INTERVAL '1' DAY TO SECOND(0)",
+                "INTERVAL '1' DAY TO SECOND(9)",
+            ] {
+                parse!(query);
+            }
+        }
+
+        // `TO` and `INTERVAL` are keywords, so they no longer name an alias, a table or an
+        // EXCLUDE path step unless quoted; these parsed before. `INTERVAL` is also no longer a
+        // path step in an expression, nor a type name by itself.
+        #[test]
+        fn interval_keywords_as_names_need_quotes() {
+            for (bare, quoted) in [
+                ("SELECT a AS to FROM t", r#"SELECT a AS "to" FROM t"#),
+                ("SELECT a to FROM t", r#"SELECT a "to" FROM t"#),
+                ("SELECT a FROM t AS to", r#"SELECT a FROM t AS "to""#),
+                (
+                    "SELECT a FROM t AS x AT to",
+                    r#"SELECT a FROM t AS x AT "to""#,
+                ),
+                (
+                    "SELECT * EXCLUDE t.to FROM t",
+                    r#"SELECT * EXCLUDE t."to" FROM t"#,
+                ),
+                (
+                    "SELECT x FROM t GROUP BY x GROUP AS to",
+                    r#"SELECT x FROM t GROUP BY x GROUP AS "to""#,
+                ),
+                ("CREATE TABLE to", r#"CREATE TABLE "to""#),
+                ("SELECT t.interval FROM t", r#"SELECT t."interval" FROM t"#),
+                ("CAST(x AS INTERVAL)", r#"CAST(x AS "INTERVAL")"#),
+            ] {
+                assert!(parse_partiql(bare).is_err(), "{bare}");
+                parse!(quoted);
+            }
+        }
+
+        // A lexing error right after TO is reported, not dropped.
+        #[test]
+        fn to_lex_error_after() {
+            assert!(parse_partiql("SELECT t.to\u{20ac} FROM t").is_err());
+        }
+
+        // INTERVAL and OVERLAPS together: intervals as period bounds, and TO and OVERLAPS as
+        // names in one query.
+        #[test]
+        fn interval_with_overlaps() {
+            let q = "(t.a, t.a + INTERVAL '1' DAY) OVERLAPS (t.b, INTERVAL '2:30' HOUR TO MINUTE)";
+            match parse_expr(q) {
+                ast::Expr::Overlaps(o) => {
+                    assert!(matches!(*o.node.lhs, ast::Expr::List(_)), "{q}");
+                }
+                other => panic!("{q}: {other:?}"),
+            }
+            assert_round_trip(q);
+            assert_round_trip("SELECT to, overlaps, f(to: 1, overlaps: 2) FROM t");
+            let q = "(x, INTERVAL -'1' DAY) OVERLAPS (y, z) AND t.to";
+            match parse_expr(q) {
+                ast::Expr::BinOp(b) => {
+                    assert_eq!(b.node.kind, ast::BinOpKind::And, "{q}");
+                    assert!(matches!(*b.node.lhs, ast::Expr::Overlaps(_)), "{q}");
+                }
+                other => panic!("{q}: {other:?}"),
+            }
+            assert_round_trip(q);
+        }
+
+        // `TO`, like the other non-reserved keywords, may name a function argument.
+        #[test]
+        fn to_argument_name() {
+            for query in ["f(to: 1)", "f(simple: 1, to: 2)"] {
+                parse!(query);
+            }
+        }
+
+        // The pretty-printed literal and type parse back to the same AST.
+        #[test]
+        fn interval_pretty_round_trip() {
+            use partiql_common::pretty::ToPretty;
+            for (text, expected) in [
+                ("INTERVAL '10' YEAR(2)", "INTERVAL '10' YEAR(2)"),
+                (
+                    "INTERVAL '10.234' SECOND(2, 3)",
+                    "INTERVAL '10.234' SECOND(2, 3)",
+                ),
+                (
+                    "INTERVAL '2 3:4:5.000006' DAY(2) TO SECOND(6)",
+                    "INTERVAL '2 3:4:5.000006' DAY(2) TO SECOND(6)",
+                ),
+                (
+                    "INTERVAL '10-3' YEAR TO MONTH",
+                    "INTERVAL '10-3' YEAR TO MONTH",
+                ),
+                // no field-order check in the parser; see issue #768
+                ("INTERVAL '1' MONTH TO YEAR", "INTERVAL '1' MONTH TO YEAR"),
+                ("INTERVAL -'1' DAY", "-INTERVAL '1' DAY"),
+                (
+                    "CAST(t.a AS INTERVAL DAY(2) TO SECOND(3))",
+                    r#"CAST(t.a, "AS":INTERVAL DAY(2) TO SECOND(3))"#,
+                ),
+            ] {
+                let printed = parse!(text).to_pretty_string(80).unwrap();
+                assert_eq!(printed, expected, "{text}");
+                assert_eq!(shape(&printed), shape(text), "{text}");
+            }
+        }
+
+        // A hand-built qualifier the parser does not make prints as text that parses to the
+        // qualifier it means (a `SECOND` with only a fractional precision gets the default
+        // leading precision, 2) or, if no text means it, fails to parse.
+        #[test]
+        fn hand_built_interval_qualifier_prints() {
+            use partiql_common::pretty::ToPretty;
+            let print = |q: ast::IntervalQualifier| {
+                format!("INTERVAL '1' {}", q.to_pretty_string(80).unwrap())
+            };
+            let printed = print(ast::IntervalQualifier::Single {
+                field: ast::DatetimeField::Second,
+                precision: None,
+                fractional_precision: Some(3),
+            });
+            assert_eq!(shape(&printed), shape("INTERVAL '1' SECOND(2, 3)"));
+            for q in [
+                ast::IntervalQualifier::Single {
+                    field: ast::DatetimeField::Day,
+                    precision: None,
+                    fractional_precision: Some(3),
+                },
+                ast::IntervalQualifier::Range {
+                    start: ast::DatetimeField::Day,
+                    start_precision: None,
+                    end: ast::DatetimeField::Hour,
+                    end_fractional_precision: Some(3),
+                },
+            ] {
+                let printed = print(q);
+                let res = parse_partiql(&printed);
+                assert!(res.is_err(), "{printed}");
+            }
+        }
+
+        // A type argument of a call pretty-prints (it panicked in `todo!` before) and parses back.
+        #[test]
+        fn type_argument_pretty_round_trip() {
+            use partiql_common::pretty::ToPretty;
+            for text in [
+                "CAST(x AS DATE)",
+                "CAST(x AS VARCHAR(5))",
+                "CAST(x AS TIME WITH TIME ZONE)",
+            ] {
+                let printed = parse!(text).to_pretty_string(80).unwrap();
+                assert_eq!(shape(&printed), shape(text), "{text} -> {printed}");
+            }
+        }
+    }
+
+    mod overlaps {
+        use super::*;
+
+        fn bin(q: &str) -> ast::BinOp {
+            match parse_expr(q) {
+                ast::Expr::BinOp(b) => b.node,
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        /// The `Overlaps` node parsed from `q`.
+        fn ovl(q: &str) -> ast::Overlaps {
+            match parse_expr(q) {
+                ast::Expr::Overlaps(o) => o.node,
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        fn is_ovl(e: &ast::Expr) -> bool {
+            matches!(e, ast::Expr::Overlaps(_))
+        }
+
+        // `<period> OVERLAPS <period>`
+        #[test]
+        fn overlaps() {
+            for query in [
+                "(DATE '2023-01-01', DATE '2023-01-10') OVERLAPS (DATE '2023-01-05', DATE '2023-01-15')",
+                "(TIME '10:00:00', TIME '12:00:00') OVERLAPS (TIME '11:00:00', TIME '13:00:00')",
+                "(t.a, t.b) overlaps (t.c, t.d)",
+                "[DATE '2023-01-01', DATE '2023-01-10'] OVERLAPS <<DATE '2023-01-05', DATE '2023-01-15'>>",
+            ] {
+                ovl(query);
+            }
+            // binds tighter than `AND` and `=`, looser than `||`
+            let b = bin("(a, b) OVERLAPS (c, d) AND x");
+            assert_eq!(b.kind, ast::BinOpKind::And);
+            assert!(is_ovl(&b.lhs));
+            let b = bin("(a, b) OVERLAPS (c, d) = TRUE");
+            assert_eq!(b.kind, ast::BinOpKind::Eq);
+            let b = ovl("a || b OVERLAPS c || d");
+            assert!(
+                matches!(*b.lhs, ast::Expr::BinOp(ref l) if l.node.kind == ast::BinOpKind::Concat)
+            );
+            assert!(
+                matches!(*b.rhs, ast::Expr::BinOp(ref r) if r.node.kind == ast::BinOpKind::Concat)
+            );
+            // left-associative
+            let b = ovl("a OVERLAPS b OVERLAPS c");
+            assert!(is_ovl(&b.lhs));
+            for query in [
+                "SELECT (DATE '2023-01-01', DATE '2023-01-10') OVERLAPS (DATE '2023-01-05', DATE '2023-01-15') FROM T",
+                "SELECT * FROM T WHERE (T.a, T.b) OVERLAPS (T.c, T.d) AND T.e",
+                "SELECT (T.col_date, T.col_date) OVERLAPS (DATE '2023-01-01', DATE '2023-12-31') FROM T_INTERVALS as T",
+            ] {
+                parse!(query);
+            }
+            // `OVERLAPS` is non-reserved: it still names a variable.
+            parse!("SELECT overlaps FROM t");
+            parse!("(overlaps, b) OVERLAPS (c, overlaps)");
+            parse!("SELECT CAST(t.overlaps AS INT), COUNT(DISTINCT t.overlaps) FROM t");
+            parse!("SELECT f(overlaps: 1) FROM t");
+            assert!(parse_partiql("(a, b) OVERLAPS").is_err());
+        }
+
+        // Comparisons and `IS` keep their own levels, looser than OVERLAPS, so these trees
+        // nest OVERLAPS inside them.
+        #[test]
+        fn overlaps_precedence_vs_comparisons() {
+            // `x = ((a, b) OVERLAPS (c, d))`
+            let b = bin("x = (a, b) OVERLAPS (c, d)");
+            assert_eq!(b.kind, ast::BinOpKind::Eq);
+            assert!(is_ovl(&b.rhs));
+            // `x IS (NULL OVERLAPS y)`
+            let b = bin("x IS NULL OVERLAPS y");
+            assert_eq!(b.kind, ast::BinOpKind::Is);
+            assert!(is_ovl(&b.rhs));
+            // `(p AND ((a, b) OVERLAPS (c, d))) OR q`
+            let b = bin("p AND (a, b) OVERLAPS (c, d) OR q");
+            assert_eq!(b.kind, ast::BinOpKind::Or);
+            match *b.lhs {
+                ast::Expr::BinOp(ref l) => {
+                    assert_eq!(l.node.kind, ast::BinOpKind::And);
+                    assert!(is_ovl(&l.node.rhs));
+                }
+                ref other => panic!("{other:?}"),
+            }
+        }
+
+        // `OVERLAPS` is a keyword, so it no longer names an alias, a table or an EXCLUDE path
+        // step unless quoted; these parsed before.
+        #[test]
+        fn overlaps_as_name_needs_quotes() {
+            for (bare, quoted) in [
+                (
+                    "SELECT x AS overlaps FROM t",
+                    r#"SELECT x AS "overlaps" FROM t"#,
+                ),
+                ("SELECT x overlaps FROM t", r#"SELECT x "overlaps" FROM t"#),
+                (
+                    "SELECT * FROM t AS overlaps",
+                    r#"SELECT * FROM t AS "overlaps""#,
+                ),
+                (
+                    "SELECT * FROM t AS x AT overlaps",
+                    r#"SELECT * FROM t AS x AT "overlaps""#,
+                ),
+                (
+                    "SELECT * EXCLUDE t.overlaps FROM t AS t",
+                    r#"SELECT * EXCLUDE t."overlaps" FROM t AS t"#,
+                ),
+                (
+                    "SELECT x FROM t GROUP BY x GROUP AS overlaps",
+                    r#"SELECT x FROM t GROUP BY x GROUP AS "overlaps""#,
+                ),
+                ("CREATE TABLE overlaps", r#"CREATE TABLE "overlaps""#),
+                (
+                    "INSERT INTO overlaps SELECT * FROM t",
+                    r#"INSERT INTO "overlaps" SELECT * FROM t"#,
+                ),
+            ] {
+                assert!(parse_partiql(bare).is_err(), "{bare}");
+                parse!(quoted);
+            }
+        }
+
+        // A lexing error right after OVERLAPS is reported, not dropped.
+        #[test]
+        fn overlaps_lex_error_after() {
+            assert!(parse_partiql("a OVERLAPS\u{20ac} b").is_err());
+            assert!(parse_partiql("SELECT t.overlaps\u{20ac} FROM t").is_err());
+        }
+
+        // `overlaps` as a function name and OVERLAPS inside a special form still parse.
+        #[test]
+        fn overlaps_in_calls() {
+            match parse_expr("overlaps(1, 2)") {
+                ast::Expr::Call(c) => assert_eq!(c.node.func_name.value, "overlaps"),
+                other => panic!("{other:?}"),
+            }
+            match parse_expr("CAST((a, b) OVERLAPS (c, d) AS BOOL)") {
+                ast::Expr::Call(c) => match &c.node.args[0].node {
+                    ast::CallArg::Positional(e) => assert!(is_ovl(e), "{e:?}"),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // A lexing error right after a function argument's name, or after another name the
+        // special-form preprocessor peeks past, is reported rather than dropped (issue #766).
+        #[test]
+        fn lex_error_after_argument_name_is_reported() {
+            for query in [
+                "f(any\u{20ac}: 1)",
+                "f(foo\u{20ac}: 1)",
+                "SELECT a\u{20ac} FROM t",
+            ] {
+                assert!(parse_partiql(query).is_err(), "{query}");
+            }
+        }
+
+        // Any non-reserved keyword may name a function argument, as an identifier may.
+        #[test]
+        fn non_reserved_keyword_argument_name() {
+            for query in ["f(overlaps: 1)", "f(any: 1)", "f(simple: 1, overlaps: 2)"] {
+                parse!(query);
+            }
+        }
+
+        // The pretty-printed predicate parses back to the same operator.
+        #[test]
+        fn overlaps_pretty_round_trip() {
+            for q in [
+                "(a, b) OVERLAPS (c, d)",
+                "(DATE '2023-01-01', x) OVERLAPS [y, z]",
+                "(a, b) OVERLAPS (c, d) OVERLAPS (e, f)",
+                "x = (a, b) OVERLAPS (c, d)",
+            ] {
+                assert_round_trip(q);
+            }
         }
     }
 
@@ -505,10 +1317,124 @@ mod tests {
                 assert_eq!(reprinted, printed);
             }
         }
-    }
 
+        // Window functions next to INTERVAL, OVERLAPS, TO and a backslash in a string, which
+        // main added: each still parses and pretty-prints back to the same tree.
+        #[test]
+        fn window_with_other_new_syntax() {
+            for q in [
+                "SELECT LAG(t.d, 1, t.d - INTERVAL '1' DAY) OVER (PARTITION BY t.k ORDER BY t.d) FROM t",
+                r#"SELECT ROW_NUMBER() OVER (ORDER BY t.a) AS "to" FROM t"#,
+                "SELECT RANK() OVER (PARTITION BY (t.a, t.b) OVERLAPS (t.c, t.d)) FROM t",
+                r"SELECT LEAD(t.p, 1, '\') IGNORE NULLS OVER (PARTITION BY t.over ORDER BY t.to) FROM t",
+            ] {
+                assert_round_trip(q);
+            }
+            match parse_expr("LAG(x) OVER (ORDER BY y) OVERLAPS (a, b)") {
+                ast::Expr::Overlaps(o) => {
+                    assert!(matches!(*o.node.lhs, ast::Expr::WindowCall(_)), "{o:?}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
     mod non_literal_values {
         use super::*;
+
+        // Inside a quoted identifier `""` is an escaped `"`, as in SQL.
+        #[test]
+        fn quoted_identifier_escaped_quote() {
+            let var = |q: &str| match parse_expr(q) {
+                ast::Expr::VarRef(v) => v.node.name,
+                other => panic!("{q}: {other:?}"),
+            };
+            for (query, value) in [
+                (r#""a""b""#, r#"a"b"#),
+                (r#""""""#, r#"""#),
+                (r#""a""""#, r#"a""#),
+                (r#""""a""#, r#""a"#),
+                (r#""p""q`r""#, r#"p"q`r"#),
+                (r#""e""),f""#, r#"e"),f"#),
+                (r#""""#, ""),
+                // a backslash stands for itself
+                (r#""a\b""#, r#"a\b"#),
+                (r#""a\""#, r#"a\"#),
+                (r#""\\""#, r#"\\"#),
+            ] {
+                let name = var(query);
+                assert_eq!(name.value, value, "{query}");
+                assert_eq!(name.case, ast::CaseSensitivity::CaseSensitive, "{query}");
+            }
+            match parse_expr(r#"@"a""b""#) {
+                ast::Expr::VarRef(v) => {
+                    assert_eq!(v.node.name.value, r#"a"b"#);
+                    assert_eq!(v.node.qualifier, ast::ScopeQualifier::Qualified);
+                }
+                other => panic!("{other:?}"),
+            }
+            // In every identifier position: path steps, aliases, FROM, GROUP BY, WITH, EXCLUDE.
+            for query in [
+                r#"SELECT t."a""b" AS "p""q`r" FROM T_QUOTED_FIELDS AS t"#,
+                r#"SELECT "t""1`2"."a""b" FROM T_QUOTED_FIELDS AS "t""1`2""#,
+                r#"SELECT "k""1`2" FROM T AS t GROUP BY t."a""b" AS "k""1`2""#,
+                r#"WITH "w""1`2" AS (SELECT t."a""b" FROM T AS t) SELECT * FROM "w""1`2""#,
+                r#"SELECT * EXCLUDE t."s""t"."u""v" FROM T AS t"#,
+                r#"SELECT "x""1`" FROM T AS E INNER JOIN E."array" AS "x""1`" ON true"#,
+                r#"SELECT VALUE contains(p."e""),f", 'x') FROM payload AS p"#,
+            ] {
+                let stmt = format!("{:?}", parse!(query));
+                assert!(stmt.contains(r#"\""#), "{query}: {stmt}");
+                assert!(!stmt.contains(r#"\"\""#), "{query}: {stmt}");
+            }
+            // The pretty-printed identifier escapes its quotes again.
+            {
+                use partiql_common::pretty::ToPretty;
+                let printed = parse!(r#"SELECT t."a""b" AS "p""q" FROM t"#)
+                    .to_pretty_string(80)
+                    .unwrap();
+                assert!(printed.contains(r#""a""b""#), "{printed}");
+                assert!(printed.contains(r#""p""q""#), "{printed}");
+                parse!(&printed);
+            }
+            // The names land in their exact positions.
+            for (query, expected) in [
+                (
+                    r#"SELECT t."a""b" AS "p""q`r" FROM T AS t"#,
+                    [
+                        r#"value: "a\"b", case: CaseSensitive"#,
+                        r#"as_alias: Some(SymbolPrimitive { value: "p\"q`r", case: CaseSensitive })"#,
+                    ],
+                ),
+                (
+                    r#"SELECT "t""1`2".x FROM T AS "t""1`2""#,
+                    [
+                        r#"name: SymbolPrimitive { value: "t\"1`2", case: CaseSensitive }"#,
+                        r#"as_alias: Some(SymbolPrimitive { value: "t\"1`2", case: CaseSensitive })"#,
+                    ],
+                ),
+            ] {
+                let stmt = format!("{:?}", parse!(query));
+                for e in expected {
+                    assert!(stmt.contains(e), "{query}: expected {e} in {stmt}");
+                }
+            }
+            // Two quoted identifiers separated by a space are still an identifier and its alias.
+            let stmt = format!("{:?}", parse!(r#"SELECT "a" "b" FROM t"#));
+            assert!(
+                stmt.contains(r#"as_alias: Some(SymbolPrimitive { value: "b""#),
+                "{stmt}"
+            );
+            // `\"` no longer escapes a quote: the identifier ends at the backslash's quote, so a
+            // name quoted that way can end early (the CHANGELOG warns about this).
+            let stmt = format!("{:?}", parse!(r#"SELECT "x\" FROM secret --" FROM t"#));
+            assert!(
+                stmt.contains(r#"value: "x\\", case: CaseSensitive"#),
+                "{stmt}"
+            );
+            assert!(stmt.contains(r#"value: "secret""#), "{stmt}");
+            // An unterminated identifier is still an error.
+            assert!(parse_partiql(r#"SELECT "a"""#).is_err());
+        }
 
         #[test]
         fn identifier() {
@@ -532,6 +1458,68 @@ mod tests {
                 assert!(stmt.contains(&format!("case: {case} ")), "{query}: {stmt}");
             }
         }
+
+        // A pretty-printed decimal or negated literal parses back to the same tree, so a
+        // print-and-reparse never turns a decimal into an integer.
+        #[test]
+        fn numeric_literal_round_trip() {
+            for q in [
+                "-9223372036854775808.",
+                "-(9223372036854775808)",
+                "-9223372036854775808",
+                "9223372036854775808",
+                "-9223372036854775809",
+                "7.",
+                "-7.",
+                "SELECT {'a': -9223372036854775808.} FROM t",
+                "-9223372036854775808. - 1",
+                // a negated negative literal, and a path on a numeric literal
+                "SELECT -(-9223372036854775808) AS x FROM t",
+                "- -7",
+                "-(-9223372036854775808.)",
+                "SELECT (-9223372036854775808).a FROM t",
+                "(-9223372036854775808)[0]",
+                "SELECT (7).a FROM t",
+                "(-7).a",
+                "(7.).a",
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        // A graph-pattern name keeps its quoting when pretty-printed: case-sensitive names
+        // print quoted, so case, spaces and quotes survive the round trip.
+        #[test]
+        fn graph_name_quoting_round_trip() {
+            for q in [
+                r#"SELECT * FROM (g MATCH ("X":"L"))"#,
+                r#"SELECT * FROM (g MATCH ("a b":L))"#,
+                r#"SELECT * FROM (g MATCH (a) -["e f":"L M"]-> (b))"#,
+                "SELECT * FROM (g MATCH (x:L))",
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        // A graph-pattern name containing `"` pretty-prints quoted, so it parses back.
+        #[test]
+        fn graph_name_with_quote_round_trip() {
+            use partiql_common::pretty::ToPretty;
+            for (query, name) in [
+                (r#"SELECT * FROM (g MATCH (x:"a""b"))"#, r#""a""b""#),
+                (r#"SELECT * FROM (g MATCH ("x""y":L))"#, r#""x""y""#),
+                (
+                    r#"SELECT * FROM (g MATCH (a) -[e:"a""b"]-> (b))"#,
+                    r#""a""b""#,
+                ),
+            ] {
+                let printed = parse!(query).to_pretty_string(80).unwrap();
+                assert!(printed.contains(name), "{query} -> {printed}");
+                let reprinted = parse!(&printed).to_pretty_string(80).unwrap();
+                assert_eq!(reprinted, printed, "{query}");
+            }
+        }
+
         #[test]
         fn array() {
             parse!(r"[]");

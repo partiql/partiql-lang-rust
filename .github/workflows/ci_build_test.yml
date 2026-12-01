@@ -93,6 +93,8 @@ jobs:
         run: cargo build --verbose --workspace
       - name: Cargo Test excluding conformance tests
         run: cargo test --verbose --workspace
+      - name: Cargo Test of experimental features (partiql-catalog typed module)
+        run: cargo test --verbose -p partiql-catalog --features experimental
 
   coverage:
     name: Code Coverage

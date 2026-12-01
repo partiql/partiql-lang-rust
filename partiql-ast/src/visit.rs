@@ -346,6 +346,12 @@ pub trait Visitor<'ast> {
     fn exit_between(&mut self, _between: &'ast ast::Between) -> Traverse {
         Traverse::Continue
     }
+    fn enter_overlaps(&mut self, _overlaps: &'ast ast::Overlaps) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_overlaps(&mut self, _overlaps: &'ast ast::Overlaps) -> Traverse {
+        Traverse::Continue
+    }
     fn enter_in(&mut self, _in: &'ast ast::In) -> Traverse {
         Traverse::Continue
     }

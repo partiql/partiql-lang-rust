@@ -135,6 +135,14 @@ impl<'input> Iterator for PartiqlLexer<'input, '_> {
     }
 }
 
+/// Returns `slice` without its first `open` bytes and its last byte, i.e. the text
+/// between the quotes of a quoted identifier (`open` also covers a leading `@`).
+/// Unlike `trim_matches('"')`, this keeps a trailing escaped quote (`"a"""`).
+#[inline]
+fn strip_outer(slice: &str, open: usize) -> &str {
+    &slice[open..slice.len() - 1]
+}
+
 /// Tokens that the lexer can generate.
 #[derive(Logos, Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 // TODO make pub(crate) ?
@@ -273,8 +281,11 @@ pub enum Token<'input> {
     UnquotedIdent(&'input str),
 
     // quoted identifiers (quoted with double quotes)
-    #[regex(r#""([^"\\]|\\t|\\u|\\n|\\")*""#,
-            |lex| lex.slice().trim_matches('"'))]
+    // As in SQL, a `""` inside the quotes is an escaped `"` and every other character, a
+    // backslash included, stands for itself. The
+    // token keeps the raw text between the outer quotes; the parser unescapes it.
+    #[regex(r#""([^"]|"")*""#,
+            |lex| strip_outer(lex.slice(), 1))]
     QuotedIdent(&'input str),
 
     // unquoted @identifiers
@@ -282,8 +293,8 @@ pub enum Token<'input> {
     UnquotedAtIdentifier(&'input str),
 
     // quoted @identifiers (quoted with double quotes)
-    #[regex(r#"@"([^"\\]|\\t|\\u|\\n|\\")*""#,
-            |lex| lex.slice()[1..].trim_matches('"'))]
+    #[regex(r#"@"([^"]|"")*""#,
+            |lex| strip_outer(lex.slice(), 2))]
     QuotedAtIdentifier(&'input str),
 
     #[regex("[0-9]+", |lex| lex.slice())]
@@ -298,9 +309,10 @@ pub enum Token<'input> {
     #[regex("\\.[0-9]+", |lex| lex.slice())]
     Real(&'input str),
 
-    // strings are single-quoted in SQL/PartiQL
-    #[regex(r#"'([^'\\]|\\t|\\u|\\n|\\'|\\|(?:''))*'"#,
-        |lex| lex.slice().trim_matches('\''))]
+    // strings are single-quoted in SQL/PartiQL; `''` is an escaped `'` and every other
+    // character, a backslash included, stands for itself (as in SQL)
+    #[regex(r#"'([^']|'')*'"#,
+        |lex| { let s = lex.slice(); &s[1..s.len() - 1] })]
     String(&'input str),
 
     // An embed open/close tag is a (greedily-captured) odd-number of backticks
@@ -468,6 +480,16 @@ pub enum Token<'input> {
     // following `NULLS` into these tokens.
     IgnoreNulls,
     RespectNulls,
+    // `INTERVAL` is reserved: `INTERVAL -'1' DAY` must not read as a
+    // subtraction from a variable named `interval`
+    #[regex("(?i:Interval)")]
+    Interval,
+    // `TO` is non-reserved: it may still name a variable
+    #[regex("(?i:To)", |lex| lex.slice())]
+    To(&'input str),
+    // `OVERLAPS` is non-reserved: it may still name a variable
+    #[regex("(?i:Overlaps)", |lex| lex.slice())]
+    Overlaps(&'input str),
     #[regex("(?i:True)")]
     True,
     #[regex("(?i:Union)")]
@@ -578,14 +600,18 @@ impl Token<'_> {
     pub fn is_var_non_reserved(&self) -> bool {
         matches!(
             self,
-            Token::Any(_) | Token::Simple(_) | Token::Over(_) | Token::Partition(_)
+            Token::Any(_)
+                | Token::Simple(_)
+                | Token::To(_)
+                | Token::Overlaps(_)
+                | Token::Over(_)
+                | Token::Partition(_)
         ) || self.is_graph_non_reserved()
     }
 
     #[inline]
     pub fn is_fn_non_reserved(&self) -> bool {
-        // `OVER` and `PARTITION` are left out: they name no special form, and the
-        // preprocessor's look-ahead after a candidate would hide a lexing error that follows
+        // `TO`, `OVERLAPS`, `OVER` and `PARTITION` are left out: they name no special form
         matches!(self, Token::Any(_) | Token::Simple(_)) || self.is_graph_non_reserved()
     }
 
