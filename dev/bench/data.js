@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796081823495,
+  "lastUpdate": 1796087242134,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -54499,6 +54499,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 14991,
             "range": "± 244",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8b79931212a223c48fa0e1af5cad4b19ac28668e",
+          "message": "docs(partiql-types): describe type defaults and map key rules on their own terms (#763)\n\n* docs(partiql-types): describe type defaults and map key rules on their own terms\n\nRewrite the doc comments, test comments and CHANGELOG entries added in\n#752 so that each states what the code does and why, without citing\nother projects: the unspecified-parameter defaults (BLOB/CLOB length\ni32::MAX, TIME 0 or 6, when an interval keeps its fractional flag), why\na Dynamic map key is rejected, Undefined in unions, row field\noptionality, VARIANT equality, and the MAP and NUMERIC docs, whose\nEXPERIMENTAL and kind notes now rest on the MAP RFC and SQL alone.\n\nComment and documentation text only: no code, public API, Display,\nDebug or error string, or test data changes.\n\n* docs(partiql-types): address review on interval, TIME and row docs\n\n- TypeParams: state the interval fractional flag rule exactly (kept\n  when the stored value is its default: 6 with a SECOND field, always\n  without one) and why it is the one flag kept for a parameter the\n  kind lacks; the ddl test comment gives the same reason.\n- TIME: say when precision 6 arises (a producer that gives an\n  unwritten TIME microsecond precision; this crate builds none), why\n  other precisions are dropped, and that the DDL reads back unchanged.\n- StructType::new_row: restore that row fields are normally not\n  optional, and when field i still describes attribute i.\n- CHANGELOG: point at the TypeParams docs and constants for the\n  defaults.\n\nComment and documentation text only.",
+          "timestamp": "2026-11-30T16:52:31-08:00",
+          "tree_id": "6994946e7ba807e147fe27cdd4824082c5e85d9d",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/8b79931212a223c48fa0e1af5cad4b19ac28668e"
+        },
+        "date": 1796087240372,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 580253,
+            "range": "± 4981",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 881999,
+            "range": "± 5369",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 850691,
+            "range": "± 14378",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 876286,
+            "range": "± 3199",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 852857,
+            "range": "± 7150",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 878800,
+            "range": "± 3378",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 858196,
+            "range": "± 2477",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 883824,
+            "range": "± 1994",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 850878,
+            "range": "± 5645",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 880251,
+            "range": "± 2160",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1131176,
+            "range": "± 8531",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1442025,
+            "range": "± 11380",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 2001584,
+            "range": "± 10162",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1262313,
+            "range": "± 3860",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1608056,
+            "range": "± 5800",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2172059,
+            "range": "± 13190",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3549,
+            "range": "± 28",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 34891,
+            "range": "± 263",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 67295,
+            "range": "± 310",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1193,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16384,
+            "range": "± 77",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 33569,
+            "range": "± 232",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 48823,
+            "range": "± 173",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 807257,
+            "range": "± 5048",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1633904,
+            "range": "± 7188",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13592360,
+            "range": "± 66954",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 84386636,
+            "range": "± 653851",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 165608993,
+            "range": "± 596634",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 520549491,
+            "range": "± 4832063",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 422677960,
+            "range": "± 951214",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8427,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2488,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 257,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 24,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 555,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1786,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5089,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12875,
+            "range": "± 76",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18602,
+            "range": "± 70",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15841,
+            "range": "± 46",
             "unit": "ns/iter"
           }
         ]
