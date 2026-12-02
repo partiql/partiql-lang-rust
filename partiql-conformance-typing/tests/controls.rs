@@ -3,6 +3,8 @@
 //! compares it with the unedited record; it is applied to every record it fits, and every
 //! application must be caught.
 
+mod common;
+
 use std::collections::BTreeSet;
 
 use partiql_conformance_typing::compare::{self, Output};
@@ -138,6 +140,10 @@ fn edit_type(raw: &mut J, f: impl Fn(&mut J) -> bool) -> bool {
 
 #[test]
 fn rejects_a_dropped_unspecified_precision_flag() {
+    common::with_big_stack(rejects_a_dropped_unspecified_precision_flag_body);
+}
+
+fn rejects_a_dropped_unspecified_precision_flag_body() {
     control("drop UNSPECIFIED_PRECISION", |raw| {
         edit_type(raw, |t| {
             t.get_mut("metas")
@@ -149,6 +155,10 @@ fn rejects_a_dropped_unspecified_precision_flag() {
 
 #[test]
 fn rejects_another_querys_plan() {
+    common::with_big_stack(rejects_another_querys_plan_body);
+}
+
+fn rejects_another_querys_plan_body() {
     let g = golden();
     let rs: Vec<&Record> = planned(&g).collect();
     let mut applied = 0;
@@ -173,6 +183,10 @@ fn rejects_another_querys_plan() {
 
 #[test]
 fn rejects_swapped_join_sides() {
+    common::with_big_stack(rejects_swapped_join_sides_body);
+}
+
+fn rejects_swapped_join_sides_body() {
     control("swap join sides", |raw| {
         edit_node(raw, &mut |n| {
             if n["k"] != "RelJoin" {
@@ -194,6 +208,10 @@ fn rejects_swapped_join_sides() {
 
 #[test]
 fn rejects_a_wrong_variable_offset() {
+    common::with_big_stack(rejects_a_wrong_variable_offset_body);
+}
+
+fn rejects_a_wrong_variable_offset_body() {
     control("var offset + 1", |raw| {
         edit_node(raw, &mut |n| {
             if n["k"] != "RexVar" {
@@ -208,6 +226,10 @@ fn rejects_a_wrong_variable_offset() {
 
 #[test]
 fn rejects_a_different_overload() {
+    common::with_big_stack(rejects_a_different_overload_body);
+}
+
+fn rejects_a_different_overload_body() {
     control("other parameter type", |raw| {
         let types = raw["types"].as_array().expect("types").clone();
         edit_node(raw, &mut |n| {
@@ -234,6 +256,10 @@ fn rejects_a_different_overload() {
 
 #[test]
 fn rejects_a_struct_for_a_row() {
+    common::with_big_stack(rejects_a_struct_for_a_row_body);
+}
+
+fn rejects_a_struct_for_a_row_body() {
     control("ROW as STRUCT", |raw| {
         edit_type(raw, |t| {
             if t["code"] != "ROW" {
@@ -248,6 +274,10 @@ fn rejects_a_struct_for_a_row() {
 
 #[test]
 fn rejects_reordered_row_fields() {
+    common::with_big_stack(rejects_reordered_row_fields_body);
+}
+
+fn rejects_reordered_row_fields_body() {
     control("reverse ROW fields", |raw| {
         edit_type(raw, |t| {
             let Some(f) = t.get_mut("fields").and_then(J::as_array_mut) else {
@@ -262,6 +292,10 @@ fn rejects_reordered_row_fields() {
 
 #[test]
 fn rejects_a_missing_child() {
+    common::with_big_stack(rejects_a_missing_child_body);
+}
+
+fn rejects_a_missing_child_body() {
     control("drop the last argument", |raw| {
         edit_node(raw, &mut |n| {
             let Some(c) = n.get_mut("c").and_then(J::as_array_mut) else {
@@ -280,6 +314,10 @@ fn rejects_a_missing_child() {
 
 #[test]
 fn rejects_a_decimal_off_by_one() {
+    common::with_big_stack(rejects_a_decimal_off_by_one_body);
+}
+
+fn rejects_a_decimal_off_by_one_body() {
     control("DECIMAL precision + 1", |raw| {
         edit_type(raw, |t| {
             if t["code"] != "DECIMAL" {
@@ -312,6 +350,10 @@ fn rejects_a_decimal_off_by_one() {
 
 #[test]
 fn rejects_a_changed_literal_or_name() {
+    common::with_big_stack(rejects_a_changed_literal_or_name_body);
+}
+
+fn rejects_a_changed_literal_or_name_body() {
     control("integer literal + 1", |raw| {
         let types = raw["types"].as_array().expect("types").clone();
         edit_node(raw, &mut |n| {
@@ -365,6 +407,10 @@ fn problem(sev: &str, line: u64, offset: u64) -> Problem {
 
 #[test]
 fn problems_compare_on_code_severity_and_location() {
+    common::with_big_stack(problems_compare_on_code_severity_and_location_body);
+}
+
+fn problems_compare_on_code_severity_and_location_body() {
     let want = vec![problem("ERROR", 1, 8)];
     assert!(compare::problems(&want, &want).is_ok());
     // Kind is not compared, and order does not matter.
@@ -393,6 +439,10 @@ fn problems_compare_on_code_severity_and_location() {
 /// added, fails.
 #[test]
 fn outputs_are_rejected_for_a_missing_problem_or_plan() {
+    common::with_big_stack(outputs_are_rejected_for_a_missing_problem_or_plan_body);
+}
+
+fn outputs_are_rejected_for_a_missing_problem_or_plan_body() {
     let g = golden();
     let mut applied = 0;
     for r in g.typer.iter().chain(&g.fixtures) {
@@ -430,6 +480,10 @@ fn outputs_are_rejected_for_a_missing_problem_or_plan() {
 /// the rest of the output were accepted.
 #[test]
 fn expectations_check_the_root_type_and_the_asserted_problems() {
+    common::with_big_stack(expectations_check_the_root_type_and_the_asserted_problems_body);
+}
+
+fn expectations_check_the_root_type_and_the_asserted_problems_body() {
     let g = golden();
     let mut root_checked = 0;
     let mut problems_checked = 0;
@@ -459,6 +513,10 @@ fn expectations_check_the_root_type_and_the_asserted_problems() {
 
 #[test]
 fn rejects_a_dropped_routine_parameter() {
+    common::with_big_stack(rejects_a_dropped_routine_parameter_body);
+}
+
+fn rejects_a_dropped_routine_parameter_body() {
     control("drop the last routine parameter", |raw| {
         edit_node(raw, &mut |n| {
             if n["k"] != "RoutineRef" {
@@ -473,6 +531,10 @@ fn rejects_a_dropped_routine_parameter() {
 
 #[test]
 fn rejects_an_optional_row_field() {
+    common::with_big_stack(rejects_an_optional_row_field_body);
+}
+
+fn rejects_an_optional_row_field_body() {
     use partiql_types::{PartiqlNoIdShapeBuilder, Static, StructField, StructType, TypeParams};
     let mut b = PartiqlNoIdShapeBuilder::default();
     let int = b.new_static_with_params(Static::Int32, TypeParams::default());
@@ -494,6 +556,10 @@ fn rejects_an_optional_row_field() {
 /// comparison, never a producer's.
 #[test]
 fn a_substituted_literal_passes_only_the_round_trip() {
+    common::with_big_stack(a_substituted_literal_passes_only_the_round_trip_body);
+}
+
+fn a_substituted_literal_passes_only_the_round_trip_body() {
     let g = golden();
     let mut applied = 0;
     for r in g
@@ -527,6 +593,10 @@ fn a_substituted_literal_passes_only_the_round_trip() {
 
 #[test]
 fn rejects_a_flipped_relation_order() {
+    common::with_big_stack(rejects_a_flipped_relation_order_body);
+}
+
+fn rejects_a_flipped_relation_order_body() {
     control("flip a relation's ordered flag", |raw| {
         let mut used = BTreeSet::new();
         first_node(&mut raw["plan"].clone(), &mut |n| {
@@ -551,6 +621,10 @@ fn rejects_a_flipped_relation_order() {
 /// compared: a typer that fills them in still matches. Its name and parameters still are.
 #[test]
 fn dispatch_candidates_compare_on_what_the_record_holds() {
+    common::with_big_stack(dispatch_candidates_compare_on_what_the_record_holds_body);
+}
+
+fn dispatch_candidates_compare_on_what_the_record_holds_body() {
     let g = golden();
     let mut applied = 0;
     for r in planned(&g) {
@@ -624,6 +698,10 @@ fn dispatch_candidates_compare_on_what_the_record_holds() {
 /// wherever the record holds them.
 #[test]
 fn rejects_an_operator_without_its_internal_prefix() {
+    common::with_big_stack(rejects_an_operator_without_its_internal_prefix_body);
+}
+
+fn rejects_an_operator_without_its_internal_prefix_body() {
     control("strip the operator name prefix", |raw| {
         edit_node(raw, &mut |n| {
             if n["k"] != "RoutineRef" {
@@ -649,6 +727,10 @@ fn rejects_an_operator_without_its_internal_prefix() {
 
 #[test]
 fn rejects_a_star_projection_without_its_struct_check() {
+    common::with_big_stack(rejects_a_star_projection_without_its_struct_check_body);
+}
+
+fn rejects_a_star_projection_without_its_struct_check_body() {
     // `SELECT *` plans each spread argument as CASE WHEN is_struct(v) THEN v ELSE {'_1': v}
     // END; a plan that spreads `v` directly differs.
     control("replace the CASE of a spread by its value", |raw| {
@@ -684,6 +766,10 @@ fn rejects_a_star_projection_without_its_struct_check() {
 /// runner's catalog check (the reference records no catalog, so the plan comparison cannot).
 #[test]
 fn rejects_a_table_in_the_wrong_catalog() {
+    common::with_big_stack(rejects_a_table_in_the_wrong_catalog_body);
+}
+
+fn rejects_a_table_in_the_wrong_catalog_body() {
     use partiql_conformance_typing::{catalog, runner};
     let g = golden();
     let cats = runner::shared_catalogs(catalog::load().expect("catalogs"));
