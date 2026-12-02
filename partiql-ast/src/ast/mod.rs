@@ -1111,14 +1111,14 @@ pub enum Type {
     DoublePrecisionType,
     TimestampType,
     /// `CHAR [(<length>)]` or `CHARACTER [(<length>)]`; `None` when no length is written. It
-    /// pretty-prints as `CHAR [(<length>)]`, which parses back to it as a cast form's target,
-    /// after IS and as a MAP key or value type, the positions the parser builds it in; as a
-    /// named argument of another function, `CHAR(n)` reads as a call.
+    /// pretty-prints as `CHAR [(<length>)]`, which parses back to it as a cast form's target, a
+    /// named argument of any call, after IS and as a MAP key or value type, the positions the
+    /// parser builds it in.
     CharacterType(Option<u32>),
     /// `VARCHAR [(<length>)]`, `CHAR VARYING [(<length>)]` or `CHARACTER VARYING [(<length>)]`,
     /// one shape for every spelling; `None` when no length is written. It pretty-prints as
     /// `CHARACTER VARYING [(<length>)]`, which parses back to it as a cast form's target, a named
-    /// type argument and a MAP key or value type, and as `VARCHAR [(<length>)]` after IS, where
+    /// argument of any call and a MAP key or value type, and as `VARCHAR [(<length>)]` after IS, where
     /// two words read as a type and an alias. (A positional type argument takes no two-word
     /// type.)
     CharacterVaryingType(Option<u32>),

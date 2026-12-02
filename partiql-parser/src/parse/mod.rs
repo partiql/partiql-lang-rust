@@ -2051,6 +2051,50 @@ mod tests {
             assert_eq!(&q[start..end], "VARCHAR(0)", "{loc:?}");
         }
 
+        // A named argument of any call whose value is a character string type has the one
+        // shape, as a named type argument, as for a cast form's target.
+        #[test]
+        fn named_argument_of_any_call() {
+            let named_type = |q: &str| match parse_expr(q) {
+                ast::Expr::Call(c) => match &c.node.args[1].node {
+                    ast::CallArg::NamedType(t) => t.ty.clone(),
+                    other => panic!("{q}: not a type: {other:?}"),
+                },
+                other => panic!("{q}: {other:?}"),
+            };
+            for (q, ty) in [
+                (r#"f(x, "to": VARCHAR(3))"#, CharacterVaryingType(Some(3))),
+                (r#"f(x, "to": char(2))"#, CharacterType(Some(2))),
+                (r#"f(x, "to": varchar)"#, CharacterVaryingType(None)),
+                ("f(x, to: CHARACTER)", CharacterType(None)),
+                (
+                    r#"f(x, "to": CHAR VARYING(3))"#,
+                    CharacterVaryingType(Some(3)),
+                ),
+            ] {
+                assert_eq!(named_type(q), ty, "{q}");
+                assert_round_trip(q);
+            }
+            let errors = format!(
+                "{:?}",
+                parse_partiql(r#"f(x, "to": VARCHAR(0))"#)
+                    .unwrap_err()
+                    .errors
+            );
+            assert!(
+                errors
+                    .contains("a character string length must be an integer from 1 to 2147483647"),
+                "{errors}"
+            );
+            // a quoted name stays an expression
+            match parse_expr(r#"f(x, "to": "VARCHAR")"#) {
+                ast::Expr::Call(c) => {
+                    assert!(matches!(&c.node.args[1].node, ast::CallArg::Named(_)))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
         // A quoted name is a user-defined name, not a character string type; other calls and
         // names are not types either.
         #[test]
@@ -2062,10 +2106,11 @@ mod tests {
                 ),
                 other => panic!("{other:?}"),
             }
+            // as a positional argument or outside a call, the names are not types
             for q in [
                 "varchar(3)",
                 "SELECT varchar, char(1) FROM t",
-                r#"f(x, "AS": varchar)"#,
+                "f(x, varchar(3))",
             ] {
                 let tree = format!("{:?}", parse!(q));
                 assert!(!tree.contains("CharacterVaryingType"), "{q}: {tree}");

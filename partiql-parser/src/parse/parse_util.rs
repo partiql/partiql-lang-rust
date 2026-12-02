@@ -471,7 +471,8 @@ pub(crate) fn two_word_type(
     }
 }
 
-/// The CAST target `expr`, written as an expression, as a character string type when it is one:
+/// A type position's `expr`, written as an expression (a cast target, a named argument, the
+/// right side of IS), as a character string type when it is one:
 /// the unquoted name `CHAR`, `CHARACTER` or `VARCHAR` (any case), alone or called with one length
 /// (`VARCHAR(3)`), is the `Type` that every spelling of the type has. `None` for any other
 /// expression, which stays an expression; an error for a length that is not one integer from 1
@@ -507,34 +508,19 @@ pub(crate) fn cast_char_type(expr: &Expr) -> Option<Result<ast::Type, String>> {
     }
 }
 
-/// The names of the cast forms, whose target follows `AS`: `CAST`, `CAN_CAST`,
-/// `CAN_LOSSLESS_CAST` and `TRY_CAST`.
-const CAST_FORMS: [&str; 4] = ["cast", "can_cast", "can_lossless_cast", "try_cast"];
-
-/// The arguments of a cast form's call (see [`CAST_FORMS`]), with a character string type written
-/// as its `AS` argument (the special form's target, e.g. `CAST(x AS VARCHAR(3))`) turned into a
-/// named type argument, so that the type has the one shape it has everywhere. The name and `AS`
-/// match in any case, quoted or not, as the special form keeps the spelling written. Other
-/// arguments are unchanged. An error carries the node id of the target, to locate it.
-pub(crate) fn cast_args(
-    func_name: &ast::SymbolPrimitive,
+/// The arguments of a call, with each named argument whose value is a character string type
+/// (see [`cast_char_type`]) turned into a named type argument, so that the type has the one shape
+/// it has everywhere: the target of a cast form (`CAST(x AS VARCHAR(3))`, which the special form
+/// writes as the named argument `"AS": VARCHAR(3)`) and a named argument of any call
+/// (`f(x, "to": VARCHAR(3))`) alike. Other arguments are unchanged. An error carries the node id
+/// of the argument's value, to locate it.
+pub(crate) fn named_type_args(
     mut args: Vec<ast::AstNode<ast::CallArg>>,
 ) -> Result<Vec<ast::AstNode<ast::CallArg>>, (String, NodeId)> {
-    // the special form keeps the spelling of the name (quoted or not) and of AS
-    let is_cast = CAST_FORMS
-        .iter()
-        .any(|n| func_name.value.eq_ignore_ascii_case(n));
-    if !is_cast {
-        return Ok(args);
-    }
     for arg in &mut args {
         let ast::CallArg::Named(named) = &arg.node else {
             continue;
         };
-        let is_as = named.name.value.eq_ignore_ascii_case("AS");
-        if !is_as {
-            continue;
-        }
         if let Some(ty) = cast_char_type(&named.value) {
             let ty = ty.map_err(|msg| (msg, named.value.id()))?;
             let name = named.name.clone();

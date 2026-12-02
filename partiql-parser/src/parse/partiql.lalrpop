@@ -28,7 +28,7 @@ use crate::parse::parse_util::{
     named_type,
     bare_map_var,
     two_word_type,
-    cast_args,
+    named_type_args,
     is_char_type_test,
     negative_param_type,
     CallSite,
@@ -1785,8 +1785,9 @@ ExprPair: Synth<ast::ExprPair> = {
 #[inline]
 FunctionCall: CallSite = {
     <lo:@L> <func_name:FunctionName> "(" <args:FunctionCallArgs> ")" <hi:@R> =>? {
-        // a character string type as CAST's target is a type, in its one shape
-        let args = cast_args(&func_name, args).map_err(|(msg, id)| {
+        // a character string type as a named argument (also a cast form's target) is a type,
+        // in its one shape
+        let args = named_type_args(args).map_err(|(msg, id)| {
             // located at the target, or at the call if the target has no location
             let loc = state.locations.get(&id).cloned()
                 .unwrap_or_else(|| (BytePosition::from(lo)..BytePosition::from(hi)).into());

@@ -596,8 +596,8 @@ impl PrettyDoc for Type {
             Type::TimestampType => arena.text("TIMESTAMP"),
             Type::CharacterType(None) => arena.text("CHAR"),
             Type::CharacterType(Some(n)) => arena.text(format!("CHAR({n})")),
-            // the two-word spelling, which parses as a type in a named type argument and a MAP
-            // type too (a one-word `VARCHAR(n)` is a call outside a CAST target or a MAP type)
+            // the two-word spelling, which cannot be read as an expression, so it parses back as
+            // the type wherever a type is written (IsType prints `VARCHAR` instead, see there)
             Type::CharacterVaryingType(None) => arena.text("CHARACTER VARYING"),
             Type::CharacterVaryingType(Some(n)) => arena.text(format!("CHARACTER VARYING({n})")),
             Type::MissingType => arena.text("MISSING"),
