@@ -28,6 +28,28 @@ fn test_plan_non_existent_fns() {
     );
 }
 
+// A call with a type argument (e.g. a CAST to a character string type, whose target is a
+// named type argument) is reported as an unsupported function, and lowering goes on to report
+// later errors too.
+#[test]
+fn type_argument_call_is_an_unsupported_function() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse("SELECT CAST(a AS VARCHAR(3)), nosuchfn(b) FROM t")
+        .expect("Expect successful parse");
+    let planner = LogicalPlanner::new(&catalog);
+    let errs = planner.lower(&parsed).expect_err("Expect errs").errors;
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert_matches!(
+        errs.first(),
+        Some(AstTransformError::UnsupportedFunction(fnc)) if fnc == "cast"
+    );
+    assert_matches!(
+        errs.get(1),
+        Some(AstTransformError::UnsupportedFunction(fnc)) if fnc == "nosuchfn"
+    );
+}
+
 #[test]
 fn test_plan_bad_num_arguments() {
     let catalog = PartiqlCatalog::default().to_shared_catalog();

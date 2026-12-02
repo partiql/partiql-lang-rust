@@ -1116,7 +1116,9 @@ pub enum Type {
     CharacterType(Option<u32>),
     /// `VARCHAR [(<length>)]`, `CHAR VARYING [(<length>)]` or `CHARACTER VARYING [(<length>)]`,
     /// one shape for every spelling; `None` when no length is written. It pretty-prints as
-    /// `CHARACTER VARYING [(<length>)]`, which parses back to it in every type position.
+    /// `CHARACTER VARYING [(<length>)]`, which parses back to it as a CAST target, a named type
+    /// argument and a MAP key or value type (not as a positional type argument or after IS,
+    /// which do not take two-word types).
     CharacterVaryingType(Option<u32>),
     MissingType,
     StringType,

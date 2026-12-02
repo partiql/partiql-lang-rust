@@ -1922,6 +1922,8 @@ mod tests {
                 "Cast(x As VarChar(3))",
                 r#""CAST"(x AS VARCHAR(3))"#,
                 r#"cast(x, "as": varchar(3))"#,
+                // a parenthesized target too
+                "CAST(x AS (VARCHAR(3)))",
             ] {
                 assert_eq!(cast_type(q), CharacterVaryingType(Some(3)), "{q}");
             }

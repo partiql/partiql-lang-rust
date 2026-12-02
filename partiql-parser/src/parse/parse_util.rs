@@ -516,7 +516,6 @@ pub(crate) fn cast_args(
     mut args: Vec<ast::AstNode<ast::CallArg>>,
 ) -> Result<Vec<ast::AstNode<ast::CallArg>>, String> {
     // the special form keeps the spelling of CAST (quoted or not) and of AS
-    // the special form keeps the spelling of CAST (quoted or not) and of AS
     let is_cast = func_name.value.eq_ignore_ascii_case("CAST");
     if !is_cast {
         return Ok(args);
