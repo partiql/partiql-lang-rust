@@ -17,8 +17,11 @@ const H0: [u32; 8] = [
 
 fn compress(h: &mut [u32; 8], block: &[u8]) {
     let mut w = [0u32; 64];
-    for (i, c) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+    // The 16 big-endian message words of the 64-byte block (indexed rather than chunked, so the
+    // code builds on the workspace's minimum Rust version).
+    for (i, word) in w.iter_mut().take(16).enumerate() {
+        let b = 4 * i;
+        *word = u32::from_be_bytes([block[b], block[b + 1], block[b + 2], block[b + 3]]);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -57,19 +60,18 @@ fn compress(h: &mut [u32; 8], block: &[u8]) {
 /// The SHA-256 of `bytes`, as lowercase hex.
 pub fn hex(bytes: &[u8]) -> String {
     let mut h = H0;
-    let mut chunks = bytes.chunks_exact(64);
-    for block in &mut chunks {
-        compress(&mut h, block);
+    let full = bytes.len() - bytes.len() % 64;
+    for start in (0..full).step_by(64) {
+        compress(&mut h, &bytes[start..start + 64]);
     }
-    let rest = chunks.remainder();
-    let mut tail = rest.to_vec();
+    let mut tail = bytes[full..].to_vec();
     tail.push(0x80);
     while tail.len() % 64 != 56 {
         tail.push(0);
     }
     tail.extend_from_slice(&((bytes.len() as u64).wrapping_mul(8)).to_be_bytes());
-    for block in tail.chunks_exact(64) {
-        compress(&mut h, block);
+    for start in (0..tail.len()).step_by(64) {
+        compress(&mut h, &tail[start..start + 64]);
     }
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
