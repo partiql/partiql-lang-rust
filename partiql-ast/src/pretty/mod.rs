@@ -729,7 +729,7 @@ impl PrettyDoc for BinOp {
             BinOpKind::And => (PRETTY_INDENT_MINOR_NEST, "AND"),
             BinOpKind::Or => (PRETTY_INDENT_MINOR_NEST, "OR"),
             BinOpKind::Concat => (0, "||"),
-            BinOpKind::BitwiseAnd => (0, "&"),
+            BinOpKind::Ampersand => (0, "&"),
             BinOpKind::Eq => (0, "="),
             BinOpKind::Gt => (0, ">"),
             BinOpKind::Gte => (0, ">="),

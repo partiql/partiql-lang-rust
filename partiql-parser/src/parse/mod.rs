@@ -1772,13 +1772,15 @@ mod tests {
                 ("SELECT x AS map FROM t", r#"SELECT x AS "map" FROM t"#),
                 // also as the name of a function argument
                 (
-                    "SELECT map_keys(map: t.m) FROM t",
-                    r#"SELECT map_keys("map": t.m) FROM t"#,
+                    "SELECT f(map: t.m) FROM t",
+                    r#"SELECT f("map": t.m) FROM t"#,
                 ),
             ] {
                 assert!(parse_partiql(bare).is_err(), "{bare}");
                 parse!(quoted);
             }
+            // The map builtins name their map parameter `container`, which needs no quotes.
+            parse!("SELECT map_keys(container: t.m), map_get(container: t.m, key: 'k') FROM t");
         }
 
         // `&` is an operator at the level of `||`
@@ -1789,15 +1791,15 @@ mod tests {
                 other => panic!("{q}: {other:?}"),
             };
             let b = bin("t1 & t1");
-            assert_eq!(b.kind, ast::BinOpKind::BitwiseAnd);
+            assert_eq!(b.kind, ast::BinOpKind::Ampersand);
             // left-associative with `||`, binds looser than `+` and tighter than `=`
             let b = bin("a || b & c");
-            assert_eq!(b.kind, ast::BinOpKind::BitwiseAnd);
+            assert_eq!(b.kind, ast::BinOpKind::Ampersand);
             assert!(
                 matches!(*b.lhs, ast::Expr::BinOp(ref l) if l.node.kind == ast::BinOpKind::Concat)
             );
             let b = bin("a + 1 & 3");
-            assert_eq!(b.kind, ast::BinOpKind::BitwiseAnd);
+            assert_eq!(b.kind, ast::BinOpKind::Ampersand);
             let b = bin("a & 3 = 1");
             assert_eq!(b.kind, ast::BinOpKind::Eq);
             parse!("SELECT b & b FROM T");

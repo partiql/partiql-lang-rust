@@ -599,10 +599,9 @@ pub enum BinOpKind {
     Or,
     // String
     Concat,
-    // Bitwise
-    /// `&`, at the level of `||`; PartiQL does not define its meaning, and
-    /// reading it as a bitwise AND is this crate's choice
-    BitwiseAnd,
+    /// `&`, at the level of `||`, left-associative. The variant names the operator, not a
+    /// meaning: PartiQL does not define what `&` means, so that is left to operator resolution.
+    Ampersand,
     // Comparison
     Eq,
     Gt,
