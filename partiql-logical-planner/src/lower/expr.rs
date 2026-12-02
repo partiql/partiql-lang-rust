@@ -289,9 +289,33 @@ impl Lowerer<'_> {
     }
 
     fn lower_call(&mut self, call: &Call, cx: Cx<'_>) -> Result<ValueExpr> {
+        let name = call.func_name.value.to_lowercase();
+        // A call with a type argument (e.g. `CAST(x AS VARCHAR(3))`, whose target is a named
+        // type argument) has no lowering yet. Lower its other arguments, so that errors in them
+        // are reported, then report the call as not implemented and keep lowering, to report
+        // further errors too.
+        if call
+            .args
+            .iter()
+            .any(|a| matches!(a.node, CallArg::PositionalType(_) | CallArg::NamedType(_)))
+        {
+            for arg in &call.args {
+                match &arg.node {
+                    CallArg::Positional(expr)
+                    | CallArg::Named(CallArgNamed { value: expr, .. }) => {
+                        self.lower_expr(expr, cx)?;
+                    }
+                    _ => {}
+                }
+            }
+            self.errors
+                .push(AstTransformError::NotYetImplemented(format!(
+                    "`{name}` with a type argument"
+                )));
+            return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
+        }
         // Call arguments may be collections (`EXISTS`, `CARDINALITY`), so are not coerced.
         let args = self.lower_call_args(&call.args, cx)?;
-        let name = call.func_name.value.to_lowercase();
         let call_def_to_vexpr = |call_def: &CallDef| call_def.lookup(&args, &name);
         let expr = self
             .fnsym_tab

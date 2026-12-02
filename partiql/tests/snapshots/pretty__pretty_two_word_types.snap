@@ -7,22 +7,23 @@ SELECT CAST(t.a AS CHARACTER VARYING(20)) AS a, CAST(t.b AS DOUBLE PRECISION) AS
 ========================================================================================================================================================================================================
 
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-SELECT CAST(t.a, "AS":CHARACTER VARYING(20)) AS a, CAST(t.b, "AS":DOUBLE PRECISION) AS b, CAST(t.c, "AS":VARCHAR) AS c FROM t
+SELECT CAST(t.a, "AS":CHARACTER VARYING(20)) AS a, CAST(t.b, "AS":DOUBLE PRECISION) AS b, CAST(t.c, "AS":CHARACTER VARYING) AS c FROM t
 
 ------------------------------------------------------------------------------------------------------------------------
-SELECT CAST(t.a, "AS":CHARACTER VARYING(20)) AS a, CAST(t.b, "AS":DOUBLE PRECISION) AS b, CAST(t.c, "AS":VARCHAR) AS c
+SELECT CAST(t.a, "AS":CHARACTER VARYING(20)) AS a, CAST(t.b, "AS":DOUBLE PRECISION) AS b, CAST(t.c,
+    "AS":CHARACTER VARYING) AS c
 FROM t
 
 --------------------------------------------------------------------------------
 SELECT CAST(t.a, "AS":CHARACTER VARYING(20)) AS a, CAST(t.b,
-    "AS":DOUBLE PRECISION) AS b, CAST(t.c, "AS":VARCHAR) AS c
+    "AS":DOUBLE PRECISION) AS b, CAST(t.c, "AS":CHARACTER VARYING) AS c
 FROM t
 
 ----------------------------------------
 SELECT CAST(t.a,
     "AS":CHARACTER VARYING(20)) AS a,
   CAST(t.b, "AS":DOUBLE PRECISION) AS b,
-  CAST(t.c, "AS":VARCHAR) AS c
+  CAST(t.c, "AS":CHARACTER VARYING) AS c
 FROM t
 
 ------------------------------
@@ -30,7 +31,8 @@ SELECT CAST(t.a,
     "AS":CHARACTER VARYING(20)) AS a,
   CAST(t.b,
     "AS":DOUBLE PRECISION) AS b,
-  CAST(t.c, "AS":VARCHAR) AS c
+  CAST(t.c,
+    "AS":CHARACTER VARYING) AS c
 FROM t
 
 --------------------
@@ -39,7 +41,7 @@ SELECT CAST(t.a,
   CAST(t.b,
     "AS":DOUBLE PRECISION) AS b,
   CAST(t.c,
-    "AS":VARCHAR) AS c
+    "AS":CHARACTER VARYING) AS c
 FROM t
 
 ----------
@@ -48,5 +50,5 @@ SELECT CAST(t.a,
   CAST(t.b,
     "AS":DOUBLE PRECISION) AS b,
   CAST(t.c,
-    "AS":VARCHAR) AS c
+    "AS":CHARACTER VARYING) AS c
 FROM t

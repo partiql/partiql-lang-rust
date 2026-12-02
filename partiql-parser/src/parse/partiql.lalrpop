@@ -28,6 +28,10 @@ use crate::parse::parse_util::{
     named_type,
     bare_map_var,
     two_word_type,
+    named_type_args,
+    is_char_type_test,
+    negative_param_type,
+    char_length_error,
     CallSite,
     Attrs,
     Synth
@@ -1177,14 +1181,24 @@ ExprPrecedence13: Synth<ast::Expr> = {
 }
 
 ExprPrecedence12: Synth<ast::Expr> = {
-    <lo:@L> <l:ExprPrecedence12> "IS" <r:ExprPrecedence11> <hi:@R> =>
-       Synth::empty(ast::Expr::BinOp(
-           state.node(ast::BinOp {
-               kind: ast::BinOpKind::Is,
-               lhs: Box::new(l.data),
-               rhs: Box::new(r.data),
-           }, lo..hi)
-       )),
+    // a character string type after IS is a type test, as for the other types IS tests
+    <lo:@L> <l:ExprPrecedence12> "IS" <r:ExprPrecedence11> <hi:@R> =>? {
+       match is_char_type_test(l.data, r.data, false) {
+           Ok(Ok(is_type)) => Ok(Synth::empty(ast::Expr::IsType(state.node(is_type, lo..hi)))),
+           Ok(Err((lhs, rhs))) => Ok(Synth::empty(ast::Expr::BinOp(
+               state.node(ast::BinOp {
+                   kind: ast::BinOpKind::Is,
+                   lhs: Box::new(lhs),
+                   rhs: Box::new(rhs),
+               }, lo..hi)
+           ))),
+           Err((msg, id)) => {
+               let loc = state.locations.get(&id).cloned()
+                   .unwrap_or_else(|| (BytePosition::from(lo)..BytePosition::from(hi)).into());
+               Err(lpop::ParseError::User{ error: ParseError::SyntaxError(msg.to_located(loc)) })
+           }
+       }
+    },
     // `IS [NOT] <type>`
     <lo:@L> <l:ExprPrecedence12> "IS" <ty:IsTypeName> <hi:@R> =>
        Synth::empty(ast::Expr::IsType(
@@ -1222,20 +1236,29 @@ ExprPrecedence12: Synth<ast::Expr> = {
            }, lo..hi)
        ))
     },
-    <lo:@L> <l:ExprPrecedence12> "IS" "NOT" <r:ExprPrecedence11> <hi:@R> => {
+    <lo:@L> <l:ExprPrecedence12> "IS" "NOT" <r:ExprPrecedence11> <hi:@R> =>? {
+       let (lhs, rhs) = match is_char_type_test(l.data, r.data, true) {
+           Ok(Ok(is_type)) => return Ok(Synth::empty(ast::Expr::IsType(state.node(is_type, lo..hi)))),
+           Ok(Err(sides)) => sides,
+           Err((msg, id)) => {
+               let loc = state.locations.get(&id).cloned()
+                   .unwrap_or_else(|| (BytePosition::from(lo)..BytePosition::from(hi)).into());
+               return Err(lpop::ParseError::User{ error: ParseError::SyntaxError(msg.to_located(loc)) });
+           }
+       };
        let is =  ast::Expr::BinOp(
            state.node(ast::BinOp {
                kind: ast::BinOpKind::Is,
-               lhs: Box::new(l.data),
-               rhs: Box::new(r.data),
+               lhs: Box::new(lhs),
+               rhs: Box::new(rhs),
            }, lo..hi)
        );
-       Synth::empty(ast::Expr::UniOp(
+       Ok(Synth::empty(ast::Expr::UniOp(
            state.node(ast::UniOp {
                kind: ast::UniOpKind::Not,
                expr: Box::new(is),
            }, lo..hi)
-       ))
+       )))
     },
     <ExprPrecedence11>
 }
@@ -1762,11 +1785,19 @@ ExprPair: Synth<ast::ExprPair> = {
 
 #[inline]
 FunctionCall: CallSite = {
-    <func_name:FunctionName> "(" <args:FunctionCallArgs> ")" => {
+    <lo:@L> <func_name:FunctionName> "(" <args:FunctionCallArgs> ")" <hi:@R> =>? {
+        // a character string type as a named argument (also a cast form's target) is a type,
+        // in its one shape
+        let args = named_type_args(&func_name, args).map_err(|(msg, id)| {
+            // located at the target, or at the call if the target has no location
+            let loc = state.locations.get(&id).cloned()
+                .unwrap_or_else(|| (BytePosition::from(lo)..BytePosition::from(hi)).into());
+            lpop::ParseError::User{ error: ParseError::SyntaxError(msg.to_located(loc)) }
+        })?;
         if state.is_agg_fn(&func_name) {
-            CallSite::CallAgg(ast::CallAgg{ func_name, args })
+            Ok(CallSite::CallAgg(ast::CallAgg{ func_name, args }))
         } else {
-            CallSite::Call(ast::Call{ func_name, args })
+            Ok(CallSite::Call(ast::Call{ func_name, args }))
         }
     },
 }
@@ -2150,7 +2181,14 @@ MapTypeArg: ast::Type = {
     <IntervalTypeName>,
     <MapTypeName>,
     <TwoWordTypeName>,
-    <name:TypeIdent> <args:("(" <CommaSepPlus<TypeParam>> ")")?> => named_type(name, args),
+    // a negative parameter, e.g. `VARCHAR(-1)`, is the type's own error, not an unexpected `-`
+    <lo:@L> <name:TypeIdent> "(" "-" "Int" ")" <hi:@R> =>? Err(lpop::ParseError::User{
+        error: ParseError::SyntaxError(negative_param_type(&name).to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+    }),
+    <lo:@L> <name:TypeIdent> <args:("(" <CommaSepPlus<TypeParam>> ")")?> <hi:@R> =>? named_type(name, args)
+        .map_err(|msg| lpop::ParseError::User{
+            error: ParseError::SyntaxError(msg.to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        }),
 }
 
 #[inline]
@@ -2163,13 +2201,34 @@ TypeIdent: ast::SymbolPrimitive = {
 // `CHARACTER VARYING [(n)]`, `CHAR VARYING [(n)]` and `DOUBLE PRECISION`, the SQL type names
 // made of two words that are not keywords here
 TwoWordTypeName: ast::Type = {
-    <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> <args:("(" <CommaSepPlus<TypeParam>> ")")?> =>?
-        // two words that are no type: the second is an unexpected token, as without this rule
-        two_word_type(a, b, args.unwrap_or_default())
-            .ok_or(lpop::ParseError::UnrecognizedToken{
+    // a negative length, e.g. `CHAR VARYING(-1)`, is the length error, not an unexpected `-`
+    <lo:@L> <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> "(" <ml:@L> "-" <mh:@R> "Int" ")" <hi:@R> =>?
+        match two_word_type(a, b, vec![]) {
+            Some(Ok(ast::Type::CharacterVaryingType(_))) => Err(lpop::ParseError::User{
+                error: ParseError::SyntaxError(char_length_error().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            }),
+            // a pair that takes no negative parameter: the `-` is unexpected, as without this rule
+            Some(_) => Err(lpop::ParseError::UnrecognizedToken{
+                token: (ml, lexer::Token::Minus, mh),
+                expected: vec![],
+            }),
+            None => Err(lpop::ParseError::UnrecognizedToken{
                 token: (bl, lexer::Token::UnquotedIdent(b), br),
                 expected: vec![],
             }),
+        },
+    <lo:@L> <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> <args:("(" <CommaSepPlus<TypeParam>> ")")?> <hi:@R> =>?
+        match two_word_type(a, b, args.unwrap_or_default()) {
+            Some(Ok(ty)) => Ok(ty),
+            Some(Err(msg)) => Err(lpop::ParseError::User{
+                error: ParseError::SyntaxError(msg.to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            }),
+            // two words that are no type: the second is an unexpected token, as without this rule
+            None => Err(lpop::ParseError::UnrecognizedToken{
+                token: (bl, lexer::Token::UnquotedIdent(b), br),
+                expected: vec![],
+            }),
+        },
 }
 
 #[inline]
