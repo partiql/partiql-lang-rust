@@ -1110,8 +1110,14 @@ pub enum Type {
     RealType,
     DoublePrecisionType,
     TimestampType,
-    CharacterType,
-    CharacterVaryingType,
+    /// `CHAR [(<length>)]` or `CHARACTER [(<length>)]`; `None` when no length is written. It
+    /// pretty-prints as `CHAR [(<length>)]`, which parses back to it as a CAST target or a MAP
+    /// key or value type, the positions the parser builds it in.
+    CharacterType(Option<u32>),
+    /// `VARCHAR [(<length>)]`, `CHAR VARYING [(<length>)]` or `CHARACTER VARYING [(<length>)]`,
+    /// one shape for every spelling; `None` when no length is written. It pretty-prints as
+    /// `CHARACTER VARYING [(<length>)]`, which parses back to it in every type position.
+    CharacterVaryingType(Option<u32>),
     MissingType,
     StringType,
     SymbolType,

@@ -28,6 +28,7 @@ use crate::parse::parse_util::{
     named_type,
     bare_map_var,
     two_word_type,
+    cast_args,
     CallSite,
     Attrs,
     Synth
@@ -1762,11 +1763,15 @@ ExprPair: Synth<ast::ExprPair> = {
 
 #[inline]
 FunctionCall: CallSite = {
-    <func_name:FunctionName> "(" <args:FunctionCallArgs> ")" => {
+    <lo:@L> <func_name:FunctionName> "(" <args:FunctionCallArgs> ")" <hi:@R> =>? {
+        // a character string type as CAST's target is a type, in its one shape
+        let args = cast_args(&func_name, args).map_err(|msg| lpop::ParseError::User{
+            error: ParseError::SyntaxError(msg.to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        })?;
         if state.is_agg_fn(&func_name) {
-            CallSite::CallAgg(ast::CallAgg{ func_name, args })
+            Ok(CallSite::CallAgg(ast::CallAgg{ func_name, args }))
         } else {
-            CallSite::Call(ast::Call{ func_name, args })
+            Ok(CallSite::Call(ast::Call{ func_name, args }))
         }
     },
 }
@@ -2150,7 +2155,10 @@ MapTypeArg: ast::Type = {
     <IntervalTypeName>,
     <MapTypeName>,
     <TwoWordTypeName>,
-    <name:TypeIdent> <args:("(" <CommaSepPlus<TypeParam>> ")")?> => named_type(name, args),
+    <lo:@L> <name:TypeIdent> <args:("(" <CommaSepPlus<TypeParam>> ")")?> <hi:@R> =>? named_type(name, args)
+        .map_err(|msg| lpop::ParseError::User{
+            error: ParseError::SyntaxError(msg.to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        }),
 }
 
 #[inline]
@@ -2163,13 +2171,18 @@ TypeIdent: ast::SymbolPrimitive = {
 // `CHARACTER VARYING [(n)]`, `CHAR VARYING [(n)]` and `DOUBLE PRECISION`, the SQL type names
 // made of two words that are not keywords here
 TwoWordTypeName: ast::Type = {
-    <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> <args:("(" <CommaSepPlus<TypeParam>> ")")?> =>?
-        // two words that are no type: the second is an unexpected token, as without this rule
-        two_word_type(a, b, args.unwrap_or_default())
-            .ok_or(lpop::ParseError::UnrecognizedToken{
+    <lo:@L> <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> <args:("(" <CommaSepPlus<TypeParam>> ")")?> <hi:@R> =>?
+        match two_word_type(a, b, args.unwrap_or_default()) {
+            Some(Ok(ty)) => Ok(ty),
+            Some(Err(msg)) => Err(lpop::ParseError::User{
+                error: ParseError::SyntaxError(msg.to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            }),
+            // two words that are no type: the second is an unexpected token, as without this rule
+            None => Err(lpop::ParseError::UnrecognizedToken{
                 token: (bl, lexer::Token::UnquotedIdent(b), br),
                 expected: vec![],
             }),
+        },
 }
 
 #[inline]

@@ -594,8 +594,12 @@ impl PrettyDoc for Type {
             Type::RealType => arena.text("REAL"),
             Type::DoublePrecisionType => arena.text("DOUBLE PRECISION"),
             Type::TimestampType => arena.text("TIMESTAMP"),
-            Type::CharacterType => arena.text("CHAR"),
-            Type::CharacterVaryingType => arena.text("VARCHAR"),
+            Type::CharacterType(None) => arena.text("CHAR"),
+            Type::CharacterType(Some(n)) => arena.text(format!("CHAR({n})")),
+            // the two-word spelling, which parses as a type in every type position (a one-word
+            // `VARCHAR(n)` is a call outside a CAST target or a MAP type)
+            Type::CharacterVaryingType(None) => arena.text("CHARACTER VARYING"),
+            Type::CharacterVaryingType(Some(n)) => arena.text(format!("CHARACTER VARYING({n})")),
             Type::MissingType => arena.text("MISSING"),
             Type::StringType => arena.text("STRING"),
             Type::SymbolType => arena.text("SYMBOL"),

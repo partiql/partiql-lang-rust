@@ -1515,9 +1515,12 @@ mod tests {
             for (query, expected) in [
                 (
                     "CAST('abc' AS character varying(5))",
-                    "CHARACTER VARYING(5)",
+                    "CharacterVaryingType(Some(5))",
                 ),
-                ("CAST('abc' AS CHAR VARYING(5))", "CHAR VARYING(5)"),
+                (
+                    "CAST('abc' AS CHAR VARYING(5))",
+                    "CharacterVaryingType(Some(5))",
+                ),
             ] {
                 assert_eq!(words(&cast_type(query)), expected, "{query}");
             }
@@ -1530,7 +1533,7 @@ mod tests {
             }
             match cast_type("CAST(x AS MAP<VARCHAR(3), MAP<STRING, BIGINT>>)") {
                 ast::Type::MapType(k, v) => {
-                    assert_eq!(words(&k), "VARCHAR(3)");
+                    assert_eq!(words(&k), "CharacterVaryingType(Some(3))");
                     assert!(matches!(*v, ast::Type::MapType(_, _)));
                 }
                 other => panic!("{other:?}"),
@@ -1577,11 +1580,11 @@ mod tests {
             );
             assert_eq!(
                 cast_type("CAST('a' AS CHARACTER VARYING)"),
-                ast::Type::CharacterVaryingType
+                ast::Type::CharacterVaryingType(None)
             );
             assert_eq!(
                 cast_type("CAST('a' AS char varying)"),
-                ast::Type::CharacterVaryingType
+                ast::Type::CharacterVaryingType(None)
             );
             // A map's key and value types are any type name a CAST target may be, with any
             // parameters; which key types are valid is left to planning.
@@ -1612,7 +1615,7 @@ mod tests {
             );
             for query in [
                 "CAST(x AS MAP<BAG, DYNAMIC>)",
-                "CAST(x AS MAP<INT(3), VARCHAR(3, 4)>)",
+                "CAST(x AS MAP<INT(3), DECIMAL(3, 4)>)",
                 "x IS MAP<STRING, TIME(10)>",
                 "x IS MAP<STRING, DYNAMIC>",
             ] {
@@ -1804,6 +1807,190 @@ mod tests {
             assert_eq!(b.kind, ast::BinOpKind::Eq);
             parse!("SELECT b & b FROM T");
             parse!("SELECT b & 3 FROM T");
+        }
+    }
+
+    mod char_string_types {
+        use super::*;
+        use ast::Type::{CharacterType, CharacterVaryingType};
+
+        /// The type of `CAST(... AS <type>)`, the named type argument `AS`.
+        fn cast_type(q: &str) -> ast::Type {
+            match parse_expr(q) {
+                ast::Expr::Call(c) => match &c.node.args[1].node {
+                    ast::CallArg::NamedType(t) => t.ty.clone(),
+                    other => panic!("{q}: not a type: {other:?}"),
+                },
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        // Every spelling of a character string type, with or without a length, is one `Type`
+        // with the length, in every position the parser builds a type.
+        #[test]
+        fn one_shape_for_every_spelling() {
+            for (ty, expected) in [
+                ("VARCHAR", CharacterVaryingType(None)),
+                ("varchar(3)", CharacterVaryingType(Some(3))),
+                ("CHAR VARYING", CharacterVaryingType(None)),
+                ("CHAR VARYING(3)", CharacterVaryingType(Some(3))),
+                ("CHARACTER VARYING", CharacterVaryingType(None)),
+                ("character varying(3)", CharacterVaryingType(Some(3))),
+                ("CHAR", CharacterType(None)),
+                ("CHAR(2)", CharacterType(Some(2))),
+                ("CHARACTER", CharacterType(None)),
+                ("Character(2)", CharacterType(Some(2))),
+                (
+                    "VARCHAR(2147483647)",
+                    CharacterVaryingType(Some(2147483647)),
+                ),
+            ] {
+                // a CAST target
+                assert_eq!(
+                    cast_type(&format!("CAST(x AS {ty})")),
+                    expected,
+                    "CAST {ty}"
+                );
+                // a MAP key and value type
+                assert_eq!(
+                    cast_type(&format!("CAST(x AS MAP<{ty}, {ty}>)")),
+                    ast::Type::MapType(Box::new(expected.clone()), Box::new(expected.clone())),
+                    "MAP {ty}"
+                );
+            }
+        }
+
+        // A length is one integer from 1 to 2147483647, in every position.
+        #[test]
+        fn length_errors() {
+            for ty in [
+                "VARCHAR(0)",
+                "VARCHAR(2147483648)",
+                "VARCHAR(3, 4)",
+                "VARCHAR(a)",
+                "VARCHAR(1.5)",
+                "CHAR(0)",
+                "CHARACTER VARYING(0)",
+                "CHAR VARYING(2147483648)",
+            ] {
+                for q in [
+                    format!("CAST(x AS {ty})"),
+                    format!("CAST(x AS MAP<STRING, {ty}>)"),
+                ] {
+                    let errors = format!("{:?}", parse_partiql(&q).unwrap_err().errors);
+                    // in a MAP type, a parameter that is a name is a syntax error first
+                    if ty == "VARCHAR(a)" && q.contains("MAP") {
+                        continue;
+                    }
+                    assert!(
+                        errors.contains(
+                            "a character string length must be an integer from 1 to 2147483647"
+                        ),
+                        "{q}: {errors}"
+                    );
+                }
+            }
+        }
+
+        // The printer writes the one shape back as `CHAR [(n)]` or `CHARACTER VARYING [(n)]`,
+        // which parses to the same tree.
+        #[test]
+        fn round_trip() {
+            use partiql_common::pretty::ToPretty;
+            for (q, printed) in [
+                (
+                    "CAST(x AS CHARACTER VARYING(3))",
+                    r#"CAST(x, "AS":CHARACTER VARYING(3))"#,
+                ),
+                ("CAST(x AS char)", r#"CAST(x, "AS":CHAR)"#),
+                (
+                    "CAST(x AS MAP<CHAR VARYING, CHARACTER(2)>)",
+                    r#"CAST(x, "AS":MAP<CHARACTER VARYING, CHAR(2)>)"#,
+                ),
+            ] {
+                assert_eq!(parse!(q).to_pretty_string(80).unwrap(), printed, "{q}");
+                assert_round_trip(q);
+            }
+        }
+
+        // The CAST special form keeps the spelling of `AS` and of the name CAST, so `as` in
+        // any case and a quoted `"CAST"` make the same type, and the same length errors.
+        #[test]
+        fn any_spelling_of_cast_and_as() {
+            for q in [
+                "cast(x as varchar(3))",
+                "Cast(x As VarChar(3))",
+                r#""CAST"(x AS VARCHAR(3))"#,
+                r#"cast(x, "as": varchar(3))"#,
+            ] {
+                assert_eq!(cast_type(q), CharacterVaryingType(Some(3)), "{q}");
+            }
+            for q in [
+                "cast(x as varchar(0))",
+                "cast(x as varchar(a))",
+                r#""CAST"(x AS VARCHAR(0))"#,
+            ] {
+                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
+                assert!(
+                    errors.contains(
+                        "a character string length must be an integer from 1 to 2147483647"
+                    ),
+                    "{q}: {errors}"
+                );
+            }
+        }
+
+        // The printed type parses back to the same tree in every position a named type
+        // argument may take, not only as a CAST target.
+        #[test]
+        fn round_trip_outside_cast() {
+            for q in [
+                r#"f(x, "to": CHAR VARYING(3))"#,
+                r#"f(x, "to": CHARACTER VARYING)"#,
+                "cast(x as CHAR VARYING(3))",
+                "SELECT CAST(x AS MAP<VARCHAR, CHAR VARYING(3)>) FROM t",
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        // A quoted name is a user-defined name, not a character string type; other calls and
+        // names are not types either.
+        #[test]
+        fn other_names_are_unchanged() {
+            match parse_expr(r#"CAST(x AS "VARCHAR")"#) {
+                ast::Expr::Call(c) => assert!(
+                    matches!(&c.node.args[1].node, ast::CallArg::Named(_)),
+                    "{c:?}"
+                ),
+                other => panic!("{other:?}"),
+            }
+            for q in [
+                "varchar(3)",
+                "SELECT varchar, char(1) FROM t",
+                r#"f(x, "AS": varchar)"#,
+            ] {
+                let tree = format!("{:?}", parse!(q));
+                assert!(!tree.contains("CharacterVaryingType"), "{q}: {tree}");
+                assert!(!tree.contains("CharacterType"), "{q}: {tree}");
+            }
+            assert_eq!(
+                cast_type("CAST(x AS MAP<\"VARCHAR\", INT>)"),
+                ast::Type::MapType(
+                    Box::new(ast::Type::CustomType(ast::CustomType {
+                        parts: vec![ast::CustomTypePart::Name(ast::SymbolPrimitive {
+                            value: "VARCHAR".to_string(),
+                            case: ast::CaseSensitivity::CaseSensitive,
+                        })],
+                    })),
+                    Box::new(ast::Type::CustomType(ast::CustomType {
+                        parts: vec![ast::CustomTypePart::Name(ast::SymbolPrimitive {
+                            value: "INT".to_string(),
+                            case: ast::CaseSensitivity::CaseInsensitive,
+                        })],
+                    })),
+                )
+            );
         }
     }
 
