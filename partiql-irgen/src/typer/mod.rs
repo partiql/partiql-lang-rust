@@ -1,0 +1,557 @@
+//! The typer: types the untyped plan bottom-up, resolving variables, and builds the
+//! [`partiql_ir`] plan.
+//!
+//! Typing rules (slice A):
+//! - literals carry the type conversion gave them; `NULL` and `MISSING` are `Undefined`;
+//! - a scan's binding is its source's element type (`DYNAMIC` for `DYNAMIC`, the value itself
+//!   for a non-collection); a filter keeps its input's schema; a projection's bindings are its
+//!   expressions' types; `SELECT VALUE` is a `BAG` of its constructor's type;
+//! - paths: see [`Typer::path_key`], [`Typer::path_symbol`], [`Typer::path_index`];
+//! - a struct constructor whose keys are all string literals is a `ROW` of its fields in order
+//!   (duplicates kept), else a `STRUCT`; a collection's element type is
+//!   [`shapes::collapse_literals`] of its values' types (`DYNAMIC` when empty);
+//! - `TUPLEUNION` concatenates the fields of `ROW` arguments; the `TUPLEUNION` of `SELECT *`
+//!   and `x.*` items becomes a struct constructor when every argument is a row.
+//!
+//! A failed expression reports a problem and becomes an error node, typed `Dynamic` in the plan;
+//! for typing its parents, some failures count as `Undefined` (an unresolved variable, a key
+//! step on a non-struct or a key a row does not have) and the others as `Dynamic`.
+
+mod scope;
+pub(crate) mod shapes;
+
+use std::rc::Rc;
+
+use partiql_catalog::typed::{resolve_table, Identifier, Session};
+use partiql_ir::{
+    QualifiedName, Rel as IrRel, RelField, RelType, Rex as IrRex, RexOp, StructEntry,
+};
+use partiql_types::{PartiqlShape, ShapeKind, Static};
+use partiql_value::Value;
+
+use crate::internal::{self, CollKind, LitType, Rel, RelOp, Rex, TupleUnionArg, VarScope};
+use crate::problems::{Problem, ProblemCode};
+use scope::{Binding, Schema, Scopes, Strategy};
+
+/// A typed expression: the plan node and the type its parents see (which differs from the
+/// node's own type only for an error node).
+#[derive(Debug, Clone)]
+struct Typed {
+    rex: IrRex,
+    ty: PartiqlShape,
+}
+
+impl Typed {
+    fn of(rex: IrRex) -> Self {
+        let ty = rex.ty().clone();
+        Typed { rex, ty }
+    }
+}
+
+pub(crate) struct Typer<'s> {
+    session: &'s Session,
+    problems: &'s mut Vec<Problem>,
+}
+
+impl<'s> Typer<'s> {
+    pub(crate) fn new(session: &'s Session, problems: &'s mut Vec<Problem>) -> Self {
+        Typer { session, problems }
+    }
+
+    /// Types the statement's expression, which sees no bindings and resolves tables first.
+    pub(crate) fn statement(&mut self, root: &Rex) -> IrRex {
+        let scopes = Scopes::default().push(Rc::new(vec![]));
+        self.rex(root, &scopes, Strategy::Global).rex
+    }
+
+    /// Reports `code` and returns an error node that its parents see as `ty`.
+    fn error(&mut self, code: ProblemCode, message: impl Into<String>, ty: PartiqlShape) -> Typed {
+        self.problems.push(Problem::new(code, message));
+        Typed {
+            rex: IrRex::error(),
+            ty,
+        }
+    }
+
+    fn rel(&mut self, rel: &Rel, outer: &Scopes) -> IrRel {
+        match &rel.op {
+            RelOp::Scan(rex) => {
+                let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
+                let ty = relation(&rel.bindings, [shapes::source_element(&t.ty)]);
+                IrRel::scan(ty, t.rex)
+            }
+            RelOp::Filter(input, predicate) => {
+                let input = self.rel(input, outer);
+                let p = self.rex(predicate, &outer.push(schema(&input)), Strategy::Local);
+                IrRel::filter(input.ty().clone(), input, p.rex)
+            }
+            RelOp::Project(input, projections) => {
+                let input = self.rel(input, outer);
+                let scopes = outer.push(schema(&input));
+                let typed: Vec<Typed> = projections
+                    .iter()
+                    .map(|p| self.rex(p, &scopes, Strategy::Local))
+                    .collect();
+                let ty = relation(&rel.bindings, typed.iter().map(|t| t.ty.clone()));
+                IrRel::project(ty, input, typed.into_iter().map(|t| t.rex).collect())
+            }
+            RelOp::Error => {
+                let ty = relation(
+                    &rel.bindings,
+                    rel.bindings.iter().map(|_| PartiqlShape::Dynamic),
+                );
+                IrRel::scan(ty, IrRex::error())
+            }
+        }
+    }
+
+    fn rex(&mut self, rex: &Rex, scopes: &Scopes, strategy: Strategy) -> Typed {
+        match rex {
+            Rex::Lit(value, ty) => Typed::of(IrRex::lit(lit_type(*ty), value.clone())),
+            Rex::Var(id, scope) => {
+                let strategy = match scope {
+                    VarScope::Default => strategy,
+                    VarScope::Local => Strategy::Local,
+                };
+                match self.resolve(id, scopes, strategy) {
+                    Some(resolved) => self.rex(&resolved, scopes, strategy),
+                    None => self.error(
+                        ProblemCode::VarRefNotFound,
+                        format!(
+                            "variable {id} not found (in scope: {})",
+                            scopes.local_names().join(", ")
+                        ),
+                        PartiqlShape::Undefined,
+                    ),
+                }
+            }
+            Rex::Local { depth, offset } => {
+                let ty = scopes
+                    .get(*depth, *offset)
+                    .map(|b| b.ty.clone())
+                    .expect("a resolved variable is in scope");
+                Typed::of(IrRex::var(ty, *depth, *offset))
+            }
+            Rex::Table(name, schema) => Typed::of(IrRex::table(schema.clone(), name.clone())),
+            Rex::PathKey(root, key) => {
+                let root = self.rex(root, scopes, strategy);
+                let key = self.rex(key, scopes, strategy);
+                self.path_key(root, key)
+            }
+            Rex::PathSymbol(root, symbol) => {
+                let root = self.rex(root, scopes, strategy);
+                self.path_symbol(root, symbol, scopes)
+            }
+            Rex::PathIndex(root, index) => {
+                let root = self.rex(root, scopes, strategy);
+                let index = self.rex(index, scopes, strategy);
+                self.path_index(root, index)
+            }
+            Rex::Collection(kind, values) => {
+                let values: Vec<Typed> = values
+                    .iter()
+                    .map(|v| self.rex(v, scopes, strategy))
+                    .collect();
+                let element = if values.is_empty() {
+                    PartiqlShape::Dynamic
+                } else {
+                    shapes::collapse_literals(&values.iter().map(|v| &v.ty).collect::<Vec<_>>())
+                };
+                let values = values.into_iter().map(|v| v.rex).collect();
+                Typed::of(match kind {
+                    CollKind::Bag => IrRex::bag(shapes::bag(element), values),
+                    CollKind::Array => IrRex::array(shapes::array(element), values),
+                })
+            }
+            Rex::Struct(fields) => {
+                let fields: Vec<(Typed, Typed)> = fields
+                    .iter()
+                    .map(|(k, v)| (self.rex(k, scopes, strategy), self.rex(v, scopes, strategy)))
+                    .collect();
+                Typed::of(struct_of(fields))
+            }
+            Rex::TupleUnion(args) => self.tuple_union(args, scopes, strategy),
+            Rex::Select(rel) => {
+                let rel = self.rel(rel, scopes);
+                let row = rel
+                    .ty()
+                    .fields()
+                    .first()
+                    .map(|f| f.ty().clone())
+                    .unwrap_or(PartiqlShape::Dynamic);
+                let constructor = IrRex::var(row.clone(), 0, 0);
+                Typed::of(IrRex::select(shapes::bag(row), rel, constructor))
+            }
+            Rex::Error => Typed {
+                rex: IrRex::error(),
+                ty: PartiqlShape::Dynamic,
+            },
+        }
+    }
+
+    /// What `id` refers to, as an untyped expression over resolved variables and tables, or
+    /// `None`.
+    fn resolve(&mut self, id: &Identifier, scopes: &Scopes, strategy: Strategy) -> Option<Rex> {
+        match strategy {
+            Strategy::Local => self
+                .resolve_name(id, scopes)
+                .or_else(|| self.resolve_table(id))
+                .or_else(|| resolve_field(id, scopes)),
+            Strategy::Global => self
+                .resolve_table(id)
+                .or_else(|| self.resolve_name(id, scopes))
+                .or_else(|| resolve_field(id, scopes)),
+        }
+    }
+
+    /// A local binding named by `id`'s first part; the other parts are a path on it.
+    fn resolve_name(&self, id: &Identifier, scopes: &Scopes) -> Option<Rex> {
+        let mut parts = id.parts();
+        let head = parts.next()?;
+        let (depth, offset) = scopes.match_root(head)?;
+        Some(internal::to_path(Rex::Local { depth, offset }, parts))
+    }
+
+    /// A table named by a prefix of `id`; the other parts are a path on it.
+    fn resolve_table(&mut self, id: &Identifier) -> Option<Rex> {
+        match resolve_table(self.session, id) {
+            Ok(Some(found)) => {
+                let t = found.table();
+                let name = QualifiedName::new(
+                    found.catalog(),
+                    t.name().namespace().levels().iter().cloned(),
+                    t.name().name(),
+                );
+                let root = Rex::Table(name, t.schema().clone());
+                Some(internal::to_path(root, found.path()))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                self.problems
+                    .push(Problem::new(ProblemCode::InternalError, e.to_string()));
+                None
+            }
+        }
+    }
+
+    /// A key step `root[key]` with a string key:
+    /// - on `DYNAMIC` (or `VARIANT`): `DYNAMIC`;
+    /// - a key that is not a `STRING`: never succeeds (seen as `DYNAMIC`);
+    /// - on a non-struct: never succeeds (seen as `Undefined`);
+    /// - a key that is not a string literal: `DYNAMIC`;
+    /// - on a `STRUCT`: `DYNAMIC`; on a `ROW`: the type of its fields with exactly that name
+    ///   (`DYNAMIC` if they differ), and never succeeds (`Undefined`) when there is none.
+    fn path_key(&mut self, root: Typed, key: Typed) -> Typed {
+        if shapes::is_dynamic(&root.ty) {
+            return Typed::of(IrRex::path_key(PartiqlShape::Dynamic, root.rex, key.rex));
+        }
+        if shapes::kind(&root.ty) == Some(ShapeKind::Map) {
+            return self.error(
+                ProblemCode::NotImplemented,
+                "not implemented yet: map key access",
+                PartiqlShape::Dynamic,
+            );
+        }
+        if shapes::kind(&key.ty) != Some(ShapeKind::String) {
+            return self.error(
+                ProblemCode::PathKeyNeverSucceeds,
+                "the key of a key step is not a string",
+                PartiqlShape::Dynamic,
+            );
+        }
+        if !shapes::is_struct(&root.ty) {
+            return self.error(
+                ProblemCode::PathKeyNeverSucceeds,
+                "a key step on a value that is not a struct",
+                PartiqlShape::Undefined,
+            );
+        }
+        let Some(text) = string_literal(&key.rex) else {
+            return Typed::of(IrRex::path_key(PartiqlShape::Dynamic, root.rex, key.rex));
+        };
+        let ty = match shapes::row_fields(&root.ty) {
+            None => PartiqlShape::Dynamic,
+            Some(fields) => {
+                let found: Vec<&PartiqlShape> = fields
+                    .iter()
+                    .filter(|(n, _)| *n == text)
+                    .map(|(_, t)| *t)
+                    .collect();
+                if found.is_empty() {
+                    return self.error(
+                        ProblemCode::PathKeyNeverSucceeds,
+                        format!("the row has no field {text:?}"),
+                        PartiqlShape::Undefined,
+                    );
+                }
+                shapes::any_of(found)
+            }
+        };
+        Typed::of(IrRex::path_key(ty, root.rex, key.rex))
+    }
+
+    /// A symbol step `root.symbol` (names compared ignoring case):
+    /// - on `DYNAMIC` (or `VARIANT`): `DYNAMIC`;
+    /// - on a non-struct: never succeeds (seen as `DYNAMIC`);
+    /// - on a `STRUCT`: a `DYNAMIC` symbol step;
+    /// - on a `ROW`: the type of the fields the symbol matches (`DYNAMIC` if they differ); when
+    ///   they all have one name, a key step with that exact name; when names differ, a symbol
+    ///   step; no field matches: an unresolved variable (seen as `DYNAMIC`).
+    fn path_symbol(&mut self, root: Typed, symbol: &str, scopes: &Scopes) -> Typed {
+        if shapes::is_dynamic(&root.ty) {
+            return Typed::of(IrRex::path_symbol(PartiqlShape::Dynamic, root.rex, symbol));
+        }
+        if !shapes::is_struct(&root.ty) {
+            return self.error(
+                ProblemCode::PathSymbolNeverSucceeds,
+                format!("a symbol step .{symbol} on a value that is not a struct"),
+                PartiqlShape::Dynamic,
+            );
+        }
+        let Some(fields) = shapes::row_fields(&root.ty) else {
+            return Typed::of(IrRex::path_symbol(PartiqlShape::Dynamic, root.rex, symbol));
+        };
+        let matched: Vec<(&str, &PartiqlShape)> = fields
+            .into_iter()
+            .filter(|(n, _)| partiql_catalog::typed::equals_ignore_case(n, symbol))
+            .collect();
+        if matched.is_empty() {
+            return self.error(
+                ProblemCode::VarRefNotFound,
+                format!(
+                    "field {symbol} not found (in scope: {})",
+                    scopes.local_names().join(", ")
+                ),
+                PartiqlShape::Dynamic,
+            );
+        }
+        let ty = shapes::any_of(matched.iter().map(|(_, t)| *t));
+        let first = matched[0].0;
+        if matched.iter().all(|(n, _)| *n == first) {
+            let key = IrRex::lit(shapes::of(Static::String), Value::from(first));
+            Typed::of(IrRex::path_key(ty, root.rex, key))
+        } else {
+            Typed::of(IrRex::path_symbol(ty, root.rex, symbol))
+        }
+    }
+
+    /// An index step `root[index]`:
+    /// - on `DYNAMIC` (or `VARIANT`): `DYNAMIC`;
+    /// - an index that is not an exact integer (`TINYINT` .. `BIGINT`, `NUMERIC`), or a root
+    ///   that is not an `ARRAY`: never succeeds (seen as `DYNAMIC`);
+    /// - else the array's element type.
+    fn path_index(&mut self, root: Typed, index: Typed) -> Typed {
+        if shapes::is_dynamic(&root.ty) {
+            return Typed::of(IrRex::path_index(
+                PartiqlShape::Dynamic,
+                root.rex,
+                index.rex,
+            ));
+        }
+        if shapes::kind(&root.ty) == Some(ShapeKind::Map) {
+            return self.error(
+                ProblemCode::NotImplemented,
+                "not implemented yet: map index access",
+                PartiqlShape::Dynamic,
+            );
+        }
+        let integer = matches!(
+            shapes::kind(&index.ty),
+            Some(
+                ShapeKind::TinyInt
+                    | ShapeKind::SmallInt
+                    | ShapeKind::Integer
+                    | ShapeKind::BigInt
+                    | ShapeKind::Numeric
+            )
+        );
+        if !integer || shapes::kind(&root.ty) != Some(ShapeKind::Array) {
+            return self.error(
+                ProblemCode::PathIndexNeverSucceeds,
+                "an index step on a value that is not an array, or with an index that is not an integer",
+                PartiqlShape::Dynamic,
+            );
+        }
+        let ty = shapes::element(&root.ty)
+            .cloned()
+            .unwrap_or(PartiqlShape::Dynamic);
+        Typed::of(IrRex::path_index(ty, root.rex, index.rex))
+    }
+
+    /// `TUPLEUNION(args)`. When every argument is a row-typed struct constructor or the operand
+    /// of a star item (`x.*`, `SELECT *`) that is a row, the call is the struct of all their
+    /// fields in order, a star operand's fields read by key. Otherwise the arguments' fields are
+    /// concatenated: a row of them when every argument is a row (absent values ignored), a
+    /// `STRUCT` when one is a `STRUCT`, `DYNAMIC` when one is dynamic, and a type mismatch when
+    /// one is not a struct.
+    fn tuple_union(
+        &mut self,
+        args: &[TupleUnionArg],
+        scopes: &Scopes,
+        strategy: Strategy,
+    ) -> Typed {
+        let mut typed = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                TupleUnionArg::Expr(e) => typed.push((false, self.rex(e, scopes, strategy))),
+                TupleUnionArg::Star(e) => {
+                    let before = self.problems.len();
+                    let t = self.rex(e, scopes, strategy);
+                    // A star item tests and reads its operand three times (`CASE WHEN x IS
+                    // STRUCT THEN x ELSE {'_n': x} END`), so its problems are reported thrice.
+                    let again: Vec<Problem> = self.problems[before..].to_vec();
+                    self.problems.extend(again.iter().cloned());
+                    self.problems.extend(again);
+                    typed.push((true, t));
+                }
+            }
+        }
+        let replaceable = typed.iter().all(|(star, t)| {
+            if *star {
+                shapes::kind(&t.ty) == Some(ShapeKind::Row)
+            } else {
+                matches!(t.rex.op(), RexOp::Struct { .. })
+                    && shapes::kind(&t.ty) == Some(ShapeKind::Row)
+            }
+        });
+        if replaceable {
+            let mut fields: Vec<(String, PartiqlShape)> = Vec::new();
+            let mut entries = Vec::new();
+            for (star, t) in typed {
+                let row: Vec<(String, PartiqlShape)> = shapes::row_fields(&t.ty)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(n, ty)| (n.to_string(), ty.clone()))
+                    .collect();
+                if star {
+                    for (name, ty) in &row {
+                        let key =
+                            IrRex::lit(shapes::of(Static::String), Value::from(name.as_str()));
+                        let value = IrRex::path_key(ty.clone(), t.rex.clone(), key.clone());
+                        entries.push(StructEntry::new(key, value));
+                    }
+                } else if let (_, RexOp::Struct { fields, .. }) = t.rex.into_parts() {
+                    entries.extend(fields);
+                }
+                fields.extend(row);
+            }
+            let ty = shapes::row(fields.iter().map(|(n, t)| (n.as_str(), t.clone())));
+            return Typed::of(IrRex::struct_(ty, entries));
+        }
+        if typed.iter().any(|(star, _)| *star) {
+            return self.error(
+                ProblemCode::NotImplemented,
+                "not implemented yet: SELECT * or x.* over a value that is not a row",
+                PartiqlShape::Dynamic,
+            );
+        }
+        let mut fields: Vec<(String, PartiqlShape)> = Vec::new();
+        let (mut open, mut dynamic, mut other) = (false, false, false);
+        for (_, t) in &typed {
+            match shapes::kind(&t.ty) {
+                Some(ShapeKind::Unknown) => {}
+                Some(ShapeKind::Row) => fields.extend(
+                    shapes::row_fields(&t.ty)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(n, ty)| (n.to_string(), ty.clone())),
+                ),
+                Some(ShapeKind::Struct) => open = true,
+                Some(ShapeKind::Dynamic | ShapeKind::Variant) => dynamic = true,
+                _ => other = true,
+            }
+        }
+        let ty = if other {
+            return self.error(
+                ProblemCode::FunctionTypeMismatch,
+                "TUPLEUNION of a value that is not a struct",
+                PartiqlShape::Dynamic,
+            );
+        } else if dynamic {
+            PartiqlShape::Dynamic
+        } else if open {
+            shapes::any_struct()
+        } else {
+            shapes::row(fields.iter().map(|(n, t)| (n.as_str(), t.clone())))
+        };
+        Typed::of(IrRex::spread(
+            ty,
+            typed.into_iter().map(|(_, t)| t.rex).collect(),
+        ))
+    }
+}
+
+/// A binding whose value has a field named by `id`'s first part; all of `id` is a path on it.
+fn resolve_field(id: &Identifier, scopes: &Scopes) -> Option<Rex> {
+    let head = id.parts().next()?;
+    let (depth, offset) = scopes.match_struct(head)?;
+    Some(internal::to_path(Rex::Local { depth, offset }, id.parts()))
+}
+
+fn lit_type(ty: LitType) -> PartiqlShape {
+    match ty {
+        LitType::Bool => shapes::of(Static::Bool),
+        LitType::Integer => shapes::of(Static::Int32),
+        LitType::BigInt => shapes::of(Static::Int64),
+        LitType::Decimal { precision, scale } => shapes::of(Static::DecimalP(precision, scale)),
+        LitType::Double => shapes::of(Static::Float64),
+        LitType::String => shapes::of(Static::String),
+        LitType::Absent => PartiqlShape::Undefined,
+    }
+}
+
+/// The text of a string literal node.
+fn string_literal(rex: &IrRex) -> Option<&str> {
+    match (rex.op(), shapes::kind(rex.ty())) {
+        (
+            RexOp::Lit {
+                value: Value::String(s),
+                ..
+            },
+            Some(ShapeKind::String),
+        ) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// A struct constructor: a `ROW` of its fields when every key is a string literal, else a
+/// `STRUCT`.
+fn struct_of(fields: Vec<(Typed, Typed)>) -> IrRex {
+    let names: Option<Vec<(String, PartiqlShape)>> = fields
+        .iter()
+        .map(|(k, v)| string_literal(&k.rex).map(|n| (n.to_string(), v.ty.clone())))
+        .collect();
+    let ty = match &names {
+        Some(names) => shapes::row(names.iter().map(|(n, t)| (n.as_str(), t.clone()))),
+        None => shapes::any_struct(),
+    };
+    let entries = fields
+        .into_iter()
+        .map(|(k, v)| StructEntry::new(k.rex, v.rex))
+        .collect();
+    IrRex::struct_(ty, entries)
+}
+
+/// A relation type of `names` with `types`.
+fn relation(names: &[String], types: impl IntoIterator<Item = PartiqlShape>) -> RelType {
+    let fields = names
+        .iter()
+        .zip(types)
+        .map(|(n, t)| RelField::new(n.clone(), t))
+        .collect();
+    RelType::new(fields, false)
+}
+
+/// The scope a relation's output forms.
+fn schema(rel: &IrRel) -> Schema {
+    Rc::new(
+        rel.ty()
+            .fields()
+            .iter()
+            .map(|f| Binding {
+                name: f.name().to_string(),
+                ty: f.ty().clone(),
+            })
+            .collect(),
+    )
+}

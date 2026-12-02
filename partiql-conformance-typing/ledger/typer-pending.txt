@@ -1,0 +1,301 @@
+# Typer suite cases the typed planner does not pass yet, with the reason (see src/ledger.rs).
+TestProvider/000: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef; slice C, query features: RelWith, WithListElement
+TestProvider/001: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RoutineRef
+TestProvider/002: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RoutineRef
+TestProvider/008: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RoutineRef
+TestProvider/025: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/026: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/027: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/028: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/029: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/030: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/031: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/032: slice B, calls and operators: the reference reports their problems
+TestProvider/033: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/034: slice B, calls and operators: the reference reports their problems
+TestProvider/035: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/036: slice B, calls and operators: the reference reports their problems
+TestProvider/037: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/038: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/039: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/040: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/041: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/042: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/043: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/044: slice B, calls and operators: the reference reports their problems
+TestProvider/045: slice B, calls and operators: the reference reports their problems
+TestProvider/046: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/047: slice C, query features: RelLimit
+TestProvider/048: slice C, query features: RelLimit
+TestProvider/049: slice C, query features: RelLimit, RelOffset
+TestProvider/050: slice C, query features: RelLimit
+TestProvider/051: slice B, calls and operators: RexCast
+TestProvider/052: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/058: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/059: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/060: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/061: slice B, calls and operators: RexCall, RexCast, RoutineRef
+TestProvider/062: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/063: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/064: slice B, calls and operators: RexCall, RoutineRef
+TestProvider/065: slice B, calls and operators: the reference reports their problems
+TestProvider/066: the PLR parser rejects the text
+aggregationCases/000: slice B, calls and operators: RoutineRef; slice C, query features: RelAggregate, RelAggregate.Measure
+aggregationCases/001: slice B, calls and operators: RoutineRef; slice C, query features: RelAggregate, RelAggregate.Measure
+aggregationCases/002: slice B, calls and operators: RoutineRef; slice C, query features: RelAggregate, RelAggregate.Measure
+aggregationCases/003: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef; slice C, query features: RelAggregate, RelAggregate.Measure, RelJoin, RexSubquery
+bitwiseAnd/000: the PLR parser rejects the text
+bitwiseAnd/001: the PLR parser rejects the text
+bitwiseAnd/002: the PLR parser rejects the text
+bitwiseAnd/003: the PLR parser rejects the text
+bitwiseAnd/004: the PLR parser rejects the text
+bitwiseAnd/005: the PLR parser rejects the text
+bitwiseAnd/006: the PLR parser rejects the text
+bitwiseAnd/007: the PLR parser rejects the text
+bitwiseAnd/008: the PLR parser rejects the text
+bitwiseAnd/009: the PLR parser rejects the text
+bitwiseAnd/010: the PLR parser rejects the text
+bitwiseAnd/011: the PLR parser rejects the text
+bitwiseAnd/012: the PLR parser rejects the text
+caseWhens/000: slice B, calls and operators: RexCase, RexCase.Branch
+caseWhens/001: slice B, calls and operators: RexCase, RexCase.Branch
+caseWhens/002: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/003: slice B, calls and operators: RexCase, RexCase.Branch
+caseWhens/004: slice B, calls and operators: RexCase, RexCase.Branch
+caseWhens/005: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/006: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/007: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/008: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/009: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/010: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/011: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/012: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/013: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/014: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/015: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/016: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/017: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/018: slice B, calls and operators: RexCast, RexCoalesce
+caseWhens/019: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/020: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/021: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/022: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/023: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/024: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/025: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/026: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/027: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/028: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/029: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/030: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/031: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/032: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/033: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/034: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/035: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/036: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/037: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/038: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/039: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/040: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/041: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/042: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/043: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/044: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/045: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/046: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/047: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/048: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/049: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/050: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+caseWhens/051: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
+castCases/000: slice B, calls and operators: RexCast
+castCases/001: slice B, calls and operators: RexCast
+castCases/002: slice B, calls and operators: RexCast
+castCases/003: slice B, calls and operators: RexCast
+castCases/004: slice B, calls and operators: RexCast
+castCases/005: slice B, calls and operators: RexCast
+coalesce/000: slice B, calls and operators: RexCoalesce
+coalesce/001: slice B, calls and operators: RexCoalesce
+coalesce/002: slice B, calls and operators: RexCoalesce
+coalesce/003: slice B, calls and operators: RexCoalesce
+coalesce/004: slice B, calls and operators: RexCoalesce
+coalesce/005: slice B, calls and operators: RexCoalesce
+coalesce/006: slice B, calls and operators: RexCoalesce
+coalesce/007: slice B, calls and operators: RexCoalesce
+coalesce/008: slice B, calls and operators: RexCoalesce
+coalesce/009: slice B, calls and operators: RexCoalesce
+coalesce/010: slice B, calls and operators: RexCoalesce
+coalesce/011: slice B, calls and operators: RexCoalesce
+coalesce/012: slice B, calls and operators: RexCoalesce
+coalesce/013: slice B, calls and operators: RexCoalesce
+coalesce/014: slice B, calls and operators: RexCoalesce
+coalesce/015: slice B, calls and operators: RexCoalesce
+coalesce/016: slice B, calls and operators: RexCoalesce
+coalesce/017: slice B, calls and operators: RexCoalesce
+decimalCastCases/000: slice B, calls and operators: RexCast
+decimalCastCases/001: slice B, calls and operators: RexCast
+decimalCastCases/002: slice B, calls and operators: RexCast
+decimalCastCases/003: slice B, calls and operators: RexCast
+decimalCastCases/004: slice B, calls and operators: RexCast
+decimalCastCases/005: slice B, calls and operators: RexCast
+decimalCastCases/006: slice B, calls and operators: RexCast
+decimalCastCases/007: slice B, calls and operators: RexCast
+decimalCastCases/008: slice B, calls and operators: RexCast
+decimalCastCases/009: slice B, calls and operators: RexCast
+decimalCastCases/010: slice B, calls and operators: RexCast
+decimalCastCases/011: slice B, calls and operators: RexCast
+decimalCastCases/012: slice B, calls and operators: RexCast
+decimalCastCases/013: slice B, calls and operators: RexCast
+distinctClauseCases/000: slice C, query features: RelDistinct
+distinctClauseCases/001: slice C, query features: Collation, RelDistinct, RelSort
+distinctClauseCases/002: slice C, query features: RelDistinct
+distinctClauseCases/003: slice C, query features: Collation, RelDistinct, RelSort
+distinctClauseCases/004: slice C, query features: RelDistinct
+distinctClauseCases/005: slice C, query features: Collation, RelDistinct, RelSort
+dynamicCalls/000: slice B, calls and operators: RexCast, RexDispatch, RoutineRef
+dynamicCalls/001: slice B, calls and operators: RexCast, RexDispatch, RoutineRef
+dynamicCalls/002: slice B, calls and operators: RexCast, RexDispatch, RoutineRef
+dynamicCalls/003: slice B, calls and operators: RexCast, RexDispatch, RoutineRef
+dynamicCalls/004: slice B, calls and operators: the reference reports their problems
+dynamicCalls/005: slice B, calls and operators: RexDispatch, RoutineRef
+dynamicCalls/006: slice B, calls and operators: RexDispatch, RoutineRef
+dynamicCalls/007: slice B, calls and operators: RexCall, RoutineRef
+exceptSchemaCases/000: slice C, query features: RelExcept
+exceptSchemaCases/001: slice B, calls and operators: RexCast; slice C, query features: RelExcept
+exceptSchemaCases/002: slice B, calls and operators: RexCast; slice C, query features: RelExcept
+exceptSchemaCases/003: slice B, calls and operators: RexCast; slice C, query features: RelExcept
+exceptSchemaCases/004: slice C, set operations: the reference reports their problems
+exceptSchemaCases/005: slice B, calls and operators: RexCast; slice C, query features: RelExcept
+exceptSchemaCases/006: slice C, set operations: the reference reports their problems
+exceptSchemaCases/007: slice B, calls and operators: RexCast; slice C, query features: RelExcept
+exceptSchemaCases/008: slice C, set operations: the reference reports their problems
+excludeCases/000: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
+excludeCases/001: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
+excludeCases/002: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
+excludeCases/003: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
+excludeCases/004: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
+excludeCases/005: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
+excludeCases/006: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, Exclusion.StructWildcard, RelExclude
+excludeCases/007: slice C, query features: Collation, Exclusion, Exclusion.StructSymbol, RelExclude, RelSort
+excludeCases/008: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude, RelJoin
+excludeCases/009: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
+excludeCases/010: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
+excludeCases/011: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
+excludeCases/012: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
+excludeCases/013: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
+excludeCases/014: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, Exclusion.StructWildcard, RelExclude
+excludeCases/015: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, Exclusion.StructWildcard, RelExclude
+excludeCases/016: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
+excludeCases/017: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
+excludeCases/018: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
+excludeCases/019: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
+excludeCases/020: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
+excludeCases/021: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
+excludeCases/022: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
+excludeCases/023: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
+excludeCases/024: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
+excludeCases/025: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
+excludeCases/026: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
+excludeCases/027: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
+excludeCases/028: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
+excludeCases/029: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
+excludeCases/030: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
+excludeCases/031: slice C, query features: Exclusion, Exclusion.StructSymbol, Exclusion.StructWildcard, RelExclude
+excludeCases/032: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
+excludeCases/033: slice C, query features: RelExclude
+excludeCases/034: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
+excludeCases/035: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
+excludeCases/036: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
+intersectSchemaCases/000: slice C, query features: RelIntersect
+intersectSchemaCases/001: slice B, calls and operators: RexCast; slice C, query features: RelIntersect
+intersectSchemaCases/002: slice B, calls and operators: RexCast; slice C, query features: RelIntersect
+intersectSchemaCases/003: slice B, calls and operators: RexCast; slice C, query features: RelIntersect
+intersectSchemaCases/004: slice C, set operations: the reference reports their problems
+intersectSchemaCases/005: slice B, calls and operators: RexCast; slice C, query features: RelIntersect
+intersectSchemaCases/006: slice C, set operations: the reference reports their problems
+intersectSchemaCases/007: slice B, calls and operators: RexCast; slice C, query features: RelIntersect
+intersectSchemaCases/008: slice C, set operations: the reference reports their problems
+isTypeCases/000: slice B, calls and operators: RexCall, RexCast, RoutineRef
+isTypeCases/001: slice B, calls and operators: RexCall, RexCast, RoutineRef
+isTypeCases/002: slice B, calls and operators: RexCall, RexCast, RoutineRef
+isTypeCases/003: slice B, calls and operators: RexCall, RexCast, RoutineRef
+isTypeCases/004: slice B, calls and operators: RexCall, RoutineRef
+isTypeCases/005: slice B, calls and operators: RexCall, RoutineRef
+isTypeCases/006: slice B, calls and operators: RexCall, RoutineRef
+isTypeCases/007: slice B, calls and operators: RexCall, RoutineRef
+isTypeCases/008: slice B, calls and operators: RexCall, RoutineRef
+joinCases/000: slice C, query features: RelJoin
+joinCases/001: slice C, query features: RelJoin
+joinCases/002: slice C, query features: RelJoin
+joinCases/003: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelJoin
+joinCases/004: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelJoin
+joinCases/005: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelJoin
+joinCases/006: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelJoin
+joinCases/007: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelCorrelate
+joinCases/008: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelCorrelate
+joinCases/009: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelJoin
+joinCases/010: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelJoin
+mapCases/000: the PLR parser rejects the text
+nullIf/000: slice B, calls and operators: RexNullIf
+nullIf/001: slice B, calls and operators: RexNullIf
+nullIf/002: slice B, calls and operators: RexNullIf
+nullIf/003: slice B, calls and operators: RexNullIf
+nullIf/004: slice B, calls and operators: RexNullIf
+nullIf/005: slice B, calls and operators: RexNullIf
+nullIf/006: slice B, calls and operators: RexNullIf
+nullIf/007: slice B, calls and operators: RexNullIf
+nullIf/008: slice B, calls and operators: RexNullIf
+nullIf/009: slice B, calls and operators: RexNullIf
+nullIf/010: slice B, calls and operators: RexNullIf
+nullIf/011: slice B, calls and operators: RexNullIf
+nullIf/012: slice B, calls and operators: RexNullIf
+nullIf/013: slice B, calls and operators: RexNullIf
+nullIf/014: slice B, calls and operators: RexNullIf
+nullIf/015: slice B, calls and operators: RexNullIf
+nullIf/016: slice B, calls and operators: RexNullIf
+nullIf/017: slice B, calls and operators: RexNullIf
+orderByCases/000: slice C, query features: Collation, RelSort
+orderByCases/001: slice C, query features: Collation, RelSort
+orderByCases/002: slice C, query features: Collation, RelSort
+pathExpressions/010: slice B, calls and operators: the reference reports their problems
+pathExpressions/011: slice B, calls and operators: RexCall, RexCast, RoutineRef
+pivotCases/000: slice C, query features: RexPivot
+scalarFunctions/000: slice B, calls and operators: RexCall, RoutineRef
+scalarFunctions/001: slice B, calls and operators: RexCall, RoutineRef
+scalarFunctions/002: slice B, calls and operators: RexCall, RoutineRef
+scalarFunctions/003: slice B, calls and operators: RexCall, RoutineRef
+scalarFunctions/004: slice B, calls and operators: RexCall, RoutineRef
+scalarFunctions/005: slice B, calls and operators: RexCall, RoutineRef
+scalarFunctions/006: slice B, calls and operators: RexCall, RoutineRef
+scanCases/000: slice C, query features: RelIterate
+selectStar/002: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelJoin
+selectStar/003: slice B, calls and operators: RexCall, RoutineRef
+sessionVariables/000: slice B, calls and operators: RexCall, RoutineRef
+sessionVariables/001: slice B, calls and operators: RexCall, RoutineRef
+sessionVariables/002: slice B, calls and operators: RexCall, RexCast, RoutineRef
+sessionVariables/003: slice B, calls and operators: RexCall, RexCast, RoutineRef
+sessionVariables/004: slice B, calls and operators: RexCall, RoutineRef
+sessionVariables/005: slice B, calls and operators: the reference reports their problems
+subqueryCases/000: slice B, calls and operators: RexCall, RexCast, RoutineRef
+subqueryCases/001: slice B, calls and operators: RexCall, RoutineRef; slice C, query features: RelAggregate, RelAggregate.Measure, RexSubquery
+subqueryCases/002: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelJoin
+subqueryCases/003: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelAggregate, RelAggregate.Measure, RexSubquery
+unionSchemaCases/000: slice C, query features: RelUnion
+unionSchemaCases/001: slice C, query features: RelUnion
+unionSchemaCases/002: slice C, query features: RelUnion
+unionSchemaCases/003: slice B, calls and operators: RexCast; slice C, query features: RelUnion
+unionSchemaCases/004: slice B, calls and operators: RexCast; slice C, query features: RelUnion
+unionSchemaCases/005: slice B, calls and operators: RexCast; slice C, query features: RelUnion
+unionSchemaCases/006: slice B, calls and operators: RexCast; slice C, query features: RelUnion
+unionSchemaCases/007: slice B, calls and operators: RexCast; slice C, query features: RelUnion
+unionSchemaCases/008: slice B, calls and operators: RexCast; slice C, query features: RelUnion
+unionSchemaCases/009: slice C, set operations: the reference reports their problems
+unionSchemaCases/010: slice C, set operations: the reference reports their problems
+unionSchemaCases/011: slice C, set operations: the reference reports their problems
+unionSchemaCases/012: slice C, query features: RelUnion
+unionSchemaCases/013: slice B, calls and operators: RexCast; slice C, query features: RelUnion
+unionSchemaCases/014: slice C, set operations: the reference reports their problems
+unionSchemaCases/015: slice B, calls and operators: RexCast; slice C, query features: RelDistinct, RelUnion
+unionSchemaCases/016: slice C, set operations: the reference reports their problems
+unpivotCases/000: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelUnpivot

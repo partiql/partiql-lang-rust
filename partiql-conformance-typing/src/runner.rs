@@ -20,8 +20,7 @@ pub trait Producer {
     fn produce(&self, record: &Record, session: &Session) -> Option<Output>;
 }
 
-/// The producer of this crate's own runs: it handles nothing, so every case fails and the
-/// pass lists stay empty until a typer is plugged in.
+/// A producer that handles nothing, so every case fails: a baseline for the ledger checks.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoProducer;
 
@@ -70,7 +69,8 @@ pub fn run(
 }
 
 /// Runs `producer` over `suite` (honouring [`CASE_FILTER_VAR`]) and checks the outcomes
-/// against the suite's pass list. Returns the number of cases run and passing.
+/// against the suite's pass list ([`ledger::ratchet`]) and pending list ([`ledger::pending`]).
+/// Returns the number of cases run and passing.
 pub fn check_suite(suite: Suite, producer: &dyn Producer) -> Result<(usize, usize), String> {
     let golden = golden::load().map_err(|e| e.to_string())?;
     let catalogs = shared_catalogs(catalog::load().map_err(|e| e.to_string())?);
@@ -85,7 +85,20 @@ pub fn check_suite(suite: Suite, producer: &dyn Producer) -> Result<(usize, usiz
         .filter(|(_, o)| o.is_ok())
         .map(|(id, _)| id.clone())
         .collect();
-    ledger::ratchet(&listed, &known, &run, &passing).map_err(|p| {
+    let pending = ledger::read(&ledger::pending_list_path(suite)).map_err(|e| e.to_string())?;
+    let mut differences = Vec::new();
+    if let Err(p) = ledger::ratchet(&listed, &known, &run, &passing) {
+        differences.extend(p);
+    }
+    if let Err(p) = ledger::pending(&pending, &listed, &known, &run, &passing) {
+        differences.extend(p);
+    }
+    let checked = if differences.is_empty() {
+        Ok(())
+    } else {
+        Err(differences)
+    };
+    checked.map_err(|p| {
         let mut msg = format!("{} ledger:\n", suite.name());
         for (id, what) in p {
             msg.push_str(&format!("  {id}: {what}"));

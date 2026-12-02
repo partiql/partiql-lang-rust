@@ -1,0 +1,177 @@
+//! Problems found while planning, and the listener that receives them.
+//!
+//! Planning reports a problem and continues: a failed expression becomes an error node (see
+//! [`partiql_ir::RexOp::Error`]) and a plan always comes back. Whether a problem stops planning
+//! is the listener's choice ([`ProblemListener::report`] returning [`Aborted`]).
+
+use std::fmt::{Display, Formatter};
+
+/// What kind of problem was found. Each code has a fixed [`Severity`].
+///
+/// EXPERIMENTAL: more codes come with more of the typed planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProblemCode {
+    /// A variable reference resolves to no local binding, table or field (a warning: the
+    /// reference is typed as an absent value).
+    VarRefNotFound,
+    /// A path key step (`x['k']`, `x."k"`) can never produce a value.
+    PathKeyNeverSucceeds,
+    /// A path symbol step (`x.k`) can never produce a value.
+    PathSymbolNeverSucceeds,
+    /// A path index step (`x[0]`) can never produce a value.
+    PathIndexNeverSucceeds,
+    /// A routine's arguments match none of its signatures (for now: `TUPLEUNION` over a
+    /// non-struct argument).
+    FunctionTypeMismatch,
+    /// The query holds a node the planner cannot handle (e.g. a parse-error placeholder).
+    InternalError,
+    /// The query uses a construct this planner does not type yet.
+    NotImplemented,
+}
+
+impl ProblemCode {
+    /// The code's name, e.g. `VAR_REF_NOT_FOUND`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ProblemCode::VarRefNotFound => "VAR_REF_NOT_FOUND",
+            ProblemCode::PathKeyNeverSucceeds => "PATH_KEY_NEVER_SUCCEEDS",
+            ProblemCode::PathSymbolNeverSucceeds => "PATH_SYMBOL_NEVER_SUCCEEDS",
+            ProblemCode::PathIndexNeverSucceeds => "PATH_INDEX_NEVER_SUCCEEDS",
+            ProblemCode::FunctionTypeMismatch => "FUNCTION_TYPE_MISMATCH",
+            ProblemCode::InternalError => "INTERNAL_ERROR",
+            ProblemCode::NotImplemented => "NOT_IMPLEMENTED",
+        }
+    }
+
+    /// The severity a problem with this code has.
+    pub fn severity(self) -> Severity {
+        match self {
+            ProblemCode::VarRefNotFound
+            | ProblemCode::PathKeyNeverSucceeds
+            | ProblemCode::PathSymbolNeverSucceeds
+            | ProblemCode::PathIndexNeverSucceeds
+            | ProblemCode::FunctionTypeMismatch => Severity::Warning,
+            ProblemCode::InternalError | ProblemCode::NotImplemented => Severity::Error,
+        }
+    }
+}
+
+impl Display for ProblemCode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// How serious a problem is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Severity {
+    /// The plan is usable; some expression is typed as failing or absent.
+    Warning,
+    /// The plan does not mean what the query asked for.
+    Error,
+}
+
+impl Severity {
+    /// `WARNING` or `ERROR`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Warning => "WARNING",
+            Severity::Error => "ERROR",
+        }
+    }
+}
+
+/// One problem found while planning.
+///
+/// Problems carry no source location yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    code: ProblemCode,
+    message: String,
+}
+
+impl Problem {
+    pub fn new(code: ProblemCode, message: impl Into<String>) -> Self {
+        Problem {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn code(&self) -> ProblemCode {
+        self.code
+    }
+
+    pub fn severity(&self) -> Severity {
+        self.code.severity()
+    }
+
+    /// A description for people; its wording may change.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl Display for Problem {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.severity().name(),
+            self.code,
+            self.message
+        )
+    }
+}
+
+/// Planning was stopped by the listener, at `problem`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aborted {
+    pub problem: Problem,
+}
+
+impl Display for Aborted {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "planning aborted: {}", self.problem)
+    }
+}
+
+impl std::error::Error for Aborted {}
+
+/// Receives the problems of a planning run, in the order they were found.
+pub trait ProblemListener {
+    /// Takes one problem; returning `Err` stops planning.
+    fn report(&mut self, problem: Problem) -> Result<(), Aborted>;
+}
+
+/// A listener that keeps every problem and never aborts.
+#[derive(Debug, Clone, Default)]
+pub struct Collector {
+    pub problems: Vec<Problem>,
+}
+
+impl ProblemListener for Collector {
+    fn report(&mut self, problem: Problem) -> Result<(), Aborted> {
+        self.problems.push(problem);
+        Ok(())
+    }
+}
+
+/// A listener that keeps warnings and aborts at the first error.
+#[derive(Debug, Clone, Default)]
+pub struct AbortOnError {
+    pub warnings: Vec<Problem>,
+}
+
+impl ProblemListener for AbortOnError {
+    fn report(&mut self, problem: Problem) -> Result<(), Aborted> {
+        match problem.severity() {
+            Severity::Warning => {
+                self.warnings.push(problem);
+                Ok(())
+            }
+            Severity::Error => Err(Aborted { problem }),
+        }
+    }
+}
