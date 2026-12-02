@@ -4,7 +4,7 @@ use crate::parse::parser_state::ParserState;
 use crate::ParseError;
 use bitflags::bitflags;
 use partiql_ast::ast::{Expr, Lit};
-use partiql_common::node::NodeIdGenerator;
+use partiql_common::node::{IdAnnotated, NodeId, NodeIdGenerator};
 use partiql_common::syntax::location::{ByteOffset, BytePosition};
 
 bitflags! {
@@ -507,16 +507,23 @@ pub(crate) fn cast_char_type(expr: &Expr) -> Option<Result<ast::Type, String>> {
     }
 }
 
-/// The arguments of a `CAST` call, with a character string type written as its `AS` argument
-/// (the special form's target, e.g. `CAST(x AS VARCHAR(3))`) turned into a named type argument,
-/// so that the type has the one shape it has everywhere. `CAST` and `AS` match in any case,
-/// quoted or not, as the special form keeps the spelling written. Other arguments are unchanged.
+/// The names of the cast forms, whose target follows `AS`: `CAST`, `CAN_CAST`,
+/// `CAN_LOSSLESS_CAST` and `TRY_CAST`.
+const CAST_FORMS: [&str; 4] = ["cast", "can_cast", "can_lossless_cast", "try_cast"];
+
+/// The arguments of a cast form's call (see [`CAST_FORMS`]), with a character string type written
+/// as its `AS` argument (the special form's target, e.g. `CAST(x AS VARCHAR(3))`) turned into a
+/// named type argument, so that the type has the one shape it has everywhere. The name and `AS`
+/// match in any case, quoted or not, as the special form keeps the spelling written. Other
+/// arguments are unchanged. An error carries the node id of the target, to locate it.
 pub(crate) fn cast_args(
     func_name: &ast::SymbolPrimitive,
     mut args: Vec<ast::AstNode<ast::CallArg>>,
-) -> Result<Vec<ast::AstNode<ast::CallArg>>, String> {
-    // the special form keeps the spelling of CAST (quoted or not) and of AS
-    let is_cast = func_name.value.eq_ignore_ascii_case("CAST");
+) -> Result<Vec<ast::AstNode<ast::CallArg>>, (String, NodeId)> {
+    // the special form keeps the spelling of the name (quoted or not) and of AS
+    let is_cast = CAST_FORMS
+        .iter()
+        .any(|n| func_name.value.eq_ignore_ascii_case(n));
     if !is_cast {
         return Ok(args);
     }
@@ -529,11 +536,42 @@ pub(crate) fn cast_args(
             continue;
         }
         if let Some(ty) = cast_char_type(&named.value) {
+            let ty = ty.map_err(|msg| (msg, named.value.id()))?;
             let name = named.name.clone();
-            arg.node = ast::CallArg::NamedType(ast::CallArgNamedType { name, ty: ty? });
+            arg.node = ast::CallArg::NamedType(ast::CallArgNamedType { name, ty });
         }
     }
     Ok(args)
+}
+
+/// `value IS [NOT] right`, where `right` was parsed as an expression: a character string type
+/// (see [`cast_char_type`]) makes an `IsType`, the shape a type test has, and anything else stays
+/// `IS <expr>`, or its NOT. An error carries the node id of `right`, to locate it.
+pub(crate) fn is_char_type_test(
+    value: Expr,
+    right: Expr,
+    not: bool,
+) -> Result<Result<ast::IsType, (Expr, Expr)>, (String, NodeId)> {
+    match cast_char_type(&right) {
+        Some(Ok(ty)) => Ok(Ok(ast::IsType {
+            value: Box::new(value),
+            ty,
+            not,
+        })),
+        Some(Err(msg)) => Err((msg, right.id())),
+        None => Ok(Err((value, right))),
+    }
+}
+
+/// A type written with a negative parameter, `<name>(-<n>)`: for a character string type the
+/// length error, as for any other length out of range; for any other name, an error that a type
+/// parameter may not be negative.
+pub(crate) fn negative_param_type(name: &str) -> String {
+    if char_type_of_name(name, None).is_some() {
+        char_length_error()
+    } else {
+        format!("a parameter of the type `{name}` must not be negative")
+    }
 }
 
 /// Whether `ty`, a [`ast::Type::CustomType`] of type keywords, is a datetime type: `DATE`,

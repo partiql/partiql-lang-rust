@@ -1956,6 +1956,101 @@ mod tests {
             }
         }
 
+        // After IS, a character string type has the same shape: an `IsType`, as for the other
+        // types IS tests (`x IS VARCHAR(3)` was `IS <expr>` with a call `varchar(3)`).
+        #[test]
+        fn is_char_string_type() {
+            for (q, not, ty) in [
+                ("x IS VARCHAR", false, CharacterVaryingType(None)),
+                ("x IS varchar(3)", false, CharacterVaryingType(Some(3))),
+                ("x IS NOT CHAR(2)", true, CharacterType(Some(2))),
+                ("x IS CHARACTER", false, CharacterType(None)),
+                (
+                    "x IS MAP<VARCHAR(3), CHAR>",
+                    false,
+                    ast::Type::MapType(
+                        Box::new(CharacterVaryingType(Some(3))),
+                        Box::new(CharacterType(None)),
+                    ),
+                ),
+            ] {
+                match parse_expr(q) {
+                    ast::Expr::IsType(i) => {
+                        assert_eq!(i.node.ty, ty, "{q}");
+                        assert_eq!(i.node.not, not, "{q}");
+                    }
+                    other => panic!("{q}: {other:?}"),
+                }
+                assert_round_trip(q);
+            }
+            let errors = format!("{:?}", parse_partiql("x IS VARCHAR(0)").unwrap_err().errors);
+            assert!(
+                errors
+                    .contains("a character string length must be an integer from 1 to 2147483647"),
+                "{errors}"
+            );
+            // a quoted name is still `IS <expr>`
+            assert!(matches!(
+                parse_expr(r#"x IS "VARCHAR""#),
+                ast::Expr::BinOp(_)
+            ));
+        }
+
+        // The other cast forms (CAN_CAST, CAN_LOSSLESS_CAST, TRY_CAST) take the target the same
+        // way as CAST.
+        #[test]
+        fn other_cast_forms() {
+            for q in [
+                "CAN_CAST(x AS VARCHAR(3))",
+                "can_lossless_cast(x as varchar(3))",
+                "TRY_CAST(x AS CHAR VARYING(3))",
+            ] {
+                assert_eq!(cast_type(q), CharacterVaryingType(Some(3)), "{q}");
+            }
+            for q in ["CAN_CAST(x AS VARCHAR(0))", "TRY_CAST(x AS CHAR(0))"] {
+                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
+                assert!(
+                    errors.contains(
+                        "a character string length must be an integer from 1 to 2147483647"
+                    ),
+                    "{q}: {errors}"
+                );
+            }
+        }
+
+        // A negative length is the same length error in every position.
+        #[test]
+        fn negative_length() {
+            for q in [
+                "CAST(x AS VARCHAR(-1))",
+                "CAST(x AS MAP<STRING, VARCHAR(-1)>)",
+                "CAST(x AS CHAR VARYING(-1))",
+                "CAST(x AS MAP<CHARACTER VARYING(-3), INT>)",
+            ] {
+                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
+                assert!(
+                    errors.contains(
+                        "a character string length must be an integer from 1 to 2147483647"
+                    ),
+                    "{q}: {errors}"
+                );
+            }
+        }
+
+        // A length error is located at the type, not at the whole CAST.
+        #[test]
+        fn length_error_location() {
+            let q = "CAST(some_long_operand AS VARCHAR(0))";
+            let err = parse_partiql(q).unwrap_err();
+            let loc = match err.errors.as_slice() {
+                [ParseError::SyntaxError(e)] => e.location.clone(),
+                other => panic!("{other:?}"),
+            };
+            let start = loc.start.0 .0 as usize;
+            let end = loc.end.0 .0 as usize;
+            assert_eq!(&q[start..end], "VARCHAR(0)", "{loc:?}");
+        }
+
         // A quoted name is a user-defined name, not a character string type; other calls and
         // names are not types either.
         #[test]

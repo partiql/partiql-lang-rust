@@ -1025,12 +1025,19 @@ impl PrettyDoc for IsType {
         A: Clone,
     {
         let IsType { value, ty, not } = self;
+        // after IS, a varying character string type prints as one word: two words there read as
+        // a type and an alias
+        let ty_doc = match ty {
+            Type::CharacterVaryingType(None) => arena.text("VARCHAR"),
+            Type::CharacterVaryingType(Some(n)) => arena.text(format!("VARCHAR({n})")),
+            ty => ty.pretty_doc(arena),
+        };
         let expr = arena
             .intersperse(
                 [
                     value.pretty_doc(arena),
                     arena.text(if *not { "IS NOT" } else { "IS" }),
-                    ty.pretty_doc(arena),
+                    ty_doc,
                 ],
                 arena.space(),
             )
