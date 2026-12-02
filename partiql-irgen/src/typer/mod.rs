@@ -28,7 +28,7 @@ use partiql_catalog::typed::{resolve_table, Identifier, Session};
 use partiql_ir::{
     QualifiedName, Rel as IrRel, RelField, RelType, Rex as IrRex, RexOp, StructEntry,
 };
-use partiql_types::{PartiqlShape, ShapeKind, Static};
+use partiql_types::{PartiqlShape, ShapeKind, Static, StructField};
 use partiql_value::Value;
 
 use crate::internal::{self, CollKind, LitType, Rel, RelOp, Rex, TupleUnionArg, VarScope};
@@ -175,8 +175,10 @@ impl<'s> Typer<'s> {
                 };
                 let values = values.into_iter().map(|v| v.rex).collect();
                 Typed::of(match kind {
-                    CollKind::Bag => IrRex::bag(shapes::bag(element), values),
-                    CollKind::Array => IrRex::array(shapes::array(element), values),
+                    CollKind::Bag => IrRex::bag(shapes::builder().new_bag_of(element), values),
+                    CollKind::Array => {
+                        IrRex::array(shapes::builder().new_array_of(element), values)
+                    }
                 })
             }
             Rex::Struct(fields) => {
@@ -196,7 +198,11 @@ impl<'s> Typer<'s> {
                     .map(|f| f.ty().clone())
                     .unwrap_or(PartiqlShape::Dynamic);
                 let constructor = IrRex::var(row.clone(), 0, 0);
-                Typed::of(IrRex::select(shapes::bag(row), rel, constructor))
+                Typed::of(IrRex::select(
+                    shapes::builder().new_bag_of(row),
+                    rel,
+                    constructor,
+                ))
             }
             Rex::Error => Typed {
                 rex: IrRex::error(),
@@ -261,21 +267,21 @@ impl<'s> Typer<'s> {
         if shapes::is_dynamic(&root.ty) {
             return Typed::of(IrRex::path_key(PartiqlShape::Dynamic, root.rex, key.rex));
         }
-        if shapes::kind(&root.ty) == Some(ShapeKind::Map) {
+        if root.ty.kind() == Some(ShapeKind::Map) {
             return self.error(
                 ProblemCode::NotImplemented,
                 "not implemented yet: map key access",
                 PartiqlShape::Dynamic,
             );
         }
-        if shapes::kind(&key.ty) != Some(ShapeKind::String) {
+        if key.ty.kind() != Some(ShapeKind::String) {
             return self.error(
                 ProblemCode::PathKeyNeverSucceeds,
                 "the key of a key step is not a string",
                 PartiqlShape::Dynamic,
             );
         }
-        if !shapes::is_struct(&root.ty) {
+        if !root.ty.is_struct() {
             return self.error(
                 ProblemCode::PathKeyNeverSucceeds,
                 "a key step on a value that is not a struct",
@@ -317,7 +323,7 @@ impl<'s> Typer<'s> {
         if shapes::is_dynamic(&root.ty) {
             return Typed::of(IrRex::path_symbol(PartiqlShape::Dynamic, root.rex, symbol));
         }
-        if !shapes::is_struct(&root.ty) {
+        if !root.ty.is_struct() {
             return self.error(
                 ProblemCode::PathSymbolNeverSucceeds,
                 format!("a symbol step .{symbol} on a value that is not a struct"),
@@ -364,7 +370,7 @@ impl<'s> Typer<'s> {
                 index.rex,
             ));
         }
-        if shapes::kind(&root.ty) == Some(ShapeKind::Map) {
+        if root.ty.kind() == Some(ShapeKind::Map) {
             return self.error(
                 ProblemCode::NotImplemented,
                 "not implemented yet: map index access",
@@ -372,7 +378,7 @@ impl<'s> Typer<'s> {
             );
         }
         let integer = matches!(
-            shapes::kind(&index.ty),
+            index.ty.kind(),
             Some(
                 ShapeKind::TinyInt
                     | ShapeKind::SmallInt
@@ -381,7 +387,7 @@ impl<'s> Typer<'s> {
                     | ShapeKind::Numeric
             )
         );
-        if !integer || shapes::kind(&root.ty) != Some(ShapeKind::Array) {
+        if !integer || root.ty.kind() != Some(ShapeKind::Array) {
             return self.error(
                 ProblemCode::PathIndexNeverSucceeds,
                 "an index step on a value that is not an array, or with an index that is not an integer",
@@ -434,10 +440,9 @@ impl<'s> Typer<'s> {
         }
         let replaceable = typed.iter().all(|(star, t)| {
             if *star {
-                shapes::kind(&t.ty) == Some(ShapeKind::Row)
+                t.ty.kind() == Some(ShapeKind::Row)
             } else {
-                matches!(t.rex.op(), RexOp::Struct { .. })
-                    && shapes::kind(&t.ty) == Some(ShapeKind::Row)
+                matches!(t.rex.op(), RexOp::Struct { .. }) && t.ty.kind() == Some(ShapeKind::Row)
             }
         });
         if replaceable {
@@ -477,7 +482,8 @@ impl<'s> Typer<'s> {
                 }
                 fields.extend(row);
             }
-            let ty = shapes::row(fields.iter().map(|(n, t)| (n.as_str(), t.clone())));
+            let ty = shapes::builder()
+                .new_row(fields.iter().map(|(n, t)| StructField::new(n, t.clone())));
             return Typed::of(IrRex::struct_(ty, entries));
         }
         if typed.iter().any(|(star, _)| *star) {
@@ -490,7 +496,7 @@ impl<'s> Typer<'s> {
         let mut fields: Vec<(String, PartiqlShape)> = Vec::new();
         let (mut open, mut dynamic, mut other) = (false, false, false);
         for (_, t) in &typed {
-            match shapes::kind(&t.ty) {
+            match t.ty.kind() {
                 Some(ShapeKind::Unknown) => {}
                 Some(ShapeKind::Row) => fields.extend(
                     shapes::row_fields(&t.ty)
@@ -512,9 +518,9 @@ impl<'s> Typer<'s> {
         } else if dynamic {
             PartiqlShape::Dynamic
         } else if open {
-            shapes::any_struct()
+            shapes::builder().new_struct_of_dyn()
         } else {
-            shapes::row(fields.iter().map(|(n, t)| (n.as_str(), t.clone())))
+            shapes::builder().new_row(fields.iter().map(|(n, t)| StructField::new(n, t.clone())))
         };
         Typed::of(IrRex::spread(
             ty,
@@ -562,7 +568,7 @@ fn lit_type(ty: LitType) -> PartiqlShape {
 
 /// The text of a string literal node.
 fn string_literal(rex: &IrRex) -> Option<&str> {
-    match (rex.op(), shapes::kind(rex.ty())) {
+    match (rex.op(), rex.ty().kind()) {
         (
             RexOp::Lit {
                 value: Value::String(s),
@@ -582,8 +588,10 @@ fn struct_of(fields: Vec<(Typed, Typed)>) -> IrRex {
         .map(|(k, v)| string_literal(&k.rex).map(|n| (n.to_string(), v.ty.clone())))
         .collect();
     let ty = match &names {
-        Some(names) => shapes::row(names.iter().map(|(n, t)| (n.as_str(), t.clone()))),
-        None => shapes::any_struct(),
+        Some(names) => {
+            shapes::builder().new_row(names.iter().map(|(n, t)| StructField::new(n, t.clone())))
+        }
+        None => shapes::builder().new_struct_of_dyn(),
     };
     let entries = fields
         .into_iter()

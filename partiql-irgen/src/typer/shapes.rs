@@ -5,54 +5,28 @@
 
 use partiql_types::{
     ArrayType, BagType, MapType, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeKind, Static,
-    StructField, StructType,
+    StructField,
 };
 
+/// A shape of `ty`, without a node id.
 pub(crate) fn of(ty: Static) -> PartiqlShape {
-    PartiqlNoIdShapeBuilder::default().new_static(ty)
+    builder().new_static(ty)
 }
 
-/// `ROW(fields)`: closed, ordered, field order and duplicate names kept.
-pub(crate) fn row<'a>(fields: impl IntoIterator<Item = (&'a str, PartiqlShape)>) -> PartiqlShape {
-    of(Static::Struct(StructType::new_row(
-        fields
-            .into_iter()
-            .map(|(name, ty)| StructField::new(name, ty)),
-    )))
-}
-
-/// `STRUCT`: a struct of unknown fields.
-pub(crate) fn any_struct() -> PartiqlShape {
-    of(Static::Struct(StructType::new_any()))
-}
-
-pub(crate) fn bag(element: PartiqlShape) -> PartiqlShape {
-    of(Static::Bag(BagType::new(Box::new(element))))
-}
-
-pub(crate) fn array(element: PartiqlShape) -> PartiqlShape {
-    of(Static::Array(ArrayType::new(Box::new(element))))
-}
-
-/// The shape's kind; `None` for shapes outside the typer's type set.
-pub(crate) fn kind(shape: &PartiqlShape) -> Option<ShapeKind> {
-    shape.kind()
+/// A builder of shapes without node ids (so equality is structural).
+pub(crate) fn builder() -> PartiqlNoIdShapeBuilder {
+    PartiqlNoIdShapeBuilder::default()
 }
 
 /// Whether the shape's kind is `DYNAMIC` or `VARIANT`: one whose values are only known at
 /// run time.
 pub(crate) fn is_dynamic(shape: &PartiqlShape) -> bool {
-    matches!(kind(shape), Some(ShapeKind::Dynamic | ShapeKind::Variant))
-}
-
-/// Whether the shape is a struct (`ROW` or `STRUCT`).
-pub(crate) fn is_struct(shape: &PartiqlShape) -> bool {
-    matches!(kind(shape), Some(ShapeKind::Row | ShapeKind::Struct))
+    matches!(shape.kind(), Some(ShapeKind::Dynamic | ShapeKind::Variant))
 }
 
 /// The fields of a `ROW`, in order; `None` for any other shape.
 pub(crate) fn row_fields(shape: &PartiqlShape) -> Option<Vec<(&str, &PartiqlShape)>> {
-    match (kind(shape), shape) {
+    match (shape.kind(), shape) {
         (Some(ShapeKind::Row), PartiqlShape::Static(st)) => match st.ty() {
             Static::Struct(s) => Some(s.fields().map(|f| (f.name(), f.ty())).collect()),
             _ => None,
@@ -76,7 +50,7 @@ pub(crate) fn element(shape: &PartiqlShape) -> Option<&PartiqlShape> {
 /// The type of one value a FROM source ranges over: a collection's element; `DYNAMIC` for
 /// `DYNAMIC`; any other value is ranged over as itself.
 pub(crate) fn source_element(shape: &PartiqlShape) -> PartiqlShape {
-    match kind(shape) {
+    match shape.kind() {
         Some(ShapeKind::Dynamic) => PartiqlShape::Dynamic,
         Some(ShapeKind::Array | ShapeKind::Bag) => {
             element(shape).cloned().unwrap_or(PartiqlShape::Dynamic)
@@ -110,9 +84,9 @@ pub(crate) fn normalize(shape: &PartiqlShape) -> PartiqlShape {
                 .fields()
                 .map(|f| (f.name().to_string(), normalize(f.ty())))
                 .collect();
-            return row(fields.iter().map(|(n, t)| (n.as_str(), t.clone())));
+            return builder().new_row(fields.iter().map(|(n, t)| StructField::new(n, t.clone())));
         }
-        Static::Struct(_) => return any_struct(),
+        Static::Struct(_) => return builder().new_struct_of_dyn(),
         Static::Array(a) => Static::Array(ArrayType::new(Box::new(normalize(a.element_type())))),
         Static::Bag(b) => Static::Bag(BagType::new(Box::new(normalize(b.element_type())))),
         Static::Map(m) => match MapType::new(normalize(m.key_type()), normalize(m.value_type())) {
@@ -121,7 +95,7 @@ pub(crate) fn normalize(shape: &PartiqlShape) -> PartiqlShape {
         },
         other => other.clone(),
     };
-    PartiqlNoIdShapeBuilder::default().new_static_with_params(ty, *st.params())
+    builder().new_static_with_params(ty, *st.params())
 }
 
 /// The distinct shapes of `types`, in first-seen order.
@@ -158,20 +132,20 @@ pub(crate) fn collapse_literals(types: &[&PartiqlShape]) -> PartiqlShape {
     }
     let unique: Vec<&PartiqlShape> = unique
         .into_iter()
-        .filter(|t| kind(t) != Some(ShapeKind::Unknown))
+        .filter(|t| t.kind() != Some(ShapeKind::Unknown))
         .collect();
     match unique.as_slice() {
         [] => return PartiqlShape::Undefined,
         [one] => return (*one).clone(),
         _ => {}
     }
-    let all = |k: ShapeKind| unique.iter().all(|t| kind(t) == Some(k));
+    let all = |k: ShapeKind| unique.iter().all(|t| t.kind() == Some(k));
     if all(ShapeKind::Array) || all(ShapeKind::Bag) {
         let elements: Vec<&PartiqlShape> = unique
             .iter()
             .map(|t| element(t).unwrap_or(&PartiqlShape::Dynamic))
             .collect();
-        return array(collapse_literals(&elements));
+        return builder().new_array_of(collapse_literals(&elements));
     }
     if all(ShapeKind::Row) {
         return collapse_rows(&unique);
@@ -187,7 +161,7 @@ fn collapse_rows(rows: &[&PartiqlShape]) -> PartiqlShape {
         .iter()
         .any(|f| f.iter().map(|(n, _)| *n).ne(names.iter().copied()))
     {
-        return any_struct();
+        return builder().new_struct_of_dyn();
     }
     let collapsed: Vec<PartiqlShape> = (0..names.len())
         .map(|i| {
@@ -195,12 +169,13 @@ fn collapse_rows(rows: &[&PartiqlShape]) -> PartiqlShape {
             collapse_literals(&at)
         })
         .collect();
-    row(names.into_iter().zip(collapsed))
+    builder().new_row(names.into_iter().zip(collapsed).map(StructField::from))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use partiql_types::StructType;
 
     fn int() -> PartiqlShape {
         of(Static::Int32)
@@ -225,25 +200,34 @@ mod tests {
 
     #[test]
     fn collections_collapse_elementwise_to_an_array() {
-        let a = array(int());
-        let b = array(string());
-        assert_eq!(collapse_literals(&[&a, &b]), array(PartiqlShape::Dynamic));
+        let a = builder().new_array_of(int());
+        let b = builder().new_array_of(string());
+        assert_eq!(
+            collapse_literals(&[&a, &b]),
+            builder().new_array_of(PartiqlShape::Dynamic)
+        );
         // Bags of different elements collapse to an ARRAY, as the reference typing does.
-        let (x, y) = (bag(int()), bag(PartiqlShape::Undefined));
-        assert_eq!(collapse_literals(&[&x, &y]), array(int()));
+        let (x, y) = (
+            builder().new_bag_of(int()),
+            builder().new_bag_of(PartiqlShape::Undefined),
+        );
+        assert_eq!(collapse_literals(&[&x, &y]), builder().new_array_of(int()));
         assert_eq!(collapse_literals(&[&a, &x]), PartiqlShape::Dynamic);
     }
 
     #[test]
     fn rows_collapse_by_position_when_names_agree() {
-        let r1 = row([("a", int()), ("b", int())]);
-        let r2 = row([("a", string()), ("b", int())]);
+        let r1 = builder().new_row([("a", int()), ("b", int())].map(StructField::from));
+        let r2 = builder().new_row([("a", string()), ("b", int())].map(StructField::from));
         assert_eq!(
             collapse_literals(&[&r1, &r2]),
-            row([("a", PartiqlShape::Dynamic), ("b", int())])
+            builder().new_row([("a", PartiqlShape::Dynamic), ("b", int())].map(StructField::from))
         );
-        let r3 = row([("b", int()), ("a", int())]);
-        assert_eq!(collapse_literals(&[&r1, &r3]), any_struct());
+        let r3 = builder().new_row([("b", int()), ("a", int())].map(StructField::from));
+        assert_eq!(
+            collapse_literals(&[&r1, &r3]),
+            builder().new_struct_of_dyn()
+        );
     }
 
     fn ids_int(b: &mut partiql_types::PartiqlShapeBuilder) -> PartiqlShape {
@@ -270,7 +254,8 @@ mod tests {
         assert_eq!(normalize(&of(Static::Int)), PartiqlShape::Dynamic);
         assert_eq!(normalize(&of(Static::DateTime)), PartiqlShape::Dynamic);
         // Rows stay rows; an open struct, or one with an optional field, is STRUCT.
-        let r = bag(row([("a", int()), ("a", string())]));
+        let r = builder()
+            .new_bag_of(builder().new_row([("a", int()), ("a", string())].map(StructField::from)));
         assert_eq!(normalize(&r), r);
         let optional = of(Static::Struct(StructType::new(
             [
@@ -281,7 +266,7 @@ mod tests {
             ]
             .into(),
         )));
-        assert_eq!(normalize(&optional), any_struct());
+        assert_eq!(normalize(&optional), builder().new_struct_of_dyn());
         // Unspecified-parameter flags are kept.
         let flagged = PartiqlNoIdShapeBuilder::default().new_static_with_params(
             Static::DecimalP(38, 0),
@@ -295,8 +280,8 @@ mod tests {
 
     #[test]
     fn source_elements() {
-        assert_eq!(source_element(&bag(int())), int());
-        assert_eq!(source_element(&array(string())), string());
+        assert_eq!(source_element(&builder().new_bag_of(int())), int());
+        assert_eq!(source_element(&builder().new_array_of(string())), string());
         assert_eq!(
             source_element(&PartiqlShape::Dynamic),
             PartiqlShape::Dynamic

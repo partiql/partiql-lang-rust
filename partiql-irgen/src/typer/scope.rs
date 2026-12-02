@@ -130,7 +130,7 @@ impl Scopes {
 
 /// Whether a value of `ty` has a field `name`: known yes, known no, or unknown (`None`).
 fn contains_key(ty: &PartiqlShape, name: &IdentPart) -> Option<bool> {
-    match shapes::kind(ty) {
+    match ty.kind() {
         Some(ShapeKind::Row) => Some(
             shapes::row_fields(ty)
                 .unwrap_or_default()
@@ -145,7 +145,7 @@ fn contains_key(ty: &PartiqlShape, name: &IdentPart) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use partiql_types::Static;
+    use partiql_types::{Static, StructField};
 
     fn schema(bindings: &[(&str, PartiqlShape)]) -> Schema {
         Rc::new(
@@ -186,16 +186,16 @@ mod tests {
 
     #[test]
     fn fields_prefer_a_known_row() {
-        let r = shapes::row([("x", int())]);
+        let r = shapes::builder().new_row([("x", int())].map(StructField::from));
         let s = Scopes::default().push(schema(&[
-            ("s", shapes::any_struct()),
+            ("s", shapes::builder().new_struct_of_dyn()),
             ("r", r.clone()),
             ("i", int()),
         ]));
         assert_eq!(s.match_struct(&IdentPart::regular("X")), Some((0, 1)));
         assert_eq!(s.match_struct(&IdentPart::regular("y")), Some((0, 0)));
         let two_open = Scopes::default().push(schema(&[
-            ("s", shapes::any_struct()),
+            ("s", shapes::builder().new_struct_of_dyn()),
             ("d", PartiqlShape::Dynamic),
         ]));
         assert_eq!(two_open.match_struct(&IdentPart::regular("y")), None);
