@@ -448,10 +448,12 @@ impl PrettyDoc for Expr {
             Expr::Between(inner) => inner.pretty_doc(arena),
             Expr::In(inner) => inner.pretty_doc(arena),
             Expr::Overlaps(inner) => inner.pretty_doc(arena),
+            Expr::IsType(inner) => inner.pretty_doc(arena),
             Expr::Case(inner) => inner.pretty_doc(arena),
             Expr::Struct(inner) => inner.pretty_doc(arena),
             Expr::Bag(inner) => inner.pretty_doc(arena),
             Expr::List(inner) => inner.pretty_doc(arena),
+            Expr::Map(inner) => inner.pretty_doc(arena),
             Expr::Path(inner) => inner.pretty_doc(arena),
             Expr::Call(inner) => inner.pretty_doc(arena),
             Expr::CallAgg(inner) => inner.pretty_doc(arena),
@@ -608,6 +610,12 @@ impl PrettyDoc for Type {
             Type::BagType => arena.text("BAG"),
             Type::AnyType => arena.text("ANY"),
             Type::IntervalType(q) => arena.text("INTERVAL ").append(q.pretty_doc(arena)),
+            Type::MapType(k, v) => arena
+                .text("MAP<")
+                .append(k.pretty_doc(arena))
+                .append(arena.text(", "))
+                .append(v.pretty_doc(arena))
+                .append(arena.text(">")),
         }
     }
 }
@@ -721,6 +729,7 @@ impl PrettyDoc for BinOp {
             BinOpKind::And => (PRETTY_INDENT_MINOR_NEST, "AND"),
             BinOpKind::Or => (PRETTY_INDENT_MINOR_NEST, "OR"),
             BinOpKind::Concat => (0, "||"),
+            BinOpKind::Ampersand => (0, "&"),
             BinOpKind::Eq => (0, "="),
             BinOpKind::Gt => (0, ">"),
             BinOpKind::Gte => (0, ">="),
@@ -974,6 +983,55 @@ impl PrettyDoc for Struct {
             k.append(sep).group().append(v).group()
         });
         pretty_seq_doc(fields, "{", None, "}", ",", PRETTY_INDENT_MINOR_NEST, arena)
+    }
+}
+
+impl PrettyDoc for Map {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let entries = self.entries.iter().map(|expr_pair| {
+            let k = expr_pair.first.pretty_doc(arena);
+            let v = expr_pair.second.pretty_doc(arena);
+            let sep = arena.text(": ");
+
+            k.append(sep).group().append(v).group()
+        });
+        let entries = pretty_seq_doc(
+            entries,
+            "{",
+            None,
+            "}",
+            ",",
+            PRETTY_INDENT_MINOR_NEST,
+            arena,
+        );
+        arena.text("MAP ").append(entries)
+    }
+}
+
+impl PrettyDoc for IsType {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let IsType { value, ty, not } = self;
+        let expr = arena
+            .intersperse(
+                [
+                    value.pretty_doc(arena),
+                    arena.text(if *not { "IS NOT" } else { "IS" }),
+                    ty.pretty_doc(arena),
+                ],
+                arena.space(),
+            )
+            .group();
+        pretty_parenthesized_doc(expr, arena).group()
     }
 }
 

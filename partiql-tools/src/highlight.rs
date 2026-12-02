@@ -110,11 +110,11 @@ fn category(tok: &Token<'_>) -> Category {
         All | Asc | And | As | At | Between | By | Case | Columns | Create | Cross | Cycle
         | Date | Desc | Distinct | Element | Else | End | Escape | Except | Exclude | Export
         | First | For | Full | From | Group | Groups | Having | In | Inner | Insert | Into | Is
-        | Intersect | Interval | Join | Keep | Last | Lateral | Left | Like | Limit | Match
-        | Natural | No | Not | Nulls | Offset | On | One | Or | Order | Outer | Path | Partial
-        | Per | Pivot | Preserve | Recursive | Repeatable | Right | Row | Select | Search
-        | Table | Time | Timestamp | Then | Union | Unpivot | Using | Value | Values | When
-        | Where | With | Without | Zone | AllDifferent | BindingCount | ElementId
+        | Intersect | Interval | Join | Keep | Last | Lateral | Left | Like | Limit | Map
+        | Match | Natural | No | Not | Nulls | Offset | On | One | Or | Order | Outer | Path
+        | Partial | Per | Pivot | Preserve | Recursive | Repeatable | Right | Row | Select
+        | Search | Table | Time | Timestamp | Then | Union | Unpivot | Using | Value | Values
+        | When | Where | With | Without | Zone | AllDifferent | BindingCount | ElementId
         | ElementNumber | Graph | GraphTable | MatchNum | PathLength | PathName
         | PropertyExists | Same | IgnoreNulls | RespectNulls => Category::Keyword,
         Any(_)

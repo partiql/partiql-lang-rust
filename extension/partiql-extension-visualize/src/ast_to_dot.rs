@@ -275,6 +275,7 @@ impl ToDot<ast::BinOp> for AstToDot {
             BinOpKind::Lte => "<=",
             BinOpKind::Ne => "<>",
             BinOpKind::Is => "IS",
+            BinOpKind::Ampersand => "&",
             _ => "Unknown binary operator",
         };
         let id = out.node_auto_labelled(lbl).id();

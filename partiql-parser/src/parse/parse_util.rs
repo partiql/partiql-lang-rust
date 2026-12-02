@@ -411,3 +411,108 @@ pub(crate) fn is_i64_min_magnitude(expr: &Expr, text: &str) -> bool {
         && !text.is_empty()
         && text.bytes().all(|b| b.is_ascii_digit())
 }
+
+/// A SQL type name made of two words, `CHARACTER VARYING`, `CHAR VARYING` or `DOUBLE PRECISION`
+/// (case-insensitive), as a [`ast::Type::CustomType`] of its two words; `args` are the
+/// parenthesized parameters of the second word. `None` for any other pair of words.
+pub(crate) fn two_word_type(
+    first: &str,
+    second: &str,
+    args: Vec<ast::CustomTypeParam>,
+) -> Option<ast::Type> {
+    let (a, b) = (first.to_ascii_uppercase(), second.to_ascii_uppercase());
+    let ok = match (a.as_str(), b.as_str()) {
+        // at most one integer length
+        ("CHARACTER" | "CHAR", "VARYING") => matches!(
+            args.as_slice(),
+            [] | [ast::CustomTypeParam::Lit(Lit::Int64Lit(_))]
+        ),
+        ("DOUBLE", "PRECISION") => args.is_empty(),
+        _ => false,
+    };
+    if !ok {
+        return None;
+    }
+    // without a length, the existing `Type::CharacterVaryingType` and
+    // `Type::DoublePrecisionType`
+    if args.is_empty() {
+        return Some(if b == "VARYING" {
+            ast::Type::CharacterVaryingType
+        } else {
+            ast::Type::DoublePrecisionType
+        });
+    }
+    let word = |value: String| ast::SymbolPrimitive {
+        value,
+        case: ast::CaseSensitivity::CaseInsensitive,
+    };
+    // with a length (`args` is not empty here)
+    Some(ast::Type::CustomType(ast::CustomType {
+        parts: vec![
+            ast::CustomTypePart::Name(word(a)),
+            ast::CustomTypePart::Parameterized(word(b), args),
+        ],
+    }))
+}
+
+/// Whether `ty`, a [`ast::Type::CustomType`] of type keywords, is a datetime type: `DATE`,
+/// or `TIME` or `TIMESTAMP` with an optional precision of 0 to 9 and an optional
+/// `WITH TIME ZONE` or `WITHOUT TIME ZONE`.
+pub(crate) fn is_datetime_type(ty: &ast::Type) -> bool {
+    let ast::Type::CustomType(ast::CustomType { parts }) = ty else {
+        return false;
+    };
+    let word = |p: &ast::CustomTypePart| match p {
+        ast::CustomTypePart::Name(n) => Some((n.value.to_ascii_uppercase(), false)),
+        ast::CustomTypePart::Parameterized(n, args) => {
+            // one precision, 0 to 9
+            let precision_ok = matches!(
+                args.as_slice(),
+                [ast::CustomTypeParam::Lit(Lit::Int64Lit(0..=9))]
+            );
+            precision_ok.then(|| (n.value.to_ascii_uppercase(), true))
+        }
+        _ => None,
+    };
+    let Some(words) = parts.iter().map(word).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let names: Vec<&str> = words.iter().map(|(w, _)| w.as_str()).collect();
+    let zone_ok = matches!(
+        names[1..],
+        [] | ["WITH", "TIME", "ZONE"] | ["WITHOUT", "TIME", "ZONE"]
+    );
+    // only the first word takes a parameter
+    let params_ok = words.iter().skip(1).all(|(_, p)| !p);
+    match names.first() {
+        Some(&"DATE") => names.len() == 1 && !words[0].1,
+        Some(&"TIME" | &"TIMESTAMP") => zone_ok && params_ok,
+        _ => false,
+    }
+}
+
+/// A type written as a name with optional parenthesized parameters, e.g. `DYNAMIC` or
+/// `VARCHAR(3)`, as a one-part [`ast::Type::CustomType`]. Any name is accepted; what it means is
+/// left to planning.
+pub(crate) fn named_type(
+    name: ast::SymbolPrimitive,
+    args: Option<Vec<ast::CustomTypeParam>>,
+) -> ast::Type {
+    let part = match args {
+        None => ast::CustomTypePart::Name(name),
+        Some(args) => ast::CustomTypePart::Parameterized(name, args),
+    };
+    ast::Type::CustomType(ast::CustomType { parts: vec![part] })
+}
+
+/// The variable reference `MAP`, the right side of a bare `IS MAP` (no key and value types).
+/// `MAP` is a keyword, so this is the tree `x IS map` had before it was reserved.
+pub(crate) fn bare_map_var() -> ast::VarRef {
+    ast::VarRef {
+        name: ast::SymbolPrimitive {
+            value: "MAP".to_string(),
+            case: ast::CaseSensitivity::CaseInsensitive,
+        },
+        qualifier: ast::ScopeQualifier::Unqualified,
+    }
+}

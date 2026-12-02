@@ -415,11 +415,15 @@ pub enum Expr {
     In(AstNode<In>),
     /// `<period> OVERLAPS <period>`
     Overlaps(AstNode<Overlaps>),
+    /// `<expr> IS [NOT] <type>`, e.g. `x IS DATE` or `x IS NOT MAP<STRING, INT>`
+    IsType(AstNode<IsType>),
     Case(AstNode<Case>),
     /// Constructors
     Struct(AstNode<Struct>),
     Bag(AstNode<Bag>),
     List(AstNode<List>),
+    /// `MAP { <key>: <value>, ... }`
+    Map(AstNode<Map>),
     /// Other expression types
     Path(AstNode<Path>),
     Call(AstNode<Call>),
@@ -448,10 +452,12 @@ impl IdAnnotated<NodeId> for Expr {
             Expr::Between(l) => l.id(),
             Expr::In(l) => l.id(),
             Expr::Overlaps(o) => o.id(),
+            Expr::IsType(l) => l.id(),
             Expr::Case(c) => c.id(),
             Expr::Struct(s) => s.id(),
             Expr::Bag(b) => b.id(),
             Expr::List(l) => l.id(),
+            Expr::Map(m) => m.id(),
             Expr::Path(p) => p.id(),
             Expr::Call(c) => c.id(),
             Expr::CallAgg(c) => c.id(),
@@ -593,6 +599,9 @@ pub enum BinOpKind {
     Or,
     // String
     Concat,
+    /// `&`, at the level of `||`, left-associative. The variant names the operator, not a
+    /// meaning: PartiQL does not define what `&` means, so that is left to operator resolution.
+    Ampersand,
     // Comparison
     Eq,
     Gt,
@@ -688,10 +697,29 @@ pub struct ExprPair {
     pub second: Box<Expr>,
 }
 
+/// `<value> IS [NOT] <ty>`, a type test; `not` marks `IS NOT`
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct IsType {
+    pub value: Box<Expr>,
+    #[visit(skip)]
+    pub ty: Type,
+    /// `IS NOT <ty>`
+    #[visit(skip)]
+    pub not: bool,
+}
+
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Struct {
     pub fields: Vec<ExprPair>,
+}
+
+/// A map constructor, `MAP { <key>: <value>, ... }`; unlike a struct, its keys need not be strings
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Map {
+    pub entries: Vec<ExprPair>,
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]
@@ -1099,6 +1127,8 @@ pub enum Type {
     AnyType,
     /// `INTERVAL <qualifier>`, e.g. `INTERVAL DAY TO SECOND(3)`
     IntervalType(IntervalQualifier),
+    /// `MAP<key, value>`
+    MapType(Box<Type>, Box<Type>),
 
     CustomType(CustomType),
 }
