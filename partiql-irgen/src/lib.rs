@@ -23,6 +23,12 @@
 //! expression is an error node (typed `Dynamic`), and a plan always comes back unless the
 //! listener aborts.
 //!
+//! Table schemas are normalized to that type set first (no ids, nullable, unions collapsed,
+//! structs as `ROW` or `STRUCT`, types without a counterpart `DYNAMIC`). A plan holds
+//! [`partiql_ir::validate`]'s invariants, with one known exception taken from the reference
+//! typing: `TUPLEUNION` of an argument typed `DYNAMIC` is a spread typed `DYNAMIC`, which
+//! `validate` rejects.
+//!
 //! # Example
 //!
 //! ```
@@ -54,6 +60,12 @@ use partiql_ast::ast;
 use partiql_catalog::typed::Session;
 use partiql_ir::Plan;
 use partiql_parser::Parsed;
+
+/// How deeply a query may nest, in levels of the plan (an expression, a path step, a query
+/// block's operators), before the planner reports [`ProblemCode::NestingTooDeep`] and plans the
+/// deeper part as an error node. It matches [`partiql_ir::MAX_DEPTH`], past which a plan does
+/// not validate.
+pub const MAX_NESTING: usize = partiql_ir::MAX_DEPTH;
 
 /// Options of the [`Planner`]. None yet.
 #[derive(Debug, Clone, Default)]

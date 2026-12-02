@@ -62,6 +62,10 @@ fn array(e: PartiqlShape) -> PartiqlShape {
     st(Static::Array(ArrayType::new(Box::new(e))))
 }
 
+fn i1_again(b: &mut partiql_types::PartiqlShapeBuilder) -> PartiqlShape {
+    b.new_static(Static::Int32)
+}
+
 fn session() -> Session {
     let t = Table::new(
         Name::of(["t"]).unwrap(),
@@ -77,9 +81,27 @@ fn session() -> Session {
         ])),
     );
     let anything = Table::new(Name::of(["anything"]).unwrap(), PartiqlShape::Dynamic);
+    // A schema as a logical-planner catalog builds it: node ids, an unbounded INT, a union.
+    let mut ids = partiql_types::PartiqlShapeBuilder::default();
+    let (i1, i2, s1) = (
+        ids.new_static(Static::Int32),
+        ids.new_static(Static::Int32),
+        ids.new_static(Static::String),
+    );
+    let i3 = i1_again(&mut ids);
+    let legacy_row = StructType::new_row([
+        StructField::new("n", ids.new_static(Static::Int)),
+        StructField::new("u", ids.any_of([i1, i2])),
+        StructField::new("v", ids.any_of([i3, s1])),
+    ]);
+    let legacy_row = ids.new_static(Static::Struct(legacy_row));
+    let legacy = Table::new(
+        Name::of(["legacy"]).unwrap(),
+        ids.new_static(Static::Bag(BagType::new(Box::new(legacy_row)))),
+    );
     Session::builder()
         .catalog("default")
-        .catalogs([Arc::new(Tables(vec![t, dup, anything])) as Arc<dyn TypedCatalog>])
+        .catalogs([Arc::new(Tables(vec![t, dup, anything, legacy])) as Arc<dyn TypedCatalog>])
         .build()
         .unwrap()
 }
@@ -440,4 +462,66 @@ fn shapes_are_built_without_ids() {
 fn a_plan_dump() {
     let (p, _) = plan("SELECT x.a AS v FROM t AS x WHERE true");
     insta::assert_snapshot!(p.dump());
+}
+
+#[test]
+fn deep_nesting_is_reported_not_overflowed() {
+    let deep = |open: &str, inner: &str, close: &str, n: usize| {
+        format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+    };
+    for sql in [
+        deep("[", "1", "]", 700),
+        deep("SELECT VALUE (", "1", ") FROM [1] AS x", 600),
+        format!("SELECT VALUE x{} FROM [1] AS x", "[0]".repeat(900)),
+    ] {
+        let parsed = partiql_parser::Parser::default().parse(&sql).unwrap();
+        let mut problems = Collector::default();
+        Planner::default()
+            .plan(&session(), &parsed, &mut problems)
+            .unwrap();
+        let codes: Vec<ProblemCode> = problems.problems.iter().map(|p| p.code()).collect();
+        assert_eq!(codes, [ProblemCode::NestingTooDeep], "{}", &sql[..40]);
+    }
+    // Below the limit, nesting is planned.
+    assert_eq!(ty(&deep("[", "1", "]", 40)).kind(), Some(ShapeKind::Array));
+}
+
+#[test]
+fn session_attributes_are_not_variables() {
+    for sql in [
+        "CURRENT_USER",
+        "SELECT CURRENT_USER FROM [{'current_user': 1}] AS t",
+        "SELECT VALUE current_date FROM t",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+    }
+}
+
+#[test]
+fn table_schemas_are_normalized() {
+    // Without ids, the union of two INTs is INT; INT unbounded and a real union are DYNAMIC.
+    assert_eq!(
+        ty("SELECT VALUE x FROM legacy AS x"),
+        bag(row(&[
+            ("n", PartiqlShape::Dynamic),
+            ("u", int()),
+            ("v", PartiqlShape::Dynamic)
+        ]))
+    );
+    assert_eq!(ty("SELECT VALUE x.u FROM legacy AS x"), bag(int()));
+}
+
+#[test]
+fn an_unsupported_key_adds_no_problem_of_its_own() {
+    let (_, problems) = plan("{'a': 1}[CAST(1 AS STRING)]");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+    let (_, problems) = plan("[1][1 + 1]");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+}
+
+#[test]
+fn an_alias_on_a_star_item_is_reported() {
+    let (_, problems) = plan("SELECT x.* AS y FROM [{'a': 1}] AS x");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
 }

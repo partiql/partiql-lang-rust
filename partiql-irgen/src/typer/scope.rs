@@ -117,10 +117,12 @@ impl Scopes {
         None
     }
 
-    /// The names of the innermost scope's bindings.
+    /// The names of the bindings of the innermost scope that has any (for messages).
     pub(crate) fn local_names(&self) -> Vec<String> {
         self.0
-            .last()
+            .iter()
+            .rev()
+            .find(|s| !s.is_empty())
             .map(|s| s.iter().map(|b| b.name.clone()).collect())
             .unwrap_or_default()
     }

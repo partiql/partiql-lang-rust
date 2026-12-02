@@ -8,6 +8,8 @@ use partiql_ast::ast;
 /// `index`, which is called only in that last case. Names keep the case they are written in.
 pub(crate) fn binder(expr: &ast::Expr, index: &mut dyn FnMut() -> usize) -> String {
     match expr {
+        // A session attribute is named by its name in upper case.
+        ast::Expr::VarRef(v) if is_session_attribute(&v.node) => v.node.name.value.to_uppercase(),
         ast::Expr::VarRef(v) => v.node.name.value.clone(),
         ast::Expr::Path(p) => match p.node.steps.last() {
             None => binder(&p.node.root, index),
@@ -77,4 +79,14 @@ pub(crate) fn star_operand(item: &ast::ProjectItem) -> Option<StarOperand<'_>> {
 pub(crate) enum StarOperand<'a> {
     Expr(&'a ast::Expr),
     Path(&'a ast::Expr, &'a [ast::PathStep]),
+}
+
+/// Whether a variable reference is a session attribute (`CURRENT_USER`, `CURRENT_DATE`), which
+/// the reference typing types as a call.
+pub(crate) fn is_session_attribute(v: &ast::VarRef) -> bool {
+    matches!(v.qualifier, ast::ScopeQualifier::Unqualified)
+        && matches!(v.name.case, ast::CaseSensitivity::CaseInsensitive)
+        && ["CURRENT_USER", "CURRENT_DATE"]
+            .iter()
+            .any(|n| v.name.value.eq_ignore_ascii_case(n))
 }

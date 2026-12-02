@@ -4,8 +4,8 @@
 //! collapses to `DYNAMIC`. Every shape is built without a node id, so equality is structural.
 
 use partiql_types::{
-    ArrayType, BagType, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeKind, Static, StructField,
-    StructType,
+    ArrayType, BagType, MapType, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeKind, Static,
+    StructField, StructType,
 };
 
 pub(crate) fn of(ty: Static) -> PartiqlShape {
@@ -83,6 +83,45 @@ pub(crate) fn source_element(shape: &PartiqlShape) -> PartiqlShape {
         }
         _ => shape.clone(),
     }
+}
+
+/// A catalog schema in the typer's type set: built without ids and nullable; a union collapses
+/// to its single (normalized) member or `DYNAMIC`; a closed struct without optional fields is a
+/// `ROW` of its fields in order, any other struct a `STRUCT`; a type without a counterpart in
+/// the set (unbounded `INT`, unparameterized `DECIMAL`, the legacy `DateTime`, graphs) is
+/// `DYNAMIC`. Shapes already in the set (rows built with `StructType::new_row`, for one) come
+/// back equal, unspecified-parameter flags kept.
+pub(crate) fn normalize(shape: &PartiqlShape) -> PartiqlShape {
+    let st = match shape {
+        PartiqlShape::Static(st) => st,
+        PartiqlShape::AnyOf(any) => {
+            let members: Vec<PartiqlShape> = any.types().map(normalize).collect();
+            return any_of(&members);
+        }
+        PartiqlShape::Undefined => return PartiqlShape::Undefined,
+        _ => return PartiqlShape::Dynamic,
+    };
+    let ty = match st.ty() {
+        Static::Int | Static::Decimal | Static::DateTime | Static::Graph() => {
+            return PartiqlShape::Dynamic
+        }
+        Static::Struct(s) if s.is_closed() && s.fields().all(|f| !f.is_optional()) => {
+            let fields: Vec<(String, PartiqlShape)> = s
+                .fields()
+                .map(|f| (f.name().to_string(), normalize(f.ty())))
+                .collect();
+            return row(fields.iter().map(|(n, t)| (n.as_str(), t.clone())));
+        }
+        Static::Struct(_) => return any_struct(),
+        Static::Array(a) => Static::Array(ArrayType::new(Box::new(normalize(a.element_type())))),
+        Static::Bag(b) => Static::Bag(BagType::new(Box::new(normalize(b.element_type())))),
+        Static::Map(m) => match MapType::new(normalize(m.key_type()), normalize(m.value_type())) {
+            Ok(m) => Static::Map(m),
+            Err(_) => return PartiqlShape::Dynamic,
+        },
+        other => other.clone(),
+    };
+    PartiqlNoIdShapeBuilder::default().new_static_with_params(ty, *st.params())
 }
 
 /// The distinct shapes of `types`, in first-seen order.
@@ -205,6 +244,53 @@ mod tests {
         );
         let r3 = row([("b", int()), ("a", int())]);
         assert_eq!(collapse_literals(&[&r1, &r3]), any_struct());
+    }
+
+    fn ids_int(b: &mut partiql_types::PartiqlShapeBuilder) -> PartiqlShape {
+        b.new_static(Static::Int32)
+    }
+
+    #[test]
+    fn catalog_schemas_are_normalized() {
+        use partiql_types::{PartiqlShapeBuilder, TypeParams};
+        let mut ids = PartiqlShapeBuilder::default();
+        // Built with ids, nullable or not: the same shape without ids.
+        let with_id = ids.new_static(Static::Int32);
+        assert_ne!(with_id, ids.new_static(Static::Int32));
+        assert_eq!(normalize(&with_id), int());
+        // A union collapses; unbounded INT and the legacy datetime are DYNAMIC.
+        let (a, b) = (ids_int(&mut ids), ids_int(&mut ids));
+        let one = ids.any_of([a, b]);
+        assert!(matches!(one, PartiqlShape::AnyOf(_)));
+        assert_eq!(normalize(&one), int());
+        assert_eq!(
+            normalize(&ids.any_of([int(), string()])),
+            PartiqlShape::Dynamic
+        );
+        assert_eq!(normalize(&of(Static::Int)), PartiqlShape::Dynamic);
+        assert_eq!(normalize(&of(Static::DateTime)), PartiqlShape::Dynamic);
+        // Rows stay rows; an open struct, or one with an optional field, is STRUCT.
+        let r = bag(row([("a", int()), ("a", string())]));
+        assert_eq!(normalize(&r), r);
+        let optional = of(Static::Struct(StructType::new(
+            [
+                partiql_types::StructConstraint::Open(false),
+                partiql_types::StructConstraint::Fields(
+                    [StructField::new_optional("a", int())].into(),
+                ),
+            ]
+            .into(),
+        )));
+        assert_eq!(normalize(&optional), any_struct());
+        // Unspecified-parameter flags are kept.
+        let flagged = PartiqlNoIdShapeBuilder::default().new_static_with_params(
+            Static::DecimalP(38, 0),
+            TypeParams::default().with_unspecified_precision(true),
+        );
+        let PartiqlShape::Static(n) = normalize(&flagged) else {
+            panic!()
+        };
+        assert!(n.params().unspecified_precision);
     }
 
     #[test]

@@ -1,8 +1,11 @@
 //! Problems found while planning, and the listener that receives them.
 //!
 //! Planning reports a problem and continues: a failed expression becomes an error node (see
-//! [`partiql_ir::RexOp::Error`]) and a plan always comes back. Whether a problem stops planning
-//! is the listener's choice ([`ProblemListener::report`] returning [`Aborted`]).
+//! [`partiql_ir::RexOp::Error`]) and a plan always comes back. The listener receives the
+//! problems once the statement is planned: first those found converting the query (constructs
+//! not handled yet, nesting too deep), then those found typing it, each group in the order
+//! found. Whether a problem makes planning fail is the listener's choice
+//! ([`ProblemListener::report`] returning [`Aborted`], which drops the plan).
 
 use std::fmt::{Display, Formatter};
 
@@ -28,6 +31,8 @@ pub enum ProblemCode {
     InternalError,
     /// The query uses a construct this planner does not type yet.
     NotImplemented,
+    /// The query nests deeper than the planner handles ([`crate::MAX_NESTING`]).
+    NestingTooDeep,
 }
 
 impl ProblemCode {
@@ -41,6 +46,7 @@ impl ProblemCode {
             ProblemCode::FunctionTypeMismatch => "FUNCTION_TYPE_MISMATCH",
             ProblemCode::InternalError => "INTERNAL_ERROR",
             ProblemCode::NotImplemented => "NOT_IMPLEMENTED",
+            ProblemCode::NestingTooDeep => "NESTING_TOO_DEEP",
         }
     }
 
@@ -52,7 +58,9 @@ impl ProblemCode {
             | ProblemCode::PathSymbolNeverSucceeds
             | ProblemCode::PathIndexNeverSucceeds
             | ProblemCode::FunctionTypeMismatch => Severity::Warning,
-            ProblemCode::InternalError | ProblemCode::NotImplemented => Severity::Error,
+            ProblemCode::InternalError
+            | ProblemCode::NotImplemented
+            | ProblemCode::NestingTooDeep => Severity::Error,
         }
     }
 }
@@ -65,6 +73,7 @@ impl Display for ProblemCode {
 
 /// How serious a problem is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Severity {
     /// The plan is usable; some expression is typed as failing or absent.
     Warning,
@@ -139,9 +148,10 @@ impl Display for Aborted {
 
 impl std::error::Error for Aborted {}
 
-/// Receives the problems of a planning run, in the order they were found.
+/// Receives the problems of a planning run (see the module documentation for their order).
 pub trait ProblemListener {
-    /// Takes one problem; returning `Err` stops planning.
+    /// Takes one problem; returning `Err` makes planning fail with that error, and the
+    /// listener receives no further problems.
     fn report(&mut self, problem: Problem) -> Result<(), Aborted>;
 }
 

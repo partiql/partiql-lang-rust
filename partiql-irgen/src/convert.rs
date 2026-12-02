@@ -12,16 +12,47 @@ use partiql_value::Value;
 use rust_decimal::Decimal;
 
 use crate::internal::{self, CollKind, LitType, Rel, RelOp, Rex, TupleUnionArg, VarScope};
-use crate::normalize::{binder, select_item_counter, star_operand, StarOperand};
+use crate::normalize::{
+    binder, is_session_attribute, select_item_counter, star_operand, StarOperand,
+};
 use crate::problems::{Problem, ProblemCode};
 
 pub(crate) struct Converter<'p> {
     problems: &'p mut Vec<Problem>,
+    /// The nesting of the node being converted, in levels of the plan it becomes.
+    depth: usize,
+    /// Whether nesting too deep was reported (it is reported once).
+    too_deep: bool,
 }
 
 impl<'p> Converter<'p> {
     pub(crate) fn new(problems: &'p mut Vec<Problem>) -> Self {
-        Converter { problems }
+        Converter {
+            problems,
+            depth: 0,
+            too_deep: false,
+        }
+    }
+
+    /// Runs `f` `levels` deeper; past [`crate::MAX_NESTING`] reports the nesting (once) and
+    /// returns an error node instead, so that neither conversion nor typing (which follows the
+    /// converted tree) recurses without bound on deeply nested query text.
+    fn nested(&mut self, levels: usize, f: impl FnOnce(&mut Self) -> Rex) -> Rex {
+        self.depth += levels;
+        let out = if self.depth > crate::MAX_NESTING {
+            if !self.too_deep {
+                self.too_deep = true;
+                self.problems.push(Problem::new(
+                    ProblemCode::NestingTooDeep,
+                    format!("the query nests deeper than {} levels", crate::MAX_NESTING),
+                ));
+            }
+            Rex::Error
+        } else {
+            f(self)
+        };
+        self.depth -= levels;
+        out
     }
 
     fn not_implemented(&mut self, what: &str) -> Rex {
@@ -65,7 +96,8 @@ impl<'p> Converter<'p> {
                     // A SELECT list in a scalar position is coerced to a scalar subquery.
                     return self.not_implemented("subqueries");
                 }
-                self.select(&sel.node)
+                // A query block is a SELECT over a project over a scan or filter.
+                self.nested(3, |c| c.select(&sel.node))
             }
             ast::QuerySet::Expr(e) => match pos {
                 Position::From => self.rel_source(e),
@@ -141,6 +173,11 @@ impl<'p> Converter<'p> {
         let mut fields = Vec::new();
         let mut args = Vec::new();
         for item in items {
+            if let ast::ProjectItem::ProjectExpr(pe) = &item.node {
+                if pe.as_alias.is_some() && star_operand(&item.node).is_some() {
+                    return self.not_implemented("an alias on x.*");
+                }
+            }
             if let Some(operand) = star_operand(&item.node) {
                 let operand = match operand {
                     StarOperand::Expr(e) => self.expr(e),
@@ -229,8 +266,15 @@ impl<'p> Converter<'p> {
     }
 
     pub(crate) fn expr(&mut self, e: &ast::Expr) -> Rex {
+        self.nested(1, |c| c.expr_at(e))
+    }
+
+    fn expr_at(&mut self, e: &ast::Expr) -> Rex {
         match e {
             ast::Expr::Lit(l) => self.lit(&l.node),
+            ast::Expr::VarRef(v) if is_session_attribute(&v.node) => {
+                self.not_implemented("session attributes")
+            }
             ast::Expr::VarRef(v) => var(&v.node),
             ast::Expr::Path(p) => self.path(&p.node.root, &p.node.steps),
             ast::Expr::Struct(s) => {
@@ -285,9 +329,14 @@ impl<'p> Converter<'p> {
     /// A path: leading symbol steps after a variable join the variable's name (the typer splits
     /// them again where the name resolves); the other steps become path operators.
     fn path(&mut self, root: &ast::Expr, steps: &[ast::PathStep]) -> Rex {
+        // Each step is a level of the plan.
+        self.nested(steps.len(), |c| c.path_at(root, steps))
+    }
+
+    fn path_at(&mut self, root: &ast::Expr, steps: &[ast::PathStep]) -> Rex {
         let mut steps = steps.iter().peekable();
         let mut cur = match root {
-            ast::Expr::VarRef(v) => {
+            ast::Expr::VarRef(v) if !is_session_attribute(&v.node) => {
                 let mut parts = vec![part(&v.node.name)];
                 while let Some(ast::PathStep::PathProject(p)) = steps.peek() {
                     let ast::Expr::VarRef(step) = &*p.index else {
@@ -305,10 +354,17 @@ impl<'p> Converter<'p> {
             cur = match step {
                 ast::PathStep::PathProject(p) => match &*p.index {
                     ast::Expr::VarRef(v) => internal::to_path(cur, [&part(&v.node.name)]),
-                    other => Rex::PathIndex(Box::new(cur), Box::new(self.expr(other))),
+                    other => match self.expr(other) {
+                        Rex::Error => return Rex::Error,
+                        index => Rex::PathIndex(Box::new(cur), Box::new(index)),
+                    },
                 },
                 ast::PathStep::PathIndex(p) => {
                     let key = self.expr(&p.index);
+                    if matches!(key, Rex::Error) {
+                        // The key's problem is reported; the step's outcome is unknown.
+                        return Rex::Error;
+                    }
                     if is_string_key(&p.index) {
                         Rex::PathKey(Box::new(cur), Box::new(key))
                     } else {
@@ -326,6 +382,10 @@ impl<'p> Converter<'p> {
     }
 
     fn lit(&mut self, l: &ast::Lit) -> Rex {
+        self.nested(1, |c| c.lit_at(l))
+    }
+
+    fn lit_at(&mut self, l: &ast::Lit) -> Rex {
         match l {
             ast::Lit::Null => Rex::Lit(Value::Null, LitType::Absent),
             ast::Lit::Missing => Rex::Lit(Value::Missing, LitType::Absent),

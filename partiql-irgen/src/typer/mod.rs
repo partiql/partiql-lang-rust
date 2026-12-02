@@ -13,6 +13,8 @@
 //! - `TUPLEUNION` concatenates the fields of `ROW` arguments; the `TUPLEUNION` of `SELECT *`
 //!   and `x.*` items becomes a struct constructor when every argument is a row.
 //!
+//! Table schemas are first normalized to the typer's type set ([`shapes::normalize`]).
+//!
 //! A failed expression reports a problem and becomes an error node, typed `Dynamic` in the plan;
 //! for typing its parents, some failures count as `Undefined` (an unresolved variable, a key
 //! step on a non-struct or a key a row does not have) and the others as `Dynamic`.
@@ -222,7 +224,7 @@ impl<'s> Typer<'s> {
                     t.name().namespace().levels().iter().cloned(),
                     t.name().name(),
                 );
-                let root = Rex::Table(name, t.schema().clone());
+                let root = Rex::Table(name, shapes::normalize(t.schema()));
                 Some(internal::to_path(root, found.path()))
             }
             Ok(None) => None,
