@@ -2,6 +2,8 @@
 //! rendered as a tree the comparator finds equal to the record. What partiql-ir cannot hold is
 //! listed, with the reason, in `ledger/round-trip.txt`, which must match exactly.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use partiql_catalog::typed::Session;
@@ -82,6 +84,10 @@ fn round_trip(r: &Record) -> Option<String> {
 
 #[test]
 fn golden_plans_round_trip_through_partiql_ir() {
+    common::with_big_stack(golden_plans_round_trip_through_partiql_ir_body);
+}
+
+fn golden_plans_round_trip_through_partiql_ir_body() {
     let g = golden::load().expect("data loads");
     let mut got = BTreeMap::new();
     let mut planned = 0;
@@ -127,6 +133,10 @@ impl Producer for Golden {
 /// output for every case partiql-ir can hold.
 #[test]
 fn the_reference_output_passes_the_comparator() {
+    common::with_big_stack(the_reference_output_passes_the_comparator_body);
+}
+
+fn the_reference_output_passes_the_comparator_body() {
     let g = golden::load().expect("data loads");
     let cats = runner::shared_catalogs(catalog::load().expect("catalogs"));
     let ledgered = ledger::read(&ledger::ledger_root().join("round-trip.txt")).expect("ledger");
