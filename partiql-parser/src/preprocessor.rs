@@ -185,6 +185,16 @@ pub(crate) struct FnExprSet<'a> {
 }
 
 impl<'a> FnExprSet<'a> {
+    /// Whether `name` (any case) is exactly the name of a special form whose named arguments,
+    /// written by this preprocessor (e.g. `count(distinct x)` as `count("distinct": x)`), are
+    /// value operands: every special form except the cast, whose `AS` argument is a type.
+    pub(crate) fn has_operand_args(&self, name: &str) -> bool {
+        self.fn_exprs
+            .iter()
+            .flat_map(|e| e.fn_names.iter())
+            .any(|n| *n != "cast" && n.eq_ignore_ascii_case(name))
+    }
+
     pub fn new(fn_exprs: Vec<FnExpr<'a>>) -> Self {
         let pats = fn_exprs.iter().map(|spc| {
             if spc.fn_names.len() == 1 {

@@ -417,7 +417,7 @@ const MAX_CHAR_LENGTH: i64 = i32::MAX as i64;
 
 /// The error for a character string type's length that is not one integer from 1 to
 /// [`MAX_CHAR_LENGTH`].
-fn char_length_error() -> String {
+pub(crate) fn char_length_error() -> String {
     format!("a character string length must be an integer from 1 to {MAX_CHAR_LENGTH}")
 }
 
@@ -455,7 +455,7 @@ fn char_length_param(args: &[ast::CustomTypeParam]) -> Result<Option<u32>, Strin
 /// [`ast::Type::CharacterVaryingType`], the shape `VARCHAR [(n)]` has, and `DOUBLE PRECISION`
 /// is [`ast::Type::DoublePrecisionType`] (case-insensitive); `args` are the parenthesized
 /// parameters of the second word. `None` for any other pair of words, and an error for a
-/// length that is not one integer from 1 to 2147483647.
+/// length that is not one integer from 1 to [`MAX_CHAR_LENGTH`].
 pub(crate) fn two_word_type(
     first: &str,
     second: &str,
@@ -476,7 +476,7 @@ pub(crate) fn two_word_type(
 /// the unquoted name `CHAR`, `CHARACTER` or `VARCHAR` (any case), alone or called with one length
 /// (`VARCHAR(3)`), is the `Type` that every spelling of the type has. `None` for any other
 /// expression, which stays an expression; an error for a length that is not one integer from 1
-/// to 2147483647.
+/// to [`MAX_CHAR_LENGTH`].
 pub(crate) fn cast_char_type(expr: &Expr) -> Option<Result<ast::Type, String>> {
     let unquoted = |name: &ast::SymbolPrimitive| name.case == ast::CaseSensitivity::CaseInsensitive;
     match expr {
@@ -486,9 +486,8 @@ pub(crate) fn cast_char_type(expr: &Expr) -> Option<Result<ast::Type, String>> {
             char_type_of_name(&v.node.name.value, None).map(Ok)
         }
         Expr::Call(c) if unquoted(&c.node.func_name) => {
-            let name = &c.node.func_name.value;
             // a call of another name is not a type
-            char_type_of_name(name, None)?;
+            let ty = char_type_of_name(&c.node.func_name.value, None)?;
             let length = match c.node.args.as_slice() {
                 [arg] => match &arg.node {
                     ast::CallArg::Positional(e) => match e.as_ref() {
@@ -502,7 +501,10 @@ pub(crate) fn cast_char_type(expr: &Expr) -> Option<Result<ast::Type, String>> {
                 },
                 _ => Err(char_length_error()),
             };
-            Some(length.map(|n| char_type_of_name(name, Some(n)).expect("a character string name")))
+            Some(length.map(|n| match ty {
+                ast::Type::CharacterType(_) => ast::Type::CharacterType(Some(n)),
+                _ => ast::Type::CharacterVaryingType(Some(n)),
+            }))
         }
         _ => None,
     }
@@ -512,11 +514,17 @@ pub(crate) fn cast_char_type(expr: &Expr) -> Option<Result<ast::Type, String>> {
 /// (see [`cast_char_type`]) turned into a named type argument, so that the type has the one shape
 /// it has everywhere: the target of a cast form (`CAST(x AS VARCHAR(3))`, which the special form
 /// writes as the named argument `"AS": VARCHAR(3)`) and a named argument of any call
-/// (`f(x, "to": VARCHAR(3))`) alike. Other arguments are unchanged. An error carries the node id
-/// of the argument's value, to locate it.
+/// (`f(x, "to": VARCHAR(3))`) alike. The named arguments of the other special forms
+/// (`COUNT(DISTINCT x)`, `TRIM(BOTH FROM x)`, `SUBSTRING(s FROM x)`, ...), which the preprocessor
+/// writes for their operands, are values and stay as they are. Other arguments are unchanged. An
+/// error carries the node id of the argument's value, to locate it.
 pub(crate) fn named_type_args(
+    func_name: &ast::SymbolPrimitive,
     mut args: Vec<ast::AstNode<ast::CallArg>>,
 ) -> Result<Vec<ast::AstNode<ast::CallArg>>, (String, NodeId)> {
+    if crate::preprocessor::BUILT_INS.has_operand_args(&func_name.value) {
+        return Ok(args);
+    }
     for arg in &mut args {
         let ast::CallArg::Named(named) = &arg.node else {
             continue;
@@ -549,14 +557,18 @@ pub(crate) fn is_char_type_test(
     }
 }
 
-/// A type written with a negative parameter, `<name>(-<n>)`: for a character string type the
-/// length error, as for any other length out of range; for any other name, an error that a type
-/// parameter may not be negative.
-pub(crate) fn negative_param_type(name: &str) -> String {
-    if char_type_of_name(name, None).is_some() {
+/// A type written with a negative parameter, `<name>(-<n>)`: for an unquoted character string
+/// type name the length error, as for any other length out of range; for any other name,
+/// a quoted one included, an error that a type parameter may not be negative.
+pub(crate) fn negative_param_type(name: &ast::SymbolPrimitive) -> String {
+    let unquoted = name.case == ast::CaseSensitivity::CaseInsensitive;
+    if unquoted && char_type_of_name(&name.value, None).is_some() {
         char_length_error()
     } else {
-        format!("a parameter of the type `{name}` must not be negative")
+        format!(
+            "a parameter of the type `{}` must not be negative",
+            name.value
+        )
     }
 }
 
@@ -598,7 +610,7 @@ pub(crate) fn is_datetime_type(ty: &ast::Type) -> bool {
 
 /// A type written as a name with optional parenthesized parameters, e.g. `DYNAMIC` or
 /// `VARCHAR(3)`. An unquoted `CHAR`, `CHARACTER` or `VARCHAR` is the character string type with
-/// its length (an error for a length that is not one integer from 1 to 2147483647); any other
+/// its length (an error for a length that is not one integer from 1 to [`MAX_CHAR_LENGTH`]); any other
 /// name is a one-part [`ast::Type::CustomType`], whose meaning is left to planning.
 pub(crate) fn named_type(
     name: ast::SymbolPrimitive,

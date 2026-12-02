@@ -31,6 +31,7 @@ use crate::parse::parse_util::{
     named_type_args,
     is_char_type_test,
     negative_param_type,
+    char_length_error,
     CallSite,
     Attrs,
     Synth
@@ -1787,7 +1788,7 @@ FunctionCall: CallSite = {
     <lo:@L> <func_name:FunctionName> "(" <args:FunctionCallArgs> ")" <hi:@R> =>? {
         // a character string type as a named argument (also a cast form's target) is a type,
         // in its one shape
-        let args = named_type_args(args).map_err(|(msg, id)| {
+        let args = named_type_args(&func_name, args).map_err(|(msg, id)| {
             // located at the target, or at the call if the target has no location
             let loc = state.locations.get(&id).cloned()
                 .unwrap_or_else(|| (BytePosition::from(lo)..BytePosition::from(hi)).into());
@@ -2182,7 +2183,7 @@ MapTypeArg: ast::Type = {
     <TwoWordTypeName>,
     // a negative parameter, e.g. `VARCHAR(-1)`, is the type's own error, not an unexpected `-`
     <lo:@L> <name:TypeIdent> "(" "-" "Int" ")" <hi:@R> =>? Err(lpop::ParseError::User{
-        error: ParseError::SyntaxError(negative_param_type(&name.value).to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        error: ParseError::SyntaxError(negative_param_type(&name).to_located(BytePosition::from(lo)..BytePosition::from(hi)))
     }),
     <lo:@L> <name:TypeIdent> <args:("(" <CommaSepPlus<TypeParam>> ")")?> <hi:@R> =>? named_type(name, args)
         .map_err(|msg| lpop::ParseError::User{
@@ -2201,12 +2202,17 @@ TypeIdent: ast::SymbolPrimitive = {
 // made of two words that are not keywords here
 TwoWordTypeName: ast::Type = {
     // a negative length, e.g. `CHAR VARYING(-1)`, is the length error, not an unexpected `-`
-    <lo:@L> <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> "(" "-" "Int" ")" <hi:@R> =>?
+    <lo:@L> <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> "(" <ml:@L> "-" <mh:@R> "Int" ")" <hi:@R> =>?
         match two_word_type(a, b, vec![]) {
             Some(Ok(ast::Type::CharacterVaryingType(_))) => Err(lpop::ParseError::User{
-                error: ParseError::SyntaxError(negative_param_type("VARCHAR").to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+                error: ParseError::SyntaxError(char_length_error().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
             }),
-            _ => Err(lpop::ParseError::UnrecognizedToken{
+            // a pair that takes no negative parameter: the `-` is unexpected, as without this rule
+            Some(_) => Err(lpop::ParseError::UnrecognizedToken{
+                token: (ml, lexer::Token::Minus, mh),
+                expected: vec![],
+            }),
+            None => Err(lpop::ParseError::UnrecognizedToken{
                 token: (bl, lexer::Token::UnquotedIdent(b), br),
                 expected: vec![],
             }),

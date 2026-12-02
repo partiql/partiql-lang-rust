@@ -2037,22 +2037,33 @@ mod tests {
             }
         }
 
-        // A length error is located at the type, not at the whole CAST.
+        // A length error is located at the type, not at the whole call or expression, in every
+        // position.
         #[test]
         fn length_error_location() {
-            let q = "CAST(some_long_operand AS VARCHAR(0))";
-            let err = parse_partiql(q).unwrap_err();
-            let loc = match err.errors.as_slice() {
-                [ParseError::SyntaxError(e)] => e.location.clone(),
-                other => panic!("{other:?}"),
-            };
-            let start = loc.start.0 .0 as usize;
-            let end = loc.end.0 .0 as usize;
-            assert_eq!(&q[start..end], "VARCHAR(0)", "{loc:?}");
+            for (q, at) in [
+                ("CAST(some_long_operand AS VARCHAR(0))", "VARCHAR(0)"),
+                ("some_long_operand IS NOT VARCHAR(0)", "VARCHAR(0)"),
+                (r#"f(some_long_operand, "to": VARCHAR(0))"#, "VARCHAR(0)"),
+                (
+                    "CAST(some_long_operand AS MAP<STRING, VARCHAR(0)>)",
+                    "VARCHAR(0)",
+                ),
+                (
+                    "CAST(some_long_operand AS CHAR VARYING(0))",
+                    "CHAR VARYING(0)",
+                ),
+            ] {
+                let err = parse_partiql(q).unwrap_err();
+                let loc = match err.errors.as_slice() {
+                    [ParseError::SyntaxError(e)] => e.location.clone(),
+                    other => panic!("{q}: {other:?}"),
+                };
+                let (start, end) = (loc.start.0 .0 as usize, loc.end.0 .0 as usize);
+                assert_eq!(&q[start..end], at, "{q}: {loc:?}");
+            }
         }
 
-        // A named argument of any call whose value is a character string type has the one
-        // shape, as a named type argument, as for a cast form's target.
         #[test]
         fn named_argument_of_any_call() {
             let named_type = |q: &str| match parse_expr(q) {
@@ -2092,6 +2103,62 @@ mod tests {
                     assert!(matches!(&c.node.args[1].node, ast::CallArg::Named(_)))
                 }
                 other => panic!("{other:?}"),
+            }
+        }
+
+        // The operands of the special forms that the preprocessor writes as named arguments
+        // (`COUNT(DISTINCT x)` is `COUNT("DISTINCT": x)`, `TRIM(BOTH FROM x)`,
+        // `SUBSTRING(s FROM x)`, ...) are values, not types: a variable named `char` or
+        // `varchar` there stays an expression.
+        #[test]
+        fn special_form_operands_stay_expressions() {
+            for q in [
+                "SELECT COUNT(DISTINCT char) FROM t",
+                "SELECT SUM(ALL varchar) FROM t",
+                "TRIM(BOTH FROM varchar)",
+                "TRIM(LEADING char FROM s)",
+                "POSITION('a' IN char)",
+                "SUBSTRING(s FROM char(2))",
+                "SUBSTRING(s FROM 1 FOR varchar)",
+                "OVERLAY(s PLACING varchar FROM 1 FOR 2)",
+                "EXTRACT(YEAR FROM varchar)",
+            ] {
+                let tree = format!("{:?}", parse!(q));
+                assert!(!tree.contains("NamedType"), "{q}: {tree}");
+            }
+            // a cast form's target is still a type
+            assert_eq!(
+                cast_type("CAST(char AS VARCHAR(3))"),
+                CharacterVaryingType(Some(3))
+            );
+        }
+
+        // A negative parameter: a quoted name is a user-defined name, so its message is the
+        // generic one, as for any other type name; a non-character two-word pair reports the `-`.
+        #[test]
+        fn negative_parameter_messages() {
+            for (q, msg) in [
+                (
+                    r#"CAST(x AS MAP<"VARCHAR"(-1), INT>)"#,
+                    "a parameter of the type `VARCHAR` must not be negative",
+                ),
+                (
+                    "CAST(x AS MAP<DECIMAL(-1), INT>)",
+                    "a parameter of the type `DECIMAL` must not be negative",
+                ),
+            ] {
+                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
+                assert!(errors.contains(msg), "{q}: {errors}");
+            }
+            let q = "CAST(x AS DOUBLE PRECISION(-1))";
+            let err = parse_partiql(q).unwrap_err();
+            match err.errors.as_slice() {
+                [ParseError::UnexpectedToken(t)] => {
+                    let (start, end) =
+                        (t.location.start.0 .0 as usize, t.location.end.0 .0 as usize);
+                    assert_eq!(&q[start..end], "-", "{t:?}");
+                }
+                other => panic!("{q}: {other:?}"),
             }
         }
 
