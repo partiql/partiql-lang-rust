@@ -188,7 +188,7 @@ impl<'a> FnExprSet<'a> {
     /// Whether the named argument `arg_name` of a call of `fn_name` is one this preprocessor
     /// writes for a special form's value operand (e.g. `count(distinct x)` becomes
     /// `count("distinct": x)`). It matches the call's name the same way the rewrite does, and the
-    /// argument's name against that form's keywords and specifiers. The cast's `AS` argument is
+    /// argument's name against that form's keywords and specifiers, also as the rewrite does. The cast's `AS` argument is
     /// a type, not a value operand, so it is never one.
     pub(crate) fn is_operand_arg(&self, fn_name: &str, arg_name: &str) -> bool {
         let Some(idx) = self.fn_names.matches(fn_name).into_iter().next() else {
@@ -200,9 +200,8 @@ impl<'a> FnExprSet<'a> {
         }
         form.patterns.iter().flatten().any(|m| match m {
             FnExprArgMatch::NamedArgKw(kw) => kw.to_string().eq_ignore_ascii_case(arg_name),
-            FnExprArgMatch::NamedArgId(re) => re
-                .find(arg_name)
-                .is_some_and(|found| found.start() == 0 && found.end() == arg_name.len()),
+            // matched as the rewrite matches it, without anchors
+            FnExprArgMatch::NamedArgId(re) => re.is_match(arg_name),
             _ => false,
         })
     }

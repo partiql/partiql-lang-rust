@@ -2126,6 +2126,9 @@ mod tests {
                 "checksum_agg(DISTINCT varchar)",
                 "rtrim(BOTH FROM char)",
                 "substring_index(s FROM varchar)",
+                // and argument names its specifiers match without anchors
+                "trim(leadingx varchar from s)",
+                "overlay(s placing_ varchar from 1)",
             ] {
                 let tree = format!("{:?}", parse!(q));
                 assert!(!tree.contains("NamedType"), "{q}: {tree}");
@@ -2138,6 +2141,10 @@ mod tests {
             // a cast form's target is still a type
             assert_eq!(
                 cast_type("CAST(char AS VARCHAR(3))"),
+                CharacterVaryingType(Some(3))
+            );
+            assert_eq!(
+                cast_type("try_cast(x as varchar(3))"),
                 CharacterVaryingType(Some(3))
             );
         }
