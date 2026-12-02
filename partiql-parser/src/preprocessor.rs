@@ -185,14 +185,26 @@ pub(crate) struct FnExprSet<'a> {
 }
 
 impl<'a> FnExprSet<'a> {
-    /// Whether `name` (any case) is exactly the name of a special form whose named arguments,
-    /// written by this preprocessor (e.g. `count(distinct x)` as `count("distinct": x)`), are
-    /// value operands: every special form except the cast, whose `AS` argument is a type.
-    pub(crate) fn has_operand_args(&self, name: &str) -> bool {
-        self.fn_exprs
-            .iter()
-            .flat_map(|e| e.fn_names.iter())
-            .any(|n| *n != "cast" && n.eq_ignore_ascii_case(name))
+    /// Whether the named argument `arg_name` of a call of `fn_name` is one this preprocessor
+    /// writes for a special form's value operand (e.g. `count(distinct x)` becomes
+    /// `count("distinct": x)`). It matches the call's name the same way the rewrite does, and the
+    /// argument's name against that form's keywords and specifiers. The cast's `AS` argument is
+    /// a type, not a value operand, so it is never one.
+    pub(crate) fn is_operand_arg(&self, fn_name: &str, arg_name: &str) -> bool {
+        let Some(idx) = self.fn_names.matches(fn_name).into_iter().next() else {
+            return false;
+        };
+        let form = &self.fn_exprs[idx];
+        if form.fn_names.contains(&"cast") {
+            return false;
+        }
+        form.patterns.iter().flatten().any(|m| match m {
+            FnExprArgMatch::NamedArgKw(kw) => kw.to_string().eq_ignore_ascii_case(arg_name),
+            FnExprArgMatch::NamedArgId(re) => re
+                .find(arg_name)
+                .is_some_and(|found| found.start() == 0 && found.end() == arg_name.len()),
+            _ => false,
+        })
     }
 
     pub fn new(fn_exprs: Vec<FnExpr<'a>>) -> Self {

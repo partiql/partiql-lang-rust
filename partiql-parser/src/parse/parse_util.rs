@@ -514,21 +514,21 @@ pub(crate) fn cast_char_type(expr: &Expr) -> Option<Result<ast::Type, String>> {
 /// (see [`cast_char_type`]) turned into a named type argument, so that the type has the one shape
 /// it has everywhere: the target of a cast form (`CAST(x AS VARCHAR(3))`, which the special form
 /// writes as the named argument `"AS": VARCHAR(3)`) and a named argument of any call
-/// (`f(x, "to": VARCHAR(3))`) alike. The named arguments of the other special forms
-/// (`COUNT(DISTINCT x)`, `TRIM(BOTH FROM x)`, `SUBSTRING(s FROM x)`, ...), which the preprocessor
-/// writes for their operands, are values and stay as they are. Other arguments are unchanged. An
-/// error carries the node id of the argument's value, to locate it.
+/// (`f(x, "to": VARCHAR(3))`) alike. The named arguments the preprocessor writes for the value
+/// operands of the other special forms (`COUNT(DISTINCT x)`, `TRIM(BOTH FROM x)`,
+/// `SUBSTRING(s FROM x)`, ..., matched as the rewrite matches them) stay as they are. Other
+/// arguments are unchanged. An error carries the node id of the argument's value, to locate it.
 pub(crate) fn named_type_args(
     func_name: &ast::SymbolPrimitive,
     mut args: Vec<ast::AstNode<ast::CallArg>>,
 ) -> Result<Vec<ast::AstNode<ast::CallArg>>, (String, NodeId)> {
-    if crate::preprocessor::BUILT_INS.has_operand_args(&func_name.value) {
-        return Ok(args);
-    }
     for arg in &mut args {
         let ast::CallArg::Named(named) = &arg.node else {
             continue;
         };
+        if crate::preprocessor::BUILT_INS.is_operand_arg(&func_name.value, &named.name.value) {
+            continue;
+        }
         if let Some(ty) = cast_char_type(&named.value) {
             let ty = ty.map_err(|msg| (msg, named.value.id()))?;
             let name = named.name.clone();

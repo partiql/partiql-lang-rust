@@ -2122,9 +2122,18 @@ mod tests {
                 "SUBSTRING(s FROM 1 FOR varchar)",
                 "OVERLAY(s PLACING varchar FROM 1 FOR 2)",
                 "EXTRACT(YEAR FROM varchar)",
+                // the preprocessor also rewrites names that contain a special form's name
+                "checksum_agg(DISTINCT varchar)",
+                "rtrim(BOTH FROM char)",
+                "substring_index(s FROM varchar)",
             ] {
                 let tree = format!("{:?}", parse!(q));
                 assert!(!tree.contains("NamedType"), "{q}: {tree}");
+            }
+            // a named argument the user writes in such a call is converted as in any call
+            for q in [r#"trim(x, "to": varchar)"#, r#"count(x, "to": char(2))"#] {
+                let tree = format!("{:?}", parse!(q));
+                assert!(tree.contains("NamedType"), "{q}: {tree}");
             }
             // a cast form's target is still a type
             assert_eq!(
