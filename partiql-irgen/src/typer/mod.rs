@@ -53,11 +53,25 @@ impl Typed {
 pub(crate) struct Typer<'s> {
     session: &'s Session,
     problems: &'s mut Vec<Problem>,
+    /// Whether a size limit was reported (it is reported once).
+    limited: bool,
 }
 
 impl<'s> Typer<'s> {
     pub(crate) fn new(session: &'s Session, problems: &'s mut Vec<Problem>) -> Self {
-        Typer { session, problems }
+        Typer {
+            session,
+            problems,
+            limited: false,
+        }
+    }
+
+    fn limit_exceeded(&mut self, message: &str) {
+        if !self.limited {
+            self.limited = true;
+            self.problems
+                .push(Problem::new(ProblemCode::LimitExceeded, message));
+        }
     }
 
     /// Types the statement's expression, which sees no bindings and resolves tables first.
@@ -401,9 +415,19 @@ impl<'s> Typer<'s> {
                     let t = self.rex(e, scopes, strategy);
                     // A star item tests and reads its operand three times (`CASE WHEN x IS
                     // STRUCT THEN x ELSE {'_n': x} END`), so its problems are reported thrice.
-                    let again: Vec<Problem> = self.problems[before..].to_vec();
-                    self.problems.extend(again.iter().cloned());
-                    self.problems.extend(again);
+                    // Nested star items multiply them, so past `MAX_PROBLEMS` they are not
+                    // repeated.
+                    let again: Vec<Problem> = self.problems[before..]
+                        .iter()
+                        .filter(|p| p.code() != ProblemCode::LimitExceeded)
+                        .cloned()
+                        .collect();
+                    if self.problems.len() + 2 * again.len() > crate::MAX_PROBLEMS {
+                        self.limit_exceeded("too many problems: star items repeat no more");
+                    } else {
+                        self.problems.extend(again.iter().cloned());
+                        self.problems.extend(again);
+                    }
                     typed.push((true, t));
                 }
             }
@@ -417,6 +441,22 @@ impl<'s> Typer<'s> {
             }
         });
         if replaceable {
+            // Each field reads its star operand, a copy per field.
+            let copies: usize = typed
+                .iter()
+                .filter(|(star, _)| *star)
+                .map(|(_, t)| {
+                    node_count(&t.rex)
+                        .saturating_mul(shapes::row_fields(&t.ty).map_or(0, |f| f.len()))
+                })
+                .fold(0, usize::saturating_add);
+            if copies > crate::MAX_STAR_NODES {
+                self.limit_exceeded("the fields of star items would make the plan too large");
+                return Typed {
+                    rex: IrRex::error(),
+                    ty: PartiqlShape::Dynamic,
+                };
+            }
             let mut fields: Vec<(String, PartiqlShape)> = Vec::new();
             let mut entries = Vec::new();
             for (star, t) in typed {
@@ -481,6 +521,24 @@ impl<'s> Typer<'s> {
             typed.into_iter().map(|(_, t)| t.rex).collect(),
         ))
     }
+}
+
+/// The number of `Rex` and `Rel` nodes of `rex`.
+fn node_count(rex: &IrRex) -> usize {
+    struct Count(usize);
+    impl partiql_ir::Visitor for Count {
+        fn visit_rex(&mut self, rex: &IrRex) {
+            self.0 += 1;
+            partiql_ir::visit::walk_rex(self, rex);
+        }
+        fn visit_rel(&mut self, rel: &IrRel) {
+            self.0 += 1;
+            partiql_ir::visit::walk_rel(self, rel);
+        }
+    }
+    let mut c = Count(0);
+    partiql_ir::Visitor::visit_rex(&mut c, rex);
+    c.0
 }
 
 /// A binding whose value has a field named by `id`'s first part; all of `id` is a path on it.

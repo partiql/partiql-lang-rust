@@ -33,6 +33,9 @@ pub enum ProblemCode {
     NotImplemented,
     /// The query nests deeper than the planner handles ([`crate::MAX_NESTING`]).
     NestingTooDeep,
+    /// Planning the query would exceed a size limit ([`crate::MAX_PROBLEMS`],
+    /// [`crate::MAX_STAR_NODES`]).
+    LimitExceeded,
 }
 
 impl ProblemCode {
@@ -47,6 +50,7 @@ impl ProblemCode {
             ProblemCode::InternalError => "INTERNAL_ERROR",
             ProblemCode::NotImplemented => "NOT_IMPLEMENTED",
             ProblemCode::NestingTooDeep => "NESTING_TOO_DEEP",
+            ProblemCode::LimitExceeded => "LIMIT_EXCEEDED",
         }
     }
 
@@ -60,7 +64,8 @@ impl ProblemCode {
             | ProblemCode::FunctionTypeMismatch => Severity::Warning,
             ProblemCode::InternalError
             | ProblemCode::NotImplemented
-            | ProblemCode::NestingTooDeep => Severity::Error,
+            | ProblemCode::NestingTooDeep
+            | ProblemCode::LimitExceeded => Severity::Error,
         }
     }
 }

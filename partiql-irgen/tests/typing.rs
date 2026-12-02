@@ -525,3 +525,60 @@ fn an_alias_on_a_star_item_is_reported() {
     let (_, problems) = plan("SELECT x.* AS y FROM [{'a': 1}] AS x");
     assert_eq!(problems, [ProblemCode::NotImplemented]);
 }
+
+/// The problems of `sql` (no invariant check: a limit may leave a partial plan).
+fn problems_of(sql: &str) -> Vec<ProblemCode> {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    problems.problems.iter().map(|p| p.code()).collect()
+}
+
+#[test]
+fn nested_star_items_do_not_multiply_problems_without_bound() {
+    let mut q = "SELECT nope.* FROM [1] AS v".to_string();
+    for _ in 0..12 {
+        q = format!("SELECT (SELECT VALUE w FROM ({q}) AS w).* FROM [1] AS u");
+    }
+    let problems = problems_of(&q);
+    assert!(
+        problems.len() <= partiql_irgen::MAX_PROBLEMS + 1,
+        "{} problems",
+        problems.len()
+    );
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded)
+            || problems.contains(&ProblemCode::NestingTooDeep),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn nested_star_items_do_not_copy_without_bound() {
+    let fields: String = (0..8).map(|i| format!("'a{i}': 1, ")).collect();
+    let mut q = "[1]".to_string();
+    for _ in 0..6 {
+        q = format!("(SELECT {{{fields}'z': (SELECT VALUE w FROM {q} AS w)}}.* FROM [1] AS v)");
+    }
+    let q = format!("SELECT VALUE w FROM {q} AS w");
+    let (_, problems) = plan(&q);
+    assert_eq!(problems, [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn a_plan_is_never_deeper_than_validation_allows() {
+    for levels in [20, 31, 42, 60] {
+        let mut q = "[1]".to_string();
+        for _ in 0..levels {
+            q = format!("(SELECT VALUE v FROM {q} AS v WHERE TRUE)");
+        }
+        // `plan` checks the invariants, depth included.
+        let (_, problems) = plan(&q);
+        assert!(
+            problems.is_empty() || problems == [ProblemCode::NestingTooDeep],
+            "{levels}: {problems:?}"
+        );
+    }
+}

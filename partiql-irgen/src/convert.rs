@@ -96,8 +96,8 @@ impl<'p> Converter<'p> {
                     // A SELECT list in a scalar position is coerced to a scalar subquery.
                     return self.not_implemented("subqueries");
                 }
-                // A query block is a SELECT over a project over a scan or filter.
-                self.nested(3, |c| c.select(&sel.node))
+                // A query block is a SELECT over a project over a filter over a scan.
+                self.nested(4, |c| c.select(&sel.node))
             }
             ast::QuerySet::Expr(e) => match pos {
                 Position::From => self.rel_source(e),
@@ -179,10 +179,11 @@ impl<'p> Converter<'p> {
                 }
             }
             if let Some(operand) = star_operand(&item.node) {
-                let operand = match operand {
-                    StarOperand::Expr(e) => self.expr(e),
-                    StarOperand::Path(root, steps) => self.path(root, steps),
-                };
+                // A star operand's fields read it under a key step in a struct.
+                let operand = self.nested(2, |c| match operand {
+                    StarOperand::Expr(e) => c.expr(e),
+                    StarOperand::Path(root, steps) => c.path(root, steps),
+                });
                 args.push(TupleUnionArg::Star(operand));
                 continue;
             }
@@ -463,24 +464,14 @@ fn is_tuple_union(name: &ast::SymbolPrimitive) -> bool {
     part(name).matches("TUPLEUNION")
 }
 
-/// Whether a bracketed path step is a key step: a string literal, or a `CAST` to `STRING`.
+/// Whether a bracketed path step is a key step: a string literal. (A `CAST` to `STRING` is a
+/// key step too, once casts are handled; until then the step is an error.)
 fn is_string_key(e: &ast::Expr) -> bool {
     match e {
         ast::Expr::Lit(l) => matches!(
             l.node,
             ast::Lit::CharStringLit(_) | ast::Lit::NationalCharStringLit(_)
         ),
-        ast::Expr::Call(c) if part(&c.node.func_name).matches("CAST") => {
-            c.node.args.iter().any(|a| match &a.node {
-                ast::CallArg::Named(n) if n.name.value.eq_ignore_ascii_case("AS") => {
-                    matches!(&*n.value, ast::Expr::VarRef(t) if t.node.name.value.eq_ignore_ascii_case("STRING"))
-                }
-                ast::CallArg::NamedType(n) if n.name.value.eq_ignore_ascii_case("AS") => {
-                    matches!(n.ty, ast::Type::StringType)
-                }
-                _ => false,
-            })
-        }
         _ => false,
     }
 }
