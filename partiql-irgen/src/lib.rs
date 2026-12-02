@@ -63,10 +63,15 @@ use partiql_parser::Parsed;
 
 /// How deeply a query may nest, in levels of the plan (an expression, a path step, a query
 /// block's operators), before the planner reports [`ProblemCode::NestingTooDeep`] and plans the
-/// deeper part as an error node. It matches [`partiql_ir::MAX_DEPTH`], past which a plan does
-/// not validate; a typed plan that is still deeper than that (its shapes nest too) is replaced
-/// by an error node, with the same problem.
-pub const MAX_NESTING: usize = partiql_ir::MAX_DEPTH;
+/// deeper part as an error node; a typed plan that is still deeper (its shapes nest too) is
+/// replaced by an error node, with the same problem.
+///
+/// It is half of [`partiql_ir::MAX_DEPTH`], the depth `partiql_ir::validate` and
+/// `Plan::dump` are sized for on a 2 MiB thread stack in a debug build, so that planning a
+/// query and then validating or printing its plan keep a margin on such a stack (frames are
+/// larger on some platforms). The deepest plan of the reference typing results nests 38
+/// levels.
+pub const MAX_NESTING: usize = partiql_ir::MAX_DEPTH / 2;
 
 /// How many problems a star item (`x.*`, `SELECT *`) may repeat: its operand's problems are
 /// reported three times, so nested star items multiply them; past this many problems they are
@@ -142,7 +147,7 @@ impl Planner {
         let root = convert::Converter::new(&mut problems).statement(statement);
         let rex = typer::Typer::new(session, &mut problems).statement(&root);
         let mut plan = Plan::query(rex);
-        let too_deep = matches!(partiql_ir::validate(&plan), Err(v) if v
+        let too_deep = matches!(partiql_ir::validate_with_max_depth(&plan, MAX_NESTING), Err(v) if v
             .iter()
             .any(|v| matches!(v.kind(), partiql_ir::ViolationKind::TooDeep { .. })));
         if too_deep {

@@ -557,9 +557,10 @@ fn nested_star_items_do_not_multiply_problems_without_bound() {
 
 #[test]
 fn nested_star_items_do_not_copy_without_bound() {
-    let fields: String = (0..8).map(|i| format!("'a{i}': 1, ")).collect();
+    let fields: String = (0..30).map(|i| format!("'a{i}': 1, ")).collect();
     let mut q = "[1]".to_string();
-    for _ in 0..6 {
+    // Few enough levels to stay within `MAX_NESTING`, wide enough to pass the copy limit.
+    for _ in 0..4 {
         q = format!("(SELECT {{{fields}'z': (SELECT VALUE w FROM {q} AS w)}}.* FROM [1] AS v)");
     }
     let q = format!("SELECT VALUE w FROM {q} AS w");
