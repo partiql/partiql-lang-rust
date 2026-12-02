@@ -1414,8 +1414,14 @@ fn map_lookups() {
                 &[m(), u()],
                 "(container: MAP<STRING,INTEGER>, key: STRING) -> INTEGER",
             ),
-            (&[d(), integer()], "(container: DYNAMIC, key: DYNAMIC) -> DYNAMIC"),
-            (&[u(), integer()], "(container: UNKNOWN, key: DYNAMIC) -> DYNAMIC"),
+            (
+                &[d(), integer()],
+                "(container: DYNAMIC, key: DYNAMIC) -> DYNAMIC",
+            ),
+            (
+                &[u(), integer()],
+                "(container: UNKNOWN, key: DYNAMIC) -> DYNAMIC",
+            ),
             (&[struct_(), string()], "NONE"),
         ],
     );
