@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796240458481,
+  "lastUpdate": 1796256611521,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -56875,6 +56875,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 17747,
             "range": "± 118",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a46b12effad8c64cbe724e84737329dc9f87651e",
+          "message": "feat(parser)!: one AST shape for character string types (#785)\n\n* feat(parser): parse MAP constructors and types, IS <type>, two-word type names, and &\n\nFollowing PartiQL Kotlin's grammar:\n- `MAP { <key>: <value>, ... }` builds a new `Expr::Map`.\n- `MAP<k, v>` is a new `Type::MapType`, usable as a CAST target and in\n  `IS`; a nested map may close with `>>`, and a key or value type may be\n  a quoted identifier. The CAST preprocessor treats the angle brackets\n  of `MAP<...>` like parentheses.\n- `<expr> IS [NOT] <type>` for DATE, TIME, TIMESTAMP (with an optional\n  precision and time zone) and MAP<k, v> is a new `Expr::IsType`; `IS\n  NOT` wraps it in `NOT`, as for the other predicates. `IS NULL`, `IS\n  MISSING` and `IS <expr>` are unchanged.\n- CHARACTER VARYING [(n)], CHAR VARYING [(n)] and DOUBLE PRECISION parse\n  as CAST targets (a two-word `CustomType`).\n- `&` is a new `BinOpKind::BitwiseAnd`, at the precedence of `||`.\n\nMAP becomes a reserved keyword, as in PartiQL Kotlin; `map` as a bare\nidentifier must now be quoted. All AST changes are new variants of\nnon-exhaustive enums, new structs, and new defaulted visitor methods.\nA type argument of a call (e.g. of CAST) now pretty-prints instead of\nhitting `todo!`.\n\n* fix(parser): address review of #758\n\n- `IS NOT <type>` is one IsType node with a new `not` flag, as PartiQL\n  Kotlin's exprIsType(value, type, not), instead of NOT over IsType, so\n  `x IS NOT DATE IS NULL` pretty-prints and parses back to the same tree.\n- DOUBLE PRECISION and CHARACTER VARYING without a length are the\n  existing Type::DoublePrecisionType and Type::CharacterVaryingType.\n- A MAP's key and value types are PartiQL Kotlin's types other than BAG\n  and user-defined (unknown or quoted) names, with the parameters\n  PartiQL Kotlin allows for each; a TIME or TIMESTAMP precision after\n  IS is 0 to 9.\n- Two words that are no type in a named argument (`foo(x: a b)`) are an\n  unexpected token again, not \"unknown type\".\n- Tests pin the partial `IS <type>` support and the positions where\n  `map` now needs quotes; BitwiseAnd's doc and the CHANGELOG say that\n  PartiQL Kotlin gives `&` no meaning and that prefix `&` and `&&` are\n  not supported.\n\n* docs(parser): describe the parsed forms on their own terms\n\nComments, rustdoc, test comments and CHANGELOG entries now state what\nis parsed and why, without citing another implementation. One private\ntest function is renamed to match. No code, output or behaviour change.\n\n* partiql-parser: MAP key and value types include INTERVAL\n\nThe merge with main brought INTERVAL types, but MAP<key, value> kept\nits list of key and value types from before them, so\n`CAST(x AS MAP<STRING, INTERVAL DAY>)` was a syntax error while DATE,\nTIME and TIMESTAMP were accepted. An INTERVAL type is now accepted as a\nkey or a value, in CAST and in IS; it prints and parses back.\n\n* partiql-parser: pin INTERVAL in nested MAP types; clarify IS INTERVAL\n\nThe MAP type tests now also parse an INTERVAL inside a nested map that\ncloses with `>>`, and check that the value type is an IntervalType.\nThe CHANGELOG says that `IS INTERVAL <qualifier>` is not supported as\na type test, while `x IS INTERVAL '1' DAY` keeps the existing\n`IS <expr>` tree.\n\n* partiql-parser: MAP key and value types take any type name\n\nA MAP's key and value types came from a fixed list of names, so\n`MAP<STRING, DYNAMIC>` and `MAP<INT, BAG>` were syntax errors. Each is\nnow any type a CAST target may name: DATE, TIME or TIMESTAMP, an\nINTERVAL type, a two-word type, another MAP, or a type name (unquoted,\nquoted or ANY) with optional parameters, as a one-part CustomType.\nWhich types a key may have is left to planning. map_arg_type becomes\nnamed_type, which accepts any name; the tests and CHANGELOG follow.\n\n* partiql-parser: bare IS MAP parses; document the map argument name\n\nWith MAP reserved, `x IS MAP` (no key and value types), `NULL IS MAP`\nand `x IS NOT MAP` were syntax errors. They now parse to the tree they\nhad before MAP was reserved: `IS <expr>` with the name MAP, as for\n`x IS INT`, and its NOT. Only `MAP<k, v>` after IS makes an IsType.\n\nThe CHANGELOG also says that a function argument named `map`, such as\nthe parameter of map_keys, map_values and map_entries, must be quoted\n(`map_keys(\"map\": m)`), and a test pins that.\n\n* partiql-parser: exact type assertions, snapshots and known limits\n\n- The IS-type and CAST type-name tests compare the full type, each\n  word with its parameter values and a map's key and value types,\n  instead of a substring of the Debug text; the other IS forms are\n  checked to be `IS <expr>` trees.\n- partiql/tests/pretty.rs snapshots MAP constructors, MAP types, IS\n  [NOT] <type>, the two-word types and `&` at every width, with the\n  print-and-reparse check.\n- cast_known_limits pins two inputs that fail closed: an\n  unparenthesized IS as CAST's first argument (for every IS form, as\n  before), and a `>>>` that closes a MAP and an outer bag at once.\n- two_word_type loses a branch that could not run, and the\n  Expr::IsType doc names IS NOT too.\n\n* CHANGELOG: link the tracking issue for lowering the new MAP, IS-type and & forms\n\nIssue #784 tracks lowering and evaluating MAP constructors and types, IS <type> and &, planning-time MAP key checks, and the parser follow-ups left out of this change.\n\n* Rename BinOpKind::BitwiseAnd to Ampersand; map builtins take `container`\n\n- partiql-ast: the variant for `&` is now `BinOpKind::Ampersand`. It\n  names the operator rather than a meaning, since PartiQL does not\n  define what `&` means; that is left to operator resolution. The\n  printer, the visualizer, the grammar, the tests and the CHANGELOG\n  follow.\n- partiql-catalog: map_keys, map_values, map_entries, map_contains_key\n  and map_get name their map parameter `container`, as exists and size\n  already do, instead of `map`, which is now a reserved keyword; so\n  `map_keys(container: m)` needs no quotes. The signature tests and the\n  CHANGELOG follow, and the parser test that showed the quoted\n  `map_keys(\"map\": m)` now checks the unquoted `container:` form.\n\n* partiql-catalog: format the map_get signature test rows\n\nTwo rows of map_lookups grew past the line width when the parameter became container; cargo fmt wraps them. No other change.\n\n* feat(parser)!: one AST shape for character string types\n\nA character string type now has one AST shape, with its length,\nhowever it is spelled and wherever the parser builds it:\n\n- Type::CharacterType(Option<u32>) for CHAR [(n)] and CHARACTER [(n)];\n- Type::CharacterVaryingType(Option<u32>) for VARCHAR [(n)],\n  CHAR VARYING [(n)] and CHARACTER VARYING [(n)];\n\nas a CAST target (the special form's AS argument, which held the\nname as an expression: a variable VARCHAR or a call VARCHAR(3)), as a\nMAP key or value type (a one-part CustomType), and for the two-word\nnames (a two-word CustomType with a length). CAST and AS match in any\ncase, quoted or not, as the special form keeps the spelling written.\nA length must be one integer from 1 to 2147483647. The printer writes\nCHAR [(n)] and CHARACTER VARYING [(n)]; the two-word spelling parses\nback to the same type in every type position, including a named type\nargument outside CAST. Quoted names stay user-defined names, and other\ntype names in CAST still parse as expressions.\n\nBREAKING: both variants gained the length field; the CHANGELOG lists\nthe change and the shapes it replaces.\n\n* fix(parser): review follow-ups for the character string type shape\n\n- partiql-logical-planner: a call with a type argument (a CAST to a\n  character string type now has one) is reported as an unsupported\n  function and lowering goes on, as for an unknown function, instead\n  of stopping at a not-implemented error for the argument.\n- The AST docs, the printer comment and the CHANGELOG say where the\n  printed CHARACTER VARYING parses back: a CAST target, a named type\n  argument and a MAP type, not a positional type argument or IS. The\n  CHANGELOG also notes that a parenthesized CAST target is read the\n  same way, and a test pins it.\n- partiql-extension-visualize labels the two types CHAR [(n)] and\n  CHARACTER VARYING [(n)], as the printer writes them.\n- A duplicated comment line is removed.\n\n* fix(parser): character string types after IS and in every cast form\n\nReview follow-ups for the one character string type shape:\n\n- After IS, `x IS VARCHAR(3)`, `x IS NOT CHAR(2)` and `x IS VARCHAR`\n  are IsType tests with the one shape, as for the other types IS tests\n  (they were `IS <expr>` with a call or a variable). After IS the type\n  prints as VARCHAR [(n)], as two words there read as a type and an\n  alias; the two-word spellings are still not taken after IS.\n- CAN_CAST, CAN_LOSSLESS_CAST and TRY_CAST take their AS target the\n  same way as CAST, so their character string targets get the one\n  shape and the same length errors.\n- A negative length (`VARCHAR(-1)` in a MAP type, `CHAR VARYING(-1)`)\n  gives the length error in every position, not an unexpected `-`.\n- A length error is located at the type, not at the whole call.\n- Lowering a call with a type argument lowers its other arguments\n  first, so errors in the operand are reported, and reports\n  NotYetImplemented(\"`<name>` with a type argument\") instead of an\n  unsupported function.\n- The docs and CHANGELOG say where each printed form parses back, and\n  that a one-word VARCHAR(n) as a named argument of another function\n  stays a call.\n\n* feat(parser)!: character string type as a named argument of any call\n\nAs decided on review: a named argument of any call whose value is an\nunquoted CHAR, CHARACTER or VARCHAR, alone or with one length, is now a\nnamed type argument with the one shape, as a cast form's target\nalready was (`f(x, \"to\": VARCHAR(3))` was a named argument holding the\ncall varchar(3)). The same length rule and errors apply. named_type_args\nreplaces cast_args and its list of cast-form names, since every call\nis treated the same way.\n\nBREAKING: such a name as a named argument's value is now the type even\nwhere it named a variable or a function; quote it to keep the name.\nPositional arguments are unchanged. The CHANGELOG and docs say so.\n\n* fix(parser): special-form operands stay values; review follow-ups\n\n- The named arguments that the preprocessor writes for the operands of\n  the special forms other than the cast (COUNT(DISTINCT x),\n  TRIM(BOTH FROM x), SUBSTRING(s FROM x), POSITION, OVERLAY, EXTRACT\n  and the aggregates' ALL) are values, so a variable named char or\n  varchar there stays an expression. named_type_args skips the calls\n  of those special forms (matched by exact name); named arguments of\n  any other call, and the cast forms' AS target, still get the one\n  type shape.\n- A negative parameter on a quoted type name gets the generic\n  \"must not be negative\" message, as for any other name; a\n  non-character two-word pair (DOUBLE PRECISION(-1)) reports the `-`.\n- Tests pin the error location in every position, the special-form\n  operands, and the negative-parameter messages.\n- cast_char_type binds the type instead of an expect, and the docs\n  link MAX_CHAR_LENGTH. The CHANGELOG entry is shorter and the IS\n  entry lists the character string types.\n\n* fix(parser): match special-form operands the way the rewrite does\n\nThe special-form preprocessor matches a call's name without anchors\n(e.g. checksum_agg is rewritten as an aggregate, rtrim as TRIM), and\nits operands were skipped only for exact names, so such operands were\nstill turned into types. A named argument is now left as a value only\nwhen the preprocessor wrote it: the call's name matches a special form\nthe same way the rewrite matches it, and the argument's name is one of\nthat form's keywords or specifiers (DISTINCT, ALL, FROM, FOR, IN,\nPLACING, LEADING/TRAILING/BOTH, the EXTRACT fields). A named argument\nthe user writes in such a call (`count(x, \"to\": varchar)`) is\nconverted as in any other call. The CHANGELOG says the two-word\nspellings are not taken after IS, as the grammar has it.\n\n* fix(parser): match special-form argument names as the rewrite does\n\nThe preprocessor matches a specifier such as LEADING or PLACING without anchors and then writes the user's identifier as the argument name (trim(leadingx varchar from s) becomes trim(leadingx: varchar, \"from\": s)). is_operand_arg now matches those names the same way, so such operands stay values too, and a test covers it and a try_cast target.",
+          "timestamp": "2026-12-02T15:53:01-08:00",
+          "tree_id": "ccb905f6eb1494874d08fed4e6c52f817012ab2f",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/a46b12effad8c64cbe724e84737329dc9f87651e"
+        },
+        "date": 1796256609197,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 567951,
+            "range": "± 2832",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 874517,
+            "range": "± 2151",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 840298,
+            "range": "± 4639",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 869364,
+            "range": "± 1613",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 843840,
+            "range": "± 2773",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 875585,
+            "range": "± 7374",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 851936,
+            "range": "± 2785",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 879320,
+            "range": "± 2941",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 842873,
+            "range": "± 1728",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 867498,
+            "range": "± 4062",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1096936,
+            "range": "± 1881",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1421742,
+            "range": "± 3308",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1968191,
+            "range": "± 5573",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1247193,
+            "range": "± 1486",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1583779,
+            "range": "± 1498",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2136384,
+            "range": "± 4415",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4707,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 45463,
+            "range": "± 75",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 89451,
+            "range": "± 240",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1190,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15829,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 32498,
+            "range": "± 241",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 51524,
+            "range": "± 110",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 793737,
+            "range": "± 2558",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1607196,
+            "range": "± 4442",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13466458,
+            "range": "± 97192",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 84974209,
+            "range": "± 823542",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 155850176,
+            "range": "± 522217",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 539916876,
+            "range": "± 7984740",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 394750772,
+            "range": "± 357399",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8005,
+            "range": "± 27",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2275,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 278,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 552,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1743,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5204,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13271,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 19622,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 16143,
+            "range": "± 26",
             "unit": "ns/iter"
           }
         ]
