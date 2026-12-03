@@ -350,7 +350,7 @@ impl<'s> Typer<'s> {
         let ty = shapes::any_of(matched.iter().map(|(_, t)| *t));
         let first = matched[0].0;
         if matched.iter().all(|(n, _)| *n == first) {
-            let key = IrRex::lit(shapes::of(Static::String), Value::from(first));
+            let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from(first));
             Typed::of(IrRex::path_key(ty, root.rex, key))
         } else {
             Typed::of(IrRex::path_symbol(ty, root.rex, symbol))
@@ -394,7 +394,9 @@ impl<'s> Typer<'s> {
                 PartiqlShape::Dynamic,
             );
         }
-        let ty = shapes::element(&root.ty)
+        let ty = root
+            .ty
+            .element_type()
             .cloned()
             .unwrap_or(PartiqlShape::Dynamic);
         Typed::of(IrRex::path_index(ty, root.rex, index.rex))
@@ -472,8 +474,10 @@ impl<'s> Typer<'s> {
                     .collect();
                 if star {
                     for (name, ty) in &row {
-                        let key =
-                            IrRex::lit(shapes::of(Static::String), Value::from(name.as_str()));
+                        let key = IrRex::lit(
+                            PartiqlShape::of(Static::String),
+                            Value::from(name.as_str()),
+                        );
                         let value = IrRex::path_key(ty.clone(), t.rex.clone(), key.clone());
                         entries.push(StructEntry::new(key, value));
                     }
@@ -556,12 +560,14 @@ fn resolve_field(id: &Identifier, scopes: &Scopes) -> Option<Rex> {
 
 fn lit_type(ty: LitType) -> PartiqlShape {
     match ty {
-        LitType::Bool => shapes::of(Static::Bool),
-        LitType::Integer => shapes::of(Static::Int32),
-        LitType::BigInt => shapes::of(Static::Int64),
-        LitType::Decimal { precision, scale } => shapes::of(Static::DecimalP(precision, scale)),
-        LitType::Double => shapes::of(Static::Float64),
-        LitType::String => shapes::of(Static::String),
+        LitType::Bool => PartiqlShape::of(Static::Bool),
+        LitType::Integer => PartiqlShape::of(Static::Int32),
+        LitType::BigInt => PartiqlShape::of(Static::Int64),
+        LitType::Decimal { precision, scale } => {
+            PartiqlShape::of(Static::DecimalP(precision, scale))
+        }
+        LitType::Double => PartiqlShape::of(Static::Float64),
+        LitType::String => PartiqlShape::of(Static::String),
         LitType::Absent => PartiqlShape::Undefined,
     }
 }

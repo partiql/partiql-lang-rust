@@ -5,10 +5,7 @@ use std::sync::Arc;
 use partiql_catalog::typed::{Identifier, Name, Session, Table, TypedCatalog};
 use partiql_ir::{Plan, Rel, RelOp, Rex, RexOp};
 use partiql_irgen::{AbortOnError, Collector, Planner, ProblemCode};
-use partiql_types::{
-    ArrayType, BagType, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeKind, Static, StructField,
-    StructType,
-};
+use partiql_types::{ArrayType, BagType, PartiqlShape, ShapeKind, Static, StructField, StructType};
 
 /// A catalog of named tables; names match by the usual case rules.
 #[derive(Debug)]
@@ -36,30 +33,26 @@ impl TypedCatalog for Tables {
     }
 }
 
-fn st(t: Static) -> PartiqlShape {
-    PartiqlNoIdShapeBuilder::default().new_static(t)
-}
-
 fn int() -> PartiqlShape {
-    st(Static::Int32)
+    PartiqlShape::of(Static::Int32)
 }
 
 fn string() -> PartiqlShape {
-    st(Static::String)
+    PartiqlShape::of(Static::String)
 }
 
 fn row(fields: &[(&str, PartiqlShape)]) -> PartiqlShape {
-    st(Static::Struct(StructType::new_row(
+    PartiqlShape::of(Static::Struct(StructType::new_row(
         fields.iter().map(|(n, t)| StructField::new(n, t.clone())),
     )))
 }
 
 fn bag(e: PartiqlShape) -> PartiqlShape {
-    st(Static::Bag(BagType::new(Box::new(e))))
+    PartiqlShape::of(Static::Bag(BagType::new(Box::new(e))))
 }
 
 fn array(e: PartiqlShape) -> PartiqlShape {
-    st(Static::Array(ArrayType::new(Box::new(e))))
+    PartiqlShape::of(Static::Array(ArrayType::new(Box::new(e))))
 }
 
 fn i1_again(b: &mut partiql_types::PartiqlShapeBuilder) -> PartiqlShape {
@@ -150,13 +143,13 @@ fn projection(plan: &Plan) -> (&Rex, &Rel) {
 
 #[test]
 fn literals() {
-    assert_eq!(ty("true"), st(Static::Bool));
+    assert_eq!(ty("true"), PartiqlShape::of(Static::Bool));
     assert_eq!(ty("1"), int());
-    assert_eq!(ty("3000000000"), st(Static::Int64));
-    assert_eq!(ty("1.0"), st(Static::DecimalP(2, 1)));
+    assert_eq!(ty("3000000000"), PartiqlShape::of(Static::Int64));
+    assert_eq!(ty("1.0"), PartiqlShape::of(Static::DecimalP(2, 1)));
     // Precision counts the digits of the unscaled value.
-    assert_eq!(ty("0.01"), st(Static::DecimalP(1, 2)));
-    assert_eq!(ty("1e0"), st(Static::Float64));
+    assert_eq!(ty("0.01"), PartiqlShape::of(Static::DecimalP(1, 2)));
+    assert_eq!(ty("1e0"), PartiqlShape::of(Static::Float64));
     assert_eq!(ty("'a'"), string());
     // NULL and MISSING are absent values, typed as the bottom type.
     assert_eq!(ty("NULL"), PartiqlShape::Undefined);
@@ -179,7 +172,7 @@ fn collections_collapse_their_element_types() {
     );
     assert_eq!(
         ty("[{'a': 1}, {'b': 1}]"),
-        array(st(Static::Struct(StructType::new_any())))
+        array(PartiqlShape::of(Static::Struct(StructType::new_any())))
     );
 }
 
@@ -194,7 +187,7 @@ fn struct_constructors() {
     assert!(problems.is_empty());
     assert_eq!(
         root(&p).ty(),
-        &bag(st(Static::Struct(StructType::new_any())))
+        &bag(PartiqlShape::of(Static::Struct(StructType::new_any())))
     );
 }
 

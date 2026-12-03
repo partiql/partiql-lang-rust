@@ -355,6 +355,32 @@ impl PartiqlShape {
         matches!(*self, PartiqlShape::Undefined)
     }
 
+    /// EXPERIMENTAL: may change until the typed-plan RFC settles.
+    ///
+    /// A nullable static shape of `ty` without a node id (`NodeId(0)`), as
+    /// [`PartiqlNoIdShapeBuilder`] builds it, so that equal shapes compare equal.
+    #[inline]
+    pub fn of(ty: Static) -> PartiqlShape {
+        PartiqlNoIdShapeBuilder::default().new_static(ty)
+    }
+
+    /// EXPERIMENTAL: may change until the typed-plan RFC settles.
+    ///
+    /// The element shape of an `ARRAY` or `BAG` (nullable or not); `None` for any other shape.
+    #[inline]
+    pub fn element_type(&self) -> Option<&PartiqlShape> {
+        match self {
+            PartiqlShape::Static(StaticType {
+                ty: Static::Array(a),
+                ..
+            }) => Some(a.element_type()),
+            PartiqlShape::Static(StaticType {
+                ty: Static::Bag(b), ..
+            }) => Some(b.element_type()),
+            _ => None,
+        }
+    }
+
     pub fn expect_bool(&self) -> ShapeResult<StaticType> {
         if let PartiqlShape::Static(StaticType {
             id,
@@ -1709,6 +1735,39 @@ mod tests {
         StructConstraint, StructField, StructType,
     };
     use indexmap::IndexSet;
+
+    #[test]
+    fn of_builds_a_nullable_shape_without_an_id() {
+        let a = PartiqlShape::of(Static::Int32);
+        assert_eq!(a, PartiqlShape::of(Static::Int32));
+        assert_eq!(
+            a,
+            PartiqlNoIdShapeBuilder::default().new_static(Static::Int32)
+        );
+        assert_eq!(a.static_type_id(), Some(partiql_common::node::NodeId(0)));
+        let PartiqlShape::Static(st) = &a else {
+            panic!("not static")
+        };
+        assert!(st.is_nullable());
+        // Built with ids, two equal types differ; `of` makes them equal again.
+        let mut ids = PartiqlShapeBuilder::default();
+        assert_ne!(ids.new_static(Static::Int32), ids.new_static(Static::Int32));
+    }
+
+    #[test]
+    fn element_type_of_collections_only() {
+        let int = PartiqlShape::of(Static::Int32);
+        let mut b = PartiqlNoIdShapeBuilder::default();
+        assert_eq!(b.new_array_of(int.clone()).element_type(), Some(&int));
+        assert_eq!(b.new_bag_of(int.clone()).element_type(), Some(&int));
+        let bag = b.new_bag_of(int.clone());
+        let non_null = b.as_non_nullable(&bag).expect("static");
+        assert_eq!(non_null.element_type(), Some(&int));
+        assert_eq!(int.element_type(), None);
+        assert_eq!(b.new_struct_of_dyn().element_type(), None);
+        assert_eq!(PartiqlShape::Dynamic.element_type(), None);
+        assert_eq!(PartiqlShape::Undefined.element_type(), None);
+    }
 
     #[test]
     fn union() {

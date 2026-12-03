@@ -541,10 +541,6 @@ fn supertype(lhs: &PartiqlShape, rhs: &PartiqlShape, depth: usize) -> Option<Par
     None
 }
 
-fn new_shape(ty: Static) -> PartiqlShape {
-    PartiqlNoIdShapeBuilder::default().new_static(ty)
-}
-
 fn static_of(shape: &PartiqlShape) -> Option<&Static> {
     match shape {
         PartiqlShape::Static(s) => Some(s.ty()),
@@ -603,7 +599,7 @@ fn coerce_type_base(source: &PartiqlShape, target: ShapeKind) -> Option<PartiqlS
         (Static::Array(a), K::Bag) => Static::Bag(BagType::new(Box::new(a.element_type().clone()))),
         _ => return None,
     };
-    Some(new_shape(ty))
+    Some(PartiqlShape::of(ty))
 }
 
 /// The start and end fields of an interval qualifier, numbered from the most significant field
@@ -810,7 +806,7 @@ fn merge_parameterized(a: &PartiqlShape, b: &PartiqlShape, depth: usize) -> Opti
         | (Static::Variant(_), _)
         | (Static::Struct(_), _) => return None,
     };
-    Some(new_shape(ty))
+    Some(PartiqlShape::of(ty))
 }
 
 #[cfg(test)]

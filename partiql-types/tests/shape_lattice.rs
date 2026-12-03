@@ -427,22 +427,24 @@ fn sql_type_family_of_per_kind() {
     assert!(SqlTypeFamily::of(K::Integer).contains(K::Double));
 }
 
-fn shape(ty: Static) -> PartiqlShape {
-    PartiqlNoIdShapeBuilder::default().new_static(ty)
-}
-
 #[test]
 fn kind_per_static_type() {
-    let row = StructType::new_row([StructField::new("a", shape(Static::Int32))]);
+    let row = StructType::new_row([StructField::new("a", PartiqlShape::of(Static::Int32))]);
     let closed_set = StructType::new(
         [
             StructConstraint::Open(false),
             StructConstraint::Ordered(true),
-            StructConstraint::Fields([StructField::new("a", shape(Static::Int32))].into()),
+            StructConstraint::Fields(
+                [StructField::new("a", PartiqlShape::of(Static::Int32))].into(),
+            ),
         ]
         .into(),
     );
-    let map = MapType::new(shape(Static::String), shape(Static::Int32)).unwrap();
+    let map = MapType::new(
+        PartiqlShape::of(Static::String),
+        PartiqlShape::of(Static::Int32),
+    )
+    .unwrap();
     let cases: Vec<(Static, Option<K>)> = vec![
         (Static::Int, None),
         (Static::Int8, Some(K::TinyInt)),
@@ -477,7 +479,7 @@ fn kind_per_static_type() {
     ];
     for (ty, kind) in cases {
         assert_eq!(ty.kind(), kind, "{ty:?}");
-        let s = shape(ty.clone());
+        let s = PartiqlShape::of(ty.clone());
         assert_eq!(s.kind(), kind, "{ty:?}");
         // Nullability and node ids are not part of a kind.
         let non_null = PartiqlShapeBuilder::default().new_non_nullable_static(ty.clone());
@@ -518,7 +520,10 @@ fn kind_of_non_static_shapes() {
     assert_eq!(b.new_dynamic().kind(), Some(K::Dynamic));
     // `NULL` and `MISSING` are absent values; their static type is `Undefined`, kind `UNKNOWN`.
     assert_eq!(b.new_undefined().kind(), Some(K::Unknown));
-    let union = b.any_of([shape(Static::Int32), shape(Static::String)]);
+    let union = b.any_of([
+        PartiqlShape::of(Static::Int32),
+        PartiqlShape::of(Static::String),
+    ]);
     assert!(matches!(union, PartiqlShape::AnyOf(_)));
     assert_eq!(union.kind(), None);
 }
@@ -527,7 +532,7 @@ fn kind_of_non_static_shapes() {
 /// only an open struct is a `STRUCT` (which carries no fields of its own).
 #[test]
 fn closed_structs_are_rows_open_structs_are_structs() {
-    let a = || StructField::new("a", shape(Static::Int32));
+    let a = || StructField::new("a", PartiqlShape::of(Static::Int32));
     let closed_unordered = StructType::new(
         [
             StructConstraint::Open(false),

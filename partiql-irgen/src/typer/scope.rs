@@ -160,7 +160,7 @@ mod tests {
     }
 
     fn int() -> PartiqlShape {
-        shapes::of(Static::Int32)
+        PartiqlShape::of(Static::Int32)
     }
 
     #[test]
