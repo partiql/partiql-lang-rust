@@ -190,3 +190,77 @@ impl ProblemListener for AbortOnError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [ProblemCode; 9] = [
+        ProblemCode::VarRefNotFound,
+        ProblemCode::PathKeyNeverSucceeds,
+        ProblemCode::PathSymbolNeverSucceeds,
+        ProblemCode::PathIndexNeverSucceeds,
+        ProblemCode::FunctionTypeMismatch,
+        ProblemCode::InternalError,
+        ProblemCode::NotImplemented,
+        ProblemCode::NestingTooDeep,
+        ProblemCode::LimitExceeded,
+    ];
+
+    #[test]
+    fn codes_have_distinct_names_and_fixed_severities() {
+        let names: std::collections::BTreeSet<&str> = ALL.iter().map(|c| c.name()).collect();
+        assert_eq!(names.len(), ALL.len());
+        for c in ALL {
+            assert_eq!(c.to_string(), c.name());
+            assert!(c
+                .name()
+                .chars()
+                .all(|ch| ch.is_ascii_uppercase() || ch == '_'));
+            let errors = [
+                ProblemCode::InternalError,
+                ProblemCode::NotImplemented,
+                ProblemCode::NestingTooDeep,
+                ProblemCode::LimitExceeded,
+            ];
+            let want = if errors.contains(&c) {
+                Severity::Error
+            } else {
+                Severity::Warning
+            };
+            assert_eq!(c.severity(), want, "{c}");
+        }
+        assert_eq!(Severity::Warning.name(), "WARNING");
+        assert_eq!(Severity::Error.name(), "ERROR");
+    }
+
+    #[test]
+    fn problems_print_their_severity_code_and_message() {
+        let p = Problem::new(ProblemCode::VarRefNotFound, "variable x not found");
+        assert_eq!(p.message(), "variable x not found");
+        assert_eq!(p.severity(), Severity::Warning);
+        assert_eq!(
+            p.to_string(),
+            "WARNING VAR_REF_NOT_FOUND: variable x not found"
+        );
+        let aborted = Aborted { problem: p };
+        assert_eq!(
+            aborted.to_string(),
+            "planning aborted: WARNING VAR_REF_NOT_FOUND: variable x not found"
+        );
+    }
+
+    #[test]
+    fn collectors_keep_and_strict_listeners_stop_at_errors() {
+        let warn = Problem::new(ProblemCode::PathKeyNeverSucceeds, "w");
+        let err = Problem::new(ProblemCode::NotImplemented, "e");
+        let mut all = Collector::default();
+        assert!(all.report(warn.clone()).is_ok());
+        assert!(all.report(err.clone()).is_ok());
+        assert_eq!(all.problems, [warn.clone(), err.clone()]);
+        let mut strict = AbortOnError::default();
+        assert!(strict.report(warn.clone()).is_ok());
+        assert_eq!(strict.report(err.clone()), Err(Aborted { problem: err }));
+        assert_eq!(strict.warnings, [warn]);
+    }
+}

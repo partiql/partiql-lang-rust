@@ -174,3 +174,20 @@ fn the_ledgers_name_only_known_cases() {
         assert!(g.records(suite).iter().any(|r| r.id == id), "{k}: unknown");
     }
 }
+
+#[test]
+fn check_suite_reports_every_drift_with_the_case_outcome() {
+    use partiql_conformance_typing::runner::{check_suite, NoProducer};
+    // A producer that handles nothing fails every listed case, and leaves failing cases that
+    // the pending list does not have (the listed ones).
+    let e = check_suite(Suite::Typer, &NoProducer).unwrap_err();
+    assert!(e.starts_with("typer ledger:\n"), "{e}");
+    assert!(
+        e.contains("TestProvider/003: listed as passing, but fails (not produced)"),
+        "{e}"
+    );
+    assert!(
+        !e.contains("TestProvider/003: fails, but is not pending; add it with a reason"),
+        "a listed case is reported once, as a regression"
+    );
+}

@@ -576,3 +576,84 @@ fn a_plan_is_never_deeper_than_validation_allows() {
         );
     }
 }
+
+#[test]
+fn other_statements_and_query_forms_are_reported() {
+    for sql in [
+        "CREATE TABLE foo",
+        "INSERT INTO foo VALUES (1)",
+        "VALUES (1, 2)",
+        "TABLE foo",
+        "SELECT 1",
+        "TUPLEUNION(a: 1)",
+        "SELECT VALUE v FROM t[*] AS v",
+        "`1`",
+        "SELECT t[*] FROM t",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+    }
+}
+
+#[test]
+fn a_local_qualified_variable_resolves_locals_first() {
+    assert_eq!(
+        ty("SELECT VALUE @x FROM t AS x"),
+        bag(row(&[("a", int()), ("b", string())]))
+    );
+}
+
+#[test]
+fn a_parenthesized_from_source_is_a_query_over_it() {
+    assert_eq!(ty("SELECT VALUE v FROM ([1, 2]) AS v"), bag(int()));
+    // A query block as a FROM source is ranged over, not coerced to a scalar.
+    assert_eq!(
+        ty("SELECT VALUE v FROM (SELECT VALUE w FROM [1] AS w) AS v"),
+        bag(int())
+    );
+}
+
+#[test]
+fn items_without_a_name_get_one_by_the_binder_rules() {
+    // An index step that is not a string key: a generated name.
+    let (p, _) = plan("SELECT t[0] FROM [[1]] AS t");
+    assert_eq!(root(&p).ty(), &bag(row(&[("_1", int())])));
+    // A key step with a variable key: a generated name.
+    let (p, _) = plan("SELECT t[x] FROM [{'a': 1}] AS t, [1] AS x");
+    assert!(root(&p).ty().kind().is_some());
+    // A CAST is named by its operand (the cast itself is not typed yet).
+    let (p, problems) = plan("SELECT CAST(x.a AS STRING) FROM t AS x");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", PartiqlShape::Dynamic)])));
+}
+
+#[test]
+fn a_typed_plan_too_deep_in_its_shapes_is_replaced() {
+    // Within the nesting limit as a query, but the nested array types make the typed plan
+    // deeper than it; or caught while converting. Either way the plan holds the invariants.
+    for n in [30, 40, 50, 60] {
+        let sql = format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        let (p, problems) = plan(&sql);
+        if problems.is_empty() {
+            assert_eq!(root(&p).ty().kind(), Some(ShapeKind::Array), "{n}");
+        } else {
+            assert_eq!(problems, [ProblemCode::NestingTooDeep], "{n}");
+            assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{n}");
+        }
+    }
+}
+
+#[test]
+fn a_listener_can_abort_on_a_text_without_one_statement() {
+    let parsed = partiql_parser::Parser::default()
+        .parse_statements("1; 2")
+        .unwrap();
+    let planner = Planner::new(partiql_irgen::PlannerOptions::default());
+    let aborted = planner
+        .plan(&session(), &parsed, &mut AbortOnError::default())
+        .unwrap_err();
+    assert_eq!(aborted.problem.code(), ProblemCode::InternalError);
+    assert!(aborted
+        .to_string()
+        .starts_with("planning aborted: ERROR INTERNAL_ERROR"));
+}
