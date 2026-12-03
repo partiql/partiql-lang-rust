@@ -39,24 +39,24 @@ TestProvider/062: slice B, calls and operators: RexCall, RoutineRef
 TestProvider/063: slice B, calls and operators: RexCall, RoutineRef
 TestProvider/064: slice B, calls and operators: RexCall, RoutineRef
 TestProvider/065: slice B, calls and operators: the reference reports their problems
-TestProvider/066: the PLR parser rejects the text
+TestProvider/066: slice C, query features: Collation, RelWindow, WindowFunctionNode
 aggregationCases/000: slice B, calls and operators: RoutineRef; slice C, query features: RelAggregate, RelAggregate.Measure
 aggregationCases/001: slice B, calls and operators: RoutineRef; slice C, query features: RelAggregate, RelAggregate.Measure
 aggregationCases/002: slice B, calls and operators: RoutineRef; slice C, query features: RelAggregate, RelAggregate.Measure
 aggregationCases/003: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef; slice C, query features: RelAggregate, RelAggregate.Measure, RelJoin, RexSubquery
-bitwiseAnd/000: the PLR parser rejects the text
-bitwiseAnd/001: the PLR parser rejects the text
-bitwiseAnd/002: the PLR parser rejects the text
-bitwiseAnd/003: the PLR parser rejects the text
-bitwiseAnd/004: the PLR parser rejects the text
-bitwiseAnd/005: the PLR parser rejects the text
-bitwiseAnd/006: the PLR parser rejects the text
-bitwiseAnd/007: the PLR parser rejects the text
-bitwiseAnd/008: the PLR parser rejects the text
-bitwiseAnd/009: the PLR parser rejects the text
-bitwiseAnd/010: the PLR parser rejects the text
-bitwiseAnd/011: the PLR parser rejects the text
-bitwiseAnd/012: the PLR parser rejects the text
+bitwiseAnd/000: slice B, calls and operators: RexCall, RoutineRef
+bitwiseAnd/001: slice B, calls and operators: RexCall, RexCast, RoutineRef
+bitwiseAnd/002: slice B, calls and operators: RexCall, RoutineRef
+bitwiseAnd/003: slice B, calls and operators: RexCall, RexCast, RoutineRef
+bitwiseAnd/004: slice B, calls and operators: RexCall, RexCast, RoutineRef
+bitwiseAnd/005: slice B, calls and operators: RexCall, RexCast, RoutineRef
+bitwiseAnd/006: slice B, calls and operators: RexCall, RexCast, RoutineRef
+bitwiseAnd/007: slice B, calls and operators: RexCall, RexCast, RoutineRef
+bitwiseAnd/008: slice B, calls and operators: RexCall, RoutineRef
+bitwiseAnd/009: slice B, calls and operators: RexCall, RexCast, RoutineRef
+bitwiseAnd/010: slice B, calls and operators: RexCall, RoutineRef
+bitwiseAnd/011: slice B, calls and operators: RexCall, RoutineRef
+bitwiseAnd/012: slice B, calls and operators: the reference reports their problems
 caseWhens/000: slice B, calls and operators: RexCase, RexCase.Branch
 caseWhens/001: slice B, calls and operators: RexCase, RexCase.Branch
 caseWhens/002: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef
@@ -236,7 +236,7 @@ joinCases/007: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice
 joinCases/008: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelCorrelate
 joinCases/009: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelJoin
 joinCases/010: slice B, calls and operators: RexCall, RexCast, RoutineRef; slice C, query features: RelJoin
-mapCases/000: the PLR parser rejects the text
+mapCases/000: slice C: maps
 nullIf/000: slice B, calls and operators: RexNullIf
 nullIf/001: slice B, calls and operators: RexNullIf
 nullIf/002: slice B, calls and operators: RexNullIf

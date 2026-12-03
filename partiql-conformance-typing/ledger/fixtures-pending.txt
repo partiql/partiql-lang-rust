@@ -79,9 +79,9 @@ basics/expr-15: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-16: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-17: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-18: slice B, calls and operators: RexCall, RoutineRef
-basics/expr-19: the PLR parser rejects the text
-basics/expr-20: the PLR parser rejects the text
-basics/expr-21: the PLR parser rejects the text
+basics/expr-19: slice B, calls and operators: RexCall, RoutineRef
+basics/expr-20: slice B, calls and operators: RexCall, RoutineRef
+basics/expr-21: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-22: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-23: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-24: slice B, calls and operators: RexCall, RoutineRef
@@ -94,7 +94,7 @@ basics/expr-32: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-33: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-34: slice B, calls and operators: the reference reports their problems
 basics/expr-35: slice B, calls and operators: RexCall, RoutineRef
-basics/expr-36: the PLR parser rejects the text
+basics/expr-36: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-37: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-38: slice B, calls and operators: RexCall, RoutineRef
 basics/expr-39: slice B, calls and operators: RexCall, RoutineRef
@@ -299,7 +299,7 @@ tpc_ds/query40: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, 
 tpc_ds/query41: slice B, calls and operators: RexCall, RexCast, RexDispatch, RoutineRef; slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelDistinct, RelLimit, RelSort, RexSubquery
 tpc_ds/query42: slice B, calls and operators: RexCall, RexDispatch, RoutineRef; slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
 tpc_ds/query43: slice B, calls and operators: RexCall, RexCase, RexCase.Branch, RexCast, RoutineRef; slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query44: the PLR parser rejects the text
+tpc_ds/query44: slice B, calls and operators: RexCall, RexCast, RexDispatch, RoutineRef; slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelWindow, RexSubquery, WindowFunctionNode
 tpc_ds/query45: slice B, calls and operators: RexCall, RexCast, RexDispatch, RoutineRef; slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
 tpc_ds/query46: slice B, calls and operators: RexCall, RexDispatch, RoutineRef; slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
 tpc_ds/query47: the reference does not parse the text
