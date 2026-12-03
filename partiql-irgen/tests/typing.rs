@@ -903,3 +903,101 @@ fn the_limit_is_the_only_problem_it_causes() {
     let problems = problems_of(&sql);
     assert_eq!(problems, [ProblemCode::LimitExceeded]);
 }
+
+/// A catalog named `name` holding one table `t` of `BAG(ROW(a: INT))`.
+#[derive(Debug)]
+struct Named(String);
+
+impl TypedCatalog for Named {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn get_table(&self, _session: &Session, name: &Name) -> Option<Table> {
+        (name.name() == "t").then(|| Table::new(name.clone(), bag(row(&[("a", int())]))))
+    }
+
+    fn resolve_table(&self, _session: &Session, id: &Identifier) -> Option<Name> {
+        let head = id.parts().next()?;
+        head.matches("t").then(|| Name::of(["t"]).unwrap())
+    }
+
+    fn has_namespaces(&self) -> bool {
+        false
+    }
+}
+
+/// The problem codes of `sql` in a session whose catalogs `foo` and `FOO` differ only in case.
+fn problems_with_case_twins(sql: &str) -> Vec<ProblemCode> {
+    let session = Session::builder()
+        .catalog("default")
+        .catalogs([
+            Arc::new(Tables(vec![])) as Arc<dyn TypedCatalog>,
+            Arc::new(Named("foo".into())) as Arc<dyn TypedCatalog>,
+            Arc::new(Named("FOO".into())) as Arc<dyn TypedCatalog>,
+        ])
+        .build()
+        .unwrap();
+    let parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session, &parsed, &mut problems)
+        .unwrap();
+    problems.problems.iter().map(|p| p.code()).collect()
+}
+
+#[test]
+fn an_ambiguous_catalog_qualifier_is_an_unresolved_name() {
+    // A regular `Foo` matches both catalogs: the query's own problem, not an internal error.
+    assert_eq!(
+        problems_with_case_twins("Foo.t"),
+        [ProblemCode::VarRefNotFound]
+    );
+    // A delimited qualifier picks one catalog.
+    assert!(problems_with_case_twins("\"foo\".t").is_empty());
+    // When a later lookup resolves the name, nothing is reported.
+    assert!(
+        problems_with_case_twins("SELECT VALUE Foo.t FROM [{'Foo': {'t': 1}}] AS x").is_empty()
+    );
+}
+
+#[test]
+fn problem_messages_count_toward_the_plan_size() {
+    // Many unresolved names, each reported with the (clipped) names in scope.
+    let alias = "b".repeat(200);
+    let sql = format!(
+        "SELECT VALUE [{}] FROM [{{'b': 1}}] AS {alias}",
+        vec!["a"; 300_000].join(", ")
+    );
+    let problems = problems_of(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{}",
+        problems.len()
+    );
+}
+
+#[test]
+fn path_steps_on_absent_values_never_succeed() {
+    // NULL and MISSING are typed `Undefined`, which is neither dynamic nor a struct or array.
+    assert_eq!(
+        problems_of("NULL.a"),
+        [ProblemCode::PathSymbolNeverSucceeds]
+    );
+    assert_eq!(
+        problems_of("MISSING['a']"),
+        [ProblemCode::PathKeyNeverSucceeds]
+    );
+    assert_eq!(
+        problems_of("NULL[0]"),
+        [ProblemCode::PathIndexNeverSucceeds]
+    );
+    // A failed key step is seen as `Undefined`, so a step after it fails too.
+    assert_eq!(
+        problems_of("{'a': 1}['b'].c"),
+        [
+            ProblemCode::PathKeyNeverSucceeds,
+            ProblemCode::PathSymbolNeverSucceeds
+        ]
+    );
+}

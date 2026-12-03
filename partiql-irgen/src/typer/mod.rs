@@ -24,7 +24,7 @@ pub(crate) mod shapes;
 
 use std::rc::Rc;
 
-use partiql_catalog::typed::{resolve_table, Identifier, Session};
+use partiql_catalog::typed::{resolve_table, Identifier, ResolveError, Session};
 use partiql_ir::{
     QualifiedName, Rel as IrRel, RelField, RelType, Rex as IrRex, RexOp, StructEntry,
 };
@@ -103,7 +103,10 @@ impl<'s> Typer<'s> {
 
     /// Reports `code` and returns an error node that its parents see as `ty`.
     fn error(&mut self, code: ProblemCode, message: impl Into<String>, ty: PartiqlShape) -> Typed {
-        self.problems.push(Problem::new(code, message));
+        let problem = Problem::new(code, message);
+        // A problem's message is kept until planning ends, so it counts toward the plan size.
+        self.charge(1 + problem.message().len() / 32);
+        self.problems.push(problem);
         Typed {
             rex: IrRex::error(),
             ty,
@@ -310,6 +313,10 @@ impl<'s> Typer<'s> {
                 Some(internal::to_path(root, found.path()))
             }
             Ok(None) => None,
+            // A regular catalog qualifier that matches several catalogs ignoring case is the
+            // query's problem, not the planner's: the name is left to the later lookups, and is
+            // reported as unresolved (`not found, or ambiguous`) only if none of them resolves it.
+            Err(ResolveError::CatalogNameAmbiguous(_)) => None,
             Err(e) => {
                 self.problems.push(Problem::new(
                     ProblemCode::InternalError,
@@ -518,6 +525,8 @@ impl<'s> Typer<'s> {
                     if self.problems.len() + 2 * again.len() > crate::MAX_PROBLEMS {
                         self.limit_exceeded("too many problems: star items repeat no more");
                     } else {
+                        let bytes: usize = again.iter().map(|p| p.message().len() / 32 + 1).sum();
+                        self.charge(2 * bytes);
                         self.problems.extend(again.iter().cloned());
                         self.problems.extend(again);
                     }

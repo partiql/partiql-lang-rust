@@ -80,7 +80,7 @@ pub const MAX_PROBLEMS: usize = 10_000;
 
 /// How large the plan of one statement may grow, in units of plan nodes plus the size of the
 /// types they carry (a type counts each shape it is made of: fields, elements and so on), plus
-/// 32-byte units of literal text and field names. Every node owns its type, so a reference to a
+/// 32-byte units of literal text, names and problem messages. Every node owns its type, so a reference to a
 /// row of W fields costs about W units: `SELECT *` over a table of W columns costs about W²,
 /// which this allows up to some 1,400 columns. It bounds the work and memory of planning: a star item
 /// copies its operand once per field, `TUPLEUNION` concatenates rows, and each reference to a

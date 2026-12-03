@@ -29,7 +29,9 @@ pub enum ProblemCode {
     /// A routine's arguments match none of its signatures (for now: `TUPLEUNION` over a
     /// non-struct argument).
     FunctionTypeMismatch,
-    /// The query holds a node the planner cannot handle (e.g. a parse-error placeholder).
+    /// A broken invariant: the query holds a node the planner cannot handle (e.g. a parse-error
+    /// placeholder), or the session or a catalog fails a lookup (e.g. its current catalog is
+    /// missing). Problems the query causes have their own codes.
     InternalError,
     /// The query uses a construct this planner does not type yet.
     NotImplemented,
