@@ -117,23 +117,23 @@ impl Scopes {
         None
     }
 
-    /// The number of row fields of every binding in scope: what a field lookup may scan.
-    pub(crate) fn field_count(&self) -> usize {
-        self.0
-            .iter()
-            .flat_map(|s| s.iter())
-            .map(|b| shapes::row_fields(&b.ty).map_or(1, |f| f.len()))
-            .sum()
-    }
-
-    /// The names of the bindings of the innermost scope that has any (for messages).
-    pub(crate) fn local_names(&self) -> Vec<String> {
-        self.0
-            .iter()
-            .rev()
-            .find(|s| !s.is_empty())
-            .map(|s| s.iter().map(|b| b.name.clone()).collect())
-            .unwrap_or_default()
+    /// The names of the bindings of the innermost scope that has any, comma-separated and cut
+    /// to about 200 characters (for messages; built without copying more than that).
+    pub(crate) fn local_names_text(&self) -> String {
+        let Some(schema) = self.0.iter().rev().find(|s| !s.is_empty()) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for (i, b) in schema.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&super::clip(&b.name));
+            if out.len() > 200 {
+                return super::clip(&out);
+            }
+        }
+        out
     }
 }
 

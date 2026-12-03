@@ -162,7 +162,7 @@ impl<'s> Typer<'s> {
             };
         }
         let t = self.rex_at(rex, scopes, strategy);
-        self.charge(1 + shapes::size(t.rex.ty()));
+        self.charge(1 + shapes::size(t.rex.ty()) + literal_size(&t.rex));
         t
     }
 
@@ -181,7 +181,7 @@ impl<'s> Typer<'s> {
                         format!(
                             "variable {} not found, or ambiguous (in scope: {})",
                             clip(&id.to_string()),
-                            clip(&scopes.local_names().join(", "))
+                            scopes.local_names_text()
                         ),
                         PartiqlShape::Undefined,
                     ),
@@ -273,12 +273,10 @@ impl<'s> Typer<'s> {
     }
 
     /// A binding whose value has a field named by `id`'s first part; all of `id` is a path on it.
-    /// Charges the fields the lookup scans to the plan size.
+    /// (The fields the lookup scans are paid for by the variable it yields, which carries the
+    /// binding's type.)
     fn resolve_field(&mut self, id: &Identifier, scopes: &Scopes) -> Option<Rex> {
         let head = id.parts().next()?;
-        if !self.charge(scopes.field_count()) {
-            return None;
-        }
         let (depth, offset) = scopes.match_struct(head)?;
         Some(internal::to_path(Rex::Local { depth, offset }, id.parts()))
     }
@@ -306,8 +304,10 @@ impl<'s> Typer<'s> {
             }
             Ok(None) => None,
             Err(e) => {
-                self.problems
-                    .push(Problem::new(ProblemCode::InternalError, e.to_string()));
+                self.problems.push(Problem::new(
+                    ProblemCode::InternalError,
+                    clip(&e.to_string()),
+                ));
                 None
             }
         }
@@ -351,13 +351,6 @@ impl<'s> Typer<'s> {
         let ty = match shapes::row_fields(&root.ty) {
             None => PartiqlShape::Dynamic,
             Some(fields) => {
-                // The lookup scans the row's fields.
-                if !self.charge(fields.len()) {
-                    return Typed {
-                        rex: IrRex::error(),
-                        ty: PartiqlShape::Dynamic,
-                    };
-                }
                 let found: Vec<&PartiqlShape> = fields
                     .iter()
                     .filter(|(n, _)| *n == text)
@@ -366,7 +359,7 @@ impl<'s> Typer<'s> {
                 if found.is_empty() {
                     return self.error(
                         ProblemCode::PathKeyNeverSucceeds,
-                        format!("the row has no field {text:?}"),
+                        format!("the row has no field {:?}", clip(text)),
                         PartiqlShape::Undefined,
                     );
                 }
@@ -390,20 +383,16 @@ impl<'s> Typer<'s> {
         if !root.ty.is_struct() {
             return self.error(
                 ProblemCode::PathSymbolNeverSucceeds,
-                format!("a symbol step .{symbol} on a value that is not a struct"),
+                format!(
+                    "a symbol step .{} on a value that is not a struct",
+                    clip(symbol)
+                ),
                 PartiqlShape::Dynamic,
             );
         }
         let Some(fields) = shapes::row_fields(&root.ty) else {
             return Typed::of(IrRex::path_symbol(PartiqlShape::Dynamic, root.rex, symbol));
         };
-        // The lookup scans the row's fields.
-        if !self.charge(fields.len()) {
-            return Typed {
-                rex: IrRex::error(),
-                ty: PartiqlShape::Dynamic,
-            };
-        }
         let matched: Vec<(&str, &PartiqlShape)> = fields
             .into_iter()
             .filter(|(n, _)| partiql_catalog::typed::equals_ignore_case(n, symbol))
@@ -416,7 +405,7 @@ impl<'s> Typer<'s> {
                 format!(
                     "field {} not found (in scope: {})",
                     clip(symbol),
-                    clip(&scopes.local_names().join(", "))
+                    scopes.local_names_text()
                 ),
                 PartiqlShape::Dynamic,
             );
@@ -681,11 +670,27 @@ pub(crate) fn deeper_than(plan: &partiql_ir::Plan, max: usize) -> bool {
 
 /// `text`, cut to at most 200 characters for a problem message (names in the query can be long,
 /// and a star item reports its operand's problems three times).
-fn clip(text: &str) -> String {
+pub(crate) fn clip(text: &str) -> String {
     const MAX: usize = 200;
     match text.char_indices().nth(MAX) {
         None => text.to_string(),
         Some((at, _)) => format!("{}...", &text[..at]),
+    }
+}
+
+/// The size of a literal's text or bytes, in plan-size units of 32 bytes (0 for other nodes and
+/// short values).
+fn literal_size(rex: &IrRex) -> usize {
+    match rex.op() {
+        RexOp::Lit {
+            value: Value::String(s),
+            ..
+        } => s.len() / 32,
+        RexOp::Lit {
+            value: Value::Blob(b),
+            ..
+        } => b.len() / 32,
+        _ => 0,
     }
 }
 
@@ -695,7 +700,7 @@ fn plan_size(rex: &IrRex) -> usize {
     struct Count(usize);
     impl partiql_ir::Visitor for Count {
         fn visit_rex(&mut self, rex: &IrRex) {
-            self.0 += 1;
+            self.0 = self.0.saturating_add(1 + literal_size(rex));
             partiql_ir::visit::walk_rex(self, rex);
         }
         fn visit_rel(&mut self, rel: &IrRel) {

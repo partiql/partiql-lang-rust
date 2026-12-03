@@ -80,12 +80,14 @@ pub const MAX_PROBLEMS: usize = 10_000;
 
 /// How large the plan of one statement may grow, in units of plan nodes plus the size of the
 /// types they carry (a type counts each shape it is made of: fields, elements and so on), plus
-/// the row fields that name lookups scan. It bounds the work and memory of planning: a star item
+/// 32-byte units of literal text and field names. Every node owns its type, so a reference to a
+/// row of W fields costs about W units: `SELECT *` over a table of W columns costs about W²,
+/// which this allows up to some 1,400 columns. It bounds the work and memory of planning: a star item
 /// copies its operand once per field, `TUPLEUNION` concatenates rows, and each reference to a
 /// binding carries the binding's type, so a short query could otherwise build a very large plan.
 /// Past it, [`ProblemCode::LimitExceeded`] is reported once and the rest of the statement is
 /// planned as error nodes.
-pub const MAX_PLAN_SIZE: usize = 200_000;
+pub const MAX_PLAN_SIZE: usize = 2_000_000;
 
 /// Options of the [`Planner`]. None yet.
 #[derive(Debug, Clone, Default)]

@@ -87,7 +87,13 @@ pub(crate) fn normalize(shape: &PartiqlShape) -> PartiqlShape {
 pub(crate) fn size(shape: &PartiqlShape) -> usize {
     match shape {
         PartiqlShape::Static(st) => match st.ty() {
-            Static::Struct(s) => 1 + s.fields().map(|f| size(f.ty())).sum::<usize>(),
+            // A field also counts its name's length, in units of 32 bytes.
+            Static::Struct(s) => {
+                1 + s
+                    .fields()
+                    .map(|f| size(f.ty()) + f.name().len() / 32)
+                    .sum::<usize>()
+            }
             Static::Array(a) => 1 + size(a.element_type()),
             Static::Bag(b) => 1 + size(b.element_type()),
             Static::Map(m) => 1 + size(m.key_type()) + size(m.value_type()),

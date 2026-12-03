@@ -100,9 +100,25 @@ fn session() -> Session {
         Name::of(["legacy"]).unwrap(),
         ids.new_static(Static::Bag(BagType::new(Box::new(legacy_row)))),
     );
+    // Wide tables, as real schemas have them.
+    let wide = |name: &str, columns: usize| {
+        let cols: Vec<(String, PartiqlShape)> =
+            (0..columns).map(|i| (format!("c{i}"), int())).collect();
+        let fields: Vec<(&str, PartiqlShape)> =
+            cols.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+        Table::new(Name::of([name]).unwrap(), bag(row(&fields)))
+    };
     Session::builder()
         .catalog("default")
-        .catalogs([Arc::new(Tables(vec![t, dup, anything, legacy, nums])) as Arc<dyn TypedCatalog>])
+        .catalogs([Arc::new(Tables(vec![
+            t,
+            dup,
+            anything,
+            legacy,
+            nums,
+            wide("w500", 500),
+            wide("w1000", 1000),
+        ])) as Arc<dyn TypedCatalog>])
         .build()
         .unwrap()
 }
@@ -678,8 +694,8 @@ fn a_listener_can_abort_on_a_text_without_one_statement() {
 
 #[test]
 fn sibling_star_items_share_one_copy_budget() {
-    // Each element expands a 30-field struct with `.*`: about 1,800 copied nodes, well under
-    // the plan-size limit on its own. 80 of them side by side pass it together.
+    // Each element expands a 30-field struct with `.*`, well under the plan-size limit on its
+    // own. 1,000 of them side by side pass it together.
     let fields: Vec<String> = (0..30).map(|i| format!("'a{i}': 1")).collect();
     let element = format!(
         "(SELECT VALUE w FROM (SELECT {{{}}}.* FROM [1] AS v) AS w)",
@@ -688,7 +704,7 @@ fn sibling_star_items_share_one_copy_budget() {
     let one = format!("[{element}]");
     let (_, problems) = plan(&one);
     assert!(problems.is_empty(), "{problems:?}");
-    let many = format!("[{}]", vec![element; 80].join(", "));
+    let many = format!("[{}]", vec![element; 1000].join(", "));
     let (_, problems) = plan(&many);
     assert_eq!(problems, [ProblemCode::LimitExceeded]);
 }
@@ -737,7 +753,7 @@ fn nest(start: &str, wrap: &str, levels: usize) -> String {
 fn star_siblings_nested_are_bounded_by_type_size() {
     let sql = format!(
         "SELECT VALUE w FROM {} AS w",
-        nest("[{'a': 1}]", "(SELECT x.*, x.*, x.* FROM {} AS x)", 7)
+        nest("[{'a': 1}]", "(SELECT x.*, x.*, x.* FROM {} AS x)", 9)
     );
     assert!(problems_of(&sql).contains(&ProblemCode::LimitExceeded));
 }
@@ -780,4 +796,70 @@ fn long_names_in_problems_are_clipped() {
         .unwrap();
     assert_eq!(problems.problems[0].code(), ProblemCode::VarRefNotFound);
     assert!(problems.problems[0].message().len() < 1000);
+}
+
+#[test]
+fn ordinary_queries_over_wide_tables_plan() {
+    for sql in [
+        "SELECT * FROM w500 AS x".to_string(),
+        "SELECT * FROM w1000 AS x".to_string(),
+        format!(
+            "SELECT {} FROM w1000 AS x",
+            (0..200)
+                .map(|i| format!("x.c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        format!(
+            "SELECT {} FROM w1000 AS x",
+            (0..200)
+                .map(|i| format!("c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ] {
+        let (_, problems) = plan(&sql);
+        assert!(problems.is_empty(), "{}: {problems:?}", &sql[..30]);
+    }
+}
+
+#[test]
+fn problem_messages_stay_small_under_nested_stars() {
+    // A long name in a problem's message, repeated by star items around it.
+    let long = "z".repeat(100_000);
+    for inner in [
+        format!("SELECT v.{long}.* FROM [1] AS v"),
+        // A string key: kept below the parser's debug-build limit on literal length.
+        format!(
+            "SELECT {{'a': 1}}['{}'].* FROM [1] AS v",
+            "z".repeat(20_000)
+        ),
+    ] {
+        let sql = nest(
+            &inner,
+            "SELECT (SELECT VALUE w FROM ({}) AS w).* FROM [1] AS u",
+            4,
+        );
+        let parsed = partiql_parser::Parser::default().parse(&sql).unwrap();
+        let mut problems = Collector::default();
+        Planner::default()
+            .plan(&session(), &parsed, &mut problems)
+            .unwrap();
+        let bytes: usize = problems.problems.iter().map(|p| p.message().len()).sum();
+        assert!(!problems.problems.is_empty());
+        assert!(bytes < 100_000, "{bytes} message bytes");
+    }
+}
+
+#[test]
+fn long_literals_copied_by_star_items_are_bounded() {
+    // A 20,000-character literal (the parser's own limit in a debug build lies between 30,000
+    // and 60,000), copied once per field of a 4,000-field row by a star item.
+    let fields: Vec<String> = (0..4000).map(|i| format!("'a{i}': 1")).collect();
+    let sql = format!(
+        "SELECT {{'k': '{}', 'r': x}}.r.* FROM [{{{}}}] AS x",
+        "z".repeat(20_000),
+        fields.join(", ")
+    );
+    assert_eq!(problems_of(&sql), [ProblemCode::LimitExceeded]);
 }
