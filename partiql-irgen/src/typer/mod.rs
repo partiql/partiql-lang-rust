@@ -115,7 +115,7 @@ impl<'s> Typer<'s> {
     fn rel(&mut self, rel: &Rel, outer: &Scopes) -> IrRel {
         let out = self.rel_at(rel, outer);
         let schema_size: usize = out.ty().fields().iter().map(|f| shapes::size(f.ty())).sum();
-        self.charge(1 + 2 * schema_size);
+        self.charge(1 + 2 * (schema_size + names_size(&out)));
         out
     }
 
@@ -176,6 +176,11 @@ impl<'s> Typer<'s> {
                 };
                 match self.resolve(id, scopes, strategy) {
                     Some(resolved) => self.rex(&resolved, scopes, strategy),
+                    // A lookup the budget stopped is not reported as unresolved.
+                    None if self.exhausted() => Typed {
+                        rex: IrRex::error(),
+                        ty: PartiqlShape::Dynamic,
+                    },
                     None => self.error(
                         ProblemCode::VarRefNotFound,
                         format!(
@@ -273,10 +278,12 @@ impl<'s> Typer<'s> {
     }
 
     /// A binding whose value has a field named by `id`'s first part; all of `id` is a path on it.
-    /// (The fields the lookup scans are paid for by the variable it yields, which carries the
-    /// binding's type.)
+    /// Charges the fields the lookup scans (every row field in scope), found or not.
     fn resolve_field(&mut self, id: &Identifier, scopes: &Scopes) -> Option<Rex> {
         let head = id.parts().next()?;
+        if !self.charge(scopes.field_count()) {
+            return None;
+        }
         let (depth, offset) = scopes.match_struct(head)?;
         Some(internal::to_path(Rex::Local { depth, offset }, id.parts()))
     }
@@ -351,6 +358,13 @@ impl<'s> Typer<'s> {
         let ty = match shapes::row_fields(&root.ty) {
             None => PartiqlShape::Dynamic,
             Some(fields) => {
+                // The lookup scans the row's fields.
+                if !self.charge(fields.len()) {
+                    return Typed {
+                        rex: IrRex::error(),
+                        ty: PartiqlShape::Dynamic,
+                    };
+                }
                 let found: Vec<&PartiqlShape> = fields
                     .iter()
                     .filter(|(n, _)| *n == text)
@@ -393,6 +407,13 @@ impl<'s> Typer<'s> {
         let Some(fields) = shapes::row_fields(&root.ty) else {
             return Typed::of(IrRex::path_symbol(PartiqlShape::Dynamic, root.rex, symbol));
         };
+        // The lookup scans the row's fields.
+        if !self.charge(fields.len()) {
+            return Typed {
+                rex: IrRex::error(),
+                ty: PartiqlShape::Dynamic,
+            };
+        }
         let matched: Vec<(&str, &PartiqlShape)> = fields
             .into_iter()
             .filter(|(n, _)| partiql_catalog::typed::equals_ignore_case(n, symbol))
@@ -678,10 +699,12 @@ pub(crate) fn clip(text: &str) -> String {
     }
 }
 
-/// The size of a literal's text or bytes, in plan-size units of 32 bytes (0 for other nodes and
-/// short values).
+/// The size of the text a node holds (a literal's text or bytes, a symbol step's symbol, a
+/// table's name), in plan-size units of 32 bytes (0 for other nodes and short text).
 fn literal_size(rex: &IrRex) -> usize {
     match rex.op() {
+        RexOp::PathSymbol { symbol, .. } => symbol.len() / 32,
+        RexOp::Table { table, .. } => table.to_string().len() / 32,
         RexOp::Lit {
             value: Value::String(s),
             ..
@@ -694,6 +717,11 @@ fn literal_size(rex: &IrRex) -> usize {
     }
 }
 
+/// The size of a relation's binding names, in plan-size units of 32 bytes.
+fn names_size(rel: &IrRel) -> usize {
+    rel.ty().fields().iter().map(|f| f.name().len() / 32).sum()
+}
+
 /// The size of `rex` in plan-size units: its `Rex` and `Rel` nodes and the size of every type
 /// they carry.
 fn plan_size(rex: &IrRex) -> usize {
@@ -704,7 +732,7 @@ fn plan_size(rex: &IrRex) -> usize {
             partiql_ir::visit::walk_rex(self, rex);
         }
         fn visit_rel(&mut self, rel: &IrRel) {
-            self.0 += 1;
+            self.0 = self.0.saturating_add(1 + names_size(rel));
             partiql_ir::visit::walk_rel(self, rel);
         }
         fn visit_shape(&mut self, shape: &PartiqlShape) {

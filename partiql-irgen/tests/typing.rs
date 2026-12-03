@@ -851,15 +851,55 @@ fn problem_messages_stay_small_under_nested_stars() {
     }
 }
 
-#[test]
-fn long_literals_copied_by_star_items_are_bounded() {
-    // A 20,000-character literal (the parser's own limit in a debug build lies between 30,000
-    // and 60,000), copied once per field of a 4,000-field row by a star item.
-    let fields: Vec<String> = (0..4000).map(|i| format!("'a{i}': 1")).collect();
-    let sql = format!(
-        "SELECT {{'k': '{}', 'r': x}}.r.* FROM [{{{}}}] AS x",
-        "z".repeat(20_000),
+/// 100 sibling star items, each copying `text` (a 20,000-character literal or name, below the
+/// parser's debug-build limit on literal length) once per field of a 50-field row. Without the
+/// text counted the copies stay far under the budget; with it they pass it.
+fn sibling_stars_copying(text_expr: &str) -> String {
+    let fields: Vec<String> = (0..50).map(|i| format!("'a{i}': 1")).collect();
+    let element = format!(
+        "(SELECT VALUE w FROM (SELECT {{'k': {text_expr}, 'r': x}}.r.* FROM [{{{}}}] AS x) AS w)",
         fields.join(", ")
     );
+    format!("[{}]", vec![element; 100].join(", "))
+}
+
+#[test]
+fn long_literals_copied_by_star_items_are_bounded() {
+    let sql = sibling_stars_copying(&format!("'{}'", "z".repeat(20_000)));
     assert_eq!(problems_of(&sql), [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn long_symbols_copied_by_star_items_are_bounded() {
+    let sql = sibling_stars_copying(&format!("{{x: 1}}.{}", "z".repeat(20_000)));
+    assert_eq!(problems_of(&sql), [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn unresolved_names_over_a_wide_binding_are_bounded() {
+    // Each unresolved name scans every field in scope.
+    let fields: Vec<String> = (0..3000).map(|i| format!("'a{i}': 1")).collect();
+    let sql = format!(
+        "SELECT VALUE [{}] FROM [{{{}}}] AS x",
+        vec!["q"; 1000].join(", "),
+        fields.join(", ")
+    );
+    let problems = problems_of(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{}",
+        problems.len()
+    );
+}
+
+#[test]
+fn the_limit_is_the_only_problem_it_causes() {
+    // Columns that exist are not reported as unresolved once the limit trips.
+    let cols: Vec<String> = (0..1000).map(|i| format!("c{}", i % 1000)).collect();
+    let sql = format!(
+        "SELECT VALUE [{}] FROM w1000 AS x",
+        vec![cols.join(", "); 3].join(", ")
+    );
+    let problems = problems_of(&sql);
+    assert_eq!(problems, [ProblemCode::LimitExceeded]);
 }

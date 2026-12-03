@@ -117,6 +117,16 @@ impl Scopes {
         None
     }
 
+    /// The number of row fields of every binding in scope (at least 1 per binding): what a field
+    /// lookup scans.
+    pub(crate) fn field_count(&self) -> usize {
+        self.0
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|b| shapes::row_fields(&b.ty).map_or(1, |f| f.len().max(1)))
+            .sum()
+    }
+
     /// The names of the bindings of the innermost scope that has any, comma-separated and cut
     /// to about 200 characters (for messages; built without copying more than that).
     pub(crate) fn local_names_text(&self) -> String {
