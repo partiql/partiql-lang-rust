@@ -80,14 +80,19 @@ pub const MAX_PROBLEMS: usize = 10_000;
 
 /// How large the plan of one statement may grow, in units of plan nodes plus the size of the
 /// types they carry (a type counts each shape it is made of: fields, elements and so on), plus
-/// 32-byte units of literal text, names and problem messages. Every node owns its type, so a reference to a
-/// row of W fields costs about W units: `SELECT *` over a table of W columns costs about W²,
-/// which this allows up to some 1,400 columns. It bounds the work and memory of planning: a star item
-/// copies its operand once per field, `TUPLEUNION` concatenates rows, and each reference to a
-/// binding carries the binding's type, so a short query could otherwise build a very large plan.
-/// Past it, [`ProblemCode::LimitExceeded`] is reported once and the rest of the statement is
-/// planned as error nodes.
+/// text: literal text, names and problem messages count one unit per 32 bytes.
+///
+/// Every node owns its type, so a reference to a row of W fields costs about W units: `SELECT *`
+/// over a table of W columns costs about W², which this allows up to some 1,400 columns. It
+/// bounds the work and memory of planning: a star item copies its operand once per field,
+/// `TUPLEUNION` concatenates rows, and each reference to a binding carries the binding's type,
+/// so a short query could otherwise build a very large plan. Past it,
+/// [`ProblemCode::LimitExceeded`] is reported once and the rest of the statement is planned as
+/// error nodes.
 pub const MAX_PLAN_SIZE: usize = 2_000_000;
+
+/// How many bytes of text make one unit of [`MAX_PLAN_SIZE`].
+pub(crate) const TEXT_UNIT_BYTES: usize = 32;
 
 /// Options of the [`Planner`]. None yet.
 #[derive(Debug, Clone, Default)]
@@ -130,13 +135,14 @@ impl Planner {
         match parsed.statements.as_slice() {
             [stmt] => self.plan_statement(session, &stmt.node, listener),
             other => {
-                listener.report(Problem::new(
-                    ProblemCode::NotImplemented,
-                    format!(
-                        "not implemented yet: planning a text of {} statements (one is planned)",
-                        other.len()
+                let message = match other.len() {
+                    0 => "no statement to plan".to_string(),
+                    n => format!(
+                        "not implemented yet: planning more than one statement (found {n}); \
+                         the whole text is planned as an error"
                     ),
-                ))?;
+                };
+                listener.report(Problem::new(ProblemCode::NotImplemented, message))?;
                 Ok(PlanOutput {
                     plan: Plan::query(partiql_ir::Rex::error()),
                 })

@@ -82,16 +82,21 @@ pub(crate) fn normalize(shape: &PartiqlShape) -> PartiqlShape {
     builder().new_static_with_params(ty, *st.params())
 }
 
+/// The plan-size units of `len` bytes of text ([`crate::TEXT_UNIT_BYTES`] bytes a unit).
+pub(crate) fn text_units(len: usize) -> usize {
+    len / crate::TEXT_UNIT_BYTES
+}
+
 /// The size of a shape: the number of shapes it is made of (itself, its fields, elements, keys,
 /// values and union members, at any depth). The unit of [`crate::MAX_PLAN_SIZE`] for types.
 pub(crate) fn size(shape: &PartiqlShape) -> usize {
     match shape {
         PartiqlShape::Static(st) => match st.ty() {
-            // A field also counts its name's length, in units of 32 bytes.
+            // A field also counts its name's length, in text units.
             Static::Struct(s) => {
                 1 + s
                     .fields()
-                    .map(|f| size(f.ty()) + f.name().len() / 32)
+                    .map(|f| size(f.ty()) + text_units(f.name().len()))
                     .sum::<usize>()
             }
             Static::Array(a) => 1 + size(a.element_type()),

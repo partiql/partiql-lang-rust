@@ -175,6 +175,7 @@ pub trait ProblemListener {
 /// A listener that keeps every problem and never aborts.
 #[derive(Debug, Clone, Default)]
 pub struct Collector {
+    /// The problems reported, in the order the listener received them.
     pub problems: Vec<Problem>,
 }
 
@@ -188,6 +189,7 @@ impl ProblemListener for Collector {
 /// A listener that keeps warnings and aborts at the first error.
 #[derive(Debug, Clone, Default)]
 pub struct AbortOnError {
+    /// The warnings reported before planning finished or the first error stopped it.
     pub warnings: Vec<Problem>,
 }
 

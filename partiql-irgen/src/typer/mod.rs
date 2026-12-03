@@ -105,7 +105,7 @@ impl<'s> Typer<'s> {
     fn error(&mut self, code: ProblemCode, message: impl Into<String>, ty: PartiqlShape) -> Typed {
         let problem = Problem::new(code, message);
         // A problem's message is kept until planning ends, so it counts toward the plan size.
-        self.charge(1 + problem.message().len() / 32);
+        self.charge(1 + shapes::text_units(problem.message().len()));
         self.problems.push(problem);
         Typed {
             rex: IrRex::error(),
@@ -525,8 +525,11 @@ impl<'s> Typer<'s> {
                     if self.problems.len() + 2 * again.len() > crate::MAX_PROBLEMS {
                         self.limit_exceeded("too many problems: star items repeat no more");
                     } else {
-                        let bytes: usize = again.iter().map(|p| p.message().len() / 32 + 1).sum();
-                        self.charge(2 * bytes);
+                        let units: usize = again
+                            .iter()
+                            .map(|p| shapes::text_units(p.message().len()) + 1)
+                            .sum();
+                        self.charge(2 * units);
                         self.problems.extend(again.iter().cloned());
                         self.problems.extend(again);
                     }
@@ -709,26 +712,30 @@ pub(crate) fn clip(text: &str) -> String {
 }
 
 /// The size of the text a node holds (a literal's text or bytes, a symbol step's symbol, a
-/// table's name), in plan-size units of 32 bytes (0 for other nodes and short text).
+/// table's name), in plan-size text units (0 for other nodes and short text).
 fn literal_size(rex: &IrRex) -> usize {
     match rex.op() {
-        RexOp::PathSymbol { symbol, .. } => symbol.len() / 32,
-        RexOp::Table { table, .. } => table.to_string().len() / 32,
+        RexOp::PathSymbol { symbol, .. } => shapes::text_units(symbol.len()),
+        RexOp::Table { table, .. } => shapes::text_units(table.to_string().len()),
         RexOp::Lit {
             value: Value::String(s),
             ..
-        } => s.len() / 32,
+        } => shapes::text_units(s.len()),
         RexOp::Lit {
             value: Value::Blob(b),
             ..
-        } => b.len() / 32,
+        } => shapes::text_units(b.len()),
         _ => 0,
     }
 }
 
-/// The size of a relation's binding names, in plan-size units of 32 bytes.
+/// The size of a relation's binding names, in plan-size text units.
 fn names_size(rel: &IrRel) -> usize {
-    rel.ty().fields().iter().map(|f| f.name().len() / 32).sum()
+    rel.ty()
+        .fields()
+        .iter()
+        .map(|f| shapes::text_units(f.name().len()))
+        .sum()
 }
 
 /// The size of `rex` in plan-size units: its `Rex` and `Rel` nodes and the size of every type
