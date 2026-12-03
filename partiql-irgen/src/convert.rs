@@ -223,7 +223,7 @@ impl<'p> Converter<'p> {
                     Some(a) => a.value.clone(),
                     // A source without an alias is named by its binder, else `_0`. A query block
                     // has one FROM source in this part of the planner.
-                    // TODO: count `_0`, `_1`, ... per query block once joins are planned.
+                    // TODO(#789): count `_0`, `_1`, ... per query block once joins are planned.
                     None => binder(&fl.expr, &mut || 0),
                 };
                 let unsupported = match fl.kind {
