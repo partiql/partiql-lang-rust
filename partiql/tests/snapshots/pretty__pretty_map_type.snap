@@ -1,0 +1,50 @@
+---
+source: partiql/tests/pretty.rs
+expression: doc
+---
+========================================================================================================================================================================================================
+SELECT CAST(t.m AS MAP<STRING, MAP<VARCHAR(10), DECIMAL(5, 2)>>) AS m, CAST(t.n AS MAP<"key", DYNAMIC>) AS n FROM t
+========================================================================================================================================================================================================
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+SELECT CAST(t.m, "AS":MAP<STRING, MAP<CHARACTER VARYING(10), DECIMAL(5, 2)>>) AS m, CAST(t.n, "AS":MAP<"key", DYNAMIC>) AS n FROM t
+
+------------------------------------------------------------------------------------------------------------------------
+SELECT CAST(t.m, "AS":MAP<STRING, MAP<CHARACTER VARYING(10), DECIMAL(5, 2)>>) AS m, CAST(t.n,
+    "AS":MAP<"key", DYNAMIC>) AS n
+FROM t
+
+--------------------------------------------------------------------------------
+SELECT CAST(t.m, "AS":MAP<STRING, MAP<CHARACTER VARYING(10), DECIMAL(5,
+    2)>>) AS m, CAST(t.n, "AS":MAP<"key", DYNAMIC>) AS n
+FROM t
+
+----------------------------------------
+SELECT CAST(t.m,
+    "AS":MAP<STRING, MAP<CHARACTER VARYING(10), DECIMAL(5,
+    2)>>) AS m, CAST(t.n,
+    "AS":MAP<"key", DYNAMIC>) AS n
+FROM t
+
+------------------------------
+SELECT CAST(t.m,
+    "AS":MAP<STRING, MAP<CHARACTER VARYING(10), DECIMAL(5,
+    2)>>) AS m, CAST(t.n,
+    "AS":MAP<"key", DYNAMIC>) AS n
+FROM t
+
+--------------------
+SELECT CAST(t.m,
+    "AS":MAP<STRING, MAP<CHARACTER VARYING(10), DECIMAL(5,
+    2)>>) AS m,
+  CAST(t.n,
+    "AS":MAP<"key", DYNAMIC>) AS n
+FROM t
+
+----------
+SELECT CAST(t.m,
+    "AS":MAP<STRING, MAP<CHARACTER VARYING(10), DECIMAL(5,
+    2)>>) AS m,
+  CAST(t.n,
+    "AS":MAP<"key", DYNAMIC>) AS n
+FROM t

@@ -185,6 +185,27 @@ pub(crate) struct FnExprSet<'a> {
 }
 
 impl<'a> FnExprSet<'a> {
+    /// Whether the named argument `arg_name` of a call of `fn_name` is one this preprocessor
+    /// writes for a special form's value operand (e.g. `count(distinct x)` becomes
+    /// `count("distinct": x)`). It matches the call's name the same way the rewrite does, and the
+    /// argument's name against that form's keywords and specifiers, also as the rewrite does. The cast's `AS` argument is
+    /// a type, not a value operand, so it is never one.
+    pub(crate) fn is_operand_arg(&self, fn_name: &str, arg_name: &str) -> bool {
+        let Some(idx) = self.fn_names.matches(fn_name).into_iter().next() else {
+            return false;
+        };
+        let form = &self.fn_exprs[idx];
+        if form.fn_names.contains(&"cast") {
+            return false;
+        }
+        form.patterns.iter().flatten().any(|m| match m {
+            FnExprArgMatch::NamedArgKw(kw) => kw.to_string().eq_ignore_ascii_case(arg_name),
+            // matched as the rewrite matches it, without anchors
+            FnExprArgMatch::NamedArgId(re) => re.is_match(arg_name),
+            _ => false,
+        })
+    }
+
     pub fn new(fn_exprs: Vec<FnExpr<'a>>) -> Self {
         let pats = fn_exprs.iter().map(|spc| {
             if spc.fn_names.len() == 1 {
@@ -358,6 +379,9 @@ where
             .collect();
 
         let mut nesting = 1;
+        // the `<`s of `MAP<k, v>` types still open; they nest like parentheses
+        let mut map_angles = 0;
+        let mut after_map = false;
         let mut span: Option<Range<ByteOffset>> = None;
         while nesting > 0 && !patterns.is_empty() {
             let is_nested = nesting > 1;
@@ -369,6 +393,29 @@ where
                         None => Some(*s..*e),
                         Some(range) => Some(range.start..*e),
                     };
+                    let closing_angles = match tok {
+                        Token::GreaterThan => 1,
+                        Token::CloseDblAngle => 2,
+                        _ => 0,
+                    }
+                    .min(map_angles);
+                    let opens_map_angle = after_map && tok == &Token::LessThan;
+                    // a comment between `MAP` and `<` keeps the `MAP`
+                    if !matches!(tok, Token::CommentBlock(_) | Token::CommentLine(_)) {
+                        after_map = tok == &Token::Map;
+                    }
+                    if opens_map_angle || closing_angles > 0 {
+                        if opens_map_angle {
+                            map_angles += 1;
+                            nesting += 1;
+                        } else {
+                            map_angles -= closing_angles;
+                            nesting -= closing_angles;
+                        }
+                        patterns.iter_mut().for_each(|(_, subs)| subs.push(None));
+                        self.parser.consume();
+                        continue;
+                    }
                     match tok {
                         Token::OpenParen
                         | Token::OpenSquare

@@ -1,0 +1,49 @@
+---
+source: partiql/tests/pretty.rs
+expression: doc
+---
+========================================================================================================================================================================================================
+SELECT LAG(t.v, 1, 0) IGNORE NULLS OVER (PARTITION BY t.k, t.j ORDER BY t.d) AS prev, LEAD(t.v) RESPECT NULLS OVER w AS next FROM t
+========================================================================================================================================================================================================
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+SELECT LAG(t.v, 1, 0) IGNORE NULLS OVER (PARTITION BY t.k, t.j ORDER BY t.d) AS prev, LEAD(t.v) RESPECT NULLS OVER w AS next FROM t
+
+------------------------------------------------------------------------------------------------------------------------
+SELECT LAG(t.v, 1, 0) IGNORE NULLS OVER (PARTITION BY t.k, t.j ORDER BY t.d) AS prev,
+  LEAD(t.v) RESPECT NULLS OVER w AS next
+FROM t
+
+--------------------------------------------------------------------------------
+SELECT LAG(t.v, 1, 0) IGNORE NULLS OVER (PARTITION BY t.k,
+    t.j ORDER BY t.d) AS prev, LEAD(t.v) RESPECT NULLS OVER w AS next
+FROM t
+
+----------------------------------------
+SELECT LAG(t.v, 1,
+    0) IGNORE NULLS OVER (PARTITION BY t.k,
+    t.j ORDER BY t.d) AS prev,
+  LEAD(t.v) RESPECT NULLS OVER w AS next
+FROM t
+
+------------------------------
+SELECT LAG(t.v, 1,
+    0) IGNORE NULLS OVER (PARTITION BY t.k,
+    t.j ORDER BY t.d) AS prev,
+  LEAD(t.v) RESPECT NULLS OVER w AS next
+FROM t
+
+--------------------
+SELECT LAG(t.v, 1,
+    0) IGNORE NULLS OVER (PARTITION BY t.k,
+    t.j ORDER BY t.d) AS prev,
+  LEAD(t.v) RESPECT NULLS OVER w AS next
+FROM t
+
+----------
+SELECT LAG(t.v,
+    1,
+    0) IGNORE NULLS OVER (PARTITION BY t.k,
+    t.j ORDER BY t.d) AS prev,
+  LEAD(t.v) RESPECT NULLS OVER w AS next
+FROM t

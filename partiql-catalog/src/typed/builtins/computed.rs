@@ -151,7 +151,7 @@ impl Computed {
         let returns = if returns_value { value_type } else { bool_() };
         Some(sig(
             self.name(),
-            [("map", map.clone()), ("key", key_param)],
+            [("container", map.clone()), ("key", key_param)],
             returns,
         ))
     }

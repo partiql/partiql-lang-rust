@@ -381,11 +381,19 @@ pub(super) fn functions() -> Vec<Arc<dyn FnOverload>> {
     for t in [bag(), array(), struct_(), map_string_dynamic()] {
         f.push(named("size", [("container", t)], integer()));
     }
-    f.push(named("map_keys", [("map", map_string_dynamic())], bag()));
-    f.push(named("map_values", [("map", map_string_dynamic())], bag()));
+    f.push(named(
+        "map_keys",
+        [("container", map_string_dynamic())],
+        bag(),
+    ));
+    f.push(named(
+        "map_values",
+        [("container", map_string_dynamic())],
+        bag(),
+    ));
     f.push(named(
         "map_entries",
-        [("map", map_string_dynamic())],
+        [("container", map_string_dynamic())],
         array(),
     ));
     f.push(c(Rule::MapContainsKey, "map_contains_key"));

@@ -7,7 +7,7 @@ mod parser_state;
 
 use crate::error::{ParseError, UnexpectedTokenData};
 use crate::lexer;
-use crate::lexer::CommentSkippingLexer;
+use crate::lexer::{CommentSkippingLexer, NullTreatmentLexer};
 use crate::parse::parser_state::ParserState;
 use crate::preprocessor::{PreprocessingPartiqlLexer, BUILT_INS};
 use lalrpop_util as lpop;
@@ -68,7 +68,7 @@ fn parse_partiql_with_state<'input, Id: NodeIdGenerator>(
 ) -> AstResult<'input> {
     let mut offsets = LineOffsetTracker::default();
     let lexer = PreprocessingPartiqlLexer::new(s, &mut offsets, &BUILT_INS);
-    let lexer = CommentSkippingLexer::new(lexer);
+    let lexer = NullTreatmentLexer::new(CommentSkippingLexer::new(lexer));
 
     let result: LalrpopResult<'_> = grammar::StatementParser::new().parse(s, &mut state, lexer);
 
@@ -106,7 +106,7 @@ fn parse_partiql_statements_with_state<'input, Id: NodeIdGenerator>(
 ) -> AstResult<'input> {
     let mut offsets = LineOffsetTracker::default();
     let lexer = PreprocessingPartiqlLexer::new(s, &mut offsets, &BUILT_INS);
-    let lexer = CommentSkippingLexer::new(lexer);
+    let lexer = NullTreatmentLexer::new(CommentSkippingLexer::new(lexer));
 
     let result: LalrpopListResult<'_> =
         grammar::StatementListParser::new().parse(s, &mut state, lexer);
@@ -1094,6 +1094,1128 @@ mod tests {
             ] {
                 assert_round_trip(q);
             }
+        }
+    }
+
+    mod window {
+        use super::*;
+
+        fn window(q: &str) -> ast::WindowCall {
+            match parse_expr(q) {
+                ast::Expr::WindowCall(w) => w.node,
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        fn spec(w: &ast::WindowCall) -> &ast::WindowSpec {
+            match &w.window {
+                ast::WindowNameOrSpec::Spec(s) => &s.node,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // `<window function> OVER (...)`
+        #[test]
+        fn window_function() {
+            for (query, name, args, partitions, order_keys) in [
+                ("ROW_NUMBER() OVER (ORDER BY a)", "ROW_NUMBER", 0, 0, 1),
+                ("rank() over (order by a desc)", "rank", 0, 0, 1),
+                (
+                    "DENSE_RANK() OVER (PARTITION BY b ORDER BY a)",
+                    "DENSE_RANK",
+                    0,
+                    1,
+                    1,
+                ),
+                (
+                    "PERCENT_RANK() OVER (PARTITION BY b, t.c)",
+                    "PERCENT_RANK",
+                    0,
+                    2,
+                    0,
+                ),
+                ("CUME_DIST() OVER ()", "CUME_DIST", 0, 0, 0),
+                ("LAG(a) OVER (ORDER BY a)", "LAG", 1, 0, 1),
+                ("LEAD(a, 1) OVER (ORDER BY a)", "LEAD", 2, 0, 1),
+                ("LAG(a, 2, NULL) OVER (ORDER BY a, b, c)", "LAG", 3, 0, 3),
+                (
+                    "RANK() OVER (PARTITION BY a ORDER BY b ASC, c DESC)",
+                    "RANK",
+                    0,
+                    1,
+                    2,
+                ),
+            ] {
+                let w = window(query);
+                assert_eq!(w.call.node.func_name.value, name, "{query}");
+                assert_eq!(w.call.node.args.len(), args, "{query}");
+                assert_eq!(w.null_treatment, None, "{query}");
+                let s = spec(&w);
+                assert_eq!(s.existing_name, None, "{query}");
+                assert_eq!(s.partition_by.len(), partitions, "{query}");
+                assert_eq!(
+                    s.order_by.as_ref().map_or(0, |o| o.node.sort_specs.len()),
+                    order_keys,
+                    "{query}"
+                );
+            }
+            for (query, treatment) in [
+                (
+                    "LAG(a, 1) IGNORE NULLS OVER (ORDER BY a)",
+                    ast::NullTreatment::IgnoreNulls,
+                ),
+                (
+                    "LEAD(a, 1) RESPECT NULLS OVER (ORDER BY a)",
+                    ast::NullTreatment::RespectNulls,
+                ),
+            ] {
+                assert_eq!(window(query).null_treatment, Some(treatment), "{query}");
+            }
+            // a window name, and an existing window name in a specification
+            let w = window("ROW_NUMBER() OVER w");
+            assert!(matches!(w.window, ast::WindowNameOrSpec::Name(ref n) if n.value == "w"));
+            let w = window("ROW_NUMBER() OVER (w ORDER BY a)");
+            assert_eq!(
+                spec(&w).existing_name.as_ref().map(|n| n.value.as_str()),
+                Some("w")
+            );
+            for query in [
+                "SELECT a, ROW_NUMBER() OVER (PARTITION BY b ORDER BY a) FROM T",
+                "SELECT a, COUNT(*), ROW_NUMBER() OVER (ORDER BY COUNT(*)) FROM T GROUP BY a",
+                "SELECT a, LEAD(a, 2, FALSE) OVER (ORDER BY a) AS l FROM T",
+                "WITH cte1 AS (SELECT a, b FROM SIMPLE_T) SELECT ROW_NUMBER() OVER (ORDER BY a) AS rn, COUNT(*) AS cnt, a FROM cte1 GROUP BY a",
+            ] {
+                parse!(query);
+            }
+        }
+
+        // Only the window functions listed on `WindowCall`, with their arguments; each input
+        // fails with the error named beside it. Aggregates and other functions before OVER are
+        // not supported yet (https://github.com/partiql/partiql-lang-rust/issues/783).
+        #[test]
+        fn window_function_errors() {
+            const WINDOW: &str = "unsupported window function";
+            const PRESERVE: &str = "ORDER BY PRESERVE is not allowed in a window specification";
+            let error = |q: &str| {
+                let errors = parse_partiql(q).unwrap_err().errors;
+                match errors.as_slice() {
+                    [ParseError::SyntaxError(e)] => e.inner.clone(),
+                    [ParseError::UnexpectedEndOfInput(_)] => "end of input".to_string(),
+                    other => panic!("{q}: {other:?}"),
+                }
+            };
+            for (query, expected) in [
+                ("SUM(a) OVER (ORDER BY a)", WINDOW),
+                ("COUNT(*) OVER (ORDER BY a)", WINDOW),
+                ("foo(a) OVER (ORDER BY a)", WINDOW),
+                ("RANK(a) OVER (ORDER BY a)", WINDOW),
+                ("ROW_NUMBER() IGNORE NULLS OVER (ORDER BY a)", WINDOW),
+                ("LAG() OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, b) OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, 1, 2, 3) OVER (ORDER BY a)", WINDOW),
+                // the offset must be a non-negative integer literal, also when a minus sign
+                // folds into the literal, and an integer beyond i64 (a decimal) is not one
+                ("LAG(a, -1) OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, -9223372036854775808) OVER (ORDER BY a)", WINDOW),
+                (
+                    "LEAD(a, - 9223372036854775808, 0) OVER (ORDER BY a)",
+                    WINDOW,
+                ),
+                ("LAG(a, 1.5) OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, 99999999999999999999) OVER (ORDER BY a)", WINDOW),
+                // beyond the range of a decimal, the literal itself is the error
+                (
+                    "LAG(a, 79228162514264337593543950336) OVER (ORDER BY a)",
+                    "invalid literal",
+                ),
+                (r#""LAG"(a) OVER (ORDER BY a)"#, WINDOW),
+                ("ROW_NUMBER() OVER (ORDER BY PRESERVE)", PRESERVE),
+                ("ROW_NUMBER() OVER (ORDER BY a", "end of input"),
+                ("ROW_NUMBER() OVER", "end of input"),
+            ] {
+                let got = error(query);
+                assert!(got.starts_with(expected), "{query}: {got}");
+            }
+            // the largest offset and offset 0 are accepted
+            parse!("LAG(a, 9223372036854775807) OVER (ORDER BY a)");
+            parse!("LEAD(a, 0, a) OVER (ORDER BY a)");
+        }
+
+        // The parser does not check where a window call appears or how a window spec combines
+        // an existing window name with PARTITION BY: SQL:2023 6.10 SR 2 and 7.15 rule out each
+        // of these, and planning is to reject them (lowering does not support window
+        // functions yet). This test records what parses today, not intended semantics.
+        #[test]
+        fn window_positions_not_checked() {
+            for query in [
+                "SELECT a FROM t WHERE RANK() OVER (ORDER BY a) > 1",
+                "SELECT a FROM t GROUP BY RANK() OVER (ORDER BY a)",
+                "SELECT RANK() OVER (PARTITION BY ROW_NUMBER() OVER (ORDER BY b) ORDER BY a) FROM t",
+                "SELECT RANK() OVER (w PARTITION BY b ORDER BY a) FROM t",
+                "SELECT LAG(LAG(a) OVER (ORDER BY a)) OVER (ORDER BY a) FROM t",
+                "SELECT SUM(RANK() OVER (ORDER BY a)) FROM t",
+                "SELECT COUNT(DISTINCT RANK() OVER (ORDER BY a)) FROM t",
+                "SELECT COUNT(DISTINCT LAG(a) RESPECT NULLS OVER (ORDER BY a)) FROM t",
+            ] {
+                parse!(query);
+            }
+        }
+
+        // `OVER`, `PARTITION`, `IGNORE` and `RESPECT` are non-reserved: they still name variables.
+        #[test]
+        fn window_non_reserved() {
+            for query in [
+                "SELECT over, partition, ignore, respect FROM t",
+                "SELECT t.over FROM t",
+                "lag(over, 1) OVER (PARTITION BY partition ORDER BY respect)",
+                "SELECT CAST(t.over AS INT), COUNT(DISTINCT t.partition) FROM t",
+                "SELECT TRIM(LEADING ' ' FROM t.partition), SUBSTRING(t.over FROM 1) FROM t",
+                "SELECT f(over: 1) FROM t",
+                // and a window call inside a special form (CAST, SUBSTRING)
+                "SELECT CAST(LAG(a) OVER (ORDER BY a) AS STRING) FROM t",
+                "SELECT SUBSTRING(x FROM ROW_NUMBER() OVER (ORDER BY a)) FROM t",
+                // with a null treatment, whose NULLS used to stop the special-form rewrite
+                "SELECT CAST(LAG(a) IGNORE NULLS OVER (ORDER BY a) AS STRING) FROM t",
+                "SELECT SUBSTRING(x FROM LAG(a) IGNORE NULLS OVER w) FROM t",
+            ] {
+                parse!(query);
+            }
+        }
+
+        // `IGNORE` and `RESPECT` are not reserved: they
+        // name aliases, tables and path steps, which parsed before; only `IGNORE NULLS` and
+        // `RESPECT NULLS` (not followed by FIRST or LAST) are a null treatment.
+        #[test]
+        fn ignore_respect_as_names() {
+            for query in [
+                "SELECT a AS ignore FROM t",
+                "SELECT a ignore, b respect FROM t",
+                "SELECT x FROM t AS ignore AT respect",
+                "SELECT * EXCLUDE t.ignore FROM t",
+                "CREATE TABLE respect",
+                "SELECT f(ignore: 1) FROM t",
+                "SELECT x FROM t ORDER BY ignore NULLS FIRST, respect NULLS LAST",
+                r#"SELECT LAG(a) "ignore" FROM t"#,
+            ] {
+                parse!(query);
+            }
+            let stmt = format!("{:?}", parse!("SELECT a AS ignore FROM t"));
+            assert!(stmt.contains(r#"value: "ignore""#), "{stmt}");
+            // The null treatment still parses, in any case and with a comment in between.
+            for (query, treatment) in [
+                (
+                    "LAG(a) ignore nulls OVER (ORDER BY a)",
+                    ast::NullTreatment::IgnoreNulls,
+                ),
+                (
+                    "LEAD(a) Respect /* c */ NULLS OVER (ORDER BY a)",
+                    ast::NullTreatment::RespectNulls,
+                ),
+            ] {
+                assert_eq!(window(query).null_treatment, Some(treatment), "{query}");
+            }
+        }
+
+        // `OVER` and `PARTITION` are non-reserved keywords: they no longer name an
+        // alias, a table or an EXCLUDE path step unless quoted; these parsed before.
+        #[test]
+        fn over_partition_as_names_need_quotes() {
+            for (bare, quoted) in [
+                ("SELECT x AS over FROM t", r#"SELECT x AS "over" FROM t"#),
+                (
+                    "SELECT x FROM t AS partition",
+                    r#"SELECT x FROM t AS "partition""#,
+                ),
+                (
+                    "SELECT * EXCLUDE t.over FROM t",
+                    r#"SELECT * EXCLUDE t."over" FROM t"#,
+                ),
+                ("CREATE TABLE over", r#"CREATE TABLE "over""#),
+            ] {
+                assert!(parse_partiql(bare).is_err(), "{bare}");
+                parse!(quoted);
+            }
+        }
+
+        // A lexing error right after OVER or PARTITION is reported, not dropped.
+        #[test]
+        fn over_lex_error_after() {
+            assert!(parse_partiql("SELECT t.over\u{20ac} FROM t").is_err());
+            assert!(parse_partiql("SELECT t.partition\u{20ac} FROM t").is_err());
+        }
+
+        // PARTITION BY takes any expression, not only column references.
+        #[test]
+        fn partition_by_expressions() {
+            let w = window("RANK() OVER (PARTITION BY a + 1, f(b) ORDER BY c)");
+            assert_eq!(spec(&w).partition_by.len(), 2);
+        }
+
+        // The pretty-printed window function parses back to the same structure.
+        #[test]
+        fn window_pretty_round_trip() {
+            use partiql_common::pretty::ToPretty;
+            for query in [
+                "LAG(a, 1) IGNORE NULLS OVER (PARTITION BY b ORDER BY a DESC)",
+                "ROW_NUMBER() OVER w",
+                "RANK() OVER ()",
+            ] {
+                let printed = parse_expr(query).to_pretty_string(80).unwrap();
+                assert_eq!(printed, query);
+                let reprinted = parse_expr(&printed).to_pretty_string(80).unwrap();
+                assert_eq!(reprinted, printed);
+            }
+        }
+
+        // Window functions next to INTERVAL, OVERLAPS, TO and a string ending in a backslash:
+        // each parses and pretty-prints back to the same tree.
+        #[test]
+        fn window_with_other_new_syntax() {
+            for q in [
+                "SELECT LAG(t.d, 1, t.d - INTERVAL '1' DAY) OVER (PARTITION BY t.k ORDER BY t.d) FROM t",
+                r#"SELECT ROW_NUMBER() OVER (ORDER BY t.a) AS "to" FROM t"#,
+                "SELECT RANK() OVER (PARTITION BY (t.a, t.b) OVERLAPS (t.c, t.d)) FROM t",
+                r"SELECT LEAD(t.p, 1, '\') IGNORE NULLS OVER (PARTITION BY t.over ORDER BY t.to) FROM t",
+            ] {
+                assert_round_trip(q);
+            }
+            match parse_expr("LAG(x) OVER (ORDER BY y) OVERLAPS (a, b)") {
+                ast::Expr::Overlaps(o) => {
+                    assert!(matches!(*o.node.lhs, ast::Expr::WindowCall(_)), "{o:?}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    mod map_and_type_tests {
+        use super::*;
+
+        /// `t` written out in full: each word of a custom type with its parameter values, and
+        /// a map's key and value types, so that a test sees every part of the type.
+        fn type_text(t: &ast::Type) -> String {
+            let param = |p: &ast::CustomTypeParam| match p {
+                ast::CustomTypeParam::Lit(ast::Lit::Int64Lit(n)) => n.to_string(),
+                ast::CustomTypeParam::Type(t) => type_text(t),
+                other => format!("{other:?}"),
+            };
+            match t {
+                ast::Type::CustomType(c) => c
+                    .parts
+                    .iter()
+                    .map(|p| match p {
+                        ast::CustomTypePart::Name(n) => n.value.clone(),
+                        ast::CustomTypePart::Parameterized(n, args) => format!(
+                            "{}({})",
+                            n.value,
+                            args.iter().map(param).collect::<Vec<_>>().join(", ")
+                        ),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                ast::Type::MapType(k, v) => format!("MAP<{}, {}>", type_text(k), type_text(v)),
+                other => format!("{other:?}"),
+            }
+        }
+
+        // `MAP { <key>: <value>, ... }`
+        #[test]
+        fn map_constructor() {
+            for (query, len) in [
+                ("MAP {'a': 1, 'b': 2, 'c': 3}", 3),
+                ("MAP {1.1: 'x', 2.2: 'y'}", 2),
+                ("MAP {T.col_string: T.col_int32}", 1),
+                ("MAP {T.col_int32 + 1: T.col_string}", 1),
+                ("MAP {}", 0),
+                ("map {'a': 1,}", 1),
+            ] {
+                match parse_expr(query) {
+                    ast::Expr::Map(m) => assert_eq!(m.node.entries.len(), len, "{query}"),
+                    other => panic!("{query}: {other:?}"),
+                }
+            }
+            parse!("SELECT size(MAP {'a': 1, 'b': 2, 'c': 3}) FROM T_ALL_TYPES AS T");
+            parse!("SELECT k, v FROM UNPIVOT MAP {'a': 1, 'b': 2} AS v AT k");
+            // MAP is now a reserved keyword.
+            assert!(parse_partiql("SELECT map FROM t").is_err());
+            parse!(r#"SELECT "map", map_keys(m) FROM t"#);
+        }
+
+        // `<expr> IS [NOT] <type>`
+        #[test]
+        fn is_type() {
+            for (query, not, ty) in [
+                ("t1 IS DATE", false, "DATE"),
+                ("t1 IS NOT DATE", true, "DATE"),
+                ("t1 IS TIME", false, "TIME"),
+                ("t1 IS NOT TIME", true, "TIME"),
+                ("t1 IS TIMESTAMP", false, "TIMESTAMP"),
+                ("t1 IS NOT TIMESTAMP", true, "TIMESTAMP"),
+                ("t1 IS TIME WITH TIME ZONE", false, "TIME WITH TIME ZONE"),
+                (
+                    "t1 IS TIMESTAMP(3) WITHOUT TIME ZONE",
+                    false,
+                    "TIMESTAMP(3) WITHOUT TIME ZONE",
+                ),
+                ("t1 IS MAP<STRING, INT>", false, "MAP<STRING, INT>"),
+                (
+                    "t1 IS NOT MAP<STRING, MAP<STRING, INT>>",
+                    true,
+                    "MAP<STRING, MAP<STRING, INT>>",
+                ),
+            ] {
+                match parse_expr(query) {
+                    ast::Expr::IsType(i) => {
+                        assert_eq!(type_text(&i.node.ty), ty, "{query}");
+                        assert_eq!(i.node.not, not, "{query}");
+                    }
+                    other => panic!("{query}: {other:?}"),
+                }
+            }
+            // The other `IS` forms are unchanged: `IS <expr>`, or its NOT.
+            for query in [
+                "t1 IS NULL",
+                "t1 IS NOT MISSING",
+                "t1 IS DATE '2023-01-01'",
+                "t1 IS INT",
+            ] {
+                let e = match parse_expr(query) {
+                    ast::Expr::UniOp(u) if u.node.kind == ast::UniOpKind::Not => *u.node.expr,
+                    e => e,
+                };
+                assert!(
+                    matches!(&e, ast::Expr::BinOp(b) if b.node.kind == ast::BinOpKind::Is),
+                    "{query}: {e:?}"
+                );
+            }
+            parse!("SELECT T.col_map_str_key IS MAP<STRING, INT> FROM T_ALL_TYPES AS T");
+            // Only datetime and map types; other keyword sequences are not types.
+            for query in [
+                "x IS ZONE",
+                "x IS WITH TIME ZONE",
+                "x IS DATE DATE",
+                "x IS DATE(3)",
+            ] {
+                assert!(parse_partiql(query).is_err(), "{query}");
+            }
+            parse!("SELECT * FROM t WHERE t.a IS DATE AND t.b IS NOT TIMESTAMP OR t.c IS NULL");
+        }
+
+        // `MAP<k, v>`, `CHARACTER VARYING [(n)]` and `DOUBLE PRECISION` as `CAST` targets
+        #[test]
+        fn cast_type_names() {
+            let cast_type = |q: &str| match parse_expr(q) {
+                ast::Expr::Call(c) => match &c.node.args[1].node {
+                    ast::CallArg::NamedType(t) => t.ty.clone(),
+                    other => panic!("{q}: {other:?}"),
+                },
+                other => panic!("{q}: {other:?}"),
+            };
+            let words = type_text;
+            for (query, expected) in [
+                (
+                    "CAST('abc' AS character varying(5))",
+                    "CharacterVaryingType(Some(5))",
+                ),
+                (
+                    "CAST('abc' AS CHAR VARYING(5))",
+                    "CharacterVaryingType(Some(5))",
+                ),
+            ] {
+                assert_eq!(words(&cast_type(query)), expected, "{query}");
+            }
+            match cast_type("CAST(x AS MAP<STRING, ANY>)") {
+                ast::Type::MapType(k, v) => {
+                    assert_eq!(words(&k), "STRING");
+                    assert_eq!(words(&v), "ANY");
+                }
+                other => panic!("{other:?}"),
+            }
+            match cast_type("CAST(x AS MAP<VARCHAR(3), MAP<STRING, BIGINT>>)") {
+                ast::Type::MapType(k, v) => {
+                    assert_eq!(words(&k), "CharacterVaryingType(Some(3))");
+                    assert!(matches!(*v, ast::Type::MapType(_, _)));
+                }
+                other => panic!("{other:?}"),
+            }
+            parse!("SELECT CAST(T.col_map_str_key AS MAP<STRING, BIGINT>) FROM T_ALL_TYPES AS T");
+            parse!("SELECT CAST(x AS MAP /* c */ <STRING, INT>) FROM t");
+            // A missing comma between arguments is still reported as such.
+            let err = format!("{:?}", parse_partiql("SELECT foo(a b) FROM t"));
+            assert!(err.contains("UNQUOTED_IDENT"), "{err}");
+            // CAST with a type pretty-prints (it panicked before).
+            {
+                use partiql_common::pretty::ToPretty;
+                for query in [
+                    "CAST(x AS MAP<STRING, INT>)",
+                    "CAST(x AS CHARACTER VARYING(5))",
+                    "CAST(x AS DATE)",
+                ] {
+                    let printed = parse!(query).to_pretty_string(80).unwrap();
+                    assert!(printed.contains("AS"), "{query}: {printed}");
+                }
+            }
+            // Other pairs of words are not types.
+            assert!(parse_partiql("CAST(1 AS DOUBLE VARYING)").is_err());
+            assert!(parse_partiql("CAST(1 AS DOUBLE PRECISION(3))").is_err());
+            assert!(parse_partiql("CAST(x AS CHAR VARYING(5, 6))").is_err());
+            assert!(parse_partiql("CAST(x AS CHARACTER VARYING(DATE))").is_err());
+            assert!(parse_partiql("CAST(1 AS MAP<STRING>)").is_err());
+        }
+
+        // The type forms: two-word names, MAP key and value types, time precisions.
+        #[test]
+        fn type_forms() {
+            let cast_type = |q: &str| match parse_expr(q) {
+                ast::Expr::Call(c) => match &c.node.args[1].node {
+                    ast::CallArg::NamedType(t) => t.ty.clone(),
+                    other => panic!("{q}: {other:?}"),
+                },
+                other => panic!("{q}: {other:?}"),
+            };
+            // The two-word names without a length are the existing `Type` variants.
+            assert_eq!(
+                cast_type("CAST(1 AS DOUBLE PRECISION)"),
+                ast::Type::DoublePrecisionType
+            );
+            assert_eq!(
+                cast_type("CAST('a' AS CHARACTER VARYING)"),
+                ast::Type::CharacterVaryingType(None)
+            );
+            assert_eq!(
+                cast_type("CAST('a' AS char varying)"),
+                ast::Type::CharacterVaryingType(None)
+            );
+            // A map's key and value types are any type name a CAST target may be, with any
+            // parameters; which key types are valid is left to planning.
+            let named = |value: &str, case| {
+                ast::Type::CustomType(ast::CustomType {
+                    parts: vec![ast::CustomTypePart::Name(ast::SymbolPrimitive {
+                        value: value.to_string(),
+                        case,
+                    })],
+                })
+            };
+            let ci = || ast::CaseSensitivity::CaseInsensitive;
+            let map = |k, v| ast::Type::MapType(Box::new(k), Box::new(v));
+            assert_eq!(
+                cast_type("CAST(x AS MAP<STRING, DYNAMIC>)"),
+                map(named("STRING", ci()), named("DYNAMIC", ci()))
+            );
+            assert_eq!(
+                cast_type("CAST(x AS MAP<INT, BAG>)"),
+                map(named("INT", ci()), named("BAG", ci()))
+            );
+            assert_eq!(
+                cast_type(r#"CAST(x AS MAP<"s", foo>)"#),
+                map(
+                    named("s", ast::CaseSensitivity::CaseSensitive),
+                    named("foo", ci())
+                )
+            );
+            for query in [
+                "CAST(x AS MAP<BAG, DYNAMIC>)",
+                "CAST(x AS MAP<INT(3), DECIMAL(3, 4)>)",
+                "x IS MAP<STRING, TIME(10)>",
+                "x IS MAP<STRING, DYNAMIC>",
+            ] {
+                parse!(query);
+            }
+            assert_round_trip(r#"CAST(x AS MAP<"s", MAP<BAG, DYNAMIC>>)"#);
+            // Still a type: one key and one value type, each a type name, not a literal or an
+            // expression.
+            for query in [
+                "CAST(x AS MAP<STRING>)",
+                "CAST(x AS MAP<, INT>)",
+                "CAST(x AS MAP<INT, 1>)",
+                "CAST(x AS MAP<INT, a + b>)",
+                "CAST(x AS MAP<INT, INT, INT>)",
+            ] {
+                assert!(parse_partiql(query).is_err(), "{query}");
+            }
+            for query in [
+                "CAST(x AS MAP<VARCHAR(3), DECIMAL(5, 2)>)",
+                "CAST(x AS MAP<string, any>)",
+                "CAST(x AS MAP<INT, CHARACTER VARYING(3)>)",
+                "CAST(x AS MAP<DATE, TIME(3) WITH TIME ZONE>)",
+                "CAST(x AS MAP<BIGINT, MAP<SYMBOL, DOUBLE PRECISION>>)",
+                // an INTERVAL type, as a key or a value
+                "CAST(x AS MAP<STRING, INTERVAL DAY>)",
+                "CAST(x AS MAP<INTERVAL YEAR TO MONTH, INTERVAL DAY(2) TO SECOND(3)>)",
+                "x IS MAP<STRING, INTERVAL HOUR>",
+            ] {
+                parse!(query);
+            }
+            assert_round_trip(
+                "CAST(x AS MAP<INTERVAL YEAR TO MONTH, INTERVAL DAY(2) TO SECOND(3)>)",
+            );
+            // also inside a nested map that closes with `>>`
+            parse!("CAST(x AS MAP<INT, MAP<INT, INTERVAL DAY TO HOUR>>)");
+            // the value type is the interval type, not a custom type
+            match parse_expr("CAST(x AS MAP<STRING, INTERVAL DAY>)") {
+                ast::Expr::Call(c) => match &c.node.args[1].node {
+                    ast::CallArg::NamedType(t) => assert!(
+                        matches!(&t.ty, ast::Type::MapType(_, v) if matches!(**v, ast::Type::IntervalType(_))),
+                        "{t:?}"
+                    ),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+            // A time precision is 0 to 9.
+            for query in ["x IS TIME(10)", "x IS TIMESTAMP(12) WITH TIME ZONE"] {
+                assert!(parse_partiql(query).is_err(), "{query}");
+            }
+            parse!("x IS TIME(0)");
+            parse!("x IS TIMESTAMP(9) WITHOUT TIME ZONE");
+            // Two words that are not a type in a named argument are an unexpected token, as
+            // before, not a type error.
+            let err = format!("{:?}", parse_partiql("foo(x: a b)"));
+            assert!(err.contains("UnexpectedToken"), "{err}");
+            assert!(!err.contains("unknown type"), "{err}");
+        }
+
+        // `IS NOT <type>` is one node, `IsType` with `not` set, so it pretty-prints and
+        // parses back inside other predicates.
+        #[test]
+        fn is_not_type_round_trip() {
+            use partiql_common::pretty::ToPretty;
+            for query in [
+                "x IS NOT DATE IS NULL",
+                "NOT x IS NOT MAP<STRING, INT>",
+                "x IS DATE IS NOT NULL",
+            ] {
+                let printed = parse!(query).to_pretty_string(80).unwrap();
+                assert_eq!(shape(&printed), shape(query), "{query} -> {printed}");
+            }
+        }
+
+        // Known limits: `IS <type>` makes `IsType` only for DATE, TIME, TIMESTAMP and MAP; other
+        // types keep the `IS <expr>` tree, and two words after `IS` are a type and an alias.
+        #[test]
+        fn is_type_partial() {
+            for query in ["x IS INT", "x IS STRING", "x IS DECIMAL(5, 2)"] {
+                match parse_expr(query) {
+                    ast::Expr::BinOp(b) => assert_eq!(b.node.kind, ast::BinOpKind::Is, "{query}"),
+                    other => panic!("{query}: {other:?}"),
+                }
+            }
+            let stmt = format!("{:?}", parse!("SELECT x IS DOUBLE PRECISION FROM t"));
+            assert!(stmt.contains(r#"value: "PRECISION""#), "{stmt}");
+        }
+
+        // A bare `MAP` after `IS` (no key and value types) keeps the tree it had before MAP was
+        // reserved: `IS <expr>` with the name MAP, as for `x IS INT`; `IS NOT MAP` is its NOT.
+        #[test]
+        fn is_bare_map() {
+            let is_map = |e: &ast::Expr| match e {
+                ast::Expr::BinOp(b) => {
+                    b.node.kind == ast::BinOpKind::Is
+                        && matches!(&*b.node.rhs, ast::Expr::VarRef(v)
+                            if v.node.name.value.eq_ignore_ascii_case("MAP")
+                                && v.node.name.case == ast::CaseSensitivity::CaseInsensitive)
+                }
+                _ => false,
+            };
+            for query in ["x IS MAP", "NULL IS MAP", "MISSING IS MAP", "t.m IS map"] {
+                let e = parse_expr(query);
+                assert!(is_map(&e), "{query}: {e:?}");
+                assert_round_trip(query);
+            }
+            match parse_expr("x IS NOT MAP") {
+                ast::Expr::UniOp(u) => {
+                    assert_eq!(u.node.kind, ast::UniOpKind::Not);
+                    assert!(is_map(&u.node.expr), "{u:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_round_trip("x IS NOT MAP");
+            parse!("SELECT my_map IS MAP AND x IS NOT MAP FROM t");
+            // with key and value types it is still a type test
+            assert!(matches!(
+                parse_expr("x IS MAP<INT, INT>"),
+                ast::Expr::IsType(_)
+            ));
+        }
+
+        // Known limits, pinned so that they keep failing closed:
+        // - an unparenthesized `IS` as CAST's first argument is an error for every `IS` form
+        //   (`CAST(x IS NULL AS BOOL)` too, as before this change); parenthesized, it parses;
+        // - when `>>` closes the last open `MAP<`, the special-form preprocessor counts only one
+        //   `>`, so a `>>>` that also closes an outer `<<` is an error.
+        #[test]
+        fn cast_known_limits() {
+            for query in [
+                "CAST(x IS DATE AS BOOL)",
+                "CAST(x IS MAP<INT, INT> AS BOOL)",
+                "CAST(x IS NULL AS BOOL)",
+                "CAST(<<x IS MAP<INT,INT>>> AS BAG)",
+                "CAST(x AS MAP<INT,INT>>1)",
+            ] {
+                assert!(parse_partiql(query).is_err(), "{query}");
+            }
+            for query in [
+                "CAST((x IS DATE) AS BOOL)",
+                "CAST((x IS MAP<INT, INT>) AS BOOL)",
+                "CAST(<<(x IS MAP<INT, INT>)>> AS BAG)",
+            ] {
+                assert_round_trip(query);
+            }
+        }
+
+        // MAP is reserved: `map` needs quotes wherever it names something.
+        // These parsed before.
+        #[test]
+        fn map_as_name_needs_quotes() {
+            for (bare, quoted) in [
+                ("SELECT map FROM t", r#"SELECT "map" FROM t"#),
+                ("SELECT t.map FROM t", r#"SELECT t."map" FROM t"#),
+                ("SELECT map(1) FROM t", r#"SELECT "map"(1) FROM t"#),
+                ("SELECT * FROM map", r#"SELECT * FROM "map""#),
+                ("SELECT x AS map FROM t", r#"SELECT x AS "map" FROM t"#),
+                // also as the name of a function argument
+                (
+                    "SELECT f(map: t.m) FROM t",
+                    r#"SELECT f("map": t.m) FROM t"#,
+                ),
+            ] {
+                assert!(parse_partiql(bare).is_err(), "{bare}");
+                parse!(quoted);
+            }
+            // The map builtins name their map parameter `container`, which needs no quotes.
+            parse!("SELECT map_keys(container: t.m), map_get(container: t.m, key: 'k') FROM t");
+        }
+
+        // `&` is an operator at the level of `||`
+        #[test]
+        fn bitwise_and() {
+            let bin = |q: &str| match parse_expr(q) {
+                ast::Expr::BinOp(b) => b.node,
+                other => panic!("{q}: {other:?}"),
+            };
+            let b = bin("t1 & t1");
+            assert_eq!(b.kind, ast::BinOpKind::Ampersand);
+            // left-associative with `||`, binds looser than `+` and tighter than `=`
+            let b = bin("a || b & c");
+            assert_eq!(b.kind, ast::BinOpKind::Ampersand);
+            assert!(
+                matches!(*b.lhs, ast::Expr::BinOp(ref l) if l.node.kind == ast::BinOpKind::Concat)
+            );
+            let b = bin("a + 1 & 3");
+            assert_eq!(b.kind, ast::BinOpKind::Ampersand);
+            let b = bin("a & 3 = 1");
+            assert_eq!(b.kind, ast::BinOpKind::Eq);
+            parse!("SELECT b & b FROM T");
+            parse!("SELECT b & 3 FROM T");
+        }
+    }
+
+    mod char_string_types {
+        use super::*;
+        use ast::Type::{CharacterType, CharacterVaryingType};
+
+        /// The type of `CAST(... AS <type>)`, the named type argument `AS`.
+        fn cast_type(q: &str) -> ast::Type {
+            match parse_expr(q) {
+                ast::Expr::Call(c) => match &c.node.args[1].node {
+                    ast::CallArg::NamedType(t) => t.ty.clone(),
+                    other => panic!("{q}: not a type: {other:?}"),
+                },
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        // Every spelling of a character string type, with or without a length, is one `Type`
+        // with the length, in every position the parser builds a type.
+        #[test]
+        fn one_shape_for_every_spelling() {
+            for (ty, expected) in [
+                ("VARCHAR", CharacterVaryingType(None)),
+                ("varchar(3)", CharacterVaryingType(Some(3))),
+                ("CHAR VARYING", CharacterVaryingType(None)),
+                ("CHAR VARYING(3)", CharacterVaryingType(Some(3))),
+                ("CHARACTER VARYING", CharacterVaryingType(None)),
+                ("character varying(3)", CharacterVaryingType(Some(3))),
+                ("CHAR", CharacterType(None)),
+                ("CHAR(2)", CharacterType(Some(2))),
+                ("CHARACTER", CharacterType(None)),
+                ("Character(2)", CharacterType(Some(2))),
+                (
+                    "VARCHAR(2147483647)",
+                    CharacterVaryingType(Some(2147483647)),
+                ),
+            ] {
+                // a CAST target
+                assert_eq!(
+                    cast_type(&format!("CAST(x AS {ty})")),
+                    expected,
+                    "CAST {ty}"
+                );
+                // a MAP key and value type
+                assert_eq!(
+                    cast_type(&format!("CAST(x AS MAP<{ty}, {ty}>)")),
+                    ast::Type::MapType(Box::new(expected.clone()), Box::new(expected.clone())),
+                    "MAP {ty}"
+                );
+            }
+        }
+
+        // A length is one integer from 1 to 2147483647, in every position.
+        #[test]
+        fn length_errors() {
+            for ty in [
+                "VARCHAR(0)",
+                "VARCHAR(2147483648)",
+                "VARCHAR(3, 4)",
+                "VARCHAR(a)",
+                "VARCHAR(1.5)",
+                "CHAR(0)",
+                "CHARACTER VARYING(0)",
+                "CHAR VARYING(2147483648)",
+            ] {
+                for q in [
+                    format!("CAST(x AS {ty})"),
+                    format!("CAST(x AS MAP<STRING, {ty}>)"),
+                ] {
+                    let errors = format!("{:?}", parse_partiql(&q).unwrap_err().errors);
+                    // in a MAP type, a parameter that is a name is a syntax error first
+                    if ty == "VARCHAR(a)" && q.contains("MAP") {
+                        continue;
+                    }
+                    assert!(
+                        errors.contains(
+                            "a character string length must be an integer from 1 to 2147483647"
+                        ),
+                        "{q}: {errors}"
+                    );
+                }
+            }
+        }
+
+        // The printer writes the one shape back as `CHAR [(n)]` or `CHARACTER VARYING [(n)]`,
+        // which parses to the same tree.
+        #[test]
+        fn round_trip() {
+            use partiql_common::pretty::ToPretty;
+            for (q, printed) in [
+                (
+                    "CAST(x AS CHARACTER VARYING(3))",
+                    r#"CAST(x, "AS":CHARACTER VARYING(3))"#,
+                ),
+                ("CAST(x AS char)", r#"CAST(x, "AS":CHAR)"#),
+                (
+                    "CAST(x AS MAP<CHAR VARYING, CHARACTER(2)>)",
+                    r#"CAST(x, "AS":MAP<CHARACTER VARYING, CHAR(2)>)"#,
+                ),
+            ] {
+                assert_eq!(parse!(q).to_pretty_string(80).unwrap(), printed, "{q}");
+                assert_round_trip(q);
+            }
+        }
+
+        // The CAST special form keeps the spelling of `AS` and of the name CAST, so `as` in
+        // any case and a quoted `"CAST"` make the same type, and the same length errors.
+        #[test]
+        fn any_spelling_of_cast_and_as() {
+            for q in [
+                "cast(x as varchar(3))",
+                "Cast(x As VarChar(3))",
+                r#""CAST"(x AS VARCHAR(3))"#,
+                r#"cast(x, "as": varchar(3))"#,
+                // a parenthesized target too
+                "CAST(x AS (VARCHAR(3)))",
+            ] {
+                assert_eq!(cast_type(q), CharacterVaryingType(Some(3)), "{q}");
+            }
+            for q in [
+                "cast(x as varchar(0))",
+                "cast(x as varchar(a))",
+                r#""CAST"(x AS VARCHAR(0))"#,
+            ] {
+                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
+                assert!(
+                    errors.contains(
+                        "a character string length must be an integer from 1 to 2147483647"
+                    ),
+                    "{q}: {errors}"
+                );
+            }
+        }
+
+        // The printed type parses back to the same tree in every position a named type
+        // argument may take, not only as a CAST target.
+        #[test]
+        fn round_trip_outside_cast() {
+            for q in [
+                r#"f(x, "to": CHAR VARYING(3))"#,
+                r#"f(x, "to": CHARACTER VARYING)"#,
+                "cast(x as CHAR VARYING(3))",
+                "SELECT CAST(x AS MAP<VARCHAR, CHAR VARYING(3)>) FROM t",
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        // After IS, a character string type has the same shape: an `IsType`, as for the other
+        // types IS tests (`x IS VARCHAR(3)` was `IS <expr>` with a call `varchar(3)`).
+        #[test]
+        fn is_char_string_type() {
+            for (q, not, ty) in [
+                ("x IS VARCHAR", false, CharacterVaryingType(None)),
+                ("x IS varchar(3)", false, CharacterVaryingType(Some(3))),
+                ("x IS NOT CHAR(2)", true, CharacterType(Some(2))),
+                ("x IS CHARACTER", false, CharacterType(None)),
+                (
+                    "x IS MAP<VARCHAR(3), CHAR>",
+                    false,
+                    ast::Type::MapType(
+                        Box::new(CharacterVaryingType(Some(3))),
+                        Box::new(CharacterType(None)),
+                    ),
+                ),
+            ] {
+                match parse_expr(q) {
+                    ast::Expr::IsType(i) => {
+                        assert_eq!(i.node.ty, ty, "{q}");
+                        assert_eq!(i.node.not, not, "{q}");
+                    }
+                    other => panic!("{q}: {other:?}"),
+                }
+                assert_round_trip(q);
+            }
+            let errors = format!("{:?}", parse_partiql("x IS VARCHAR(0)").unwrap_err().errors);
+            assert!(
+                errors
+                    .contains("a character string length must be an integer from 1 to 2147483647"),
+                "{errors}"
+            );
+            // a quoted name is still `IS <expr>`
+            assert!(matches!(
+                parse_expr(r#"x IS "VARCHAR""#),
+                ast::Expr::BinOp(_)
+            ));
+        }
+
+        // The other cast forms (CAN_CAST, CAN_LOSSLESS_CAST, TRY_CAST) take the target the same
+        // way as CAST.
+        #[test]
+        fn other_cast_forms() {
+            for q in [
+                "CAN_CAST(x AS VARCHAR(3))",
+                "can_lossless_cast(x as varchar(3))",
+                "TRY_CAST(x AS CHAR VARYING(3))",
+            ] {
+                assert_eq!(cast_type(q), CharacterVaryingType(Some(3)), "{q}");
+            }
+            for q in ["CAN_CAST(x AS VARCHAR(0))", "TRY_CAST(x AS CHAR(0))"] {
+                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
+                assert!(
+                    errors.contains(
+                        "a character string length must be an integer from 1 to 2147483647"
+                    ),
+                    "{q}: {errors}"
+                );
+            }
+        }
+
+        // A negative length is the same length error in every position.
+        #[test]
+        fn negative_length() {
+            for q in [
+                "CAST(x AS VARCHAR(-1))",
+                "CAST(x AS MAP<STRING, VARCHAR(-1)>)",
+                "CAST(x AS CHAR VARYING(-1))",
+                "CAST(x AS MAP<CHARACTER VARYING(-3), INT>)",
+            ] {
+                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
+                assert!(
+                    errors.contains(
+                        "a character string length must be an integer from 1 to 2147483647"
+                    ),
+                    "{q}: {errors}"
+                );
+            }
+        }
+
+        // A length error is located at the type, not at the whole call or expression, in every
+        // position.
+        #[test]
+        fn length_error_location() {
+            for (q, at) in [
+                ("CAST(some_long_operand AS VARCHAR(0))", "VARCHAR(0)"),
+                ("some_long_operand IS NOT VARCHAR(0)", "VARCHAR(0)"),
+                (r#"f(some_long_operand, "to": VARCHAR(0))"#, "VARCHAR(0)"),
+                (
+                    "CAST(some_long_operand AS MAP<STRING, VARCHAR(0)>)",
+                    "VARCHAR(0)",
+                ),
+                (
+                    "CAST(some_long_operand AS CHAR VARYING(0))",
+                    "CHAR VARYING(0)",
+                ),
+            ] {
+                let err = parse_partiql(q).unwrap_err();
+                let loc = match err.errors.as_slice() {
+                    [ParseError::SyntaxError(e)] => e.location.clone(),
+                    other => panic!("{q}: {other:?}"),
+                };
+                let (start, end) = (loc.start.0 .0 as usize, loc.end.0 .0 as usize);
+                assert_eq!(&q[start..end], at, "{q}: {loc:?}");
+            }
+        }
+
+        #[test]
+        fn named_argument_of_any_call() {
+            let named_type = |q: &str| match parse_expr(q) {
+                ast::Expr::Call(c) => match &c.node.args[1].node {
+                    ast::CallArg::NamedType(t) => t.ty.clone(),
+                    other => panic!("{q}: not a type: {other:?}"),
+                },
+                other => panic!("{q}: {other:?}"),
+            };
+            for (q, ty) in [
+                (r#"f(x, "to": VARCHAR(3))"#, CharacterVaryingType(Some(3))),
+                (r#"f(x, "to": char(2))"#, CharacterType(Some(2))),
+                (r#"f(x, "to": varchar)"#, CharacterVaryingType(None)),
+                ("f(x, to: CHARACTER)", CharacterType(None)),
+                (
+                    r#"f(x, "to": CHAR VARYING(3))"#,
+                    CharacterVaryingType(Some(3)),
+                ),
+            ] {
+                assert_eq!(named_type(q), ty, "{q}");
+                assert_round_trip(q);
+            }
+            let errors = format!(
+                "{:?}",
+                parse_partiql(r#"f(x, "to": VARCHAR(0))"#)
+                    .unwrap_err()
+                    .errors
+            );
+            assert!(
+                errors
+                    .contains("a character string length must be an integer from 1 to 2147483647"),
+                "{errors}"
+            );
+            // a quoted name stays an expression
+            match parse_expr(r#"f(x, "to": "VARCHAR")"#) {
+                ast::Expr::Call(c) => {
+                    assert!(matches!(&c.node.args[1].node, ast::CallArg::Named(_)))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // The operands of the special forms that the preprocessor writes as named arguments
+        // (`COUNT(DISTINCT x)` is `COUNT("DISTINCT": x)`, `TRIM(BOTH FROM x)`,
+        // `SUBSTRING(s FROM x)`, ...) are values, not types: a variable named `char` or
+        // `varchar` there stays an expression.
+        #[test]
+        fn special_form_operands_stay_expressions() {
+            for q in [
+                "SELECT COUNT(DISTINCT char) FROM t",
+                "SELECT SUM(ALL varchar) FROM t",
+                "TRIM(BOTH FROM varchar)",
+                "TRIM(LEADING char FROM s)",
+                "POSITION('a' IN char)",
+                "SUBSTRING(s FROM char(2))",
+                "SUBSTRING(s FROM 1 FOR varchar)",
+                "OVERLAY(s PLACING varchar FROM 1 FOR 2)",
+                "EXTRACT(YEAR FROM varchar)",
+                // the preprocessor also rewrites names that contain a special form's name
+                "checksum_agg(DISTINCT varchar)",
+                "rtrim(BOTH FROM char)",
+                "substring_index(s FROM varchar)",
+                // and argument names its specifiers match without anchors
+                "trim(leadingx varchar from s)",
+                "overlay(s placing_ varchar from 1)",
+            ] {
+                let tree = format!("{:?}", parse!(q));
+                assert!(!tree.contains("NamedType"), "{q}: {tree}");
+            }
+            // a named argument the user writes in such a call is converted as in any call
+            for q in [r#"trim(x, "to": varchar)"#, r#"count(x, "to": char(2))"#] {
+                let tree = format!("{:?}", parse!(q));
+                assert!(tree.contains("NamedType"), "{q}: {tree}");
+            }
+            // a cast form's target is still a type
+            assert_eq!(
+                cast_type("CAST(char AS VARCHAR(3))"),
+                CharacterVaryingType(Some(3))
+            );
+            assert_eq!(
+                cast_type("try_cast(x as varchar(3))"),
+                CharacterVaryingType(Some(3))
+            );
+        }
+
+        // A negative parameter: a quoted name is a user-defined name, so its message is the
+        // generic one, as for any other type name; a non-character two-word pair reports the `-`.
+        #[test]
+        fn negative_parameter_messages() {
+            for (q, msg) in [
+                (
+                    r#"CAST(x AS MAP<"VARCHAR"(-1), INT>)"#,
+                    "a parameter of the type `VARCHAR` must not be negative",
+                ),
+                (
+                    "CAST(x AS MAP<DECIMAL(-1), INT>)",
+                    "a parameter of the type `DECIMAL` must not be negative",
+                ),
+            ] {
+                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
+                assert!(errors.contains(msg), "{q}: {errors}");
+            }
+            let q = "CAST(x AS DOUBLE PRECISION(-1))";
+            let err = parse_partiql(q).unwrap_err();
+            match err.errors.as_slice() {
+                [ParseError::UnexpectedToken(t)] => {
+                    let (start, end) =
+                        (t.location.start.0 .0 as usize, t.location.end.0 .0 as usize);
+                    assert_eq!(&q[start..end], "-", "{t:?}");
+                }
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        // A quoted name is a user-defined name, not a character string type; other calls and
+        // names are not types either.
+        #[test]
+        fn other_names_are_unchanged() {
+            match parse_expr(r#"CAST(x AS "VARCHAR")"#) {
+                ast::Expr::Call(c) => assert!(
+                    matches!(&c.node.args[1].node, ast::CallArg::Named(_)),
+                    "{c:?}"
+                ),
+                other => panic!("{other:?}"),
+            }
+            // as a positional argument or outside a call, the names are not types
+            for q in [
+                "varchar(3)",
+                "SELECT varchar, char(1) FROM t",
+                "f(x, varchar(3))",
+            ] {
+                let tree = format!("{:?}", parse!(q));
+                assert!(!tree.contains("CharacterVaryingType"), "{q}: {tree}");
+                assert!(!tree.contains("CharacterType"), "{q}: {tree}");
+            }
+            assert_eq!(
+                cast_type("CAST(x AS MAP<\"VARCHAR\", INT>)"),
+                ast::Type::MapType(
+                    Box::new(ast::Type::CustomType(ast::CustomType {
+                        parts: vec![ast::CustomTypePart::Name(ast::SymbolPrimitive {
+                            value: "VARCHAR".to_string(),
+                            case: ast::CaseSensitivity::CaseSensitive,
+                        })],
+                    })),
+                    Box::new(ast::Type::CustomType(ast::CustomType {
+                        parts: vec![ast::CustomTypePart::Name(ast::SymbolPrimitive {
+                            value: "INT".to_string(),
+                            case: ast::CaseSensitivity::CaseInsensitive,
+                        })],
+                    })),
+                )
+            );
         }
     }
 

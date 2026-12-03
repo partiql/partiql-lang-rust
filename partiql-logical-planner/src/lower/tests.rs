@@ -28,6 +28,37 @@ fn test_plan_non_existent_fns() {
     );
 }
 
+// A call with a type argument (e.g. a CAST to a character string type, whose target is a
+// named type argument) is not implemented yet: lowering reports that, naming the call, after
+// lowering the other arguments (so errors inside the operand are reported too), and goes on to
+// report later errors.
+#[test]
+fn type_argument_call_is_not_yet_implemented() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse("SELECT CAST(nosuchfn(a) AS VARCHAR(3)), CAST(b AS DATE), otherfn(c) FROM t")
+        .expect("Expect successful parse");
+    let planner = LogicalPlanner::new(&catalog);
+    let errs = planner.lower(&parsed).expect_err("Expect errs").errors;
+    assert_eq!(errs.len(), 4, "{errs:?}");
+    assert_matches!(
+        errs.first(),
+        Some(AstTransformError::UnsupportedFunction(fnc)) if fnc == "nosuchfn"
+    );
+    assert_matches!(
+        errs.get(1),
+        Some(AstTransformError::NotYetImplemented(msg)) if msg == "`cast` with a type argument"
+    );
+    assert_matches!(
+        errs.get(2),
+        Some(AstTransformError::NotYetImplemented(msg)) if msg == "`cast` with a type argument"
+    );
+    assert_matches!(
+        errs.get(3),
+        Some(AstTransformError::UnsupportedFunction(fnc)) if fnc == "otherfn"
+    );
+}
+
 #[test]
 fn test_plan_bad_num_arguments() {
     let catalog = PartiqlCatalog::default().to_shared_catalog();

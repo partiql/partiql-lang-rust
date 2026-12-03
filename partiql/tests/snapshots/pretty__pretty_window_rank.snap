@@ -1,0 +1,32 @@
+---
+source: partiql/tests/pretty.rs
+expression: doc
+---
+========================================================================================================================================================================================================
+SELECT RANK() OVER (PARTITION BY t.k ORDER BY t.d DESC) AS r FROM t
+========================================================================================================================================================================================================
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+SELECT RANK() OVER (PARTITION BY t.k ORDER BY t.d DESC) AS r FROM t
+
+------------------------------------------------------------------------------------------------------------------------
+SELECT RANK() OVER (PARTITION BY t.k ORDER BY t.d DESC) AS r FROM t
+
+--------------------------------------------------------------------------------
+SELECT RANK() OVER (PARTITION BY t.k ORDER BY t.d DESC) AS r FROM t
+
+----------------------------------------
+SELECT RANK() OVER (PARTITION BY t.k ORDER BY t.d DESC) AS r
+FROM t
+
+------------------------------
+SELECT RANK() OVER (PARTITION BY t.k ORDER BY t.d DESC) AS r
+FROM t
+
+--------------------
+SELECT RANK() OVER (PARTITION BY t.k ORDER BY t.d DESC) AS r
+FROM t
+
+----------
+SELECT RANK() OVER (PARTITION BY t.k ORDER BY t.d DESC) AS r
+FROM t
