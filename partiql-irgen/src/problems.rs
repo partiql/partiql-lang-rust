@@ -15,8 +15,10 @@ use std::fmt::{Display, Formatter};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProblemCode {
-    /// A variable reference resolves to no local binding, table or field (a warning: the
-    /// reference is typed as an absent value).
+    /// A variable reference resolves to no local binding, table or field, or to several (it is
+    /// ambiguous); also a symbol step whose row has no field of that name. A warning, as in the
+    /// reference typing results: an unresolved variable is typed as an absent value
+    /// (`Undefined`), a symbol step without a field as `DYNAMIC`.
     VarRefNotFound,
     /// A path key step (`x['k']`, `x."k"`) can never produce a value.
     PathKeyNeverSucceeds,
@@ -106,6 +108,7 @@ pub struct Problem {
 }
 
 impl Problem {
+    /// A problem of `code`, described by `message`.
     pub fn new(code: ProblemCode, message: impl Into<String>) -> Self {
         Problem {
             code,
@@ -113,10 +116,12 @@ impl Problem {
         }
     }
 
+    /// What kind of problem it is.
     pub fn code(&self) -> ProblemCode {
         self.code
     }
 
+    /// How serious it is: fixed by its code.
     pub fn severity(&self) -> Severity {
         self.code.severity()
     }
@@ -142,6 +147,7 @@ impl Display for Problem {
 /// Planning was stopped by the listener, at `problem`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aborted {
+    /// The problem the listener stopped at.
     pub problem: Problem,
 }
 
@@ -154,6 +160,10 @@ impl Display for Aborted {
 impl std::error::Error for Aborted {}
 
 /// Receives the problems of a planning run (see the module documentation for their order).
+///
+/// The problems are reported once the statement is planned, so returning `Err` decides the
+/// outcome but does not stop the work: it is not a way to bound planning time or memory (see
+/// [`crate::MAX_NESTING`], [`crate::MAX_PROBLEMS`] and [`crate::MAX_STAR_NODES`] for those).
 pub trait ProblemListener {
     /// Takes one problem; returning `Err` makes planning fail with that error, and the
     /// listener receives no further problems.

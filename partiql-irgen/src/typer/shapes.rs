@@ -82,11 +82,13 @@ pub(crate) fn normalize(shape: &PartiqlShape) -> PartiqlShape {
     builder().new_static_with_params(ty, *st.params())
 }
 
-/// The distinct shapes of `types`, in first-seen order.
+/// The distinct shapes of `types`, in first-seen order (linear: shapes hash consistently with
+/// their equality, which ignores unspecified-parameter flags).
 fn distinct<'a>(types: impl IntoIterator<Item = &'a PartiqlShape>) -> Vec<&'a PartiqlShape> {
+    let mut seen: std::collections::HashSet<&PartiqlShape> = std::collections::HashSet::new();
     let mut out: Vec<&PartiqlShape> = Vec::new();
     for t in types {
-        if !out.contains(&t) {
+        if seen.insert(t) {
             out.push(t);
         }
     }
@@ -124,6 +126,7 @@ pub(crate) fn collapse_literals(types: &[&PartiqlShape]) -> PartiqlShape {
         _ => {}
     }
     let all = |k: ShapeKind| unique.iter().all(|t| t.kind() == Some(k));
+    // Bags collapse to an ARRAY too: kept to match the reference typing results.
     if all(ShapeKind::Array) || all(ShapeKind::Bag) {
         let elements: Vec<&PartiqlShape> = unique
             .iter()

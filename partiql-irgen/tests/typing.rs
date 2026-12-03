@@ -74,6 +74,14 @@ fn session() -> Session {
         ])),
     );
     let anything = Table::new(Name::of(["anything"]).unwrap(), PartiqlShape::Dynamic);
+    // A scaled NUMERIC column, and an array to index with it.
+    let nums = Table::new(
+        Name::of(["nums"]).unwrap(),
+        bag(row(&[
+            ("i", PartiqlShape::of(Static::NumericP(10, 2))),
+            ("arr", array(int())),
+        ])),
+    );
     // A schema as a logical-planner catalog builds it: node ids, an unbounded INT, a union.
     let mut ids = partiql_types::PartiqlShapeBuilder::default();
     let (i1, i2, s1) = (
@@ -94,7 +102,7 @@ fn session() -> Session {
     );
     Session::builder()
         .catalog("default")
-        .catalogs([Arc::new(Tables(vec![t, dup, anything, legacy])) as Arc<dyn TypedCatalog>])
+        .catalogs([Arc::new(Tables(vec![t, dup, anything, legacy, nums])) as Arc<dyn TypedCatalog>])
         .build()
         .unwrap()
 }
@@ -279,7 +287,7 @@ fn key_steps() {
 
 #[test]
 fn symbol_steps_match_ignoring_case() {
-    // One matching name: a key step with that exact name.
+    // Two names with different types: a DYNAMIC symbol step.
     let (p, _) = plan("SELECT VALUE d.X FROM dup AS d");
     let (proj, _) = projection(&p);
     assert!(
@@ -293,6 +301,7 @@ fn symbol_steps_match_ignoring_case() {
     let (proj, _) = projection(&p);
     assert!(matches!(proj.op(), RexOp::PathSymbol { .. }));
     assert_eq!(proj.ty(), &int());
+    // One matching name: a key step with that exact name.
     let (p, _) = plan("SELECT VALUE x.A FROM t AS x");
     let (proj, _) = projection(&p);
     assert!(matches!(proj.op(), RexOp::PathKey { .. }));
@@ -439,8 +448,17 @@ fn a_text_must_hold_one_statement() {
     let out = Planner::default()
         .plan(&session(), &parsed, &mut problems)
         .unwrap();
-    assert_eq!(problems.problems[0].code(), ProblemCode::InternalError);
+    assert_eq!(problems.problems[0].code(), ProblemCode::NotImplemented);
     assert!(matches!(root(&out.plan).op(), RexOp::Error { .. }));
+    // An empty text too: user input, not an internal error.
+    let empty = partiql_parser::Parser::default()
+        .parse_statements("")
+        .unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &empty, &mut problems)
+        .unwrap();
+    assert_eq!(problems.problems[0].code(), ProblemCode::NotImplemented);
 }
 
 #[test]
@@ -652,8 +670,60 @@ fn a_listener_can_abort_on_a_text_without_one_statement() {
     let aborted = planner
         .plan(&session(), &parsed, &mut AbortOnError::default())
         .unwrap_err();
-    assert_eq!(aborted.problem.code(), ProblemCode::InternalError);
+    assert_eq!(aborted.problem.code(), ProblemCode::NotImplemented);
     assert!(aborted
         .to_string()
-        .starts_with("planning aborted: ERROR INTERNAL_ERROR"));
+        .starts_with("planning aborted: ERROR NOT_IMPLEMENTED"));
+}
+
+#[test]
+fn sibling_star_items_share_one_copy_budget() {
+    // Each element expands a 30-field struct with `.*`: about 1,800 copied nodes, well under
+    // `MAX_STAR_NODES` on its own. 80 of them side by side pass it together.
+    let fields: Vec<String> = (0..30).map(|i| format!("'a{i}': 1")).collect();
+    let element = format!(
+        "(SELECT VALUE w FROM (SELECT {{{}}}.* FROM [1] AS v) AS w)",
+        fields.join(", ")
+    );
+    let one = format!("[{element}]");
+    let (_, problems) = plan(&one);
+    assert!(problems.is_empty(), "{problems:?}");
+    let many = format!("[{}]", vec![element; 80].join(", "));
+    let (_, problems) = plan(&many);
+    assert_eq!(problems, [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn many_distinct_rows_collapse_to_one_struct() {
+    let rows: Vec<String> = (0..2000).map(|i| format!("{{'a{i}': 1}}")).collect();
+    let sql = format!("[{}]", rows.join(", "));
+    assert_eq!(
+        ty(&sql),
+        array(PartiqlShape::of(Static::Struct(StructType::new_any())))
+    );
+}
+
+#[test]
+fn integer_literals_past_bigint_are_decimals() {
+    assert_eq!(ty("9223372036854775807"), PartiqlShape::of(Static::Int64));
+    assert_eq!(
+        ty("9223372036854775808"),
+        PartiqlShape::of(Static::DecimalP(19, 0))
+    );
+}
+
+#[test]
+fn in_an_expression_a_table_comes_before_a_field_of_a_binding() {
+    // As in the reference typing: a name resolves to a local binding, then a table, then a
+    // field of a binding. So the table `anything` wins over the field `x.anything`.
+    let (p, problems) = plan("SELECT VALUE anything FROM [{'anything': 1}] AS x");
+    assert!(problems.is_empty());
+    let (proj, _) = projection(&p);
+    assert!(matches!(proj.op(), RexOp::Table { .. }), "{}", p.dump());
+}
+
+#[test]
+fn an_index_may_be_any_numeric() {
+    // As in the reference typing, any NUMERIC index is accepted, scaled or not.
+    assert_eq!(ty("SELECT VALUE n.arr[n.i] FROM nums AS n"), bag(int()));
 }

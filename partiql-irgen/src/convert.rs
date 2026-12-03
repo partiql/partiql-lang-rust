@@ -44,7 +44,11 @@ impl<'p> Converter<'p> {
                 self.too_deep = true;
                 self.problems.push(Problem::new(
                     ProblemCode::NestingTooDeep,
-                    format!("the query nests deeper than {} levels", crate::MAX_NESTING),
+                    format!(
+                        "the query is nested too deeply to plan (limit: {} plan levels; a query \
+                         block takes 4)",
+                        crate::MAX_NESTING
+                    ),
                 ));
             }
             Rex::Error
@@ -188,7 +192,7 @@ impl<'p> Converter<'p> {
                 continue;
             }
             let ast::ProjectItem::ProjectExpr(pe) = &item.node else {
-                unreachable!("an item that is not `x.*` is an expression")
+                return self.not_implemented("this select item");
             };
             let name = match &pe.as_alias {
                 Some(a) => a.value.clone(),
@@ -460,6 +464,9 @@ fn var(v: &ast::VarRef) -> Rex {
     Rex::Var(Identifier::new(vec![], part(&v.name)), scope_of(v))
 }
 
+/// Whether a call is `TUPLEUNION`: by name, before any catalog lookup, so it cannot be
+/// overridden; a regular name matches ignoring case, a delimited one only as `"TUPLEUNION"`, as
+/// in the reference typing results.
 fn is_tuple_union(name: &ast::SymbolPrimitive) -> bool {
     part(name).matches("TUPLEUNION")
 }
@@ -487,7 +494,9 @@ fn int(n: i64) -> Rex {
 }
 
 /// An exact numeric literal: `DECIMAL(p, s)` with `p` the number of digits of its unscaled value
-/// (at least 1) and `s` its scale, as written.
+/// (at least 1) and `s` its scale, as written. So `0.01` is `DECIMAL(1, 2)`, with the scale above
+/// the precision, which SQL's exact numeric types do not allow: kept deliberately to match the
+/// reference typing results.
 fn decimal(d: Decimal) -> Rex {
     let digits = d.mantissa().unsigned_abs().to_string().len();
     let ty = LitType::Decimal {

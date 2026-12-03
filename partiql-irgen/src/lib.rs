@@ -78,10 +78,10 @@ pub const MAX_NESTING: usize = partiql_ir::MAX_DEPTH / 2;
 /// reported once more, not three times, with one [`ProblemCode::LimitExceeded`].
 pub const MAX_PROBLEMS: usize = 10_000;
 
-/// How many plan nodes the fields of row-typed star operands may take: each field of the row
-/// reads the operand, which is copied per field, so nested star items multiply the plan's size.
-/// A star item past this is reported as [`ProblemCode::LimitExceeded`] and planned as an error
-/// node.
+/// How many plan nodes the fields of row-typed star operands may take in one statement: each
+/// field of the row reads the operand, which is copied per field, so nested star items multiply
+/// the plan's size, and star items side by side add up. The star item that would pass this is
+/// reported as [`ProblemCode::LimitExceeded`] and planned as an error node.
 pub const MAX_STAR_NODES: usize = 100_000;
 
 /// Options of the [`Planner`]. None yet.
@@ -100,18 +100,20 @@ pub struct PlanOutput {
 /// The typed planner.
 #[derive(Debug, Clone, Default)]
 pub struct Planner {
+    // Not read yet: options come with the later parts of the planner.
     #[allow(dead_code)]
     options: PlannerOptions,
 }
 
 impl Planner {
+    /// A planner with `options`.
     pub fn new(options: PlannerOptions) -> Self {
         Planner { options }
     }
 
     /// Plans the single statement of `parsed` in `session`, reporting problems to `listener`.
     /// A text without exactly one statement is planned as an error node, with a
-    /// [`ProblemCode::InternalError`].
+    /// [`ProblemCode::NotImplemented`].
     ///
     /// Returns `Err` only when the listener aborts.
     pub fn plan(
@@ -124,8 +126,11 @@ impl Planner {
             [stmt] => self.plan_statement(session, &stmt.node, listener),
             other => {
                 listener.report(Problem::new(
-                    ProblemCode::InternalError,
-                    format!("expected one statement, found {}", other.len()),
+                    ProblemCode::NotImplemented,
+                    format!(
+                        "not implemented yet: planning a text of {} statements (one is planned)",
+                        other.len()
+                    ),
                 ))?;
                 Ok(PlanOutput {
                     plan: Plan::query(partiql_ir::Rex::error()),
@@ -157,7 +162,9 @@ impl Planner {
             {
                 problems.push(Problem::new(
                     ProblemCode::NestingTooDeep,
-                    format!("the typed plan nests deeper than {MAX_NESTING} levels"),
+                    format!(
+                        "the typed plan is nested too deeply (limit: {MAX_NESTING} plan levels)"
+                    ),
                 ));
             }
             plan = Plan::query(partiql_ir::Rex::error());

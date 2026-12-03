@@ -55,6 +55,8 @@ pub(crate) struct Typer<'s> {
     problems: &'s mut Vec<Problem>,
     /// Whether a size limit was reported (it is reported once).
     limited: bool,
+    /// The plan nodes the star items expanded so far have copied, for the whole statement.
+    star_nodes: usize,
 }
 
 impl<'s> Typer<'s> {
@@ -63,6 +65,7 @@ impl<'s> Typer<'s> {
             session,
             problems,
             limited: false,
+            star_nodes: 0,
         }
     }
 
@@ -97,6 +100,7 @@ impl<'s> Typer<'s> {
                 IrRel::scan(ty, t.rex)
             }
             RelOp::Filter(input, predicate) => {
+                // The predicate's type is not checked, as in the reference typing results.
                 let input = self.rel(input, outer);
                 let p = self.rex(predicate, &outer.push(schema(&input)), Strategy::Local);
                 IrRel::filter(input.ty().clone(), input, p.rex)
@@ -134,7 +138,7 @@ impl<'s> Typer<'s> {
                     None => self.error(
                         ProblemCode::VarRefNotFound,
                         format!(
-                            "variable {id} not found (in scope: {})",
+                            "variable {id} not found, or ambiguous (in scope: {})",
                             scopes.local_names().join(", ")
                         ),
                         PartiqlShape::Undefined,
@@ -338,6 +342,8 @@ impl<'s> Typer<'s> {
             .filter(|(n, _)| partiql_catalog::typed::equals_ignore_case(n, symbol))
             .collect();
         if matched.is_empty() {
+            // As in the reference typing results: reported as an unresolved variable, but seen
+            // as DYNAMIC (a key step without a field is seen as `Undefined`).
             return self.error(
                 ProblemCode::VarRefNotFound,
                 format!(
@@ -359,8 +365,9 @@ impl<'s> Typer<'s> {
 
     /// An index step `root[index]`:
     /// - on `DYNAMIC` (or `VARIANT`): `DYNAMIC`;
-    /// - an index that is not an exact integer (`TINYINT` .. `BIGINT`, `NUMERIC`), or a root
-    ///   that is not an `ARRAY`: never succeeds (seen as `DYNAMIC`);
+    /// - an index whose kind is not `TINYINT` .. `BIGINT` or `NUMERIC` (any `NUMERIC`, scaled or
+    ///   not, as in the reference typing results), or a root that is not an `ARRAY`: never
+    ///   succeeds (seen as `DYNAMIC`);
     /// - else the array's element type.
     fn path_index(&mut self, root: Typed, index: Typed) -> Typed {
         if shapes::is_dynamic(&root.ty) {
@@ -457,13 +464,16 @@ impl<'s> Typer<'s> {
                         .saturating_mul(shapes::row_fields(&t.ty).map_or(0, |f| f.len()))
                 })
                 .fold(0, usize::saturating_add);
-            if copies > crate::MAX_STAR_NODES {
+            // The budget is the statement's: star items side by side share it.
+            let total = self.star_nodes.saturating_add(copies);
+            if total > crate::MAX_STAR_NODES {
                 self.limit_exceeded("the fields of star items would make the plan too large");
                 return Typed {
                     rex: IrRex::error(),
                     ty: PartiqlShape::Dynamic,
                 };
             }
+            self.star_nodes = total;
             let mut fields: Vec<(String, PartiqlShape)> = Vec::new();
             let mut entries = Vec::new();
             for (star, t) in typed {
@@ -587,7 +597,8 @@ fn string_literal(rex: &IrRex) -> Option<&str> {
 }
 
 /// A struct constructor: a `ROW` of its fields when every key is a string literal, else a
-/// `STRUCT`.
+/// `STRUCT`. A field whose value is `MISSING` stays in the row (typed `Undefined`), as in the
+/// reference typing results, although such an attribute is absent at run time.
 fn struct_of(fields: Vec<(Typed, Typed)>) -> IrRex {
     let names: Option<Vec<(String, PartiqlShape)>> = fields
         .iter()
