@@ -36,7 +36,7 @@ pub enum ProblemCode {
     /// The query nests deeper than the planner handles ([`crate::MAX_NESTING`]).
     NestingTooDeep,
     /// Planning the query would exceed a size limit ([`crate::MAX_PROBLEMS`],
-    /// [`crate::MAX_STAR_NODES`]).
+    /// [`crate::MAX_PLAN_SIZE`]).
     LimitExceeded,
 }
 
@@ -163,7 +163,7 @@ impl std::error::Error for Aborted {}
 ///
 /// The problems are reported once the statement is planned, so returning `Err` decides the
 /// outcome but does not stop the work: it is not a way to bound planning time or memory (see
-/// [`crate::MAX_NESTING`], [`crate::MAX_PROBLEMS`] and [`crate::MAX_STAR_NODES`] for those).
+/// [`crate::MAX_NESTING`], [`crate::MAX_PROBLEMS`] and [`crate::MAX_PLAN_SIZE`] for those).
 pub trait ProblemListener {
     /// Takes one problem; returning `Err` makes planning fail with that error, and the
     /// listener receives no further problems.

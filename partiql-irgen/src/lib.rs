@@ -78,11 +78,14 @@ pub const MAX_NESTING: usize = partiql_ir::MAX_DEPTH / 2;
 /// reported once more, not three times, with one [`ProblemCode::LimitExceeded`].
 pub const MAX_PROBLEMS: usize = 10_000;
 
-/// How many plan nodes the fields of row-typed star operands may take in one statement: each
-/// field of the row reads the operand, which is copied per field, so nested star items multiply
-/// the plan's size, and star items side by side add up. The star item that would pass this is
-/// reported as [`ProblemCode::LimitExceeded`] and planned as an error node.
-pub const MAX_STAR_NODES: usize = 100_000;
+/// How large the plan of one statement may grow, in units of plan nodes plus the size of the
+/// types they carry (a type counts each shape it is made of: fields, elements and so on), plus
+/// the row fields that name lookups scan. It bounds the work and memory of planning: a star item
+/// copies its operand once per field, `TUPLEUNION` concatenates rows, and each reference to a
+/// binding carries the binding's type, so a short query could otherwise build a very large plan.
+/// Past it, [`ProblemCode::LimitExceeded`] is reported once and the rest of the statement is
+/// planned as error nodes.
+pub const MAX_PLAN_SIZE: usize = 200_000;
 
 /// Options of the [`Planner`]. None yet.
 #[derive(Debug, Clone, Default)]
@@ -152,9 +155,7 @@ impl Planner {
         let root = convert::Converter::new(&mut problems).statement(statement);
         let rex = typer::Typer::new(session, &mut problems).statement(&root);
         let mut plan = Plan::query(rex);
-        let too_deep = matches!(partiql_ir::validate_with_max_depth(&plan, MAX_NESTING), Err(v) if v
-            .iter()
-            .any(|v| matches!(v.kind(), partiql_ir::ViolationKind::TooDeep { .. })));
+        let too_deep = typer::deeper_than(&plan, MAX_NESTING);
         if too_deep {
             if !problems
                 .iter()

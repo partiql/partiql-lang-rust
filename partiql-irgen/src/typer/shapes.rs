@@ -82,6 +82,22 @@ pub(crate) fn normalize(shape: &PartiqlShape) -> PartiqlShape {
     builder().new_static_with_params(ty, *st.params())
 }
 
+/// The size of a shape: the number of shapes it is made of (itself, its fields, elements, keys,
+/// values and union members, at any depth). The unit of [`crate::MAX_PLAN_SIZE`] for types.
+pub(crate) fn size(shape: &PartiqlShape) -> usize {
+    match shape {
+        PartiqlShape::Static(st) => match st.ty() {
+            Static::Struct(s) => 1 + s.fields().map(|f| size(f.ty())).sum::<usize>(),
+            Static::Array(a) => 1 + size(a.element_type()),
+            Static::Bag(b) => 1 + size(b.element_type()),
+            Static::Map(m) => 1 + size(m.key_type()) + size(m.value_type()),
+            _ => 1,
+        },
+        PartiqlShape::AnyOf(any) => 1 + any.types().map(size).sum::<usize>(),
+        _ => 1,
+    }
+}
+
 /// The distinct shapes of `types`, in first-seen order (linear: shapes hash consistently with
 /// their equality, which ignores unspecified-parameter flags).
 fn distinct<'a>(types: impl IntoIterator<Item = &'a PartiqlShape>) -> Vec<&'a PartiqlShape> {

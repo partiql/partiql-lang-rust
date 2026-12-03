@@ -117,6 +117,15 @@ impl Scopes {
         None
     }
 
+    /// The number of row fields of every binding in scope: what a field lookup may scan.
+    pub(crate) fn field_count(&self) -> usize {
+        self.0
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|b| shapes::row_fields(&b.ty).map_or(1, |f| f.len()))
+            .sum()
+    }
+
     /// The names of the bindings of the innermost scope that has any (for messages).
     pub(crate) fn local_names(&self) -> Vec<String> {
         self.0

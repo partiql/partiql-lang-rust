@@ -55,8 +55,8 @@ pub(crate) struct Typer<'s> {
     problems: &'s mut Vec<Problem>,
     /// Whether a size limit was reported (it is reported once).
     limited: bool,
-    /// The plan nodes the star items expanded so far have copied, for the whole statement.
-    star_nodes: usize,
+    /// The size of the plan built so far for the statement ([`crate::MAX_PLAN_SIZE`]).
+    size: usize,
 }
 
 impl<'s> Typer<'s> {
@@ -65,8 +65,26 @@ impl<'s> Typer<'s> {
             session,
             problems,
             limited: false,
-            star_nodes: 0,
+            size: 0,
         }
+    }
+
+    /// Adds `units` to the statement's plan size; past [`crate::MAX_PLAN_SIZE`] reports the limit
+    /// (once) and returns `false`.
+    fn charge(&mut self, units: usize) -> bool {
+        self.size = self.size.saturating_add(units);
+        if self.size > crate::MAX_PLAN_SIZE {
+            self.limit_exceeded(&format!(
+                "the plan would be too large (limit: {} units of plan nodes and type size)",
+                crate::MAX_PLAN_SIZE
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn exhausted(&self) -> bool {
+        self.size > crate::MAX_PLAN_SIZE
     }
 
     fn limit_exceeded(&mut self, message: &str) {
@@ -92,7 +110,16 @@ impl<'s> Typer<'s> {
         }
     }
 
+    /// Types a relation, charging its schema to the plan size twice: once in the plan, once as
+    /// the scope its parent sees.
     fn rel(&mut self, rel: &Rel, outer: &Scopes) -> IrRel {
+        let out = self.rel_at(rel, outer);
+        let schema_size: usize = out.ty().fields().iter().map(|f| shapes::size(f.ty())).sum();
+        self.charge(1 + 2 * schema_size);
+        out
+    }
+
+    fn rel_at(&mut self, rel: &Rel, outer: &Scopes) -> IrRel {
         match &rel.op {
             RelOp::Scan(rex) => {
                 let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
@@ -125,7 +152,21 @@ impl<'s> Typer<'s> {
         }
     }
 
+    /// Types an expression, charging its node and type to the plan size. Once the plan is too
+    /// large, the rest of the statement is planned as error nodes, which costs nothing more.
     fn rex(&mut self, rex: &Rex, scopes: &Scopes, strategy: Strategy) -> Typed {
+        if self.exhausted() {
+            return Typed {
+                rex: IrRex::error(),
+                ty: PartiqlShape::Dynamic,
+            };
+        }
+        let t = self.rex_at(rex, scopes, strategy);
+        self.charge(1 + shapes::size(t.rex.ty()));
+        t
+    }
+
+    fn rex_at(&mut self, rex: &Rex, scopes: &Scopes, strategy: Strategy) -> Typed {
         match rex {
             Rex::Lit(value, ty) => Typed::of(IrRex::lit(lit_type(*ty), value.clone())),
             Rex::Var(id, scope) => {
@@ -138,8 +179,9 @@ impl<'s> Typer<'s> {
                     None => self.error(
                         ProblemCode::VarRefNotFound,
                         format!(
-                            "variable {id} not found, or ambiguous (in scope: {})",
-                            scopes.local_names().join(", ")
+                            "variable {} not found, or ambiguous (in scope: {})",
+                            clip(&id.to_string()),
+                            clip(&scopes.local_names().join(", "))
                         ),
                         PartiqlShape::Undefined,
                     ),
@@ -222,12 +264,23 @@ impl<'s> Typer<'s> {
             Strategy::Local => self
                 .resolve_name(id, scopes)
                 .or_else(|| self.resolve_table(id))
-                .or_else(|| resolve_field(id, scopes)),
+                .or_else(|| self.resolve_field(id, scopes)),
             Strategy::Global => self
                 .resolve_table(id)
                 .or_else(|| self.resolve_name(id, scopes))
-                .or_else(|| resolve_field(id, scopes)),
+                .or_else(|| self.resolve_field(id, scopes)),
         }
+    }
+
+    /// A binding whose value has a field named by `id`'s first part; all of `id` is a path on it.
+    /// Charges the fields the lookup scans to the plan size.
+    fn resolve_field(&mut self, id: &Identifier, scopes: &Scopes) -> Option<Rex> {
+        let head = id.parts().next()?;
+        if !self.charge(scopes.field_count()) {
+            return None;
+        }
+        let (depth, offset) = scopes.match_struct(head)?;
+        Some(internal::to_path(Rex::Local { depth, offset }, id.parts()))
     }
 
     /// A local binding named by `id`'s first part; the other parts are a path on it.
@@ -298,6 +351,13 @@ impl<'s> Typer<'s> {
         let ty = match shapes::row_fields(&root.ty) {
             None => PartiqlShape::Dynamic,
             Some(fields) => {
+                // The lookup scans the row's fields.
+                if !self.charge(fields.len()) {
+                    return Typed {
+                        rex: IrRex::error(),
+                        ty: PartiqlShape::Dynamic,
+                    };
+                }
                 let found: Vec<&PartiqlShape> = fields
                     .iter()
                     .filter(|(n, _)| *n == text)
@@ -337,6 +397,13 @@ impl<'s> Typer<'s> {
         let Some(fields) = shapes::row_fields(&root.ty) else {
             return Typed::of(IrRex::path_symbol(PartiqlShape::Dynamic, root.rex, symbol));
         };
+        // The lookup scans the row's fields.
+        if !self.charge(fields.len()) {
+            return Typed {
+                rex: IrRex::error(),
+                ty: PartiqlShape::Dynamic,
+            };
+        }
         let matched: Vec<(&str, &PartiqlShape)> = fields
             .into_iter()
             .filter(|(n, _)| partiql_catalog::typed::equals_ignore_case(n, symbol))
@@ -347,8 +414,9 @@ impl<'s> Typer<'s> {
             return self.error(
                 ProblemCode::VarRefNotFound,
                 format!(
-                    "field {symbol} not found (in scope: {})",
-                    scopes.local_names().join(", ")
+                    "field {} not found (in scope: {})",
+                    clip(symbol),
+                    clip(&scopes.local_names().join(", "))
                 ),
                 PartiqlShape::Dynamic,
             );
@@ -455,25 +523,21 @@ impl<'s> Typer<'s> {
             }
         });
         if replaceable {
-            // Each field reads its star operand, a copy per field.
+            // Each field reads its star operand, a copy per field: charged before copying.
             let copies: usize = typed
                 .iter()
                 .filter(|(star, _)| *star)
                 .map(|(_, t)| {
-                    node_count(&t.rex)
+                    plan_size(&t.rex)
                         .saturating_mul(shapes::row_fields(&t.ty).map_or(0, |f| f.len()))
                 })
                 .fold(0, usize::saturating_add);
-            // The budget is the statement's: star items side by side share it.
-            let total = self.star_nodes.saturating_add(copies);
-            if total > crate::MAX_STAR_NODES {
-                self.limit_exceeded("the fields of star items would make the plan too large");
+            if !self.charge(copies) {
                 return Typed {
                     rex: IrRex::error(),
                     ty: PartiqlShape::Dynamic,
                 };
             }
-            self.star_nodes = total;
             let mut fields: Vec<(String, PartiqlShape)> = Vec::new();
             let mut entries = Vec::new();
             for (star, t) in typed {
@@ -543,8 +607,91 @@ impl<'s> Typer<'s> {
     }
 }
 
-/// The number of `Rex` and `Rel` nodes of `rex`.
-fn node_count(rex: &IrRex) -> usize {
+/// Whether `plan` nests deeper than `max` levels, counting along each path its `Rex` and `Rel`
+/// nodes and then the depth of the types they carry (every shape a level). Linear in the plan's
+/// size, and stops descending past `max`. It counts at least as much as `partiql_ir::validate`'s
+/// depth check does for the shapes it nests, so with `max` at half of `partiql_ir::MAX_DEPTH` a
+/// plan it accepts passes that check.
+pub(crate) fn deeper_than(plan: &partiql_ir::Plan, max: usize) -> bool {
+    struct Depth {
+        cur: usize,
+        max: usize,
+        over: bool,
+    }
+    fn shape_depth(shape: &PartiqlShape, budget: usize) -> usize {
+        if budget == 0 {
+            return 1;
+        }
+        let nested = match shape {
+            PartiqlShape::Static(st) => match st.ty() {
+                Static::Struct(s) => s
+                    .fields()
+                    .map(|f| shape_depth(f.ty(), budget - 1))
+                    .max()
+                    .unwrap_or(0),
+                Static::Array(a) => shape_depth(a.element_type(), budget - 1),
+                Static::Bag(b) => shape_depth(b.element_type(), budget - 1),
+                Static::Map(m) => shape_depth(m.key_type(), budget - 1)
+                    .max(shape_depth(m.value_type(), budget - 1)),
+                _ => 0,
+            },
+            PartiqlShape::AnyOf(any) => any
+                .types()
+                .map(|t| shape_depth(t, budget - 1))
+                .max()
+                .unwrap_or(0),
+            _ => 0,
+        };
+        1 + nested
+    }
+    impl partiql_ir::Visitor for Depth {
+        fn visit_rex(&mut self, rex: &IrRex) {
+            self.cur += 1;
+            if self.cur > self.max {
+                self.over = true;
+            } else if !self.over {
+                partiql_ir::visit::walk_rex(self, rex);
+            }
+            self.cur -= 1;
+        }
+        fn visit_rel(&mut self, rel: &IrRel) {
+            self.cur += 1;
+            if self.cur > self.max {
+                self.over = true;
+            } else if !self.over {
+                partiql_ir::visit::walk_rel(self, rel);
+            }
+            self.cur -= 1;
+        }
+        fn visit_shape(&mut self, shape: &PartiqlShape) {
+            let room = self.max.saturating_sub(self.cur);
+            if self.cur + shape_depth(shape, room) > self.max {
+                self.over = true;
+            }
+        }
+    }
+    let mut d = Depth {
+        cur: 0,
+        max,
+        over: false,
+    };
+    partiql_ir::Visitor::visit_plan(&mut d, plan);
+    d.over
+}
+
+/// `text`, cut to at most 200 characters for a problem message (names in the query can be long,
+/// and a star item reports its operand's problems three times).
+fn clip(text: &str) -> String {
+    const MAX: usize = 200;
+    match text.char_indices().nth(MAX) {
+        None => text.to_string(),
+        Some((at, _)) => format!("{}...", &text[..at]),
+    }
+}
+
+/// The size of `rex` in plan-size units: its `Rex` and `Rel` nodes and the size of every type
+/// they carry.
+fn plan_size(rex: &IrRex) -> usize {
     struct Count(usize);
     impl partiql_ir::Visitor for Count {
         fn visit_rex(&mut self, rex: &IrRex) {
@@ -555,17 +702,13 @@ fn node_count(rex: &IrRex) -> usize {
             self.0 += 1;
             partiql_ir::visit::walk_rel(self, rel);
         }
+        fn visit_shape(&mut self, shape: &PartiqlShape) {
+            self.0 = self.0.saturating_add(shapes::size(shape));
+        }
     }
     let mut c = Count(0);
     partiql_ir::Visitor::visit_rex(&mut c, rex);
     c.0
-}
-
-/// A binding whose value has a field named by `id`'s first part; all of `id` is a path on it.
-fn resolve_field(id: &Identifier, scopes: &Scopes) -> Option<Rex> {
-    let head = id.parts().next()?;
-    let (depth, offset) = scopes.match_struct(head)?;
-    Some(internal::to_path(Rex::Local { depth, offset }, id.parts()))
 }
 
 fn lit_type(ty: LitType) -> PartiqlShape {

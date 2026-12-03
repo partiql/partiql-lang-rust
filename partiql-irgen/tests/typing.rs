@@ -679,7 +679,7 @@ fn a_listener_can_abort_on_a_text_without_one_statement() {
 #[test]
 fn sibling_star_items_share_one_copy_budget() {
     // Each element expands a 30-field struct with `.*`: about 1,800 copied nodes, well under
-    // `MAX_STAR_NODES` on its own. 80 of them side by side pass it together.
+    // the plan-size limit on its own. 80 of them side by side pass it together.
     let fields: Vec<String> = (0..30).map(|i| format!("'a{i}': 1")).collect();
     let element = format!(
         "(SELECT VALUE w FROM (SELECT {{{}}}.* FROM [1] AS v) AS w)",
@@ -726,4 +726,58 @@ fn in_an_expression_a_table_comes_before_a_field_of_a_binding() {
 fn an_index_may_be_any_numeric() {
     // As in the reference typing, any NUMERIC index is accepted, scaled or not.
     assert_eq!(ty("SELECT VALUE n.arr[n.i] FROM nums AS n"), bag(int()));
+}
+
+/// `levels` nestings of `wrap` (which holds `{}` for the inner query) around `start`.
+fn nest(start: &str, wrap: &str, levels: usize) -> String {
+    (0..levels).fold(start.to_string(), |e, _| wrap.replace("{}", &e))
+}
+
+#[test]
+fn star_siblings_nested_are_bounded_by_type_size() {
+    let sql = format!(
+        "SELECT VALUE w FROM {} AS w",
+        nest("[{'a': 1}]", "(SELECT x.*, x.*, x.* FROM {} AS x)", 7)
+    );
+    assert!(problems_of(&sql).contains(&ProblemCode::LimitExceeded));
+}
+
+#[test]
+fn tuple_union_nesting_is_bounded() {
+    let sql = nest(
+        "[{'a': 1}]",
+        "(SELECT VALUE TUPLEUNION(x, x, x, x) FROM {} AS x)",
+        9,
+    );
+    assert!(problems_of(&sql).contains(&ProblemCode::LimitExceeded));
+}
+
+#[test]
+fn a_wide_row_under_select_star_is_bounded() {
+    let fields: Vec<String> = (0..2000).map(|i| format!("'a{i}': 1")).collect();
+    let sql = format!("SELECT * FROM [{{{}}}] AS x", fields.join(", "));
+    assert_eq!(problems_of(&sql), [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn many_references_to_a_wide_binding_are_bounded() {
+    let fields: Vec<String> = (0..1000).map(|i| format!("'a{i}': 1")).collect();
+    let refs = vec!["x"; 3000].join(", ");
+    let sql = format!(
+        "SELECT VALUE [{refs}] FROM [{{{}}}] AS x",
+        fields.join(", ")
+    );
+    assert_eq!(problems_of(&sql), [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn long_names_in_problems_are_clipped() {
+    let name = "z".repeat(100_000);
+    let parsed = partiql_parser::Parser::default().parse(&name).unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    assert_eq!(problems.problems[0].code(), ProblemCode::VarRefNotFound);
+    assert!(problems.problems[0].message().len() < 1000);
 }
