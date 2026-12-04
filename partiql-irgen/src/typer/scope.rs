@@ -1,0 +1,224 @@
+//! Variable scopes and name resolution.
+//!
+//! A scope is the schema (the ordered bindings) of the relation an expression ranges over; the
+//! scopes of the enclosing query blocks are its outer scopes. A resolved variable is
+//! `(depth, offset)`: `depth` scopes out from the innermost, binding `offset` there.
+//!
+//! An identifier resolves, under the [`Strategy`]:
+//! - `Local` (expressions): to a binding by name, else to a table, else to a field of a
+//!   binding;
+//! - `Global` (FROM sources and the statement itself): to a table, else to a binding by name,
+//!   else to a field of a binding.
+//!
+//! The identifier's remaining parts become path steps on what the first ones resolved to.
+
+use std::rc::Rc;
+
+use partiql_catalog::typed::IdentPart;
+use partiql_types::{PartiqlShape, ShapeKind};
+
+use super::shapes;
+
+/// The order in which a variable is looked up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Strategy {
+    /// Local bindings first.
+    Local,
+    /// Tables first.
+    Global,
+}
+
+/// One binding of a scope.
+#[derive(Debug, Clone)]
+pub(crate) struct Binding {
+    pub name: String,
+    pub ty: PartiqlShape,
+}
+
+/// The bindings of one scope.
+pub(crate) type Schema = Rc<Vec<Binding>>;
+
+/// The scopes visible to an expression, innermost last.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Scopes(Vec<Schema>);
+
+impl Scopes {
+    /// These scopes with `inner` as the new innermost one.
+    pub(crate) fn push(&self, inner: Schema) -> Scopes {
+        let mut v = self.0.clone();
+        v.push(inner);
+        Scopes(v)
+    }
+
+    /// The binding at `(depth, offset)`.
+    pub(crate) fn get(&self, depth: u32, offset: u32) -> Option<&Binding> {
+        let i = self.0.len().checked_sub(1 + depth as usize)?;
+        self.0.get(i)?.get(offset as usize)
+    }
+
+    /// Scopes from the innermost out, with their depth.
+    fn innermost_first(&self) -> impl Iterator<Item = (u32, &Schema)> {
+        self.0.iter().rev().enumerate().map(|(d, s)| (d as u32, s))
+    }
+
+    /// The binding named `name`: in the innermost scope that has one; `None` when that scope
+    /// has several.
+    pub(crate) fn match_root(&self, name: &IdentPart) -> Option<(u32, u32)> {
+        for (depth, schema) in self.innermost_first() {
+            let mut found = None;
+            for (i, b) in schema.iter().enumerate() {
+                if name.matches(&b.name) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((depth, i as u32));
+                }
+            }
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// The binding whose value has a field `name`: in the innermost scope with a candidate, a
+    /// binding known to have the field (a `ROW` that has it), else the only binding that may
+    /// have it (`STRUCT`, `DYNAMIC`, `VARIANT`); `None` when that is ambiguous.
+    pub(crate) fn match_struct(&self, name: &IdentPart) -> Option<(u32, u32)> {
+        for (depth, schema) in self.innermost_first() {
+            let mut found: Option<(u32, u32)> = None;
+            let mut known = false;
+            for (i, b) in schema.iter().enumerate() {
+                match contains_key(&b.ty, name) {
+                    Some(true) => {
+                        if found.is_some() && known {
+                            return None;
+                        }
+                        found = Some((depth, i as u32));
+                        known = true;
+                    }
+                    None => {
+                        if found.is_some() {
+                            if known {
+                                continue;
+                            }
+                            return None;
+                        }
+                        found = Some((depth, i as u32));
+                        known = false;
+                    }
+                    Some(false) => {}
+                }
+            }
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// The number of row fields of every binding in scope (at least 1 per binding): what a field
+    /// lookup scans.
+    pub(crate) fn field_count(&self) -> usize {
+        self.0
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|b| shapes::row_fields(&b.ty).map_or(1, |f| f.len().max(1)))
+            .sum()
+    }
+
+    /// The names of the bindings of the innermost scope that has any, comma-separated and cut
+    /// to about 200 characters (for messages; built without copying more than that).
+    pub(crate) fn local_names_text(&self) -> String {
+        let Some(schema) = self.0.iter().rev().find(|s| !s.is_empty()) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for (i, b) in schema.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&super::clip(&b.name));
+            if out.len() > 200 {
+                return super::clip(&out);
+            }
+        }
+        out
+    }
+}
+
+/// Whether a value of `ty` has a field `name`: known yes, known no, or unknown (`None`).
+fn contains_key(ty: &PartiqlShape, name: &IdentPart) -> Option<bool> {
+    match ty.kind() {
+        Some(ShapeKind::Row) => Some(
+            shapes::row_fields(ty)
+                .unwrap_or_default()
+                .iter()
+                .any(|(n, _)| name.matches(n)),
+        ),
+        Some(ShapeKind::Struct | ShapeKind::Dynamic | ShapeKind::Variant) => None,
+        _ => Some(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use partiql_types::{Static, StructField};
+
+    fn schema(bindings: &[(&str, PartiqlShape)]) -> Schema {
+        Rc::new(
+            bindings
+                .iter()
+                .map(|(n, t)| Binding {
+                    name: n.to_string(),
+                    ty: t.clone(),
+                })
+                .collect(),
+        )
+    }
+
+    fn int() -> PartiqlShape {
+        PartiqlShape::of(Static::Int32)
+    }
+
+    #[test]
+    fn roots_resolve_innermost_first_and_by_case_rule() {
+        let s = Scopes::default()
+            .push(schema(&[("T", int())]))
+            .push(schema(&[("a", int()), ("b", int())]));
+        assert_eq!(s.match_root(&IdentPart::regular("B")), Some((0, 1)));
+        assert_eq!(s.match_root(&IdentPart::delimited("B")), None);
+        assert_eq!(s.match_root(&IdentPart::regular("t")), Some((1, 0)));
+        assert_eq!(s.get(1, 0).map(|b| b.name.as_str()), Some("T"));
+        assert!(s.get(2, 0).is_none());
+    }
+
+    #[test]
+    fn an_ambiguous_root_does_not_resolve_outward() {
+        let s = Scopes::default()
+            .push(schema(&[("a", int())]))
+            .push(schema(&[("a", int()), ("A", int())]));
+        assert_eq!(s.match_root(&IdentPart::regular("a")), None);
+        assert_eq!(s.match_root(&IdentPart::delimited("A")), Some((0, 1)));
+    }
+
+    #[test]
+    fn fields_prefer_a_known_row() {
+        let r = shapes::builder().new_row([("x", int())].map(StructField::from));
+        let s = Scopes::default().push(schema(&[
+            ("s", shapes::builder().new_struct_of_dyn()),
+            ("r", r.clone()),
+            ("i", int()),
+        ]));
+        assert_eq!(s.match_struct(&IdentPart::regular("X")), Some((0, 1)));
+        assert_eq!(s.match_struct(&IdentPart::regular("y")), Some((0, 0)));
+        let two_open = Scopes::default().push(schema(&[
+            ("s", shapes::builder().new_struct_of_dyn()),
+            ("d", PartiqlShape::Dynamic),
+        ]));
+        assert_eq!(two_open.match_struct(&IdentPart::regular("y")), None);
+        let two_known = Scopes::default().push(schema(&[("r", r.clone()), ("q", r)]));
+        assert_eq!(two_known.match_struct(&IdentPart::regular("x")), None);
+    }
+}

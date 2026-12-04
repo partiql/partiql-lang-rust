@@ -158,15 +158,15 @@ fn d() -> PartiqlShape {
 }
 
 fn blob(n: usize) -> PartiqlShape {
-    st(Static::Blob(n))
+    PartiqlShape::of(Static::Blob(n))
 }
 
 fn map_of(k: PartiqlShape, v: PartiqlShape) -> PartiqlShape {
-    st(Static::Map(MapType::new(k, v).unwrap()))
+    PartiqlShape::of(Static::Map(MapType::new(k, v).unwrap()))
 }
 
 fn row() -> PartiqlShape {
-    st(Static::Struct(StructType::new_row([])))
+    PartiqlShape::of(Static::Struct(StructType::new_row([])))
 }
 
 fn check(f: &Arc<dyn FnOverload>, cases: &[(&[PartiqlShape], &str)]) {
@@ -628,11 +628,11 @@ fn collection_and_map_functions() {
     }
     assert_eq!(
         declared("map_keys", false),
-        ["(map: MAP<STRING,DYNAMIC>) -> BAG<DYNAMIC>"]
+        ["(container: MAP<STRING,DYNAMIC>) -> BAG<DYNAMIC>"]
     );
     assert_eq!(
         declared("map_entries", false),
-        ["(map: MAP<STRING,DYNAMIC>) -> ARRAY<DYNAMIC>"]
+        ["(container: MAP<STRING,DYNAMIC>) -> ARRAY<DYNAMIC>"]
     );
     for agg in ["any", "avg", "count", "every", "max", "min", "some", "sum"] {
         for set in ["all", "distinct"] {
@@ -1090,7 +1090,7 @@ fn arithmetic_without_an_instance() {
         [integer(), string()],
         [map_string_dynamic(), map_string_dynamic()],
         [bag(), bag()],
-        [st(Static::Int), integer()],
+        [PartiqlShape::of(Static::Int), integer()],
     ] {
         assert_eq!(
             inst(&plus, &args),
@@ -1403,19 +1403,25 @@ fn map_lookups() {
         &[
             (
                 &[m(), varchar(3)],
-                "(map: MAP<STRING,INTEGER>, key: STRING) -> INTEGER",
+                "(container: MAP<STRING,INTEGER>, key: STRING) -> INTEGER",
             ),
             // A key that cannot be coerced to the map's key type keeps its own type.
             (
                 &[m(), integer()],
-                "(map: MAP<STRING,INTEGER>, key: INTEGER) -> INTEGER",
+                "(container: MAP<STRING,INTEGER>, key: INTEGER) -> INTEGER",
             ),
             (
                 &[m(), u()],
-                "(map: MAP<STRING,INTEGER>, key: STRING) -> INTEGER",
+                "(container: MAP<STRING,INTEGER>, key: STRING) -> INTEGER",
             ),
-            (&[d(), integer()], "(map: DYNAMIC, key: DYNAMIC) -> DYNAMIC"),
-            (&[u(), integer()], "(map: UNKNOWN, key: DYNAMIC) -> DYNAMIC"),
+            (
+                &[d(), integer()],
+                "(container: DYNAMIC, key: DYNAMIC) -> DYNAMIC",
+            ),
+            (
+                &[u(), integer()],
+                "(container: UNKNOWN, key: DYNAMIC) -> DYNAMIC",
+            ),
             (&[struct_(), string()], "NONE"),
         ],
     );
@@ -1423,7 +1429,7 @@ fn map_lookups() {
         &contains,
         &[(
             &[m(), string()],
-            "(map: MAP<STRING,INTEGER>, key: STRING) -> BOOL",
+            "(container: MAP<STRING,INTEGER>, key: STRING) -> BOOL",
         )],
     );
 }
@@ -1589,7 +1595,7 @@ fn more_widening_and_absent_operands() {
             ),
         ],
     );
-    let variant = st(Static::Variant(partiql_types::VariantType::new("ion")));
+    let variant = PartiqlShape::of(Static::Variant(partiql_types::VariantType::new("ion")));
     check(
         &lt,
         &[
@@ -1691,7 +1697,7 @@ fn registration_order_within_names() {
 fn dynamic_arguments_are_dispatched_not_instantiated() {
     // Computed overloads have no instance for a DYNAMIC or VARIANT argument, even for their own
     // declared parameter types; a fixed overload returns its one instance for any arguments.
-    let variant = st(Static::Variant(partiql_types::VariantType::new("ion")));
+    let variant = PartiqlShape::of(Static::Variant(partiql_types::VariantType::new("ion")));
     for (f, args) in [
         (one("lower", false), vec![d()]),
         (one("concat", true), vec![d(), string()]),

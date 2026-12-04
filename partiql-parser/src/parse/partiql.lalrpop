@@ -23,6 +23,15 @@ use crate::parse::parse_util::{
     int_literal,
     is_i64_min_magnitude,
     unescape_quoted_ident,
+    is_window_function,
+    is_datetime_type,
+    named_type,
+    bare_map_var,
+    two_word_type,
+    named_type_args,
+    is_char_type_test,
+    negative_param_type,
+    char_length_error,
     CallSite,
     Attrs,
     Synth
@@ -1172,20 +1181,52 @@ ExprPrecedence13: Synth<ast::Expr> = {
 }
 
 ExprPrecedence12: Synth<ast::Expr> = {
-    <lo:@L> <l:ExprPrecedence12> "IS" <r:ExprPrecedence11> <hi:@R> =>
+    // a character string type after IS is a type test, as for the other types IS tests
+    <lo:@L> <l:ExprPrecedence12> "IS" <r:ExprPrecedence11> <hi:@R> =>? {
+       match is_char_type_test(l.data, r.data, false) {
+           Ok(Ok(is_type)) => Ok(Synth::empty(ast::Expr::IsType(state.node(is_type, lo..hi)))),
+           Ok(Err((lhs, rhs))) => Ok(Synth::empty(ast::Expr::BinOp(
+               state.node(ast::BinOp {
+                   kind: ast::BinOpKind::Is,
+                   lhs: Box::new(lhs),
+                   rhs: Box::new(rhs),
+               }, lo..hi)
+           ))),
+           Err((msg, id)) => {
+               let loc = state.locations.get(&id).cloned()
+                   .unwrap_or_else(|| (BytePosition::from(lo)..BytePosition::from(hi)).into());
+               Err(lpop::ParseError::User{ error: ParseError::SyntaxError(msg.to_located(loc)) })
+           }
+       }
+    },
+    // `IS [NOT] <type>`
+    <lo:@L> <l:ExprPrecedence12> "IS" <ty:IsTypeName> <hi:@R> =>
+       Synth::empty(ast::Expr::IsType(
+           state.node(ast::IsType { value: Box::new(l.data), ty, not: false }, lo..hi)
+       )),
+    <lo:@L> <l:ExprPrecedence12> "IS" "NOT" <ty:IsTypeName> <hi:@R> =>
+       Synth::empty(ast::Expr::IsType(
+           state.node(ast::IsType { value: Box::new(l.data), ty, not: true }, lo..hi)
+       )),
+    // A bare `MAP` (no key and value types) keeps the tree it had before MAP was reserved:
+    // `IS <expr>` with the name MAP, as for `x IS INT`
+    <lo:@L> <l:ExprPrecedence12> "IS" <ml:@L> "MAP" <mh:@R> <hi:@R> => {
+       let rhs = ast::Expr::VarRef(state.node(bare_map_var(), ml..mh));
        Synth::empty(ast::Expr::BinOp(
            state.node(ast::BinOp {
                kind: ast::BinOpKind::Is,
                lhs: Box::new(l.data),
-               rhs: Box::new(r.data),
+               rhs: Box::new(rhs),
            }, lo..hi)
-       )),
-    <lo:@L> <l:ExprPrecedence12> "IS" "NOT" <r:ExprPrecedence11> <hi:@R> => {
-       let is =  ast::Expr::BinOp(
+       ))
+    },
+    <lo:@L> <l:ExprPrecedence12> "IS" "NOT" <ml:@L> "MAP" <mh:@R> <hi:@R> => {
+       let rhs = ast::Expr::VarRef(state.node(bare_map_var(), ml..mh));
+       let is = ast::Expr::BinOp(
            state.node(ast::BinOp {
                kind: ast::BinOpKind::Is,
                lhs: Box::new(l.data),
-               rhs: Box::new(r.data),
+               rhs: Box::new(rhs),
            }, lo..hi)
        );
        Synth::empty(ast::Expr::UniOp(
@@ -1194,6 +1235,30 @@ ExprPrecedence12: Synth<ast::Expr> = {
                expr: Box::new(is),
            }, lo..hi)
        ))
+    },
+    <lo:@L> <l:ExprPrecedence12> "IS" "NOT" <r:ExprPrecedence11> <hi:@R> =>? {
+       let (lhs, rhs) = match is_char_type_test(l.data, r.data, true) {
+           Ok(Ok(is_type)) => return Ok(Synth::empty(ast::Expr::IsType(state.node(is_type, lo..hi)))),
+           Ok(Err(sides)) => sides,
+           Err((msg, id)) => {
+               let loc = state.locations.get(&id).cloned()
+                   .unwrap_or_else(|| (BytePosition::from(lo)..BytePosition::from(hi)).into());
+               return Err(lpop::ParseError::User{ error: ParseError::SyntaxError(msg.to_located(loc)) });
+           }
+       };
+       let is =  ast::Expr::BinOp(
+           state.node(ast::BinOp {
+               kind: ast::BinOpKind::Is,
+               lhs: Box::new(lhs),
+               rhs: Box::new(rhs),
+           }, lo..hi)
+       );
+       Ok(Synth::empty(ast::Expr::UniOp(
+           state.node(ast::UniOp {
+               kind: ast::UniOpKind::Not,
+               expr: Box::new(is),
+           }, lo..hi)
+       )))
     },
     <ExprPrecedence11>
 }
@@ -1323,6 +1388,15 @@ ExprPrecedence08: Synth<ast::Expr> = {
                rhs: Box::new(r.data),
            }, lo..hi)
        )),
+    // `&` is an operator at the same level as `||`
+    <lo:@L> <l:ExprPrecedence08> "&" <r:ExprPrecedence07> <hi:@R> =>
+       Synth::empty(ast::Expr::BinOp(
+           state.node(ast::BinOp {
+               kind: ast::BinOpKind::Ampersand,
+               lhs: Box::new(l.data),
+               rhs: Box::new(r.data),
+           }, lo..hi)
+       )),
     <ExprPrecedence07>,
 }
 
@@ -1439,13 +1513,60 @@ ExprPrecedence01: Synth<ast::Expr> = {
         };
         Synth::empty(call)
     },
+    // A window function
+    <lo:@L> <call:FunctionCall> <call_hi:@R> <null_treatment:NullTreatment?> "OVER" <window:WindowNameOrSpec> <hi:@R> =>? {
+        let call = match call {
+            CallSite::Call(call) => Some(call),
+            CallSite::CallAgg(_) => None,
+        }
+        .filter(|call| is_window_function(call, null_treatment.is_some()))
+        .ok_or_else(|| lpop::ParseError::User{
+            error: ParseError::SyntaxError(
+                "unsupported window function: only RANK(), DENSE_RANK(), PERCENT_RANK(), CUME_DIST(), ROW_NUMBER() and LEAD/LAG(<expr> [, <non-negative integer offset> [, <default>]]) [RESPECT NULLS | IGNORE NULLS] are supported before OVER"
+                    .to_string().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        })?;
+        let call = state.node(call, lo..call_hi);
+        Ok(Synth::empty(ast::Expr::WindowCall(
+            state.node(ast::WindowCall::new(call, null_treatment, window), lo..hi)
+        )))
+    },
     <ExprTerm>,
+}
+
+NullTreatment: ast::NullTreatment = {
+    "RESPECT_NULLS" => ast::NullTreatment::RespectNulls,
+    "IGNORE_NULLS" => ast::NullTreatment::IgnoreNulls,
+}
+
+WindowNameOrSpec: ast::WindowNameOrSpec = {
+    <name:SymbolPrimitive> => ast::WindowNameOrSpec::Name(name),
+    <lo:@L> "(" <existing_name:SymbolPrimitive?> <partition_by:WindowPartitionBy?> <order_by:OrderByClause?> ")" <hi:@R> =>? {
+        // `ORDER BY PRESERVE` orders a query's output, not a window
+        if order_by.as_ref().is_some_and(|o| o.node.sort_specs.is_empty()) {
+            return Err(lpop::ParseError::User{
+                error: ParseError::SyntaxError(
+                    "ORDER BY PRESERVE is not allowed in a window specification".to_string()
+                        .to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            });
+        }
+        Ok(ast::WindowNameOrSpec::Spec(state.node(ast::WindowSpec::new(
+            existing_name,
+            partition_by.unwrap_or_default(),
+            order_by,
+        ), lo..hi)))
+    },
+}
+
+#[inline]
+WindowPartitionBy: Vec<Box<ast::Expr>> = {
+    "PARTITION" "BY" <CommaSepPlus<ExprQuery>>,
 }
 
 ExprTerm: Synth<ast::Expr> = {
     <s:SubQuery> => Synth::empty(s),
     <lo:@L> <lit:Literal> <hi:@R> => Synth::lit(ast::Expr::Lit( state.node(lit, lo..hi) )),
     <v:VarRefExpr> => Synth::empty(v),
+    <m:ExprTermMap> => Synth::empty(m),
     // `INTERVAL <sign> <string> <qualifier>`: a minus sign before the string
     // applies to the literal, a plus sign is dropped
     <lo:@L> "INTERVAL" <neg:IntervalSign> <ls:@L> <s:"String"> <q:IntervalQualifier> <hi:@R> => {
@@ -1645,6 +1766,14 @@ ExprTermTuple: Synth<ast::Expr> = {
     }
 }
 
+#[inline]
+ExprTermMap: ast::Expr = {
+    <lo:@L> "MAP" "{" <entries:(<ExprPair> ",")*> <entry:ExprPair?> "}" <hi:@R> => {
+        let entries = entries.into_iter().chain(entry).map(|e| e.data).collect();
+        ast::Expr::Map( state.node(ast::Map{ entries }, lo..hi) )
+    }
+}
+
 ExprPair: Synth<ast::ExprPair> = {
     <lo:@L> <first:ExprQuerySynth> ":" <second:ExprQuerySynth> <hi:@R> => {
         let Synth{data:first, attrs: fattrs} = first;
@@ -1656,11 +1785,19 @@ ExprPair: Synth<ast::ExprPair> = {
 
 #[inline]
 FunctionCall: CallSite = {
-    <func_name:FunctionName> "(" <args:FunctionCallArgs> ")" => {
+    <lo:@L> <func_name:FunctionName> "(" <args:FunctionCallArgs> ")" <hi:@R> =>? {
+        // a character string type as a named argument (also a cast form's target) is a type,
+        // in its one shape
+        let args = named_type_args(&func_name, args).map_err(|(msg, id)| {
+            // located at the target, or at the call if the target has no location
+            let loc = state.locations.get(&id).cloned()
+                .unwrap_or_else(|| (BytePosition::from(lo)..BytePosition::from(hi)).into());
+            lpop::ParseError::User{ error: ParseError::SyntaxError(msg.to_located(loc)) }
+        })?;
         if state.is_agg_fn(&func_name) {
-            CallSite::CallAgg(ast::CallAgg{ func_name, args })
+            Ok(CallSite::CallAgg(ast::CallAgg{ func_name, args }))
         } else {
-            CallSite::Call(ast::Call{ func_name, args })
+            Ok(CallSite::Call(ast::Call{ func_name, args }))
         }
     },
 }
@@ -1694,13 +1831,13 @@ FunctionArgPositional: ast::AstNode<ast::CallArg> = {
     <lo:@L> <expr:ExprQuery> <hi:@R> => state.node(ast::CallArg::Positional(expr), lo..hi),
     <lo:@L> <ty:TypeName> <hi:@R> => state.node(ast::CallArg::PositionalType(ty), lo..hi),
     <lo:@L> <ty:IntervalTypeName> <hi:@R> => state.node(ast::CallArg::PositionalType(ty), lo..hi),
+    <lo:@L> <ty:MapTypeName> <hi:@R> => state.node(ast::CallArg::PositionalType(ty), lo..hi),
 }
 
 #[inline]
 FunctionArgNamed: ast::AstNode<ast::CallArg> = {
     <lo:@L> <name:FunctionArgName> ":" <value:ExprQuery> <hi:@R> => state.node(ast::CallArg::Named(ast::CallArgNamed{name, value}), lo..hi),
-    <lo:@L> <name:FunctionArgName> ":" <ty:TypeName> <hi:@R> => state.node(ast::CallArg::NamedType(ast::CallArgNamedType{name, ty}), lo..hi),
-    <lo:@L> <name:FunctionArgName> ":" <ty:IntervalTypeName> <hi:@R> => state.node(ast::CallArg::NamedType(ast::CallArgNamedType{name, ty}), lo..hi)
+    <lo:@L> <name:FunctionArgName> ":" <ty:ArgTypeName> <hi:@R> => state.node(ast::CallArg::NamedType(ast::CallArgNamedType{name, ty}), lo..hi)
 }
 
 #[inline]
@@ -1997,6 +2134,103 @@ IntervalPrecisionValue: u32 = {
         }),
 }
 
+// A type in a named function argument, e.g. the target of `CAST(x AS <type>)`
+#[inline]
+ArgTypeName: ast::Type = {
+    <TypeName>,
+    <IntervalTypeName>,
+    <MapTypeName>,
+    <TwoWordTypeName>,
+}
+
+// The type of `<expr> IS [NOT] <type>`: `DATE`, `TIME` or `TIMESTAMP` (with an optional precision
+// and time zone) or `MAP<k, v>`. The two-word types are not accepted here: after `IS a`, another
+// identifier is an alias (`SELECT x IS a b`).
+#[inline]
+IsTypeName: ast::Type = {
+    <DatetimeTypeName>,
+    <MapTypeName>,
+}
+
+// `DATE`, or `TIME` or `TIMESTAMP` with an optional precision of 0 to 9 and time zone
+DatetimeTypeName: ast::Type = {
+    <lo:@L> <ty:TypeName> <hi:@R> =>? if is_datetime_type(&ty) {
+        Ok(ty)
+    } else {
+        Err(lpop::ParseError::User{
+            error: ParseError::SyntaxError(
+                "expected a type: DATE, or TIME or TIMESTAMP with a precision of 0 to 9".to_string()
+                    .to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        })
+    },
+}
+
+// `MAP<key, value>`
+MapTypeName: ast::Type = {
+    "MAP" "<" <k:MapTypeArg> "," <v:MapTypeArg> ">" => ast::Type::MapType(Box::new(k), Box::new(v)),
+    // a nested map closes with `>>`, which lexes as one token
+    "MAP" "<" <k:MapTypeArg> "," "MAP" "<" <k2:MapTypeArg> "," <v2:MapTypeArg> ">>" =>
+        ast::Type::MapType(Box::new(k), Box::new(ast::Type::MapType(Box::new(k2), Box::new(v2)))),
+}
+
+// The key or value type of a `MAP<key, value>`: any type a CAST target may name, i.e. DATE,
+// TIME or TIMESTAMP, an INTERVAL type, a MAP, a two-word type, or a type name (unquoted, quoted
+// or `ANY`) with optional parameters. Which types a key may have is left to planning.
+MapTypeArg: ast::Type = {
+    <TypeName>,
+    <IntervalTypeName>,
+    <MapTypeName>,
+    <TwoWordTypeName>,
+    // a negative parameter, e.g. `VARCHAR(-1)`, is the type's own error, not an unexpected `-`
+    <lo:@L> <name:TypeIdent> "(" "-" "Int" ")" <hi:@R> =>? Err(lpop::ParseError::User{
+        error: ParseError::SyntaxError(negative_param_type(&name).to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+    }),
+    <lo:@L> <name:TypeIdent> <args:("(" <CommaSepPlus<TypeParam>> ")")?> <hi:@R> =>? named_type(name, args)
+        .map_err(|msg| lpop::ParseError::User{
+            error: ParseError::SyntaxError(msg.to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        }),
+}
+
+#[inline]
+TypeIdent: ast::SymbolPrimitive = {
+    <id:"UnquotedIdent"> => ast::SymbolPrimitive { value: id.to_owned(), case: ast::CaseSensitivity::CaseInsensitive },
+    <id:"QuotedIdent"> => ast::SymbolPrimitive { value: unescape_quoted_ident(id), case: ast::CaseSensitivity::CaseSensitive },
+    <id:"ANY"> => ast::SymbolPrimitive { value: id.to_owned(), case: ast::CaseSensitivity::CaseInsensitive },
+}
+
+// `CHARACTER VARYING [(n)]`, `CHAR VARYING [(n)]` and `DOUBLE PRECISION`, the SQL type names
+// made of two words that are not keywords here
+TwoWordTypeName: ast::Type = {
+    // a negative length, e.g. `CHAR VARYING(-1)`, is the length error, not an unexpected `-`
+    <lo:@L> <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> "(" <ml:@L> "-" <mh:@R> "Int" ")" <hi:@R> =>?
+        match two_word_type(a, b, vec![]) {
+            Some(Ok(ast::Type::CharacterVaryingType(_))) => Err(lpop::ParseError::User{
+                error: ParseError::SyntaxError(char_length_error().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            }),
+            // a pair that takes no negative parameter: the `-` is unexpected, as without this rule
+            Some(_) => Err(lpop::ParseError::UnrecognizedToken{
+                token: (ml, lexer::Token::Minus, mh),
+                expected: vec![],
+            }),
+            None => Err(lpop::ParseError::UnrecognizedToken{
+                token: (bl, lexer::Token::UnquotedIdent(b), br),
+                expected: vec![],
+            }),
+        },
+    <lo:@L> <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> <args:("(" <CommaSepPlus<TypeParam>> ")")?> <hi:@R> =>?
+        match two_word_type(a, b, args.unwrap_or_default()) {
+            Some(Ok(ty)) => Ok(ty),
+            Some(Err(msg)) => Err(lpop::ParseError::User{
+                error: ParseError::SyntaxError(msg.to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            }),
+            // two words that are no type: the second is an unexpected token, as without this rule
+            None => Err(lpop::ParseError::UnrecognizedToken{
+                token: (bl, lexer::Token::UnquotedIdent(b), br),
+                expected: vec![],
+            }),
+        },
+}
+
 #[inline]
 TypedLiteral: ast::Lit = {
     <ty:TypeName> <s:"String"> => ast::Lit::TypedLit(s.to_owned(), ty),
@@ -2166,6 +2400,8 @@ NonReservedKeyword: &'input str = {
     "SIMPLE",
     "TO",
     "OVERLAPS",
+    "OVER",
+    "PARTITION",
     <GraphNonReservedKeyword>
 }
 
@@ -2348,6 +2584,7 @@ extern {
         "LATERAL" => lexer::Token::Lateral,
         "LEFT" => lexer::Token::Left,
         "LIKE" => lexer::Token::Like,
+        "MAP" => lexer::Token::Map,
         "LIMIT" => lexer::Token::Limit,
         "MATCH" => lexer::Token::Match,
         "MISSING" => lexer::Token::Missing,
@@ -2381,6 +2618,10 @@ extern {
         "INTERVAL" => lexer::Token::Interval,
         "TO" => lexer::Token::To(<&'input str>),
         "OVERLAPS" => lexer::Token::Overlaps(<&'input str>),
+        "OVER" => lexer::Token::Over(<&'input str>),
+        "PARTITION" => lexer::Token::Partition(<&'input str>),
+        "IGNORE_NULLS" => lexer::Token::IgnoreNulls,
+        "RESPECT_NULLS" => lexer::Token::RespectNulls,
         "TRUE" => lexer::Token::True,
         "UNION" => lexer::Token::Union,
         "UNPIVOT" => lexer::Token::Unpivot,

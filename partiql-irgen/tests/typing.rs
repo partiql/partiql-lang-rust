@@ -1,0 +1,1003 @@
+//! The typing rules of the planner, one test per rule, over a small catalog.
+
+use std::sync::Arc;
+
+use partiql_catalog::typed::{Identifier, Name, Session, Table, TypedCatalog};
+use partiql_ir::{Plan, Rel, RelOp, Rex, RexOp};
+use partiql_irgen::{AbortOnError, Collector, Planner, ProblemCode};
+use partiql_types::{ArrayType, BagType, PartiqlShape, ShapeKind, Static, StructField, StructType};
+
+/// A catalog of named tables; names match by the usual case rules.
+#[derive(Debug)]
+struct Tables(Vec<Table>);
+
+impl TypedCatalog for Tables {
+    fn name(&self) -> &str {
+        "default"
+    }
+
+    fn get_table(&self, _session: &Session, name: &Name) -> Option<Table> {
+        self.0.iter().find(|t| t.name() == name).cloned()
+    }
+
+    fn resolve_table(&self, _session: &Session, id: &Identifier) -> Option<Name> {
+        let head = id.parts().next()?;
+        self.0
+            .iter()
+            .find(|t| head.matches(t.name().name()))
+            .map(|t| t.name().clone())
+    }
+
+    fn has_namespaces(&self) -> bool {
+        false
+    }
+}
+
+fn int() -> PartiqlShape {
+    PartiqlShape::of(Static::Int32)
+}
+
+fn string() -> PartiqlShape {
+    PartiqlShape::of(Static::String)
+}
+
+fn row(fields: &[(&str, PartiqlShape)]) -> PartiqlShape {
+    PartiqlShape::of(Static::Struct(StructType::new_row(
+        fields.iter().map(|(n, t)| StructField::new(n, t.clone())),
+    )))
+}
+
+fn bag(e: PartiqlShape) -> PartiqlShape {
+    PartiqlShape::of(Static::Bag(BagType::new(Box::new(e))))
+}
+
+fn array(e: PartiqlShape) -> PartiqlShape {
+    PartiqlShape::of(Static::Array(ArrayType::new(Box::new(e))))
+}
+
+fn i1_again(b: &mut partiql_types::PartiqlShapeBuilder) -> PartiqlShape {
+    b.new_static(Static::Int32)
+}
+
+fn session() -> Session {
+    let t = Table::new(
+        Name::of(["t"]).unwrap(),
+        bag(row(&[("a", int()), ("b", string())])),
+    );
+    let dup = Table::new(
+        Name::of(["dup"]).unwrap(),
+        bag(row(&[
+            ("x", int()),
+            ("X", string()),
+            ("y", int()),
+            ("Y", int()),
+        ])),
+    );
+    let anything = Table::new(Name::of(["anything"]).unwrap(), PartiqlShape::Dynamic);
+    // A scaled NUMERIC column, and an array to index with it.
+    let nums = Table::new(
+        Name::of(["nums"]).unwrap(),
+        bag(row(&[
+            ("i", PartiqlShape::of(Static::NumericP(10, 2))),
+            ("arr", array(int())),
+        ])),
+    );
+    // A schema as a logical-planner catalog builds it: node ids, an unbounded INT, a union.
+    let mut ids = partiql_types::PartiqlShapeBuilder::default();
+    let (i1, i2, s1) = (
+        ids.new_static(Static::Int32),
+        ids.new_static(Static::Int32),
+        ids.new_static(Static::String),
+    );
+    let i3 = i1_again(&mut ids);
+    let legacy_row = StructType::new_row([
+        StructField::new("n", ids.new_static(Static::Int)),
+        StructField::new("u", ids.any_of([i1, i2])),
+        StructField::new("v", ids.any_of([i3, s1])),
+    ]);
+    let legacy_row = ids.new_static(Static::Struct(legacy_row));
+    let legacy = Table::new(
+        Name::of(["legacy"]).unwrap(),
+        ids.new_static(Static::Bag(BagType::new(Box::new(legacy_row)))),
+    );
+    // Wide tables, as real schemas have them.
+    let wide = |name: &str, columns: usize| {
+        let cols: Vec<(String, PartiqlShape)> =
+            (0..columns).map(|i| (format!("c{i}"), int())).collect();
+        let fields: Vec<(&str, PartiqlShape)> =
+            cols.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+        Table::new(Name::of([name]).unwrap(), bag(row(&fields)))
+    };
+    Session::builder()
+        .catalog("default")
+        .catalogs([Arc::new(Tables(vec![
+            t,
+            dup,
+            anything,
+            legacy,
+            nums,
+            wide("w500", 500),
+            wide("w1000", 1000),
+        ])) as Arc<dyn TypedCatalog>])
+        .build()
+        .unwrap()
+}
+
+/// The plan of `sql` and its problem codes; every plan holds the typed plan's invariants.
+fn plan(sql: &str) -> (Plan, Vec<ProblemCode>) {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    let out = Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    if let Err(v) = partiql_ir::validate(&out.plan) {
+        panic!("{sql}: {v:?}\n{}", out.plan.dump());
+    }
+    let codes = problems.problems.iter().map(|p| p.code()).collect();
+    (out.plan, codes)
+}
+
+fn root(plan: &Plan) -> &Rex {
+    match plan.action() {
+        partiql_ir::Action::Query { rex, .. } => rex,
+        _ => unreachable!(),
+    }
+}
+
+/// The type of `sql`'s result, with no problems reported.
+fn ty(sql: &str) -> PartiqlShape {
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{sql}: {problems:?}");
+    root(&p).ty().clone()
+}
+
+/// The projection of a `SELECT` plan's result, and the project's input.
+fn projection(plan: &Plan) -> (&Rex, &Rel) {
+    let RexOp::Select { input, .. } = root(plan).op() else {
+        panic!("not a select: {}", plan.dump());
+    };
+    let RelOp::Project {
+        input, projections, ..
+    } = input.op()
+    else {
+        panic!("not a project: {}", plan.dump());
+    };
+    (&projections[0], input)
+}
+
+#[test]
+fn literals() {
+    assert_eq!(ty("true"), PartiqlShape::of(Static::Bool));
+    assert_eq!(ty("1"), int());
+    assert_eq!(ty("3000000000"), PartiqlShape::of(Static::Int64));
+    assert_eq!(ty("1.0"), PartiqlShape::of(Static::DecimalP(2, 1)));
+    // Precision counts the digits of the unscaled value.
+    assert_eq!(ty("0.01"), PartiqlShape::of(Static::DecimalP(1, 2)));
+    assert_eq!(ty("1e0"), PartiqlShape::of(Static::Float64));
+    assert_eq!(ty("'a'"), string());
+    // NULL and MISSING are absent values, typed as the bottom type.
+    assert_eq!(ty("NULL"), PartiqlShape::Undefined);
+    assert_eq!(ty("MISSING"), PartiqlShape::Undefined);
+}
+
+#[test]
+fn collections_collapse_their_element_types() {
+    assert_eq!(ty("[1, 2]"), array(int()));
+    assert_eq!(ty("(1, 2)"), array(int()));
+    assert_eq!(ty("[1, 'a']"), array(PartiqlShape::Dynamic));
+    assert_eq!(ty("<<1, NULL>>"), bag(int()));
+    assert_eq!(ty("[]"), array(PartiqlShape::Dynamic));
+    assert_eq!(ty("[NULL]"), array(PartiqlShape::Undefined));
+    // Bags of different elements collapse to an array, as the reference typing does.
+    assert_eq!(ty("[<<1>>, <<NULL>>]"), array(array(int())));
+    assert_eq!(
+        ty("[{'a': 1}, {'a': 'x'}]"),
+        array(row(&[("a", PartiqlShape::Dynamic)]))
+    );
+    assert_eq!(
+        ty("[{'a': 1}, {'b': 1}]"),
+        array(PartiqlShape::of(Static::Struct(StructType::new_any())))
+    );
+}
+
+#[test]
+fn struct_constructors() {
+    assert_eq!(
+        ty("{'a': 1, 'a': 'x'}"),
+        row(&[("a", int()), ("a", string())])
+    );
+    // A key that is not a string literal makes the struct's fields unknown.
+    let (p, problems) = plan("SELECT VALUE {x.b: 1} FROM t AS x");
+    assert!(problems.is_empty());
+    assert_eq!(
+        root(&p).ty(),
+        &bag(PartiqlShape::of(Static::Struct(StructType::new_any())))
+    );
+}
+
+#[test]
+fn select_lists_project_a_row_of_their_items() {
+    assert_eq!(
+        ty("SELECT a, x.b AS c FROM t AS x"),
+        bag(row(&[("a", int()), ("c", string())]))
+    );
+    // Items without a name are `_1`, `_2`, ...: counted only where a name is generated.
+    assert_eq!(
+        ty("SELECT 1, a, 2 FROM t"),
+        bag(row(&[("_1", int()), ("a", int()), ("_2", int())]))
+    );
+    // A FROM source without an alias is named by its binder, here `_0`.
+    assert_eq!(ty("SELECT VALUE _0 FROM [1]"), bag(int()));
+    let (p, _) = plan("SELECT a FROM t");
+    let (_, scan) = projection(&p);
+    assert_eq!(scan.ty().fields()[0].name(), "t");
+}
+
+#[test]
+fn an_implicit_attribute_reads_the_binding_that_has_it() {
+    let (p, _) = plan("SELECT VALUE b FROM t AS x");
+    let (proj, _) = projection(&p);
+    // `b` is `x."b"`: a key step with the field's exact name.
+    let RexOp::PathKey { operand, key, .. } = proj.op() else {
+        panic!("{}", p.dump());
+    };
+    assert!(matches!(
+        operand.op(),
+        RexOp::Var {
+            scope: 0,
+            offset: 0,
+            ..
+        }
+    ));
+    assert!(matches!(key.op(), RexOp::Lit { .. }));
+    assert_eq!(proj.ty(), &string());
+}
+
+#[test]
+fn select_star_expands_rows_into_their_fields() {
+    let t_row = [("a", int()), ("b", string())];
+    assert_eq!(ty("SELECT * FROM t"), bag(row(&t_row)));
+    assert_eq!(
+        ty("SELECT x.*, 1 FROM t AS x"),
+        bag(row(&[("a", int()), ("b", string()), ("_1", int())]))
+    );
+    let (p, _) = plan("SELECT * FROM t");
+    let (proj, _) = projection(&p);
+    assert!(matches!(proj.op(), RexOp::Struct { .. }));
+    // Over a value that is not a row, SELECT * needs CASE, which comes later.
+    let (_, problems) = plan("SELECT * FROM anything");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+}
+
+#[test]
+fn a_star_operand_reports_its_problems_as_often_as_it_is_read() {
+    let (_, problems) = plan("SELECT {'a': nope}.* FROM t");
+    assert_eq!(problems, [ProblemCode::VarRefNotFound; 3]);
+}
+
+#[test]
+fn key_steps() {
+    assert_eq!(ty("{'a': 1}['a']"), int());
+    assert_eq!(ty("{'a': 1, 'a': 2}['a']"), int());
+    assert_eq!(ty("{'a': 1, 'a': 'x'}['a']"), PartiqlShape::Dynamic);
+    // A key the row lacks, or a key step on a non-struct, never succeeds, as an absent value.
+    let (p, problems) = plan("{'a': 1}['A']");
+    assert_eq!(problems, [ProblemCode::PathKeyNeverSucceeds]);
+    assert!(matches!(root(&p).op(), RexOp::Error { .. }));
+    let (p, problems) = plan("[{'a': 1}['b']]");
+    assert_eq!(problems, [ProblemCode::PathKeyNeverSucceeds]);
+    assert_eq!(root(&p).ty(), &array(PartiqlShape::Undefined));
+    let (p, problems) = plan("[[1]['a']]");
+    assert_eq!(problems, [ProblemCode::PathKeyNeverSucceeds]);
+    assert_eq!(root(&p).ty(), &array(PartiqlShape::Undefined));
+    // An integer step on a struct is an index step, which never succeeds, as a failure.
+    let (p, problems) = plan("[{'a': 1}[1]]");
+    assert_eq!(problems, [ProblemCode::PathIndexNeverSucceeds]);
+    assert_eq!(root(&p).ty(), &array(PartiqlShape::Dynamic));
+    // On a dynamic value: dynamic.
+    assert_eq!(
+        ty("SELECT VALUE v['a'] FROM anything AS v"),
+        bag(PartiqlShape::Dynamic)
+    );
+}
+
+#[test]
+fn symbol_steps_match_ignoring_case() {
+    // Two names with different types: a DYNAMIC symbol step.
+    let (p, _) = plan("SELECT VALUE d.X FROM dup AS d");
+    let (proj, _) = projection(&p);
+    assert!(
+        matches!(proj.op(), RexOp::PathSymbol { .. }),
+        "{}",
+        p.dump()
+    );
+    assert_eq!(proj.ty(), &PartiqlShape::Dynamic);
+    // Two names with one type: a symbol step of that type.
+    let (p, _) = plan("SELECT VALUE d.y FROM dup AS d");
+    let (proj, _) = projection(&p);
+    assert!(matches!(proj.op(), RexOp::PathSymbol { .. }));
+    assert_eq!(proj.ty(), &int());
+    // One matching name: a key step with that exact name.
+    let (p, _) = plan("SELECT VALUE x.A FROM t AS x");
+    let (proj, _) = projection(&p);
+    assert!(matches!(proj.op(), RexOp::PathKey { .. }));
+    assert_eq!(proj.ty(), &int());
+    // No field: an unresolved variable; on a non-struct: never succeeds.
+    let (_, problems) = plan("SELECT VALUE x.c FROM t AS x");
+    assert_eq!(problems, [ProblemCode::VarRefNotFound]);
+    let (_, problems) = plan("[1].a");
+    assert_eq!(problems, [ProblemCode::PathSymbolNeverSucceeds]);
+}
+
+#[test]
+fn index_steps() {
+    assert_eq!(ty("[1, 2][0]"), int());
+    let (_, problems) = plan("[1][1.0]");
+    assert_eq!(problems, [ProblemCode::PathIndexNeverSucceeds]);
+    let (_, problems) = plan("<<1>>[0]");
+    assert_eq!(problems, [ProblemCode::PathIndexNeverSucceeds]);
+}
+
+#[test]
+fn tuple_union() {
+    assert_eq!(ty("TUPLEUNION()"), row(&[]));
+    assert_eq!(
+        ty("TUPLEUNION({'a': 1}, {'b': 'x'})"),
+        row(&[("a", int()), ("b", string())])
+    );
+    // A row that is not a constructor is spread.
+    let (p, _) = plan("SELECT VALUE TUPLEUNION(x.r) FROM [{'r': {'a': 1}}] AS x");
+    let (proj, _) = projection(&p);
+    assert!(matches!(proj.op(), RexOp::Spread { .. }));
+    assert_eq!(proj.ty(), &row(&[("a", int())]));
+    let (_, problems) = plan("TUPLEUNION(1)");
+    assert_eq!(problems, [ProblemCode::FunctionTypeMismatch]);
+}
+
+#[test]
+fn unresolved_variables_are_absent_values() {
+    let (p, problems) = plan("SELECT VALUE nope FROM t");
+    assert_eq!(problems, [ProblemCode::VarRefNotFound]);
+    assert_eq!(root(&p).ty(), &bag(PartiqlShape::Undefined));
+    // A FROM source that resolves to nothing: its binding is absent too.
+    let (p, problems) = plan("SELECT VALUE 1 FROM nope AS n");
+    assert_eq!(problems, [ProblemCode::VarRefNotFound]);
+    let (_, scan) = projection(&p);
+    assert_eq!(scan.ty().fields()[0].ty(), &PartiqlShape::Undefined);
+}
+
+#[test]
+fn outer_variables_have_their_depth() {
+    let (p, problems) = plan("SELECT VALUE (SELECT VALUE x FROM [1] AS y) FROM t AS x");
+    assert!(problems.is_empty());
+    let (proj, _) = projection(&p);
+    let RexOp::Select { input, .. } = proj.op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Project { projections, .. } = input.op() else {
+        panic!();
+    };
+    assert!(matches!(
+        projections[0].op(),
+        RexOp::Var {
+            scope: 1,
+            offset: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        root(&p).ty(),
+        &bag(bag(row(&[("a", int()), ("b", string())])))
+    );
+}
+
+#[test]
+fn from_sources_resolve_tables_first_and_expressions_locals_first() {
+    // In FROM, `t` is the table, although a local binding has that name.
+    assert_eq!(
+        ty("SELECT VALUE (SELECT VALUE z FROM t AS z) FROM [1] AS t"),
+        bag(bag(row(&[("a", int()), ("b", string())])))
+    );
+    // In an expression, `t` is the local binding.
+    assert_eq!(ty("SELECT VALUE t FROM [1] AS t"), bag(int()));
+    // A table's remaining name parts are a path into it.
+    let (p, problems) = plan("anything.a");
+    assert!(problems.is_empty());
+    assert!(matches!(root(&p).op(), RexOp::PathSymbol { .. }));
+}
+
+#[test]
+fn where_keeps_the_input_schema() {
+    let (p, problems) = plan("SELECT VALUE x FROM t AS x WHERE x.a");
+    assert!(problems.is_empty());
+    let (_, filter) = projection(&p);
+    assert!(matches!(filter.op(), RelOp::Filter { .. }));
+    assert_eq!(filter.ty().fields()[0].name(), "x");
+}
+
+#[test]
+fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
+    for sql in [
+        "1 + 1",
+        "SELECT a FROM t ORDER BY a",
+        "SELECT a FROM t, t AS u",
+        "SELECT DISTINCT a FROM t",
+        "SELECT a FROM t GROUP BY a",
+        "CAST(1 AS STRING)",
+        "SELECT VALUE (SELECT a FROM t) FROM t",
+        "DATE '2020-01-01'",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(problems.contains(&ProblemCode::NotImplemented), "{sql}");
+    }
+}
+
+#[test]
+fn listeners_decide_whether_planning_stops() {
+    let parse = |sql| partiql_parser::Parser::default().parse(sql).unwrap();
+    let both = parse("[nope, 1 + 1]");
+    let mut keep = Collector::default();
+    assert!(Planner::default()
+        .plan(&session(), &both, &mut keep)
+        .is_ok());
+    assert_eq!(keep.problems.len(), 2);
+    let mut strict = AbortOnError::default();
+    let aborted = Planner::default()
+        .plan(&session(), &both, &mut strict)
+        .unwrap_err();
+    assert_eq!(aborted.problem.code(), ProblemCode::NotImplemented);
+    // Warnings do not stop planning.
+    let mut strict = AbortOnError::default();
+    let warned = parse("[nope]");
+    assert!(Planner::default()
+        .plan(&session(), &warned, &mut strict)
+        .is_ok());
+    assert_eq!(strict.warnings.len(), 1);
+}
+
+#[test]
+fn a_text_must_hold_one_statement() {
+    let parsed = partiql_parser::Parser::default()
+        .parse_statements("1; 2")
+        .unwrap();
+    let mut problems = Collector::default();
+    let out = Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    assert_eq!(problems.problems[0].code(), ProblemCode::NotImplemented);
+    assert!(matches!(root(&out.plan).op(), RexOp::Error { .. }));
+    // An empty text too: user input, not an internal error.
+    let empty = partiql_parser::Parser::default()
+        .parse_statements("")
+        .unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &empty, &mut problems)
+        .unwrap();
+    assert_eq!(problems.problems[0].code(), ProblemCode::NotImplemented);
+}
+
+#[test]
+fn shapes_are_built_without_ids() {
+    let (p, _) = plan("SELECT a FROM t");
+    // A fresh plan of the same text is equal: shapes compare structurally.
+    assert_eq!(p, plan("SELECT a FROM t").0);
+    assert_eq!(root(&p).ty().kind(), Some(ShapeKind::Bag));
+}
+
+#[test]
+fn a_plan_dump() {
+    let (p, _) = plan("SELECT x.a AS v FROM t AS x WHERE true");
+    insta::assert_snapshot!(p.dump());
+}
+
+#[test]
+fn deep_nesting_is_reported_not_overflowed() {
+    let deep = |open: &str, inner: &str, close: &str, n: usize| {
+        format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+    };
+    for sql in [
+        deep("[", "1", "]", 700),
+        deep("SELECT VALUE (", "1", ") FROM [1] AS x", 600),
+        format!("SELECT VALUE x{} FROM [1] AS x", "[0]".repeat(900)),
+    ] {
+        let parsed = partiql_parser::Parser::default().parse(&sql).unwrap();
+        let mut problems = Collector::default();
+        Planner::default()
+            .plan(&session(), &parsed, &mut problems)
+            .unwrap();
+        let codes: Vec<ProblemCode> = problems.problems.iter().map(|p| p.code()).collect();
+        assert_eq!(codes, [ProblemCode::NestingTooDeep], "{}", &sql[..40]);
+    }
+    // Below the limit, nesting is planned.
+    assert_eq!(ty(&deep("[", "1", "]", 40)).kind(), Some(ShapeKind::Array));
+}
+
+#[test]
+fn session_attributes_are_not_variables() {
+    for sql in [
+        "CURRENT_USER",
+        "SELECT CURRENT_USER FROM [{'current_user': 1}] AS t",
+        "SELECT VALUE current_date FROM t",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+    }
+}
+
+#[test]
+fn table_schemas_are_normalized() {
+    // Without ids, the union of two INTs is INT; INT unbounded and a real union are DYNAMIC.
+    assert_eq!(
+        ty("SELECT VALUE x FROM legacy AS x"),
+        bag(row(&[
+            ("n", PartiqlShape::Dynamic),
+            ("u", int()),
+            ("v", PartiqlShape::Dynamic)
+        ]))
+    );
+    assert_eq!(ty("SELECT VALUE x.u FROM legacy AS x"), bag(int()));
+}
+
+#[test]
+fn an_unsupported_key_adds_no_problem_of_its_own() {
+    let (_, problems) = plan("{'a': 1}[CAST(1 AS STRING)]");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+    let (_, problems) = plan("[1][1 + 1]");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+}
+
+#[test]
+fn an_alias_on_a_star_item_is_reported() {
+    let (_, problems) = plan("SELECT x.* AS y FROM [{'a': 1}] AS x");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+}
+
+/// The problems of `sql` (no invariant check: a limit may leave a partial plan).
+fn problems_of(sql: &str) -> Vec<ProblemCode> {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    problems.problems.iter().map(|p| p.code()).collect()
+}
+
+#[test]
+fn nested_star_items_do_not_multiply_problems_without_bound() {
+    let mut q = "SELECT nope.* FROM [1] AS v".to_string();
+    for _ in 0..12 {
+        q = format!("SELECT (SELECT VALUE w FROM ({q}) AS w).* FROM [1] AS u");
+    }
+    let problems = problems_of(&q);
+    assert!(
+        problems.len() <= partiql_irgen::MAX_PROBLEMS + 1,
+        "{} problems",
+        problems.len()
+    );
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded)
+            || problems.contains(&ProblemCode::NestingTooDeep),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn nested_star_items_do_not_copy_without_bound() {
+    let fields: String = (0..30).map(|i| format!("'a{i}': 1, ")).collect();
+    let mut q = "[1]".to_string();
+    // Few enough levels to stay within `MAX_NESTING`, wide enough to pass the copy limit.
+    for _ in 0..4 {
+        q = format!("(SELECT {{{fields}'z': (SELECT VALUE w FROM {q} AS w)}}.* FROM [1] AS v)");
+    }
+    let q = format!("SELECT VALUE w FROM {q} AS w");
+    let (_, problems) = plan(&q);
+    assert_eq!(problems, [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn a_plan_is_never_deeper_than_validation_allows() {
+    for levels in [20, 31, 42, 60] {
+        let mut q = "[1]".to_string();
+        for _ in 0..levels {
+            q = format!("(SELECT VALUE v FROM {q} AS v WHERE TRUE)");
+        }
+        // `plan` checks the invariants, depth included.
+        let (_, problems) = plan(&q);
+        assert!(
+            problems.is_empty() || problems == [ProblemCode::NestingTooDeep],
+            "{levels}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn other_statements_and_query_forms_are_reported() {
+    for sql in [
+        "CREATE TABLE foo",
+        "INSERT INTO foo VALUES (1)",
+        "VALUES (1, 2)",
+        "TABLE foo",
+        "SELECT 1",
+        "TUPLEUNION(a: 1)",
+        "SELECT VALUE v FROM t[*] AS v",
+        "`1`",
+        "SELECT t[*] FROM t",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+    }
+}
+
+#[test]
+fn a_local_qualified_variable_resolves_locals_first() {
+    assert_eq!(
+        ty("SELECT VALUE @x FROM t AS x"),
+        bag(row(&[("a", int()), ("b", string())]))
+    );
+}
+
+#[test]
+fn a_parenthesized_from_source_is_a_query_over_it() {
+    assert_eq!(ty("SELECT VALUE v FROM ([1, 2]) AS v"), bag(int()));
+    // A query block as a FROM source is ranged over, not coerced to a scalar.
+    assert_eq!(
+        ty("SELECT VALUE v FROM (SELECT VALUE w FROM [1] AS w) AS v"),
+        bag(int())
+    );
+}
+
+#[test]
+fn items_without_a_name_get_one_by_the_binder_rules() {
+    // An index step that is not a string key: a generated name.
+    let (p, _) = plan("SELECT t[0] FROM [[1]] AS t");
+    assert_eq!(root(&p).ty(), &bag(row(&[("_1", int())])));
+    // A key step with a variable key: a generated name.
+    let (p, _) = plan("SELECT t[x] FROM [{'a': 1}] AS t, [1] AS x");
+    assert!(root(&p).ty().kind().is_some());
+    // A CAST is named by its operand (the cast itself is not typed yet).
+    let (p, problems) = plan("SELECT CAST(x.a AS STRING) FROM t AS x");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", PartiqlShape::Dynamic)])));
+}
+
+#[test]
+fn a_typed_plan_too_deep_in_its_shapes_is_replaced() {
+    // Within the nesting limit as a query, but the nested array types make the typed plan
+    // deeper than it; or caught while converting. Either way the plan holds the invariants.
+    for n in [30, 40, 50, 60] {
+        let sql = format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        let (p, problems) = plan(&sql);
+        if problems.is_empty() {
+            assert_eq!(root(&p).ty().kind(), Some(ShapeKind::Array), "{n}");
+        } else {
+            assert_eq!(problems, [ProblemCode::NestingTooDeep], "{n}");
+            assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{n}");
+        }
+    }
+}
+
+#[test]
+fn a_listener_can_abort_on_a_text_without_one_statement() {
+    let parsed = partiql_parser::Parser::default()
+        .parse_statements("1; 2")
+        .unwrap();
+    let planner = Planner::new(partiql_irgen::PlannerOptions::default());
+    let aborted = planner
+        .plan(&session(), &parsed, &mut AbortOnError::default())
+        .unwrap_err();
+    assert_eq!(aborted.problem.code(), ProblemCode::NotImplemented);
+    assert!(aborted
+        .to_string()
+        .starts_with("planning aborted: ERROR NOT_IMPLEMENTED"));
+}
+
+#[test]
+fn sibling_star_items_share_one_copy_budget() {
+    // Each element expands a 30-field struct with `.*`, well under the plan-size limit on its
+    // own. 1,000 of them side by side pass it together.
+    let fields: Vec<String> = (0..30).map(|i| format!("'a{i}': 1")).collect();
+    let element = format!(
+        "(SELECT VALUE w FROM (SELECT {{{}}}.* FROM [1] AS v) AS w)",
+        fields.join(", ")
+    );
+    let one = format!("[{element}]");
+    let (_, problems) = plan(&one);
+    assert!(problems.is_empty(), "{problems:?}");
+    let many = format!("[{}]", vec![element; 1000].join(", "));
+    let (_, problems) = plan(&many);
+    assert_eq!(problems, [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn many_distinct_rows_collapse_to_one_struct() {
+    let rows: Vec<String> = (0..2000).map(|i| format!("{{'a{i}': 1}}")).collect();
+    let sql = format!("[{}]", rows.join(", "));
+    assert_eq!(
+        ty(&sql),
+        array(PartiqlShape::of(Static::Struct(StructType::new_any())))
+    );
+}
+
+#[test]
+fn integer_literals_past_bigint_are_decimals() {
+    assert_eq!(ty("9223372036854775807"), PartiqlShape::of(Static::Int64));
+    assert_eq!(
+        ty("9223372036854775808"),
+        PartiqlShape::of(Static::DecimalP(19, 0))
+    );
+}
+
+#[test]
+fn in_an_expression_a_table_comes_before_a_field_of_a_binding() {
+    // As in the reference typing: a name resolves to a local binding, then a table, then a
+    // field of a binding. So the table `anything` wins over the field `x.anything`.
+    let (p, problems) = plan("SELECT VALUE anything FROM [{'anything': 1}] AS x");
+    assert!(problems.is_empty());
+    let (proj, _) = projection(&p);
+    assert!(matches!(proj.op(), RexOp::Table { .. }), "{}", p.dump());
+}
+
+#[test]
+fn an_index_may_be_any_numeric() {
+    // As in the reference typing, any NUMERIC index is accepted, scaled or not.
+    assert_eq!(ty("SELECT VALUE n.arr[n.i] FROM nums AS n"), bag(int()));
+}
+
+/// `levels` nestings of `wrap` (which holds `{}` for the inner query) around `start`.
+fn nest(start: &str, wrap: &str, levels: usize) -> String {
+    (0..levels).fold(start.to_string(), |e, _| wrap.replace("{}", &e))
+}
+
+#[test]
+fn star_siblings_nested_are_bounded_by_type_size() {
+    let sql = format!(
+        "SELECT VALUE w FROM {} AS w",
+        nest("[{'a': 1}]", "(SELECT x.*, x.*, x.* FROM {} AS x)", 9)
+    );
+    assert!(problems_of(&sql).contains(&ProblemCode::LimitExceeded));
+}
+
+#[test]
+fn tuple_union_nesting_is_bounded() {
+    let sql = nest(
+        "[{'a': 1}]",
+        "(SELECT VALUE TUPLEUNION(x, x, x, x) FROM {} AS x)",
+        9,
+    );
+    assert!(problems_of(&sql).contains(&ProblemCode::LimitExceeded));
+}
+
+#[test]
+fn a_wide_row_under_select_star_is_bounded() {
+    let fields: Vec<String> = (0..2000).map(|i| format!("'a{i}': 1")).collect();
+    let sql = format!("SELECT * FROM [{{{}}}] AS x", fields.join(", "));
+    assert_eq!(problems_of(&sql), [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn many_references_to_a_wide_binding_are_bounded() {
+    let fields: Vec<String> = (0..1000).map(|i| format!("'a{i}': 1")).collect();
+    let refs = vec!["x"; 3000].join(", ");
+    let sql = format!(
+        "SELECT VALUE [{refs}] FROM [{{{}}}] AS x",
+        fields.join(", ")
+    );
+    assert_eq!(problems_of(&sql), [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn long_names_in_problems_are_clipped() {
+    let name = "z".repeat(100_000);
+    let parsed = partiql_parser::Parser::default().parse(&name).unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    assert_eq!(problems.problems[0].code(), ProblemCode::VarRefNotFound);
+    assert!(problems.problems[0].message().len() < 1000);
+}
+
+#[test]
+fn ordinary_queries_over_wide_tables_plan() {
+    for sql in [
+        "SELECT * FROM w500 AS x".to_string(),
+        "SELECT * FROM w1000 AS x".to_string(),
+        format!(
+            "SELECT {} FROM w1000 AS x",
+            (0..200)
+                .map(|i| format!("x.c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        format!(
+            "SELECT {} FROM w1000 AS x",
+            (0..200)
+                .map(|i| format!("c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ] {
+        let (_, problems) = plan(&sql);
+        assert!(problems.is_empty(), "{}: {problems:?}", &sql[..30]);
+    }
+}
+
+#[test]
+fn problem_messages_stay_small_under_nested_stars() {
+    // A long name in a problem's message, repeated by star items around it.
+    let long = "z".repeat(100_000);
+    for inner in [
+        format!("SELECT v.{long}.* FROM [1] AS v"),
+        // A string key: kept below the parser's debug-build limit on literal length.
+        format!(
+            "SELECT {{'a': 1}}['{}'].* FROM [1] AS v",
+            "z".repeat(20_000)
+        ),
+    ] {
+        let sql = nest(
+            &inner,
+            "SELECT (SELECT VALUE w FROM ({}) AS w).* FROM [1] AS u",
+            4,
+        );
+        let parsed = partiql_parser::Parser::default().parse(&sql).unwrap();
+        let mut problems = Collector::default();
+        Planner::default()
+            .plan(&session(), &parsed, &mut problems)
+            .unwrap();
+        let bytes: usize = problems.problems.iter().map(|p| p.message().len()).sum();
+        assert!(!problems.problems.is_empty());
+        assert!(bytes < 100_000, "{bytes} message bytes");
+    }
+}
+
+/// 100 sibling star items, each copying `text` (a 20,000-character literal or name, below the
+/// parser's debug-build limit on literal length) once per field of a 50-field row. Without the
+/// text counted the copies stay far under the budget; with it they pass it.
+fn sibling_stars_copying(text_expr: &str) -> String {
+    let fields: Vec<String> = (0..50).map(|i| format!("'a{i}': 1")).collect();
+    let element = format!(
+        "(SELECT VALUE w FROM (SELECT {{'k': {text_expr}, 'r': x}}.r.* FROM [{{{}}}] AS x) AS w)",
+        fields.join(", ")
+    );
+    format!("[{}]", vec![element; 100].join(", "))
+}
+
+#[test]
+fn long_literals_copied_by_star_items_are_bounded() {
+    let sql = sibling_stars_copying(&format!("'{}'", "z".repeat(20_000)));
+    assert_eq!(problems_of(&sql), [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn long_symbols_copied_by_star_items_are_bounded() {
+    let sql = sibling_stars_copying(&format!("{{x: 1}}.{}", "z".repeat(20_000)));
+    assert_eq!(problems_of(&sql), [ProblemCode::LimitExceeded]);
+}
+
+#[test]
+fn unresolved_names_over_a_wide_binding_are_bounded() {
+    // Each unresolved name scans every field in scope.
+    let fields: Vec<String> = (0..3000).map(|i| format!("'a{i}': 1")).collect();
+    let sql = format!(
+        "SELECT VALUE [{}] FROM [{{{}}}] AS x",
+        vec!["q"; 1000].join(", "),
+        fields.join(", ")
+    );
+    let problems = problems_of(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{}",
+        problems.len()
+    );
+}
+
+#[test]
+fn the_limit_is_the_only_problem_it_causes() {
+    // Columns that exist are not reported as unresolved once the limit trips.
+    let cols: Vec<String> = (0..1000).map(|i| format!("c{}", i % 1000)).collect();
+    let sql = format!(
+        "SELECT VALUE [{}] FROM w1000 AS x",
+        vec![cols.join(", "); 3].join(", ")
+    );
+    let problems = problems_of(&sql);
+    assert_eq!(problems, [ProblemCode::LimitExceeded]);
+}
+
+/// A catalog named `name` holding one table `t` of `BAG(ROW(a: INT))`.
+#[derive(Debug)]
+struct Named(String);
+
+impl TypedCatalog for Named {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn get_table(&self, _session: &Session, name: &Name) -> Option<Table> {
+        (name.name() == "t").then(|| Table::new(name.clone(), bag(row(&[("a", int())]))))
+    }
+
+    fn resolve_table(&self, _session: &Session, id: &Identifier) -> Option<Name> {
+        let head = id.parts().next()?;
+        head.matches("t").then(|| Name::of(["t"]).unwrap())
+    }
+
+    fn has_namespaces(&self) -> bool {
+        false
+    }
+}
+
+/// The problem codes of `sql` in a session whose catalogs `foo` and `FOO` differ only in case.
+fn problems_with_case_twins(sql: &str) -> Vec<ProblemCode> {
+    let session = Session::builder()
+        .catalog("default")
+        .catalogs([
+            Arc::new(Tables(vec![])) as Arc<dyn TypedCatalog>,
+            Arc::new(Named("foo".into())) as Arc<dyn TypedCatalog>,
+            Arc::new(Named("FOO".into())) as Arc<dyn TypedCatalog>,
+        ])
+        .build()
+        .unwrap();
+    let parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session, &parsed, &mut problems)
+        .unwrap();
+    problems.problems.iter().map(|p| p.code()).collect()
+}
+
+#[test]
+fn an_ambiguous_catalog_qualifier_is_an_unresolved_name() {
+    // A regular `Foo` matches both catalogs: the query's own problem, not an internal error.
+    assert_eq!(
+        problems_with_case_twins("Foo.t"),
+        [ProblemCode::VarRefNotFound]
+    );
+    // A delimited qualifier picks one catalog.
+    assert!(problems_with_case_twins("\"foo\".t").is_empty());
+    // When a later lookup resolves the name, nothing is reported.
+    assert!(
+        problems_with_case_twins("SELECT VALUE Foo.t FROM [{'Foo': {'t': 1}}] AS x").is_empty()
+    );
+}
+
+#[test]
+fn problem_messages_count_toward_the_plan_size() {
+    // Many unresolved names, each reported with the (clipped) names in scope.
+    let alias = "b".repeat(200);
+    let sql = format!(
+        "SELECT VALUE [{}] FROM [{{'b': 1}}] AS {alias}",
+        vec!["a"; 300_000].join(", ")
+    );
+    let problems = problems_of(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{}",
+        problems.len()
+    );
+}
+
+#[test]
+fn path_steps_on_absent_values_never_succeed() {
+    // NULL and MISSING are typed `Undefined`, which is neither dynamic nor a struct or array.
+    assert_eq!(
+        problems_of("NULL.a"),
+        [ProblemCode::PathSymbolNeverSucceeds]
+    );
+    assert_eq!(
+        problems_of("MISSING['a']"),
+        [ProblemCode::PathKeyNeverSucceeds]
+    );
+    assert_eq!(
+        problems_of("NULL[0]"),
+        [ProblemCode::PathIndexNeverSucceeds]
+    );
+    // A failed key step is seen as `Undefined`, so a step after it fails too.
+    assert_eq!(
+        problems_of("{'a': 1}['b'].c"),
+        [
+            ProblemCode::PathKeyNeverSucceeds,
+            ProblemCode::PathSymbolNeverSucceeds
+        ]
+    );
+}

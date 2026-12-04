@@ -1,10 +1,10 @@
-//! Ledger controls: the ratchet fails on each kind of drift, and the pass lists hold only
-//! known ids.
+//! Ledger controls: the ratchet and the pending check fail on each kind of drift, and the pass
+//! and pending lists hold only known ids.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use partiql_conformance_typing::golden::{self, Suite};
-use partiql_conformance_typing::ledger::{self, parse, ratchet};
+use partiql_conformance_typing::ledger::{self, parse, pending, ratchet};
 
 fn set(ids: &[&str]) -> BTreeSet<String> {
     ids.iter().map(|s| s.to_string()).collect()
@@ -70,6 +70,69 @@ fn a_filtered_run_judges_only_the_cases_it_ran() {
     .is_ok());
 }
 
+fn reasons(ids: &[(&str, &str)]) -> BTreeMap<String, String> {
+    ids.iter()
+        .map(|(i, r)| (i.to_string(), r.to_string()))
+        .collect()
+}
+
+#[test]
+fn pending_holds_when_every_failing_case_has_a_reason() {
+    let known = set(&["a/1", "a/2", "a/3"]);
+    let p = reasons(&[("a/2", "why"), ("a/3", "why")]);
+    assert!(pending(&p, &listed(&["a/1"]), &known, &known, &set(&["a/1"])).is_ok());
+    // Under a filter, a pending case that did not run is not judged.
+    assert!(pending(
+        &p,
+        &listed(&["a/1"]),
+        &known,
+        &set(&["a/1"]),
+        &set(&["a/1"])
+    )
+    .is_ok());
+}
+
+#[test]
+fn pending_fails_on_each_kind_of_drift() {
+    let known = set(&["a/1", "a/2", "a/3"]);
+    let what = |p: &BTreeMap<String, String>, l: &[&str], passing: &[&str]| {
+        pending(p, &listed(l), &known, &known, &set(passing)).unwrap_err()
+    };
+    let one = |id: &str, w: &str| vec![(id.to_string(), w.to_string())];
+    assert_eq!(
+        what(&reasons(&[("a/2", "why")]), &["a/1"], &["a/1"]),
+        one("a/3", "fails, but is not pending; add it with a reason")
+    );
+    assert_eq!(
+        what(
+            &reasons(&[("a/2", "why"), ("a/3", "why")]),
+            &["a/1"],
+            &["a/1", "a/3"]
+        ),
+        one("a/3", "pending, but passes; move it to the pass list")
+    );
+    assert_eq!(
+        what(&reasons(&[("a/2", ""), ("a/3", "why")]), &["a/1"], &["a/1"]),
+        one("a/2", "pending without a reason")
+    );
+    assert_eq!(
+        what(
+            &reasons(&[("a/1", "why"), ("a/2", "w"), ("a/3", "w")]),
+            &["a/1"],
+            &["a/1"]
+        ),
+        one("a/1", "both passing and pending")
+    );
+    assert_eq!(
+        what(
+            &reasons(&[("a/2", "w"), ("a/3", "w"), ("a/9", "w")]),
+            &["a/1"],
+            &["a/1"]
+        ),
+        one("a/9", "pending, but no such case")
+    );
+}
+
 #[test]
 fn parse_rejects_a_duplicate_and_reads_reasons() {
     let e = parse("a/1\n# comment\n\na/1\n").unwrap_err();
@@ -92,9 +155,13 @@ fn the_ledgers_name_only_known_cases() {
     for suite in [Suite::Typer, Suite::Fixtures] {
         let known: BTreeSet<String> = g.records(suite).iter().map(|r| r.id.clone()).collect();
         let l = ledger::read(&ledger::pass_list_path(suite)).expect("ledger");
-        for id in l.keys() {
+        let p = ledger::read(&ledger::pending_list_path(suite)).expect("pending");
+        for id in l.keys().chain(p.keys()) {
             assert!(known.contains(id), "{}: unknown {id}", suite.name());
         }
+        // Every case is passing or pending, never both.
+        assert_eq!(l.len() + p.len(), known.len(), "{}", suite.name());
+        assert!(l.keys().all(|id| !p.contains_key(id)), "{}", suite.name());
     }
     let rt = ledger::read(&ledger::ledger_root().join("round-trip.txt")).expect("ledger");
     for k in rt.keys() {
@@ -106,4 +173,21 @@ fn the_ledgers_name_only_known_cases() {
         };
         assert!(g.records(suite).iter().any(|r| r.id == id), "{k}: unknown");
     }
+}
+
+#[test]
+fn check_suite_reports_every_drift_with_the_case_outcome() {
+    use partiql_conformance_typing::runner::{check_suite, NoProducer};
+    // A producer that handles nothing fails every listed case, and leaves failing cases that
+    // the pending list does not have (the listed ones).
+    let e = check_suite(Suite::Typer, &NoProducer).unwrap_err();
+    assert!(e.starts_with("typer ledger:\n"), "{e}");
+    assert!(
+        e.contains("TestProvider/003: listed as passing, but fails (not produced)"),
+        "{e}"
+    );
+    assert!(
+        !e.contains("TestProvider/003: fails, but is not pending; add it with a reason"),
+        "a listed case is reported once, as a regression"
+    );
 }

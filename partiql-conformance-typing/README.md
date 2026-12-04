@@ -11,9 +11,12 @@ and the tools to hold a typer to them. Not published.
   and `tpc_ds/`), loaded by `catalog` with the rules described there.
 - `data/MANIFEST.json`: the format id, the reference version, per-suite tallies, and every
   file's size, record count and SHA-256; `golden::load` checks all of it.
-- `ledger/typer.txt`, `ledger/fixtures.txt`: per-suite pass lists, held as a ratchet (a
-  listed case that fails, or a passing case that is not listed, fails the run). Empty until a
-  typer is plugged in through `runner::Producer`.
+- `ledger/typer.txt`, `ledger/fixtures.txt`: per-suite pass lists of the typed planner
+  (`partiql-irgen`, plugged in through `runner::Producer` by `tests/conformance.rs`), held as a
+  ratchet (a listed case that fails, or a passing case that is not listed, fails the run).
+- `ledger/typer-pending.txt`, `ledger/fixtures-pending.txt`: every other case, with the reason
+  it does not pass yet (a pending case that passes, or a failing case that is not pending,
+  fails the run).
 - `ledger/round-trip.txt`: golden plans that partiql-ir cannot hold whole, with the reason.
 
 ```

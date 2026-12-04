@@ -448,13 +448,16 @@ impl PrettyDoc for Expr {
             Expr::Between(inner) => inner.pretty_doc(arena),
             Expr::In(inner) => inner.pretty_doc(arena),
             Expr::Overlaps(inner) => inner.pretty_doc(arena),
+            Expr::IsType(inner) => inner.pretty_doc(arena),
             Expr::Case(inner) => inner.pretty_doc(arena),
             Expr::Struct(inner) => inner.pretty_doc(arena),
             Expr::Bag(inner) => inner.pretty_doc(arena),
             Expr::List(inner) => inner.pretty_doc(arena),
+            Expr::Map(inner) => inner.pretty_doc(arena),
             Expr::Path(inner) => inner.pretty_doc(arena),
             Expr::Call(inner) => inner.pretty_doc(arena),
             Expr::CallAgg(inner) => inner.pretty_doc(arena),
+            Expr::WindowCall(inner) => inner.pretty_doc(arena),
             Expr::GraphMatch(inner) => inner.pretty_doc(arena),
             Expr::Query(inner) => {
                 let inner = inner.pretty_doc(arena).group();
@@ -591,8 +594,12 @@ impl PrettyDoc for Type {
             Type::RealType => arena.text("REAL"),
             Type::DoublePrecisionType => arena.text("DOUBLE PRECISION"),
             Type::TimestampType => arena.text("TIMESTAMP"),
-            Type::CharacterType => arena.text("CHAR"),
-            Type::CharacterVaryingType => arena.text("VARCHAR"),
+            Type::CharacterType(None) => arena.text("CHAR"),
+            Type::CharacterType(Some(n)) => arena.text(format!("CHAR({n})")),
+            // the two-word spelling, which cannot be read as an expression, so it parses back as
+            // the type wherever a type is written (IsType prints `VARCHAR` instead, see there)
+            Type::CharacterVaryingType(None) => arena.text("CHARACTER VARYING"),
+            Type::CharacterVaryingType(Some(n)) => arena.text(format!("CHARACTER VARYING({n})")),
             Type::MissingType => arena.text("MISSING"),
             Type::StringType => arena.text("STRING"),
             Type::SymbolType => arena.text("SYMBOL"),
@@ -607,6 +614,12 @@ impl PrettyDoc for Type {
             Type::BagType => arena.text("BAG"),
             Type::AnyType => arena.text("ANY"),
             Type::IntervalType(q) => arena.text("INTERVAL ").append(q.pretty_doc(arena)),
+            Type::MapType(k, v) => arena
+                .text("MAP<")
+                .append(k.pretty_doc(arena))
+                .append(arena.text(", "))
+                .append(v.pretty_doc(arena))
+                .append(arena.text(">")),
         }
     }
 }
@@ -720,6 +733,7 @@ impl PrettyDoc for BinOp {
             BinOpKind::And => (PRETTY_INDENT_MINOR_NEST, "AND"),
             BinOpKind::Or => (PRETTY_INDENT_MINOR_NEST, "OR"),
             BinOpKind::Concat => (0, "||"),
+            BinOpKind::Ampersand => (0, "&"),
             BinOpKind::Eq => (0, "="),
             BinOpKind::Gt => (0, ">"),
             BinOpKind::Gte => (0, ">="),
@@ -976,6 +990,62 @@ impl PrettyDoc for Struct {
     }
 }
 
+impl PrettyDoc for Map {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let entries = self.entries.iter().map(|expr_pair| {
+            let k = expr_pair.first.pretty_doc(arena);
+            let v = expr_pair.second.pretty_doc(arena);
+            let sep = arena.text(": ");
+
+            k.append(sep).group().append(v).group()
+        });
+        let entries = pretty_seq_doc(
+            entries,
+            "{",
+            None,
+            "}",
+            ",",
+            PRETTY_INDENT_MINOR_NEST,
+            arena,
+        );
+        arena.text("MAP ").append(entries)
+    }
+}
+
+impl PrettyDoc for IsType {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let IsType { value, ty, not } = self;
+        // after IS, a varying character string type prints as one word: two words there read as
+        // a type and an alias
+        let ty_doc = match ty {
+            Type::CharacterVaryingType(None) => arena.text("VARCHAR"),
+            Type::CharacterVaryingType(Some(n)) => arena.text(format!("VARCHAR({n})")),
+            ty => ty.pretty_doc(arena),
+        };
+        let expr = arena
+            .intersperse(
+                [
+                    value.pretty_doc(arena),
+                    arena.text(if *not { "IS NOT" } else { "IS" }),
+                    ty_doc,
+                ],
+                arena.space(),
+            )
+            .group();
+        pretty_parenthesized_doc(expr, arena).group()
+    }
+}
+
 impl PrettyDoc for StructLit {
     fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
     where
@@ -1079,6 +1149,68 @@ impl PrettyDoc for CallAgg {
         name.append(arena.text("("))
             .append(list.nest(PRETTY_INDENT_MINOR_NEST))
             .append(arena.text(")"))
+    }
+}
+
+impl PrettyDoc for WindowCall {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let WindowCall {
+            call,
+            null_treatment,
+            window,
+        } = self;
+        let mut parts = vec![call.pretty_doc(arena)];
+        match null_treatment {
+            Some(NullTreatment::RespectNulls) => parts.push(arena.text("RESPECT NULLS")),
+            Some(NullTreatment::IgnoreNulls) => parts.push(arena.text("IGNORE NULLS")),
+            None => {}
+        }
+        parts.push(arena.text("OVER"));
+        parts.push(match window {
+            WindowNameOrSpec::Name(name) => name.pretty_doc(arena),
+            WindowNameOrSpec::Spec(spec) => spec.pretty_doc(arena),
+        });
+        arena.intersperse(parts, arena.space()).group()
+    }
+}
+
+impl PrettyDoc for WindowSpec {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let WindowSpec {
+            existing_name,
+            partition_by,
+            order_by,
+        } = self;
+        let mut parts = vec![];
+        if let Some(name) = existing_name {
+            parts.push(name.pretty_doc(arena));
+        }
+        if !partition_by.is_empty() {
+            parts.push(pretty_prefixed_doc(
+                "PARTITION BY",
+                pretty_list(partition_by, PRETTY_INDENT_MINOR_NEST, arena),
+                arena,
+            ));
+        }
+        if let Some(order_by) = order_by {
+            parts.push(order_by.pretty_doc(arena));
+        }
+        let inner = arena.intersperse(parts, arena.space());
+        arena
+            .text("(")
+            .append(inner)
+            .append(arena.text(")"))
+            .group()
     }
 }
 

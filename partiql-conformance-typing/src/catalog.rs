@@ -30,7 +30,6 @@ use partiql_catalog::typed::{
 };
 use partiql_types::{
     ArrayType, BagType, PartiqlNoIdShapeBuilder, PartiqlShape, Static, StructField, StructType,
-    TypeParams,
 };
 
 use crate::golden::{err, walk, Error, Record};
@@ -109,10 +108,6 @@ fn count_of(e: Option<&Element>, what: &str) -> Result<usize, Error> {
         .ok_or_else(|| err(format!("{what}: not a non-negative integer")))
 }
 
-fn st(b: &mut PartiqlNoIdShapeBuilder, t: Static) -> PartiqlShape {
-    b.new_static_with_params(t, TypeParams::default())
-}
-
 /// The shape of one schema type (see the module documentation).
 pub fn shape_of(e: &Element, what: &str) -> Result<PartiqlShape, Error> {
     shape(&mut PartiqlNoIdShapeBuilder::default(), e, what)
@@ -120,7 +115,7 @@ pub fn shape_of(e: &Element, what: &str) -> Result<PartiqlShape, Error> {
 
 fn shape(b: &mut PartiqlNoIdShapeBuilder, e: &Element, what: &str) -> Result<PartiqlShape, Error> {
     match e.ion_type() {
-        IonType::String | IonType::Symbol => atomic(b, text_of(e, what)?, what),
+        IonType::String | IonType::Symbol => atomic(text_of(e, what)?, what),
         IonType::List => {
             let mut members: Vec<PartiqlShape> = Vec::new();
             for (i, m) in e
@@ -147,22 +142,22 @@ fn shape(b: &mut PartiqlNoIdShapeBuilder, e: &Element, what: &str) -> Result<Par
     }
 }
 
-fn atomic(b: &mut PartiqlNoIdShapeBuilder, name: &str, what: &str) -> Result<PartiqlShape, Error> {
+fn atomic(name: &str, what: &str) -> Result<PartiqlShape, Error> {
     Ok(match name {
         "any" => PartiqlShape::Dynamic,
-        "bool" => st(b, Static::Bool),
-        "int16" => st(b, Static::Int16),
-        "int32" => st(b, Static::Int32),
-        "int64" => st(b, Static::Int64),
-        "int" => st(b, Static::NumericP(38, 0)),
-        "decimal" => st(b, Static::DecimalP(38, 0)),
-        "float32" | "float64" => st(b, Static::Float64),
-        "string" => st(b, Static::String),
-        "blob" => st(b, Static::Blob(LOB_LENGTH)),
-        "clob" => st(b, Static::Clob(LOB_LENGTH)),
-        "date" => st(b, Static::Date),
-        "time" => st(b, Static::Time(DEFAULT_TIME_PRECISION)),
-        "timestamp" => st(b, Static::Timestamp(DEFAULT_TIME_PRECISION)),
+        "bool" => PartiqlShape::of(Static::Bool),
+        "int16" => PartiqlShape::of(Static::Int16),
+        "int32" => PartiqlShape::of(Static::Int32),
+        "int64" => PartiqlShape::of(Static::Int64),
+        "int" => PartiqlShape::of(Static::NumericP(38, 0)),
+        "decimal" => PartiqlShape::of(Static::DecimalP(38, 0)),
+        "float32" | "float64" => PartiqlShape::of(Static::Float64),
+        "string" => PartiqlShape::of(Static::String),
+        "blob" => PartiqlShape::of(Static::Blob(LOB_LENGTH)),
+        "clob" => PartiqlShape::of(Static::Clob(LOB_LENGTH)),
+        "date" => PartiqlShape::of(Static::Date),
+        "time" => PartiqlShape::of(Static::Time(DEFAULT_TIME_PRECISION)),
+        "timestamp" => PartiqlShape::of(Static::Timestamp(DEFAULT_TIME_PRECISION)),
         other => return Err(err(format!("{what}: unsupported type `{other}`"))),
     })
 }
@@ -187,18 +182,18 @@ fn complex(
     Ok(match ty {
         "bag" => {
             let i = items(b)?;
-            st(b, Static::Bag(BagType::new(Box::new(i))))
+            PartiqlShape::of(Static::Bag(BagType::new(Box::new(i))))
         }
         "list" => {
             let i = items(b)?;
-            st(b, Static::Array(ArrayType::new(Box::new(i))))
+            PartiqlShape::of(Static::Array(ArrayType::new(Box::new(i))))
         }
         "decimal" => {
             let p = count_of(get("precision"), &format!("{what}.precision"))?;
             let sc = count_of(get("scale"), &format!("{what}.scale"))?;
-            st(b, Static::DecimalP(p, sc))
+            PartiqlShape::of(Static::DecimalP(p, sc))
         }
-        "string" => st(b, Static::String),
+        "string" => PartiqlShape::of(Static::String),
         "struct" => {
             let mut closed = false;
             if let Some(c) = get("constraints") {
@@ -236,9 +231,9 @@ fn complex(
                 ));
             }
             if closed {
-                st(b, Static::Struct(StructType::new_row(out)))
+                PartiqlShape::of(Static::Struct(StructType::new_row(out)))
             } else {
-                st(b, Static::Struct(StructType::new_any()))
+                PartiqlShape::of(Static::Struct(StructType::new_any()))
             }
         }
         other => return Err(err(format!("{what}: unknown complex type `{other}`"))),

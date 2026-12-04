@@ -1,0 +1,54 @@
+---
+source: partiql/tests/pretty.rs
+expression: doc
+---
+========================================================================================================================================================================================================
+SELECT CAST(t.a AS CHARACTER VARYING(20)) AS a, CAST(t.b AS DOUBLE PRECISION) AS b, CAST(t.c AS CHAR VARYING) AS c FROM t
+========================================================================================================================================================================================================
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+SELECT CAST(t.a, "AS":CHARACTER VARYING(20)) AS a, CAST(t.b, "AS":DOUBLE PRECISION) AS b, CAST(t.c, "AS":CHARACTER VARYING) AS c FROM t
+
+------------------------------------------------------------------------------------------------------------------------
+SELECT CAST(t.a, "AS":CHARACTER VARYING(20)) AS a, CAST(t.b, "AS":DOUBLE PRECISION) AS b, CAST(t.c,
+    "AS":CHARACTER VARYING) AS c
+FROM t
+
+--------------------------------------------------------------------------------
+SELECT CAST(t.a, "AS":CHARACTER VARYING(20)) AS a, CAST(t.b,
+    "AS":DOUBLE PRECISION) AS b, CAST(t.c, "AS":CHARACTER VARYING) AS c
+FROM t
+
+----------------------------------------
+SELECT CAST(t.a,
+    "AS":CHARACTER VARYING(20)) AS a,
+  CAST(t.b, "AS":DOUBLE PRECISION) AS b,
+  CAST(t.c, "AS":CHARACTER VARYING) AS c
+FROM t
+
+------------------------------
+SELECT CAST(t.a,
+    "AS":CHARACTER VARYING(20)) AS a,
+  CAST(t.b,
+    "AS":DOUBLE PRECISION) AS b,
+  CAST(t.c,
+    "AS":CHARACTER VARYING) AS c
+FROM t
+
+--------------------
+SELECT CAST(t.a,
+    "AS":CHARACTER VARYING(20)) AS a,
+  CAST(t.b,
+    "AS":DOUBLE PRECISION) AS b,
+  CAST(t.c,
+    "AS":CHARACTER VARYING) AS c
+FROM t
+
+----------
+SELECT CAST(t.a,
+    "AS":CHARACTER VARYING(20)) AS a,
+  CAST(t.b,
+    "AS":DOUBLE PRECISION) AS b,
+  CAST(t.c,
+    "AS":CHARACTER VARYING) AS c
+FROM t

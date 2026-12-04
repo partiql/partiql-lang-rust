@@ -240,6 +240,10 @@ fn type_to_str(ty: &ast::Type) -> String {
             .map(custom_type_part_to_str)
             .collect::<Vec<_>>()
             .join(" "),
+        Type::CharacterType(None) => "CHAR".to_string(),
+        Type::CharacterType(Some(n)) => format!("CHAR({n})"),
+        Type::CharacterVaryingType(None) => "CHARACTER VARYING".to_string(),
+        Type::CharacterVaryingType(Some(n)) => format!("CHARACTER VARYING({n})"),
         _ => format!("{ty:?}"),
     }
 }
@@ -275,6 +279,7 @@ impl ToDot<ast::BinOp> for AstToDot {
             BinOpKind::Lte => "<=",
             BinOpKind::Ne => "<>",
             BinOpKind::Is => "IS",
+            BinOpKind::Ampersand => "&",
             _ => "Unknown binary operator",
         };
         let id = out.node_auto_labelled(lbl).id();

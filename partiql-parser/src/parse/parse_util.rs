@@ -4,7 +4,7 @@ use crate::parse::parser_state::ParserState;
 use crate::ParseError;
 use bitflags::bitflags;
 use partiql_ast::ast::{Expr, Lit};
-use partiql_common::node::NodeIdGenerator;
+use partiql_common::node::{IdAnnotated, NodeId, NodeIdGenerator};
 use partiql_common::syntax::location::{ByteOffset, BytePosition};
 
 bitflags! {
@@ -242,6 +242,35 @@ pub(crate) fn expr_to_lit<'a>(expr: ast::Expr) -> LitFlattenResult<'a, ast::AstN
     }
 }
 
+/// Whether `call` is one of the window functions (any case):
+/// `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`, `CUME_DIST()` or `ROW_NUMBER()`, or `LEAD` or
+/// `LAG` of an expression with an optional non-negative integer-literal offset and an optional
+/// default.
+/// Only `LEAD` and `LAG` take a null treatment (`with_null_treatment`).
+pub(crate) fn is_window_function(call: &ast::Call, with_null_treatment: bool) -> bool {
+    // a quoted name such as `"LAG"` is a user function, not a window function
+    if call.func_name.case != ast::CaseSensitivity::CaseInsensitive {
+        return false;
+    }
+    let positional = call
+        .args
+        .iter()
+        .all(|a| matches!(a.node, ast::CallArg::Positional(_)));
+    match call.func_name.value.to_ascii_uppercase().as_str() {
+        "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" | "ROW_NUMBER" => {
+            call.args.is_empty() && !with_null_treatment
+        }
+        "LEAD" | "LAG" => {
+            let offset_ok = call.args.get(1).is_none_or(|a| {
+                matches!(&a.node, ast::CallArg::Positional(e)
+                    if matches!(e.as_ref(), Expr::Lit(l) if matches!(l.node, Lit::Int64Lit(n) if n >= 0)))
+            });
+            positional && (1..=3).contains(&call.args.len()) && offset_ok
+        }
+        _ => false,
+    }
+}
+
 /// The interval field named `name` (case-insensitive), e.g. `DAY`.
 pub(crate) fn datetime_field(name: &str) -> Option<ast::DatetimeField> {
     use ast::DatetimeField as F;
@@ -381,4 +410,236 @@ pub(crate) fn is_i64_min_magnitude(expr: &Expr, text: &str) -> bool {
     matches!(expr, Expr::Lit(l) if l.node == Lit::DecimalLit(I64_MIN_MAGNITUDE))
         && !text.is_empty()
         && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The largest length of a character string type, `CHAR(n)` or `VARCHAR(n)`.
+const MAX_CHAR_LENGTH: i64 = i32::MAX as i64;
+
+/// The error for a character string type's length that is not one integer from 1 to
+/// [`MAX_CHAR_LENGTH`].
+pub(crate) fn char_length_error() -> String {
+    format!("a character string length must be an integer from 1 to {MAX_CHAR_LENGTH}")
+}
+
+/// The character string type, [`ast::Type::CharacterType`] or [`ast::Type::CharacterVaryingType`],
+/// for the unquoted one-word name `name` (`CHAR`, `CHARACTER` or `VARCHAR`, any case), or `None`
+/// for any other name. `length` is the written length, if any.
+fn char_type_of_name(name: &str, length: Option<u32>) -> Option<ast::Type> {
+    match name.to_ascii_uppercase().as_str() {
+        "CHAR" | "CHARACTER" => Some(ast::Type::CharacterType(length)),
+        "VARCHAR" => Some(ast::Type::CharacterVaryingType(length)),
+        _ => None,
+    }
+}
+
+/// A character string length written as the integer `n`: 1 to [`MAX_CHAR_LENGTH`].
+fn char_length(n: i64) -> Result<u32, String> {
+    if (1..=MAX_CHAR_LENGTH).contains(&n) {
+        Ok(n as u32)
+    } else {
+        Err(char_length_error())
+    }
+}
+
+/// The length in the parenthesized parameters `args` of a character string type: none, or one
+/// integer from 1 to [`MAX_CHAR_LENGTH`].
+fn char_length_param(args: &[ast::CustomTypeParam]) -> Result<Option<u32>, String> {
+    match args {
+        [] => Ok(None),
+        [ast::CustomTypeParam::Lit(Lit::Int64Lit(n))] => char_length(*n).map(Some),
+        _ => Err(char_length_error()),
+    }
+}
+
+/// A SQL type name made of two words: `CHARACTER VARYING [(n)]` and `CHAR VARYING [(n)]` are
+/// [`ast::Type::CharacterVaryingType`], the shape `VARCHAR [(n)]` has, and `DOUBLE PRECISION`
+/// is [`ast::Type::DoublePrecisionType`] (case-insensitive); `args` are the parenthesized
+/// parameters of the second word. `None` for any other pair of words, and an error for a
+/// length that is not one integer from 1 to [`MAX_CHAR_LENGTH`].
+pub(crate) fn two_word_type(
+    first: &str,
+    second: &str,
+    args: Vec<ast::CustomTypeParam>,
+) -> Option<Result<ast::Type, String>> {
+    let (a, b) = (first.to_ascii_uppercase(), second.to_ascii_uppercase());
+    match (a.as_str(), b.as_str()) {
+        ("CHARACTER" | "CHAR", "VARYING") => {
+            Some(char_length_param(&args).map(ast::Type::CharacterVaryingType))
+        }
+        ("DOUBLE", "PRECISION") if args.is_empty() => Some(Ok(ast::Type::DoublePrecisionType)),
+        _ => None,
+    }
+}
+
+/// A type position's `expr`, written as an expression (a cast target, a named argument, the
+/// right side of IS), as a character string type when it is one:
+/// the unquoted name `CHAR`, `CHARACTER` or `VARCHAR` (any case), alone or called with one length
+/// (`VARCHAR(3)`), is the `Type` that every spelling of the type has. `None` for any other
+/// expression, which stays an expression; an error for a length that is not one integer from 1
+/// to [`MAX_CHAR_LENGTH`].
+pub(crate) fn cast_char_type(expr: &Expr) -> Option<Result<ast::Type, String>> {
+    let unquoted = |name: &ast::SymbolPrimitive| name.case == ast::CaseSensitivity::CaseInsensitive;
+    match expr {
+        Expr::VarRef(v)
+            if unquoted(&v.node.name) && v.node.qualifier == ast::ScopeQualifier::Unqualified =>
+        {
+            char_type_of_name(&v.node.name.value, None).map(Ok)
+        }
+        Expr::Call(c) if unquoted(&c.node.func_name) => {
+            // a call of another name is not a type
+            let ty = char_type_of_name(&c.node.func_name.value, None)?;
+            let length = match c.node.args.as_slice() {
+                [arg] => match &arg.node {
+                    ast::CallArg::Positional(e) => match e.as_ref() {
+                        Expr::Lit(l) => match l.node {
+                            Lit::Int64Lit(n) => char_length(n),
+                            _ => Err(char_length_error()),
+                        },
+                        _ => Err(char_length_error()),
+                    },
+                    _ => Err(char_length_error()),
+                },
+                _ => Err(char_length_error()),
+            };
+            Some(length.map(|n| match ty {
+                ast::Type::CharacterType(_) => ast::Type::CharacterType(Some(n)),
+                _ => ast::Type::CharacterVaryingType(Some(n)),
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// The arguments of a call, with each named argument whose value is a character string type
+/// (see [`cast_char_type`]) turned into a named type argument, so that the type has the one shape
+/// it has everywhere: the target of a cast form (`CAST(x AS VARCHAR(3))`, which the special form
+/// writes as the named argument `"AS": VARCHAR(3)`) and a named argument of any call
+/// (`f(x, "to": VARCHAR(3))`) alike. The named arguments the preprocessor writes for the value
+/// operands of the other special forms (`COUNT(DISTINCT x)`, `TRIM(BOTH FROM x)`,
+/// `SUBSTRING(s FROM x)`, ..., matched as the rewrite matches them) stay as they are. Other
+/// arguments are unchanged. An error carries the node id of the argument's value, to locate it.
+pub(crate) fn named_type_args(
+    func_name: &ast::SymbolPrimitive,
+    mut args: Vec<ast::AstNode<ast::CallArg>>,
+) -> Result<Vec<ast::AstNode<ast::CallArg>>, (String, NodeId)> {
+    for arg in &mut args {
+        let ast::CallArg::Named(named) = &arg.node else {
+            continue;
+        };
+        if crate::preprocessor::BUILT_INS.is_operand_arg(&func_name.value, &named.name.value) {
+            continue;
+        }
+        if let Some(ty) = cast_char_type(&named.value) {
+            let ty = ty.map_err(|msg| (msg, named.value.id()))?;
+            let name = named.name.clone();
+            arg.node = ast::CallArg::NamedType(ast::CallArgNamedType { name, ty });
+        }
+    }
+    Ok(args)
+}
+
+/// `value IS [NOT] right`, where `right` was parsed as an expression: a character string type
+/// (see [`cast_char_type`]) makes an `IsType`, the shape a type test has, and anything else stays
+/// `IS <expr>`, or its NOT. An error carries the node id of `right`, to locate it.
+pub(crate) fn is_char_type_test(
+    value: Expr,
+    right: Expr,
+    not: bool,
+) -> Result<Result<ast::IsType, (Expr, Expr)>, (String, NodeId)> {
+    match cast_char_type(&right) {
+        Some(Ok(ty)) => Ok(Ok(ast::IsType {
+            value: Box::new(value),
+            ty,
+            not,
+        })),
+        Some(Err(msg)) => Err((msg, right.id())),
+        None => Ok(Err((value, right))),
+    }
+}
+
+/// A type written with a negative parameter, `<name>(-<n>)`: for an unquoted character string
+/// type name the length error, as for any other length out of range; for any other name,
+/// a quoted one included, an error that a type parameter may not be negative.
+pub(crate) fn negative_param_type(name: &ast::SymbolPrimitive) -> String {
+    let unquoted = name.case == ast::CaseSensitivity::CaseInsensitive;
+    if unquoted && char_type_of_name(&name.value, None).is_some() {
+        char_length_error()
+    } else {
+        format!(
+            "a parameter of the type `{}` must not be negative",
+            name.value
+        )
+    }
+}
+
+/// Whether `ty`, a [`ast::Type::CustomType`] of type keywords, is a datetime type: `DATE`,
+/// or `TIME` or `TIMESTAMP` with an optional precision of 0 to 9 and an optional
+/// `WITH TIME ZONE` or `WITHOUT TIME ZONE`.
+pub(crate) fn is_datetime_type(ty: &ast::Type) -> bool {
+    let ast::Type::CustomType(ast::CustomType { parts }) = ty else {
+        return false;
+    };
+    let word = |p: &ast::CustomTypePart| match p {
+        ast::CustomTypePart::Name(n) => Some((n.value.to_ascii_uppercase(), false)),
+        ast::CustomTypePart::Parameterized(n, args) => {
+            // one precision, 0 to 9
+            let precision_ok = matches!(
+                args.as_slice(),
+                [ast::CustomTypeParam::Lit(Lit::Int64Lit(0..=9))]
+            );
+            precision_ok.then(|| (n.value.to_ascii_uppercase(), true))
+        }
+        _ => None,
+    };
+    let Some(words) = parts.iter().map(word).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let names: Vec<&str> = words.iter().map(|(w, _)| w.as_str()).collect();
+    let zone_ok = matches!(
+        names[1..],
+        [] | ["WITH", "TIME", "ZONE"] | ["WITHOUT", "TIME", "ZONE"]
+    );
+    // only the first word takes a parameter
+    let params_ok = words.iter().skip(1).all(|(_, p)| !p);
+    match names.first() {
+        Some(&"DATE") => names.len() == 1 && !words[0].1,
+        Some(&"TIME" | &"TIMESTAMP") => zone_ok && params_ok,
+        _ => false,
+    }
+}
+
+/// A type written as a name with optional parenthesized parameters, e.g. `DYNAMIC` or
+/// `VARCHAR(3)`. An unquoted `CHAR`, `CHARACTER` or `VARCHAR` is the character string type with
+/// its length (an error for a length that is not one integer from 1 to [`MAX_CHAR_LENGTH`]); any other
+/// name is a one-part [`ast::Type::CustomType`], whose meaning is left to planning.
+pub(crate) fn named_type(
+    name: ast::SymbolPrimitive,
+    args: Option<Vec<ast::CustomTypeParam>>,
+) -> Result<ast::Type, String> {
+    if name.case == ast::CaseSensitivity::CaseInsensitive {
+        if let Some(ty) = char_type_of_name(&name.value, None) {
+            let length = char_length_param(args.as_deref().unwrap_or_default())?;
+            return Ok(match ty {
+                ast::Type::CharacterType(_) => ast::Type::CharacterType(length),
+                _ => ast::Type::CharacterVaryingType(length),
+            });
+        }
+    }
+    let part = match args {
+        None => ast::CustomTypePart::Name(name),
+        Some(args) => ast::CustomTypePart::Parameterized(name, args),
+    };
+    Ok(ast::Type::CustomType(ast::CustomType { parts: vec![part] }))
+}
+
+/// The variable reference `MAP`, the right side of a bare `IS MAP` (no key and value types).
+/// `MAP` is a keyword, so this is the tree `x IS map` had before it was reserved.
+pub(crate) fn bare_map_var() -> ast::VarRef {
+    ast::VarRef {
+        name: ast::SymbolPrimitive {
+            value: "MAP".to_string(),
+            case: ast::CaseSensitivity::CaseInsensitive,
+        },
+        qualifier: ast::ScopeQualifier::Unqualified,
+    }
 }
