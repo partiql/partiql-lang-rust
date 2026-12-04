@@ -1,5 +1,5 @@
-//! The data loads whole, matches its manifest, and the fixture catalogs agree with the types
-//! the reference gave their tables.
+//! The data loads whole and matches its manifest, and the shared catalogs, as the records are
+//! planned against them, agree with the types the reference gave their tables.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -46,7 +46,13 @@ fn loads_every_case() {
             r.id,
             r.status.name()
         );
-        assert_eq!(r.expected.is_some(), r.suite == Suite::Typer, "{}", r.id);
+        // A typer record carries the case's own expectations, which are not read.
+        assert_eq!(
+            r.raw.get("expected").is_some(),
+            r.suite == Suite::Typer,
+            "{}",
+            r.id
+        );
     }
 }
 
@@ -84,8 +90,8 @@ fn tables(n: &J, out: &mut Vec<(Vec<String>, usize)>) {
     }
 }
 
-/// Every table a reference plan scans has, in the loaded catalog, the type the reference gave
-/// it: the loader follows the reference's schema rules.
+/// Every table a reference plan scans has, in the shared catalogs with the source column names
+/// restored, the type the reference gave it.
 #[test]
 fn catalogs_agree_with_the_reference_table_types() {
     let g = golden();
@@ -174,13 +180,6 @@ fn loader_rejects_edited_missing_or_unlisted_data() {
     text = text.replacen("\"planned\"", "\"plan_error\"", 1);
     fs::write(&f, &text).expect("write");
     fails(&s.0, "size or SHA-256 differs");
-
-    let s = Scratch::new("catalog");
-    let c = s.0.join("catalogs/default/pql/numbers.ion");
-    let mut bytes = fs::read(&c).expect("read");
-    bytes.push(b'\n');
-    fs::write(&c, bytes).expect("write");
-    fails(&s.0, "catalogs/default/pql/numbers.ion: SHA-256 differs");
 
     let s = Scratch::new("missing");
     fs::remove_file(s.0.join("fixtures/tpc_h.jsonl")).expect("rm");

@@ -1,16 +1,34 @@
 # partiql-conformance-typing
 
-Typing conformance for PartiQL: the reference typing results for the PartiQL typing cases,
-and the tools to hold a typer to them. Not published.
+Typing conformance for PartiQL: a runner for the shared typing cases of
+[partiql-tests](https://github.com/partiql/partiql-tests), the reference typed plans for the same
+statements, and the tools to hold a typer to both. Not published.
+
+Two levels are checked:
+- **Result types**, from the `partiql-tests` submodule
+  (`partiql-conformance-tests/partiql-tests/partiql-tests-typing`, its format described in its
+  README): the cases under `cases/` and the 8 catalogs of 57 tables under `catalogs/`, read by
+  `typing`. A case passes when the typer's result type is the asserted one (comparing the
+  parameters the format compares), or, for a `TypeCheckFail` case, when the typer reports an
+  error.
+- **Whole plans**, from this crate's `data/`: each statement's reference plan, types and
+  problems, compared node by node by `compare`.
 
 - `data/suite.jsonl`: the typer suite, 351 cases, each with its reference plan, types and
-  problems, and the case's own expected root type and asserted problems.
+  problems.
 - `data/fixtures/<group>.jsonl`: 412 fixture inputs (`basics`, `schema_inferencer`,
   `subquery`, `tpc_ds`, `tpc_h`) with their reference plans, types and problems.
-- `data/catalogs/`: the 55 Ion table schemas (in 7 catalogs) the cases are planned against (`default/<catalog>/..`
-  and `tpc_ds/`), loaded by `catalog` with the rules described there.
 - `data/MANIFEST.json`: the format id, the reference version, per-suite tallies, and every
-  file's size, record count and SHA-256; `golden::load` checks all of it.
+  file's size, record count and SHA-256; `golden::load` checks all of it. It also lists the
+  55 source schema files the records were planned against, with their SHA-256s, as
+  provenance; the files are not in this crate.
+- The tables the records are planned against are the shared catalogs, loaded by `catalog`
+  without the `examples` catalog, and with the source names of the 13 columns the shared
+  catalogs name after their resolved type (`catalog::SOURCE_COLUMN_NAMES`). Loaded so, every
+  table type equals the one the reference plans give it (`tests/data.rs`).
+- `ledger/cases.txt`, `ledger/cases-pending.txt`: the shared cases the typed planner passes,
+  and every other one with the reason. A case's ledger id is its name with each run of
+  whitespace written `_`.
 - `ledger/typer.txt`, `ledger/fixtures.txt`: per-suite pass lists of the typed planner
   (`partiql-irgen`, plugged in through `runner::Producer` by `tests/conformance.rs`), held as a
   ratchet (a listed case that fails, or a passing case that is not listed, fails the run).
@@ -24,6 +42,9 @@ cargo test -p partiql-conformance-typing
 PARTIQL_TYPING_CASES=caseWhens cargo test -p partiql-conformance-typing --test conformance
 ```
 
+The shared cases need the submodule: `git submodule update --init
+partiql-conformance-tests/partiql-tests`.
+
 ## Record format (`typed-plan/1`)
 
 One JSON object per line: `id`, `suite` (`typer` or `fixtures`), `session` (current
@@ -35,7 +56,8 @@ unspecified-parameter `metas`, and entries for element, field, key and value typ
 only to earlier entries), `rel_types` (relation field lists and `ordered`), and `plan`. A plan
 node is `{k: kind, t: type index, a: attributes, c: [[role, child], ..]}`; kinds and child
 roles are partiql-ir's own (`partiql_ir::tree`). Typer cases add `expected` (`root_type`, a
-type index, and `problems`). A fixture block that is not one statement has a `note` instead
+type index, and `problems`), which is not read: the whole-plan comparison covers it, and the
+shared cases carry the result types. A fixture block that is not one statement has a `note` instead
 of a plan. A problem's `CAUSE` property names the kind of failure in neutral words
 (`illegal state`, `lexer error`); like the other properties it is not compared.
 
@@ -53,6 +75,6 @@ records both. To regenerate, run that exporter's typing-suite mode against the s
 version and replace `data/` with its output; `golden::load` then checks the new manifest, and
 the ledgers say what changed.
 
-The schema files under `data/catalogs/` are copied unchanged from the PartiQL reference test
-fixtures. Copyright Amazon.com, Inc. or its affiliates. Licensed under the Apache License,
-Version 2.0 (see `LICENSE`).
+The shared cases and catalogs are regenerated in `partiql-tests`, as its typing README
+describes; a change there reaches this crate by a submodule bump, and the ledgers say what
+changed.
