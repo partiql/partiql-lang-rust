@@ -71,8 +71,14 @@ impl Producer for Irgen {
 }
 
 /// Problems that mean the planner did not type the statement: a construct it does not implement,
-/// or one of its bounds.
-const NOT_TYPED: [&str; 3] = ["NOT_IMPLEMENTED", "NESTING_TOO_DEEP", "LIMIT_EXCEEDED"];
+/// one of its bounds, or a fault of its own. None is a type error, so none may pass a
+/// `TypeCheckFail` case.
+const NOT_TYPED: [&str; 4] = [
+    "NOT_IMPLEMENTED",
+    "NESTING_TOO_DEEP",
+    "LIMIT_EXCEEDED",
+    "INTERNAL_ERROR",
+];
 
 /// The typed planner as a type checker for the shared cases. Type checking fails when it reports
 /// an error. The plan's invariants are checked by the golden suites, not here.

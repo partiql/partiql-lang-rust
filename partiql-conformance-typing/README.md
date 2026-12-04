@@ -25,7 +25,9 @@ Two levels are checked:
 - The tables the records are planned against are the shared catalogs, loaded by `catalog`
   without the `examples` catalog, and with the source names of the 13 columns the shared
   catalogs name after their resolved type (`catalog::SOURCE_COLUMN_NAMES`). Loaded so, every
-  table type equals the one the reference plans give it (`tests/data.rs`).
+  table a reference plan scans has the type that plan gives it (`tests/data.rs`), and all 55
+  tables equal what the removed source schemas resolved to (checked once, when they were
+  removed).
 - `ledger/cases.txt`, `ledger/cases-pending.txt`: the shared cases the typed planner passes,
   and every other one with the reason. A case's ledger id is its name with each run of
   whitespace written `_`.

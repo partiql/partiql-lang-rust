@@ -320,8 +320,9 @@ fn canonical_at(e: &Element, what: &str, depth: usize) -> Result<J, Error> {
 }
 
 /// Whether a produced type, in the canonical form of [`canonical_shape`], is the expected one
-/// ([`canonical`]): equal, ignoring unspecified-parameter flags and the parameters the expected
-/// type exempts.
+/// ([`canonical`]): equal, ignoring unspecified-parameter flags, the parameters the expected type
+/// exempts, and what the format leaves out of a type: nullability (`not_nullable`) and whether a
+/// row field may be absent (the `optional` marker).
 pub fn type_matches(want: &J, got: &J) -> bool {
     match (want, got) {
         (J::Object(w), J::Object(g)) => {
@@ -338,11 +339,16 @@ pub fn type_matches(want: &J, got: &J) -> bool {
             let gk: BTreeSet<&str> = g
                 .keys()
                 .map(String::as_str)
-                .filter(|k| *k != "metas" && !exempt.contains(k))
+                .filter(|k| *k != "metas" && *k != "not_nullable" && !exempt.contains(k))
                 .collect();
             wk == gk && wk.iter().all(|k| type_matches(&w[*k], &g[*k]))
         }
         (J::Array(w), J::Array(g)) => {
+            // A row field `[name, type]` matches a produced `[name, type, "optional"]`.
+            let g = match g.as_slice() {
+                [name, _, J::String(m)] if m == "optional" && name.is_string() => &g[..2],
+                _ => g.as_slice(),
+            };
             w.len() == g.len() && w.iter().zip(g).all(|(a, b)| type_matches(a, b))
         }
         _ => want == got,
@@ -649,6 +655,18 @@ pub fn load_cases(root: &Path) -> Result<Vec<Case>, Error> {
     }
     let mut ids = BTreeSet::new();
     for c in &out {
+        // The id must read back from a ledger line as itself (not a comment, no trailing `:`).
+        let back = ledger::parse(&c.id())
+            .ok()
+            .and_then(|m| m.into_keys().next());
+        if back.as_deref() != Some(c.id().as_str()) {
+            return Err(err(format!(
+                "cases/{}: case {:?} has no ledger id that reads back ({:?})",
+                c.file,
+                c.name,
+                c.id()
+            )));
+        }
         if !ids.insert(c.id()) {
             return Err(err(format!(
                 "cases/{}: case id {} given twice",

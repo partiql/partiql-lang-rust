@@ -50,10 +50,20 @@ fn loads_every_case_and_catalog() {
 /// two readings of the format (catalog shapes, expected types) agree.
 #[test]
 fn catalog_shapes_are_the_types_as_written() {
-    let dir = typing_root().join("catalogs");
+    fn ion_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for f in fs::read_dir(dir).expect("read_dir") {
+            let p = f.expect("entry").path();
+            if p.is_dir() {
+                ion_files(&p, out);
+            } else if p.extension().is_some_and(|e| e == "ion") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    ion_files(&typing_root().join("catalogs"), &mut files);
     let mut n = 0;
-    for f in fs::read_dir(&dir).expect("read_dir") {
-        let p = f.expect("entry").path();
+    for p in files {
         let doc = Element::read_all(fs::read(&p).expect("read")).expect("ion");
         for c in doc.elements() {
             let tables = c.as_struct().and_then(|s| s.get("tables")).expect("tables");
@@ -109,6 +119,17 @@ fn implementation_defined_defaults_are_not_compared() {
     assert!(type_matches(&row, &got("a", "b")));
     assert!(!type_matches(&row, &got("b", "a")));
     assert!(!type_matches(&ty("dynamic"), &json!({"code": "INTEGER"})));
+    // Nullability and an absent-able row field are not part of a type in the format.
+    assert!(type_matches(
+        &ty("integer"),
+        &json!({"code": "INTEGER", "not_nullable": true})
+    ));
+    let optional = json!({"code": "ROW", "fields": [["a", {"code": "INTEGER"}, "optional"], ["b", {"code": "STRING"}]]});
+    assert!(type_matches(&row, &optional));
+    assert!(!type_matches(
+        &row,
+        &json!({"code": "ROW", "fields": [["a", {"code": "INTEGER"}, "x"], ["b", {"code": "STRING"}]]})
+    ));
 }
 
 #[test]
@@ -267,6 +288,18 @@ fn loaders_reject_drift() {
     fs::write(&f, format!("{text}\n{text}")).expect("write");
     let e = load_cases(&s.0).unwrap_err();
     assert!(e.0.contains("given twice"), "{e}");
+
+    // A name whose ledger id would not read back from a ledger line is an error.
+    for bad in ["# project two columns", "project two columns:"] {
+        let s = Scratch::new("ledger-id");
+        edit(
+            &s.0.join("cases/examples/basics.ion"),
+            "\"typing example: project two columns\"",
+            &format!("\"{bad}\""),
+        );
+        let e = load_cases(&s.0).unwrap_err();
+        assert!(e.0.contains("reads back"), "{bad}: {e}");
+    }
 
     let s = Scratch::new("table");
     edit(

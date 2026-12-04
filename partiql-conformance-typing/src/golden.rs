@@ -436,8 +436,8 @@ pub fn load() -> Result<Golden, Error> {
     load_from(&data_root())
 }
 
-/// Loads every record under `root` after checking it against `MANIFEST.json`: the exact set of
-/// data files, their sizes, SHA-256s and record counts, the tallies, each record's
+/// Loads every record under `root` after checking it against `MANIFEST.json` (except its
+/// `catalogs` list, which is provenance only): the exact set of data files, their sizes, SHA-256s and record counts, the tallies, each record's
 /// set and group against its file, and unique ids.
 pub fn load_from(root: &Path) -> Result<Golden, Error> {
     let text = fs::read_to_string(root.join("MANIFEST.json")).map_err(|e| {
