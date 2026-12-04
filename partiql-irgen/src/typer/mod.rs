@@ -352,6 +352,15 @@ impl<'s> Typer<'s> {
                     constructor,
                 ))
             }
+            Rex::Failed(operand) => {
+                // Typed for its problems only.
+                let _ = self.rex(operand, scopes, strategy);
+                Typed {
+                    rex: IrRex::error(),
+                    ty: PartiqlShape::Dynamic,
+                    missing: false,
+                }
+            }
             Rex::Error => Typed {
                 rex: IrRex::error(),
                 ty: PartiqlShape::Dynamic,

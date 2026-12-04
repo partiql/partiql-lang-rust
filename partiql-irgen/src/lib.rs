@@ -29,7 +29,8 @@
 //! structs as `ROW` or `STRUCT`, types without a counterpart `DYNAMIC`). A plan holds
 //! [`partiql_ir::validate`]'s invariants, with one known exception taken from the reference
 //! typing: `TUPLEUNION` of an argument typed `DYNAMIC` is a spread typed `DYNAMIC`, which
-//! `validate` rejects.
+//! `validate` rejects. Such an argument is also what `SELECT *` and `x.*` give over a value that
+//! is not a row (`SELECT * FROM <<1>> AS x`): the `CASE` that tests it is typed `DYNAMIC`.
 //!
 //! # Example
 //!

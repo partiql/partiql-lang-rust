@@ -14,7 +14,7 @@ use partiql_irgen::{Collector, Planner};
 /// The typed planner as a producer: parses the case's text, plans it, and checks the plan's
 /// invariants ([`partiql_ir::validate`]), except for the cases whose reference plan breaks them
 /// itself (`validate:` entries of `ledger/round-trip.txt`) and for the planner's one documented
-/// exception, a `TUPLEUNION` spread typed `DYNAMIC` (see [`dynamic_spreads_only`]). A text the
+/// exception, a `TUPLEUNION` spread typed `DYNAMIC` (see [`with_dynamic_spreads_as_structs`]). A text the
 /// parser rejects is not produced; a plan that breaks the invariants is a planner bug and fails
 /// the run.
 struct Irgen {
@@ -46,7 +46,8 @@ impl Producer for Irgen {
         let key = format!("{}:{}", record.suite.name(), record.id);
         if !self.invalid_references.contains(&key) {
             if let Err(v) = partiql_ir::validate(&out.plan) {
-                if !dynamic_spreads_only(&out.plan, &v) {
+                if partiql_ir::validate(&with_dynamic_spreads_as_structs(out.plan.clone())).is_err()
+                {
                     panic!("{key}: the plan breaks the typed plan's invariants: {v:?}");
                 }
             }
@@ -68,30 +69,26 @@ impl Producer for Irgen {
     }
 }
 
-/// Whether every violation can be one of the plan's spreads typed `DYNAMIC`: each is a struct
-/// kind mismatch, and the plan has at least as many such spreads. The planner types
-/// `TUPLEUNION` of a `DYNAMIC` argument (an unresolved `x.*`, say) so, as the reference typing
-/// results do, and `validate` rejects it.
-fn dynamic_spreads_only(plan: &partiql_ir::Plan, violations: &[partiql_ir::Violation]) -> bool {
-    struct Count(usize);
-    impl partiql_ir::Visitor for Count {
-        fn visit_rex(&mut self, rex: &partiql_ir::Rex) {
+/// `plan` with every spread typed `DYNAMIC` retyped as an open struct: the planner types
+/// `TUPLEUNION` of a `DYNAMIC` argument so (an unresolved `x.*`, a star over a scalar), as the
+/// reference typing results do, and `validate` rejects it. The retyped plan must validate, so
+/// the exception covers exactly those nodes and hides no other violation.
+fn with_dynamic_spreads_as_structs(plan: partiql_ir::Plan) -> partiql_ir::Plan {
+    struct Retype;
+    impl partiql_ir::Rewriter for Retype {
+        fn rewrite_rex(&mut self, rex: partiql_ir::Rex) -> partiql_ir::Rex {
+            let rex = partiql_ir::rewrite::walk_rex(self, rex);
             if matches!(rex.op(), partiql_ir::RexOp::Spread { .. })
                 && *rex.ty() == partiql_types::PartiqlShape::Dynamic
             {
-                self.0 += 1;
+                let (_, op) = rex.into_parts();
+                let open = partiql_types::PartiqlNoIdShapeBuilder::default().new_struct_of_dyn();
+                return partiql_ir::Rex::from_parts(open, op);
             }
-            partiql_ir::visit::walk_rex(self, rex);
+            rex
         }
     }
-    let mut spreads = Count(0);
-    partiql_ir::Visitor::visit_plan(&mut spreads, plan);
-    violations.iter().all(|v| {
-        *v.kind()
-            == partiql_ir::ViolationKind::KindMismatch {
-                expected: partiql_ir::ExpectedKind::Struct,
-            }
-    }) && violations.len() <= spreads.0
+    partiql_ir::Rewriter::rewrite_plan(&mut Retype, plan)
 }
 
 fn run(suite: Suite) {

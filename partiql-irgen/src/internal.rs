@@ -73,6 +73,9 @@ pub(crate) enum Rex {
     NullIf(Box<Rex>, Box<Rex>),
     /// A node that could not be converted; its problem is already reported.
     Error,
+    /// A node that could not be converted (its problem is already reported) over an operand
+    /// that is still typed, for the operand's own problems: an error node.
+    Failed(Box<Rex>),
 }
 
 /// The routine a call names.

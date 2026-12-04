@@ -138,6 +138,22 @@ impl RoutineCatalog for Db {
                 })
                 .collect();
             vec![binding("mixed", overloads)]
+        } else if part.matches("tie") {
+            // Two overloads of one kind: neither matches an INTEGER exactly, both by coercion.
+            let dec = |p, s| PartiqlShape::of(Static::DecimalP(p, s));
+            vec![binding(
+                "tie",
+                vec![
+                    Arc::new(
+                        FixedFnOverload::new(sig("tie", vec![dec(10, 2)], int()))
+                            .with_specific("tie_first"),
+                    ) as Arc<dyn FnOverload>,
+                    Arc::new(
+                        FixedFnOverload::new(sig("tie", vec![dec(38, 0)], int()))
+                            .with_specific("tie_second"),
+                    ),
+                ],
+            )]
         } else if part.matches("renamed") {
             // A catalog that answers with a routine of another name.
             vec![binding("other", vec![f(sig("other", vec![int()], int()))])]
@@ -748,6 +764,38 @@ fn nested_simple_cases_repeat_problems_up_to_the_limit() {
             .count(),
         1
     );
+}
+
+#[test]
+fn overloads_of_equal_precedence_resolve_to_the_first_registered() {
+    let (p, _) = plan("tie(1)");
+    let RexOp::Call { function, .. } = root(&p).op() else {
+        panic!("{}", p.dump())
+    };
+    assert_eq!(function.specific(), "tie_first");
+}
+
+#[test]
+fn a_cast_to_a_bad_type_still_reports_its_operand() {
+    let (p, problems) = plan("CAST(nope AS DECIMAL(0))");
+    assert_eq!(
+        problems,
+        [ProblemCode::InvalidType, ProblemCode::VarRefNotFound]
+    );
+    assert!(matches!(root(&p).op(), RexOp::Error { .. }));
+    let (_, problems) = plan("CAST(nope AS SYMBOL)");
+    assert_eq!(
+        problems,
+        [ProblemCode::NotImplemented, ProblemCode::VarRefNotFound]
+    );
+}
+
+#[test]
+fn a_star_over_a_scalar_is_a_dynamic_spread() {
+    // As in the reference typing results: the CASE over `1` and `{'_1': 1}` has no supertype.
+    let (p, problems) = plan_unchecked("SELECT * FROM <<1>> AS x");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(root(&p).ty(), &bag(PartiqlShape::Dynamic), "{}", p.dump());
 }
 
 #[test]

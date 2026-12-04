@@ -367,13 +367,15 @@ impl Converter<'_> {
                 let operand = self.expr(operand);
                 Rex::Cast(Box::new(operand), target)
             }
+            // The operand is still planned, so that its own problems are reported.
             Err(types::TypeError::NotImplemented(what)) => {
-                self.not_implemented(&format!("CAST to {what}"))
+                self.not_implemented(&format!("CAST to {what}"));
+                Rex::Failed(Box::new(self.expr(operand)))
             }
             Err(types::TypeError::Invalid(why)) => {
                 self.problems
                     .push(Problem::new(ProblemCode::InvalidType, why));
-                Rex::Error
+                Rex::Failed(Box::new(self.expr(operand)))
             }
         }
     }

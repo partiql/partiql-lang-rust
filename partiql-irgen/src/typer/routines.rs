@@ -17,8 +17,9 @@
 //!    left to right ([`partiql_types::lattice::FN_PRECEDENCE`]);
 //! 3. else the overloads whose instance takes each argument as it is (an absent argument), as
 //!    an exact match, or by an implicit coercion ([`partiql_types::lattice::can_coerce`]): one
-//!    of them, else those with the most exact matches, and among those the last in precedence
-//!    order. A coerced argument is cast to the parameter's type.
+//!    of them, else those with the most exact matches, and among those the one of highest
+//!    precedence (the order of step 2, from its end), the first registered of overloads that
+//!    rank equal. A coerced argument is cast to the parameter's type.
 //!
 //! The parameter and return types a catalog declares are normalized to the typer's type set, as
 //! table schemas are ([`super::shapes::normalize`]).
@@ -322,7 +323,7 @@ fn choose(found: &Found, args: &[PartiqlShape]) -> Option<Resolution> {
         let most = matches.iter().map(|m| m.exact).max().unwrap_or(0);
         matches.retain(|m| m.exact == most);
     }
-    // The last in precedence order: the first of a stable sort from the highest.
+    // The highest in precedence order; a stable sort keeps the first registered of equals.
     matches.sort_by(|a, b| precedence(b.overload.as_ref(), a.overload.as_ref()));
     let m = matches.into_iter().next()?;
     Some(fixed(found, m.overload, m.instance, m.coercions))
