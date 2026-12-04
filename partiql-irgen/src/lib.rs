@@ -5,13 +5,15 @@
 //! resolving names against a [`partiql_catalog::typed::Session`] and typing every expression
 //! with [`partiql_types::PartiqlShape`].
 //!
-//! EXPERIMENTAL: the planner types a first part of the language and may change until the
+//! EXPERIMENTAL: the planner types a part of the language and may change until the
 //! typed-plan RFC settles. Handled: FROM over one source (a table, a variable or any
-//! expression), WHERE, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*` over row-typed
-//! values, variables, paths (symbol, key and index steps), literals, struct, array and bag
-//! constructors, `TUPLEUNION`, and nested `SELECT VALUE` queries. Everything else (calls and
-//! operators, casts, CASE, joins, aggregation, subqueries, set operations, ordering, EXCLUDE,
-//! PIVOT/UNPIVOT, WITH, typed literals, ...) is reported as
+//! expression), WHERE, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, variables, paths
+//! (symbol, key and index steps), literals, struct, array and bag constructors, `TUPLEUNION`,
+//! nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`, `LIKE`,
+//! `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
+//! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
+//! `CURRENT_DATE`. Everything else (joins, aggregation, subqueries, set operations, ordering,
+//! EXCLUDE, PIVOT/UNPIVOT, WITH, typed literals, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! The types follow these rules: no unions and no nullability (several possible types are
@@ -27,7 +29,8 @@
 //! structs as `ROW` or `STRUCT`, types without a counterpart `DYNAMIC`). A plan holds
 //! [`partiql_ir::validate`]'s invariants, with one known exception taken from the reference
 //! typing: `TUPLEUNION` of an argument typed `DYNAMIC` is a spread typed `DYNAMIC`, which
-//! `validate` rejects.
+//! `validate` rejects. Such an argument is also what `SELECT *` and `x.*` give over a value that
+//! is not a row (`SELECT * FROM <<1>> AS x`): the `CASE` that tests it is typed `DYNAMIC`.
 //!
 //! # Example
 //!
@@ -73,9 +76,9 @@ use partiql_parser::Parsed;
 /// levels.
 pub const MAX_NESTING: usize = partiql_ir::MAX_DEPTH / 2;
 
-/// How many problems a star item (`x.*`, `SELECT *`) may repeat: its operand's problems are
-/// reported three times, so nested star items multiply them; past this many problems they are
-/// reported once more, not three times, with one [`ProblemCode::LimitExceeded`].
+/// How many problems planning reports: past this many, one [`ProblemCode::LimitExceeded`] is
+/// reported and no more. Some constructs repeat their operand's problems (a star item reports
+/// them three times, a simple `CASE` once per `WHEN`), so nested ones multiply them.
 pub const MAX_PROBLEMS: usize = 10_000;
 
 /// How large the plan of one statement may grow, in units of plan nodes plus the size of the

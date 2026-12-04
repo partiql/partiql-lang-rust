@@ -1,6 +1,8 @@
 //! The crate-private untyped plan: what conversion produces from the AST and the typer
 //! consumes. Variables are unresolved names; binding names are known, types are not.
 
+use std::rc::Rc;
+
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_ir::QualifiedName;
 use partiql_types::PartiqlShape;
@@ -28,8 +30,9 @@ pub(crate) enum TupleUnionArg {
     /// An argument as written.
     Expr(Rex),
     /// The struct of `x.*` (or one source of `SELECT *`): `x` itself when it is a struct, else
-    /// `{'_n': x}`.
-    Star(Rex),
+    /// `{'_n': x}`, `n` the one-based position given (of the item in its SELECT list, or of the
+    /// source in its FROM clause).
+    Star(Rex, usize),
 }
 
 /// An untyped scalar expression.
@@ -54,8 +57,48 @@ pub(crate) enum Rex {
     TupleUnion(Vec<TupleUnionArg>),
     /// `SELECT VALUE` over `rel`; the constructor is the single binding of `rel`.
     Select(Box<Rel>),
+    /// A call of the scalar routine `name`, resolved by the typer.
+    Call(Callee, Vec<Rex>),
+    /// `CAST(operand AS target)`.
+    Cast(Box<Rex>, PartiqlShape),
+    /// `CASE [operand] WHEN .. THEN .. ELSE default END`: the operand of a simple `CASE`, the
+    /// `WHEN` values (conditions, for a searched `CASE`) and results in order, then the `ELSE`
+    /// result (`NULL` when the query has none). The typer makes each condition of a simple
+    /// `CASE` an `eq` call of the operand and the `WHEN` value; the operand is shared, not
+    /// copied per branch.
+    Case(Option<Rc<Rex>>, Vec<(Rex, Rex)>, Box<Rex>),
+    /// `COALESCE(args)`.
+    Coalesce(Vec<Rex>),
+    /// `NULLIF(value, nullifier)`.
+    NullIf(Box<Rex>, Box<Rex>),
     /// A node that could not be converted; its problem is already reported.
     Error,
+    /// A node that could not be converted (its problem is already reported) over an operand
+    /// that is still typed, for the operand's own problems: an error node.
+    Failed(Box<Rex>),
+}
+
+/// The routine a call names.
+#[derive(Debug, Clone)]
+pub(crate) enum Callee {
+    /// A routine written by name in the query, looked up along the session's routine path.
+    Named(Identifier),
+    /// A builtin routine an operator or special form stands for, by its hidden name without
+    /// the prefix (`eq`, `is_null`, `trim_leading`, ...).
+    Builtin(&'static str),
+    /// A builtin routine by a hidden name computed from the query (`extract_year`,
+    /// `date_add_day`, ...), without the prefix.
+    BuiltinNamed(String),
+}
+
+/// A call of the builtin `name` (a hidden name, without its prefix).
+pub(crate) fn builtin(name: &'static str, args: Vec<Rex>) -> Rex {
+    Rex::Call(Callee::Builtin(name), args)
+}
+
+/// `NOT rex`.
+pub(crate) fn not(rex: Rex) -> Rex {
+    builtin("not", vec![rex])
 }
 
 /// The type of a literal, decided by conversion.
@@ -72,6 +115,10 @@ pub(crate) enum LitType {
     String,
     /// `NULL` and `MISSING`: absent values, typed as the bottom type.
     Absent,
+    /// A `NULL` typed `INTEGER`: an unwritten length passed to a type test (`x IS CHAR`).
+    NullInteger,
+    /// A `NULL` typed `DYNAMIC`: the implicit `ELSE NULL` of a `CASE`.
+    DynamicNull,
 }
 
 /// An untyped relational operator and the names of the bindings it produces.

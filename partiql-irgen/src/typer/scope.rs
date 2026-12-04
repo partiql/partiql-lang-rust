@@ -33,6 +33,8 @@ pub(crate) enum Strategy {
 pub(crate) struct Binding {
     pub name: String,
     pub ty: PartiqlShape,
+    /// Whether the bound value always evaluates to `MISSING` (see [`super::calls`]).
+    pub missing: bool,
 }
 
 /// The bindings of one scope.
@@ -173,6 +175,7 @@ mod tests {
                 .map(|(n, t)| Binding {
                     name: n.to_string(),
                     ty: t.clone(),
+                    missing: false,
                 })
                 .collect(),
         )
