@@ -19,6 +19,8 @@
 //! for typing its parents, some failures count as `Undefined` (an unresolved variable, a key
 //! step on a non-struct or a key a row does not have) and the others as `Dynamic`.
 
+mod calls;
+mod routines;
 mod scope;
 pub(crate) mod shapes;
 
@@ -41,12 +43,18 @@ use scope::{Binding, Schema, Scopes, Strategy};
 struct Typed {
     rex: IrRex,
     ty: PartiqlShape,
+    /// Whether the value always evaluates to `MISSING` (see [`calls`]).
+    missing: bool,
 }
 
 impl Typed {
     fn of(rex: IrRex) -> Self {
         let ty = rex.ty().clone();
-        Typed { rex, ty }
+        Typed {
+            rex,
+            ty,
+            missing: false,
+        }
     }
 }
 
@@ -103,54 +111,86 @@ impl<'s> Typer<'s> {
 
     /// Reports `code` and returns an error node that its parents see as `ty`.
     fn error(&mut self, code: ProblemCode, message: impl Into<String>, ty: PartiqlShape) -> Typed {
+        self.report(code, message);
+        // An error node always evaluates to `MISSING`, as in the reference typing results.
+        Typed {
+            rex: IrRex::error(),
+            ty,
+            missing: true,
+        }
+    }
+
+    /// Reports `code`.
+    fn report(&mut self, code: ProblemCode, message: impl Into<String>) {
         let problem = Problem::new(code, message);
         // A problem's message is kept until planning ends, so it counts toward the plan size.
         self.charge(1 + shapes::text_units(problem.message().len()));
         self.problems.push(problem);
-        Typed {
-            rex: IrRex::error(),
-            ty,
-        }
     }
 
     /// Types a relation, charging its schema to the plan size twice: once in the plan, once as
     /// the scope its parent sees.
-    fn rel(&mut self, rel: &Rel, outer: &Scopes) -> IrRel {
+    fn rel(&mut self, rel: &Rel, outer: &Scopes) -> TypedRel {
         let out = self.rel_at(rel, outer);
-        let schema_size: usize = out.ty().fields().iter().map(|f| shapes::size(f.ty())).sum();
-        self.charge(1 + 2 * (schema_size + names_size(&out)));
+        let schema_size: usize = out
+            .rel
+            .ty()
+            .fields()
+            .iter()
+            .map(|f| shapes::size(f.ty()))
+            .sum();
+        self.charge(1 + 2 * (schema_size + names_size(&out.rel)));
         out
     }
 
-    fn rel_at(&mut self, rel: &Rel, outer: &Scopes) -> IrRel {
+    fn rel_at(&mut self, rel: &Rel, outer: &Scopes) -> TypedRel {
         match &rel.op {
             RelOp::Scan(rex) => {
                 let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
-                let ty = relation(&rel.bindings, [shapes::source_element(&t.ty)]);
-                IrRel::scan(ty, t.rex)
+                let element = shapes::source_element(&t.ty);
+                // A value ranged over as itself keeps its flag; a collection's element does not.
+                let ranged_as_itself = !matches!(
+                    t.ty.kind(),
+                    Some(ShapeKind::Array | ShapeKind::Bag | ShapeKind::Dynamic)
+                );
+                let ty = relation(&rel.bindings, [element]);
+                TypedRel {
+                    rel: IrRel::scan(ty, t.rex),
+                    missing: vec![t.missing && ranged_as_itself],
+                }
             }
             RelOp::Filter(input, predicate) => {
                 // The predicate's type is not checked, as in the reference typing results.
                 let input = self.rel(input, outer);
-                let p = self.rex(predicate, &outer.push(schema(&input)), Strategy::Local);
-                IrRel::filter(input.ty().clone(), input, p.rex)
+                let p = self.rex(predicate, &outer.push(input.schema()), Strategy::Local);
+                TypedRel {
+                    rel: IrRel::filter(input.rel.ty().clone(), input.rel, p.rex),
+                    missing: input.missing,
+                }
             }
             RelOp::Project(input, projections) => {
                 let input = self.rel(input, outer);
-                let scopes = outer.push(schema(&input));
+                let scopes = outer.push(input.schema());
                 let typed: Vec<Typed> = projections
                     .iter()
                     .map(|p| self.rex(p, &scopes, Strategy::Local))
                     .collect();
                 let ty = relation(&rel.bindings, typed.iter().map(|t| t.ty.clone()));
-                IrRel::project(ty, input, typed.into_iter().map(|t| t.rex).collect())
+                let missing = typed.iter().map(|t| t.missing).collect();
+                TypedRel {
+                    rel: IrRel::project(ty, input.rel, typed.into_iter().map(|t| t.rex).collect()),
+                    missing,
+                }
             }
             RelOp::Error => {
                 let ty = relation(
                     &rel.bindings,
                     rel.bindings.iter().map(|_| PartiqlShape::Dynamic),
                 );
-                IrRel::scan(ty, IrRex::error())
+                TypedRel {
+                    rel: IrRel::scan(ty, IrRex::error()),
+                    missing: vec![false; rel.bindings.len()],
+                }
             }
         }
     }
@@ -162,6 +202,7 @@ impl<'s> Typer<'s> {
             return Typed {
                 rex: IrRex::error(),
                 ty: PartiqlShape::Dynamic,
+                missing: false,
             };
         }
         let t = self.rex_at(rex, scopes, strategy);
@@ -171,7 +212,11 @@ impl<'s> Typer<'s> {
 
     fn rex_at(&mut self, rex: &Rex, scopes: &Scopes, strategy: Strategy) -> Typed {
         match rex {
-            Rex::Lit(value, ty) => Typed::of(IrRex::lit(lit_type(*ty), value.clone())),
+            Rex::Lit(value, ty) => Typed {
+                rex: IrRex::lit(lit_type(*ty), value.clone()),
+                ty: lit_type(*ty),
+                missing: matches!(value, Value::Missing),
+            },
             Rex::Var(id, scope) => {
                 let strategy = match scope {
                     VarScope::Default => strategy,
@@ -183,6 +228,7 @@ impl<'s> Typer<'s> {
                     None if self.exhausted() => Typed {
                         rex: IrRex::error(),
                         ty: PartiqlShape::Dynamic,
+                        missing: false,
                     },
                     None => self.error(
                         ProblemCode::VarRefNotFound,
@@ -196,11 +242,14 @@ impl<'s> Typer<'s> {
                 }
             }
             Rex::Local { depth, offset } => {
-                let ty = scopes
+                let b = scopes
                     .get(*depth, *offset)
-                    .map(|b| b.ty.clone())
                     .expect("a resolved variable is in scope");
-                Typed::of(IrRex::var(ty, *depth, *offset))
+                let missing = b.missing;
+                Typed {
+                    missing,
+                    ..Typed::of(IrRex::var(b.ty.clone(), *depth, *offset))
+                }
             }
             Rex::Table(name, schema) => Typed::of(IrRex::table(schema.clone(), name.clone())),
             Rex::PathKey(root, key) => {
@@ -243,8 +292,52 @@ impl<'s> Typer<'s> {
                 Typed::of(struct_of(fields))
             }
             Rex::TupleUnion(args) => self.tuple_union(args, scopes, strategy),
+            Rex::Call(callee, args) => {
+                let args = args
+                    .iter()
+                    .map(|a| self.rex(a, scopes, strategy))
+                    .collect();
+                self.call(callee, args)
+            }
+            Rex::Cast(operand, target) => {
+                let operand = self.rex(operand, scopes, strategy);
+                self.cast(operand, target)
+            }
+            Rex::Case(operand, branches, default) => {
+                let mut typed = Vec::with_capacity(branches.len());
+                for (when, then) in branches {
+                    let condition = match operand {
+                        // A simple CASE compares its operand with each WHEN value.
+                        Some(operand) => {
+                            let args = vec![
+                                self.rex(operand, scopes, strategy),
+                                self.rex(when, scopes, strategy),
+                            ];
+                            let eq = self.call(&internal::Callee::Builtin("eq"), args);
+                            self.charge(1 + shapes::size(&eq.ty));
+                            eq
+                        }
+                        None => self.rex(when, scopes, strategy),
+                    };
+                    typed.push((condition, self.rex(then, scopes, strategy)));
+                }
+                let default = self.rex(default, scopes, strategy);
+                self.case(typed, default)
+            }
+            Rex::Coalesce(args) => {
+                let args = args
+                    .iter()
+                    .map(|a| self.rex(a, scopes, strategy))
+                    .collect();
+                self.coalesce(args)
+            }
+            Rex::NullIf(value, nullifier) => {
+                let value = self.rex(value, scopes, strategy);
+                let nullifier = self.rex(nullifier, scopes, strategy);
+                self.null_if(value, nullifier)
+            }
             Rex::Select(rel) => {
-                let rel = self.rel(rel, scopes);
+                let rel = self.rel(rel, scopes).rel;
                 let row = rel
                     .ty()
                     .fields()
@@ -261,6 +354,7 @@ impl<'s> Typer<'s> {
             Rex::Error => Typed {
                 rex: IrRex::error(),
                 ty: PartiqlShape::Dynamic,
+                missing: false,
             },
         }
     }
@@ -370,6 +464,7 @@ impl<'s> Typer<'s> {
                     return Typed {
                         rex: IrRex::error(),
                         ty: PartiqlShape::Dynamic,
+                        missing: false,
                     };
                 }
                 let found: Vec<&PartiqlShape> = fields
@@ -419,6 +514,7 @@ impl<'s> Typer<'s> {
             return Typed {
                 rex: IrRex::error(),
                 ty: PartiqlShape::Dynamic,
+                missing: false,
             };
         }
         let matched: Vec<(&str, &PartiqlShape)> = fields
@@ -496,8 +592,9 @@ impl<'s> Typer<'s> {
 
     /// `TUPLEUNION(args)`. When every argument is a row-typed struct constructor or the operand
     /// of a star item (`x.*`, `SELECT *`) that is a row, the call is the struct of all their
-    /// fields in order, a star operand's fields read by key. Otherwise the arguments' fields are
-    /// concatenated: a row of them when every argument is a row (absent values ignored), a
+    /// fields in order, a star operand's fields read by key. Otherwise each star item is the
+    /// struct of its operand (`CASE WHEN x IS STRUCT THEN x ELSE {'_n': x} END`, `n` its
+    /// position), and the arguments' fields are concatenated: a row of them when every argument is a row (absent values ignored), a
     /// `STRUCT` when one is a `STRUCT`, `DYNAMIC` when one is dynamic, and a type mismatch when
     /// one is not a struct.
     fn tuple_union(
@@ -509,8 +606,8 @@ impl<'s> Typer<'s> {
         let mut typed = Vec::with_capacity(args.len());
         for arg in args {
             match arg {
-                TupleUnionArg::Expr(e) => typed.push((false, self.rex(e, scopes, strategy))),
-                TupleUnionArg::Star(e) => {
+                TupleUnionArg::Expr(e) => typed.push((None, self.rex(e, scopes, strategy))),
+                TupleUnionArg::Star(e, index) => {
                     let before = self.problems.len();
                     let t = self.rex(e, scopes, strategy);
                     // A star item tests and reads its operand three times (`CASE WHEN x IS
@@ -533,12 +630,12 @@ impl<'s> Typer<'s> {
                         self.problems.extend(again.iter().cloned());
                         self.problems.extend(again);
                     }
-                    typed.push((true, t));
+                    typed.push((Some(*index), t));
                 }
             }
         }
         let replaceable = typed.iter().all(|(star, t)| {
-            if *star {
+            if star.is_some() {
                 t.ty.kind() == Some(ShapeKind::Row)
             } else {
                 matches!(t.rex.op(), RexOp::Struct { .. }) && t.ty.kind() == Some(ShapeKind::Row)
@@ -548,7 +645,7 @@ impl<'s> Typer<'s> {
             // Each field reads its star operand, a copy per field: charged before copying.
             let copies: usize = typed
                 .iter()
-                .filter(|(star, _)| *star)
+                .filter(|(star, _)| star.is_some())
                 .map(|(_, t)| {
                     plan_size(&t.rex)
                         .saturating_mul(shapes::row_fields(&t.ty).map_or(0, |f| f.len()))
@@ -558,6 +655,7 @@ impl<'s> Typer<'s> {
                 return Typed {
                     rex: IrRex::error(),
                     ty: PartiqlShape::Dynamic,
+                    missing: false,
                 };
             }
             let mut fields: Vec<(String, PartiqlShape)> = Vec::new();
@@ -568,7 +666,7 @@ impl<'s> Typer<'s> {
                     .into_iter()
                     .map(|(n, ty)| (n.to_string(), ty.clone()))
                     .collect();
-                if star {
+                if star.is_some() {
                     for (name, ty) in &row {
                         let key = IrRex::lit(
                             PartiqlShape::of(Static::String),
@@ -586,13 +684,15 @@ impl<'s> Typer<'s> {
                 .new_row(fields.iter().map(|(n, t)| StructField::new(n, t.clone())));
             return Typed::of(IrRex::struct_(ty, entries));
         }
-        if typed.iter().any(|(star, _)| *star) {
-            return self.error(
-                ProblemCode::NotImplemented,
-                "not implemented yet: SELECT * or x.* over a value that is not a row",
-                PartiqlShape::Dynamic,
-            );
-        }
+        // Otherwise a star item is the struct of its operand:
+        // `CASE WHEN x IS STRUCT THEN x ELSE {'_n': x} END`.
+        let typed: Vec<(Option<usize>, Typed)> = typed
+            .into_iter()
+            .map(|(star, t)| match star {
+                Some(index) => (None, self.star_case(t, index)),
+                None => (None, t),
+            })
+            .collect();
         let mut fields: Vec<(String, PartiqlShape)> = Vec::new();
         let (mut open, mut dynamic, mut other) = (false, false, false);
         for (_, t) in &typed {
@@ -771,6 +871,8 @@ fn lit_type(ty: LitType) -> PartiqlShape {
         LitType::Double => PartiqlShape::of(Static::Float64),
         LitType::String => PartiqlShape::of(Static::String),
         LitType::Absent => PartiqlShape::Undefined,
+        LitType::NullInteger => PartiqlShape::of(Static::Int32),
+        LitType::DynamicNull => PartiqlShape::Dynamic,
     }
 }
 
@@ -819,16 +921,27 @@ fn relation(names: &[String], types: impl IntoIterator<Item = PartiqlShape>) -> 
     RelType::new(fields, false)
 }
 
-/// The scope a relation's output forms.
-fn schema(rel: &IrRel) -> Schema {
-    Rc::new(
-        rel.ty()
-            .fields()
-            .iter()
-            .map(|f| Binding {
-                name: f.name().to_string(),
-                ty: f.ty().clone(),
-            })
-            .collect(),
-    )
+/// A typed relation, with whether each of its bindings always evaluates to `MISSING`.
+struct TypedRel {
+    rel: IrRel,
+    missing: Vec<bool>,
+}
+
+impl TypedRel {
+    /// The scope the relation's output forms.
+    fn schema(&self) -> Schema {
+        Rc::new(
+            self.rel
+                .ty()
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(i, f)| Binding {
+                    name: f.name().to_string(),
+                    ty: f.ty().clone(),
+                    missing: self.missing.get(i).copied().unwrap_or(false),
+                })
+                .collect(),
+        )
+    }
 }

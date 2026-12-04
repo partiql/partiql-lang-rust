@@ -3,8 +3,12 @@
 //! A query block becomes a pipeline of relational operators (FROM, then WHERE, then the
 //! projection) under a `SELECT VALUE`: a SELECT list is the `SELECT VALUE` of a struct of its
 //! items, and `SELECT *` (or an `x.*` item) the `TUPLEUNION` of the structs of its sources.
-//! Constructs the typer does not handle yet are reported as [`ProblemCode::NotImplemented`]
-//! and become error nodes.
+//! Operators, predicates and calls become calls of routines (see [`calls`]). Constructs the
+//! typer does not handle yet are reported as [`ProblemCode::NotImplemented`] and become error
+//! nodes.
+
+mod calls;
+mod types;
 
 use partiql_ast::ast;
 use partiql_catalog::typed::{IdentPart, Identifier};
@@ -149,11 +153,15 @@ impl<'p> Converter<'p> {
                 let args = rel
                     .bindings
                     .iter()
-                    .map(|b| {
-                        TupleUnionArg::Star(Rex::Var(
-                            Identifier::new(vec![], IdentPart::regular(b.clone())),
-                            VarScope::Default,
-                        ))
+                    .enumerate()
+                    .map(|(i, b)| {
+                        TupleUnionArg::Star(
+                            Rex::Var(
+                                Identifier::new(vec![], IdentPart::regular(b.clone())),
+                                VarScope::Default,
+                            ),
+                            i + 1,
+                        )
                     })
                     .collect();
                 (Rex::TupleUnion(args), "_1".to_string())
@@ -176,7 +184,7 @@ impl<'p> Converter<'p> {
         let has_star = items.iter().any(|i| star_operand(&i.node).is_some());
         let mut fields = Vec::new();
         let mut args = Vec::new();
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
             if let ast::ProjectItem::ProjectExpr(pe) = &item.node {
                 if pe.as_alias.is_some() && star_operand(&item.node).is_some() {
                     return self.not_implemented("an alias on x.*");
@@ -188,7 +196,7 @@ impl<'p> Converter<'p> {
                     StarOperand::Expr(e) => c.expr(e),
                     StarOperand::Path(root, steps) => c.path(root, steps),
                 });
-                args.push(TupleUnionArg::Star(operand));
+                args.push(TupleUnionArg::Star(operand, i + 1));
                 continue;
             }
             let ast::ProjectItem::ProjectExpr(pe) = &item.node else {
@@ -280,7 +288,7 @@ impl<'p> Converter<'p> {
         match e {
             ast::Expr::Lit(l) => self.lit(&l.node),
             ast::Expr::VarRef(v) if is_session_attribute(&v.node) => {
-                self.not_implemented("session attributes")
+                self.session_attribute(&v.node)
             }
             ast::Expr::VarRef(v) => var(&v.node),
             ast::Expr::Path(p) => self.path(&p.node.root, &p.node.steps),
@@ -319,14 +327,16 @@ impl<'p> Converter<'p> {
                 ));
                 Rex::Error
             }
-            ast::Expr::Call(_) => self.not_implemented("function calls"),
+            ast::Expr::Call(c) => self.call(&c.node),
             ast::Expr::CallAgg(_) => self.not_implemented("aggregate calls"),
-            ast::Expr::BinOp(_) | ast::Expr::UniOp(_) => self.not_implemented("operators"),
-            ast::Expr::Like(_) => self.not_implemented("LIKE"),
-            ast::Expr::Between(_) => self.not_implemented("BETWEEN"),
-            ast::Expr::In(_) => self.not_implemented("IN"),
-            ast::Expr::Overlaps(_) => self.not_implemented("OVERLAPS"),
-            ast::Expr::Case(_) => self.not_implemented("CASE"),
+            ast::Expr::BinOp(b) => self.bin_op(&b.node),
+            ast::Expr::UniOp(u) => self.uni_op(&u.node),
+            ast::Expr::Like(l) => self.like(&l.node),
+            ast::Expr::Between(b) => self.between(&b.node),
+            ast::Expr::In(i) => self.in_(&i.node),
+            ast::Expr::IsType(t) => self.is_type_node(&t.node),
+            ast::Expr::Overlaps(o) => self.overlaps(&o.node),
+            ast::Expr::Case(c) => self.case(&c.node),
             ast::Expr::GraphMatch(_) => self.not_implemented("graph matching"),
             #[allow(unreachable_patterns)]
             _ => self.not_implemented("this expression"),
@@ -473,16 +483,30 @@ fn is_tuple_union(name: &ast::SymbolPrimitive) -> bool {
     part(name).matches("TUPLEUNION")
 }
 
-/// Whether a bracketed path step is a key step: a string literal. (A `CAST` to `STRING` is a
-/// key step too, once casts are handled; until then the step is an error.)
+/// Whether a bracketed path step is a key step: a string literal, or a `CAST` to `STRING`.
 fn is_string_key(e: &ast::Expr) -> bool {
     match e {
         ast::Expr::Lit(l) => matches!(
             l.node,
             ast::Lit::CharStringLit(_) | ast::Lit::NationalCharStringLit(_)
         ),
+        ast::Expr::Call(c) if is_cast_call(&c.node) => c.node.args.iter().any(|a| match &a.node {
+            ast::CallArg::Named(n) if n.name.value.eq_ignore_ascii_case("AS") => {
+                types::is_string_type(&n.value)
+            }
+            ast::CallArg::NamedType(n) if n.name.value.eq_ignore_ascii_case("AS") => {
+                matches!(n.ty, ast::Type::StringType)
+            }
+            _ => false,
+        }),
         _ => false,
     }
+}
+
+/// Whether a call is `CAST` (a regular name, ignoring case).
+fn is_cast_call(c: &ast::Call) -> bool {
+    matches!(c.func_name.case, ast::CaseSensitivity::CaseInsensitive)
+        && c.func_name.value.eq_ignore_ascii_case("CAST")
 }
 
 /// An integer literal: `INTEGER` when it fits 32 bits, else `BIGINT`.
