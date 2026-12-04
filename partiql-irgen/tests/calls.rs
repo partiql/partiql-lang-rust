@@ -118,6 +118,29 @@ impl RoutineCatalog for Db {
                 binding("dup", vec![f(sig("dup", vec![int()], int()))]),
                 binding("dup", vec![f(sig("dup", vec![int()], int()))]),
             ]
+        } else if part.matches("mixed") {
+            // Many overloads, some of parameter kinds without a precedence (UNKNOWN, an
+            // unbounded INT), so that ordering them for dispatch must still be a total order.
+            let kinds = [
+                bool_(),
+                int(),
+                PartiqlShape::Undefined,
+                PartiqlShape::of(Static::Float64),
+                PartiqlShape::of(Static::Int),
+                string(),
+            ];
+            let overloads = (0..60)
+                .map(|i| {
+                    Arc::new(
+                        FixedFnOverload::new(sig("mixed", vec![kinds[i % 6].clone()], int()))
+                            .with_specific(format!("mixed_{i}")),
+                    ) as Arc<dyn FnOverload>
+                })
+                .collect();
+            vec![binding("mixed", overloads)]
+        } else if part.matches("renamed") {
+            // A catalog that answers with a routine of another name.
+            vec![binding("other", vec![f(sig("other", vec![int()], int()))])]
         } else if part.matches("upper") {
             // Shadows the builtin of the same name: the current catalog is first on the path.
             vec![binding("upper", vec![f(sig("upper", vec![int()], int()))])]
@@ -688,4 +711,48 @@ fn deeply_nested_calls_are_reported() {
     let sql = format!("{}1{}", "abs(".repeat(200), ")".repeat(200));
     let (_, problems) = plan_unchecked(&sql);
     assert_eq!(problems, [ProblemCode::NestingTooDeep]);
+}
+
+#[test]
+fn dispatch_orders_overloads_whose_kinds_have_no_precedence() {
+    // Kinds without a precedence sort after every other kind, in registration order.
+    let (p, problems) = plan("SELECT VALUE mixed(r.x) FROM t AS r");
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    assert!(dump.contains("Dispatch"), "{dump}");
+}
+
+#[test]
+fn a_binding_of_another_name_is_not_the_routine_called() {
+    let (_, problems) = plan("renamed(1)");
+    assert_eq!(problems, [ProblemCode::FunctionNotFound]);
+}
+
+#[test]
+fn nested_simple_cases_repeat_problems_up_to_the_limit() {
+    // Each level types its operand once per WHEN, repeating the operand's problems.
+    let mut sql = "nope".to_string();
+    for _ in 0..12 {
+        sql = format!("CASE {sql} WHEN 1 THEN 1 WHEN 2 THEN 2 WHEN 3 THEN 3 WHEN 4 THEN 4 END");
+    }
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.len() <= partiql_irgen::MAX_PROBLEMS + 1,
+        "{} problems",
+        problems.len()
+    );
+    assert_eq!(
+        problems
+            .iter()
+            .filter(|c| **c == ProblemCode::LimitExceeded)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn trim_from_alone_trims_spaces() {
+    let (p, problems) = plan("TRIM(FROM ' a ')");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(call(root(&p)).0, "trim");
 }

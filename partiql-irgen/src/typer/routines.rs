@@ -20,6 +20,9 @@
 //!    of them, else those with the most exact matches, and among those the last in precedence
 //!    order. A coerced argument is cast to the parameter's type.
 //!
+//! The parameter and return types a catalog declares are normalized to the typer's type set, as
+//! table schemas are ([`super::shapes::normalize`]).
+//!
 //! No entry accepting the arguments is a type mismatch (with the first entry's overloads as
 //! the candidates).
 
@@ -30,8 +33,10 @@ use partiql_catalog::typed::{
     FnOverload, IdentPart, Identifier, RoutineSignature, Session, TypedCatalog,
 };
 use partiql_ir::{QualifiedName, RoutineRef};
-use partiql_types::lattice::{can_coerce, compare_fn_precedence};
+use partiql_types::lattice::{can_coerce, fn_precedence, FN_PRECEDENCE};
 use partiql_types::{PartiqlShape, ShapeKind};
+
+use super::shapes::normalize;
 
 /// The scalar routines a name resolves to in one entry of the routine path.
 struct Found {
@@ -105,9 +110,9 @@ pub(crate) fn resolve(session: &Session, routine: &IdentPart, args: &[PartiqlSha
                 }
             }
             several => {
-                return Resolution::Ambiguous(
-                    several.iter().map(|f| describe("scalar", f)).collect(),
-                )
+                let mut what: Vec<String> = several.iter().map(|f| describe("scalar", f)).collect();
+                what.dedup();
+                return Resolution::Ambiguous(what);
             }
         }
     }
@@ -155,6 +160,11 @@ fn locate(
             let scalars = rc
                 .resolve_functions(session, &id)
                 .into_iter()
+                // A binding must name the routine called (the catalog answers for this name).
+                .filter(|b| {
+                    b.canonical_name().name() == routine.text()
+                        || (routine.is_regular() && routine.matches(b.canonical_name().name()))
+                })
                 .filter_map(|b| {
                     let overloads: Vec<_> = b
                         .overloads()
@@ -257,7 +267,11 @@ fn choose(found: &Found, args: &[PartiqlShape]) -> Option<Resolution> {
                 RoutineRef::new(
                     qualified(found),
                     o.specific(),
-                    o.signature().parameter_types().to_vec(),
+                    o.signature()
+                        .parameter_types()
+                        .iter()
+                        .map(normalize)
+                        .collect(),
                     PartiqlShape::Dynamic,
                 )
             })
@@ -292,7 +306,7 @@ fn choose(found: &Found, args: &[PartiqlShape]) -> Option<Resolution> {
             if ak == pk {
                 exact += 1;
             } else if can_coerce(ak, pk) {
-                coercions[i] = Some(p.ty().clone());
+                coercions[i] = Some(normalize(p.ty()));
             } else {
                 continue 'candidates;
             }
@@ -330,38 +344,38 @@ fn fixed(
     let params = instance
         .parameters()
         .iter()
-        .map(|p| p.ty().clone())
+        .map(|p| normalize(p.ty()))
         .collect();
+    let returns = normalize(instance.returns());
     Resolution::Static {
         routine: Box::new(RoutineRef::new(
             qualified(found),
             overload.specific(),
             params,
-            instance.returns().clone(),
+            returns.clone(),
         )),
         coercions,
-        returns: instance.returns().clone(),
+        returns,
         missing_call: instance.is_missing_call(),
     }
 }
 
 /// The order of overloads for dispatch: fewer parameters first, then by the precedence of the
-/// parameter kinds, left to right.
+/// parameter kinds, left to right. A kind without a precedence (`UNKNOWN`, `VARIANT`, or a shape
+/// without a kind) ranks after every other, so that this is a total order, as sorting needs.
 fn precedence(a: &dyn FnOverload, b: &dyn FnOverload) -> Ordering {
+    let rank = |t: &PartiqlShape| {
+        t.kind()
+            .and_then(fn_precedence)
+            .unwrap_or(FN_PRECEDENCE.len())
+    };
     let (pa, pb) = (
         a.signature().parameter_types(),
         b.signature().parameter_types(),
     );
-    pa.len().cmp(&pb.len()).then_with(|| {
-        pa.iter()
-            .zip(pb)
-            .map(|(x, y)| match (x.kind(), y.kind()) {
-                (Some(x), Some(y)) => compare_fn_precedence(x, y).unwrap_or(Ordering::Equal),
-                _ => Ordering::Equal,
-            })
-            .find(|o| o.is_ne())
-            .unwrap_or(Ordering::Equal)
-    })
+    pa.len()
+        .cmp(&pb.len())
+        .then_with(|| pa.iter().map(rank).cmp(pb.iter().map(rank)))
 }
 
 fn qualified(found: &Found) -> QualifiedName {

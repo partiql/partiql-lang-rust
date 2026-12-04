@@ -121,8 +121,14 @@ impl<'s> Typer<'s> {
         }
     }
 
-    /// Reports `code`.
+    /// Reports `code`; past [`crate::MAX_PROBLEMS`] problems, reports the limit (once) instead.
+    /// (A simple `CASE` types its operand once per `WHEN`, repeating its problems, so nested
+    /// ones would multiply them.)
     fn report(&mut self, code: ProblemCode, message: impl Into<String>) {
+        if self.problems.len() >= crate::MAX_PROBLEMS {
+            self.limit_exceeded("too many problems: no more are reported");
+            return;
+        }
         let problem = Problem::new(code, message);
         // A problem's message is kept until planning ends, so it counts toward the plan size.
         self.charge(1 + shapes::text_units(problem.message().len()));

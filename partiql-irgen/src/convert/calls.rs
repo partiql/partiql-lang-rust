@@ -244,7 +244,7 @@ impl Converter<'_> {
             "BIGINT" | "INT8" | "INTEGER8" => ("is_int64", &[0]),
             "INT4" | "INTEGER4" | "INTEGER" => ("is_int32", &[0]),
             "INT" => ("is_int", &[0]),
-            "INT2" | "SMALLINT" => ("is_int16", &[0]),
+            "INT2" | "INTEGER2" | "SMALLINT" => ("is_int16", &[0]),
             "TINYINT" => ("is_int8", &[0]),
             "FLOAT" => ("is_float32", &[0]),
             "REAL" => ("is_real", &[0]),
@@ -384,6 +384,11 @@ impl Converter<'_> {
             [x] => match &x.node {
                 ast::CallArg::Positional(x) => {
                     let x = self.expr(x);
+                    builtin("trim", vec![x])
+                }
+                // `TRIM(FROM x)`.
+                ast::CallArg::Named(n) if n.name.value.eq_ignore_ascii_case("FROM") => {
+                    let x = self.expr(&n.value);
                     builtin("trim", vec![x])
                 }
                 _ => self.not_implemented("this TRIM form"),
