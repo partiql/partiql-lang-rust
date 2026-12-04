@@ -20,7 +20,7 @@ use partiql_types::PartiqlShape;
 use partiql_value::{DateTime, Value};
 use serde_json::Value as J;
 
-use crate::golden::{ExpectedProblems, Location, Problem, Record};
+use crate::golden::{Location, Problem, Record};
 use crate::ir::{
     canonical_record_type, canonical_shape, date, json_obj, literal, offset, time, BuildError,
     Node, Types,
@@ -530,20 +530,6 @@ pub fn problems(expected: &[Problem], actual: &[Problem]) -> Result<(), String> 
     Ok(())
 }
 
-/// A canonical type without the unspecified-parameter flags, at any depth.
-fn without_flags(t: J) -> J {
-    match t {
-        J::Object(o) => J::Object(
-            o.into_iter()
-                .filter(|(k, _)| k != "metas")
-                .map(|(k, v)| (k, without_flags(v)))
-                .collect(),
-        ),
-        J::Array(a) => J::Array(a.into_iter().map(without_flags).collect()),
-        other => other,
-    }
-}
-
 /// The type of a plan's result: its query's type.
 pub fn root_type(plan: &Plan) -> Option<&PartiqlShape> {
     #[allow(unreachable_patterns)]
@@ -551,43 +537,6 @@ pub fn root_type(plan: &Plan) -> Option<&PartiqlShape> {
         Action::Query { rex, .. } => Some(rex.ty()),
         _ => None,
     }
-}
-
-/// Checks a typer case's own expectations: the expected root type (canonical form) and the
-/// asserted problems (each one among `problems`, or among its warnings). Returns the first
-/// difference.
-pub fn expectations(
-    record: &Record,
-    root: Option<&PartiqlShape>,
-    problems: &[Problem],
-) -> Result<(), String> {
-    let Some(e) = &record.expected else {
-        return Ok(());
-    };
-    if let Some(i) = e.root_type {
-        // As in the reference suite, the expected type is compared without its
-        // unspecified-parameter flags (a case writes `DECIMAL(38, 0)` for a cast to a bare
-        // `DECIMAL`); the full comparison of the plan compares them.
-        let want = without_flags(canonical_record_type(record.types(), i)?);
-        match root.map(|r| without_flags(canonical_shape(r))) {
-            Some(got) if got == want => {}
-            Some(got) => return Err(format!("root type {want} vs {got}")),
-            None => return Err(format!("root type {want} vs no plan")),
-        }
-    }
-    // A warnings assertion lists only WARNING problems (checked on load), so matching on
-    // (code, severity, location) finds them among the warnings.
-    let listed = match &e.problems {
-        Some(ExpectedProblems::Contains(l) | ExpectedProblems::WarningsContain(l)) => l,
-        Some(ExpectedProblems::Custom) | None => return Ok(()),
-    };
-    for p in listed {
-        let found = problems.iter().any(|q| key(q) == key(p));
-        if !found {
-            return Err(format!("expected problem {:?} not reported", key(p)));
-        }
-    }
-    Ok(())
 }
 
 /// Checks the catalog of every table `plan` scans, which the reference does not record:
@@ -644,8 +593,8 @@ pub fn table_catalogs(
 }
 
 /// Compares a producer's output with the golden record: a plan exactly when the reference
-/// has one, equal trees ([`plan_tree`]), equal problems ([`problems`]), and the case's own
-/// expectations ([`expectations`]). Returns the first difference.
+/// has one, equal trees ([`plan_tree`]) and equal problems ([`problems`]). Returns the first
+/// difference.
 pub fn output(record: &Record, out: &Output) -> Result<(), String> {
     match (&out.plan, record.status.has_plan()) {
         (Some(plan), true) => {
@@ -660,8 +609,7 @@ pub fn output(record: &Record, out: &Output) -> Result<(), String> {
         }
         (None, true) => return Err("no plan, where the reference has one".to_string()),
     }
-    problems(&record.problems, &out.problems)?;
-    expectations(record, out.plan.as_ref().and_then(root_type), &out.problems)
+    problems(&record.problems, &out.problems)
 }
 
 #[cfg(test)]

@@ -129,8 +129,7 @@ impl Producer for Golden {
     }
 }
 
-/// The full comparison, the case's own expectations included, accepts the reference's own
-/// output for every case partiql-ir can hold.
+/// The full comparison accepts the reference's own output for every case partiql-ir can hold.
 #[test]
 fn the_reference_output_passes_the_comparator() {
     common::with_big_stack(the_reference_output_passes_the_comparator_body);

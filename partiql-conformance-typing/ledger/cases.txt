@@ -1,0 +1,35 @@
+# Shared typing cases (partiql-tests-typing) the typed planner passes, by ledger id (the case name,
+# each run of whitespace written `_`); see src/typing.rs.
+basics/sanity-lit-00:_true_is_bool
+basics/sanity-lit-01:_1_is_integer
+basics/sanity-lit-02:_1.0_is_decimal(2,_1)
+basics/sanity-lit-03:_'hello'_is_string
+basics/sanity-lit-04:_[_'a',_'b',_'c'_]_is_array<string>
+basics/sanity-lit-05:_<<_'a',_'b',_'c'_>>_is_bag<string>
+basics/sanity-lit-06:_{_'a':_1,_'b':_2,_'c':_3_}_is_row(a_integer,_b_integer,_c_integer)
+collections/collections-01:_<<_1,_2,_3_>>_is_bag<integer>
+collections/collections-02:_[_1,_2,_3_]_is_array<integer>
+collections/collections-03:_(_1,_2,_3_)_is_array<integer>
+collections/collections-05:_SELECT_VALUE_x_FROM_[_1,_2,_3_]_as_x_is_bag<integer>
+collections/collections-06:_SELECT_x_FROM_[_1,_2,_3_]_as_x_is_bag<row(x_integer)>
+general/Duplicate_fields_in_struct:_SELECT_a_AS_a_FROM_<<_{_'a':_1,_'a':_'hello'_}_>>_AS_t_is_bag<row(a_dynamic)>
+general/Duplicate_fields_in_struct:_SELECT_t.a_AS_a_FROM_<<_{_'a':_1,_'a':_'hello'_}_>>_AS_t_is_bag<row(a_dynamic)>
+general/Non-tuples:_SELECT_a_FROM_<<_[_1,_1.0_]_>>_AS_a_is_bag<row(a_array<dynamic>)>
+general/Non-tuples_in_SELECT_VALUE:_SELECT_VALUE_a_FROM_<<_[_1,_1.0_]_>>_AS_a_is_bag<array<dynamic>>
+general/Project_all_explicitly:_SELECT_*_FROM_pets_is_bag<row(id_integer,_breed_string)>
+general/Project_all_implicitly:_SELECT_id,_breed_FROM_pets_is_bag<row(id_integer,_breed_string)>
+general/SELECT_VALUE:_SELECT_VALUE_[1,_1.0]_FROM_<<>>_is_bag<array<dynamic>>
+general/Test_#13:_SELECT_*_FROM_ddb.b_is_bag<row(identifier_string)>
+general/Test_#14:_SELECT_*_FROM_aws.ddb.pets_is_bag<row(id_integer,_breed_string)>
+general/Test_#5:_SELECT_*_FROM_b_is_bag<row(identifier_string)>
+pathExpressions/Index_on_global_list:_dogs[0].breed_is_string
+pathExpressions/Index_on_list_attribute_of_global_table:_SELECT_typical_allergies[0]_AS_main_allergy_FROM_dogs_is_bag<row(main_allergy_string)>
+pathExpressions/Index_on_literal_list:_[0,_1,_2,_3][0]_is_integer
+pathExpressions/Tuple_indexing_syntax_on_literal_tuple_with_literal_string_key:_{_'aBc':_1,_'AbC':_2.0_}['AbC']_is_decimal(2,_1)
+selectStar/Test_#8:_SELECT_*_FROM_ddb.pets_is_bag<row(id_integer,_breed_string)>
+tupleUnionCases/Empty_Tuple_Union:_TUPLEUNION()_is_row()
+tupleUnionCases/Tuple_Union_with_Literal_Struct:_TUPLEUNION({_'a':_1,_'b':_'hello'_})_is_row(a_integer,_b_string)
+tupleUnionCases/Tuple_Union_with_Literal_Struct_AND_Duplicates:_TUPLEUNION({_'a':_1,_'a':_'hello'_})_is_row(a_integer,_a_string)
+tupleUnionCases/Tuple_Union_with_Nested_Struct:_SELECT_VALUE_TUPLEUNION(_t.a_)_FROM_<<_{_'a':_{_'b':_1_}_}_>>_AS_t_is_bag<row(b_integer)>
+typing_example:_a_table_in_a_namespace,_with_open_rows
+typing_example:_project_two_columns

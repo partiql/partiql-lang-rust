@@ -2,12 +2,17 @@
 //!
 //! `data/` holds the reference typing results for the PartiQL typing cases, one JSON object per
 //! line (`typed-plan/1`, described in the crate README):
-//! - `suite.jsonl`: the typer suite, each record with the case's expected root type and
-//!   problems;
+//! - `suite.jsonl`: the typer suite;
 //! - `fixtures/<group>.jsonl`: the fixture inputs, one file per input group;
-//! - `catalogs/**.ion`: the schemas the cases are planned against (see [`crate::catalog`]);
 //! - `MANIFEST.json`: the format id, the reference version, per-suite tallies, and each file's
-//!   size, record count and SHA-256.
+//!   size, record count and SHA-256. It also lists the source schema files the records were
+//!   planned against, with their SHA-256s, as provenance: those files are not here, and the
+//!   shared catalogs stand in for them (see [`crate::catalog`]).
+//!
+//! A typer record also carries the case's own expected root type and asserted problems
+//! (`expected`). They are not read: the full comparison of the plan and its problems covers
+//! them, and the shared typing cases of `partiql-tests` ([`crate::typing`]) carry the result
+//! types.
 //!
 //! [`load`] checks all of it, so an edited, missing or unlisted file fails loudly.
 
@@ -145,27 +150,6 @@ pub struct Problem {
     pub location: Option<Location>,
 }
 
-/// Which problems a typer case asserts on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExpectedProblems {
-    /// Every listed problem is among the reported problems.
-    Contains(Vec<Problem>),
-    /// Every listed problem is among the reported warnings.
-    WarningsContain(Vec<Problem>),
-    /// A case-specific assertion that the data cannot express; only the full comparison of the
-    /// reported problems applies.
-    Custom,
-}
-
-/// What a typer case expects, as written in the case.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Expected {
-    /// Index into the record's `types` of the expected root type, if the case gives one.
-    pub root_type: Option<usize>,
-    /// The asserted problems, if the case asserts on problems.
-    pub problems: Option<ExpectedProblems>,
-}
-
 /// One golden record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
@@ -183,8 +167,6 @@ pub struct Record {
     pub status: Status,
     /// Reported problems, in report order.
     pub problems: Vec<Problem>,
-    /// The case's own expectations (typer cases only).
-    pub expected: Option<Expected>,
     /// The record as read, for the plan builder and the comparator.
     pub raw: J,
 }
@@ -257,46 +239,6 @@ fn problems(v: &J, what: &str) -> Result<Vec<Problem>, Error> {
     as_arr(v, what)?.iter().map(parse_problem).collect()
 }
 
-fn expected(v: &J, what: &str, n_types: usize) -> Result<Expected, Error> {
-    let o = as_obj(v, what)?;
-    let root_type = match field(o, "root_type", what)? {
-        J::Null => None,
-        t => {
-            let i = as_count(t, what)?;
-            if i >= n_types {
-                return Err(err(format!("{what}: root type {i} out of range")));
-            }
-            Some(i)
-        }
-    };
-    let problems = match field(o, "problems", what)? {
-        J::Null => None,
-        p => {
-            let p = as_obj(p, what)?;
-            let listed = problems(field(p, "problems", what)?, what)?;
-            let fld = as_str(field(p, "field", what)?, what)?;
-            Some(match (fld, as_str(field(p, "assert", what)?, what)?) {
-                ("problemHandler", "contains") => ExpectedProblems::Contains(listed),
-                ("warnings", "contains") => {
-                    if let Some(p) = listed.iter().find(|p| p.severity != "WARNING") {
-                        return Err(err(format!(
-                            "{what}: warnings assertion lists a {} problem",
-                            p.severity
-                        )));
-                    }
-                    ExpectedProblems::WarningsContain(listed)
-                }
-                ("problemHandler", "custom") if listed.is_empty() => ExpectedProblems::Custom,
-                (f, a) => return Err(err(format!("{what}: problem assertion {f}/{a}"))),
-            })
-        }
-    };
-    Ok(Expected {
-        root_type,
-        problems,
-    })
-}
-
 /// Parses one JSON Lines record.
 pub fn parse_record(line: &str) -> Result<Record, Error> {
     let raw: J = serde_json::from_str(line).map_err(|e| err(format!("record: {e}")))?;
@@ -323,15 +265,7 @@ pub fn parse_record(line: &str) -> Result<Record, Error> {
         .iter()
         .map(|p| as_str(p, &what).map(str::to_string))
         .collect::<Result<_, _>>()?;
-    let n_types = as_arr(field(o, "types", &what)?, &what)?.len();
-    let expected = match (suite, o.get("expected")) {
-        (Suite::Typer, Some(e)) => Some(expected(e, &what, n_types)?),
-        (Suite::Fixtures, None) => None,
-        (Suite::Typer, None) => return Err(err(format!("{what}: missing `expected`"))),
-        (Suite::Fixtures, Some(_)) => {
-            return Err(err(format!("{what}: `expected` is for typer cases only")))
-        }
-    };
+    as_arr(field(o, "types", &what)?, &what)?;
     Ok(Record {
         suite,
         catalog,
@@ -339,7 +273,6 @@ pub fn parse_record(line: &str) -> Result<Record, Error> {
         sql: as_str(field(o, "sql", &what)?, &what)?.to_string(),
         status,
         problems: problems(field(o, "problems", &what)?, &what)?,
-        expected,
         id,
         raw,
     })
@@ -369,7 +302,8 @@ pub struct Manifest {
     pub fixture_totals: BTreeMap<String, usize>,
     /// Fixture inputs: the same tally per group.
     pub groups: BTreeMap<String, BTreeMap<String, usize>>,
-    /// Every catalog file (path relative to `data/`, SHA-256).
+    /// Every source schema file the records were planned against (path, SHA-256): provenance
+    /// only, the files are not in `data/`.
     pub catalogs: Vec<(String, String)>,
     /// Every data file.
     pub files: Vec<ManifestFile>,
@@ -502,8 +436,8 @@ pub fn load() -> Result<Golden, Error> {
     load_from(&data_root())
 }
 
-/// Loads every record under `root` after checking it against `MANIFEST.json`: the exact set of
-/// data and catalog files, their sizes, SHA-256s and record counts, the tallies, each record's
+/// Loads every record under `root` after checking it against `MANIFEST.json` (except its
+/// `catalogs` list, which is provenance only): the exact set of data files, their sizes, SHA-256s and record counts, the tallies, each record's
 /// set and group against its file, and unique ids.
 pub fn load_from(root: &Path) -> Result<Golden, Error> {
     let text = fs::read_to_string(root.join("MANIFEST.json")).map_err(|e| {
@@ -520,12 +454,7 @@ pub fn load_from(root: &Path) -> Result<Golden, Error> {
         .filter(|f| f != "MANIFEST.json")
         .collect();
     let mut listed = BTreeSet::new();
-    for p in manifest
-        .files
-        .iter()
-        .map(|f| &f.path)
-        .chain(manifest.catalogs.iter().map(|(p, _)| p))
-    {
+    for p in manifest.files.iter().map(|f| &f.path) {
         if !listed.insert(p.clone()) {
             return Err(err(format!("manifest lists {p} twice")));
         }
@@ -536,15 +465,6 @@ pub fn load_from(root: &Path) -> Result<Golden, Error> {
         return Err(err(format!(
             "data files differ from the manifest: unlisted {extra:?}, missing {missing:?}"
         )));
-    }
-    for (p, sha) in &manifest.catalogs {
-        if !p.starts_with("catalogs/") || !p.ends_with(".ion") {
-            return Err(err(format!("catalog {p}: not catalogs/**.ion")));
-        }
-        let bytes = fs::read(root.join(p)).map_err(|e| err(format!("read {p}: {e}")))?;
-        if sha256::hex(&bytes) != *sha {
-            return Err(err(format!("{p}: SHA-256 differs from the manifest")));
-        }
     }
     let mut typer = Vec::new();
     let mut fixtures = Vec::new();
@@ -632,33 +552,4 @@ pub fn load_from(root: &Path) -> Result<Golden, Error> {
         typer,
         fixtures,
     })
-}
-
-/// Checks the files under `root/catalogs` against the manifest: the exact set of catalog files
-/// and each one's SHA-256.
-pub fn check_catalogs(root: &Path) -> Result<(), Error> {
-    let text = fs::read_to_string(root.join("MANIFEST.json")).map_err(|e| {
-        err(format!(
-            "read {}: {e}",
-            root.join("MANIFEST.json").display()
-        ))
-    })?;
-    let manifest = parse_manifest(&text)?;
-    let mut on_disk = Vec::new();
-    walk(root, &root.join("catalogs"), &mut on_disk)?;
-    let listed: Vec<String> = {
-        let mut v: Vec<String> = manifest.catalogs.iter().map(|(p, _)| p.clone()).collect();
-        v.sort();
-        v
-    };
-    if on_disk != listed {
-        return Err(err("catalog files differ from the manifest"));
-    }
-    for (p, sha) in &manifest.catalogs {
-        let bytes = fs::read(root.join(p)).map_err(|e| err(format!("read {p}: {e}")))?;
-        if sha256::hex(&bytes) != *sha {
-            return Err(err(format!("{p}: SHA-256 differs from the manifest")));
-        }
-    }
-    Ok(())
 }
