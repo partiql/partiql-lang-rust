@@ -146,7 +146,8 @@ impl Converter<'_> {
                 _ => return self.not_implemented("this IS predicate"),
             },
             ast::Expr::VarRef(v)
-                if is_regular(&v.node.name) && v.node.name.value.eq_ignore_ascii_case("UNKNOWN") =>
+                if is_regular(&v.node.name)
+                    && v.node.name.value.eq_ignore_ascii_case("UNKNOWN") =>
             {
                 "is_unknown"
             }
@@ -258,12 +259,7 @@ impl Converter<'_> {
             "LIST" => ("is_list", &[0]),
             "BAG" => ("is_bag", &[0]),
             "SEXP" => ("is_sexp", &[0]),
-            _ => {
-                return self.not_implemented(&format!(
-                    "IS {}",
-                    crate::typer::clip(&upper)
-                ))
-            }
+            _ => return self.not_implemented(&format!("IS {}", crate::typer::clip(&upper))),
         };
         if !lengths.contains(&params.len()) {
             return self.not_implemented(&format!("IS {upper} with these parameters"));
@@ -635,4 +631,3 @@ const EXTRACT_FIELDS: [&str; 8] = [
 
 /// The fields of `DATE_ADD` and `DATE_DIFF`.
 const DATE_FIELDS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
-

@@ -489,9 +489,9 @@ fn expectations_check_the_root_type_and_the_asserted_problems_body() {
     let mut problems_checked = 0;
     for r in &g.typer {
         let e = r.expected.as_ref().expect("typer case");
-        if e.root_type.is_some() {
+        if let Some(root_type) = e.root_type {
             let other = partiql_types::PartiqlShape::Dynamic;
-            let want = ir::canonical_record_type(r.types(), e.root_type.unwrap()).expect("t");
+            let want = ir::canonical_record_type(r.types(), root_type).expect("t");
             if want != json!({"code": "DYNAMIC"}) {
                 assert!(compare::expectations(r, Some(&other), &r.problems).is_err());
                 root_checked += 1;

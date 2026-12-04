@@ -54,7 +54,7 @@ pub(crate) enum Resolution {
     /// argument is coerced to (`None`: passed as it is), and whether a `MISSING` argument makes
     /// the call `MISSING`.
     Static {
-        routine: RoutineRef,
+        routine: Box<RoutineRef>,
         coercions: Vec<Option<PartiqlShape>>,
         returns: PartiqlShape,
         missing_call: bool,
@@ -327,14 +327,18 @@ fn fixed(
     instance: RoutineSignature,
     coercions: Vec<Option<PartiqlShape>>,
 ) -> Resolution {
-    let params = instance.parameters().iter().map(|p| p.ty().clone()).collect();
+    let params = instance
+        .parameters()
+        .iter()
+        .map(|p| p.ty().clone())
+        .collect();
     Resolution::Static {
-        routine: RoutineRef::new(
+        routine: Box::new(RoutineRef::new(
             qualified(found),
             overload.specific(),
             params,
             instance.returns().clone(),
-        ),
+        )),
         coercions,
         returns: instance.returns().clone(),
         missing_call: instance.is_missing_call(),

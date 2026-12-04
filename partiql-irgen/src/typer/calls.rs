@@ -56,14 +56,7 @@ impl Typer<'_> {
             Callee::BuiltinNamed(name) => IdentPart::delimited(hidden_routine_name(name)),
         };
         let types: Vec<PartiqlShape> = args.iter().map(|a| a.ty.clone()).collect();
-        let shown = || {
-            clip(
-                &routine
-                    .text()
-                    .trim_start_matches(HIDDEN_ROUTINE_PREFIX)
-                    .to_string(),
-            )
-        };
+        let shown = || clip(routine.text().trim_start_matches(HIDDEN_ROUTINE_PREFIX));
         match routines::resolve(self.session, &routine, &types) {
             Resolution::Static {
                 routine: r,
@@ -96,7 +89,7 @@ impl Typer<'_> {
                         format!("an argument of {} is always MISSING", shown()),
                     );
                 }
-                Typed::of(IrRex::call(returns, r, out))
+                Typed::of(IrRex::call(returns, *r, out))
             }
             Resolution::Dynamic { name, candidates } => {
                 let size: usize = candidates.iter().map(routine_size).sum();
@@ -176,21 +169,20 @@ impl Typer<'_> {
         acc.add(&default);
         let (ty, retype) = acc.result();
         let fit = |t: Typed| -> IrRex { retype_absent(t.rex, &ty, retype) };
+        let mut kept = kept.into_iter();
         let mut out: Vec<CaseBranch> = Vec::with_capacity(kept.len());
-        let mut first_true = None;
-        for (i, (c, r)) in kept.into_iter().enumerate() {
-            let r = fit(r);
-            if i == 0 && is_true_literal(&c.rex) {
-                first_true = Some(r.clone());
+        if let Some((c, r)) = kept.next() {
+            if is_true_literal(&c.rex) {
+                // As in the reference typing results: a first branch whose condition is `TRUE`
+                // is the whole CASE.
+                return Typed::of(fit(r));
             }
-            out.push(CaseBranch::new(c.rex, r));
+            out.push(CaseBranch::new(c.rex, fit(r)));
+        }
+        for (c, r) in kept {
+            out.push(CaseBranch::new(c.rex, fit(r)));
         }
         let default = fit(default);
-        if let Some(r) = first_true {
-            // As in the reference typing results: a first branch whose condition is `TRUE` is
-            // the whole CASE.
-            return Typed::of(r);
-        }
         if out.is_empty() {
             // No branch can be taken: the CASE is its default.
             return Typed::of(default);
@@ -253,7 +245,8 @@ impl Typer<'_> {
 
 /// The plan-size units of a routine reference: its parameter and return types and its name.
 fn routine_size(r: &RoutineRef) -> usize {
-    let types: usize = r.params().iter().map(shapes::size).sum::<usize>() + shapes::size(r.returns());
+    let types: usize =
+        r.params().iter().map(shapes::size).sum::<usize>() + shapes::size(r.returns());
     types + shapes::text_units(r.name().to_string().len() + r.specific().len())
 }
 

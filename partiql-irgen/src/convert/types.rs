@@ -75,10 +75,9 @@ pub(crate) fn of_type(t: &ast::Type) -> Result<PartiqlShape, TypeError> {
         T::DoublePrecisionType => Ok(PartiqlShape::of(Static::Float64)),
         T::TimestampType => named("TIMESTAMP", &[]),
         T::CharacterType(n) => named("CHAR", &n.map(u64::from).into_iter().collect::<Vec<_>>()),
-        T::CharacterVaryingType(n) => named(
-            "VARCHAR",
-            &n.map(u64::from).into_iter().collect::<Vec<_>>(),
-        ),
+        T::CharacterVaryingType(n) => {
+            named("VARCHAR", &n.map(u64::from).into_iter().collect::<Vec<_>>())
+        }
         T::StringType => named("STRING", &[]),
         T::BlobType => named("BLOB", &[]),
         T::ClobType => named("CLOB", &[]),
@@ -259,7 +258,11 @@ fn decimal(name: &str, params: &[u64]) -> Result<PartiqlShape, TypeError> {
 }
 
 /// A time or timestamp type of one optional precision, from 0 to 9.
-fn time(params: &[u64], default: usize, ty: fn(usize) -> Static) -> Result<PartiqlShape, TypeError> {
+fn time(
+    params: &[u64],
+    default: usize,
+    ty: fn(usize) -> Static,
+) -> Result<PartiqlShape, TypeError> {
     match params {
         [] => Ok(with_params(
             ty(default),

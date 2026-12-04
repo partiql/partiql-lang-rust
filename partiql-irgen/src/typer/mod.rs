@@ -1,7 +1,8 @@
 //! The typer: types the untyped plan bottom-up, resolving variables, and builds the
 //! [`partiql_ir`] plan.
 //!
-//! Typing rules (slice A):
+//! Typing rules (calls, casts and `CASE` forms: see [`calls`]; routine resolution: see
+//! [`routines`]):
 //! - literals carry the type conversion gave them; `NULL` and `MISSING` are `Undefined`;
 //! - a scan's binding is its source's element type (`DYNAMIC` for `DYNAMIC`, the value itself
 //!   for a non-collection); a filter keeps its input's schema; a projection's bindings are its
@@ -293,10 +294,7 @@ impl<'s> Typer<'s> {
             }
             Rex::TupleUnion(args) => self.tuple_union(args, scopes, strategy),
             Rex::Call(callee, args) => {
-                let args = args
-                    .iter()
-                    .map(|a| self.rex(a, scopes, strategy))
-                    .collect();
+                let args = args.iter().map(|a| self.rex(a, scopes, strategy)).collect();
                 self.call(callee, args)
             }
             Rex::Cast(operand, target) => {
@@ -325,10 +323,7 @@ impl<'s> Typer<'s> {
                 self.case(typed, default)
             }
             Rex::Coalesce(args) => {
-                let args = args
-                    .iter()
-                    .map(|a| self.rex(a, scopes, strategy))
-                    .collect();
+                let args = args.iter().map(|a| self.rex(a, scopes, strategy)).collect();
                 self.coalesce(args)
             }
             Rex::NullIf(value, nullifier) => {
