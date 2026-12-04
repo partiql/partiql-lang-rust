@@ -245,7 +245,7 @@ fn choose(found: &Found, args: &[PartiqlShape]) -> Option<Resolution> {
                 .parameters()
                 .iter()
                 .zip(args)
-                .all(|(p, a)| p.ty().kind() == a.kind());
+                .all(|(p, a)| normalize(p.ty()).kind() == a.kind());
             if exact {
                 return Some(fixed(found, overload, instance, vec![None; args.len()]));
             }
@@ -298,7 +298,8 @@ fn choose(found: &Found, args: &[PartiqlShape]) -> Option<Resolution> {
         let mut coercions = vec![None; args.len()];
         let mut exact = 0;
         for (i, (a, p)) in args.iter().zip(instance.parameters()).enumerate() {
-            let (Some(ak), Some(pk)) = (a.kind(), p.ty().kind()) else {
+            let param = normalize(p.ty());
+            let (Some(ak), Some(pk)) = (a.kind(), param.kind()) else {
                 continue 'candidates;
             };
             if ak == ShapeKind::Unknown {
@@ -307,7 +308,7 @@ fn choose(found: &Found, args: &[PartiqlShape]) -> Option<Resolution> {
             if ak == pk {
                 exact += 1;
             } else if can_coerce(ak, pk) {
-                coercions[i] = Some(normalize(p.ty()));
+                coercions[i] = Some(param);
             } else {
                 continue 'candidates;
             }

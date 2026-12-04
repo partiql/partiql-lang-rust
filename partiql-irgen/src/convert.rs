@@ -372,15 +372,17 @@ impl<'p> Converter<'p> {
                 ast::PathStep::PathProject(p) => match &*p.index {
                     ast::Expr::VarRef(v) => internal::to_path(cur, [&part(&v.node.name)]),
                     other => match self.expr(other) {
+                        // A failed index's problem is reported; the step's outcome is unknown.
                         Rex::Error => return Rex::Error,
+                        failed @ Rex::Failed(_) => return failed,
                         index => Rex::PathIndex(Box::new(cur), Box::new(index)),
                     },
                 },
                 ast::PathStep::PathIndex(p) => {
                     let key = self.expr(&p.index);
-                    if matches!(key, Rex::Error) {
+                    if matches!(key, Rex::Error | Rex::Failed(_)) {
                         // The key's problem is reported; the step's outcome is unknown.
-                        return Rex::Error;
+                        return key;
                     }
                     if is_string_key(&p.index) {
                         Rex::PathKey(Box::new(cur), Box::new(key))

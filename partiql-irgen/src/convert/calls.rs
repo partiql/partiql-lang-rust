@@ -229,13 +229,16 @@ impl Converter<'_> {
         }
     }
 
-    /// `value IS <name>(<params>)`: the routine `is_<type>`, the type's parameters first.
+    /// `value IS <name>(<params>)`: the routine `is_<type>`, the type's parameters first. The
+    /// routine names are the reference typing results' own; some have no builtin
+    /// (`is_varchar`, `is_real`, `is_symbol`, `is_sexp`, `is_timeWithTz`,
+    /// `is_timestampWithTz`), so those tests report `FUNCTION_NOT_FOUND`, as there.
     fn is_type(&mut self, value: &ast::Expr, name: &str, params: &[Option<i64>]) -> Rex {
         let upper = name.to_ascii_uppercase();
         // A routine and how many parameters it takes ahead of the value.
         let (routine, lengths): (&'static str, &[usize]) = match upper.as_str() {
-            "CHAR" | "CHARACTER" => ("is_char", &[1]),
-            "VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING" => ("is_varchar", &[1]),
+            "CHAR" | "CHARACTER" => ("is_char", &[0, 1]),
+            "VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING" => ("is_varchar", &[0, 1]),
             "CLOB" => ("is_clob", &[0]),
             "STRING" => ("is_string", &[0, 1]),
             "SYMBOL" => ("is_symbol", &[0]),

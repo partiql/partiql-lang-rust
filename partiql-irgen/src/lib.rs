@@ -76,9 +76,9 @@ use partiql_parser::Parsed;
 /// levels.
 pub const MAX_NESTING: usize = partiql_ir::MAX_DEPTH / 2;
 
-/// How many problems a star item (`x.*`, `SELECT *`) may repeat: its operand's problems are
-/// reported three times, so nested star items multiply them; past this many problems they are
-/// reported once more, not three times, with one [`ProblemCode::LimitExceeded`].
+/// How many problems planning reports: past this many, one [`ProblemCode::LimitExceeded`] is
+/// reported and no more. Some constructs repeat their operand's problems (a star item reports
+/// them three times, a simple `CASE` once per `WHEN`), so nested ones multiply them.
 pub const MAX_PROBLEMS: usize = 10_000;
 
 /// How large the plan of one statement may grow, in units of plan nodes plus the size of the

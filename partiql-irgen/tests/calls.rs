@@ -119,14 +119,14 @@ impl RoutineCatalog for Db {
                 binding("dup", vec![f(sig("dup", vec![int()], int()))]),
             ]
         } else if part.matches("mixed") {
-            // Many overloads, some of parameter kinds without a precedence (UNKNOWN, an
-            // unbounded INT), so that ordering them for dispatch must still be a total order.
+            // Many overloads, some of a parameter kind without a precedence (UNKNOWN), so that
+            // ordering them for dispatch must still be a total order.
             let kinds = [
                 bool_(),
                 int(),
                 PartiqlShape::Undefined,
                 PartiqlShape::of(Static::Float64),
-                PartiqlShape::of(Static::Int),
+                PartiqlShape::Undefined,
                 string(),
             ];
             let overloads = (0..60)
@@ -153,6 +153,12 @@ impl RoutineCatalog for Db {
                             .with_specific("tie_second"),
                     ),
                 ],
+            )]
+        } else if part.matches("loose") {
+            // A parameter declared with a type outside the typer's set (an unbounded INT).
+            vec![binding(
+                "loose",
+                vec![f(sig("loose", vec![PartiqlShape::of(Static::Int)], int()))],
             )]
         } else if part.matches("renamed") {
             // A catalog that answers with a routine of another name.
@@ -796,6 +802,30 @@ fn a_star_over_a_scalar_is_a_dynamic_spread() {
     let (p, problems) = plan_unchecked("SELECT * FROM <<1>> AS x");
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(root(&p).ty(), &bag(PartiqlShape::Dynamic), "{}", p.dump());
+}
+
+#[test]
+fn a_parameter_outside_the_type_set_takes_any_argument() {
+    // Declared `INT` (unbounded) is DYNAMIC once normalized: the argument is coerced to it.
+    let (p, problems) = plan("loose(1)");
+    assert!(problems.is_empty(), "{problems:?}\n{}", p.dump());
+    let (_, args) = call(root(&p));
+    assert_eq!(cast_target(&args[0]), Some(&PartiqlShape::Dynamic));
+}
+
+#[test]
+fn a_failed_cast_in_a_path_step_adds_no_problem_of_its_own() {
+    let (_, problems) = plan("[1, 2][CAST(1 AS DECIMAL(0))]");
+    assert_eq!(problems, [ProblemCode::InvalidType]);
+}
+
+#[test]
+fn is_char_without_a_length_passes_null() {
+    let (p, problems) = plan("'a' IS CHAR");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (name, args) = call(root(&p));
+    assert_eq!(name, "is_char");
+    assert_eq!(args.len(), 2);
 }
 
 #[test]
