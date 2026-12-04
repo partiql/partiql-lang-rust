@@ -1,0 +1,27 @@
+[package]
+name = "partiql-conformance-typing"
+description = "PartiQL typing conformance: reference typing results and a plan comparator"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+bench = false
+
+[dependencies]
+partiql-catalog = { path = "../partiql-catalog", features = ["experimental"] }
+partiql-ir = { path = "../partiql-ir" }
+partiql-types = { path = "../partiql-types" }
+partiql-value = { path = "../partiql-value" }
+ion-rs = "=1.0.0-rc.11"
+rust_decimal = { version = "1.36.0", default-features = false, features = ["std"] }
+serde_json = "1"
+
+[dev-dependencies]
+partiql-irgen = { path = "../partiql-irgen" }
+partiql-parser = { path = "../partiql-parser" }

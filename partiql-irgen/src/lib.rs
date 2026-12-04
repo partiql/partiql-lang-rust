@@ -1,8 +1,186 @@
 #![deny(rust_2018_idioms)]
 #![deny(clippy::all)]
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn todo() {}
+//! The typed planner: lowers a parsed `PartiQL` statement to a typed [`partiql_ir::Plan`],
+//! resolving names against a [`partiql_catalog::typed::Session`] and typing every expression
+//! with [`partiql_types::PartiqlShape`].
+//!
+//! EXPERIMENTAL: the planner types a first part of the language and may change until the
+//! typed-plan RFC settles. Handled: FROM over one source (a table, a variable or any
+//! expression), WHERE, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*` over row-typed
+//! values, variables, paths (symbol, key and index steps), literals, struct, array and bag
+//! constructors, `TUPLEUNION`, and nested `SELECT VALUE` queries. Everything else (calls and
+//! operators, casts, CASE, joins, aggregation, subqueries, set operations, ordering, EXCLUDE,
+//! PIVOT/UNPIVOT, WITH, typed literals, ...) is reported as
+//! [`ProblemCode::NotImplemented`] and planned as an error node.
+//!
+//! The types follow these rules: no unions and no nullability (several possible types are
+//! `DYNAMIC`); `NULL` and `MISSING` are absent values, typed as the bottom type `Undefined`;
+//! every shape is built without node ids, so plan equality is structural. See [`partiql_ir`]
+//! for the plan's invariants ([`partiql_ir::validate`]).
+//!
+//! Planning reports problems to a [`ProblemListener`] and continues past them: a failed
+//! expression is an error node (typed `Dynamic`), and a plan always comes back unless the
+//! listener aborts.
+//!
+//! Table schemas are normalized to that type set first (no ids, nullable, unions collapsed,
+//! structs as `ROW` or `STRUCT`, types without a counterpart `DYNAMIC`). A plan holds
+//! [`partiql_ir::validate`]'s invariants, with one known exception taken from the reference
+//! typing: `TUPLEUNION` of an argument typed `DYNAMIC` is a spread typed `DYNAMIC`, which
+//! `validate` rejects.
+//!
+//! # Example
+//!
+//! ```
+//! use partiql_catalog::typed::Session;
+//! use partiql_irgen::{Collector, Planner};
+//!
+//! let parsed = partiql_parser::Parser::default()
+//!     .parse("SELECT x.a AS a FROM [{'a': 1}] AS x")
+//!     .unwrap();
+//! let session = Session::empty();
+//! let mut problems = Collector::default();
+//! let out = Planner::default().plan(&session, &parsed, &mut problems).unwrap();
+//! assert!(problems.problems.is_empty());
+//! assert!(partiql_ir::validate(&out.plan).is_ok());
+//! println!("{}", out.plan.dump());
+//! ```
+
+mod convert;
+mod internal;
+mod normalize;
+mod problems;
+mod typer;
+
+pub use problems::{
+    AbortOnError, Aborted, Collector, Problem, ProblemCode, ProblemListener, Severity,
+};
+
+use partiql_ast::ast;
+use partiql_catalog::typed::Session;
+use partiql_ir::Plan;
+use partiql_parser::Parsed;
+
+/// How deeply a query may nest, in levels of the plan (an expression, a path step, a query
+/// block's operators), before the planner reports [`ProblemCode::NestingTooDeep`] and plans the
+/// deeper part as an error node; a typed plan that is still deeper (its shapes nest too) is
+/// replaced by an error node, with the same problem.
+///
+/// It is half of [`partiql_ir::MAX_DEPTH`], the depth `partiql_ir::validate` and
+/// `Plan::dump` are sized for on a 2 MiB thread stack in a debug build, so that planning a
+/// query and then validating or printing its plan keep a margin on such a stack (frames are
+/// larger on some platforms). The deepest plan of the reference typing results nests 38
+/// levels.
+pub const MAX_NESTING: usize = partiql_ir::MAX_DEPTH / 2;
+
+/// How many problems a star item (`x.*`, `SELECT *`) may repeat: its operand's problems are
+/// reported three times, so nested star items multiply them; past this many problems they are
+/// reported once more, not three times, with one [`ProblemCode::LimitExceeded`].
+pub const MAX_PROBLEMS: usize = 10_000;
+
+/// How large the plan of one statement may grow, in units of plan nodes plus the size of the
+/// types they carry (a type counts each shape it is made of: fields, elements and so on), plus
+/// text: literal text, names and problem messages count one unit per 32 bytes.
+///
+/// Every node owns its type, so a reference to a row of W fields costs about W units: `SELECT *`
+/// over a table of W columns costs about W², which this allows up to some 1,400 columns. It
+/// bounds the work and memory of planning: a star item copies its operand once per field,
+/// `TUPLEUNION` concatenates rows, and each reference to a binding carries the binding's type,
+/// so a short query could otherwise build a very large plan. Past it,
+/// [`ProblemCode::LimitExceeded`] is reported once and the rest of the statement is planned as
+/// error nodes.
+pub const MAX_PLAN_SIZE: usize = 2_000_000;
+
+/// How many bytes of text make one unit of [`MAX_PLAN_SIZE`].
+pub(crate) const TEXT_UNIT_BYTES: usize = 32;
+
+/// Options of the [`Planner`]. None yet.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct PlannerOptions {}
+
+/// What planning produced.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PlanOutput {
+    /// The typed plan.
+    pub plan: Plan,
+}
+
+/// The typed planner.
+#[derive(Debug, Clone, Default)]
+pub struct Planner {
+    // Not read yet: options come with the later parts of the planner.
+    #[allow(dead_code)]
+    options: PlannerOptions,
+}
+
+impl Planner {
+    /// A planner with `options`.
+    pub fn new(options: PlannerOptions) -> Self {
+        Planner { options }
+    }
+
+    /// Plans the single statement of `parsed` in `session`, reporting problems to `listener`.
+    /// A text without exactly one statement is planned as an error node, with a
+    /// [`ProblemCode::NotImplemented`].
+    ///
+    /// Returns `Err` only when the listener aborts.
+    pub fn plan(
+        &self,
+        session: &Session,
+        parsed: &Parsed<'_>,
+        listener: &mut dyn ProblemListener,
+    ) -> Result<PlanOutput, Aborted> {
+        match parsed.statements.as_slice() {
+            [stmt] => self.plan_statement(session, &stmt.node, listener),
+            other => {
+                let message = match other.len() {
+                    0 => "no statement to plan".to_string(),
+                    n => format!(
+                        "not implemented yet: planning more than one statement (found {n}); \
+                         the whole text is planned as an error"
+                    ),
+                };
+                listener.report(Problem::new(ProblemCode::NotImplemented, message))?;
+                Ok(PlanOutput {
+                    plan: Plan::query(partiql_ir::Rex::error()),
+                })
+            }
+        }
+    }
+
+    /// Plans one statement in `session`, reporting problems to `listener`.
+    ///
+    /// Returns `Err` only when the listener aborts.
+    pub fn plan_statement(
+        &self,
+        session: &Session,
+        statement: &ast::Statement,
+        listener: &mut dyn ProblemListener,
+    ) -> Result<PlanOutput, Aborted> {
+        let mut problems = Vec::new();
+        let root = convert::Converter::new(&mut problems).statement(statement);
+        let rex = typer::Typer::new(session, &mut problems).statement(&root);
+        let mut plan = Plan::query(rex);
+        let too_deep = typer::deeper_than(&plan, MAX_NESTING);
+        if too_deep {
+            if !problems
+                .iter()
+                .any(|p| p.code() == ProblemCode::NestingTooDeep)
+            {
+                problems.push(Problem::new(
+                    ProblemCode::NestingTooDeep,
+                    format!(
+                        "the typed plan is nested too deeply (limit: {MAX_NESTING} plan levels)"
+                    ),
+                ));
+            }
+            plan = Plan::query(partiql_ir::Rex::error());
+        }
+        for p in problems {
+            listener.report(p)?;
+        }
+        Ok(PlanOutput { plan })
+    }
 }

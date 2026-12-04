@@ -8,19 +8,15 @@ use partiql_types::{
     VariantType,
 };
 
-fn s(ty: Static) -> PartiqlShape {
-    PartiqlNoIdShapeBuilder::default().new_static(ty)
-}
-
 fn undefined() -> PartiqlShape {
     PartiqlShape::Undefined
 }
 
 fn row(fields: &[(&str, Static)]) -> PartiqlShape {
-    s(Static::Struct(StructType::new_row(
+    PartiqlShape::of(Static::Struct(StructType::new_row(
         fields
             .iter()
-            .map(|(n, t)| StructField::new(n, s(t.clone()))),
+            .map(|(n, t)| StructField::new(n, PartiqlShape::of(t.clone()))),
     )))
 }
 
@@ -35,28 +31,32 @@ fn fold(types: &[PartiqlShape]) -> Option<PartiqlShape> {
 fn sample() -> Vec<PartiqlShape> {
     vec![
         PartiqlShape::Dynamic,
-        s(Static::Bool),
-        s(Static::Int8),
-        s(Static::Int32),
-        s(Static::Int64),
-        s(Static::NumericP(10, 2)),
-        s(Static::DecimalP(5, 2)),
-        s(Static::Float32),
-        s(Static::Float64),
-        s(Static::StringFixed(3)),
-        s(Static::StringVarying(5)),
-        s(Static::String),
-        s(Static::Blob(4)),
-        s(Static::Clob(8)),
-        s(Static::Date),
-        s(Static::Time(3)),
-        s(Static::TimeTz(3)),
-        s(Static::Timestamp(6)),
-        s(Static::TimestampTz(6)),
-        s(Static::Array(ArrayType::new(Box::new(s(Static::Int32))))),
-        s(Static::Bag(BagType::new(Box::new(s(Static::Int32))))),
+        PartiqlShape::of(Static::Bool),
+        PartiqlShape::of(Static::Int8),
+        PartiqlShape::of(Static::Int32),
+        PartiqlShape::of(Static::Int64),
+        PartiqlShape::of(Static::NumericP(10, 2)),
+        PartiqlShape::of(Static::DecimalP(5, 2)),
+        PartiqlShape::of(Static::Float32),
+        PartiqlShape::of(Static::Float64),
+        PartiqlShape::of(Static::StringFixed(3)),
+        PartiqlShape::of(Static::StringVarying(5)),
+        PartiqlShape::of(Static::String),
+        PartiqlShape::of(Static::Blob(4)),
+        PartiqlShape::of(Static::Clob(8)),
+        PartiqlShape::of(Static::Date),
+        PartiqlShape::of(Static::Time(3)),
+        PartiqlShape::of(Static::TimeTz(3)),
+        PartiqlShape::of(Static::Timestamp(6)),
+        PartiqlShape::of(Static::TimestampTz(6)),
+        PartiqlShape::of(Static::Array(ArrayType::new(Box::new(PartiqlShape::of(
+            Static::Int32,
+        ))))),
+        PartiqlShape::of(Static::Bag(BagType::new(Box::new(PartiqlShape::of(
+            Static::Int32,
+        ))))),
         row(&[("a", Static::Int32)]),
-        s(Static::Struct(StructType::new_any())),
+        PartiqlShape::of(Static::Struct(StructType::new_any())),
     ]
 }
 
@@ -114,7 +114,7 @@ fn undefined_is_the_bottom_of_the_supertype() {
 /// same result.)
 #[test]
 fn case_then_1_else_null_is_integer() {
-    let int = s(Static::Int32);
+    let int = PartiqlShape::of(Static::Int32);
     assert_eq!(fold(&[int.clone(), undefined()]), Some(int.clone()));
     assert_eq!(fold(&[undefined(), int.clone()]), Some(int.clone()));
     // `COALESCE(NULL, 1, NULL)`.
@@ -240,23 +240,27 @@ fn widening_table() {
         (Static::Int32, Static::String, None),
     ];
     for (a, b, expected) in cases {
-        let got = common_supertype(&s(a.clone()), &s(b.clone()));
-        assert_eq!(got, expected.clone().map(s), "{a:?} with {b:?}");
+        let got = common_supertype(&PartiqlShape::of(a.clone()), &PartiqlShape::of(b.clone()));
+        assert_eq!(
+            got,
+            expected.clone().map(PartiqlShape::of),
+            "{a:?} with {b:?}"
+        );
     }
 }
 
 #[test]
 fn collections_and_rows() {
-    let int = || s(Static::Int32);
-    let array = |e: PartiqlShape| s(Static::Array(ArrayType::new(Box::new(e))));
-    let bag = |e: PartiqlShape| s(Static::Bag(BagType::new(Box::new(e))));
+    let int = || PartiqlShape::of(Static::Int32);
+    let array = |e: PartiqlShape| PartiqlShape::of(Static::Array(ArrayType::new(Box::new(e))));
+    let bag = |e: PartiqlShape| PartiqlShape::of(Static::Bag(BagType::new(Box::new(e))));
     // Element-wise.
     assert_eq!(
-        common_supertype(&array(int()), &array(s(Static::Int64))),
-        Some(array(s(Static::Int64)))
+        common_supertype(&array(int()), &array(PartiqlShape::of(Static::Int64))),
+        Some(array(PartiqlShape::of(Static::Int64)))
     );
     assert_eq!(
-        common_supertype(&array(int()), &array(s(Static::String))),
+        common_supertype(&array(int()), &array(PartiqlShape::of(Static::String))),
         None
     );
     // `ARRAY` widens to a `BAG` of its element, and the bag merge computes the element
@@ -266,8 +270,8 @@ fn collections_and_rows() {
         Some(bag(int()))
     );
     assert_eq!(
-        common_supertype(&array(int()), &bag(s(Static::Int64))),
-        Some(bag(s(Static::Int64)))
+        common_supertype(&array(int()), &bag(PartiqlShape::of(Static::Int64))),
+        Some(bag(PartiqlShape::of(Static::Int64)))
     );
     // Rows merge field by field; differing names become `_`.
     assert_eq!(
@@ -288,7 +292,7 @@ fn collections_and_rows() {
     // A closed struct with an unordered field set merges with another closed struct by field
     // name, also when the sets were built in another order.
     let closed = |fields: Vec<StructField>| {
-        s(Static::Struct(StructType::new(
+        PartiqlShape::of(Static::Struct(StructType::new(
             [
                 StructConstraint::Open(false),
                 StructConstraint::Fields(fields.into_iter().collect()),
@@ -298,10 +302,10 @@ fn collections_and_rows() {
     };
     let ab = closed(vec![
         StructField::new("a", int()),
-        StructField::new("b", s(Static::String)),
+        StructField::new("b", PartiqlShape::of(Static::String)),
     ]);
     let ba = closed(vec![
-        StructField::new("b", s(Static::String)),
+        StructField::new("b", PartiqlShape::of(Static::String)),
         StructField::new("a", int()),
     ]);
     assert_eq!(common_supertype(&ab, &ba), Some(ab.clone()));
@@ -310,7 +314,10 @@ fn collections_and_rows() {
             &closed(vec![StructField::new("a", int())]),
             &row(&[("a", Static::Int64)])
         ),
-        Some(closed(vec![StructField::new("a", s(Static::Int64))]))
+        Some(closed(vec![StructField::new(
+            "a",
+            PartiqlShape::of(Static::Int64)
+        )]))
     );
     // Different field names: no supertype.
     assert_eq!(
@@ -350,33 +357,34 @@ fn collections_and_rows() {
         Some(closed(vec![StructField::new("a", int())]))
     );
     // An optional field stays optional.
-    let opt = s(Static::Struct(StructType::new_row([
+    let opt = PartiqlShape::of(Static::Struct(StructType::new_row([
         StructField::new_optional("a", int()),
     ])));
     let merged = common_supertype(&opt, &row(&[("a", Static::Int64)])).unwrap();
     assert_eq!(
         merged,
-        s(Static::Struct(StructType::new_row([
-            StructField::new_optional("a", s(Static::Int64))
+        PartiqlShape::of(Static::Struct(StructType::new_row([
+            StructField::new_optional("a", PartiqlShape::of(Static::Int64))
         ])))
     );
     // `ROW` and `STRUCT` have no supertype; two open structs give an open struct with no
     // declared fields.
-    let open = s(Static::Struct(StructType::new_any()));
+    let open = PartiqlShape::of(Static::Struct(StructType::new_any()));
     assert_eq!(common_supertype(&row(&[]), &open), None);
     assert_eq!(common_supertype(&open, &open), Some(open.clone()));
 }
 
 #[test]
 fn shapes_without_a_kind_have_no_supertype_except_with_the_bottom() {
-    let int = s(Static::Int32);
-    let union = PartiqlNoIdShapeBuilder::default().any_of([int.clone(), s(Static::String)]);
+    let int = PartiqlShape::of(Static::Int32);
+    let union =
+        PartiqlNoIdShapeBuilder::default().any_of([int.clone(), PartiqlShape::of(Static::String)]);
     assert_eq!(common_supertype(&union, &int), None);
-    assert_eq!(common_supertype(&s(Static::Int), &int), None);
+    assert_eq!(common_supertype(&PartiqlShape::of(Static::Int), &int), None);
     // The bottom holds for every shape.
     assert_eq!(
-        common_supertype(&s(Static::Decimal), &undefined()),
-        Some(s(Static::Decimal))
+        common_supertype(&PartiqlShape::of(Static::Decimal), &undefined()),
+        Some(PartiqlShape::of(Static::Decimal))
     );
     assert_eq!(common_supertype(&undefined(), &union), Some(union.clone()));
 }
@@ -407,18 +415,27 @@ fn supertypes_are_nullable() {
     };
     assert!(nullable(common_supertype(&non_null_int, &undefined())));
     assert!(nullable(common_supertype(&undefined(), &non_null_int)));
-    assert!(nullable(common_supertype(&non_null_bool, &s(Static::Bool))));
-    assert!(nullable(common_supertype(&s(Static::Bool), &non_null_bool)));
+    assert!(nullable(common_supertype(
+        &non_null_bool,
+        &PartiqlShape::of(Static::Bool)
+    )));
+    assert!(nullable(common_supertype(
+        &PartiqlShape::of(Static::Bool),
+        &non_null_bool
+    )));
     assert!(nullable(common_supertype(&non_null_int, &non_null_int)));
-    assert!(nullable(common_supertype(&non_null_int, &s(Static::Int64))));
+    assert!(nullable(common_supertype(
+        &non_null_int,
+        &PartiqlShape::of(Static::Int64)
+    )));
 }
 
 /// The encoding is part of a `VARIANT` type, so two encodings have no common supertype; one
 /// encoding is its own supertype, and the bottom still gives the other side.
 #[test]
 fn variant_supertype_follows_its_encoding() {
-    let ion = s(Static::Variant(VariantType::new("ion")));
-    let json = s(Static::Variant(VariantType::new("json")));
+    let ion = PartiqlShape::of(Static::Variant(VariantType::new("ion")));
+    let json = PartiqlShape::of(Static::Variant(VariantType::new("json")));
     assert_ne!(ion, json);
     assert_eq!(common_supertype(&ion, &ion), Some(ion.clone()));
     assert_eq!(common_supertype(&ion, &json), None);
@@ -432,22 +449,22 @@ fn variant_supertype_follows_its_encoding() {
 
 fn map(k: Static, v: Static) -> PartiqlShape {
     PartiqlNoIdShapeBuilder::default()
-        .new_map(s(k), s(v))
+        .new_map(PartiqlShape::of(k), PartiqlShape::of(v))
         .unwrap()
 }
 
 fn interval(q: IntervalQualifier, p: usize, f: usize) -> PartiqlShape {
-    s(Static::Interval(IntervalType::new(q, p, f)))
+    PartiqlShape::of(Static::Interval(IntervalType::new(q, p, f)))
 }
 
 fn open(fields: &[(&str, Static)]) -> PartiqlShape {
-    s(Static::Struct(StructType::new(
+    PartiqlShape::of(Static::Struct(StructType::new(
         [
             StructConstraint::Open(true),
             StructConstraint::Fields(
                 fields
                     .iter()
-                    .map(|(n, t)| StructField::new(n, s(t.clone())))
+                    .map(|(n, t)| StructField::new(n, PartiqlShape::of(t.clone())))
                     .collect(),
             ),
         ]
@@ -495,7 +512,7 @@ fn same_kind_supertype_merges_parameters_in_either_order() {
     both_orders(
         &open(&[("a", Static::Int32)]),
         &open(&[("b", Static::String)]),
-        Some(s(Static::Struct(StructType::new_any()))),
+        Some(PartiqlShape::of(Static::Struct(StructType::new_any()))),
     );
 }
 
@@ -515,16 +532,18 @@ fn supertype_is_symmetric() {
         interval(Q::YearToMonth, 4, 0),
         open(&[("a", Static::Int32)]),
         open(&[("b", Static::String)]),
-        s(Static::Struct(StructType::new(
+        PartiqlShape::of(Static::Struct(StructType::new(
             [
                 StructConstraint::Open(false),
-                StructConstraint::Fields([StructField::new("a", s(Static::Int8))].into()),
+                StructConstraint::Fields(
+                    [StructField::new("a", PartiqlShape::of(Static::Int8))].into(),
+                ),
             ]
             .into(),
         ))),
         row(&[("b", Static::Int64)]),
-        s(Static::Variant(VariantType::new("ion"))),
-        s(Static::Variant(VariantType::new("json"))),
+        PartiqlShape::of(Static::Variant(VariantType::new("ion"))),
+        PartiqlShape::of(Static::Variant(VariantType::new("json"))),
         undefined(),
     ]);
     for a in &all {
@@ -545,18 +564,21 @@ fn nested_nullability_follows_the_inputs() {
     let mut b = PartiqlNoIdShapeBuilder::default();
     let nn = b.new_non_nullable_static(Static::Int32);
     let row_of = |t: PartiqlShape| {
-        s(Static::Struct(StructType::new_row([StructField::new(
+        PartiqlShape::of(Static::Struct(StructType::new_row([StructField::new(
             "a", t,
         )])))
     };
-    let array_of = |t: PartiqlShape| s(Static::Array(ArrayType::new(Box::new(t))));
+    let array_of = |t: PartiqlShape| PartiqlShape::of(Static::Array(ArrayType::new(Box::new(t))));
     assert_eq!(
         common_supertype(&row_of(nn.clone()), &row_of(nn.clone())),
         Some(row_of(nn.clone()))
     );
     assert_eq!(
-        common_supertype(&row_of(nn.clone()), &row_of(s(Static::Int32))),
-        Some(row_of(s(Static::Int32)))
+        common_supertype(
+            &row_of(nn.clone()),
+            &row_of(PartiqlShape::of(Static::Int32))
+        ),
+        Some(row_of(PartiqlShape::of(Static::Int32)))
     );
     assert_eq!(
         common_supertype(&array_of(nn.clone()), &array_of(nn.clone())),
@@ -565,7 +587,7 @@ fn nested_nullability_follows_the_inputs() {
     // A non-nullable element with the bottom is nullable: the bottom is an absent value.
     assert_eq!(
         common_supertype(&array_of(nn.clone()), &array_of(undefined())),
-        Some(array_of(s(Static::Int32)))
+        Some(array_of(PartiqlShape::of(Static::Int32)))
     );
 }
 
@@ -573,9 +595,9 @@ fn nested_nullability_follows_the_inputs() {
 #[test]
 fn deep_nesting_gives_none() {
     let nest = |depth: usize| {
-        let mut t = s(Static::Int32);
+        let mut t = PartiqlShape::of(Static::Int32);
         for _ in 0..depth {
-            t = s(Static::Array(ArrayType::new(Box::new(t))));
+            t = PartiqlShape::of(Static::Array(ArrayType::new(Box::new(t))));
         }
         t
     };
@@ -585,7 +607,7 @@ fn deep_nesting_gives_none() {
     assert_eq!(common_supertype(&deep, &deep), None);
     // The bottom gives the other shape however deep it is, also as a nested element.
     assert_eq!(common_supertype(&deep, &undefined()), Some(deep.clone()));
-    let array_of = |t: PartiqlShape| s(Static::Array(ArrayType::new(Box::new(t))));
+    let array_of = |t: PartiqlShape| PartiqlShape::of(Static::Array(ArrayType::new(Box::new(t))));
     assert_eq!(
         common_supertype(&array_of(deep.clone()), &array_of(undefined())),
         Some(array_of(deep.clone()))
@@ -596,13 +618,13 @@ fn deep_nesting_gives_none() {
 #[test]
 fn by_name_merge_is_canonical() {
     let closed = |fields: &[(&str, Static)]| {
-        s(Static::Struct(StructType::new(
+        PartiqlShape::of(Static::Struct(StructType::new(
             [
                 StructConstraint::Open(false),
                 StructConstraint::Fields(
                     fields
                         .iter()
-                        .map(|(n, t)| StructField::new(n, s(t.clone())))
+                        .map(|(n, t)| StructField::new(n, PartiqlShape::of(t.clone())))
                         .collect(),
                 ),
             ]

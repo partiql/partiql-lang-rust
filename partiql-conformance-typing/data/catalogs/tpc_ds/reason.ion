@@ -1,0 +1,20 @@
+reason::{
+  type: "bag",
+  items: {
+    type: "struct",
+    fields: [
+      {
+        name: "r_reason_sk",
+        type: "string"
+      },
+      {
+        name: "r_reason_id",
+        type: "string"
+      },
+      {
+        name: "r_reason_desc",
+        type: "string"
+      }
+    ]
+  }
+}

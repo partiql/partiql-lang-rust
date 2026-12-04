@@ -1,0 +1,20 @@
+income_band::{
+  type: "bag",
+  items: {
+    type: "struct",
+    fields: [
+      {
+        name: "ib_income_band_sk",
+        type: "string"
+      },
+      {
+        name: "ib_lower_bound",
+        type: "int32"
+      },
+      {
+        name: "ib_upper_bound",
+        type: "int32"
+      }
+    ]
+  }
+}

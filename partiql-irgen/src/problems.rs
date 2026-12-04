@@ -1,0 +1,280 @@
+//! Problems found while planning, and the listener that receives them.
+//!
+//! Planning reports a problem and continues: a failed expression becomes an error node (see
+//! [`partiql_ir::RexOp::Error`]) and a plan always comes back. The listener receives the
+//! problems once the statement is planned: first those found converting the query (constructs
+//! not handled yet, nesting too deep), then those found typing it, each group in the order
+//! found. Whether a problem makes planning fail is the listener's choice
+//! ([`ProblemListener::report`] returning [`Aborted`], which drops the plan).
+
+use std::fmt::{Display, Formatter};
+
+/// What kind of problem was found. Each code has a fixed [`Severity`].
+///
+/// EXPERIMENTAL: more codes come with more of the typed planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProblemCode {
+    /// A variable reference resolves to no local binding, table or field, or to several (it is
+    /// ambiguous); also a symbol step whose row has no field of that name. A warning, as in the
+    /// reference typing results: an unresolved variable is typed as an absent value
+    /// (`Undefined`), a symbol step without a field as `DYNAMIC`.
+    VarRefNotFound,
+    /// A path key step (`x['k']`, `x."k"`) can never produce a value.
+    PathKeyNeverSucceeds,
+    /// A path symbol step (`x.k`) can never produce a value.
+    PathSymbolNeverSucceeds,
+    /// A path index step (`x[0]`) can never produce a value.
+    PathIndexNeverSucceeds,
+    /// A routine's arguments match none of its signatures (for now: `TUPLEUNION` over a
+    /// non-struct argument).
+    FunctionTypeMismatch,
+    /// A broken invariant: the query holds a node the planner cannot handle (e.g. a parse-error
+    /// placeholder), or the session or a catalog fails a lookup (e.g. its current catalog is
+    /// missing). Problems the query causes have their own codes.
+    InternalError,
+    /// The query uses a construct this planner does not type yet.
+    NotImplemented,
+    /// The query nests deeper than the planner handles ([`crate::MAX_NESTING`]).
+    NestingTooDeep,
+    /// Planning the query would exceed a size limit ([`crate::MAX_PROBLEMS`],
+    /// [`crate::MAX_PLAN_SIZE`]).
+    LimitExceeded,
+}
+
+impl ProblemCode {
+    /// The code's name, e.g. `VAR_REF_NOT_FOUND`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ProblemCode::VarRefNotFound => "VAR_REF_NOT_FOUND",
+            ProblemCode::PathKeyNeverSucceeds => "PATH_KEY_NEVER_SUCCEEDS",
+            ProblemCode::PathSymbolNeverSucceeds => "PATH_SYMBOL_NEVER_SUCCEEDS",
+            ProblemCode::PathIndexNeverSucceeds => "PATH_INDEX_NEVER_SUCCEEDS",
+            ProblemCode::FunctionTypeMismatch => "FUNCTION_TYPE_MISMATCH",
+            ProblemCode::InternalError => "INTERNAL_ERROR",
+            ProblemCode::NotImplemented => "NOT_IMPLEMENTED",
+            ProblemCode::NestingTooDeep => "NESTING_TOO_DEEP",
+            ProblemCode::LimitExceeded => "LIMIT_EXCEEDED",
+        }
+    }
+
+    /// The severity a problem with this code has.
+    pub fn severity(self) -> Severity {
+        match self {
+            ProblemCode::VarRefNotFound
+            | ProblemCode::PathKeyNeverSucceeds
+            | ProblemCode::PathSymbolNeverSucceeds
+            | ProblemCode::PathIndexNeverSucceeds
+            | ProblemCode::FunctionTypeMismatch => Severity::Warning,
+            ProblemCode::InternalError
+            | ProblemCode::NotImplemented
+            | ProblemCode::NestingTooDeep
+            | ProblemCode::LimitExceeded => Severity::Error,
+        }
+    }
+}
+
+impl Display for ProblemCode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// How serious a problem is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Severity {
+    /// The plan is usable; some expression is typed as failing or absent.
+    Warning,
+    /// The plan does not mean what the query asked for.
+    Error,
+}
+
+impl Severity {
+    /// `WARNING` or `ERROR`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Warning => "WARNING",
+            Severity::Error => "ERROR",
+        }
+    }
+}
+
+/// One problem found while planning.
+///
+/// Problems carry no source location yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    code: ProblemCode,
+    message: String,
+}
+
+impl Problem {
+    /// A problem of `code`, described by `message`.
+    pub fn new(code: ProblemCode, message: impl Into<String>) -> Self {
+        Problem {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// What kind of problem it is.
+    pub fn code(&self) -> ProblemCode {
+        self.code
+    }
+
+    /// How serious it is: fixed by its code.
+    pub fn severity(&self) -> Severity {
+        self.code.severity()
+    }
+
+    /// A description for people; its wording may change.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl Display for Problem {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.severity().name(),
+            self.code,
+            self.message
+        )
+    }
+}
+
+/// Planning was stopped by the listener, at `problem`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aborted {
+    /// The problem the listener stopped at.
+    pub problem: Problem,
+}
+
+impl Display for Aborted {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "planning aborted: {}", self.problem)
+    }
+}
+
+impl std::error::Error for Aborted {}
+
+/// Receives the problems of a planning run (see the module documentation for their order).
+///
+/// The problems are reported once the statement is planned, so returning `Err` decides the
+/// outcome but does not stop the work: it is not a way to bound planning time or memory (see
+/// [`crate::MAX_NESTING`], [`crate::MAX_PROBLEMS`] and [`crate::MAX_PLAN_SIZE`] for those).
+pub trait ProblemListener {
+    /// Takes one problem; returning `Err` makes planning fail with that error, and the
+    /// listener receives no further problems.
+    fn report(&mut self, problem: Problem) -> Result<(), Aborted>;
+}
+
+/// A listener that keeps every problem and never aborts.
+#[derive(Debug, Clone, Default)]
+pub struct Collector {
+    /// The problems reported, in the order the listener received them.
+    pub problems: Vec<Problem>,
+}
+
+impl ProblemListener for Collector {
+    fn report(&mut self, problem: Problem) -> Result<(), Aborted> {
+        self.problems.push(problem);
+        Ok(())
+    }
+}
+
+/// A listener that keeps warnings and aborts at the first error.
+#[derive(Debug, Clone, Default)]
+pub struct AbortOnError {
+    /// The warnings reported before planning finished or the first error stopped it.
+    pub warnings: Vec<Problem>,
+}
+
+impl ProblemListener for AbortOnError {
+    fn report(&mut self, problem: Problem) -> Result<(), Aborted> {
+        match problem.severity() {
+            Severity::Warning => {
+                self.warnings.push(problem);
+                Ok(())
+            }
+            Severity::Error => Err(Aborted { problem }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [ProblemCode; 9] = [
+        ProblemCode::VarRefNotFound,
+        ProblemCode::PathKeyNeverSucceeds,
+        ProblemCode::PathSymbolNeverSucceeds,
+        ProblemCode::PathIndexNeverSucceeds,
+        ProblemCode::FunctionTypeMismatch,
+        ProblemCode::InternalError,
+        ProblemCode::NotImplemented,
+        ProblemCode::NestingTooDeep,
+        ProblemCode::LimitExceeded,
+    ];
+
+    #[test]
+    fn codes_have_distinct_names_and_fixed_severities() {
+        let names: std::collections::BTreeSet<&str> = ALL.iter().map(|c| c.name()).collect();
+        assert_eq!(names.len(), ALL.len());
+        for c in ALL {
+            assert_eq!(c.to_string(), c.name());
+            assert!(c
+                .name()
+                .chars()
+                .all(|ch| ch.is_ascii_uppercase() || ch == '_'));
+            let errors = [
+                ProblemCode::InternalError,
+                ProblemCode::NotImplemented,
+                ProblemCode::NestingTooDeep,
+                ProblemCode::LimitExceeded,
+            ];
+            let want = if errors.contains(&c) {
+                Severity::Error
+            } else {
+                Severity::Warning
+            };
+            assert_eq!(c.severity(), want, "{c}");
+        }
+        assert_eq!(Severity::Warning.name(), "WARNING");
+        assert_eq!(Severity::Error.name(), "ERROR");
+    }
+
+    #[test]
+    fn problems_print_their_severity_code_and_message() {
+        let p = Problem::new(ProblemCode::VarRefNotFound, "variable x not found");
+        assert_eq!(p.message(), "variable x not found");
+        assert_eq!(p.severity(), Severity::Warning);
+        assert_eq!(
+            p.to_string(),
+            "WARNING VAR_REF_NOT_FOUND: variable x not found"
+        );
+        let aborted = Aborted { problem: p };
+        assert_eq!(
+            aborted.to_string(),
+            "planning aborted: WARNING VAR_REF_NOT_FOUND: variable x not found"
+        );
+    }
+
+    #[test]
+    fn collectors_keep_and_strict_listeners_stop_at_errors() {
+        let warn = Problem::new(ProblemCode::PathKeyNeverSucceeds, "w");
+        let err = Problem::new(ProblemCode::NotImplemented, "e");
+        let mut all = Collector::default();
+        assert!(all.report(warn.clone()).is_ok());
+        assert!(all.report(err.clone()).is_ok());
+        assert_eq!(all.problems, [warn.clone(), err.clone()]);
+        let mut strict = AbortOnError::default();
+        assert!(strict.report(warn.clone()).is_ok());
+        assert_eq!(strict.report(err.clone()), Err(Aborted { problem: err }));
+        assert_eq!(strict.warnings, [warn]);
+    }
+}

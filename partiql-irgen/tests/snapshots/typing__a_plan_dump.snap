@@ -1,0 +1,19 @@
+---
+source: partiql-irgen/tests/typing.rs
+expression: p.dump()
+---
+Plan {version: V1}
+  action: Query
+    rex: RexSelect :: <<Row{v: Int32}>>
+      input: RelProject :: Rel[_1: Row{v: Int32}]
+        input: RelFilter :: Rel[x: Row{a: Int32, b: String}]
+          input: RelScan :: Rel[x: Row{a: Int32, b: String}]
+            rex: RexTable :: <<Row{a: Int32, b: String}>> {table: "default"."t"}
+          predicate: RexLit :: Bool {value: Boolean true}
+        projections[0]: RexStruct :: Row{v: Int32}
+          fields[0]: RexStruct.Field
+            key: RexLit :: String {value: String "v"}
+            value: RexPathKey :: Int32
+              operand: RexVar :: Row{a: Int32, b: String} {scope: 0, offset: 0}
+              key: RexLit :: String {value: String "a"}
+      constructor: RexVar :: Row{v: Int32} {scope: 0, offset: 0}

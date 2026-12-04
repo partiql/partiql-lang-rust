@@ -1,0 +1,101 @@
+# Golden plans partiql-ir cannot hold whole, with the reason (see tests/round_trip.rs).
+fixtures:basics/select-01: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:basics/select-04: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:basics/select-05: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:basics/select-06: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:basics/select-07: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:basics/select-08: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:basics/select-09: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:schema_inferencer/exclude-01: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-02: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-03: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-04: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-05: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-06: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-07: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-08: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-09: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-10: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-11: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-12: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-13: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-14: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-15: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-16: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-17: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-18: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-19: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-20: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-21: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-22: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-23: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-24: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-25: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-26: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-27: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-28: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-29: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-30: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-31: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-32: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-33: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-35: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-36: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-37: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-38: lossy: CONTAINS_EXCLUDED_FIELD type flag
+fixtures:schema_inferencer/exclude-39: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:schema_inferencer/exclude-40: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:schema_inferencer/order_by-01: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:schema_inferencer/order_by-02: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:schema_inferencer/order_by-03: validate: type is not a struct or row at action.rex.input.projections[0].type
+fixtures:subquery/subquery-02: validate: type is not a struct or row at action.rex.input.input.right.rex.input.projections[0].type; type is not a struct or row at action.rex.input.projections[0].type
+fixtures:tpc_ds/query10: validate: type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[0].args[1].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[0].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[1].args[0].input.projections[0].type
+fixtures:tpc_ds/query35: validate: type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[0].args[1].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[0].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[1].args[0].input.projections[0].type
+fixtures:tpc_ds/query69: validate: type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[0].args[1].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[0].args[0].operand.args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[1].args[0].operand.args[0].input.projections[0].type
+fixtures:tpc_ds/query72: unrepresentable: interval literal
+fixtures:tpc_h/tpc-h-21: validate: type is not a struct or row at action.rex.input.input.input.input.predicate.args[0].args[0].args[0].args[1].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.predicate.args[0].args[0].args[1].args[0].operand.args[0].input.projections[0].type
+fixtures:tpc_h/tpc-h-22: validate: type is not a struct or row at action.rex.input.input.input.input.rex.input.input.predicate.args[1].args[0].operand.args[0].input.projections[0].type
+typer:TestProvider/000: validate: type is not a struct or row at action.rex.input.elements[0].representation.input.projections[0].type; type is not a struct or row at action.rex.input.input.input.rex.input.projections[0].type; type is not a struct or row at action.rex.input.input.projections[0].type
+typer:TestProvider/001: validate: type is not a struct or row at action.rex.input.projections[0].type
+typer:TestProvider/002: validate: type is not a struct or row at action.rex.input.projections[0].type
+typer:TestProvider/008: validate: type is not a struct or row at action.rex.input.projections[0].type
+typer:excludeCases/000: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/001: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/002: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/003: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/004: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/005: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/006: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/007: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/008: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/009: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/010: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/011: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/012: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/013: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/014: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/015: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/016: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/017: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/018: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/019: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/020: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/021: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/022: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/023: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/024: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/025: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/026: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/027: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/028: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/029: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/030: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/031: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/032: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/034: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/035: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:excludeCases/036: lossy: CONTAINS_EXCLUDED_FIELD type flag
+typer:tupleUnionCases/004: validate: type is not a struct or row at action.rex.input.projections[0].type
+typer:tupleUnionCases/005: validate: type is not a struct or row at action.rex.input.projections[0].type
+typer:tupleUnionCases/006: validate: type is not a struct or row at action.rex.input.projections[0].type
+typer:tupleUnionCases/007: validate: type is not a struct or row at action.rex.input.projections[0].type

@@ -32,40 +32,36 @@ pub(super) const INTEGER_PRECISIONS: [(ShapeKind, usize); 4] = [
     (ShapeKind::BigInt, 19),
 ];
 
-pub(super) fn st(ty: Static) -> PartiqlShape {
-    PartiqlNoIdShapeBuilder::default().new_static(ty)
-}
-
 pub(super) fn dynamic() -> PartiqlShape {
     PartiqlShape::Dynamic
 }
 
 pub(super) fn bool_() -> PartiqlShape {
-    st(Static::Bool)
+    PartiqlShape::of(Static::Bool)
 }
 
 pub(super) fn tinyint() -> PartiqlShape {
-    st(Static::Int8)
+    PartiqlShape::of(Static::Int8)
 }
 
 pub(super) fn smallint() -> PartiqlShape {
-    st(Static::Int16)
+    PartiqlShape::of(Static::Int16)
 }
 
 pub(super) fn integer() -> PartiqlShape {
-    st(Static::Int32)
+    PartiqlShape::of(Static::Int32)
 }
 
 pub(super) fn bigint() -> PartiqlShape {
-    st(Static::Int64)
+    PartiqlShape::of(Static::Int64)
 }
 
 pub(super) fn decimal(p: usize, s: usize) -> PartiqlShape {
-    st(Static::DecimalP(p, s))
+    PartiqlShape::of(Static::DecimalP(p, s))
 }
 
 pub(super) fn numeric(p: usize, s: usize) -> PartiqlShape {
-    st(Static::NumericP(p, s))
+    PartiqlShape::of(Static::NumericP(p, s))
 }
 
 /// `DECIMAL(38,19)`, see [`ANY_EXACT_PRECISION`].
@@ -79,47 +75,47 @@ pub(super) fn numeric_any() -> PartiqlShape {
 }
 
 pub(super) fn real() -> PartiqlShape {
-    st(Static::Float32)
+    PartiqlShape::of(Static::Float32)
 }
 
 pub(super) fn double() -> PartiqlShape {
-    st(Static::Float64)
+    PartiqlShape::of(Static::Float64)
 }
 
 pub(super) fn char_(n: usize) -> PartiqlShape {
-    st(Static::StringFixed(n))
+    PartiqlShape::of(Static::StringFixed(n))
 }
 
 pub(super) fn varchar(n: usize) -> PartiqlShape {
-    st(Static::StringVarying(n))
+    PartiqlShape::of(Static::StringVarying(n))
 }
 
 pub(super) fn string() -> PartiqlShape {
-    st(Static::String)
+    PartiqlShape::of(Static::String)
 }
 
 pub(super) fn clob(n: usize) -> PartiqlShape {
-    st(Static::Clob(n))
+    PartiqlShape::of(Static::Clob(n))
 }
 
 pub(super) fn date() -> PartiqlShape {
-    st(Static::Date)
+    PartiqlShape::of(Static::Date)
 }
 
 pub(super) fn time(p: usize) -> PartiqlShape {
-    st(Static::Time(p))
+    PartiqlShape::of(Static::Time(p))
 }
 
 pub(super) fn timez(p: usize) -> PartiqlShape {
-    st(Static::TimeTz(p))
+    PartiqlShape::of(Static::TimeTz(p))
 }
 
 pub(super) fn timestamp(p: usize) -> PartiqlShape {
-    st(Static::Timestamp(p))
+    PartiqlShape::of(Static::Timestamp(p))
 }
 
 pub(super) fn timestampz(p: usize) -> PartiqlShape {
-    st(Static::TimestampTz(p))
+    PartiqlShape::of(Static::TimestampTz(p))
 }
 
 /// `TIMESTAMP WITH TIME ZONE` written without a precision: precision 6, flagged unspecified.
@@ -131,32 +127,32 @@ pub(super) fn timestampz_unspecified() -> PartiqlShape {
 }
 
 pub(super) fn interval(q: IntervalQualifier, p: usize, fp: usize) -> PartiqlShape {
-    st(Static::Interval(IntervalType::new(q, p, fp)))
+    PartiqlShape::of(Static::Interval(IntervalType::new(q, p, fp)))
 }
 
 /// `BAG` of any element type.
 pub(super) fn bag() -> PartiqlShape {
-    st(Static::Bag(BagType::new_any()))
+    PartiqlShape::of(Static::Bag(BagType::new_any()))
 }
 
 /// `ARRAY` of any element type.
 pub(super) fn array() -> PartiqlShape {
-    st(Static::Array(ArrayType::new_any()))
+    PartiqlShape::of(Static::Array(ArrayType::new_any()))
 }
 
 pub(super) fn array_of(element: PartiqlShape) -> PartiqlShape {
-    st(Static::Array(ArrayType::new_of(element)))
+    PartiqlShape::of(Static::Array(ArrayType::new_of(element)))
 }
 
 /// `STRUCT`: an open struct with no known fields.
 pub(super) fn struct_() -> PartiqlShape {
-    st(Static::Struct(StructType::new_any()))
+    PartiqlShape::of(Static::Struct(StructType::new_any()))
 }
 
 /// `MAP<STRING, DYNAMIC>`, the parameter type of the map routines.
 pub(super) fn map_string_dynamic() -> PartiqlShape {
     let map = MapType::new(string(), dynamic()).expect("a STRING map key is valid");
-    st(Static::Map(map))
+    PartiqlShape::of(Static::Map(map))
 }
 
 /// The static type of a shape, if it is one.
