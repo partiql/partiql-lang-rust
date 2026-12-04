@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796256611521,
+  "lastUpdate": 1796409647983,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -57139,6 +57139,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16143,
             "range": "± 26",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8424d322113c127aecf8ed0476e2f866319c116f",
+          "message": "feat(irgen): typed planner, first part (scan, project, filter, variables, paths, constructors) (#786)\n\n* test(conformance-typing): add reference typing results for the PartiQL typing cases\n\nData only. data/suite.jsonl holds the 351 typer-suite cases with their\nreference plans, types and problems, and each case's expected root type\nand asserted problems. data/fixtures/ holds the 412 fixture inputs in\nfive groups. data/catalogs/ holds the 55 Ion schemas the cases are\nplanned against, copied unchanged from the PartiQL reference test\nfixtures. data/MANIFEST.json records the format (typed-plan/1), the\nreference version (PartiQL 1.6.1), per-suite tallies and every file's\nsize, record count and SHA-256.\n\nThe data is generated outside this repository; the crate README added\nwith the loader gives its provenance and how to regenerate it.\n\n* feat(conformance-typing): add the typing conformance crate\n\nNew workspace member partiql-conformance-typing (publish = false):\n\n- golden: loads the typed-plan/1 records and checks them against\n  MANIFEST.json (exact file set, sizes, SHA-256s, record counts,\n  tallies, unique ids).\n- catalog: loads the Ion schema fixtures into partiql_catalog::typed\n  catalogs with the reference's rules (a closed struct is a ROW, an\n  open one STRUCT; int is NUMERIC(38,0); float32 is DOUBLE; a union of\n  several types is DYNAMIC; lobs have length 2147483647; time and\n  timestamp precision 6).\n- ir: builds a record's plan through the partiql-ir constructors.\n- compare: compares a produced plan as a tree (kinds, roles, types in a\n  canonical form with the unspecified-parameter flags, names, scopes\n  and offsets, routines, literals) and its problems as a multiset on\n  (code, severity, location), plus a typer case's own expectations.\n  NULL and MISSING literals are typed Undefined and errors Dynamic; a\n  table's catalog and a routine's specific name are not compared, as\n  the reference does not record them; a routine's parameter count is,\n  and a text attribute with no counterpart in the record fails.\n- ledger, runner: per-suite pass lists held as a ratchet, and a\n  Producer trait for the typer under test; the crate's own runs use\n  NoProducer, so both lists are empty.\n\nTests: every case and catalog loads; every table a reference plan scans\nhas the reference's type in the loaded catalog; every golden plan\nround-trips through partiql-ir (100 that cannot whole are listed with\nthe reason in ledger/round-trip.txt); the reference's own output passes\nthe comparator; negative controls (a dropped unspecified-precision\nflag, another query's plan, swapped join sides, a wrong variable\noffset, another overload, a STRUCT for a ROW, reordered row fields, a\nmissing argument, a dropped routine parameter, an optional row\nfield, DECIMAL precision or scale off by one, changed\nliterals and names, problems of another code, severity or location, or\nmissing) are each applied to every record they fit and all caught; and\nratchet controls.\n\n* fix(conformance-typing): address review of the typing conformance crate\n\n- compare: a dispatch candidate's record holds only the routine's name\n  and parameters; its catalog, path and return type are no longer\n  compared against values the builder had to make up, so a typer that\n  reports the real ones can pass. A qualified name is now read part by\n  part instead of as text.\n- data: .gitattributes marks the hash-checked data -text, so a checkout\n  that converts line endings cannot change it.\n- tests: a unit test of the literal re-check on its own (a date, time,\n  tuple field order and list order off by one); a control that flips a\n  relation's ordered flag; a control that fills in a dispatch\n  candidate's catalog, path and return type (accepted) and renames it\n  (rejected).\n- ledger: `<id>:` with an empty reason parses as `<id>`; the ratchet\n  returns (id, message) pairs, so a reason stays attached to an id that\n  holds a colon.\n- ir: a repeated CASE match or default child is malformed.\n- golden: a warnings assertion must list only WARNING problems; the\n  comparator's redundant severity clause is dropped.\n\n* test(conformance-typing): check the planner details a shared plan check leaves out\n\nA cross-implementation plan check will skip details where planners may\nlegitimately differ. This crate keeps checking them wherever the\nreference records them, and the new controls prove each is caught:\n\n- an operator's internal name prefix: a control strips it from routine\n  names and paths, and the comparison rejects every edited plan;\n- the struct check of a `SELECT *` spread: a control replaces the CASE\n  around a spread argument with its value, and it is rejected;\n- a table's catalog, which the reference does not record:\n  compare::table_catalogs requires each scanned table to be in the\n  session's catalog when that catalog holds it, otherwise in a catalog\n  that does. The runner applies it to every produced plan.\n  ir::build_plan_in builds a reference plan with its tables placed\n  that way, and the reference output passes. A control moves tables\n  to a catalog that does not hold them, and it is rejected.\n\nDispatch candidate fields stay as before: compared where the record\nhas them, with the existing control.\n\n* feat(irgen): type scans, projections, filters, variables, paths and constructors\n\npartiql-irgen gets the first part of the typed planner. Planner::plan lowers\na parsed statement to a typed partiql_ir::Plan against a\npartiql_catalog::typed::Session:\n\n- conversion from the AST to a crate-private untyped plan, with the\n  normalization rules for unnamed FROM sources and SELECT items, SELECT lists\n  as SELECT VALUE of a struct, and SELECT * / x.* as TUPLEUNION of the\n  sources' structs;\n- the typer: FROM over one source, WHERE, SELECT VALUE, variables (local,\n  outer and table references, locals-first in expressions and tables-first in\n  FROM), symbol / key / index path steps, literals, struct, array and bag\n  constructors, TUPLEUNION, and SELECT * / x.* over rows;\n- problems (ProblemCode, Severity) reported to a ProblemListener (Collector,\n  AbortOnError); a failed expression is an error node and planning goes on.\n\nTypes have no unions and no nullability (several possible types are DYNAMIC),\nand NULL / MISSING literals are absent values typed Undefined. Constructs of\nlater parts (calls and operators, casts, CASE, joins, aggregation, subqueries,\nset operations, ordering, EXCLUDE, PIVOT / UNPIVOT, WITH, typed literals)\nreport NOT_IMPLEMENTED and plan as error nodes.\n\npartiql-conformance-typing runs the planner on the reference typing results:\n51 of 351 typer cases and 34 of 412 fixture inputs pass. New per-suite\npending ledgers give every other case its reason, and the runner checks that\neach case is either passing or pending.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): bound nesting, normalize table schemas, report session attributes\n\nReview fixes for the typed planner's first part:\n\n- A query nesting deeper than MAX_NESTING (partiql_ir::MAX_DEPTH, 128\n  levels of the plan) reports NESTING_TOO_DEEP once and plans the deeper\n  part as an error node. Before, 700 nested arrays or 900 path steps\n  overflowed the stack and aborted the process.\n- Table schemas are normalized to the typer's type set (no ids, nullable,\n  unions collapsed, ROW or STRUCT, DYNAMIC for types without a counterpart),\n  so catalogs built for the logical planner give valid plans.\n- CURRENT_USER and CURRENT_DATE are session attributes, not variables: they\n  report NOT_IMPLEMENTED (they are typed as calls) and are named in upper\n  case.\n- A path step whose key or index is not handled yet is an error node with\n  no extra PATH_KEY / PATH_INDEX problem; an alias on x.* is reported.\n- Severity is non_exhaustive; the problem order the listener sees is\n  documented.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): bound star-item growth and plan depth\n\nPR review fixes:\n\n- The problems of a star item's operand (x.*, SELECT *) are reported three\n  times, as the reference typing reads the operand three times, so nested\n  star items multiplied them (a 756-byte query gave 21.5M problems). Past\n  MAX_PROBLEMS (10,000) they are no longer repeated, with one\n  LIMIT_EXCEEDED.\n- Each field of a row-typed star operand reads a copy of the operand, so\n  nested star items grew the plan exponentially (8.8 GB for an 815-byte\n  query). A star item whose copies would pass MAX_STAR_NODES (100,000 plan\n  nodes) reports LIMIT_EXCEEDED and is planned as an error node.\n- Nesting is charged 4 levels per query block (SELECT, project, filter,\n  scan) and 2 for a star operand, and a typed plan still deeper than\n  partiql_ir::MAX_DEPTH is replaced by an error node with\n  NESTING_TOO_DEEP, so every plan passes validate's depth check.\n- The unreachable CAST case of a bracketed key step is removed until casts\n  are typed.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(irgen): build shapes with the partiql-types builder\n\nThe typer's shape helpers that only re-wrapped partiql-types API are gone:\nrows, open structs, bags and arrays are built with the no-id ShapeBuilder\n(new_row, new_struct_of_dyn, new_bag_of, new_array_of), and kinds and the\nstruct test come from PartiqlShape::kind and PartiqlShape::is_struct. The\nhelpers that carry the typer's own rules (collapsing to one type or\nDYNAMIC, the literal collapse, the FROM-source element, schema\nnormalization, DYNAMIC-or-VARIANT) stay in the typer. No behaviour change.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(conformance-typing): index sha256 blocks instead of chunks_exact\n\nNewer clippy (chunks_exact_to_as_chunks) asks for slice::as_chunks\nwhere chunks_exact takes a constant size. as_chunks is stable only\nfrom Rust 1.88, above the workspace's 1.86 minimum, so the three calls\nnow index the slices directly instead:\n- the 16 message words of a block;\n- the full 64-byte blocks of the input;\n- the padded tail.\n\nThe hashing is unchanged. The known-digest tests and the data loader's\nSHA-256 checks of every data file pass.\n\n* test(conformance-typing): run plan-walking tests on a larger stack\n\nCI's Linux run overflowed the stack in\na_substituted_literal_passes_only_the_round_trip (run 46992788025).\nThe deepest golden plans (the TPC-DS fixtures) recurse through\nbuilding, rendering and comparing almost to the limit of a test\nthread's default 2 MiB stack in an unoptimized build. Linux frames are\nlarger, which tipped it over. Locally the same tests overflow once the\ndefault is lowered to 1 MiB.\n\nEvery test in controls.rs and round_trip.rs walks those plans, so each\nbody now runs on a thread with an explicit 64 MiB stack\n(tests/common/mod.rs), and a panic is passed on to the test. No\nlibrary code, dependency or configuration changes. Both suites pass\nwith the default test stack forced down to 512 KiB.\n\n* fix(irgen): keep a stack margin for deep queries on a 2 MiB thread\n\nMAX_NESTING was partiql_ir::MAX_DEPTH (128), the depth validate and\nPlan::dump are sized for on a 2 MiB thread stack in a debug build. The\nplanner produced plans up to that depth with its own frames on top, so\nthe deep-nesting test overflowed a 1 MiB test thread on macOS; on Linux,\nwhere frames are larger, CI's 2 MiB test threads had little margin (the\nsame class of failure #782's controls test hit in CI).\n\nMAX_NESTING is now half of MAX_DEPTH (64), and the post-planning depth\ncheck uses it. The deepest plan of the reference typing results nests 38\nlevels, so no golden changes. Every partiql-irgen and\npartiql-conformance-typing test now passes with test threads forced down\nto 768 KiB. The star-copy test uses fewer, wider levels so that it still\nreaches the copy limit within the new depth limit.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* feat(types): PartiqlShape::of and PartiqlShape::element_type\n\nTwo shape accessors that several crates wrote privately:\n\n- PartiqlShape::of(Static): a nullable static shape without a node id,\n  as PartiqlNoIdShapeBuilder builds it, so equal shapes compare equal.\n  It replaces the private copies in partiql-types' lattice and its\n  lattice and supertype tests, the partiql-catalog builtin signatures\n  and their tests, the partiql-conformance-typing schema loader, and the\n  typed planner and its tests.\n- PartiqlShape::element_type(): the element of an ARRAY or BAG, else\n  None. The typed planner uses it in place of its own helper.\n\nBoth are additive and marked EXPERIMENTAL like the other typed-plan\nadditions. No behaviour change: every replaced copy built the same\nshape.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(irgen): cover problems, binder names and unsupported forms\n\nTests for the planner's own files where patch coverage was below 85%:\n\n- problems: every code's name and severity, the Display text of codes,\n  problems and Aborted, and the Collector / AbortOnError listeners;\n- the binder rules for index and variable-key steps and for CAST\n  operands, a local-qualified variable, parenthesized and query FROM\n  sources, a typed plan made too deep by its nested array types;\n- the statement and query forms reported as NOT_IMPLEMENTED (DDL, DML,\n  VALUES, TABLE, a block without FROM, named TUPLEUNION arguments, path\n  wildcards, embedded documents);\n- an abort on a text without one statement, through Planner::new;\n- check_suite reporting a regression with the case's outcome.\n\nLocal line coverage of partiql-irgen is now 89.8% or more per file\n(problems.rs 100%). No library change.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(conformance-typing): update pending reasons after the main merge\n\nWith main's parser changes (MAP constructors and types, `&`, window\nfunctions, character string types), the 20 cases pending as \"the PLR\nparser rejects the text\" now parse. They still fail, now on slice B and C\nconstructs (calls and operators, windows, maps), and their pending\nreasons say so. The pass lists are unchanged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): statement-wide star budget, linear type collapsing, review docs\n\nReview fixes:\n\n- MAX_STAR_NODES is now a budget for the whole statement: star items side\n  by side add up, so many sibling expansions under the per-item size no\n  longer grow the plan without bound. Test: 80 sibling star items, each\n  under the limit on its own, report LIMIT_EXCEEDED.\n- Collapsing the types of a constructor's elements is linear: distinct\n  shapes are found with a hash set instead of a list scan (20,000\n  distinct rows: 15.7 s before, 75 ms after, release build).\n- A text without exactly one statement (several, or none) reports\n  NOT_IMPLEMENTED rather than INTERNAL_ERROR, which is kept for broken\n  invariants.\n- A select item of an unknown kind reports NOT_IMPLEMENTED instead of\n  panicking.\n- Docs and comments for behaviour kept to match the reference typing\n  results (bags collapsing to an ARRAY, a symbol step without a field\n  seen as DYNAMIC, any NUMERIC index, unchecked WHERE types, MISSING\n  fields kept in rows, TUPLEUNION matched by name, DECIMAL(1, 2) for\n  0.01), the listener's reporting after planning, missing item docs, and\n  clearer nesting and not-found messages.\n- Tests that pin the resolution order (a table before a field of a\n  binding), a scaled NUMERIC index, and integer literals at and past the\n  BIGINT range.\n- CHANGELOG: shorter partiql-irgen entry; the conformance-typing ledgers\n  are no longer empty.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): bound planning by plan size, not only by star copies\n\nThe star-copy budget counted plan nodes, but each node carries a type,\nand several paths grew the types without bound: star items copy their\noperand once per field, TUPLEUNION concatenates rows, and every\nreference to a binding carries the binding's type. Short queries could\nstill take seconds and gigabytes (e.g. 9 nested levels of\n`SELECT x.*, x.*, x.*`: 307 bytes, 70 s, 6.8 GB).\n\n- MAX_PLAN_SIZE (200,000) replaces MAX_STAR_NODES: a statement-wide\n  budget of plan nodes plus the size of the types they carry (each shape\n  of a type counts), plus the row fields that name lookups scan. Star\n  copies are charged before they are made. Past it, LIMIT_EXCEEDED is\n  reported once and the rest of the statement is planned as error nodes.\n  All of the review's inputs now plan in under 40 ms.\n- The post-planning depth check is a linear walk of the plan instead of\n  partiql_ir::validate, which is superlinear on deeply nested row types.\n- Names in problem messages are cut to 200 characters, so star items\n  repeating their operand's problems do not copy long names.\n- Tests for nested star siblings, nested TUPLEUNION, a wide row under\n  SELECT *, many references to a wide binding, and long names; each\n  failed before this change.\n- CHANGELOG names the three limits.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): plan-size budget that fits wide tables and counts text\n\nSecond review of the plan-size budget:\n\n- Wide tables plan again: MAX_PLAN_SIZE is 2,000,000 (was 200,000).\n  Every node owns its type, so SELECT * over W columns costs about W^2;\n  this allows some 1,400 columns, and SELECT * over 1,000 columns plans\n  in 30 ms. Name lookups are no longer charged on top of the variable\n  that already carries the row's type (which also stopped a misleading\n  VAR_REF_NOT_FOUND after the limit).\n- Literal text and field names count toward the budget, in 32-byte units,\n  so star items copying a long literal once per field are bounded.\n- Every problem message that quotes the query is clipped (symbol and key\n  names, catalog errors), and the in-scope name list is built clipped\n  instead of joining every name first (quadratic before, for many\n  unresolved references to a binding with a long name).\n- Tests: wide-table queries plan without problems (500 and 1,000\n  columns, 200 column references), message bytes stay small under\n  nested star items, long literals copied by a star item hit the limit;\n  each failed before this change. Two limit tests are resized for the\n  new budget, and string literals in debug tests stay below the parser's\n  own limit.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): charge lookups and copied names to the plan size\n\nThird review of the plan-size budget:\n\n- Field lookups are charged again for the fields they scan (every row\n  field in scope for an implicit attribute, the row's fields for a key\n  or symbol step), found or not. Unresolved names over a wide binding\n  no longer cost time without bound (1,000 of them over a 100k-field\n  binding took 1.6 s).\n- A symbol step's symbol, a table's name and relation binding names\n  count toward the budget, like literal text, so star items copying a\n  long name once per field are bounded.\n- Once the budget is spent, a lookup it stopped is not reported as an\n  unresolved variable: LIMIT_EXCEEDED is the only problem.\n- Tests: sibling star items copying a long literal or a long symbol,\n  unresolved names over a wide binding, and no stray VAR_REF_NOT_FOUND\n  after the limit. The literal and symbol tests fail with that text not\n  counted.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): ambiguous catalogs as unresolved names, charge messages\n\nSecond review round:\n\n- A regular catalog qualifier that matches several catalogs ignoring\n  case (`Foo.t` with catalogs `foo` and `FOO`) is the query's problem:\n  it is no longer reported as INTERNAL_ERROR. The name is left to the\n  later lookups and reported as VAR_REF_NOT_FOUND only if none resolves\n  it, so a query that plans correctly reports nothing. INTERNAL_ERROR's\n  doc now names the cases it is kept for.\n- Problem messages are kept until planning ends, so they now count\n  toward MAX_PLAN_SIZE (in 32-byte units), also when star items repeat\n  them. Many unresolved names with a long alias in scope report\n  LIMIT_EXCEEDED instead of holding about 100x the query in messages.\n- Tests: two catalogs differing only in case; many unresolved names; path\n  steps on absent values (NULL.a, MISSING['a'], NULL[0], and a step\n  after a failed key step), pinning the current typing.\n- The FROM alias comment says one source per query block is handled for\n  now, with a TODO for joins.\n- CHANGELOG: the partiql-types entry just names the two new functions.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(irgen): one text unit for the plan size, doc and message cleanups\n\nThird review round nits:\n\n- The 32-byte text unit of MAX_PLAN_SIZE is one crate-private constant,\n  TEXT_UNIT_BYTES, with a `text_units` helper used at every site (error\n  messages, repeated star-item problems, literals, symbols, table and\n  binding names, row field names); the local that held units is named\n  `units`.\n- The MAX_PLAN_SIZE doc is rewrapped, and `Collector::problems` and\n  `AbortOnError::warnings` have doc comments.\n- A text of several statements reports \"planning more than one statement\n  (found N); the whole text is planned as an error\", and an empty text\n  \"no statement to plan\".\n\nNo behaviour change otherwise.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(irgen): link the FROM-alias TODO to its issue (#789)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-04T10:26:33-08:00",
+          "tree_id": "8cdead0159ab845ba636693fe7d316f8a9ce33c0",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/8424d322113c127aecf8ed0476e2f866319c116f"
+        },
+        "date": 1796409646700,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 483932,
+            "range": "± 2597",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 755475,
+            "range": "± 1936",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 726962,
+            "range": "± 838",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 751292,
+            "range": "± 1643",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 727448,
+            "range": "± 1322",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 752976,
+            "range": "± 1598",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 734610,
+            "range": "± 2100",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 759446,
+            "range": "± 1220",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 728699,
+            "range": "± 956",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 754086,
+            "range": "± 1920",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 953211,
+            "range": "± 1575",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1233832,
+            "range": "± 1384",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1711674,
+            "range": "± 2255",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1086337,
+            "range": "± 1267",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1384433,
+            "range": "± 6370",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1860559,
+            "range": "± 8743",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3353,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 32607,
+            "range": "± 36",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 64338,
+            "range": "± 98",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1006,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 13860,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 28200,
+            "range": "± 64",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 43485,
+            "range": "± 54",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 727128,
+            "range": "± 1834",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1461418,
+            "range": "± 8138",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11723248,
+            "range": "± 17010",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 71986443,
+            "range": "± 271392",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 141569459,
+            "range": "± 415908",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 457262848,
+            "range": "± 2623208",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 364555576,
+            "range": "± 456387",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7203,
+            "range": "± 26",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2157,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 254,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 526,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1567,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4650,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12153,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18387,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15033,
+            "range": "± 29",
             "unit": "ns/iter"
           }
         ]
