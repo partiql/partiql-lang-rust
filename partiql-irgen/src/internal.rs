@@ -84,7 +84,7 @@ pub(crate) enum Callee {
     /// A routine written by name in the query, looked up along the session's routine path.
     Named(Identifier),
     /// A builtin routine an operator or special form stands for, by its hidden name without
-    /// the prefix (`eq`, `is_null`, `trim_leading`, ...).
+    /// the prefix (`eq`, `is_null`, `trim_leading_chars`, ...).
     Builtin(&'static str),
     /// A builtin routine by a hidden name computed from the query (`extract_year`,
     /// `date_add_day`, ...), without the prefix.

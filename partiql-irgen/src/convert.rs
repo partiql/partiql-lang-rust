@@ -27,6 +27,8 @@ pub(crate) struct Converter<'p> {
     depth: usize,
     /// Whether nesting too deep was reported (it is reported once).
     too_deep: bool,
+    /// Whether the problem limit was reported (it is reported once).
+    limited: bool,
 }
 
 impl<'p> Converter<'p> {
@@ -35,6 +37,7 @@ impl<'p> Converter<'p> {
             problems,
             depth: 0,
             too_deep: false,
+            limited: false,
         }
     }
 
@@ -46,7 +49,7 @@ impl<'p> Converter<'p> {
         let out = if self.depth > crate::MAX_NESTING {
             if !self.too_deep {
                 self.too_deep = true;
-                self.problems.push(Problem::new(
+                self.report(Problem::new(
                     ProblemCode::NestingTooDeep,
                     format!(
                         "the query is nested too deeply to plan (limit: {} plan levels; a query \
@@ -63,8 +66,24 @@ impl<'p> Converter<'p> {
         out
     }
 
+    /// Reports `problem`; past [`crate::MAX_PROBLEMS`] problems, reports the limit (once)
+    /// instead.
+    pub(crate) fn report(&mut self, problem: Problem) {
+        if self.problems.len() >= crate::MAX_PROBLEMS {
+            if !self.limited {
+                self.limited = true;
+                self.problems.push(Problem::new(
+                    ProblemCode::LimitExceeded,
+                    "too many problems: no more are reported",
+                ));
+            }
+            return;
+        }
+        self.problems.push(problem);
+    }
+
     fn not_implemented(&mut self, what: &str) -> Rex {
-        self.problems.push(Problem::new(
+        self.report(Problem::new(
             ProblemCode::NotImplemented,
             format!("not implemented yet: {what}"),
         ));
@@ -321,7 +340,7 @@ impl<'p> Converter<'p> {
             }
             ast::Expr::Query(q) => self.query(&q.node, Position::Scalar),
             ast::Expr::Error => {
-                self.problems.push(Problem::new(
+                self.report(Problem::new(
                     ProblemCode::InternalError,
                     "the query holds an error node",
                 ));
@@ -507,8 +526,23 @@ fn is_string_key(e: &ast::Expr) -> bool {
 
 /// Whether a call is `CAST` (a regular name, ignoring case).
 fn is_cast_call(c: &ast::Call) -> bool {
-    matches!(c.func_name.case, ast::CaseSensitivity::CaseInsensitive)
-        && c.func_name.value.eq_ignore_ascii_case("CAST")
+    is_regular(&c.func_name) && c.func_name.value.eq_ignore_ascii_case("CAST")
+}
+
+/// Whether a name is regular (unquoted: matched ignoring case).
+fn is_regular(s: &ast::SymbolPrimitive) -> bool {
+    matches!(s.case, ast::CaseSensitivity::CaseInsensitive)
+}
+
+/// The value of an integer literal, or `None` for any other literal.
+fn int_lit(l: &ast::Lit) -> Option<i64> {
+    match l {
+        ast::Lit::Int8Lit(n) => Some(i64::from(*n)),
+        ast::Lit::Int16Lit(n) => Some(i64::from(*n)),
+        ast::Lit::Int32Lit(n) => Some(i64::from(*n)),
+        ast::Lit::Int64Lit(n) => Some(*n),
+        _ => None,
+    }
 }
 
 /// An integer literal: `INTEGER` when it fits 32 bits, else `BIGINT`.

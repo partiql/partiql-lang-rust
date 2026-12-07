@@ -29,9 +29,9 @@ pub enum ProblemCode {
     /// A routine's arguments match none of its overloads (or `TUPLEUNION` has a non-struct
     /// argument). A warning, as in the reference typing results; the call is an error node.
     FunctionTypeMismatch,
-    /// A call names no scalar routine on the session's routine path (or a name that only an
-    /// operator may use: one starting with
-    /// [`partiql_catalog::typed::HIDDEN_ROUTINE_PREFIX`]).
+    /// A call names no scalar routine on the session's routine path, or none with an overload
+    /// of the call's number of arguments (or a name that only an operator may use: one starting
+    /// with [`partiql_catalog::typed::HIDDEN_ROUTINE_PREFIX`]).
     FunctionNotFound,
     /// A call names several routines it cannot choose between: two in one catalog, or a scalar
     /// routine and an aggregation.

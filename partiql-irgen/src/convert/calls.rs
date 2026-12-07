@@ -21,7 +21,7 @@
 
 use partiql_ast::ast;
 
-use super::{part, types, Converter, Position};
+use super::{int_lit, is_regular, part, types, Converter, Position};
 use crate::internal::{builtin, not, Callee, LitType, Rex};
 use crate::problems::{Problem, ProblemCode};
 use partiql_value::Value;
@@ -57,10 +57,7 @@ impl Converter<'_> {
                     let args = vec![c.expr(&b.lhs), c.expr(&b.rhs)];
                     builtin("eq", args)
                 });
-                return match eq {
-                    Rex::Error => Rex::Error,
-                    eq => not(eq),
-                };
+                return negate(eq);
             }
             K::Is => return self.is(&b.lhs, &b.rhs),
             K::Exp => return self.not_implemented("the ^ operator"),
@@ -294,8 +291,8 @@ impl Converter<'_> {
                 Some(values) if !values.is_empty() => Rex::Coalesce(values),
                 _ => self.not_implemented("this COALESCE form"),
             },
-            "NULLIF" => match self.positional(args).as_deref() {
-                Some([v1, v2]) => Rex::NullIf(Box::new(v1.clone()), Box::new(v2.clone())),
+            "NULLIF" => match self.positional(args).map(<[Rex; 2]>::try_from) {
+                Some(Ok([v1, v2])) => Rex::NullIf(Box::new(v1), Box::new(v2)),
                 _ => self.not_implemented("this NULLIF form"),
             },
             "TRIM" => self.trim(args),
@@ -376,8 +373,7 @@ impl Converter<'_> {
                 Rex::Failed(Box::new(self.expr(operand)))
             }
             Err(types::TypeError::Invalid(why)) => {
-                self.problems
-                    .push(Problem::new(ProblemCode::InvalidType, why));
+                self.report(Problem::new(ProblemCode::InvalidType, why));
                 Rex::Failed(Box::new(self.expr(operand)))
             }
         }
@@ -597,20 +593,6 @@ fn integer(n: Option<i64>) -> Rex {
 
 fn null_integer() -> Rex {
     Rex::Lit(Value::Null, LitType::NullInteger)
-}
-
-fn int_lit(l: &ast::Lit) -> Option<i64> {
-    match l {
-        ast::Lit::Int8Lit(n) => Some(i64::from(*n)),
-        ast::Lit::Int16Lit(n) => Some(i64::from(*n)),
-        ast::Lit::Int32Lit(n) => Some(i64::from(*n)),
-        ast::Lit::Int64Lit(n) => Some(*n),
-        _ => None,
-    }
-}
-
-fn is_regular(s: &ast::SymbolPrimitive) -> bool {
-    matches!(s.case, ast::CaseSensitivity::CaseInsensitive)
 }
 
 /// Whether a query is a SELECT list or `SELECT *` (not `SELECT VALUE`).

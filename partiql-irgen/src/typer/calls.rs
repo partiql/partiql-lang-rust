@@ -56,7 +56,12 @@ impl Typer<'_> {
             Callee::BuiltinNamed(name) => IdentPart::delimited(hidden_routine_name(name)),
         };
         let types: Vec<PartiqlShape> = args.iter().map(|a| a.ty.clone()).collect();
-        let shown = || clip(routine.text().trim_start_matches(HIDDEN_ROUTINE_PREFIX));
+        // Messages name an operator or special form as the query writes it.
+        let shown = || match callee {
+            Callee::Named(_) => clip(routine.text()),
+            Callee::Builtin(name) => written(name),
+            Callee::BuiltinNamed(name) => written(name),
+        };
         match routines::resolve(self.session, &routine, &types) {
             Resolution::Static {
                 routine: r,
@@ -107,9 +112,10 @@ impl Typer<'_> {
             Resolution::NotFound => self.error(
                 ProblemCode::FunctionNotFound,
                 format!(
-                    "function {} not found for {} arguments",
+                    "function {} not found for {} argument{}",
                     shown(),
-                    types.len()
+                    types.len(),
+                    if types.len() == 1 { "" } else { "s" }
                 ),
                 PartiqlShape::Dynamic,
             ),
@@ -241,6 +247,60 @@ impl Typer<'_> {
             missing: false,
         }
     }
+}
+
+/// How the query writes the operator or special form a builtin routine stands for (its hidden
+/// name without the prefix), for messages.
+fn written(name: &str) -> String {
+    let op = match name {
+        "plus" | "pos" => "+",
+        "minus" | "neg" => "-",
+        "times" => "*",
+        "divide" => "/",
+        "concat" => "||",
+        "bitwise_and" => "&",
+        "eq" => "=",
+        "lt" => "<",
+        "lte" => "<=",
+        "gt" => ">",
+        "gte" => ">=",
+        "and" => "AND",
+        "or" => "OR",
+        "not" => "NOT",
+        "like" => "LIKE",
+        "like_escape" => "LIKE ... ESCAPE",
+        "between" => "BETWEEN",
+        "in_collection" | "sql_in_collection" => "IN",
+        "overlaps" => "OVERLAPS",
+        "is_null" => "IS NULL",
+        "is_missing" => "IS MISSING",
+        "is_true" => "IS TRUE",
+        "is_false" => "IS FALSE",
+        "is_unknown" => "IS UNKNOWN",
+        "position" => "POSITION",
+        "current_user" => "CURRENT_USER",
+        "current_date" => "CURRENT_DATE",
+        _ => {
+            let prefixes = [
+                ("is_", "IS "),
+                ("trim", "TRIM"),
+                ("extract_", "EXTRACT "),
+                ("date_add_", "DATE_ADD "),
+                ("date_diff_", "DATE_DIFF "),
+                ("coll_", "COLL_"),
+            ];
+            for (p, w) in prefixes {
+                if let Some(rest) = name.strip_prefix(p) {
+                    return match p {
+                        "trim" => w.to_string(),
+                        _ => format!("{w}{}", rest.to_ascii_uppercase()),
+                    };
+                }
+            }
+            return clip(name);
+        }
+    };
+    op.to_string()
 }
 
 /// The plan-size units of a routine reference: its parameter and return types and its name.

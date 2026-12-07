@@ -18,6 +18,8 @@
 //! `ANY`, `SYMBOL`, user-defined types) are not handled yet.
 
 use partiql_ast::ast;
+
+use super::is_regular;
 use partiql_types::{PartiqlShape, Static, TypeParams};
 
 use crate::typer::shapes::builder;
@@ -281,23 +283,13 @@ fn with_params(ty: Static, params: TypeParams) -> PartiqlShape {
 
 /// A literal type parameter: a non-negative integer.
 fn int_param(l: &ast::Lit) -> Result<u64, TypeError> {
-    let n = match l {
-        ast::Lit::Int8Lit(n) => i64::from(*n),
-        ast::Lit::Int16Lit(n) => i64::from(*n),
-        ast::Lit::Int32Lit(n) => i64::from(*n),
-        ast::Lit::Int64Lit(n) => *n,
-        _ => {
-            return Err(TypeError::Invalid(
-                "a type parameter must be an integer".to_string(),
-            ))
-        }
+    let Some(n) = super::int_lit(l) else {
+        return Err(TypeError::Invalid(
+            "a type parameter must be an integer".to_string(),
+        ));
     };
     u64::try_from(n)
         .map_err(|_| TypeError::Invalid("a type parameter cannot be negative".to_string()))
-}
-
-fn is_regular(s: &ast::SymbolPrimitive) -> bool {
-    matches!(s.case, ast::CaseSensitivity::CaseInsensitive)
 }
 
 fn not_implemented(name: &str) -> TypeError {

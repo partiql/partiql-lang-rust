@@ -70,10 +70,14 @@ pub(crate) struct Typer<'s> {
 
 impl<'s> Typer<'s> {
     pub(crate) fn new(session: &'s Session, problems: &'s mut Vec<Problem>) -> Self {
+        // A limit reported while converting is not reported again.
+        let limited = problems
+            .iter()
+            .any(|p| p.code() == ProblemCode::LimitExceeded);
         Typer {
             session,
             problems,
-            limited: false,
+            limited,
             size: 0,
         }
     }

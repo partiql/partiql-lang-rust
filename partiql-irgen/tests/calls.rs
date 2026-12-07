@@ -8,7 +8,7 @@ use partiql_catalog::typed::{
     RoutineBinding, RoutineCatalog, RoutineSignature, Session, Table, TypedCatalog,
 };
 use partiql_ir::{Plan, Rex, RexOp};
-use partiql_irgen::{Collector, Planner, ProblemCode, MAX_PLAN_SIZE};
+use partiql_irgen::{Collector, Planner, ProblemCode};
 use partiql_types::{BagType, PartiqlShape, ShapeKind, Static, StructField, StructType};
 
 fn int() -> PartiqlShape {
@@ -43,7 +43,10 @@ fn sig(name: &str, params: Vec<PartiqlShape>, returns: PartiqlShape) -> RoutineS
 
 /// The tables `t` (`a INT, b STRING, d DECIMAL(5,2), s VARCHAR(3), c CHAR(2), x DYNAMIC`), and
 /// routines: `twice(INT)`, `twice(BIGINT)`, `both_kinds(INT)` as a function and an
-/// aggregation, and `dup(INT)` in two bindings.
+/// aggregation, `dup(INT)` in two bindings, 60 `mixed` overloads (some of kinds without a
+/// precedence), `tie` (two overloads of one kind), `loose` (a parameter declared as an
+/// unbounded INT), `ranked` (one such parameter among others), `renamed` (a binding of
+/// another name) and `upper` (shadowing the builtin).
 #[derive(Debug)]
 struct Db;
 
@@ -448,10 +451,7 @@ fn the_best_match_has_the_most_exact_arguments_then_the_highest_precedence() {
 fn a_dynamic_argument_is_dispatched_over_every_overload_in_precedence_order() {
     let (p, problems) = plan("SELECT VALUE twice(r.x) FROM t AS r");
     assert!(problems.is_empty());
-    let RexOp::Select { constructor, .. } = root(&p).op() else {
-        panic!()
-    };
-    let _ = constructor;
+    assert!(matches!(root(&p).op(), RexOp::Select { .. }));
     let dump = p.dump();
     assert!(dump.contains("Dispatch"), "{dump}");
     let mut dispatch = None;
@@ -736,20 +736,23 @@ fn nested_simple_cases_stay_within_the_plan_size_limit() {
         "{problems:?}"
     );
     assert!(started.elapsed().as_secs() < 30);
-    let _ = MAX_PLAN_SIZE;
 }
 
 #[test]
-fn nested_star_cases_stay_within_the_plan_size_limit() {
-    // Each star over a non-row reads its operand three times.
-    let mut sql = "x".to_string();
-    for _ in 0..30 {
-        sql = format!("{{'a': {sql}}}.b.*");
-        sql = format!("(SELECT {sql} FROM t AS x)");
-    }
+fn copies_of_star_operands_stay_within_the_plan_size_limit() {
+    // A star over a value that is not a row reads its operand three times (`CASE WHEN x IS
+    // STRUCT THEN x ELSE {'_n': x} END`). The two copies are charged to the plan size, which
+    // stops many stars over a large operand. (In this part of the planner a star operand cannot
+    // hold another star item: a SELECT list in an expression is a subquery, not planned yet.)
+    let operand = format!("[{}]", vec!["1"; 2000].join(", "));
+    let items = vec![format!("{operand}.*"); 300].join(", ");
     let started = std::time::Instant::now();
-    let _ = plan_unchecked(&format!("SELECT VALUE {sql} FROM t AS x"));
-    assert!(started.elapsed().as_secs() < 30);
+    let (_, problems) = plan_unchecked(&format!("SELECT {items} FROM t AS x"));
+    assert!(started.elapsed().as_secs() < 60);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
 }
 
 #[test]
@@ -764,8 +767,28 @@ fn dispatch_orders_overloads_whose_kinds_have_no_precedence() {
     // Kinds without a precedence sort after every other kind, in registration order.
     let (p, problems) = plan("SELECT VALUE mixed(r.x) FROM t AS r");
     assert!(problems.is_empty(), "{problems:?}");
-    let dump = p.dump();
-    assert!(dump.contains("Dispatch"), "{dump}");
+    let mut order = None;
+    struct Find<'a>(&'a mut Option<Vec<String>>);
+    impl partiql_ir::Visitor for Find<'_> {
+        fn visit_rex(&mut self, rex: &Rex) {
+            if let RexOp::Dispatch { functions, .. } = rex.op() {
+                *self.0 = Some(functions.iter().map(|f| f.specific().to_string()).collect());
+            }
+            partiql_ir::visit::walk_rex(self, rex);
+        }
+    }
+    partiql_ir::Visitor::visit_plan(&mut Find(&mut order), &p);
+    // Overload `i` has the parameter kind `i % 6`: BOOL, INTEGER, UNKNOWN, DOUBLE, UNKNOWN,
+    // STRING; by precedence BOOL, INTEGER, DOUBLE, STRING, then the UNKNOWN ones.
+    let want: Vec<String> = [0, 1, 3, 5, 2]
+        .iter()
+        .flat_map(|k| {
+            (0..60)
+                .filter(move |i| i % 6 == *k || (*k == 2 && i % 6 == 4))
+                .map(|i| format!("mixed_{i}"))
+        })
+        .collect();
+    assert_eq!(order.expect("a dispatch"), want);
 }
 
 #[test]
@@ -885,6 +908,52 @@ fn an_ambiguous_name_lists_each_candidate_once() {
         .unwrap();
     let message = problems.problems[0].message();
     assert_eq!(message.matches("\"db\".\"dup\"").count(), 1, "{message}");
+}
+
+#[test]
+fn problems_found_while_converting_stop_at_the_limit_too() {
+    let items = vec!["CAST(1 AS DECIMAL(0))"; partiql_irgen::MAX_PROBLEMS + 50].join(", ");
+    let (_, problems) = plan_unchecked(&format!("[{items}]"));
+    assert!(
+        problems.len() <= partiql_irgen::MAX_PROBLEMS + 1,
+        "{} problems",
+        problems.len()
+    );
+    assert_eq!(
+        problems
+            .iter()
+            .filter(|c| **c == ProblemCode::LimitExceeded)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn messages_name_operators_as_written() {
+    let parsed = partiql_parser::Parser::default().parse("1 & 'x'").unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let message = problems.problems[0].message();
+    assert!(message.starts_with("no overload of & takes"), "{message}");
+    let parsed = partiql_parser::Parser::default()
+        .parse("twice(1, 2)")
+        .unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    assert!(problems.problems[0].message().ends_with("for 2 arguments"));
+    let parsed = partiql_parser::Parser::default()
+        .parse("1 IS VARCHAR")
+        .unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let message = problems.problems[0].message();
+    assert_eq!(message, "function IS VARCHAR not found for 2 arguments");
 }
 
 #[test]
