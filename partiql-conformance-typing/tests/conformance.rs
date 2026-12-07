@@ -1,15 +1,21 @@
-//! The conformance runs: one test per suite, each holding the typed planner (`partiql-irgen`)
-//! to its pass list (`ledger/<suite>.txt`) and its pending list (`ledger/<suite>-pending.txt`).
+//! The conformance runs, each holding the typed planner (`partiql-irgen`) to a pass list and a
+//! pending list:
+//! - the shared typing cases of `partiql-tests` (`ledger/cases.txt`, `ledger/cases-pending.txt`),
+//!   which check the result type;
+//! - one test per golden suite (`ledger/<suite>.txt`, `ledger/<suite>-pending.txt`), which
+//!   compares the whole plan and its problems.
+//!
 //! Set `PARTIQL_TYPING_CASES` to a substring of the case ids to run only those cases.
 
 use std::collections::BTreeSet;
 
 use partiql_catalog::typed::Session;
-use partiql_conformance_typing::compare::Output;
+use partiql_conformance_typing::compare::{self, Output};
 use partiql_conformance_typing::golden::{Problem, Record, Suite};
 use partiql_conformance_typing::ledger;
 use partiql_conformance_typing::runner::{check_suite, Producer, CASE_FILTER_VAR};
-use partiql_irgen::{Collector, Planner};
+use partiql_conformance_typing::typing::{check_cases, TypeChecker, Typed};
+use partiql_irgen::{Collector, Planner, ProblemCode};
 
 /// The typed planner as a producer: parses the case's text, plans it, and checks the plan's
 /// invariants ([`partiql_ir::validate`]), except for the cases whose reference plan breaks them
@@ -61,6 +67,109 @@ impl Producer for Irgen {
             plan: Some(out.plan),
             problems,
         })
+    }
+}
+
+/// How a shared case reads a problem of the typed planner.
+#[derive(Debug, PartialEq, Eq)]
+enum Reading {
+    /// A type error under the format's strict typing, which fails type checking.
+    TypeError,
+    /// The planner did not type the statement, so no case may pass on it.
+    NotTyped,
+}
+
+/// Reads a problem code by its variant, so a renamed or removed code is a compile error here.
+///
+/// The planner reports its typing problems as warnings and still types the statement (an
+/// unresolved name as an absent value or `DYNAMIC`, a mismatched routine call as `DYNAMIC`). The
+/// cases assume strict typing, under which each of them is a type error: the shared README
+/// approximates strict typing by leaving out every recorded result that carries a typing
+/// warning. So each typing warning fails type checking, whatever its severity. The planner's
+/// other problems (a construct it does not implement, one of its bounds, a fault of its own) are
+/// not type errors, and neither is a code added later until it is read here: a new code makes a
+/// statement not typed, so it cannot pass a `TypeCheckFail` case by accident.
+fn reading(code: ProblemCode) -> Reading {
+    match code {
+        ProblemCode::VarRefNotFound
+        | ProblemCode::PathKeyNeverSucceeds
+        | ProblemCode::PathSymbolNeverSucceeds
+        | ProblemCode::PathIndexNeverSucceeds
+        | ProblemCode::FunctionTypeMismatch => Reading::TypeError,
+        ProblemCode::InternalError
+        | ProblemCode::NotImplemented
+        | ProblemCode::NestingTooDeep
+        | ProblemCode::LimitExceeded => Reading::NotTyped,
+        _ => Reading::NotTyped,
+    }
+}
+
+/// The typed planner as a type checker for the shared cases. Type checking fails when it reports
+/// a type error ([`reading`]). The plan's invariants are checked by the golden suites, not here.
+struct IrgenChecker;
+
+impl TypeChecker for IrgenChecker {
+    fn check(&self, statement: &str, session: &Session) -> Typed {
+        let Ok(parsed) = partiql_parser::Parser::default().parse_statements(statement) else {
+            return Typed::Unsupported("does not parse".to_string());
+        };
+        let mut listener = Collector::default();
+        let out = Planner::default()
+            .plan(session, &parsed, &mut listener)
+            .expect("a collector never aborts");
+        let codes = |want: Reading| -> Vec<String> {
+            let mut v: Vec<String> = listener
+                .problems
+                .iter()
+                .filter(|p| reading(p.code()) == want)
+                .map(|p| p.code().name().to_string())
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let not_typed = codes(Reading::NotTyped);
+        if !not_typed.is_empty() {
+            return Typed::Unsupported(not_typed.join(", "));
+        }
+        Typed::Checked {
+            root: compare::root_type(&out.plan).cloned(),
+            errors: codes(Reading::TypeError),
+        }
+    }
+}
+
+/// A statement the planner does not implement is unsupported, not a type error, and an
+/// unresolved name is a type error.
+#[test]
+fn checker_reads_problems() {
+    let session = Session::empty();
+    match IrgenChecker.check("CURRENT_DATE", &session) {
+        Typed::Unsupported(why) => assert!(why.contains("NOT_IMPLEMENTED"), "{why}"),
+        other => panic!("CURRENT_DATE: {other:?}"),
+    }
+    match IrgenChecker.check("SELECT x.a FROM no_such_table AS x", &session) {
+        Typed::Checked { errors, .. } => {
+            assert!(
+                errors.contains(&"VAR_REF_NOT_FOUND".to_string()),
+                "{errors:?}"
+            )
+        }
+        other => panic!("unresolved table: {other:?}"),
+    }
+}
+
+#[test]
+fn shared_cases() {
+    match check_cases(&IrgenChecker) {
+        Ok((ran, passing)) => {
+            assert!(
+                ran > 0 || std::env::var_os(CASE_FILTER_VAR).is_some(),
+                "cases: no case run"
+            );
+            println!("cases: {passing} of {ran} cases pass");
+        }
+        Err(e) => panic!("{e}"),
     }
 }
 
