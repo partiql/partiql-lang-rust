@@ -160,6 +160,30 @@ impl RoutineCatalog for Db {
                 "loose",
                 vec![f(sig("loose", vec![PartiqlShape::of(Static::Int)], int()))],
             )]
+        } else if part.matches("ranked") {
+            // Registered first: `(INT unbounded, BOOL)`, which is `(DYNAMIC, BOOL)` once
+            // normalized; then `(DYNAMIC, INTEGER)`. Neither takes two DYNAMIC arguments exactly.
+            vec![binding(
+                "ranked",
+                vec![
+                    Arc::new(
+                        FixedFnOverload::new(sig(
+                            "ranked",
+                            vec![PartiqlShape::of(Static::Int), bool_()],
+                            int(),
+                        ))
+                        .with_specific("ranked_int_bool"),
+                    ) as Arc<dyn FnOverload>,
+                    Arc::new(
+                        FixedFnOverload::new(sig(
+                            "ranked",
+                            vec![PartiqlShape::Dynamic, int()],
+                            int(),
+                        ))
+                        .with_specific("ranked_dynamic_int"),
+                    ),
+                ],
+            )]
         } else if part.matches("renamed") {
             // A catalog that answers with a routine of another name.
             vec![binding("other", vec![f(sig("other", vec![int()], int()))])]
@@ -826,6 +850,41 @@ fn is_char_without_a_length_passes_null() {
     let (name, args) = call(root(&p));
     assert_eq!(name, "is_char");
     assert_eq!(args.len(), 2);
+}
+
+#[test]
+fn dispatch_ranks_overloads_by_their_normalized_parameter_types() {
+    // An unbounded INT parameter ranks as the DYNAMIC it is planned as: the first parameters
+    // tie, and BOOL ranks before INTEGER.
+    let (p, problems) = plan("SELECT VALUE ranked(r.x, r.x) FROM t AS r");
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut order = None;
+    struct Find<'a>(&'a mut Option<Vec<String>>);
+    impl partiql_ir::Visitor for Find<'_> {
+        fn visit_rex(&mut self, rex: &Rex) {
+            if let RexOp::Dispatch { functions, .. } = rex.op() {
+                *self.0 = Some(functions.iter().map(|f| f.specific().to_string()).collect());
+            }
+            partiql_ir::visit::walk_rex(self, rex);
+        }
+    }
+    partiql_ir::Visitor::visit_plan(&mut Find(&mut order), &p);
+    assert_eq!(
+        order.expect("a dispatch"),
+        ["ranked_int_bool", "ranked_dynamic_int"]
+    );
+}
+
+#[test]
+fn an_ambiguous_name_lists_each_candidate_once() {
+    // `dup` has two bindings of one name in one catalog: one candidate in the message.
+    let parsed = partiql_parser::Parser::default().parse("dup(1)").unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let message = problems.problems[0].message();
+    assert_eq!(message.matches("\"db\".\"dup\"").count(), 1, "{message}");
 }
 
 #[test]

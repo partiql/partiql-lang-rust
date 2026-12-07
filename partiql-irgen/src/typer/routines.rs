@@ -32,6 +32,7 @@ use std::sync::Arc;
 
 use partiql_catalog::typed::{
     FnOverload, IdentPart, Identifier, RoutineSignature, Session, TypedCatalog,
+    HIDDEN_ROUTINE_PREFIX,
 };
 use partiql_ir::{QualifiedName, RoutineRef};
 use partiql_types::lattice::{can_coerce, fn_precedence, FN_PRECEDENCE};
@@ -112,6 +113,7 @@ pub(crate) fn resolve(session: &Session, routine: &IdentPart, args: &[PartiqlSha
             }
             several => {
                 let mut what: Vec<String> = several.iter().map(|f| describe("scalar", f)).collect();
+                what.sort();
                 what.dedup();
                 return Resolution::Ambiguous(what);
             }
@@ -363,11 +365,13 @@ fn fixed(
 }
 
 /// The order of overloads for dispatch: fewer parameters first, then by the precedence of the
-/// parameter kinds, left to right. A kind without a precedence (`UNKNOWN`, `VARIANT`, or a shape
-/// without a kind) ranks after every other, so that this is a total order, as sorting needs.
+/// kinds of the normalized parameter types (the types matching and the plan use), left to right.
+/// A kind without a precedence (`UNKNOWN`, `VARIANT`) ranks after every other, so that this is a
+/// total order, as sorting needs.
 fn precedence(a: &dyn FnOverload, b: &dyn FnOverload) -> Ordering {
     let rank = |t: &PartiqlShape| {
-        t.kind()
+        normalize(t)
+            .kind()
             .and_then(fn_precedence)
             .unwrap_or(FN_PRECEDENCE.len())
     };
@@ -397,5 +401,9 @@ fn declared_text(name: &str, params: &[PartiqlShape]) -> String {
         .iter()
         .map(|t| t.kind().map_or("?", |k| k.name()))
         .collect();
-    format!("{}({})", name.replace('\u{FDEF}', ""), kinds.join(", "))
+    format!(
+        "{}({})",
+        name.replace(HIDDEN_ROUTINE_PREFIX, ""),
+        kinds.join(", ")
+    )
 }
