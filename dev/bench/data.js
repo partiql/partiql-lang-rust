@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796409647983,
+  "lastUpdate": 1796674268076,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -57403,6 +57403,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15033,
             "range": "± 29",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9ddf7cff5d63205d5c3dbe919357c87aa7b30e4d",
+          "message": "feat(irgen): typed planner, second part (calls, operators, casts, CASE, COALESCE, NULLIF) (#790)\n\n* feat(irgen): type calls, operators, casts and CASE forms (wip)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* feat(irgen): tests and docs for calls, operators, casts and CASE forms\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): total order for dispatch, problem cap, routine name check\n\nAddress the first adversarial review:\n- order dispatch candidates by a total order (kinds without a precedence\n  rank last), so that sorting cannot panic on a catalog's odd overloads;\n- cap reported problems at MAX_PROBLEMS: nested simple CASEs re-type\n  their operand per WHEN and multiplied its problems;\n- skip routine bindings whose name is not the routine called;\n- normalize routine parameter and return types into the plan;\n- TRIM(FROM x), IS INTEGER2; dedupe ambiguity candidates.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): address review of #790\n\n- a CAST to an invalid or unhandled type still plans its operand, so\n  the operand's own problems are reported;\n- the conformance producer's validate exception now retypes each spread\n  typed DYNAMIC and validates the result, so it hides no other violation;\n- docs: the best-match tie-break (highest precedence, first registered\n  among equals) and the star-over-a-scalar case of the DYNAMIC spread\n  exception; tests pin both.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): normalize parameters before matching; failed key steps\n\nAddress the final review of #790:\n- compare argument kinds with the normalized parameter types, so an\n  overload declared with a type outside the typer's set (an unbounded\n  INT) is matched as the DYNAMIC it is planned as;\n- a path step whose key is a failed CAST adds no problem of its own;\n- IS CHAR / IS VARCHAR written as a name take no length;\n- docs: MAX_PROBLEMS caps every problem; the IS <type> routine names\n  without a builtin report FUNCTION_NOT_FOUND, as the reference typing\n  results do.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): rank dispatch candidates by normalized parameter types\n\nAddress the review of #790:\n- order dispatch candidates by the kinds of their normalized parameter\n  types, the types matching and the plan use (a declared unbounded INT\n  ranks as DYNAMIC); unchanged for every type in the planner's set;\n- sort the ambiguity candidates before removing duplicates;\n- strip the hidden-routine prefix by its named constant.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): cap converter problems; review nits\n\nAddress the second review of #790:\n- problems found while converting stop at MAX_PROBLEMS too, with one\n  LIMIT_EXCEEDED for the statement (the typer no longer repeats it);\n- messages name an operator or special form as the query writes it\n  (`&`, `IS VARCHAR`), with \"argument\" in the singular for one;\n- tests: the star resource test plans many stars over a large non-row\n  operand and asserts LIMIT_EXCEEDED (it fails without the charge for\n  the copies); the no-precedence dispatch test asserts the order;\n  leftovers removed; the test catalog's doc lists every routine;\n- one shared helper each for regular names and integer literals; the\n  NOT of `<>` reuses negate; NULLIF moves its arguments;\n- docs: FUNCTION_NOT_FOUND covers a missing arity; trim_leading_chars;\n  a shorter changelog entry.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T11:55:54-08:00",
+          "tree_id": "e01fe47128e43b03d7ed21aafab21867669838f4",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/9ddf7cff5d63205d5c3dbe919357c87aa7b30e4d"
+        },
+        "date": 1796674265744,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 562930,
+            "range": "± 3110",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 874448,
+            "range": "± 4175",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 842942,
+            "range": "± 10657",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 869120,
+            "range": "± 3037",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 844263,
+            "range": "± 2886",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 869433,
+            "range": "± 3195",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 851453,
+            "range": "± 3192",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 878575,
+            "range": "± 2963",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 843999,
+            "range": "± 3030",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 870814,
+            "range": "± 2885",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1105934,
+            "range": "± 6141",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1431449,
+            "range": "± 6938",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1986405,
+            "range": "± 7221",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1256487,
+            "range": "± 10167",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1595430,
+            "range": "± 5612",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2161396,
+            "range": "± 9057",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3950,
+            "range": "± 28",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 38413,
+            "range": "± 201",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 74257,
+            "range": "± 366",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1189,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16497,
+            "range": "± 93",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 33801,
+            "range": "± 176",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 49133,
+            "range": "± 270",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 811718,
+            "range": "± 4798",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1631017,
+            "range": "± 6621",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13541620,
+            "range": "± 48072",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 84226451,
+            "range": "± 434535",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 160905337,
+            "range": "± 694325",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 521811465,
+            "range": "± 3926927",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 427806713,
+            "range": "± 883696",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8351,
+            "range": "± 61",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2469,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 290,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 661,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1835,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5611,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14379,
+            "range": "± 70",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21520,
+            "range": "± 99",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17615,
+            "range": "± 83",
             "unit": "ns/iter"
           }
         ]
