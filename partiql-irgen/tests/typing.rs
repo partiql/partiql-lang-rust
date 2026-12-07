@@ -137,6 +137,17 @@ fn plan(sql: &str) -> (Plan, Vec<ProblemCode>) {
     (out.plan, codes)
 }
 
+/// The plan of `sql` and its problem codes, without the invariant check.
+fn plan_unchecked(sql: &str) -> (Plan, Vec<ProblemCode>) {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    let out = Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let codes = problems.problems.iter().map(|p| p.code()).collect();
+    (out.plan, codes)
+}
+
 fn root(plan: &Plan) -> &Rex {
     match plan.action() {
         partiql_ir::Action::Query { rex, .. } => rex,
@@ -264,9 +275,17 @@ fn select_star_expands_rows_into_their_fields() {
     let (p, _) = plan("SELECT * FROM t");
     let (proj, _) = projection(&p);
     assert!(matches!(proj.op(), RexOp::Struct { .. }));
-    // Over a value that is not a row, SELECT * needs CASE, which comes later.
-    let (_, problems) = plan("SELECT * FROM anything");
-    assert_eq!(problems, [ProblemCode::NotImplemented]);
+    // Over a value that is not a row, each source is `CASE WHEN x IS STRUCT THEN x ELSE
+    // {'_1': x} END`, and SELECT * the spread of those, typed DYNAMIC (the one plan shape
+    // `validate` rejects, as in the reference typing results).
+    let (p, problems) = plan_unchecked("SELECT * FROM anything");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (proj, _) = projection(&p);
+    assert_eq!(proj.ty(), &PartiqlShape::Dynamic);
+    let RexOp::Spread { args, .. } = proj.op() else {
+        panic!("{}", p.dump());
+    };
+    assert!(matches!(args[0].op(), RexOp::Case { .. }), "{}", p.dump());
 }
 
 #[test]
@@ -418,12 +437,10 @@ fn where_keeps_the_input_schema() {
 #[test]
 fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
     for sql in [
-        "1 + 1",
         "SELECT a FROM t ORDER BY a",
         "SELECT a FROM t, t AS u",
         "SELECT DISTINCT a FROM t",
         "SELECT a FROM t GROUP BY a",
-        "CAST(1 AS STRING)",
         "SELECT VALUE (SELECT a FROM t) FROM t",
         "DATE '2020-01-01'",
     ] {
@@ -435,7 +452,7 @@ fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
 #[test]
 fn listeners_decide_whether_planning_stops() {
     let parse = |sql| partiql_parser::Parser::default().parse(sql).unwrap();
-    let both = parse("[nope, 1 + 1]");
+    let both = parse("[nope, DATE '2020-01-01']");
     let mut keep = Collector::default();
     assert!(Planner::default()
         .plan(&session(), &both, &mut keep)
@@ -514,15 +531,19 @@ fn deep_nesting_is_reported_not_overflowed() {
 }
 
 #[test]
-fn session_attributes_are_not_variables() {
-    for sql in [
-        "CURRENT_USER",
-        "SELECT CURRENT_USER FROM [{'current_user': 1}] AS t",
-        "SELECT VALUE current_date FROM t",
-    ] {
-        let (_, problems) = plan(sql);
-        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
-    }
+fn session_attributes_are_calls_not_variables() {
+    assert_eq!(ty("CURRENT_USER"), string());
+    // Not the field of a binding of that name.
+    assert_eq!(
+        ty("SELECT CURRENT_USER FROM [{'current_user': 1}] AS t"),
+        bag(row(&[("CURRENT_USER", string())]))
+    );
+    assert_eq!(
+        ty("SELECT VALUE current_date FROM t"),
+        bag(PartiqlShape::of(Static::Date))
+    );
+    let (p, _) = plan("CURRENT_USER");
+    assert!(matches!(root(&p).op(), RexOp::Call { .. }));
 }
 
 #[test]
@@ -540,11 +561,17 @@ fn table_schemas_are_normalized() {
 }
 
 #[test]
-fn an_unsupported_key_adds_no_problem_of_its_own() {
-    let (_, problems) = plan("{'a': 1}[CAST(1 AS STRING)]");
-    assert_eq!(problems, [ProblemCode::NotImplemented]);
-    let (_, problems) = plan("[1][1 + 1]");
-    assert_eq!(problems, [ProblemCode::NotImplemented]);
+fn computed_keys_and_indexes_are_steps() {
+    // A CAST to STRING is a key step; its key is not a literal, so it reads DYNAMIC.
+    let (p, problems) = plan("{'a': 1}[CAST(1 AS STRING)]");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(matches!(root(&p).op(), RexOp::PathKey { .. }));
+    assert_eq!(root(&p).ty(), &PartiqlShape::Dynamic);
+    // An integer expression is an index step.
+    let (p, problems) = plan("[1][1 + 1]");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(matches!(root(&p).op(), RexOp::PathIndex { .. }));
+    assert_eq!(root(&p).ty(), &int());
 }
 
 #[test]
@@ -655,10 +682,10 @@ fn items_without_a_name_get_one_by_the_binder_rules() {
     // A key step with a variable key: a generated name.
     let (p, _) = plan("SELECT t[x] FROM [{'a': 1}] AS t, [1] AS x");
     assert!(root(&p).ty().kind().is_some());
-    // A CAST is named by its operand (the cast itself is not typed yet).
+    // A CAST is named by its operand.
     let (p, problems) = plan("SELECT CAST(x.a AS STRING) FROM t AS x");
-    assert_eq!(problems, [ProblemCode::NotImplemented]);
-    assert_eq!(root(&p).ty(), &bag(row(&[("a", PartiqlShape::Dynamic)])));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", string())])));
 }
 
 #[test]

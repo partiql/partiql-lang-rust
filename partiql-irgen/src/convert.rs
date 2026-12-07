@@ -3,8 +3,12 @@
 //! A query block becomes a pipeline of relational operators (FROM, then WHERE, then the
 //! projection) under a `SELECT VALUE`: a SELECT list is the `SELECT VALUE` of a struct of its
 //! items, and `SELECT *` (or an `x.*` item) the `TUPLEUNION` of the structs of its sources.
-//! Constructs the typer does not handle yet are reported as [`ProblemCode::NotImplemented`]
-//! and become error nodes.
+//! Operators, predicates and calls become calls of routines (see [`calls`]). Constructs the
+//! typer does not handle yet are reported as [`ProblemCode::NotImplemented`] and become error
+//! nodes.
+
+mod calls;
+mod types;
 
 use partiql_ast::ast;
 use partiql_catalog::typed::{IdentPart, Identifier};
@@ -23,6 +27,8 @@ pub(crate) struct Converter<'p> {
     depth: usize,
     /// Whether nesting too deep was reported (it is reported once).
     too_deep: bool,
+    /// Whether the problem limit was reported (it is reported once).
+    limited: bool,
 }
 
 impl<'p> Converter<'p> {
@@ -31,6 +37,7 @@ impl<'p> Converter<'p> {
             problems,
             depth: 0,
             too_deep: false,
+            limited: false,
         }
     }
 
@@ -42,7 +49,7 @@ impl<'p> Converter<'p> {
         let out = if self.depth > crate::MAX_NESTING {
             if !self.too_deep {
                 self.too_deep = true;
-                self.problems.push(Problem::new(
+                self.report(Problem::new(
                     ProblemCode::NestingTooDeep,
                     format!(
                         "the query is nested too deeply to plan (limit: {} plan levels; a query \
@@ -59,8 +66,24 @@ impl<'p> Converter<'p> {
         out
     }
 
+    /// Reports `problem`; past [`crate::MAX_PROBLEMS`] problems, reports the limit (once)
+    /// instead.
+    pub(crate) fn report(&mut self, problem: Problem) {
+        if self.problems.len() >= crate::MAX_PROBLEMS {
+            if !self.limited {
+                self.limited = true;
+                self.problems.push(Problem::new(
+                    ProblemCode::LimitExceeded,
+                    "too many problems: no more are reported",
+                ));
+            }
+            return;
+        }
+        self.problems.push(problem);
+    }
+
     fn not_implemented(&mut self, what: &str) -> Rex {
-        self.problems.push(Problem::new(
+        self.report(Problem::new(
             ProblemCode::NotImplemented,
             format!("not implemented yet: {what}"),
         ));
@@ -149,11 +172,15 @@ impl<'p> Converter<'p> {
                 let args = rel
                     .bindings
                     .iter()
-                    .map(|b| {
-                        TupleUnionArg::Star(Rex::Var(
-                            Identifier::new(vec![], IdentPart::regular(b.clone())),
-                            VarScope::Default,
-                        ))
+                    .enumerate()
+                    .map(|(i, b)| {
+                        TupleUnionArg::Star(
+                            Rex::Var(
+                                Identifier::new(vec![], IdentPart::regular(b.clone())),
+                                VarScope::Default,
+                            ),
+                            i + 1,
+                        )
                     })
                     .collect();
                 (Rex::TupleUnion(args), "_1".to_string())
@@ -176,7 +203,7 @@ impl<'p> Converter<'p> {
         let has_star = items.iter().any(|i| star_operand(&i.node).is_some());
         let mut fields = Vec::new();
         let mut args = Vec::new();
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
             if let ast::ProjectItem::ProjectExpr(pe) = &item.node {
                 if pe.as_alias.is_some() && star_operand(&item.node).is_some() {
                     return self.not_implemented("an alias on x.*");
@@ -188,7 +215,7 @@ impl<'p> Converter<'p> {
                     StarOperand::Expr(e) => c.expr(e),
                     StarOperand::Path(root, steps) => c.path(root, steps),
                 });
-                args.push(TupleUnionArg::Star(operand));
+                args.push(TupleUnionArg::Star(operand, i + 1));
                 continue;
             }
             let ast::ProjectItem::ProjectExpr(pe) = &item.node else {
@@ -280,7 +307,7 @@ impl<'p> Converter<'p> {
         match e {
             ast::Expr::Lit(l) => self.lit(&l.node),
             ast::Expr::VarRef(v) if is_session_attribute(&v.node) => {
-                self.not_implemented("session attributes")
+                self.session_attribute(&v.node)
             }
             ast::Expr::VarRef(v) => var(&v.node),
             ast::Expr::Path(p) => self.path(&p.node.root, &p.node.steps),
@@ -313,20 +340,22 @@ impl<'p> Converter<'p> {
             }
             ast::Expr::Query(q) => self.query(&q.node, Position::Scalar),
             ast::Expr::Error => {
-                self.problems.push(Problem::new(
+                self.report(Problem::new(
                     ProblemCode::InternalError,
                     "the query holds an error node",
                 ));
                 Rex::Error
             }
-            ast::Expr::Call(_) => self.not_implemented("function calls"),
+            ast::Expr::Call(c) => self.call(&c.node),
             ast::Expr::CallAgg(_) => self.not_implemented("aggregate calls"),
-            ast::Expr::BinOp(_) | ast::Expr::UniOp(_) => self.not_implemented("operators"),
-            ast::Expr::Like(_) => self.not_implemented("LIKE"),
-            ast::Expr::Between(_) => self.not_implemented("BETWEEN"),
-            ast::Expr::In(_) => self.not_implemented("IN"),
-            ast::Expr::Overlaps(_) => self.not_implemented("OVERLAPS"),
-            ast::Expr::Case(_) => self.not_implemented("CASE"),
+            ast::Expr::BinOp(b) => self.bin_op(&b.node),
+            ast::Expr::UniOp(u) => self.uni_op(&u.node),
+            ast::Expr::Like(l) => self.like(&l.node),
+            ast::Expr::Between(b) => self.between(&b.node),
+            ast::Expr::In(i) => self.in_(&i.node),
+            ast::Expr::IsType(t) => self.is_type_node(&t.node),
+            ast::Expr::Overlaps(o) => self.overlaps(&o.node),
+            ast::Expr::Case(c) => self.case(&c.node),
             ast::Expr::GraphMatch(_) => self.not_implemented("graph matching"),
             #[allow(unreachable_patterns)]
             _ => self.not_implemented("this expression"),
@@ -362,15 +391,17 @@ impl<'p> Converter<'p> {
                 ast::PathStep::PathProject(p) => match &*p.index {
                     ast::Expr::VarRef(v) => internal::to_path(cur, [&part(&v.node.name)]),
                     other => match self.expr(other) {
+                        // A failed index's problem is reported; the step's outcome is unknown.
                         Rex::Error => return Rex::Error,
+                        failed @ Rex::Failed(_) => return failed,
                         index => Rex::PathIndex(Box::new(cur), Box::new(index)),
                     },
                 },
                 ast::PathStep::PathIndex(p) => {
                     let key = self.expr(&p.index);
-                    if matches!(key, Rex::Error) {
+                    if matches!(key, Rex::Error | Rex::Failed(_)) {
                         // The key's problem is reported; the step's outcome is unknown.
-                        return Rex::Error;
+                        return key;
                     }
                     if is_string_key(&p.index) {
                         Rex::PathKey(Box::new(cur), Box::new(key))
@@ -473,15 +504,44 @@ fn is_tuple_union(name: &ast::SymbolPrimitive) -> bool {
     part(name).matches("TUPLEUNION")
 }
 
-/// Whether a bracketed path step is a key step: a string literal. (A `CAST` to `STRING` is a
-/// key step too, once casts are handled; until then the step is an error.)
+/// Whether a bracketed path step is a key step: a string literal, or a `CAST` to `STRING`.
 fn is_string_key(e: &ast::Expr) -> bool {
     match e {
         ast::Expr::Lit(l) => matches!(
             l.node,
             ast::Lit::CharStringLit(_) | ast::Lit::NationalCharStringLit(_)
         ),
+        ast::Expr::Call(c) if is_cast_call(&c.node) => c.node.args.iter().any(|a| match &a.node {
+            ast::CallArg::Named(n) if n.name.value.eq_ignore_ascii_case("AS") => {
+                types::is_string_type(&n.value)
+            }
+            ast::CallArg::NamedType(n) if n.name.value.eq_ignore_ascii_case("AS") => {
+                matches!(n.ty, ast::Type::StringType)
+            }
+            _ => false,
+        }),
         _ => false,
+    }
+}
+
+/// Whether a call is `CAST` (a regular name, ignoring case).
+fn is_cast_call(c: &ast::Call) -> bool {
+    is_regular(&c.func_name) && c.func_name.value.eq_ignore_ascii_case("CAST")
+}
+
+/// Whether a name is regular (unquoted: matched ignoring case).
+fn is_regular(s: &ast::SymbolPrimitive) -> bool {
+    matches!(s.case, ast::CaseSensitivity::CaseInsensitive)
+}
+
+/// The value of an integer literal, or `None` for any other literal.
+fn int_lit(l: &ast::Lit) -> Option<i64> {
+    match l {
+        ast::Lit::Int8Lit(n) => Some(i64::from(*n)),
+        ast::Lit::Int16Lit(n) => Some(i64::from(*n)),
+        ast::Lit::Int32Lit(n) => Some(i64::from(*n)),
+        ast::Lit::Int64Lit(n) => Some(*n),
+        _ => None,
     }
 }
 

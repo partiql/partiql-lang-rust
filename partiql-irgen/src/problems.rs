@@ -26,9 +26,25 @@ pub enum ProblemCode {
     PathSymbolNeverSucceeds,
     /// A path index step (`x[0]`) can never produce a value.
     PathIndexNeverSucceeds,
-    /// A routine's arguments match none of its signatures (for now: `TUPLEUNION` over a
-    /// non-struct argument).
+    /// A routine's arguments match none of its overloads (or `TUPLEUNION` has a non-struct
+    /// argument). A warning, as in the reference typing results; the call is an error node.
     FunctionTypeMismatch,
+    /// A call names no scalar routine on the session's routine path, or none with an overload
+    /// of the call's number of arguments (or a name that only an operator may use: one starting
+    /// with [`partiql_catalog::typed::HIDDEN_ROUTINE_PREFIX`]).
+    FunctionNotFound,
+    /// A call names several routines it cannot choose between: two in one catalog, or a scalar
+    /// routine and an aggregation.
+    FunctionAmbiguous,
+    /// A call's argument always evaluates to `MISSING` (it is `MISSING`, or failed to plan) and
+    /// the routine returns `MISSING` for a `MISSING` argument. A warning; the call is planned.
+    AlwaysMissing,
+    /// No `CAST` from the operand's type to the target type exists. A warning; the cast is an
+    /// error node.
+    UndefinedCast,
+    /// A type written in the query has a parameter out of range (a zero length, a decimal scale
+    /// above its precision, ...).
+    InvalidType,
     /// A broken invariant: the query holds a node the planner cannot handle (e.g. a parse-error
     /// placeholder), or the session or a catalog fails a lookup (e.g. its current catalog is
     /// missing). Problems the query causes have their own codes.
@@ -51,6 +67,11 @@ impl ProblemCode {
             ProblemCode::PathSymbolNeverSucceeds => "PATH_SYMBOL_NEVER_SUCCEEDS",
             ProblemCode::PathIndexNeverSucceeds => "PATH_INDEX_NEVER_SUCCEEDS",
             ProblemCode::FunctionTypeMismatch => "FUNCTION_TYPE_MISMATCH",
+            ProblemCode::FunctionNotFound => "FUNCTION_NOT_FOUND",
+            ProblemCode::FunctionAmbiguous => "FUNCTION_AMBIGUOUS",
+            ProblemCode::AlwaysMissing => "ALWAYS_MISSING",
+            ProblemCode::UndefinedCast => "UNDEFINED_CAST",
+            ProblemCode::InvalidType => "INVALID_TYPE",
             ProblemCode::InternalError => "INTERNAL_ERROR",
             ProblemCode::NotImplemented => "NOT_IMPLEMENTED",
             ProblemCode::NestingTooDeep => "NESTING_TOO_DEEP",
@@ -65,8 +86,13 @@ impl ProblemCode {
             | ProblemCode::PathKeyNeverSucceeds
             | ProblemCode::PathSymbolNeverSucceeds
             | ProblemCode::PathIndexNeverSucceeds
-            | ProblemCode::FunctionTypeMismatch => Severity::Warning,
-            ProblemCode::InternalError
+            | ProblemCode::FunctionTypeMismatch
+            | ProblemCode::AlwaysMissing
+            | ProblemCode::UndefinedCast => Severity::Warning,
+            ProblemCode::FunctionNotFound
+            | ProblemCode::FunctionAmbiguous
+            | ProblemCode::InvalidType
+            | ProblemCode::InternalError
             | ProblemCode::NotImplemented
             | ProblemCode::NestingTooDeep
             | ProblemCode::LimitExceeded => Severity::Error,
@@ -209,12 +235,17 @@ impl ProblemListener for AbortOnError {
 mod tests {
     use super::*;
 
-    const ALL: [ProblemCode; 9] = [
+    const ALL: [ProblemCode; 14] = [
         ProblemCode::VarRefNotFound,
         ProblemCode::PathKeyNeverSucceeds,
         ProblemCode::PathSymbolNeverSucceeds,
         ProblemCode::PathIndexNeverSucceeds,
         ProblemCode::FunctionTypeMismatch,
+        ProblemCode::FunctionNotFound,
+        ProblemCode::FunctionAmbiguous,
+        ProblemCode::AlwaysMissing,
+        ProblemCode::UndefinedCast,
+        ProblemCode::InvalidType,
         ProblemCode::InternalError,
         ProblemCode::NotImplemented,
         ProblemCode::NestingTooDeep,
@@ -232,6 +263,9 @@ mod tests {
                 .chars()
                 .all(|ch| ch.is_ascii_uppercase() || ch == '_'));
             let errors = [
+                ProblemCode::FunctionNotFound,
+                ProblemCode::FunctionAmbiguous,
+                ProblemCode::InvalidType,
                 ProblemCode::InternalError,
                 ProblemCode::NotImplemented,
                 ProblemCode::NestingTooDeep,
