@@ -10,9 +10,8 @@
 //!   shared catalogs stand in for them (see [`crate::catalog`]).
 //!
 //! A typer record also carries the case's own expected root type and asserted problems
-//! (`expected`). They are not read: the full comparison of the plan and its problems covers
-//! them, and the shared typing cases of `partiql-tests` ([`crate::typing`]) carry the result
-//! types.
+//! (`expected`). The loader does not read them: the full comparison of the plan and its problems
+//! covers them, and `tests/data.rs` checks that every record agrees with its own `expected`.
 //!
 //! [`load`] checks all of it, so an edited, missing or unlisted file fails loudly.
 
@@ -265,6 +264,7 @@ pub fn parse_record(line: &str) -> Result<Record, Error> {
         .iter()
         .map(|p| as_str(p, &what).map(str::to_string))
         .collect::<Result<_, _>>()?;
+    // Only checked to be a list here: the plan builder reads the types from `raw`.
     as_arr(field(o, "types", &what)?, &what)?;
     Ok(Record {
         suite,
@@ -437,8 +437,9 @@ pub fn load() -> Result<Golden, Error> {
 }
 
 /// Loads every record under `root` after checking it against `MANIFEST.json` (except its
-/// `catalogs` list, which is provenance only): the exact set of data files, their sizes, SHA-256s and record counts, the tallies, each record's
-/// set and group against its file, and unique ids.
+/// `catalogs` list, which is provenance only): the exact set of data files, their sizes,
+/// SHA-256s and record counts, the tallies, each record's set and group against its file, and
+/// unique ids.
 pub fn load_from(root: &Path) -> Result<Golden, Error> {
     let text = fs::read_to_string(root.join("MANIFEST.json")).map_err(|e| {
         err(format!(

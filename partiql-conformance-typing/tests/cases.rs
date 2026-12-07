@@ -107,6 +107,36 @@ fn implementation_defined_defaults_are_not_compared() {
         &ts,
         &json!({"code": "TIMESTAMP", "precision": 3})
     ));
+    // TIME and TIME WITH TIME ZONE precision 0 is the SQL default: compared.
+    let time = ty("{type: time, precision: 0, unspecified: [precision]}");
+    assert!(!type_matches(
+        &time,
+        &json!({"code": "TIME", "precision": 3})
+    ));
+    let time_tz = ty("{type: time_tz, precision: 0, unspecified: [precision]}");
+    assert!(!type_matches(
+        &time_tz,
+        &json!({"code": "TIMEZ", "precision": 3})
+    ));
+    // An interval's leading precision 2 and fractional seconds precision 6 are SQL defaults:
+    // compared.
+    let day = ty("{type: interval, qualifier: day, precision: 2, unspecified: [precision]}");
+    assert!(type_matches(
+        &day,
+        &ty("{type: interval, qualifier: day, precision: 2}")
+    ));
+    assert!(!type_matches(
+        &day,
+        &ty("{type: interval, qualifier: day, precision: 3}")
+    ));
+    let second = ty(
+        "{type: interval, qualifier: second, precision: 2, fractional_precision: 6, \
+         unspecified: [fractional_precision]}",
+    );
+    assert!(!type_matches(
+        &second,
+        &ty("{type: interval, qualifier: second, precision: 2, fractional_precision: 3}")
+    ));
     // Unspecified-parameter flags of the produced type are not compared.
     assert!(type_matches(
         &bare,

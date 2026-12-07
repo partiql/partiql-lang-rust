@@ -44,8 +44,9 @@ cargo test -p partiql-conformance-typing
 PARTIQL_TYPING_CASES=caseWhens cargo test -p partiql-conformance-typing --test conformance
 ```
 
-The shared cases need the submodule: `git submodule update --init
-partiql-conformance-tests/partiql-tests`.
+The whole crate needs the partiql-tests submodule, not only the shared cases: the golden
+records are planned against its shared catalogs too. Check it out first with
+`git submodule update --init partiql-conformance-tests/partiql-tests`.
 
 ## Record format (`typed-plan/1`)
 

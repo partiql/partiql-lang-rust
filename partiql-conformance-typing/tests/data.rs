@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use partiql_catalog::typed::{Name, Session, TypedCatalog};
 use partiql_conformance_typing::golden::{self, Golden, Status, Suite};
-use partiql_conformance_typing::{catalog, ir};
+use partiql_conformance_typing::{catalog, compare, ir};
 use serde_json::Value as J;
 
 fn golden() -> Golden {
@@ -204,4 +204,70 @@ fn loader_rejects_edited_missing_or_unlisted_data() {
     let text = fs::read_to_string(&m).expect("read");
     fs::write(&m, text.replacen("typed-plan/1", "typed-plan/2", 1)).expect("write");
     fails(&s.0, "format typed-plan/2");
+}
+
+/// A metas-free copy of a canonical type, as a typer record's `expected` root type is written.
+fn without_metas(t: J) -> J {
+    match t {
+        J::Object(o) => J::Object(
+            o.into_iter()
+                .filter(|(k, _)| k != "metas")
+                .map(|(k, v)| (k, without_metas(v)))
+                .collect(),
+        ),
+        J::Array(a) => J::Array(a.into_iter().map(without_metas).collect()),
+        other => other,
+    }
+}
+
+/// Every typer record agrees with its own `expected` field: the plan's root type is the
+/// expected root type, and every asserted problem is among the record's problems (on code,
+/// severity and location). The whole-plan comparison holds a typer to the plan and problems,
+/// so this keeps a regenerated record from contradicting its case.
+#[test]
+fn typer_records_agree_with_their_expectations() {
+    let g = golden();
+    let (mut roots, mut asserted) = (0, 0);
+    for r in &g.typer {
+        let Some(e) = r.raw.get("expected").filter(|e| !e.is_null()) else {
+            continue;
+        };
+        if let Some(i) = e["root_type"].as_u64() {
+            let want = without_metas(
+                ir::canonical_record_type(r.types(), i as usize).expect("expected type"),
+            );
+            let plan = ir::build_plan(r)
+                .or_else(|_| ir::build_plan_substituting(r).map(|(p, _)| p))
+                .unwrap_or_else(|e| panic!("{}: expected root type but no plan: {e:?}", r.id));
+            let got = compare::root_type(&plan)
+                .map(|t| without_metas(ir::canonical_shape(t)))
+                .unwrap_or_else(|| panic!("{}: plan has no root type", r.id));
+            assert_eq!(want, got, "{}: root type", r.id);
+            roots += 1;
+        }
+        let listed = e["problems"]["problems"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let have = r.raw["problems"].as_array().expect("problems");
+        let k = |p: &J| {
+            (
+                p["code"].clone(),
+                p["severity"].clone(),
+                p["location"].clone(),
+            )
+        };
+        for p in listed {
+            assert!(
+                have.iter().any(|q| k(q) == k(p)),
+                "{}: asserted problem {:?} not among the record's problems",
+                r.id,
+                k(p)
+            );
+            asserted += 1;
+        }
+    }
+    assert!(roots > 250, "only {roots} expected root types checked");
+    assert!(asserted > 30, "only {asserted} asserted problems checked");
+    println!("{roots} expected root types and {asserted} asserted problems agree");
 }
