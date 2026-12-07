@@ -85,7 +85,10 @@ pub const MAX_PROBLEMS: usize = 10_000;
 
 /// How large the plan of one statement may grow, in units of plan nodes plus the size of the
 /// types they carry (a type counts each shape it is made of: fields, elements and so on), plus
-/// text: literal text, names and problem messages count one unit per 32 bytes.
+/// text: literal text, names and problem messages count one unit per 32 bytes. Work that grows
+/// faster than the query text counts too: comparing a projection's parts with the GROUP BY keys
+/// (a unit per pair of nodes), and scanning the bindings in scope or the select-item aliases for
+/// a name (a unit per candidate, more for a long name).
 ///
 /// Every node owns its type, so a reference to a row of W fields costs about W units: `SELECT *`
 /// over a table of W columns costs about W², which this allows up to some 1,400 columns. It
@@ -165,8 +168,10 @@ impl Planner {
         listener: &mut dyn ProblemListener,
     ) -> Result<PlanOutput, Aborted> {
         let mut problems = Vec::new();
-        let root = convert::Converter::new(&mut problems).statement(statement);
-        let rex = typer::Typer::new(session, &mut problems).statement(&root);
+        let mut converter = convert::Converter::new(&mut problems);
+        let root = converter.statement(statement);
+        let work = converter.work();
+        let rex = typer::Typer::new(session, &mut problems, work).statement(&root);
         let mut plan = Plan::query(rex);
         let too_deep = typer::deeper_than(&plan, MAX_NESTING);
         if too_deep {

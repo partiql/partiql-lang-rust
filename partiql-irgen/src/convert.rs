@@ -58,6 +58,11 @@ impl<'p> Converter<'p> {
         }
     }
 
+    /// The work done so far, in units of [`crate::MAX_PLAN_SIZE`].
+    pub(crate) fn work(&self) -> usize {
+        self.work
+    }
+
     /// Adds `units` to the conversion's work; past [`crate::MAX_PLAN_SIZE`] reports the limit
     /// (once) and returns `false`, and the work is not done.
     fn charge(&mut self, units: usize) -> bool {
@@ -300,9 +305,17 @@ impl<'p> Converter<'p> {
                 .and_then(|k| qualifier_of(&k.expr))
                 .or_else(|| rel.bindings.first().map(|b| vec![b.clone()]));
             // Comparing each part of the projection with each key is work the plan size bounds.
-            let parts = internal::node_count(&constructor);
+            // The struct of the keys that `SELECT *` is here has nothing to substitute.
+            let star = matches!(sel.project.node.kind, ast::ProjectionKind::ProjectStar);
+            let parts = if star {
+                0
+            } else {
+                internal::node_count(&constructor)
+            };
             let key_parts: usize = groups.iter().map(|(g, _)| internal::node_count(g)).sum();
-            constructor = if self.charge(parts.saturating_mul(key_parts)) {
+            constructor = if star {
+                constructor
+            } else if self.charge(parts.saturating_mul(key_parts)) {
                 substitute_keys(constructor, &groups)
             } else {
                 Rex::Error
@@ -418,8 +431,16 @@ impl<'p> Converter<'p> {
         for spec in &order_by.sort_specs {
             let spec = &spec.node;
             let mut expr: &ast::Expr = &spec.expr;
-            // Looking a name up among the aliases is work the plan size bounds.
-            if matches!(expr, ast::Expr::VarRef(_)) && !self.charge(aliases.len()) {
+            let mut aliased = false;
+            // Looking a name up among the aliases (each comparison up to the name's length) is
+            // work the plan size bounds.
+            let lookup = match expr {
+                ast::Expr::VarRef(v) => aliases
+                    .len()
+                    .saturating_mul(1 + crate::typer::shapes::text_units(v.node.name.value.len())),
+                _ => 0,
+            };
+            if !self.charge(lookup) {
                 keys.push(SortKey {
                     rex: Rex::Error,
                     order: partiql_ir::Order::Asc,
@@ -436,7 +457,10 @@ impl<'p> Converter<'p> {
                     .collect();
                 match found.as_slice() {
                     [] => {}
-                    [one] => expr = one,
+                    [one] => {
+                        expr = one;
+                        aliased = true;
+                    }
                     many => {
                         let message = format!(
                             "ORDER BY {} is the alias of {} select items",
@@ -459,11 +483,22 @@ impl<'p> Converter<'p> {
                 }
                 _ => (partiql_ir::Order::Asc, partiql_ir::Nulls::Last),
             };
-            keys.push(SortKey {
-                rex: self.expr(expr),
-                order,
-                nulls,
-            });
+            // An alias's item is converted again for each key that names it: each copy counts
+            // toward the plan size, and none is made past it.
+            let rex = if !aliased {
+                self.expr(expr)
+            } else if self.work > crate::MAX_PLAN_SIZE {
+                Rex::Error
+            } else {
+                let rex = self.expr(expr);
+                let copied = internal::node_count(&rex);
+                if self.charge(copied) {
+                    rex
+                } else {
+                    Rex::Error
+                }
+            };
+            keys.push(SortKey { rex, order, nulls });
         }
         keys
     }

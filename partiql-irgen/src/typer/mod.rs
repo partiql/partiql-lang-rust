@@ -83,7 +83,9 @@ pub(crate) struct Typer<'s> {
 }
 
 impl<'s> Typer<'s> {
-    pub(crate) fn new(session: &'s Session, problems: &'s mut Vec<Problem>) -> Self {
+    /// A typer whose plan size starts at `size` (the conversion's work: one budget for the
+    /// statement).
+    pub(crate) fn new(session: &'s Session, problems: &'s mut Vec<Problem>, size: usize) -> Self {
         // A limit reported while converting is not reported again.
         let limited = problems
             .iter()
@@ -92,7 +94,7 @@ impl<'s> Typer<'s> {
             session,
             problems,
             limited,
-            size: 0,
+            size,
         }
     }
 
@@ -725,8 +727,12 @@ impl<'s> Typer<'s> {
     fn resolve_name(&mut self, id: &Identifier, scopes: &Scopes) -> Option<Rex> {
         let mut parts = id.parts();
         let head = parts.next()?;
-        // A lookup scans the bindings in scope (an aggregation may bind many).
-        if !self.charge(scopes.binding_count()) {
+        // A lookup scans the bindings in scope (an aggregation may bind many), each comparison
+        // up to the name's length.
+        let lookup = scopes
+            .binding_count()
+            .saturating_mul(1 + shapes::text_units(id.parts().map(|p| p.text().len()).sum()));
+        if !self.charge(lookup) {
             return None;
         }
         if let Some((depth, offset)) = scopes.match_root(head) {

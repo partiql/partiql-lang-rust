@@ -1286,3 +1286,58 @@ fn looking_many_names_up_among_many_group_keys_is_bounded() {
         "{problems:?}"
     );
 }
+
+#[test]
+fn select_star_with_group_by_keeps_its_field_names() {
+    // A key equal to a field name's literal does not replace the name.
+    assert_eq!(
+        ty("SELECT * FROM t GROUP BY t.a, 'a'"),
+        bag(row(&[("a", int()), ("_2", string())]))
+    );
+}
+
+#[test]
+fn looking_long_names_up_is_bounded_by_their_length() {
+    let name = |i: usize| format!("{}{i}", "p".repeat(1000));
+    let sql = format!(
+        "SELECT {} FROM t ORDER BY {}",
+        items(1400, |i| format!("t.a AS {}", name(i))),
+        items(1400, name)
+    );
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+    let sql = format!(
+        "SELECT VALUE 1 FROM t GROUP BY {} ORDER BY {}",
+        items(1400, |i| format!("t.a AS {}", name(i))),
+        items(1400, name)
+    );
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn ordering_by_an_alias_many_times_is_bounded() {
+    let sql = format!(
+        "SELECT [{}] AS c FROM t ORDER BY {}",
+        items(20000, |_| "1".to_string()),
+        items(8000, |_| "c".to_string())
+    );
+    let started = std::time::Instant::now();
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+    // Each copy of the item counts toward the limit before the next is made.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
