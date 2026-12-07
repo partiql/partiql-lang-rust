@@ -6,14 +6,16 @@
 //! with [`partiql_types::PartiqlShape`].
 //!
 //! EXPERIMENTAL: the planner types a part of the language and may change until the
-//! typed-plan RFC settles. Handled: FROM over one source (a table, a variable or any
-//! expression), WHERE, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, variables, paths
+//! typed-plan RFC settles. Handled: FROM over sources (a table, a variable or any expression)
+//! and their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
+//! GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT, OFFSET, `SELECT DISTINCT`,
+//! `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, scalar subqueries, variables, paths
 //! (symbol, key and index steps), literals, struct, array and bag constructors, `TUPLEUNION`,
 //! nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`, `LIKE`,
 //! `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
 //! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
-//! `CURRENT_DATE`. Everything else (joins, aggregation, subqueries, set operations, ordering,
-//! EXCLUDE, PIVOT/UNPIVOT, WITH, typed literals, ...) is reported as
+//! `CURRENT_DATE`. Everything else (set operations, EXCLUDE, PIVOT/UNPIVOT, `FROM ... AT`,
+//! WITH, LET, GROUP AS, window functions, typed literals, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! The types follow these rules: no unions and no nullability (several possible types are

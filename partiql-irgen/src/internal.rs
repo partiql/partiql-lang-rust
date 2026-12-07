@@ -25,7 +25,7 @@ pub(crate) enum CollKind {
 }
 
 /// An argument of `TUPLEUNION`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TupleUnionArg {
     /// An argument as written.
     Expr(Rex),
@@ -36,7 +36,7 @@ pub(crate) enum TupleUnionArg {
 }
 
 /// An untyped scalar expression.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Rex {
     /// A literal and its type.
     Lit(Value, LitType),
@@ -57,6 +57,11 @@ pub(crate) enum Rex {
     TupleUnion(Vec<TupleUnionArg>),
     /// `SELECT VALUE` over `rel`; the constructor is the single binding of `rel`.
     Select(Box<Rel>),
+    /// A SELECT list or `SELECT *` (a `SELECT VALUE` of a struct over `rel`) used as an
+    /// expression, coerced to the value of its single column. (The reference typing results
+    /// coerce one compared with an array constructor `[..]` to a row value instead; the AST
+    /// does not tell `[a, b]` from the row value `(a, b)`, which is coerced to a scalar.)
+    Subquery(Box<Rel>),
     /// A call of the scalar routine `name`, resolved by the typer.
     Call(Callee, Vec<Rex>),
     /// `CAST(operand AS target)`.
@@ -79,7 +84,7 @@ pub(crate) enum Rex {
 }
 
 /// The routine a call names.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Callee {
     /// A routine written by name in the query, looked up along the session's routine path.
     Named(Identifier),
@@ -122,19 +127,59 @@ pub(crate) enum LitType {
 }
 
 /// An untyped relational operator and the names of the bindings it produces.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Rel {
     pub op: RelOp,
     pub bindings: Vec<String>,
+    /// The qualifier of every binding (an aggregation's: `t` in `GROUP BY t.a`), by which a
+    /// qualified name `t.a` names the binding `a`.
+    pub qualifier: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RelOp {
     Scan(Rex),
     Filter(Box<Rel>, Rex),
     Project(Box<Rel>, Vec<Rex>),
+    /// `left JOIN right ON condition` (a comma or `CROSS JOIN` is an inner join on `TRUE`).
+    Join(Box<Rel>, Box<Rel>, Rex, JoinKind),
+    /// The aggregations of a query block (bound as `$agg_0`, `$agg_1`, ...), then its `GROUP BY`
+    /// keys.
+    Aggregate(Box<Rel>, Vec<AggCall>, Vec<Rex>),
+    /// `ORDER BY`.
+    Sort(Box<Rel>, Vec<SortKey>),
+    Limit(Box<Rel>, Rex),
+    Offset(Box<Rel>, Rex),
+    /// `SELECT DISTINCT`.
+    Distinct(Box<Rel>),
     /// A relation that could not be converted; its problem is already reported.
     Error,
+}
+
+/// The kind of a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+/// An aggregation call: the aggregation's name as written, whether it is `DISTINCT`, and its
+/// arguments (`COUNT(*)` has none).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AggCall {
+    pub name: IdentPart,
+    pub distinct: bool,
+    pub args: Vec<Rex>,
+}
+
+/// A sort key of `ORDER BY`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SortKey {
+    pub rex: Rex,
+    pub order: partiql_ir::Order,
+    pub nulls: partiql_ir::Nulls,
 }
 
 /// A string literal.
@@ -152,4 +197,193 @@ pub(crate) fn to_path<'a>(root: Rex, parts: impl IntoIterator<Item = &'a IdentPa
             Rex::PathKey(Box::new(cur), Box::new(string(part.text())))
         }
     })
+}
+
+/// Whether `a` and `b` are the same expression as written: structurally equal, with each name
+/// written the same (regular or delimited) in both.
+pub(crate) fn same(a: &Rex, b: &Rex) -> bool {
+    a == b && regular_flags(a) == regular_flags(b)
+}
+
+/// Whether each name in `rex` is regular, in order (equality of names ignores it).
+fn regular_flags(rex: &Rex) -> Vec<bool> {
+    let mut out = Vec::new();
+    visit_names(rex, &mut |p| out.push(p.is_regular()));
+    out
+}
+
+fn visit_names(rex: &Rex, f: &mut dyn FnMut(&IdentPart)) {
+    match rex {
+        Rex::Var(id, _) | Rex::Call(Callee::Named(id), _) => id.parts().for_each(&mut *f),
+        _ => {}
+    }
+    for_each_child(rex, &mut |c| match c {
+        Child::Rex(r) => visit_names(r, f),
+        Child::Rel(r) => visit_rel_names(r, f),
+    });
+}
+
+fn visit_rel_names(rel: &Rel, f: &mut dyn FnMut(&IdentPart)) {
+    if let RelOp::Aggregate(_, calls, _) = &rel.op {
+        calls.iter().for_each(|c| f(&c.name));
+    }
+    for_each_rel_child(rel, &mut |c| match c {
+        Child::Rex(r) => visit_names(r, f),
+        Child::Rel(r) => visit_rel_names(r, f),
+    });
+}
+
+/// A child of an expression or relation.
+enum Child<'a> {
+    Rex(&'a Rex),
+    Rel(&'a Rel),
+}
+
+/// Calls `f` on each child of `rex`, in order.
+fn for_each_child<'a>(rex: &'a Rex, f: &mut dyn FnMut(Child<'a>)) {
+    let mut x = |r: &'a Rex| f(Child::Rex(r));
+    match rex {
+        Rex::Lit(..) | Rex::Var(..) | Rex::Local { .. } | Rex::Table(..) | Rex::Error => {}
+        Rex::PathKey(a, b) | Rex::PathIndex(a, b) | Rex::NullIf(a, b) => {
+            x(a);
+            x(b);
+        }
+        Rex::PathSymbol(a, _) | Rex::Cast(a, _) | Rex::Failed(a) => x(a),
+        Rex::Collection(_, v) | Rex::Call(_, v) | Rex::Coalesce(v) => v.iter().for_each(x),
+        Rex::Struct(fields) => fields.iter().for_each(|(k, v)| {
+            x(k);
+            x(v);
+        }),
+        Rex::TupleUnion(args) => args.iter().for_each(|a| match a {
+            TupleUnionArg::Expr(e) | TupleUnionArg::Star(e, _) => x(e),
+        }),
+        Rex::Select(rel) | Rex::Subquery(rel) => f(Child::Rel(rel)),
+        Rex::Case(operand, branches, default) => {
+            if let Some(o) = operand {
+                x(o);
+            }
+            branches.iter().for_each(|(w, t)| {
+                x(w);
+                x(t);
+            });
+            x(default);
+        }
+    }
+}
+
+/// Calls `f` on each child of `rel`, in order.
+fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
+    match &rel.op {
+        RelOp::Scan(r) => f(Child::Rex(r)),
+        RelOp::Filter(i, r) | RelOp::Limit(i, r) | RelOp::Offset(i, r) => {
+            f(Child::Rel(i));
+            f(Child::Rex(r));
+        }
+        RelOp::Project(i, v) => {
+            f(Child::Rel(i));
+            v.iter().for_each(|r| f(Child::Rex(r)));
+        }
+        RelOp::Join(l, r, c, _) => {
+            f(Child::Rel(l));
+            f(Child::Rel(r));
+            f(Child::Rex(c));
+        }
+        RelOp::Aggregate(i, calls, groups) => {
+            f(Child::Rel(i));
+            calls
+                .iter()
+                .flat_map(|c| &c.args)
+                .for_each(|r| f(Child::Rex(r)));
+            groups.iter().for_each(|r| f(Child::Rex(r)));
+        }
+        RelOp::Sort(i, keys) => {
+            f(Child::Rel(i));
+            keys.iter().for_each(|k| f(Child::Rex(&k.rex)));
+        }
+        RelOp::Distinct(i) => f(Child::Rel(i)),
+        RelOp::Error => {}
+    }
+}
+
+/// `rex` rebuilt children first (into nested queries too), each node then passed to `f`.
+pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn FnMut(Rex) -> Rex) -> Rex {
+    let b = |r: Box<Rex>, f: &mut dyn FnMut(Rex) -> Rex| Box::new(rewrite_bottom_up(*r, f));
+    let rebuilt = match rex {
+        leaf @ (Rex::Lit(..) | Rex::Var(..) | Rex::Local { .. } | Rex::Table(..) | Rex::Error) => {
+            leaf
+        }
+        Rex::PathKey(a, k) => Rex::PathKey(b(a, f), b(k, f)),
+        Rex::PathIndex(a, i) => Rex::PathIndex(b(a, f), b(i, f)),
+        Rex::NullIf(a, n) => Rex::NullIf(b(a, f), b(n, f)),
+        Rex::PathSymbol(a, s) => Rex::PathSymbol(b(a, f), s),
+        Rex::Cast(a, t) => Rex::Cast(b(a, f), t),
+        Rex::Failed(a) => Rex::Failed(b(a, f)),
+        Rex::Collection(k, v) => Rex::Collection(k, all(v, f)),
+        Rex::Call(c, v) => Rex::Call(c, all(v, f)),
+        Rex::Coalesce(v) => Rex::Coalesce(all(v, f)),
+        Rex::Struct(fields) => Rex::Struct(
+            fields
+                .into_iter()
+                .map(|(k, v)| (rewrite_bottom_up(k, f), rewrite_bottom_up(v, f)))
+                .collect(),
+        ),
+        Rex::TupleUnion(args) => Rex::TupleUnion(
+            args.into_iter()
+                .map(|a| match a {
+                    TupleUnionArg::Expr(e) => TupleUnionArg::Expr(rewrite_bottom_up(e, f)),
+                    TupleUnionArg::Star(e, n) => TupleUnionArg::Star(rewrite_bottom_up(e, f), n),
+                })
+                .collect(),
+        ),
+        Rex::Select(rel) => Rex::Select(Box::new(rewrite_rel(*rel, f))),
+        Rex::Subquery(rel) => Rex::Subquery(Box::new(rewrite_rel(*rel, f))),
+        Rex::Case(operand, branches, default) => Rex::Case(
+            operand.map(|o| Rc::new(rewrite_bottom_up(Rc::unwrap_or_clone(o), f))),
+            branches
+                .into_iter()
+                .map(|(w, t)| (rewrite_bottom_up(w, f), rewrite_bottom_up(t, f)))
+                .collect(),
+            b(default, f),
+        ),
+    };
+    f(rebuilt)
+}
+
+fn all(v: Vec<Rex>, f: &mut dyn FnMut(Rex) -> Rex) -> Vec<Rex> {
+    v.into_iter().map(|r| rewrite_bottom_up(r, f)).collect()
+}
+
+fn rewrite_rel(rel: Rel, f: &mut dyn FnMut(Rex) -> Rex) -> Rel {
+    let r = |x: Box<Rel>, f: &mut dyn FnMut(Rex) -> Rex| Box::new(rewrite_rel(*x, f));
+    let op = match rel.op {
+        RelOp::Scan(x) => RelOp::Scan(rewrite_bottom_up(x, f)),
+        RelOp::Filter(i, x) => RelOp::Filter(r(i, f), rewrite_bottom_up(x, f)),
+        RelOp::Limit(i, x) => RelOp::Limit(r(i, f), rewrite_bottom_up(x, f)),
+        RelOp::Offset(i, x) => RelOp::Offset(r(i, f), rewrite_bottom_up(x, f)),
+        RelOp::Project(i, v) => RelOp::Project(r(i, f), all(v, f)),
+        RelOp::Join(l, rr, c, k) => RelOp::Join(r(l, f), r(rr, f), rewrite_bottom_up(c, f), k),
+        RelOp::Aggregate(i, calls, groups) => RelOp::Aggregate(
+            r(i, f),
+            calls
+                .into_iter()
+                .map(|c| AggCall {
+                    args: all(c.args, f),
+                    ..c
+                })
+                .collect(),
+            all(groups, f),
+        ),
+        RelOp::Sort(i, keys) => RelOp::Sort(
+            r(i, f),
+            keys.into_iter()
+                .map(|k| SortKey {
+                    rex: rewrite_bottom_up(k.rex, f),
+                    ..k
+                })
+                .collect(),
+        ),
+        RelOp::Distinct(i) => RelOp::Distinct(r(i, f)),
+        RelOp::Error => RelOp::Error,
+    };
+    Rel { op, ..rel }
 }

@@ -437,11 +437,11 @@ fn where_keeps_the_input_schema() {
 #[test]
 fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
     for sql in [
-        "SELECT a FROM t ORDER BY a",
-        "SELECT a FROM t, t AS u",
-        "SELECT DISTINCT a FROM t",
-        "SELECT a FROM t GROUP BY a",
-        "SELECT VALUE (SELECT a FROM t) FROM t",
+        "SELECT a FROM t UNION SELECT a FROM t",
+        "SELECT * EXCLUDE t.a FROM t",
+        "PIVOT x.a AT x.b FROM t AS x",
+        "SELECT a FROM t GROUP BY a GROUP AS g",
+        "SELECT x FROM t AS x AT i",
         "DATE '2020-01-01'",
     ] {
         let (_, problems) = plan(sql);
@@ -1026,5 +1026,197 @@ fn path_steps_on_absent_values_never_succeed() {
             ProblemCode::PathKeyNeverSucceeds,
             ProblemCode::PathSymbolNeverSucceeds
         ]
+    );
+}
+
+/// The lines of a plan dump that start (after their indentation) with `prefix`.
+fn dump_lines<'a>(dump: &'a str, prefix: &str) -> Vec<&'a str> {
+    dump.lines()
+        .map(str::trim_start)
+        .filter(|l| l.starts_with(prefix))
+        .collect()
+}
+
+#[test]
+fn unnamed_from_sources_are_numbered_per_query_block() {
+    // Each source without an alias is numbered by the sources before it in its query block,
+    // across the sides of a join; a named one still counts. A nested block counts its own.
+    let (p, problems) =
+        plan("SELECT VALUE (SELECT VALUE 1 FROM <<1>>) FROM <<{'a': 1}>>, t, <<{'b': 2}>>");
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    let scans = dump_lines(&dump, "left: RelScan")
+        .into_iter()
+        .chain(dump_lines(&dump, "right: RelScan"))
+        .chain(dump_lines(&dump, "input: RelScan"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(scans.contains("Rel[_0: Row{a: Int32}]"), "{dump}");
+    assert!(scans.contains("Rel[t: Row{a: Int32, b: String}]"), "{dump}");
+    assert!(scans.contains("Rel[_2: Row{b: Int32}]"), "{dump}");
+    assert!(scans.contains("Rel[_0: Int32]"), "{dump}");
+}
+
+#[test]
+fn joins_without_outer_references_type_their_condition_over_both_sides() {
+    let (p, problems) = plan("SELECT x.a FROM t AS x LEFT JOIN t AS y ON x.a = y.a");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, join) = projection(&p);
+    let RelOp::Join { join_type, .. } = join.op() else {
+        panic!("not a join: {}", p.dump());
+    };
+    assert_eq!(*join_type, partiql_ir::JoinType::Left);
+    let names: Vec<&str> = join.ty().fields().iter().map(|f| f.name()).collect();
+    assert_eq!(names, ["x", "y"]);
+    // An outer join does not widen the types of its sides.
+    assert_eq!(
+        join.ty().fields()[1].ty(),
+        &row(&[("a", int()), ("b", string())])
+    );
+}
+
+#[test]
+fn a_right_side_over_the_left_is_a_correlate_with_a_filter() {
+    let (p, problems) = plan("SELECT x.a, y FROM t AS x, x.b AS y");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, rel) = projection(&p);
+    let RelOp::Correlate {
+        right, join_type, ..
+    } = rel.op()
+    else {
+        panic!("not a correlate: {}", p.dump());
+    };
+    assert_eq!(*join_type, partiql_ir::JoinType::Inner);
+    let RelOp::Filter { input, .. } = right.op() else {
+        panic!("not a filter: {}", p.dump());
+    };
+    // The right side sees the left side one scope out.
+    let RelOp::Scan { rex, .. } = input.op() else {
+        panic!("not a scan: {}", p.dump());
+    };
+    let RexOp::PathKey { operand, .. } = rex.op() else {
+        panic!("not a path: {}", p.dump());
+    };
+    assert!(
+        matches!(
+            operand.op(),
+            RexOp::Var {
+                scope: 1,
+                offset: 0,
+                ..
+            }
+        ),
+        "{}",
+        p.dump()
+    );
+}
+
+#[test]
+fn aggregations_bind_their_calls_then_their_keys() {
+    let (p, problems) = plan("SELECT x.a AS k, COUNT(*) AS n, SUM(x.a) FROM t AS x GROUP BY x.a");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (constructor, agg) = projection(&p);
+    let RelOp::Aggregate {
+        measures, groups, ..
+    } = agg.op()
+    else {
+        panic!("not an aggregate: {}", p.dump());
+    };
+    let names: Vec<&str> = agg.ty().fields().iter().map(|f| f.name()).collect();
+    assert_eq!(names, ["$agg_0", "$agg_1", "a"]);
+    assert_eq!(groups.len(), 1);
+    // COUNT(*) counts the literal 1.
+    assert_eq!(measures[0].agg().name().name(), "count");
+    assert!(matches!(measures[0].args()[0].op(), RexOp::Lit { .. }));
+    assert_eq!(measures[1].agg().name().name(), "sum");
+    assert_eq!(
+        constructor.ty(),
+        &row(&[
+            ("k", int()),
+            ("n", PartiqlShape::of(Static::Int64)),
+            ("_1", PartiqlShape::of(Static::Int64))
+        ])
+    );
+}
+
+#[test]
+fn an_aggregation_call_outside_the_aggregated_clauses_is_no_scalar_function() {
+    // WHERE is not among the clauses whose aggregation calls the query block computes.
+    let (_, problems) = plan_unchecked("SELECT a FROM t WHERE COUNT(a) > 1");
+    assert!(
+        problems.contains(&ProblemCode::FunctionNotFound),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn order_by_sorts_and_the_result_is_an_array() {
+    let (p, problems) = plan("SELECT a AS k FROM t ORDER BY k DESC LIMIT 2 OFFSET 1");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(root(&p).ty(), &array(row(&[("k", int())])));
+    let (_, limit) = projection(&p);
+    let RelOp::Limit { input, .. } = limit.op() else {
+        panic!("not a limit: {}", p.dump());
+    };
+    let RelOp::Offset { input, .. } = input.op() else {
+        panic!("not an offset: {}", p.dump());
+    };
+    let RelOp::Sort { collations, .. } = input.op() else {
+        panic!("not a sort: {}", p.dump());
+    };
+    // The alias names the item's expression; DESC puts nulls first by default.
+    assert!(matches!(collations[0].column().op(), RexOp::PathKey { .. }));
+    assert_eq!(collations[0].order(), partiql_ir::Order::Desc);
+    assert_eq!(collations[0].nulls(), partiql_ir::Nulls::First);
+}
+
+#[test]
+fn an_offset_that_is_not_a_number_is_planned_as_a_limit() {
+    let (p, problems) = plan_unchecked("SELECT a FROM t OFFSET 'x'");
+    assert!(!problems.is_empty());
+    let (_, limit) = projection(&p);
+    let RelOp::Limit { limit, .. } = limit.op() else {
+        panic!("not a limit: {}", p.dump());
+    };
+    assert!(matches!(limit.op(), RexOp::Error { .. }), "{}", p.dump());
+}
+
+#[test]
+fn distinct_is_over_the_projection() {
+    let (p, problems) = plan("SELECT DISTINCT a FROM t");
+    assert!(problems.is_empty(), "{problems:?}");
+    let RexOp::Select { input, .. } = root(&p).op() else {
+        panic!("not a select: {}", p.dump());
+    };
+    let RelOp::Distinct { input, .. } = input.op() else {
+        panic!("not a distinct: {}", p.dump());
+    };
+    assert!(matches!(input.op(), RelOp::Project { .. }));
+}
+
+#[test]
+fn a_select_list_in_an_expression_is_a_scalar_subquery() {
+    assert_eq!(ty("SELECT VALUE (SELECT a FROM t) FROM t"), bag(int()));
+    // Compared with a row value, it is still a scalar subquery.
+    let (p, _) = plan_unchecked("(1, 'x') = (SELECT a, b FROM t)");
+    assert!(p.dump().contains("RexSubquery"), "{}", p.dump());
+    assert!(p.dump().contains("scalar: true"), "{}", p.dump());
+}
+
+#[test]
+fn after_an_aggregation_a_name_qualified_like_its_keys_is_a_key() {
+    // HAVING is not rewritten by the keys: `x.a` names the key `a`, qualified by `x`.
+    let (p, problems) = plan("SELECT COUNT(*) AS n FROM t AS x GROUP BY x.a HAVING x.a > 1");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, filter) = projection(&p);
+    let RelOp::Filter { input, .. } = filter.op() else {
+        panic!("not a filter: {}", p.dump());
+    };
+    assert!(matches!(input.op(), RelOp::Aggregate { .. }));
+    let dump = p.dump();
+    let having = dump.split("predicate:").nth(1).expect("a predicate");
+    assert!(
+        having.contains("RexVar :: Int32 {scope: 0, offset: 1}"),
+        "{dump}"
     );
 }

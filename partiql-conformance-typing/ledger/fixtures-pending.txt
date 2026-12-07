@@ -1,195 +1,123 @@
 # Fixture inputs the typed planner does not pass yet, with the reason (see src/ledger.rs).
 basics/expr-30: the parser does not keep the parentheses of IN (x), which make x a list
-basics/select-04: slice C, query features: RelJoin
-basics/subquery-00: slice C, query features: RexSubquery
-basics/subquery-01: slice C, query features: RexSubquery
-basics/subquery-03: slice C, query features: RelAggregate, RelAggregate.Measure, RexSubquery
-schema_inferencer/aggs-00: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-01: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-02: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-03: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-04: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-05: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-06: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-07: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-08: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-09: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-10: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-11: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-12: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/aggs-13: slice C, query features: RelAggregate, RelAggregate.Measure
-schema_inferencer/exclude-01: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-02: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-03: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-04: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-05: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-06: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-07: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, Exclusion.StructWildcard, RelExclude
-schema_inferencer/exclude-08: slice C, query features: Collation, Exclusion, Exclusion.StructSymbol, RelExclude, RelSort
-schema_inferencer/exclude-09: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude, RelJoin
-schema_inferencer/exclude-10: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-11: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-12: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-13: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-14: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-15: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, Exclusion.StructWildcard, RelExclude
-schema_inferencer/exclude-16: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, Exclusion.StructWildcard, RelExclude
-schema_inferencer/exclude-17: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-18: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-19: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-20: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-21: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-22: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-23: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-24: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-25: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-26: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-27: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-28: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-29: slice C, query features: Exclusion, Exclusion.CollWildcard, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-30: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-31: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-32: slice C, query features: Exclusion, Exclusion.StructSymbol, Exclusion.StructWildcard, RelExclude
-schema_inferencer/exclude-33: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-34: slice C, query features: RelExclude
-schema_inferencer/exclude-35: slice C, query features: Exclusion, Exclusion.CollIndex, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-36: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-37: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-38: slice C, query features: Exclusion, Exclusion.StructKey, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-39: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/exclude-40: slice C, query features: Exclusion, Exclusion.StructSymbol, RelExclude
-schema_inferencer/join-01: slice C, query features: RelJoin
-schema_inferencer/join-02: slice C, query features: RelJoin
-schema_inferencer/join-03: slice C, query features: RelJoin
-schema_inferencer/join-04: slice C, query features: RelJoin
-schema_inferencer/join-05: slice C, query features: RelJoin
-schema_inferencer/join-06: slice C, query features: RelJoin
-schema_inferencer/order_by-01: slice C, query features: Collation, RelSort
-schema_inferencer/order_by-02: slice C, query features: Collation, RelSort
-schema_inferencer/order_by-03: slice C, query features: Collation, RelSort
-schema_inferencer/pivot-00: slice C, query features: RexPivot
-schema_inferencer/sanity-05: slice C, query features: RelJoin
-schema_inferencer/sanity-07: slice C, query features: RelIterate
-subquery/subquery-01: slice C, query features: RelAggregate, RelAggregate.Measure, RexSubquery
-subquery/subquery-02: slice C, query features: RelJoin
-subquery/subquery-03: slice C, query features: RelAggregate, RelAggregate.Measure, RexSubquery
-tpc_ds/query02: slice C, set operations: the reference reports their problems
-tpc_ds/query03: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query04: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelUnion, RelWith, WithListElement
-tpc_ds/query05: slice C, set operations: the reference reports their problems
-tpc_ds/query06: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelDistinct, RelJoin, RelLimit, RelSort, RexSubquery
-tpc_ds/query07: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query08: slice C, set operations: the reference reports their problems
-tpc_ds/query09: slice C, query features: RelAggregate, RelAggregate.Measure, RexSubquery
-tpc_ds/query10: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query11: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelUnion, RelWith, WithListElement
+basics/subquery-01: the problem code DEGREE_VIOLATION_SCALAR_SUBQUERY does not exist yet
+schema_inferencer/exclude-01: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-02: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-03: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-04: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-05: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-06: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-07: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-08: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-09: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-10: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-11: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-12: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-13: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-14: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-15: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-16: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-17: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-18: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-19: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-20: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-21: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-22: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-23: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-24: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-25: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-26: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-27: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-28: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-29: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-30: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-31: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-32: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-33: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-34: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-35: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-36: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-37: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-38: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-39: slice C (PR 9b): EXCLUDE
+schema_inferencer/exclude-40: slice C (PR 9b): EXCLUDE
+schema_inferencer/pivot-00: slice C (PR 9b): PIVOT
+schema_inferencer/sanity-07: slice C (PR 9b): FROM ... AT
+tpc_ds/query02: slice C (PR 9b): WITH
+tpc_ds/query04: slice C (PR 9b): WITH
+tpc_ds/query05: slice C (PR 9b): WITH
+tpc_ds/query08: slice C (PR 9b): set operations
+tpc_ds/query11: slice C (PR 9b): WITH
 tpc_ds/query12: the reference does not parse the text
-tpc_ds/query13: slice C, query features: RelAggregate, RelAggregate.Measure, RelJoin
 tpc_ds/query14: the reference does not parse the text
-tpc_ds/query15: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
 tpc_ds/query16: the reference does not parse the text
-tpc_ds/query17: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query18: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query19: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
+tpc_ds/query18: the parser reads CAST(..) in an aggregation's argument as the variable cast
 tpc_ds/query20: the reference does not parse the text
-tpc_ds/query21: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query22: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
+tpc_ds/query21: typed literals are not planned yet
 tpc_ds/query23: the reference does not parse the text
 tpc_ds/query24: the reference does not parse the text
-tpc_ds/query25: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query26: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query27: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query28: slice C, query features: RelAggregate, RelAggregate.Measure, RelJoin, RelLimit
-tpc_ds/query29: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query30: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelWith, RexSubquery, WithListElement
-tpc_ds/query31: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelSort, RelWith, WithListElement
+tpc_ds/query30: slice C (PR 9b): WITH
+tpc_ds/query31: slice C (PR 9b): WITH
 tpc_ds/query32: the reference does not parse the text
-tpc_ds/query33: slice C, set operations: the reference reports their problems
-tpc_ds/query34: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelSort
-tpc_ds/query35: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query36: the reference does not parse the text
-tpc_ds/query37: slice C, query features: Collation, RelAggregate, RelJoin, RelLimit, RelSort
-tpc_ds/query38: slice C, query features: RelAggregate, RelAggregate.Measure, RelDistinct, RelIntersect, RelJoin, RelLimit
+tpc_ds/query33: slice C (PR 9b): WITH
+tpc_ds/query36: slice C (PR 9b): window functions
+tpc_ds/query37: typed literals are not planned yet
+tpc_ds/query38: slice C (PR 9b): set operations
 tpc_ds/query39: the reference does not parse the text
-tpc_ds/query40: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query41: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelDistinct, RelLimit, RelSort, RexSubquery
-tpc_ds/query42: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query43: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query44: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelWindow, RexSubquery, WindowFunctionNode
-tpc_ds/query45: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query46: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
+tpc_ds/query40: typed literals are not planned yet
+tpc_ds/query44: slice C (PR 9b): window functions
 tpc_ds/query47: the reference does not parse the text
-tpc_ds/query48: slice C, query features: RelAggregate, RelAggregate.Measure, RelJoin
 tpc_ds/query49: the reference does not parse the text
 tpc_ds/query50: the reference does not parse the text
 tpc_ds/query51: the reference does not parse the text
-tpc_ds/query52: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
 tpc_ds/query53: the reference does not parse the text
-tpc_ds/query54: slice C, set operations: the reference reports their problems
-tpc_ds/query55: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query56: slice C, set operations: the reference reports their problems
+tpc_ds/query54: slice C (PR 9b): WITH
+tpc_ds/query56: slice C (PR 9b): WITH
 tpc_ds/query57: the reference does not parse the text
-tpc_ds/query58: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelWith, RexSubquery, WithListElement
-tpc_ds/query59: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelWith, WithListElement
-tpc_ds/query60: slice C, set operations: the reference reports their problems
-tpc_ds/query61: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
+tpc_ds/query58: slice C (PR 9b): WITH
+tpc_ds/query59: slice C (PR 9b): WITH
+tpc_ds/query60: slice C (PR 9b): WITH
 tpc_ds/query62: the reference does not parse the text
 tpc_ds/query63: the reference does not parse the text
-tpc_ds/query64: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelSort, RelWith, WithListElement
-tpc_ds/query65: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query66: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelUnion
+tpc_ds/query64: slice C (PR 9b): WITH
+tpc_ds/query66: slice C (PR 9b): set operations
 tpc_ds/query67: the reference does not parse the text
-tpc_ds/query68: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query69: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query70: the reference does not parse the text
-tpc_ds/query71: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelSort, RelUnion
-tpc_ds/query72: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query73: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelSort
-tpc_ds/query74: slice C, set operations: the reference reports their problems
-tpc_ds/query75: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelUnion, RelWith, WithListElement
-tpc_ds/query76: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelUnion
-tpc_ds/query77: slice C, set operations: the reference reports their problems
-tpc_ds/query78: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelWith, WithListElement
-tpc_ds/query79: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query80: slice C, set operations: the reference reports their problems
-tpc_ds/query81: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelWith, RexSubquery, WithListElement
-tpc_ds/query82: slice C, query features: Collation, RelAggregate, RelJoin, RelLimit, RelSort
-tpc_ds/query83: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelWith, WithListElement
-tpc_ds/query84: slice C, query features: Collation, RelJoin, RelLimit, RelSort
-tpc_ds/query85: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query86: the reference does not parse the text
-tpc_ds/query87: slice C, query features: RelAggregate, RelAggregate.Measure, RelDistinct, RelExcept, RelJoin
-tpc_ds/query88: slice C, query features: RelAggregate, RelAggregate.Measure, RelJoin
+tpc_ds/query70: slice C (PR 9b): window functions
+tpc_ds/query71: slice C (PR 9b): set operations
+tpc_ds/query72: typed literals are not planned yet
+tpc_ds/query74: slice C (PR 9b): WITH
+tpc_ds/query75: slice C (PR 9b): WITH
+tpc_ds/query76: slice C (PR 9b): set operations
+tpc_ds/query77: slice C (PR 9b): WITH
+tpc_ds/query78: slice C (PR 9b): WITH
+tpc_ds/query80: slice C (PR 9b): WITH
+tpc_ds/query81: slice C (PR 9b): WITH
+tpc_ds/query82: typed literals are not planned yet
+tpc_ds/query83: slice C (PR 9b): WITH
+tpc_ds/query86: slice C (PR 9b): window functions
+tpc_ds/query87: slice C (PR 9b): set operations
 tpc_ds/query89: the reference does not parse the text
-tpc_ds/query90: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query91: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelSort
 tpc_ds/query92: the reference does not parse the text
-tpc_ds/query93: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
 tpc_ds/query94: the reference does not parse the text
 tpc_ds/query95: the reference does not parse the text
-tpc_ds/query96: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort
-tpc_ds/query97: slice C, query features: RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelWith, WithListElement
+tpc_ds/query97: slice C (PR 9b): WITH
 tpc_ds/query98: the reference does not parse the text
 tpc_ds/query99: the reference does not parse the text
-tpc_ds/tpc-ds-01: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelLimit, RelSort, RelWith, RexSubquery, WithListElement
-tpc_h/tpc-h-01: the reference reports an internal error and plans no query
+tpc_ds/tpc-ds-01: slice C (PR 9b): WITH
+tpc_h/tpc-h-01: typed literals are not planned yet
 tpc_h/tpc-h-02: the reference does not parse the text
-tpc_h/tpc-h-03: the reference reports an internal error and plans no query
-tpc_h/tpc-h-04: the reference reports an internal error and plans no query
-tpc_h/tpc-h-05: the reference reports an internal error and plans no query
-tpc_h/tpc-h-07: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelSort
-tpc_h/tpc-h-08: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelSort
-tpc_h/tpc-h-09: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelSort
-tpc_h/tpc-h-10: the reference reports an internal error and plans no query
-tpc_h/tpc-h-12: the reference reports an internal error and plans no query
+tpc_h/tpc-h-03: typed literals are not planned yet
+tpc_h/tpc-h-04: typed literals are not planned yet
+tpc_h/tpc-h-05: typed literals are not planned yet
+tpc_h/tpc-h-07: typed literals are not planned yet
+tpc_h/tpc-h-08: typed literals are not planned yet
+tpc_h/tpc-h-10: typed literals are not planned yet
+tpc_h/tpc-h-12: typed literals are not planned yet
 tpc_h/tpc-h-13: the reference does not parse the text
-tpc_h/tpc-h-14: the reference reports an internal error and plans no query
+tpc_h/tpc-h-14: typed literals are not planned yet
 tpc_h/tpc-h-16: the reference does not parse the text
-tpc_h/tpc-h-17: slice C, query features: RelAggregate, RelAggregate.Measure, RelJoin, RexSubquery
 tpc_h/tpc-h-18: the reference does not parse the text
 tpc_h/tpc-h-19: the reference does not parse the text
-tpc_h/tpc-h-20: the reference reports an internal error and plans no query
-tpc_h/tpc-h-21: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelJoin, RelSort
-tpc_h/tpc-h-22: slice C, query features: Collation, RelAggregate, RelAggregate.Measure, RelSort, RexSubquery
+tpc_h/tpc-h-20: typed literals are not planned yet
 tpc_h/tpch-h-11: the reference does not parse the text
 tpc_h/tpch-h-15: the reference does not parse the text
