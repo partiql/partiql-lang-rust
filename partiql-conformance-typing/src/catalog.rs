@@ -1,44 +1,22 @@
-//! The fixture catalogs: Ion schema files loaded into [`partiql_catalog::typed`] catalogs with
-//! the rules the reference typing cases are planned with.
+//! The catalogs the golden records are planned against, as [`partiql_catalog::typed`]
+//! catalogs.
 //!
-//! Layout (under `data/catalogs`):
-//! - `default/<catalog>/<namespace..>/<table>.ion`: table `<namespace..>.<table>` of catalog
-//!   `<catalog>` (for example `default/pql/main/T.ion` is `main.T` in `pql`);
-//! - `tpc_ds/<table>.ion`: table `<table>` of catalog `tpc_ds`.
-//!
-//! A schema file holds one Ion value, a type:
-//! - a string names an atomic type: `any` (DYNAMIC), `bool`, `int16`, `int32`, `int64`, `int`
-//!   (NUMERIC(38,0)), `decimal` (DECIMAL(38,0)), `float32` and `float64` (both DOUBLE), `string`,
-//!   `blob` and `clob` (length 2147483647), `date`, `time` and `timestamp` (precision 6);
-//! - a list is a union: one distinct member is that member, more are DYNAMIC;
-//! - a struct `{type: ..}` is `bag` or `list` (`items`), `decimal` (`precision`, `scale`),
-//!   `string` (any length constraint is dropped: STRING), or `struct` (`fields`, a list of
-//!   `{name, type}`, and `constraints`, symbols among `closed`, `ordered`, `unique`). A closed
-//!   struct is a ROW of its fields in declaration order, ordered or not; an open struct is
-//!   STRUCT, its fields dropped.
-//!
-//! Anything else (`int8`, `symbol`, `sexp`, `interval`, ..) is an error, as in the reference.
+//! The tables come from the shared catalogs of `partiql-tests` (its
+//! `partiql-tests-typing/catalogs`, read by [`crate::typing::load_catalogs`]), which hold the
+//! types the reference test fixtures resolve to. Two things differ from what the records were
+//! planned against, and [`load`] undoes both: the shared catalogs add an `examples` catalog of
+//! their own, and they name some columns after their resolved type
+//! ([`SOURCE_COLUMN_NAMES`]).
 
 use std::fmt;
-use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 
-use ion_rs::{Element, IonType};
 use partiql_catalog::typed::{
     Identifier, Name, Namespace, Session, SessionError, Table, TypedCatalog,
 };
-use partiql_types::{
-    ArrayType, BagType, PartiqlNoIdShapeBuilder, PartiqlShape, Static, StructField, StructType,
-};
+use partiql_types::{ArrayType, BagType, PartiqlShape, Static, StructField, StructType};
 
-use crate::golden::{err, walk, Error, Record};
-
-/// Length the reference gives an unconstrained BLOB or CLOB.
-pub const LOB_LENGTH: usize = 2_147_483_647;
-
-/// Precision the reference gives a TIME or TIMESTAMP without one.
-pub const DEFAULT_TIME_PRECISION: usize = 6;
+use crate::golden::{err, Error, Record};
 
 /// One fixture catalog: its tables, each with the exact name it was loaded under.
 pub struct FixtureCatalog {
@@ -98,194 +76,113 @@ impl TypedCatalog for FixtureCatalog {
     }
 }
 
-fn text_of<'a>(e: &'a Element, what: &str) -> Result<&'a str, Error> {
-    e.as_text()
-        .ok_or_else(|| err(format!("{what}: not a string or symbol")))
-}
+/// The columns the shared catalogs name after their resolved type rather than their source
+/// declaration, as `(catalog, table path, name in the shared catalog, source name)`. The golden
+/// records were planned against the source names, so [`load`] gives these columns their source
+/// names back.
+pub const SOURCE_COLUMN_NAMES: &[(&str, &[&str], &str, &str)] = &[
+    ("pql", &["numbers"], "doubles_from_float32", "float32s"),
+    (
+        "pql",
+        &["numbers"],
+        "nullable_doubles_from_float32",
+        "nullable_float32s",
+    ),
+    ("pql", &["t_item"], "t_numeric_38_0", "t_int"),
+    ("pql", &["t_item"], "t_decimal_38_0", "t_decimal"),
+    ("pql", &["t_item"], "t_decimal_10_5_b", "t_decimal_5_3"),
+    ("pql", &["t_item"], "t_double_from_float32", "t_float32"),
+    ("pql", &["t_item"], "t_double", "t_float64"),
+    (
+        "pql",
+        &["t_item"],
+        "t_string_from_varchar_10",
+        "t_varchar_10",
+    ),
+    ("pql", &["t_item"], "t_string_from_varchar_5", "t_varchar_5"),
+    ("pql", &["t_item"], "t_string_from_char_10", "t_char_10"),
+    ("pql", &["t_item"], "t_string_from_char_5", "t_char_5"),
+    ("pql", &["t_item"], "t_dynamic_num_exact", "t_num_exact"),
+    ("pql", &["t_item"], "t_dynamic_str", "t_str"),
+];
 
-fn count_of(e: Option<&Element>, what: &str) -> Result<usize, Error> {
-    e.and_then(Element::as_usize)
-        .ok_or_else(|| err(format!("{what}: not a non-negative integer")))
-}
+/// The catalog the shared catalogs add for their own examples; the golden records were not
+/// planned against it.
+pub const EXAMPLES_CATALOG: &str = "examples";
 
-/// The shape of one schema type (see the module documentation).
-pub fn shape_of(e: &Element, what: &str) -> Result<PartiqlShape, Error> {
-    shape(&mut PartiqlNoIdShapeBuilder::default(), e, what)
-}
-
-fn shape(b: &mut PartiqlNoIdShapeBuilder, e: &Element, what: &str) -> Result<PartiqlShape, Error> {
-    match e.ion_type() {
-        IonType::String | IonType::Symbol => atomic(text_of(e, what)?, what),
-        IonType::List => {
-            let mut members: Vec<PartiqlShape> = Vec::new();
-            for (i, m) in e
-                .as_sequence()
-                .into_iter()
-                .flat_map(|s| s.elements())
-                .enumerate()
-            {
-                let s = shape(b, m, &format!("{what}[{i}]"))?;
-                if !members.contains(&s) {
-                    members.push(s);
-                }
-            }
-            match members.len() {
-                0 => Ok(PartiqlShape::Dynamic),
-                1 => Ok(members.remove(0)),
-                _ => Ok(PartiqlShape::Dynamic),
-            }
-        }
-        IonType::Struct => complex(b, e, what),
-        t => Err(err(format!(
-            "{what}: a type is a string, list or struct, not {t:?}"
-        ))),
-    }
-}
-
-fn atomic(name: &str, what: &str) -> Result<PartiqlShape, Error> {
-    Ok(match name {
-        "any" => PartiqlShape::Dynamic,
-        "bool" => PartiqlShape::of(Static::Bool),
-        "int16" => PartiqlShape::of(Static::Int16),
-        "int32" => PartiqlShape::of(Static::Int32),
-        "int64" => PartiqlShape::of(Static::Int64),
-        "int" => PartiqlShape::of(Static::NumericP(38, 0)),
-        "decimal" => PartiqlShape::of(Static::DecimalP(38, 0)),
-        "float32" | "float64" => PartiqlShape::of(Static::Float64),
-        "string" => PartiqlShape::of(Static::String),
-        "blob" => PartiqlShape::of(Static::Blob(LOB_LENGTH)),
-        "clob" => PartiqlShape::of(Static::Clob(LOB_LENGTH)),
-        "date" => PartiqlShape::of(Static::Date),
-        "time" => PartiqlShape::of(Static::Time(DEFAULT_TIME_PRECISION)),
-        "timestamp" => PartiqlShape::of(Static::Timestamp(DEFAULT_TIME_PRECISION)),
-        other => return Err(err(format!("{what}: unsupported type `{other}`"))),
-    })
-}
-
-fn complex(
-    b: &mut PartiqlNoIdShapeBuilder,
-    e: &Element,
-    what: &str,
-) -> Result<PartiqlShape, Error> {
-    let s = e
-        .as_struct()
-        .ok_or_else(|| err(format!("{what}: not a struct")))?;
-    let get = |k: &str| s.get(k);
-    let ty = text_of(
-        get("type").ok_or_else(|| err(format!("{what}: missing `type`")))?,
-        what,
-    )?;
-    let items = |b: &mut PartiqlNoIdShapeBuilder| -> Result<PartiqlShape, Error> {
-        let i = get("items").ok_or_else(|| err(format!("{what}: missing `items`")))?;
-        shape(b, i, &format!("{what}.items"))
+/// `shape` with the row field `from` renamed `to`, in the row the shape is or, through bags and
+/// arrays, holds. Returns how many fields were renamed.
+fn rename_field(shape: &PartiqlShape, from: &str, to: &str) -> (PartiqlShape, usize) {
+    let PartiqlShape::Static(st) = shape else {
+        return (shape.clone(), 0);
     };
-    Ok(match ty {
-        "bag" => {
-            let i = items(b)?;
-            PartiqlShape::of(Static::Bag(BagType::new(Box::new(i))))
+    match st.ty() {
+        Static::Bag(b) => {
+            let (el, n) = rename_field(b.element_type(), from, to);
+            (PartiqlShape::of(Static::Bag(BagType::new(Box::new(el)))), n)
         }
-        "list" => {
-            let i = items(b)?;
-            PartiqlShape::of(Static::Array(ArrayType::new(Box::new(i))))
+        Static::Array(a) => {
+            let (el, n) = rename_field(a.element_type(), from, to);
+            (
+                PartiqlShape::of(Static::Array(ArrayType::new(Box::new(el)))),
+                n,
+            )
         }
-        "decimal" => {
-            let p = count_of(get("precision"), &format!("{what}.precision"))?;
-            let sc = count_of(get("scale"), &format!("{what}.scale"))?;
-            PartiqlShape::of(Static::DecimalP(p, sc))
-        }
-        "string" => PartiqlShape::of(Static::String),
-        "struct" => {
-            let mut closed = false;
-            if let Some(c) = get("constraints") {
-                let c = c
-                    .as_sequence()
-                    .ok_or_else(|| err(format!("{what}.constraints: not a list")))?;
-                for k in c.elements() {
-                    match text_of(k, what)? {
-                        "closed" => closed = true,
-                        "ordered" | "unique" => {}
-                        o => return Err(err(format!("{what}: unknown struct constraint `{o}`"))),
+        Static::Struct(s) if *s == StructType::new_row(s.fields().cloned()) => {
+            let mut n = 0;
+            let fields: Vec<StructField> = s
+                .fields()
+                .map(|f| {
+                    if f.name() == from {
+                        n += 1;
+                        StructField::new(to, f.ty().clone())
+                    } else {
+                        f.clone()
                     }
-                }
-            }
-            let fields = get("fields")
-                .and_then(Element::as_sequence)
-                .ok_or_else(|| err(format!("{what}: `fields` is not a list")))?;
-            let mut out = Vec::new();
-            for (i, f) in fields.elements().enumerate() {
-                let at = format!("{what}.fields[{i}]");
-                let f = f
-                    .as_struct()
-                    .ok_or_else(|| err(format!("{at}: not a struct")))?;
-                let name = text_of(
-                    f.get("name")
-                        .ok_or_else(|| err(format!("{at}: missing `name`")))?,
-                    &at,
-                )?;
-                let t = f
-                    .get("type")
-                    .ok_or_else(|| err(format!("{at}: missing `type`")))?;
-                out.push(StructField::new(
-                    name,
-                    shape(b, t, &format!("{at}.{name}"))?,
-                ));
-            }
-            if closed {
-                PartiqlShape::of(Static::Struct(StructType::new_row(out)))
-            } else {
-                PartiqlShape::of(Static::Struct(StructType::new_any()))
-            }
+                })
+                .collect();
+            (
+                PartiqlShape::of(Static::Struct(StructType::new_row(fields))),
+                n,
+            )
         }
-        other => return Err(err(format!("{what}: unknown complex type `{other}`"))),
-    })
-}
-
-/// Reads one schema file's type.
-pub fn read_schema(path: &Path) -> Result<PartiqlShape, Error> {
-    let bytes = fs::read(path).map_err(|e| err(format!("read {}: {e}", path.display())))?;
-    let e = Element::read_one(bytes).map_err(|e| err(format!("{}: {e}", path.display())))?;
-    shape_of(&e, &path.display().to_string())
-}
-
-/// Loads every catalog under `root` (`data/catalogs`), sorted by name, each catalog's tables
-/// in path order.
-pub fn load_from(root: &Path) -> Result<Vec<FixtureCatalog>, Error> {
-    let mut files = Vec::new();
-    walk(root, root, &mut files)?;
-    let mut catalogs: Vec<FixtureCatalog> = Vec::new();
-    for f in files {
-        let stem = f
-            .strip_suffix(".ion")
-            .ok_or_else(|| err(format!("catalogs/{f}: not an .ion file")))?;
-        let parts: Vec<&str> = stem.split('/').collect();
-        let (catalog, table) = match parts.as_slice() {
-            ["default", "tpc_ds", ..] => {
-                return Err(err(format!(
-                    "catalogs/{f}: `tpc_ds` is its own catalog root"
-                )))
-            }
-            ["default", catalog, table @ ..] if !table.is_empty() => (*catalog, table.to_vec()),
-            ["tpc_ds", table] => ("tpc_ds", vec![*table]),
-            _ => return Err(err(format!("catalogs/{f}: not a known catalog layout"))),
-        };
-        let name = Name::of(table).ok_or_else(|| err(format!("catalogs/{f}: empty name")))?;
-        let schema = read_schema(&root.join(&f))?;
-        let t = Table::new(name, schema);
-        match catalogs.iter_mut().find(|c| c.name == catalog) {
-            Some(c) => c.tables.push(t),
-            None => catalogs.push(FixtureCatalog::new(catalog, vec![t])),
-        }
+        _ => (shape.clone(), 0),
     }
-    catalogs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(catalogs)
 }
 
-/// [`load_from`] of this crate's `data/catalogs`, after checking every schema file against
-/// `MANIFEST.json` (the exact set and each SHA-256).
+/// Gives the columns of [`SOURCE_COLUMN_NAMES`] their source names. Each must name exactly one
+/// column of an existing table, so that a regeneration that renames them again fails here.
+pub fn restore_source_names(catalogs: &mut [FixtureCatalog]) -> Result<(), Error> {
+    for (catalog, path, recorded, source) in SOURCE_COLUMN_NAMES {
+        let name = Name::of(path.iter().copied()).expect("a table path");
+        let table = catalogs
+            .iter_mut()
+            .find(|c| c.name == *catalog)
+            .and_then(|c| c.tables.iter_mut().find(|t| *t.name() == name))
+            .ok_or_else(|| err(format!("{catalog} {path:?}: no such table")))?;
+        let (shape, n) = rename_field(table.schema(), recorded, source);
+        if n != 1 {
+            return Err(err(format!(
+                "{catalog} {path:?}: {n} columns named {recorded}, want 1"
+            )));
+        }
+        *table = Table::new(name, shape);
+    }
+    Ok(())
+}
+
+/// The catalogs the golden records are planned against: the shared catalogs
+/// ([`crate::typing::load_catalogs`]) other than [`EXAMPLES_CATALOG`], with the
+/// [`SOURCE_COLUMN_NAMES`] restored.
 pub fn load() -> Result<Vec<FixtureCatalog>, Error> {
-    let root = crate::golden::data_root();
-    crate::golden::check_catalogs(&root)?;
-    load_from(&root.join("catalogs"))
+    let root = crate::typing::typing_root();
+    crate::typing::check_version(&root)?;
+    let mut catalogs: Vec<FixtureCatalog> = crate::typing::load_catalogs(&root)?
+        .into_iter()
+        .filter(|c| c.name != EXAMPLES_CATALOG)
+        .collect();
+    restore_source_names(&mut catalogs)?;
+    Ok(catalogs)
 }
 
 /// The session a record was planned in: its current catalog and namespace, over `catalogs`.
@@ -302,78 +199,62 @@ pub fn session(
 
 #[cfg(test)]
 mod tests {
-    use super::shape_of;
+    use super::{rename_field, restore_source_names, FixtureCatalog, SOURCE_COLUMN_NAMES};
     use crate::ir::canonical_shape;
-    use ion_rs::Element;
+    use partiql_catalog::typed::{Name, Table};
+    use partiql_types::{BagType, PartiqlShape, Static, StructField, StructType};
     use serde_json::json;
 
-    fn canon(ion: &str) -> serde_json::Value {
-        let e = Element::read_one(ion).expect("ion");
-        canonical_shape(&shape_of(&e, "test").expect("maps"))
+    fn int() -> PartiqlShape {
+        PartiqlShape::of(Static::Int32)
+    }
+
+    fn bag_of_row(names: &[&str]) -> PartiqlShape {
+        let fields = names.iter().map(|n| StructField::new(n, int()));
+        let row = PartiqlShape::of(Static::Struct(StructType::new_row(fields)));
+        PartiqlShape::of(Static::Bag(BagType::new(Box::new(row))))
     }
 
     #[test]
-    fn atomic_types_follow_the_reference_rules() {
-        assert_eq!(
-            canon(r#""int""#),
-            json!({"code": "NUMERIC", "precision": 38, "scale": 0})
+    fn a_renamed_column_gets_its_source_name_through_bags() {
+        let (s, n) = rename_field(
+            &bag_of_row(&["a", "t_double", "b"]),
+            "t_double",
+            "t_float64",
         );
+        assert_eq!(n, 1);
         assert_eq!(
-            canon(r#""decimal""#),
-            json!({"code": "DECIMAL", "precision": 38, "scale": 0})
+            canonical_shape(&s),
+            json!({"code": "BAG", "element": {"code": "ROW", "fields": [
+                ["a", {"code": "INTEGER"}], ["t_float64", {"code": "INTEGER"}],
+                ["b", {"code": "INTEGER"}]]}})
         );
-        assert_eq!(canon(r#""float32""#), json!({"code": "DOUBLE"}));
-        assert_eq!(
-            canon(r#""clob""#),
-            json!({"code": "CLOB", "length": 2147483647})
-        );
-        assert_eq!(canon(r#""time""#), json!({"code": "TIME", "precision": 6}));
-        assert_eq!(canon(r#""any""#), json!({"code": "DYNAMIC"}));
-        assert_eq!(
-            canon(r#"{type: "string", max_length: 10}"#),
-            json!({"code": "STRING"})
-        );
-        assert_eq!(
-            canon(r#"{type: "decimal", precision: 10, scale: 5}"#),
-            json!({"code": "DECIMAL", "precision": 10, "scale": 5})
-        );
+        // Not a row: nothing to rename.
+        assert_eq!(rename_field(&PartiqlShape::Dynamic, "a", "b").1, 0);
+    }
+
+    fn catalog(columns: &[&str]) -> Vec<FixtureCatalog> {
+        let t = |p: &str, ty| Table::new(Name::of([p]).expect("name"), ty);
+        vec![FixtureCatalog::new(
+            "pql",
+            vec![
+                t("numbers", bag_of_row(columns)),
+                t("t_item", bag_of_row(columns)),
+            ],
+        )]
     }
 
     #[test]
-    fn unions_and_structs_follow_the_reference_rules() {
-        assert_eq!(canon(r#"["int32"]"#), json!({"code": "INTEGER"}));
-        assert_eq!(
-            canon(r#"["float32", "float64"]"#),
-            json!({"code": "DOUBLE"})
-        );
-        assert_eq!(canon(r#"["int32", "string"]"#), json!({"code": "DYNAMIC"}));
-        let closed = r#"{type: "struct", constraints: [closed], fields: [
-            {name: "b", type: "bool"}, {name: "a", type: "int64"}]}"#;
-        assert_eq!(
-            canon(closed),
-            json!({"code": "ROW", "fields": [["b", {"code": "BOOL"}], ["a", {"code": "BIGINT"}]]})
-        );
-        let open =
-            r#"{type: "struct", constraints: [ordered], fields: [{name: "a", type: "bool"}]}"#;
-        assert_eq!(canon(open), json!({"code": "STRUCT"}));
-        assert_eq!(
-            canon(r#"{type: "bag", items: {type: "list", items: "int16"}}"#),
-            json!({"code": "BAG", "element": {"code": "ARRAY", "element": {"code": "SMALLINT"}}})
-        );
-    }
-
-    #[test]
-    fn unsupported_types_are_errors() {
-        for ion in [
-            r#""int8""#,
-            r#""symbol""#,
-            r#""interval""#,
-            r#"{type: "sexp", items: "bool"}"#,
-            r#"{type: "struct", constraints: [placeholder], fields: []}"#,
-            "1",
-        ] {
-            let e = Element::read_one(ion).expect("ion");
-            assert!(shape_of(&e, "test").is_err(), "{ion} maps");
-        }
+    fn restoring_needs_each_recorded_name_exactly_once() {
+        let recorded: Vec<&str> = SOURCE_COLUMN_NAMES.iter().map(|e| e.2).collect();
+        let mut ok = catalog(&recorded);
+        restore_source_names(&mut ok).expect("restores");
+        // A recorded name missing (a regeneration renamed it again) is an error, and so is a
+        // recorded name given twice.
+        assert!(restore_source_names(&mut catalog(&recorded[1..])).is_err());
+        let mut twice = recorded.clone();
+        twice.push(recorded[0]);
+        assert!(restore_source_names(&mut catalog(&twice)).is_err());
+        assert!(restore_source_names(&mut []).is_err());
     }
 }
