@@ -120,23 +120,16 @@ fn implementation_defined_defaults_are_not_compared() {
     ));
     // An interval's leading precision 2 and fractional seconds precision 6 are SQL defaults:
     // compared.
+    let dt = |q: u64, p: u64, f: u64| json!({"code": "INTERVAL_DT", "interval": q, "precision": p, "fractional_precision": f});
     let day = ty("{type: interval, qualifier: day, precision: 2, unspecified: [precision]}");
-    assert!(type_matches(
-        &day,
-        &ty("{type: interval, qualifier: day, precision: 2}")
-    ));
-    assert!(!type_matches(
-        &day,
-        &ty("{type: interval, qualifier: day, precision: 3}")
-    ));
+    assert!(type_matches(&day, &dt(2, 2, 0)));
+    assert!(!type_matches(&day, &dt(2, 3, 0)));
     let second = ty(
         "{type: interval, qualifier: second, precision: 2, fractional_precision: 6, \
          unspecified: [fractional_precision]}",
     );
-    assert!(!type_matches(
-        &second,
-        &ty("{type: interval, qualifier: second, precision: 2, fractional_precision: 3}")
-    ));
+    assert!(type_matches(&second, &dt(5, 2, 6)));
+    assert!(!type_matches(&second, &dt(5, 2, 3)));
     // Unspecified-parameter flags of the produced type are not compared.
     assert!(type_matches(
         &bare,

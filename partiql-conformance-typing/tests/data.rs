@@ -221,13 +221,14 @@ fn without_metas(t: J) -> J {
 }
 
 /// Every typer record agrees with its own `expected` field: the plan's root type is the
-/// expected root type, and every asserted problem is among the record's problems (on code,
-/// severity and location). The whole-plan comparison holds a typer to the plan and problems,
-/// so this keeps a regenerated record from contradicting its case.
+/// expected root type, and each asserted problem is a distinct one of the record's problems, on
+/// code, severity, kind and location. A `custom` problem assertion names a check the reference
+/// ran in code, and is not checked. The whole-plan comparison holds a typer to the plan and
+/// problems, so this keeps a regenerated record from contradicting its case.
 #[test]
 fn typer_records_agree_with_their_expectations() {
     let g = golden();
-    let (mut roots, mut asserted) = (0, 0);
+    let (mut roots, mut asserted, mut custom) = (0, 0, 0);
     for r in &g.typer {
         let Some(e) = r.raw.get("expected").filter(|e| !e.is_null()) else {
             continue;
@@ -249,25 +250,34 @@ fn typer_records_agree_with_their_expectations() {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let have = r.raw["problems"].as_array().expect("problems");
-        let k = |p: &J| {
-            (
-                p["code"].clone(),
-                p["severity"].clone(),
-                p["location"].clone(),
-            )
-        };
+        // Each asserted problem is a distinct one of the record's problems (matched problems are
+        // used up), on code, severity, kind and location. Not on `properties`: a case writes
+        // them in its own form (a function id as written, no candidates).
+        let k = |p: &J| [&p["code"], &p["severity"], &p["kind"], &p["location"]].map(J::clone);
+        let mut have: Vec<&J> = r.raw["problems"]
+            .as_array()
+            .expect("problems")
+            .iter()
+            .collect();
         for p in listed {
-            assert!(
-                have.iter().any(|q| k(q) == k(p)),
-                "{}: asserted problem {:?} not among the record's problems",
-                r.id,
-                k(p)
-            );
+            let i = have.iter().position(|q| k(q) == k(p)).unwrap_or_else(|| {
+                panic!(
+                    "{}: asserted problem {p} not among the record's problems",
+                    r.id
+                )
+            });
+            have.swap_remove(i);
             asserted += 1;
         }
+        if e["problems"]["assert"] == "custom" {
+            custom += 1;
+        }
     }
-    assert!(roots > 250, "only {roots} expected root types checked");
-    assert!(asserted > 30, "only {asserted} asserted problems checked");
-    println!("{roots} expected root types and {asserted} asserted problems agree");
+    // The data is pinned by its manifest, so the counts are exact.
+    assert_eq!(roots, 334, "expected root types checked");
+    assert_eq!(asserted, 48, "asserted problems checked");
+    println!(
+        "{roots} expected root types and {asserted} asserted problems agree; \
+         {custom} custom assertions are not checked"
+    );
 }

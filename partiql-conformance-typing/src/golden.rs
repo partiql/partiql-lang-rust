@@ -11,7 +11,8 @@
 //!
 //! A typer record also carries the case's own expected root type and asserted problems
 //! (`expected`). The loader does not read them: the full comparison of the plan and its problems
-//! covers them, and `tests/data.rs` checks that every record agrees with its own `expected`.
+//! covers them, and `tests/data.rs` checks that every record agrees with its own `expected`
+//! (except a `custom` problem assertion, which names a check the reference ran in code).
 //!
 //! [`load`] checks all of it, so an edited, missing or unlisted file fails loudly.
 
