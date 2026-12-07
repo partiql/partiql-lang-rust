@@ -205,6 +205,19 @@ pub(crate) fn same(a: &Rex, b: &Rex) -> bool {
     a == b && regular_flags(a) == regular_flags(b)
 }
 
+/// The number of nodes of `rex`, including those of the relations in it.
+pub(crate) fn node_count(rex: &Rex) -> usize {
+    fn child(c: Child<'_>) -> usize {
+        let mut n = 1;
+        match c {
+            Child::Rex(r) => for_each_child(r, &mut |c| n += child(c)),
+            Child::Rel(r) => for_each_rel_child(r, &mut |c| n += child(c)),
+        }
+        n
+    }
+    child(Child::Rex(rex))
+}
+
 /// Whether each name in `rex` is regular, in order (equality of names ignores it).
 fn regular_flags(rex: &Rex) -> Vec<bool> {
     let mut out = Vec::new();

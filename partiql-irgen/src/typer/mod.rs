@@ -722,9 +722,13 @@ impl<'s> Typer<'s> {
 
     /// A local binding named by `id`'s first part, the other parts a path on it; else, for a
     /// name of several parts, the binding it names with its qualifier.
-    fn resolve_name(&self, id: &Identifier, scopes: &Scopes) -> Option<Rex> {
+    fn resolve_name(&mut self, id: &Identifier, scopes: &Scopes) -> Option<Rex> {
         let mut parts = id.parts();
         let head = parts.next()?;
+        // A lookup scans the bindings in scope (an aggregation may bind many).
+        if !self.charge(scopes.binding_count()) {
+            return None;
+        }
         if let Some((depth, offset)) = scopes.match_root(head) {
             return Some(internal::to_path(Rex::Local { depth, offset }, parts));
         }

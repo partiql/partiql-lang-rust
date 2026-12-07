@@ -1231,3 +1231,58 @@ fn an_order_by_name_aliasing_several_items_is_ambiguous() {
     let (_, problems) = plan("SELECT a AS k, b AS K FROM t ORDER BY \"k\"");
     assert!(problems.is_empty(), "{problems:?}");
 }
+
+#[test]
+fn select_star_with_group_by_is_the_struct_of_the_keys() {
+    assert_eq!(
+        ty("SELECT * FROM t AS x GROUP BY x.a, x.b AS c"),
+        bag(row(&[("a", int()), ("c", string())]))
+    );
+}
+
+/// `n` items made by `item(i)`, comma-separated.
+fn items(n: usize, item: impl Fn(usize) -> String) -> String {
+    (0..n).map(item).collect::<Vec<_>>().join(", ")
+}
+
+#[test]
+fn comparing_a_projection_with_many_group_keys_is_bounded() {
+    let sql = format!(
+        "SELECT {} FROM t GROUP BY {}",
+        items(2000, |i| format!("1 AS c{i}")),
+        items(2000, |i| format!("t.a AS k{i}"))
+    );
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn looking_many_order_by_names_up_among_many_aliases_is_bounded() {
+    let sql = format!(
+        "SELECT {} FROM t ORDER BY {}",
+        items(2000, |i| format!("t.a AS c{i}")),
+        items(2000, |i| format!("c{i}"))
+    );
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn looking_many_names_up_among_many_group_keys_is_bounded() {
+    let sql = format!(
+        "SELECT VALUE 1 FROM t GROUP BY {} ORDER BY {}",
+        items(2000, |i| format!("t.a AS k{i}")),
+        items(2000, |_| "k1999".to_string())
+    );
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}

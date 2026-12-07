@@ -37,6 +37,12 @@ pub(crate) struct Converter<'p> {
     /// The aggregation calls of the query block being converted, while converting the clauses
     /// whose aggregation calls the block computes (its projection, `HAVING` and `ORDER BY`).
     aggs: Option<Vec<AggCall>>,
+    /// The work done so far that grows faster than the query text (comparing the parts of a
+    /// projection with the GROUP BY keys, looking ORDER BY names up among the aliases), in
+    /// units of [`crate::MAX_PLAN_SIZE`].
+    work: usize,
+    /// Whether the work limit was reported (it is reported once).
+    overworked: bool,
 }
 
 impl<'p> Converter<'p> {
@@ -47,7 +53,29 @@ impl<'p> Converter<'p> {
             too_deep: false,
             limited: false,
             aggs: None,
+            work: 0,
+            overworked: false,
         }
+    }
+
+    /// Adds `units` to the conversion's work; past [`crate::MAX_PLAN_SIZE`] reports the limit
+    /// (once) and returns `false`, and the work is not done.
+    fn charge(&mut self, units: usize) -> bool {
+        self.work = self.work.saturating_add(units);
+        if self.work <= crate::MAX_PLAN_SIZE {
+            return true;
+        }
+        if !self.overworked {
+            self.overworked = true;
+            self.report(Problem::new(
+                ProblemCode::LimitExceeded,
+                format!(
+                    "the query would take too much work to plan (limit: {} units)",
+                    crate::MAX_PLAN_SIZE
+                ),
+            ));
+        }
+        false
     }
 
     /// Runs `f` `levels` deeper; past [`crate::MAX_NESTING`] reports the nesting (once) and
@@ -139,7 +167,9 @@ impl<'p> Converter<'p> {
                     offset,
                 };
                 // A query block is a SELECT over a project over a filter over a scan, and one
-                // level more for each other operator it has.
+                // level more for each other clause it has. (An aggregation without GROUP BY, or
+                // the filter over a correlated join side, is not counted here: the typed plan's
+                // depth is checked again when planning ends.)
                 let extra = [
                     sel.project.node.setq == Some(ast::SetQuantifier::Distinct),
                     block.order_by.is_some(),
@@ -228,9 +258,25 @@ impl<'p> Converter<'p> {
             rel = over(rel, |r| RelOp::Filter(r, predicate));
         }
 
+        let keys: Vec<&ast::GroupKey> = sel
+            .group_by
+            .iter()
+            .flat_map(|g| g.node.keys.iter().map(|k| &k.node))
+            .collect();
+        // Each GROUP BY key is bound by its alias, else its binder, else `_n` for the n-th key.
+        let aliases: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| match &key.as_alias {
+                Some(a) => a.value.clone(),
+                None => binder(&key.expr, &mut || i + 1),
+            })
+            .collect();
+
         // The clauses whose aggregation calls the block computes, in this order.
         self.aggs = Some(Vec::new());
-        let projection = self.projection(sel, &rel);
+        let grouped = sel.group_by.is_some().then_some(aliases.as_slice());
+        let projection = self.projection(sel, &rel, grouped);
         let having = sel.having.as_ref().map(|h| self.expr(&h.node.expr));
         let sort_keys = block
             .order_by
@@ -241,18 +287,9 @@ impl<'p> Converter<'p> {
             return Rex::Error;
         };
         if sel.group_by.is_some() || !aggs.is_empty() {
-            let keys: Vec<&ast::GroupKey> = sel
-                .group_by
-                .iter()
-                .flat_map(|g| g.node.keys.iter().map(|k| &k.node))
-                .collect();
             let mut bindings: Vec<String> = (0..aggs.len()).map(|i| format!("$agg_{i}")).collect();
             let mut groups = Vec::with_capacity(keys.len());
-            for (i, key) in keys.iter().enumerate() {
-                let alias = match &key.as_alias {
-                    Some(a) => a.value.clone(),
-                    None => binder(&key.expr, &mut || i + 1),
-                };
+            for (key, alias) in keys.iter().zip(aliases) {
                 groups.push((self.expr(&key.expr), alias.clone()));
                 bindings.push(alias);
             }
@@ -262,7 +299,14 @@ impl<'p> Converter<'p> {
                 .first()
                 .and_then(|k| qualifier_of(&k.expr))
                 .or_else(|| rel.bindings.first().map(|b| vec![b.clone()]));
-            constructor = substitute_keys(constructor, &groups);
+            // Comparing each part of the projection with each key is work the plan size bounds.
+            let parts = internal::node_count(&constructor);
+            let key_parts: usize = groups.iter().map(|(g, _)| internal::node_count(g)).sum();
+            constructor = if self.charge(parts.saturating_mul(key_parts)) {
+                substitute_keys(constructor, &groups)
+            } else {
+                Rex::Error
+            };
             rel = Rel {
                 op: RelOp::Aggregate(
                     Box::new(rel),
@@ -300,11 +344,32 @@ impl<'p> Converter<'p> {
     }
 
     /// The constructor of a query block's projection and the name of its binding, or `None`
-    /// when the projection could not be converted (its problem is reported).
-    fn projection(&mut self, sel: &ast::Select, rel: &Rel) -> Option<(Rex, String)> {
+    /// when the projection could not be converted (its problem is reported). `grouped` is the
+    /// aliases of the GROUP BY keys of a block that has GROUP BY: there `SELECT *` is the struct
+    /// of the keys.
+    fn projection(
+        &mut self,
+        sel: &ast::Select,
+        rel: &Rel,
+        grouped: Option<&[String]>,
+    ) -> Option<(Rex, String)> {
         Some(match &sel.project.node.kind {
             ast::ProjectionKind::ProjectValue(e) => (self.expr(e), binder(e, &mut || 1)),
             ast::ProjectionKind::ProjectList(items) => (self.select_list(items), "_1".to_string()),
+            ast::ProjectionKind::ProjectStar if grouped.is_some() => {
+                let fields = grouped
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|a| {
+                        let var = Rex::Var(
+                            Identifier::new(vec![], IdentPart::delimited(a.clone())),
+                            VarScope::Local,
+                        );
+                        (internal::string(a.clone()), var)
+                    })
+                    .collect();
+                (Rex::Struct(fields), "_1".to_string())
+            }
             ast::ProjectionKind::ProjectStar => {
                 // Each FROM binding contributes its struct, by its (regular) name.
                 let args = rel
@@ -353,6 +418,15 @@ impl<'p> Converter<'p> {
         for spec in &order_by.sort_specs {
             let spec = &spec.node;
             let mut expr: &ast::Expr = &spec.expr;
+            // Looking a name up among the aliases is work the plan size bounds.
+            if matches!(expr, ast::Expr::VarRef(_)) && !self.charge(aliases.len()) {
+                keys.push(SortKey {
+                    rex: Rex::Error,
+                    order: partiql_ir::Order::Asc,
+                    nulls: partiql_ir::Nulls::Last,
+                });
+                continue;
+            }
             if let ast::Expr::VarRef(v) = expr {
                 let name = part(&v.node.name);
                 let found: Vec<&ast::Expr> = aliases

@@ -143,6 +143,11 @@ impl Scopes {
         None
     }
 
+    /// The number of bindings in scope: what a name lookup scans.
+    pub(crate) fn binding_count(&self) -> usize {
+        self.0.iter().map(|s| s.len()).sum()
+    }
+
     /// The number of row fields of every binding in scope (at least 1 per binding): what a field
     /// lookup scans.
     pub(crate) fn field_count(&self) -> usize {
