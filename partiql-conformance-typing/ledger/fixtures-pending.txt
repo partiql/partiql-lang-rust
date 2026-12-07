@@ -1,6 +1,5 @@
 # Fixture inputs the typed planner does not pass yet, with the reason (see src/ledger.rs).
 basics/expr-30: the parser does not keep the parentheses of IN (x), which make x a list
-basics/subquery-01: the problem code DEGREE_VIOLATION_SCALAR_SUBQUERY does not exist yet
 schema_inferencer/exclude-01: slice C (PR 9b): EXCLUDE
 schema_inferencer/exclude-02: slice C (PR 9b): EXCLUDE
 schema_inferencer/exclude-03: slice C (PR 9b): EXCLUDE

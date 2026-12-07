@@ -192,6 +192,7 @@ basics/select-14
 basics/select-15
 basics/select-16
 basics/subquery-00
+basics/subquery-01
 basics/subquery-02
 basics/subquery-03
 schema_inferencer/aggs-00

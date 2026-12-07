@@ -1,7 +1,5 @@
 # Typer suite cases the typed planner does not pass yet, with the reason (see src/ledger.rs).
 TestProvider/000: slice C (PR 9b): WITH
-TestProvider/048: the problem code TYPE_UNEXPECTED does not exist yet
-TestProvider/050: the problem code TYPE_UNEXPECTED does not exist yet
 TestProvider/066: slice C (PR 9b): window functions
 dynamicCalls/003: typed literals are not planned yet
 exceptSchemaCases/000: slice C (PR 9b): set operations

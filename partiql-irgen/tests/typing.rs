@@ -1173,7 +1173,7 @@ fn order_by_sorts_and_the_result_is_an_array() {
 #[test]
 fn an_offset_that_is_not_a_number_is_planned_as_a_limit() {
     let (p, problems) = plan_unchecked("SELECT a FROM t OFFSET 'x'");
-    assert!(!problems.is_empty());
+    assert_eq!(problems, [ProblemCode::TypeUnexpected]);
     let (_, limit) = projection(&p);
     let RelOp::Limit { limit, .. } = limit.op() else {
         panic!("not a limit: {}", p.dump());
@@ -1197,8 +1197,9 @@ fn distinct_is_over_the_projection() {
 #[test]
 fn a_select_list_in_an_expression_is_a_scalar_subquery() {
     assert_eq!(ty("SELECT VALUE (SELECT a FROM t) FROM t"), bag(int()));
-    // Compared with a row value, it is still a scalar subquery.
-    let (p, _) = plan_unchecked("(1, 'x') = (SELECT a, b FROM t)");
+    // Compared with a row value, it is still a scalar subquery, of its first column.
+    let (p, problems) = plan_unchecked("(1, 'x') = (SELECT a, b FROM t)");
+    assert_eq!(problems, [ProblemCode::DegreeViolationScalarSubquery]);
     assert!(p.dump().contains("RexSubquery"), "{}", p.dump());
     assert!(p.dump().contains("scalar: true"), "{}", p.dump());
 }
@@ -1219,4 +1220,14 @@ fn after_an_aggregation_a_name_qualified_like_its_keys_is_a_key() {
         having.contains("RexVar :: Int32 {scope: 0, offset: 1}"),
         "{dump}"
     );
+}
+
+#[test]
+fn an_order_by_name_aliasing_several_items_is_ambiguous() {
+    // The name is then a variable: `t`'s binding has no `k`, typed as an absent value.
+    let (_, problems) = plan_unchecked("SELECT a AS k, b AS K FROM t ORDER BY k");
+    assert_eq!(problems[0], ProblemCode::VarRefAmbiguous, "{problems:?}");
+    // A delimited name matches by case.
+    let (_, problems) = plan("SELECT a AS k, b AS K FROM t ORDER BY \"k\"");
+    assert!(problems.is_empty(), "{problems:?}");
 }

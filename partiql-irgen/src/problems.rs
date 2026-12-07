@@ -20,6 +20,9 @@ pub enum ProblemCode {
     /// reference typing results: an unresolved variable is typed as an absent value
     /// (`Undefined`), a symbol step without a field as `DYNAMIC`.
     VarRefNotFound,
+    /// An ORDER BY name is the alias of several select items. An error, as in the reference
+    /// typing results; the name is then resolved as a variable.
+    VarRefAmbiguous,
     /// A path key step (`x['k']`, `x."k"`) can never produce a value.
     PathKeyNeverSucceeds,
     /// A path symbol step (`x.k`) can never produce a value.
@@ -42,6 +45,13 @@ pub enum ProblemCode {
     /// No `CAST` from the operand's type to the target type exists. A warning; the cast is an
     /// error node.
     UndefinedCast,
+    /// An expression has a type its position does not take: a LIMIT or OFFSET that is not a
+    /// number. A warning, as in the reference typing results; the expression is an error node.
+    TypeUnexpected,
+    /// A scalar subquery (a SELECT list used as an expression) selects other than exactly one
+    /// column. An error, as in the reference typing results; the subquery is typed as its first
+    /// column (`DYNAMIC` without one).
+    DegreeViolationScalarSubquery,
     /// A type written in the query has a parameter out of range (a zero length, a decimal scale
     /// above its precision, ...).
     InvalidType,
@@ -63,6 +73,7 @@ impl ProblemCode {
     pub fn name(self) -> &'static str {
         match self {
             ProblemCode::VarRefNotFound => "VAR_REF_NOT_FOUND",
+            ProblemCode::VarRefAmbiguous => "VAR_REF_AMBIGUOUS",
             ProblemCode::PathKeyNeverSucceeds => "PATH_KEY_NEVER_SUCCEEDS",
             ProblemCode::PathSymbolNeverSucceeds => "PATH_SYMBOL_NEVER_SUCCEEDS",
             ProblemCode::PathIndexNeverSucceeds => "PATH_INDEX_NEVER_SUCCEEDS",
@@ -71,6 +82,8 @@ impl ProblemCode {
             ProblemCode::FunctionAmbiguous => "FUNCTION_AMBIGUOUS",
             ProblemCode::AlwaysMissing => "ALWAYS_MISSING",
             ProblemCode::UndefinedCast => "UNDEFINED_CAST",
+            ProblemCode::TypeUnexpected => "TYPE_UNEXPECTED",
+            ProblemCode::DegreeViolationScalarSubquery => "DEGREE_VIOLATION_SCALAR_SUBQUERY",
             ProblemCode::InvalidType => "INVALID_TYPE",
             ProblemCode::InternalError => "INTERNAL_ERROR",
             ProblemCode::NotImplemented => "NOT_IMPLEMENTED",
@@ -88,8 +101,11 @@ impl ProblemCode {
             | ProblemCode::PathIndexNeverSucceeds
             | ProblemCode::FunctionTypeMismatch
             | ProblemCode::AlwaysMissing
-            | ProblemCode::UndefinedCast => Severity::Warning,
-            ProblemCode::FunctionNotFound
+            | ProblemCode::UndefinedCast
+            | ProblemCode::TypeUnexpected => Severity::Warning,
+            ProblemCode::VarRefAmbiguous
+            | ProblemCode::DegreeViolationScalarSubquery
+            | ProblemCode::FunctionNotFound
             | ProblemCode::FunctionAmbiguous
             | ProblemCode::InvalidType
             | ProblemCode::InternalError
@@ -235,8 +251,9 @@ impl ProblemListener for AbortOnError {
 mod tests {
     use super::*;
 
-    const ALL: [ProblemCode; 14] = [
+    const ALL: [ProblemCode; 17] = [
         ProblemCode::VarRefNotFound,
+        ProblemCode::VarRefAmbiguous,
         ProblemCode::PathKeyNeverSucceeds,
         ProblemCode::PathSymbolNeverSucceeds,
         ProblemCode::PathIndexNeverSucceeds,
@@ -245,6 +262,8 @@ mod tests {
         ProblemCode::FunctionAmbiguous,
         ProblemCode::AlwaysMissing,
         ProblemCode::UndefinedCast,
+        ProblemCode::TypeUnexpected,
+        ProblemCode::DegreeViolationScalarSubquery,
         ProblemCode::InvalidType,
         ProblemCode::InternalError,
         ProblemCode::NotImplemented,
@@ -263,6 +282,8 @@ mod tests {
                 .chars()
                 .all(|ch| ch.is_ascii_uppercase() || ch == '_'));
             let errors = [
+                ProblemCode::VarRefAmbiguous,
+                ProblemCode::DegreeViolationScalarSubquery,
                 ProblemCode::FunctionNotFound,
                 ProblemCode::FunctionAmbiguous,
                 ProblemCode::InvalidType,

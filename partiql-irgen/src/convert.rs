@@ -363,10 +363,13 @@ impl<'p> Converter<'p> {
                 match found.as_slice() {
                     [] => {}
                     [one] => expr = one,
-                    _ => {
-                        self.not_implemented(
-                            "an ORDER BY name that is the alias of several select items",
+                    many => {
+                        let message = format!(
+                            "ORDER BY {} is the alias of {} select items",
+                            crate::typer::clip(&v.node.name.value),
+                            many.len()
                         );
+                        self.report(Problem::new(ProblemCode::VarRefAmbiguous, message));
                     }
                 }
             }

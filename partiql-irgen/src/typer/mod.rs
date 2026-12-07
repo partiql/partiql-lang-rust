@@ -649,9 +649,10 @@ impl<'s> Typer<'s> {
         if numeric {
             return (t.rex, false);
         }
+        let kind = t.ty.kind().map_or("?", |k| k.name());
         self.report(
-            ProblemCode::NotImplemented,
-            "not implemented yet: a LIMIT or OFFSET that is not a number",
+            ProblemCode::TypeUnexpected,
+            format!("a LIMIT or OFFSET is a number, not of type {kind}"),
         );
         (IrRex::error(), true)
     }
@@ -673,11 +674,8 @@ impl<'s> Typer<'s> {
                 let fields = shapes::row_fields(&row).unwrap_or_default();
                 if fields.len() != 1 {
                     self.report(
-                        ProblemCode::NotImplemented,
-                        format!(
-                            "not implemented yet: a scalar subquery of {} columns",
-                            fields.len()
-                        ),
+                        ProblemCode::DegreeViolationScalarSubquery,
+                        format!("a scalar subquery selects one column, not {}", fields.len()),
                     );
                 }
                 fields
