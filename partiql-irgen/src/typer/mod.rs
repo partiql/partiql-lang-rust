@@ -78,7 +78,8 @@ pub(crate) struct Typer<'s> {
     problems: &'s mut Vec<Problem>,
     /// Whether a size limit was reported (it is reported once).
     limited: bool,
-    /// The size of the plan built so far for the statement ([`crate::MAX_PLAN_SIZE`]).
+    /// The size of the plan built so far for the statement, from the work of converting it
+    /// ([`crate::MAX_PLAN_SIZE`]).
     size: usize,
 }
 
@@ -104,7 +105,7 @@ impl<'s> Typer<'s> {
         self.size = self.size.saturating_add(units);
         if self.size > crate::MAX_PLAN_SIZE {
             self.limit_exceeded(&format!(
-                "the plan would be too large (limit: {} units of plan nodes and type size)",
+                "the plan would be too large (limit: {} units of plan nodes, type size and the work of converting the query)",
                 crate::MAX_PLAN_SIZE
             ));
             return false;
@@ -699,6 +700,10 @@ impl<'s> Typer<'s> {
     /// What `id` refers to, as an untyped expression over resolved variables and tables, or
     /// `None`.
     fn resolve(&mut self, id: &Identifier, scopes: &Scopes, strategy: Strategy) -> Option<Rex> {
+        // Past the limit nothing resolves (a failed lookup must not fall through to the next).
+        if self.exhausted() {
+            return None;
+        }
         match strategy {
             Strategy::Local => self
                 .resolve_name(id, scopes)

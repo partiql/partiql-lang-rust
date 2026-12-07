@@ -88,7 +88,8 @@ pub const MAX_PROBLEMS: usize = 10_000;
 /// text: literal text, names and problem messages count one unit per 32 bytes. Work that grows
 /// faster than the query text counts too: comparing a projection's parts with the GROUP BY keys
 /// (a unit per pair of nodes), and scanning the bindings in scope or the select-item aliases for
-/// a name (a unit per candidate, more for a long name).
+/// a name (a unit per candidate, more for a long name). The copies of a select item that ORDER BY
+/// names of its alias make are bounded by it as well.
 ///
 /// Every node owns its type, so a reference to a row of W fields costs about W units: `SELECT *`
 /// over a table of W columns costs about W², which this allows up to some 1,400 columns. It

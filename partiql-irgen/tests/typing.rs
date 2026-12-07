@@ -1328,16 +1328,44 @@ fn ordering_by_an_alias_many_times_is_bounded() {
         items(20000, |_| "1".to_string()),
         items(8000, |_| "c".to_string())
     );
-    let started = std::time::Instant::now();
-    let (_, problems) = plan_unchecked(&sql);
-    assert!(
-        problems.contains(&ProblemCode::LimitExceeded),
-        "{problems:?}"
-    );
     // Each copy of the item counts toward the limit before the next is made.
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
+    assert_eq!(conversion_limit(&sql), Some(true), "{sql:.80}");
+}
+
+#[test]
+fn ordering_by_the_alias_of_an_aggregation_many_times_is_bounded() {
+    // Each copy of the item is a new aggregation call, which counts as well.
+    let sql = format!(
+        "SELECT SUM([{}]) AS c FROM t ORDER BY {}",
+        items(20000, |_| "1".to_string()),
+        items(8000, |_| "c".to_string())
     );
+    assert_eq!(conversion_limit(&sql), Some(true), "{sql:.80}");
+}
+
+/// Whether planning `sql` reports the plan-size limit, and if so whether converting the query
+/// reached it (so the rest of the copies were not built), or `None` when it is not reported.
+fn conversion_limit(sql: &str) -> Option<bool> {
+    let parsed = partiql_parser::Parser::default()
+        .parse(sql)
+        .expect("parses");
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    problems
+        .problems
+        .iter()
+        .find(|p| p.code() == ProblemCode::LimitExceeded)
+        .map(|p| p.message().contains("too much work"))
+}
+
+#[test]
+fn ordering_by_an_alias_counts_its_copy_once() {
+    // The copy counts toward the limit once: as the same plan written out in full does.
+    let list = format!("[{}]", items(400_000, |_| "1".to_string()));
+    let aliased = format!("SELECT {list} AS c FROM t ORDER BY c");
+    let written = format!("SELECT {list} AS c FROM t ORDER BY {list}");
+    assert_eq!(conversion_limit(&written), None);
+    assert_eq!(conversion_limit(&aliased), None);
 }

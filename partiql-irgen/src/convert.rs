@@ -39,8 +39,12 @@ pub(crate) struct Converter<'p> {
     aggs: Option<Vec<AggCall>>,
     /// The work done so far that grows faster than the query text (comparing the parts of a
     /// projection with the GROUP BY keys, looking ORDER BY names up among the aliases), in
-    /// units of [`crate::MAX_PLAN_SIZE`].
+    /// units of [`crate::MAX_PLAN_SIZE`]. The plan's size starts at it when typing.
     work: usize,
+    /// The nodes of the copies made of select items for the ORDER BY names of their aliases.
+    /// They count toward [`crate::MAX_PLAN_SIZE`] here, so that none is made past it, but not
+    /// toward the plan's size: typing counts each copy's nodes as it does any other node.
+    copied: usize,
     /// Whether the work limit was reported (it is reported once).
     overworked: bool,
 }
@@ -54,6 +58,7 @@ impl<'p> Converter<'p> {
             limited: false,
             aggs: None,
             work: 0,
+            copied: 0,
             overworked: false,
         }
     }
@@ -67,7 +72,20 @@ impl<'p> Converter<'p> {
     /// (once) and returns `false`, and the work is not done.
     fn charge(&mut self, units: usize) -> bool {
         self.work = self.work.saturating_add(units);
-        if self.work <= crate::MAX_PLAN_SIZE {
+        self.within_limit()
+    }
+
+    /// Adds `nodes` to the copies made of select items; past [`crate::MAX_PLAN_SIZE`] (with the
+    /// work) reports the limit (once) and returns `false`.
+    fn charge_copy(&mut self, nodes: usize) -> bool {
+        self.copied = self.copied.saturating_add(nodes);
+        self.within_limit()
+    }
+
+    /// Whether the work and the copies are within [`crate::MAX_PLAN_SIZE`]; reports the limit
+    /// (once) when not.
+    fn within_limit(&mut self) -> bool {
+        if self.work.saturating_add(self.copied) <= crate::MAX_PLAN_SIZE {
             return true;
         }
         if !self.overworked {
@@ -75,7 +93,7 @@ impl<'p> Converter<'p> {
             self.report(Problem::new(
                 ProblemCode::LimitExceeded,
                 format!(
-                    "the query would take too much work to plan (limit: {} units)",
+                    "the query would take too much work to convert (limit: {} units)",
                     crate::MAX_PLAN_SIZE
                 ),
             ));
@@ -484,15 +502,21 @@ impl<'p> Converter<'p> {
                 _ => (partiql_ir::Order::Asc, partiql_ir::Nulls::Last),
             };
             // An alias's item is converted again for each key that names it: each copy counts
-            // toward the plan size, and none is made past it.
+            // toward the limit, with the aggregation calls it adds, and none is made past it.
             let rex = if !aliased {
                 self.expr(expr)
-            } else if self.work > crate::MAX_PLAN_SIZE {
+            } else if !self.within_limit() {
                 Rex::Error
             } else {
+                let calls = self.aggs.as_ref().map_or(0, Vec::len);
                 let rex = self.expr(expr);
-                let copied = internal::node_count(&rex);
-                if self.charge(copied) {
+                let added: usize = self.aggs.as_ref().map_or(0, |aggs| {
+                    aggs.iter()
+                        .skip(calls)
+                        .map(|c| 1 + c.args.iter().map(internal::node_count).sum::<usize>())
+                        .sum()
+                });
+                if self.charge_copy(internal::node_count(&rex) + added) {
                     rex
                 } else {
                     Rex::Error
