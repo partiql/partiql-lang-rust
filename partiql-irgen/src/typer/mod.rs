@@ -700,20 +700,32 @@ impl<'s> Typer<'s> {
     /// What `id` refers to, as an untyped expression over resolved variables and tables, or
     /// `None`.
     fn resolve(&mut self, id: &Identifier, scopes: &Scopes, strategy: Strategy) -> Option<Rex> {
-        // Past the limit nothing resolves (a failed lookup must not fall through to the next).
-        if self.exhausted() {
-            return None;
+        // Past the limit nothing resolves: a lookup that reaches it does not fall through to the
+        // next.
+        #[derive(Clone, Copy)]
+        enum Lookup {
+            Name,
+            Table,
+            Field,
         }
-        match strategy {
-            Strategy::Local => self
-                .resolve_name(id, scopes)
-                .or_else(|| self.resolve_table(id))
-                .or_else(|| self.resolve_field(id, scopes)),
-            Strategy::Global => self
-                .resolve_table(id)
-                .or_else(|| self.resolve_name(id, scopes))
-                .or_else(|| self.resolve_field(id, scopes)),
+        let order = match strategy {
+            Strategy::Local => [Lookup::Name, Lookup::Table, Lookup::Field],
+            Strategy::Global => [Lookup::Table, Lookup::Name, Lookup::Field],
+        };
+        for lookup in order {
+            if self.exhausted() {
+                return None;
+            }
+            let found = match lookup {
+                Lookup::Name => self.resolve_name(id, scopes),
+                Lookup::Table => self.resolve_table(id),
+                Lookup::Field => self.resolve_field(id, scopes),
+            };
+            if found.is_some() {
+                return found;
+            }
         }
+        None
     }
 
     /// A binding whose value has a field named by `id`'s first part; all of `id` is a path on it.

@@ -64,8 +64,13 @@ impl<'p> Converter<'p> {
     }
 
     /// The work done so far, in units of [`crate::MAX_PLAN_SIZE`].
+    /// Past the limit, the work and the copies (so that typing starts past it too).
     pub(crate) fn work(&self) -> usize {
-        self.work
+        if self.overworked {
+            self.work.saturating_add(self.copied)
+        } else {
+            self.work
+        }
     }
 
     /// Adds `units` to the conversion's work; past [`crate::MAX_PLAN_SIZE`] reports the limit
@@ -97,6 +102,8 @@ impl<'p> Converter<'p> {
                     crate::MAX_PLAN_SIZE
                 ),
             ));
+            // The limit is reported once: past the problem limit, problems are then dropped.
+            self.limited = true;
         }
         false
     }
@@ -509,16 +516,24 @@ impl<'p> Converter<'p> {
                 Rex::Error
             } else {
                 let calls = self.aggs.as_ref().map_or(0, Vec::len);
+                let inner = self.copied;
                 let rex = self.expr(expr);
+                // Copies made inside this one are counted already.
+                let inner = self.copied - inner;
                 let added: usize = self.aggs.as_ref().map_or(0, |aggs| {
                     aggs.iter()
                         .skip(calls)
                         .map(|c| 1 + c.args.iter().map(internal::node_count).sum::<usize>())
                         .sum()
                 });
-                if self.charge_copy(internal::node_count(&rex) + added) {
+                let nodes = (internal::node_count(&rex) + added).saturating_sub(inner);
+                if self.charge_copy(nodes) {
                     rex
                 } else {
+                    // The copy is dropped, with the aggregation calls it added.
+                    if let Some(aggs) = &mut self.aggs {
+                        aggs.truncate(calls);
+                    }
                     Rex::Error
                 }
             };
