@@ -452,11 +452,13 @@ fn where_keeps_the_input_schema() {
 #[test]
 fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
     for sql in [
-        "SELECT a FROM t UNION SELECT a FROM t",
-        "SELECT * EXCLUDE t.a FROM t",
-        "PIVOT x.a AT x.b FROM t AS x",
+        "SELECT a FROM t OUTER UNION SELECT a FROM t",
+        "SELECT a FROM t UNION SELECT a FROM t ORDER BY a",
         "SELECT a FROM t GROUP BY a GROUP AS g",
-        "SELECT x FROM t AS x AT i",
+        "SELECT x FROM t AS x BY i",
+        "SELECT v FROM UNPIVOT {'a': 1} AS v",
+        "PIVOT x.a AT x.b FROM t AS x ORDER BY x.a",
+        "WITH q AS (SELECT a FROM t) SELECT * FROM q",
         "DATE '2020-01-01'",
     ] {
         let (_, problems) = plan(sql);
@@ -1734,5 +1736,248 @@ fn after_an_aggregation_a_name_qualified_by_another_keys_source_is_not_a_key() {
     assert!(
         problems.contains(&ProblemCode::VarRefNotFound),
         "{sql}: {problems:?}"
+    );
+}
+
+/// The root of `sql`'s plan, with the problems `expected`.
+fn planned(sql: &str, expected: &[ProblemCode]) -> Plan {
+    let (p, problems) = plan(sql);
+    assert_eq!(problems, expected, "{sql}");
+    p
+}
+
+#[test]
+fn set_operations_are_typed_by_the_column_supertypes() {
+    let p = planned("SELECT a FROM t UNION ALL SELECT a FROM t", &[]);
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
+    let RexOp::Select { input, .. } = root(&p).op() else {
+        panic!("{}", p.dump());
+    };
+    assert!(
+        matches!(input.op(), RelOp::Union { all: true, .. }),
+        "{}",
+        p.dump()
+    );
+    // Columns of other names are named `_`, on both sides.
+    assert_eq!(
+        ty("SELECT a FROM t INTERSECT SELECT a AS z FROM t"),
+        bag(row(&[("_", int())]))
+    );
+    // A side of another type is cast to the supertype.
+    let p = planned("SELECT a FROM t EXCEPT SELECT i AS a FROM nums", &[]);
+    let numeric = PartiqlShape::of(Static::NumericP(12, 2));
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", numeric.clone())])));
+    let RexOp::Select { input, .. } = root(&p).op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Except { left, .. } = input.op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Project { projections, .. } = left.op() else {
+        panic!("{}", p.dump());
+    };
+    let RexOp::Struct { fields, .. } = projections[0].op() else {
+        panic!("{}", p.dump());
+    };
+    let RexOp::Cast { .. } = fields[0].value().op() else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(fields[0].value().ty(), &numeric);
+    // Nested set operations, in parentheses or not.
+    assert_eq!(
+        ty("(SELECT a FROM t UNION SELECT a FROM t) INTERSECT SELECT a FROM t"),
+        bag(row(&[("a", int())]))
+    );
+    assert_eq!(
+        ty("SELECT DISTINCT a FROM t UNION SELECT a FROM t EXCEPT SELECT a FROM t"),
+        bag(row(&[("a", int())]))
+    );
+}
+
+#[test]
+fn set_operations_without_common_column_types_stop_typing() {
+    for sql in [
+        // No supertype.
+        "SELECT a FROM t UNION SELECT b AS a FROM t",
+        // Another number of columns.
+        "SELECT a FROM t EXCEPT SELECT a, b FROM t",
+        // A DYNAMIC column.
+        "SELECT x.a FROM anything AS x INTERSECT SELECT a FROM t",
+    ] {
+        let p = planned(
+            sql,
+            &[
+                ProblemCode::SetOpSchemaIncompatible,
+                ProblemCode::InternalError,
+            ],
+        );
+        assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{}", p.dump());
+    }
+    // Typing stops: a later problem is not reported.
+    planned(
+        "SELECT a FROM t UNION SELECT b FROM t UNION SELECT nope FROM t",
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
+    );
+}
+
+#[test]
+fn set_operations_of_other_forms_are_reported() {
+    for sql in [
+        "SELECT VALUE a FROM t UNION SELECT VALUE a FROM t",
+        "1 IN (SELECT a FROM t UNION SELECT a FROM t)",
+        "[(SELECT a FROM t UNION SELECT a FROM t)]",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(
+            !problems.is_empty() && problems.iter().all(|c| *c == ProblemCode::NotImplemented),
+            "{sql}: {problems:?}"
+        );
+    }
+}
+
+/// The exclusions of a `SELECT` plan, and the type of the rows the projection reads.
+fn exclusions(plan: &Plan) -> (&[partiql_ir::Exclusion], &partiql_ir::RelType) {
+    let (_, input) = projection(plan);
+    let RelOp::Exclude { exclusions, .. } = input.op() else {
+        panic!("no exclude: {}", plan.dump());
+    };
+    (exclusions, input.ty())
+}
+
+#[test]
+fn exclude_removes_fields_from_the_bindings() {
+    let p = planned("SELECT * EXCLUDE t.a FROM t", &[]);
+    assert_eq!(root(&p).ty(), &bag(row(&[("b", string())])));
+    let (ex, rows) = exclusions(&p);
+    assert_eq!(rows.fields()[0].ty(), &row(&[("b", string())]));
+    assert_eq!(ex.len(), 1);
+    // The variable is typed as the result of the SELECT, as in the reference typing results.
+    assert_eq!(ex[0].var().ty(), root(&p).ty());
+    // A symbol matches ignoring case, a key exactly.
+    assert_eq!(
+        ty("SELECT * EXCLUDE d.x FROM dup AS d"),
+        bag(row(&[("y", int()), ("Y", int())]))
+    );
+    assert_eq!(
+        ty("SELECT * EXCLUDE d.\"x\", d['Y'] FROM dup AS d"),
+        bag(row(&[("X", string()), ("y", int())]))
+    );
+    // `.*` removes every field; a path through a collection applies to its elements.
+    assert_eq!(ty("SELECT * EXCLUDE t.* FROM t"), bag(row(&[])));
+    assert_eq!(
+        ty("SELECT * EXCLUDE n.arr[*] FROM nums AS n"),
+        bag(row(&[
+            ("i", PartiqlShape::of(Static::NumericP(10, 2))),
+            ("arr", array(int()))
+        ]))
+    );
+    assert_eq!(
+        ty("SELECT * EXCLUDE x.r[*].c FROM [{'r': [{'c': 1, 'd': 2}]}] AS x"),
+        bag(row(&[("r", array(row(&[("d", int())])))]))
+    );
+}
+
+#[test]
+fn exclude_paths_of_a_binding_merge_into_one_tree() {
+    // A path that ends where another continues removes the longer one.
+    let p = planned(
+        "SELECT * EXCLUDE x.a, x.a.b, x.c FROM [{'a': {'b': 1}, 'c': 2, 'd': 3}] AS x",
+        &[],
+    );
+    let (ex, _) = exclusions(&p);
+    assert_eq!(ex.len(), 1);
+    assert_eq!(ex[0].items().len(), 2);
+    assert!(ex[0].items().iter().all(|i| i.items().is_empty()));
+    assert_eq!(root(&p).ty(), &bag(row(&[("d", int())])));
+    // One exclusion per binding, in the order of their first paths.
+    let p = planned("SELECT * EXCLUDE u.b, s.a, u.a FROM t AS s, t AS u", &[]);
+    let (ex, rows) = exclusions(&p);
+    let offsets: Vec<_> = ex
+        .iter()
+        .map(|e| match e.var().op() {
+            RexOp::Var { offset, .. } => *offset,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(offsets, [1, 0]);
+    assert_eq!(ex[0].items().len(), 2);
+    assert_eq!(rows.fields()[0].ty(), &row(&[("b", string())]));
+    assert_eq!(rows.fields()[1].ty(), &row(&[]));
+}
+
+#[test]
+fn exclude_paths_that_match_nothing_are_reported() {
+    for sql in [
+        // No such field.
+        "SELECT * EXCLUDE t.c FROM t",
+        // A collection step on a row, a struct step on an array.
+        "SELECT * EXCLUDE t.a[*] FROM t",
+        "SELECT * EXCLUDE n.arr.x FROM nums AS n",
+        // A step into an open struct.
+        "SELECT x.a EXCLUDE x.a FROM opens AS x",
+    ] {
+        let p = planned(sql, &[ProblemCode::InvalidExcludePath]);
+        // The path is kept, and no type changes.
+        let (ex, _) = exclusions(&p);
+        assert_eq!(ex.len(), 1, "{sql}");
+    }
+    // A path whose variable is no binding is left out.
+    let p = planned(
+        "SELECT * EXCLUDE s.a FROM t",
+        &[ProblemCode::InvalidExcludePath, ProblemCode::VarRefNotFound],
+    );
+    assert!(exclusions(&p).0.is_empty());
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int()), ("b", string())])));
+}
+
+#[test]
+fn pivot_is_an_open_struct() {
+    let p = planned("PIVOT x.a AT x.b FROM t AS x WHERE x.a > 0", &[]);
+    let RexOp::Pivot {
+        input, key, value, ..
+    } = root(&p).op()
+    else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(root(&p).ty().kind(), Some(ShapeKind::Struct));
+    assert!(matches!(input.op(), RelOp::Filter { .. }), "{}", p.dump());
+    assert_eq!(key.ty(), &string());
+    assert_eq!(value.ty(), &int());
+}
+
+#[test]
+fn unpivot_binds_the_keys_then_the_values() {
+    assert_eq!(
+        ty("SELECT k, v FROM UNPIVOT {'a': 1, 'b': 2} AS v AT k"),
+        bag(row(&[("k", string()), ("v", int())]))
+    );
+    // Fields of several types, or of an open struct: DYNAMIC values.
+    assert_eq!(
+        ty("SELECT VALUE v FROM UNPIVOT {'a': 1, 'b': 'x'} AS v AT k"),
+        bag(PartiqlShape::Dynamic)
+    );
+    assert_eq!(
+        ty("SELECT VALUE v FROM opens AS o, UNPIVOT o AS v AT k"),
+        bag(PartiqlShape::Dynamic)
+    );
+    let (_, problems) = plan("SELECT VALUE v FROM UNPIVOT 1 AS v AT k");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+}
+
+#[test]
+fn at_binds_each_position_as_a_bigint() {
+    let p = planned("SELECT x, i FROM t AS x AT i", &[]);
+    let (_, input) = projection(&p);
+    assert!(matches!(input.op(), RelOp::Iterate { .. }), "{}", p.dump());
+    let bigint = PartiqlShape::of(Static::Int64);
+    assert_eq!(
+        root(&p).ty(),
+        &bag(row(&[
+            ("x", row(&[("a", int()), ("b", string())])),
+            ("i", bigint)
+        ]))
     );
 }

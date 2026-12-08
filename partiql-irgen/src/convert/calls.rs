@@ -115,6 +115,9 @@ impl Converter<'_> {
     pub(super) fn in_(&mut self, i: &ast::In) -> Rex {
         let lhs = self.expr(&i.lhs);
         match &*i.rhs {
+            ast::Expr::Query(q) if matches!(q.node.set.node, ast::QuerySet::BagOp(_)) => {
+                self.not_implemented("IN with a set operation")
+            }
             ast::Expr::Query(q) => {
                 let sql_select = is_sql_select(&q.node);
                 let rhs = self.nested(1, |c| c.query(&q.node, Position::From));

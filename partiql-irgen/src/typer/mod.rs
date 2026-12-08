@@ -22,7 +22,10 @@
 //!   (duplicates kept), else a `STRUCT`; a collection's element type is
 //!   [`shapes::collapse_literals`] of its values' types (`DYNAMIC` when empty);
 //! - `TUPLEUNION` concatenates the fields of `ROW` arguments; the `TUPLEUNION` of `SELECT *`
-//!   and `x.*` items becomes a struct constructor when every argument is a row.
+//!   and `x.*` items becomes a struct constructor when every argument is a row;
+//! - `FROM x AS v AT i` binds `v` as a scan does, then `i` as a `BIGINT`; `UNPIVOT`: see
+//!   [`Typer::unpivot`]; `PIVOT` is an open `STRUCT`;
+//! - `UNION`, `INTERSECT` and `EXCEPT`: see [`setops`]; EXCLUDE: see [`exclude`].
 //!
 //! Table schemas are first normalized to the typer's type set ([`shapes::normalize`]).
 //!
@@ -31,8 +34,10 @@
 //! step on a non-struct or a key a row does not have) and the others as `Dynamic`.
 
 mod calls;
+mod exclude;
 mod routines;
 mod scope;
+mod setops;
 pub(crate) mod shapes;
 
 use std::rc::Rc;
@@ -78,6 +83,9 @@ pub(crate) struct Typer<'s> {
     problems: &'s mut Vec<Problem>,
     /// Whether a size limit was reported (it is reported once).
     limited: bool,
+    /// Whether typing stopped (a set operation's sides have no common type): the rest of the
+    /// statement is not typed, reports nothing more, and the statement is an error node.
+    aborted: bool,
     /// The size of the plan built so far for the statement, from the work of converting it
     /// ([`crate::MAX_PLAN_SIZE`]).
     size: usize,
@@ -95,6 +103,7 @@ impl<'s> Typer<'s> {
             session,
             problems,
             limited,
+            aborted: false,
             size,
         }
     }
@@ -118,7 +127,7 @@ impl<'s> Typer<'s> {
     }
 
     fn limit_exceeded(&mut self, message: &str) {
-        if !self.limited {
+        if !self.limited && !self.aborted {
             self.limited = true;
             self.problems
                 .push(Problem::new(ProblemCode::LimitExceeded, message));
@@ -128,7 +137,16 @@ impl<'s> Typer<'s> {
     /// Types the statement's expression, which sees no bindings and resolves tables first.
     pub(crate) fn statement(&mut self, root: &Rex) -> IrRex {
         let scopes = Scopes::default().push(Rc::new(vec![]));
-        self.rex(root, &scopes, Strategy::Global).rex
+        let rex = self.rex(root, &scopes, Strategy::Global).rex;
+        if self.aborted {
+            return IrRex::error();
+        }
+        rex
+    }
+
+    /// Stops typing the statement: the rest is not typed and reports nothing more.
+    fn abort(&mut self) {
+        self.aborted = true;
     }
 
     /// Reports `code` and returns an error node that its parents see as `ty`.
@@ -146,6 +164,9 @@ impl<'s> Typer<'s> {
     /// (A simple `CASE` types its operand once per `WHEN`, repeating its problems, so nested
     /// ones would multiply them.)
     fn report(&mut self, code: ProblemCode, message: impl Into<String>) {
+        if self.aborted {
+            return;
+        }
         if self.problems.len() >= crate::MAX_PROBLEMS {
             self.limit_exceeded("too many problems: no more are reported");
             return;
@@ -188,6 +209,26 @@ impl<'s> Typer<'s> {
                     qualifiers: vec![None],
                 }
             }
+            RelOp::Iterate(rex) => {
+                let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
+                let element = shapes::source_element(&t.ty);
+                let ranged_as_itself = !matches!(
+                    t.ty.kind(),
+                    Some(ShapeKind::Array | ShapeKind::Bag | ShapeKind::Dynamic)
+                );
+                // The position is a BIGINT, whatever the source.
+                let ty = relation(
+                    &rel.bindings,
+                    [element, PartiqlShape::of(Static::Int64)],
+                    false,
+                );
+                TypedRel {
+                    rel: IrRel::iterate(ty, t.rex),
+                    missing: vec![t.missing && ranged_as_itself, false],
+                    qualifiers: vec![None, None],
+                }
+            }
+            RelOp::Unpivot(rex) => self.unpivot(rel, rex, outer),
             RelOp::Filter(input, predicate) => {
                 // The predicate's type is not checked, as in the reference typing results.
                 let input = self.rel(input, outer);
@@ -273,6 +314,10 @@ impl<'s> Typer<'s> {
                     qualifiers: input.qualifiers,
                 }
             }
+            RelOp::SetOp(kind, all, left, right) => {
+                self.set_op(rel, *kind, *all, left, right, outer)
+            }
+            RelOp::Exclude(input, paths) => self.exclude(input, paths, outer),
             RelOp::Error => self.error_rel(rel),
         }
     }
@@ -280,7 +325,7 @@ impl<'s> Typer<'s> {
     /// Types an expression, charging its node and type to the plan size. Once the plan is too
     /// large, the rest of the statement is planned as error nodes, which costs nothing more.
     fn rex(&mut self, rex: &Rex, scopes: &Scopes, strategy: Strategy) -> Typed {
-        if self.exhausted() {
+        if self.exhausted() || self.aborted {
             return Typed {
                 rex: IrRex::error(),
                 ty: PartiqlShape::Dynamic,
@@ -427,9 +472,34 @@ impl<'s> Typer<'s> {
                 } else {
                     shapes::builder().new_bag_of(row)
                 };
+                let rel = exclude::retype_exclusions(rel, &ty);
                 Typed::of(IrRex::select(ty, rel, constructor))
             }
             Rex::Subquery(rel) => self.subquery(rel, scopes),
+            Rex::Pivot(rel) => {
+                let RelOp::Project(input, parts) = &rel.op else {
+                    // Not reachable: the converter builds a projection.
+                    return self.error(
+                        ProblemCode::InternalError,
+                        "a PIVOT without its key and value",
+                        PartiqlShape::Dynamic,
+                    );
+                };
+                let [key, value] = parts.as_slice() else {
+                    return self.error(
+                        ProblemCode::InternalError,
+                        "a PIVOT without its key and value",
+                        PartiqlShape::Dynamic,
+                    );
+                };
+                let input = self.rel(input, scopes);
+                let inner = scopes.push(input.schema());
+                let key = self.rex(key, &inner, Strategy::Local);
+                let value = self.rex(value, &inner, Strategy::Local);
+                // The fields are known only when the query runs.
+                let ty = shapes::builder().new_struct_of_dyn();
+                Typed::of(IrRex::pivot(ty, input.rel, key.rex, value.rex))
+            }
             Rex::Failed(operand) => {
                 // Typed for its problems only.
                 let _ = self.rex(operand, scopes, strategy);
@@ -444,6 +514,40 @@ impl<'s> Typer<'s> {
                 ty: PartiqlShape::Dynamic,
                 missing: false,
             },
+        }
+    }
+
+    /// `UNPIVOT x AS v AT k`: the key is a `STRING`; the value is the type of the fields of a
+    /// `ROW` when they all have one, else `DYNAMIC`, and `DYNAMIC` for an open `STRUCT` or a
+    /// `DYNAMIC` value, as in the reference typing results.
+    fn unpivot(&mut self, rel: &Rel, rex: &Rex, outer: &Scopes) -> TypedRel {
+        let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
+        let value = match t.ty.kind() {
+            Some(ShapeKind::Row) => match shapes::row_fields(&t.ty) {
+                Some(fields) if !fields.is_empty() => {
+                    Some(shapes::any_of(fields.iter().map(|(_, ty)| *ty)))
+                }
+                _ => None,
+            },
+            Some(ShapeKind::Struct | ShapeKind::Dynamic) => Some(PartiqlShape::Dynamic),
+            _ => None,
+        };
+        let Some(value) = value else {
+            self.report(
+                ProblemCode::NotImplemented,
+                "not implemented yet: UNPIVOT of a value that is not a struct, or of an empty row",
+            );
+            return self.error_rel(rel);
+        };
+        let ty = relation(
+            &rel.bindings,
+            [PartiqlShape::of(Static::String), value],
+            false,
+        );
+        TypedRel {
+            rel: IrRel::unpivot(ty, t.rex),
+            missing: vec![false, false],
+            qualifiers: vec![None, None],
         }
     }
 

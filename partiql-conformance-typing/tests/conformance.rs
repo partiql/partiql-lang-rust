@@ -125,13 +125,15 @@ fn reading(code: ProblemCode) -> Reading {
         | ProblemCode::FunctionTypeMismatch
         | ProblemCode::AlwaysMissing
         | ProblemCode::UndefinedCast
-        | ProblemCode::TypeUnexpected => Reading::TypeError,
+        | ProblemCode::TypeUnexpected
+        | ProblemCode::InvalidExcludePath => Reading::TypeError,
         // Error-severity problems of the query (no such routine, an ambiguous one, a type
         // parameter out of range, an ambiguous ORDER BY name, a scalar subquery of other than
         // one column): the statement is not typed.
         ProblemCode::FunctionNotFound
         | ProblemCode::VarRefAmbiguous
         | ProblemCode::DegreeViolationScalarSubquery
+        | ProblemCode::SetOpSchemaIncompatible
         | ProblemCode::FunctionAmbiguous
         | ProblemCode::InvalidType
         | ProblemCode::InternalError

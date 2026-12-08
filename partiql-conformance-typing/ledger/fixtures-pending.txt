@@ -1,51 +1,8 @@
 # Fixture inputs the typed planner does not pass yet, with the reason (see src/ledger.rs).
 basics/expr-30: the parser does not keep the parentheses of IN (x), which make x a list
-schema_inferencer/exclude-01: not implemented yet: EXCLUDE
-schema_inferencer/exclude-02: not implemented yet: EXCLUDE
-schema_inferencer/exclude-03: not implemented yet: EXCLUDE
-schema_inferencer/exclude-04: not implemented yet: EXCLUDE
-schema_inferencer/exclude-05: not implemented yet: EXCLUDE
-schema_inferencer/exclude-06: not implemented yet: EXCLUDE
-schema_inferencer/exclude-07: not implemented yet: EXCLUDE
-schema_inferencer/exclude-08: not implemented yet: EXCLUDE
-schema_inferencer/exclude-09: not implemented yet: EXCLUDE
-schema_inferencer/exclude-10: not implemented yet: EXCLUDE
-schema_inferencer/exclude-11: not implemented yet: EXCLUDE
-schema_inferencer/exclude-12: not implemented yet: EXCLUDE
-schema_inferencer/exclude-13: not implemented yet: EXCLUDE
-schema_inferencer/exclude-14: not implemented yet: EXCLUDE
-schema_inferencer/exclude-15: not implemented yet: EXCLUDE
-schema_inferencer/exclude-16: not implemented yet: EXCLUDE
-schema_inferencer/exclude-17: not implemented yet: EXCLUDE
-schema_inferencer/exclude-18: not implemented yet: EXCLUDE
-schema_inferencer/exclude-19: not implemented yet: EXCLUDE
-schema_inferencer/exclude-20: not implemented yet: EXCLUDE
-schema_inferencer/exclude-21: not implemented yet: EXCLUDE
-schema_inferencer/exclude-22: not implemented yet: EXCLUDE
-schema_inferencer/exclude-23: not implemented yet: EXCLUDE
-schema_inferencer/exclude-24: not implemented yet: EXCLUDE
-schema_inferencer/exclude-25: not implemented yet: EXCLUDE
-schema_inferencer/exclude-26: not implemented yet: EXCLUDE
-schema_inferencer/exclude-27: not implemented yet: EXCLUDE
-schema_inferencer/exclude-28: not implemented yet: EXCLUDE
-schema_inferencer/exclude-29: not implemented yet: EXCLUDE
-schema_inferencer/exclude-30: not implemented yet: EXCLUDE
-schema_inferencer/exclude-31: not implemented yet: EXCLUDE
-schema_inferencer/exclude-32: not implemented yet: EXCLUDE
-schema_inferencer/exclude-33: not implemented yet: EXCLUDE
-schema_inferencer/exclude-34: not implemented yet: EXCLUDE
-schema_inferencer/exclude-35: not implemented yet: EXCLUDE
-schema_inferencer/exclude-36: not implemented yet: EXCLUDE
-schema_inferencer/exclude-37: not implemented yet: EXCLUDE
-schema_inferencer/exclude-38: not implemented yet: EXCLUDE
-schema_inferencer/exclude-39: not implemented yet: EXCLUDE
-schema_inferencer/exclude-40: not implemented yet: EXCLUDE
-schema_inferencer/pivot-00: not implemented yet: PIVOT
-schema_inferencer/sanity-07: not implemented yet: FROM ... AT
 tpc_ds/query02: not implemented yet: WITH
 tpc_ds/query04: not implemented yet: WITH
 tpc_ds/query05: not implemented yet: WITH
-tpc_ds/query08: not implemented yet: set operations
 tpc_ds/query11: not implemented yet: WITH
 tpc_ds/query12: the reference does not parse the text
 tpc_ds/query14: the reference does not parse the text
@@ -61,7 +18,6 @@ tpc_ds/query32: the reference does not parse the text
 tpc_ds/query33: not implemented yet: WITH
 tpc_ds/query36: not implemented yet: window functions
 tpc_ds/query37: typed literals are not planned yet
-tpc_ds/query38: not implemented yet: set operations
 tpc_ds/query39: the reference does not parse the text
 tpc_ds/query40: typed literals are not planned yet
 tpc_ds/query44: not implemented yet: window functions
@@ -79,14 +35,11 @@ tpc_ds/query60: not implemented yet: WITH
 tpc_ds/query62: the reference does not parse the text
 tpc_ds/query63: the reference does not parse the text
 tpc_ds/query64: not implemented yet: WITH
-tpc_ds/query66: not implemented yet: set operations
 tpc_ds/query67: the reference does not parse the text
 tpc_ds/query70: not implemented yet: window functions
-tpc_ds/query71: not implemented yet: set operations
 tpc_ds/query72: typed literals are not planned yet
 tpc_ds/query74: not implemented yet: WITH
 tpc_ds/query75: not implemented yet: WITH
-tpc_ds/query76: not implemented yet: set operations
 tpc_ds/query77: not implemented yet: WITH
 tpc_ds/query78: not implemented yet: WITH
 tpc_ds/query80: not implemented yet: WITH
@@ -94,7 +47,6 @@ tpc_ds/query81: not implemented yet: WITH
 tpc_ds/query82: typed literals are not planned yet
 tpc_ds/query83: not implemented yet: WITH
 tpc_ds/query86: not implemented yet: window functions
-tpc_ds/query87: not implemented yet: set operations
 tpc_ds/query89: the reference does not parse the text
 tpc_ds/query92: the reference does not parse the text
 tpc_ds/query94: the reference does not parse the text

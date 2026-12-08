@@ -8,13 +8,14 @@
 //! EXPERIMENTAL: the planner types a part of the language and may change until the
 //! typed-plan RFC settles. Handled: FROM over sources (a table, a variable or any expression)
 //! and their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
-//! GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT, OFFSET, `SELECT DISTINCT`,
-//! `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, scalar subqueries, variables, paths
-//! (symbol, key and index steps), literals, struct, array and bag constructors, `TUPLEUNION`,
-//! nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`, `LIKE`,
-//! `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
-//! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
-//! `CURRENT_DATE`. Everything else (set operations, EXCLUDE, PIVOT/UNPIVOT, `FROM ... AT/BY`,
+//! `FROM ... AT`, `UNPIVOT` with `AT`, GROUP BY and the aggregation calls, HAVING, ORDER BY,
+//! LIMIT, OFFSET, `SELECT DISTINCT`, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`,
+//! EXCLUDE, `PIVOT`, `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists, scalar subqueries,
+//! variables, paths (symbol, key and index steps), literals, struct, array and bag
+//! constructors, `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and
+//! predicates (`IS`, `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along
+//! the session's routine path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes
+//! `CURRENT_USER` and `CURRENT_DATE`. Everything else (`OUTER` set operations, `FROM ... BY`,
 //! WITH, LET, GROUP AS, window functions, typed literals, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
