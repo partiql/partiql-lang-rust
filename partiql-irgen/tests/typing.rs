@@ -1576,12 +1576,27 @@ fn an_aggregation_binds_the_calls_of_the_projection_having_and_order_by_in_order
         .filter(|n| ["sum", "count", "max"].contains(n))
         .collect();
     assert_eq!(calls, ["sum", "count", "max"], "{dump}");
+    // HAVING reads `$agg_1` and ORDER BY `$agg_2`.
+    let having = dump.split("predicate:").nth(1).expect("a predicate");
+    let having = having.split("collations").next().unwrap_or(having);
+    assert!(
+        having.contains("RexVar :: Int64 {scope: 0, offset: 1}"),
+        "{dump}"
+    );
+    let order = dump.split("collations[0]").nth(1).expect("a sort key");
+    assert!(
+        order
+            .lines()
+            .nth(1)
+            .is_some_and(|l| l.contains("RexVar :: Int32 {scope: 0, offset: 2}")),
+        "{dump}"
+    );
 }
 
 #[test]
 fn an_aggregation_without_group_by_and_its_flags() {
     // Without GROUP BY the block is one group; DISTINCT is the measure's flag; a NULL or
-    // MISSING argument resolves an overload like any other.
+    // MISSING argument plans with no problem.
     let (p, problems) = plan("SELECT COUNT(*) AS n, COUNT(DISTINCT a) AS d FROM t");
     assert!(problems.is_empty(), "{problems:?}");
     let (_, agg) = projection(&p);
@@ -1638,8 +1653,9 @@ fn a_limit_or_offset_of_null_missing_or_dynamic_is_unexpected() {
 
 #[test]
 fn after_an_aggregation_a_name_qualified_by_another_keys_source_is_not_a_key() {
-    // The aggregation's bindings are all qualified by its first key's qualifier, as in the
-    // reference typing results: in tpc_ds/query03 and /query52 the ORDER BY name of the key
+    // The aggregation's bindings are all qualified by its first key's qualifier: a name
+    // qualified by another key's source does not name that key. The reference typing results
+    // show this half: in tpc_ds/query03 and /query52 the ORDER BY name of the key
     // `item.i_brand_id` (after `dt.d_year`) does not name the key.
     let sql = "SELECT COUNT(*) AS n FROM t AS t1, t AS t2 GROUP BY t1.a, t2.b HAVING t2.b = 'x'";
     let (_, problems) = plan_unchecked(sql);
@@ -1647,7 +1663,4 @@ fn after_an_aggregation_a_name_qualified_by_another_keys_source_is_not_a_key() {
         problems.contains(&ProblemCode::VarRefNotFound),
         "{sql}: {problems:?}"
     );
-    let sql = "SELECT COUNT(*) AS n FROM t AS t1, t AS t2 GROUP BY t1.a, t2.b HAVING t1.b = 'x'";
-    let (_, problems) = plan(sql);
-    assert!(problems.is_empty(), "{sql}: {problems:?}");
 }

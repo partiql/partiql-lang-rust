@@ -717,10 +717,13 @@ impl<'p> Converter<'p> {
             ast::JoinKind::Inner | ast::JoinKind::Cross => JoinKind::Inner,
             #[allow(unreachable_patterns)]
             _ => {
+                // The sides are converted, so that their names stay bound and numbered.
+                let left = self.from(&j.left, sources);
+                let right = self.from(&j.right, sources);
                 self.not_implemented("this join kind");
                 return Rel {
                     op: RelOp::Error,
-                    bindings: vec![],
+                    bindings: left.bindings.into_iter().chain(right.bindings).collect(),
                     qualifier: None,
                 };
             }
