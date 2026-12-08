@@ -1254,6 +1254,7 @@ fn each_order_by_spec_has_its_order_and_nulls() {
         ("DESC NULLS FIRST", Order::Desc, Nulls::First),
         ("DESC NULLS LAST", Order::Desc, Nulls::Last),
         ("NULLS FIRST", Order::Asc, Nulls::First),
+        ("NULLS LAST", Order::Asc, Nulls::Last),
     ] {
         let sql = format!("SELECT a FROM t ORDER BY a {spec}");
         let (p, problems) = plan(&sql);
@@ -1630,10 +1631,10 @@ fn an_aggregation_binds_the_calls_of_the_projection_having_and_order_by_in_order
 
 #[test]
 fn an_aggregation_without_group_by_and_its_flags() {
-    // Without GROUP BY the block is one group; DISTINCT is the measure's flag. A NULL or
-    // MISSING argument (UNKNOWN) takes the DYNAMIC overload and is passed as it is, with no
-    // cast, as the reference typing results record for UNKNOWN arguments (`tpc_ds/query03`,
-    // `schema_inferencer/aggs-01`).
+    // Without GROUP BY the block is one group; DISTINCT is the measure's flag. An UNKNOWN
+    // argument takes the DYNAMIC overload and is passed as it is, with no cast, as the reference
+    // typing results record for an unresolved argument (`tpc_ds/query03`,
+    // `schema_inferencer/aggs-01`); no record has a NULL or MISSING literal argument.
     let (p, problems) = plan("SELECT COUNT(*) AS n, COUNT(DISTINCT a) AS d FROM t");
     assert!(problems.is_empty(), "{problems:?}");
     let (_, agg) = projection(&p);
@@ -1661,7 +1662,7 @@ fn an_aggregation_without_group_by_and_its_flags() {
             p.dump()
         );
     }
-    // So does a VARIANT argument.
+    // So does a VARIANT argument (no record has one).
     let (p, problems) = plan("SELECT SUM(x.v) AS s FROM variants AS x");
     assert!(problems.is_empty(), "{problems:?}");
     let (_, agg) = projection(&p);
@@ -1669,14 +1670,19 @@ fn an_aggregation_without_group_by_and_its_flags() {
         panic!("not an aggregate: {}", p.dump());
     };
     assert_eq!(measures[0].agg().specific(), "sum(DYNAMIC)", "{}", p.dump());
-    assert!(
-        matches!(
-            measures[0].args()[0].op(),
-            RexOp::PathKey { .. } | RexOp::PathSymbol { .. }
-        ),
+    assert_eq!(
+        measures[0].agg().params(),
+        [PartiqlShape::Dynamic],
         "{}",
         p.dump()
     );
+    let arg = &measures[0].args()[0];
+    assert!(
+        matches!(arg.op(), RexOp::PathKey { .. } | RexOp::PathSymbol { .. }),
+        "{}",
+        p.dump()
+    );
+    assert_eq!(arg.ty().kind(), Some(ShapeKind::Variant), "{}", p.dump());
 }
 
 #[test]

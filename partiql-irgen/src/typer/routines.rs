@@ -548,10 +548,10 @@ fn choose_agg(found: &FoundAgg, args: &[PartiqlShape]) -> Option<AggResolution> 
             }
         }
     }
-    // 2. The last overload that takes the arguments. An argument passes to a DYNAMIC parameter
-    // as it is, and a DYNAMIC argument is cast to the parameter, as the reference typing results
-    // record. So an UNKNOWN or VARIANT argument of a built-in aggregation takes its last,
-    // DYNAMIC overload uncast (`tpc_ds/query03`, `schema_inferencer/aggs-01`).
+    // 2. The last overload that takes the arguments; an argument passes to a DYNAMIC parameter
+    // as it is. A built-in aggregation's DYNAMIC overload is its last, so an UNKNOWN argument
+    // takes it uncast, as the reference typing results record (`tpc_ds/query03`,
+    // `schema_inferencer/aggs-01`). So does a VARIANT argument, which no record has.
     let mut chosen = None;
     'candidates: for overload in &found.overloads {
         let Some(i) = instance(overload) else {
