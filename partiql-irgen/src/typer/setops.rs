@@ -6,6 +6,15 @@
 //! different type is cast to the field's supertype, and a renamed field takes the new name. Sides
 //! of a different degree, a column without a supertype, or a supertype with `DYNAMIC` in it make
 //! the operation fail.
+//!
+//! Only the top-level row of a projection is rebuilt. A field whose value is itself a row of
+//! other names or types (`{'x': a}` against `{'y': a}`) is cast whole to the merged row type
+//! (`Row{_: ..}`), as any field value of another type is; no record has a nested row in a set
+//! operation. The plan states the type; what a cast from one row type to another does to field
+//! names when evaluated is the evaluator's to define.
+//!
+//! A side's EXCLUDE variables keep the types of their bindings: the side is no `SELECT` of its
+//! own (see [`super::exclude`]).
 
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, RelType, Rex as IrRex, RexOp, StructEntry};
 use partiql_types::lattice::common_supertype;

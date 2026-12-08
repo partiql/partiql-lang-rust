@@ -322,7 +322,10 @@ impl<'p> Converter<'p> {
             ast::QuerySet::BagOp(op) if q.order_by.is_none() && q.limit_offset.is_none() => {
                 self.nested_or(1, |c| c.set_op(&op.node), || None)
             }
-            ast::QuerySet::Select(_) if is_sql_select(q) => {
+            // A side with its own ORDER BY or LIMIT (in parentheses) has no record.
+            ast::QuerySet::Select(_)
+                if is_sql_select(q) && q.order_by.is_none() && q.limit_offset.is_none() =>
+            {
                 match self.query(q, Position::From) {
                     Rex::Select(rel) => Some(*rel),
                     // The problem is reported.

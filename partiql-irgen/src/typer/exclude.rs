@@ -13,9 +13,10 @@
 //! - a path that matches nothing (a missing field; a struct step on a value that is not a
 //!   `ROW`, an open `STRUCT` included; a collection step on one that is not a collection)
 //!   reports [`ProblemCode::InvalidExcludePath`] and changes no type; a path whose variable is
-//!   no binding also reports [`ProblemCode::VarRefNotFound`], and is left out;
+//!   no binding, or names several, also reports [`ProblemCode::VarRefNotFound`], and is left out;
 //! - each exclusion's variable is typed as the result of the enclosing `SELECT` (see
-//!   [`retype_exclusions`]).
+//!   [`Typer::retype_exclusions`]); in a set operation's side, which is no `SELECT` of its
+//!   own, it keeps the type of its binding (no record has EXCLUDE there).
 
 use partiql_catalog::typed::equals_ignore_case;
 use partiql_ir::{Exclusion, ExclusionItem, Rel as IrRel, RelField, RelOp as IrRelOp, RelType};
@@ -63,6 +64,8 @@ impl Typer<'_> {
                     ProblemCode::InvalidExcludePath,
                     format!("EXCLUDE {}: no such variable", path_text(path)),
                 );
+                // A variable that names several bindings reports this code too, as any variable
+                // does (see `ProblemCode::VarRefNotFound`).
                 self.report(
                     ProblemCode::VarRefNotFound,
                     format!(
@@ -108,7 +111,7 @@ impl Typer<'_> {
         let mut exclusions = Vec::with_capacity(trees.len());
         for (offset, tree) in &trees {
             let (name, ty) = fields[*offset].clone().into_parts();
-            let ty = self.apply(&ty, tree);
+            let ty = self.apply(&ty, tree).unwrap_or(ty);
             fields[*offset] = RelField::new(name, ty.clone());
             let items = tree.iter().map(item).collect();
             match Exclusion::new(ty, 0, *offset as u32, items) {
@@ -164,11 +167,12 @@ impl Typer<'_> {
         }
     }
 
-    /// `ty` with the tree `nodes` removed.
-    fn apply(&mut self, ty: &PartiqlShape, nodes: &[Node]) -> PartiqlShape {
-        // Past the plan size limit the plan is an error: stop changing types.
-        if self.exhausted() {
-            return ty.clone();
+    /// `ty` with the tree `nodes` removed, or `None` when nothing is removed (or the plan is
+    /// past its size limit). A visit copies the type it rebuilds, so it is charged that type's
+    /// size: siblings that match one field (`t.abc.x, t.ABC.x`) each pay for it.
+    fn apply(&mut self, ty: &PartiqlShape, nodes: &[Node]) -> Option<PartiqlShape> {
+        if self.exhausted() || !self.charge(shapes::size(ty)) {
+            return None;
         }
         match ty.kind() {
             Some(ShapeKind::Row) => {
@@ -187,7 +191,7 @@ impl Typer<'_> {
                     }
                     // The step scans the row's fields.
                     if !self.charge(fields.len()) {
-                        return ty.clone();
+                        return None;
                     }
                     if node.last {
                         let before = fields.len();
@@ -196,8 +200,7 @@ impl Typer<'_> {
                     } else {
                         for (n, t) in fields.iter_mut() {
                             if matches_field(&node.step, n) {
-                                let new = self.apply(t, &node.children);
-                                if &new != t {
+                                if let Some(new) = self.apply(t, &node.children) {
                                     *t = new;
                                     changed = true;
                                 }
@@ -205,30 +208,75 @@ impl Typer<'_> {
                         }
                     }
                 }
-                if !changed {
-                    return ty.clone();
-                }
-                shapes::builder()
-                    .new_row(fields.iter().map(|(n, t)| StructField::new(n, t.clone())))
+                changed.then(|| {
+                    shapes::builder()
+                        .new_row(fields.into_iter().map(|(n, t)| StructField::new(&n, t)))
+                })
             }
             Some(kind @ (ShapeKind::Array | ShapeKind::Bag)) => {
-                let element = ty.element_type().cloned().unwrap_or(PartiqlShape::Dynamic);
-                let mut new = element.clone();
+                let mut element = ty.element_type().cloned().unwrap_or(PartiqlShape::Dynamic);
+                let mut changed = false;
                 for node in nodes {
                     if node.step == ExcludeStep::CollWildcard && !node.last {
-                        new = self.apply(&new, &node.children);
+                        if let Some(new) = self.apply(&element, &node.children) {
+                            element = new;
+                            changed = true;
+                        }
                     }
                 }
-                if new == element {
-                    return ty.clone();
-                }
-                if kind == ShapeKind::Array {
-                    shapes::builder().new_array_of(new)
-                } else {
-                    shapes::builder().new_bag_of(new)
-                }
+                changed.then(|| {
+                    if kind == ShapeKind::Array {
+                        shapes::builder().new_array_of(element)
+                    } else {
+                        shapes::builder().new_bag_of(element)
+                    }
+                })
             }
-            _ => ty.clone(),
+            _ => None,
+        }
+    }
+
+    /// `rel`, the relation of a `SELECT` whose result is typed `ty`, with the variable of each
+    /// exclusion of its query block typed `ty`, as in the reference typing results (e.g.
+    /// `excludeCases/008`, whose exclusion of `bar` is typed as the whole result). Each copy of
+    /// `ty` is charged its size; past the plan size limit a variable keeps its type.
+    pub(super) fn retype_exclusions(&mut self, rel: IrRel, ty: &PartiqlShape) -> IrRel {
+        let (rel_ty, op) = rel.into_parts();
+        match op {
+            IrRelOp::Distinct { input, .. } => {
+                let input = self.retype_exclusions(*input, ty);
+                IrRel::distinct(rel_ty, input)
+            }
+            IrRelOp::Project {
+                input, projections, ..
+            } => {
+                let (input_ty, input_op) = input.into_parts();
+                let input = match input_op {
+                    IrRelOp::Exclude {
+                        input: inner,
+                        exclusions,
+                        ..
+                    } => {
+                        let size = shapes::size(ty);
+                        let exclusions = exclusions
+                            .into_iter()
+                            .map(|e| {
+                                if !self.charge(size) {
+                                    return e;
+                                }
+                                let (var, items) = e.into_parts();
+                                let (_, var_op) = var.into_parts();
+                                let var = partiql_ir::Rex::from_parts(ty.clone(), var_op);
+                                Exclusion::from_var(var, items).expect("an exclusion's parts")
+                            })
+                            .collect();
+                        IrRel::exclude(input_ty, *inner, exclusions)
+                    }
+                    other => IrRel::from_parts(input_ty, other),
+                };
+                IrRel::project(rel_ty, input, projections)
+            }
+            other => IrRel::from_parts(rel_ty, other),
         }
     }
 }
@@ -303,40 +351,4 @@ fn path_text(path: &ExcludePath) -> String {
         }
     }
     clip(&out)
-}
-
-/// `rel`, the relation of a `SELECT` whose result is typed `ty`, with the variable of each
-/// exclusion of its query block typed `ty`, as in the reference typing results (e.g.
-/// `excludeCases/008`, whose exclusion of `bar` is typed as the whole result).
-pub(super) fn retype_exclusions(rel: IrRel, ty: &PartiqlShape) -> IrRel {
-    let (rel_ty, op) = rel.into_parts();
-    match op {
-        IrRelOp::Distinct { input, .. } => IrRel::distinct(rel_ty, retype_exclusions(*input, ty)),
-        IrRelOp::Project {
-            input, projections, ..
-        } => {
-            let (input_ty, input_op) = input.into_parts();
-            let input = match input_op {
-                IrRelOp::Exclude {
-                    input: inner,
-                    exclusions,
-                    ..
-                } => {
-                    let exclusions = exclusions
-                        .into_iter()
-                        .map(|e| {
-                            let (var, items) = e.into_parts();
-                            let (_, var_op) = var.into_parts();
-                            let var = partiql_ir::Rex::from_parts(ty.clone(), var_op);
-                            Exclusion::from_var(var, items).expect("an exclusion's parts")
-                        })
-                        .collect();
-                    IrRel::exclude(input_ty, *inner, exclusions)
-                }
-                other => IrRel::from_parts(input_ty, other),
-            };
-            IrRel::project(rel_ty, input, projections)
-        }
-        other => IrRel::from_parts(rel_ty, other),
-    }
 }

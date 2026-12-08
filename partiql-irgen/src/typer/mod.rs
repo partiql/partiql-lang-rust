@@ -472,7 +472,7 @@ impl<'s> Typer<'s> {
                 } else {
                     shapes::builder().new_bag_of(row)
                 };
-                let rel = exclude::retype_exclusions(rel, &ty);
+                let rel = self.retype_exclusions(rel, &ty);
                 Typed::of(IrRex::select(ty, rel, constructor))
             }
             Rex::Subquery(rel) => self.subquery(rel, scopes),

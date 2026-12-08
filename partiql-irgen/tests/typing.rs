@@ -1910,19 +1910,27 @@ fn exclude_paths_of_a_binding_merge_into_one_tree() {
 
 #[test]
 fn exclude_paths_that_match_nothing_are_reported() {
-    for sql in [
+    for (sql, path) in [
         // No such field.
-        "SELECT * EXCLUDE t.c FROM t",
+        ("SELECT * EXCLUDE t.c FROM t", " EXCLUDE t.c"),
         // A collection step on a row, a struct step on an array.
-        "SELECT * EXCLUDE t.a[*] FROM t",
-        "SELECT * EXCLUDE n.arr.x FROM nums AS n",
+        ("SELECT * EXCLUDE t.a[*] FROM t", " EXCLUDE t.a[*]"),
+        (
+            "SELECT * EXCLUDE n.arr.x FROM nums AS n",
+            " EXCLUDE n.arr.x",
+        ),
         // A step into an open struct.
-        "SELECT x.a EXCLUDE x.a FROM opens AS x",
+        ("SELECT x.a EXCLUDE x.a FROM opens AS x", " EXCLUDE x.a"),
     ] {
         let p = planned(sql, &[ProblemCode::InvalidExcludePath]);
         // The path is kept, and no type changes.
-        let (ex, _) = exclusions(&p);
+        let (ex, rows) = exclusions(&p);
         assert_eq!(ex.len(), 1, "{sql}");
+        let without = sql.replace(path, "");
+        assert_eq!(root(&p).ty(), &ty(&without), "{sql}");
+        let (p0, _) = plan(&without);
+        let (_, input) = projection(&p0);
+        assert_eq!(rows, input.ty(), "{sql}");
     }
     // A path whose variable is no binding is left out.
     let p = planned(
@@ -2063,4 +2071,92 @@ fn a_star_item_over_a_position_or_unpivoted_value_is_reported() {
         let (_, problems) = plan(sql);
         assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
     }
+}
+
+/// A FROM source whose one binding `q` is a row of a field `abcdefghij`, a row of `x` and of
+/// `y`, a row of 40 rows of 1,000 fields each: a FROM source within the plan size limit.
+const WIDE_Q: &str =
+    "(SELECT VALUE {'abcdefghij': {'x': 1, 'y': s}} FROM (SELECT ROWS FROM w1000 AS w) AS s) AS q";
+
+fn wide_q() -> String {
+    let rows: Vec<String> = (0..40).map(|i| format!("w AS r{i}")).collect();
+    WIDE_Q.replace("ROWS", &rows.join(", "))
+}
+
+/// The 2^n spellings of `name` in upper and lower case.
+fn case_variants(name: &str, n: usize) -> Vec<String> {
+    (0..1usize << n)
+        .map(|bits| {
+            name.chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i < n && bits & (1 << i) != 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn exclude_paths_into_a_wide_type_are_charged_for_its_size() {
+    // Each spelling of `abcdefghij` is its own node of the tree, and each reads the whole
+    // field it matches.
+    let paths: Vec<String> = case_variants("abcdefghij", 10)
+        .iter()
+        .map(|v| format!("q.{v}.x"))
+        .collect();
+    let sql = format!(
+        "SELECT 1 AS z EXCLUDE {} FROM {}",
+        paths.join(", "),
+        wide_q()
+    );
+    let (_, problems) = plan(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn exclusion_variables_typed_as_a_wide_result_are_charged_for_it() {
+    // Each exclusion's variable is typed as the whole result.
+    let sources: Vec<String> = (1..=40).map(|i| format!("t AS x{i}")).collect();
+    let paths: Vec<String> = (1..=40).map(|i| format!("x{i}.a")).collect();
+    let sql = format!(
+        "SELECT q AS g EXCLUDE {} FROM {}, {}",
+        paths.join(", "),
+        sources.join(", "),
+        wide_q()
+    );
+    let (_, problems) = plan(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_set_operation_side_with_order_by_or_limit_is_reported() {
+    for sql in [
+        "(SELECT a FROM t ORDER BY a LIMIT 1) UNION SELECT a FROM t",
+        "SELECT a FROM t INTERSECT (SELECT a FROM t LIMIT 1)",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+    }
+}
+
+#[test]
+fn an_ambiguous_exclude_variable_is_reported_as_any_ambiguous_variable() {
+    // As for any variable outside ORDER BY: VAR_REF_NOT_FOUND, and the path is left out.
+    let (p, problems) = plan("SELECT 1 AS q EXCLUDE x.b FROM t AS x, t AS X");
+    assert_eq!(
+        problems,
+        [ProblemCode::InvalidExcludePath, ProblemCode::VarRefNotFound]
+    );
+    assert!(exclusions(&p).0.is_empty());
 }
