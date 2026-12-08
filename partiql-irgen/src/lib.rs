@@ -71,6 +71,9 @@ use partiql_parser::Parsed;
 /// deeper part as an error node; a typed plan that is still deeper (its shapes nest too) is
 /// replaced by an error node, with the same problem.
 ///
+/// Each join is a level, and a FROM list joins its sources left-deep, so a top-level query
+/// block plans at most 58 FROM sources (fewer when nested).
+///
 /// It is half of [`partiql_ir::MAX_DEPTH`], the depth `partiql_ir::validate` and
 /// `Plan::dump` are sized for on a 2 MiB thread stack in a debug build, so that planning a
 /// query and then validating or printing its plan keep a margin on such a stack (frames are
@@ -88,8 +91,10 @@ pub const MAX_PROBLEMS: usize = 10_000;
 /// text: literal text, names and problem messages count one unit per 32 bytes. Work that grows
 /// faster than the query text counts too: comparing a projection's parts with the GROUP BY keys
 /// (a unit per pair of nodes), and scanning the bindings in scope or the select-item aliases for
-/// a name (a unit per candidate, more for a long name). The copies of a select item that ORDER BY
-/// names of its alias make are bounded by it as well.
+/// a name (a unit per candidate, more for a long name). A copy of a select item that an ORDER BY
+/// name of its alias makes counts twice, as it is held twice: once as made, once typed.
+/// Each aggregation call is a binding that each reference to an aggregation looks among, so a
+/// query block plans some 1,400 aggregation calls.
 ///
 /// Every node owns its type, so a reference to a row of W fields costs about W units: `SELECT *`
 /// over a table of W columns costs about W², which this allows up to some 1,400 columns. It

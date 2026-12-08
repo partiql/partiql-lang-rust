@@ -20,8 +20,8 @@ pub enum ProblemCode {
     /// reference typing results: an unresolved variable is typed as an absent value
     /// (`Undefined`), a symbol step without a field as `DYNAMIC`.
     VarRefNotFound,
-    /// An ORDER BY name is the alias of several select items. An error, as in the reference
-    /// typing results; the name is then resolved as a variable.
+    /// An ORDER BY name is the alias of several select items. An error (no reference typing
+    /// result records this problem yet); the name is then resolved as a variable.
     VarRefAmbiguous,
     /// A path key step (`x['k']`, `x."k"`) can never produce a value.
     PathKeyNeverSucceeds,
@@ -46,11 +46,12 @@ pub enum ProblemCode {
     /// error node.
     UndefinedCast,
     /// An expression has a type its position does not take: a LIMIT or OFFSET that is not a
-    /// number. A warning, as in the reference typing results; the expression is an error node.
+    /// number. A warning, as in the reference typing results (`TestProvider/048` and `/050`);
+    /// the expression is an error node.
     TypeUnexpected,
     /// A scalar subquery (a SELECT list used as an expression) selects other than exactly one
-    /// column. An error, as in the reference typing results; the subquery is typed as its first
-    /// column (`DYNAMIC` without one).
+    /// column. An error, as in the reference typing results (`basics/subquery-01`); the subquery
+    /// is typed as its first column (`DYNAMIC` without one).
     DegreeViolationScalarSubquery,
     /// A type written in the query has a parameter out of range (a zero length, a decimal scale
     /// above its precision, ...).

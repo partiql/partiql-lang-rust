@@ -318,7 +318,8 @@ fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
     }
 }
 
-/// `rex` rebuilt children first (into nested queries too), each node then passed to `f`.
+/// `rex` rebuilt children first, each node then passed to `f`. A nested query block is passed to
+/// `f` as it is, not rebuilt: its names are resolved in its own scope.
 pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn FnMut(Rex) -> Rex) -> Rex {
     let b = |r: Box<Rex>, f: &mut dyn FnMut(Rex) -> Rex| Box::new(rewrite_bottom_up(*r, f));
     let rebuilt = match rex {
@@ -348,8 +349,7 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn FnMut(Rex) -> Rex) -> Rex 
                 })
                 .collect(),
         ),
-        Rex::Select(rel) => Rex::Select(Box::new(rewrite_rel(*rel, f))),
-        Rex::Subquery(rel) => Rex::Subquery(Box::new(rewrite_rel(*rel, f))),
+        query @ (Rex::Select(..) | Rex::Subquery(..)) => query,
         Rex::Case(operand, branches, default) => Rex::Case(
             operand.map(|o| Rc::new(rewrite_bottom_up(Rc::unwrap_or_clone(o), f))),
             branches
@@ -364,39 +364,4 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn FnMut(Rex) -> Rex) -> Rex 
 
 fn all(v: Vec<Rex>, f: &mut dyn FnMut(Rex) -> Rex) -> Vec<Rex> {
     v.into_iter().map(|r| rewrite_bottom_up(r, f)).collect()
-}
-
-fn rewrite_rel(rel: Rel, f: &mut dyn FnMut(Rex) -> Rex) -> Rel {
-    let r = |x: Box<Rel>, f: &mut dyn FnMut(Rex) -> Rex| Box::new(rewrite_rel(*x, f));
-    let op = match rel.op {
-        RelOp::Scan(x) => RelOp::Scan(rewrite_bottom_up(x, f)),
-        RelOp::Filter(i, x) => RelOp::Filter(r(i, f), rewrite_bottom_up(x, f)),
-        RelOp::Limit(i, x) => RelOp::Limit(r(i, f), rewrite_bottom_up(x, f)),
-        RelOp::Offset(i, x) => RelOp::Offset(r(i, f), rewrite_bottom_up(x, f)),
-        RelOp::Project(i, v) => RelOp::Project(r(i, f), all(v, f)),
-        RelOp::Join(l, rr, c, k) => RelOp::Join(r(l, f), r(rr, f), rewrite_bottom_up(c, f), k),
-        RelOp::Aggregate(i, calls, groups) => RelOp::Aggregate(
-            r(i, f),
-            calls
-                .into_iter()
-                .map(|c| AggCall {
-                    args: all(c.args, f),
-                    ..c
-                })
-                .collect(),
-            all(groups, f),
-        ),
-        RelOp::Sort(i, keys) => RelOp::Sort(
-            r(i, f),
-            keys.into_iter()
-                .map(|k| SortKey {
-                    rex: rewrite_bottom_up(k.rex, f),
-                    ..k
-                })
-                .collect(),
-        ),
-        RelOp::Distinct(i) => RelOp::Distinct(r(i, f)),
-        RelOp::Error => RelOp::Error,
-    };
-    Rel { op, ..rel }
 }

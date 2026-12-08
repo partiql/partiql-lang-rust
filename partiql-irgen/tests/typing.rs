@@ -1039,8 +1039,9 @@ fn dump_lines<'a>(dump: &'a str, prefix: &str) -> Vec<&'a str> {
 
 #[test]
 fn unnamed_from_sources_are_numbered_per_query_block() {
-    // Each source without an alias is numbered by the sources before it in its query block,
-    // across the sides of a join; a named one still counts. A nested block counts its own.
+    // Each source without an alias is numbered by the sources without an alias before it in its
+    // query block, across the sides of a join (#789): one named by its binder (`t`) counts, one
+    // with an alias (`t AS t`) does not. A nested block counts its own.
     let (p, problems) =
         plan("SELECT VALUE (SELECT VALUE 1 FROM <<1>>) FROM <<{'a': 1}>>, t, <<{'b': 2}>>");
     assert!(problems.is_empty(), "{problems:?}");
@@ -1055,6 +1056,12 @@ fn unnamed_from_sources_are_numbered_per_query_block() {
     assert!(scans.contains("Rel[t: Row{a: Int32, b: String}]"), "{dump}");
     assert!(scans.contains("Rel[_2: Row{b: Int32}]"), "{dump}");
     assert!(scans.contains("Rel[_0: Int32]"), "{dump}");
+
+    let (p, problems) = plan("SELECT VALUE 1 FROM <<{'a': 1}>>, t AS t, <<{'b': 2}>>");
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    assert!(dump.contains("Rel[_0: Row{a: Int32}]"), "{dump}");
+    assert!(dump.contains("Rel[_1: Row{b: Int32}]"), "{dump}");
 }
 
 #[test]
@@ -1109,6 +1116,50 @@ fn a_right_side_over_the_left_is_a_correlate_with_a_filter() {
         "{}",
         p.dump()
     );
+}
+
+#[test]
+fn a_reference_to_the_left_inside_a_nested_join_on_the_right_is_a_correlate() {
+    // The right side of a nested inner join, or of a nested correlate, sees one more scope, so a
+    // reference to the outer left side from inside it is one level deeper.
+    for sql in [
+        "SELECT VALUE c FROM t AS a, (SELECT VALUE e FROM t AS d, <<a>> AS e) AS c",
+        "SELECT VALUE c FROM t AS a, (SELECT VALUE e FROM t AS d, <<d, a>> AS e) AS c",
+        "SELECT VALUE c FROM t AS a, (SELECT VALUE e FROM t AS d LEFT JOIN <<a>> AS e ON TRUE) AS c",
+    ] {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let (_, rel) = projection(&p);
+        assert!(
+            matches!(rel.op(), RelOp::Correlate { .. }),
+            "{sql}: not a correlate: {}",
+            p.dump()
+        );
+    }
+    // A nested join's right side that refers only to the nested left side does not make the
+    // outer join a correlate.
+    let sql = "SELECT VALUE c FROM t AS a, (SELECT VALUE e FROM t AS d, <<d>> AS e) AS c";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{sql}: {problems:?}");
+    let (_, rel) = projection(&p);
+    assert!(
+        matches!(rel.op(), RelOp::Join { .. }),
+        "{sql}: not a join: {}",
+        p.dump()
+    );
+}
+
+#[test]
+fn a_right_or_full_join_whose_right_side_refers_out_is_not_implemented() {
+    // The right side of a right or full join does not see the left side; one that refers to an
+    // enclosing query is not planned yet.
+    for sql in [
+        "SELECT VALUE (SELECT VALUE b FROM t AS a RIGHT JOIN <<o>> AS b ON TRUE) FROM t AS o",
+        "SELECT VALUE (SELECT VALUE b FROM t AS a FULL JOIN <<o.a>> AS b ON TRUE) FROM t AS o",
+    ] {
+        let (_, problems) = plan_unchecked(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+    }
 }
 
 #[test]
@@ -1288,6 +1339,40 @@ fn looking_many_names_up_among_many_group_keys_is_bounded() {
 }
 
 #[test]
+fn group_keys_are_not_substituted_into_nested_query_blocks() {
+    // A nested block's own binding is not the outer key, even when written like it.
+    let shadowed =
+        "SELECT VALUE (SELECT VALUE s.a FROM <<{'a': 'str'}>> AS s) FROM t AS s GROUP BY s.a";
+    assert_eq!(ty(shadowed), bag(bag(string())));
+    let renamed =
+        "SELECT VALUE (SELECT VALUE s.a FROM <<{'a': 'str'}>> AS s) FROM t AS s GROUP BY s.a AS k";
+    assert_eq!(ty(renamed), bag(bag(string())));
+    // A nested block still reads an outer key by its qualified name.
+    let correlated =
+        "SELECT VALUE (SELECT VALUE u.b FROM t AS u WHERE u.a = x.a) FROM t AS x GROUP BY x.a";
+    assert_eq!(ty(correlated), bag(bag(string())));
+}
+
+#[test]
+fn an_order_by_alias_of_a_grouped_item_is_the_item_as_written() {
+    // The copy is not substituted by the GROUP BY keys, as in the reference typing results
+    // (tpc_ds/query03 and /query52): a name the aggregation hides is unresolved there.
+    let sql = "SELECT y.a AS k FROM t AS x, t AS y GROUP BY x.b, y.a ORDER BY k";
+    let (_, problems) = plan(sql);
+    assert_eq!(problems, [ProblemCode::VarRefNotFound], "{sql}");
+    let sql = "SELECT a + 1 AS x FROM t GROUP BY a + 1 ORDER BY x";
+    let (_, problems) = plan(sql);
+    assert_eq!(
+        problems,
+        [ProblemCode::VarRefNotFound, ProblemCode::AlwaysMissing],
+        "{sql}"
+    );
+    // The projection itself reads the keys.
+    let sql = "SELECT y.a AS k FROM t AS x, t AS y GROUP BY x.b, y.a";
+    assert_eq!(ty(sql), bag(row(&[("k", int())])));
+}
+
+#[test]
 fn select_star_with_group_by_keeps_its_field_names() {
     // A key equal to a field name's literal does not replace the name.
     assert_eq!(
@@ -1361,11 +1446,30 @@ fn conversion_limit(sql: &str) -> Option<bool> {
 }
 
 #[test]
-fn ordering_by_an_alias_counts_its_copy_once() {
-    // The copy counts toward the limit once: as the same plan written out in full does.
+fn an_alias_copy_counts_toward_the_plan_twice() {
+    // A copy is held twice, untyped and typed, where the same plan written out in full holds
+    // only its typed nodes past the query text: the copy counts toward the limit for both.
     let list = format!("[{}]", items(400_000, |_| "1".to_string()));
     let aliased = format!("SELECT {list} AS c FROM t ORDER BY c");
     let written = format!("SELECT {list} AS c FROM t ORDER BY {list}");
     assert_eq!(conversion_limit(&written), None);
-    assert_eq!(conversion_limit(&aliased), None);
+    assert!(conversion_limit(&aliased).is_some());
+}
+
+#[test]
+fn nested_alias_copies_are_bounded_by_one_budget() {
+    // Each level copies the level below once per ORDER BY key: the copies grow as
+    // (keys + 1) ^ depth from a few hundred bytes of text, and the copies, the typed plan and
+    // the conversion's work share the one limit.
+    let nested = |depth: usize| {
+        let mut e = "x.a".to_string();
+        for _ in 0..depth {
+            e = format!("(SELECT {e} AS a FROM t AS x ORDER BY a, a, a, a, a)");
+        }
+        format!("SELECT VALUE {e} FROM t AS x")
+    };
+    assert_eq!(conversion_limit(&nested(5)), None);
+    let deep = nested(7);
+    assert!(deep.len() < 400, "{}", deep.len());
+    assert!(conversion_limit(&deep).is_some());
 }

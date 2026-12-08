@@ -42,8 +42,9 @@ pub(crate) struct Converter<'p> {
     /// units of [`crate::MAX_PLAN_SIZE`]. The plan's size starts at it when typing.
     work: usize,
     /// The nodes of the copies made of select items for the ORDER BY names of their aliases.
-    /// They count toward [`crate::MAX_PLAN_SIZE`] here, so that none is made past it, but not
-    /// toward the plan's size: typing counts each copy's nodes as it does any other node.
+    /// They count toward [`crate::MAX_PLAN_SIZE`] here, so that none is made past it, and the
+    /// plan's size starts at them too: a copy is held untyped and then typed, and typing counts
+    /// its typed nodes as it does any other node.
     copied: usize,
     /// Whether the work limit was reported (it is reported once).
     overworked: bool,
@@ -63,14 +64,10 @@ impl<'p> Converter<'p> {
         }
     }
 
-    /// The work done so far, in units of [`crate::MAX_PLAN_SIZE`].
-    /// Past the limit, the work and the copies (so that typing starts past it too).
+    /// The work done so far and the nodes copied, in units of [`crate::MAX_PLAN_SIZE`]: where
+    /// typing starts the plan's size.
     pub(crate) fn work(&self) -> usize {
-        if self.overworked {
-            self.work.saturating_add(self.copied)
-        } else {
-            self.work
-        }
+        self.work.saturating_add(self.copied)
     }
 
     /// Adds `units` to the conversion's work; past [`crate::MAX_PLAN_SIZE`] reports the limit
@@ -249,8 +246,12 @@ impl<'p> Converter<'p> {
     /// nested query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation
     /// binds; it also binds each GROUP BY key by its alias (else its binder, else `_n` for the
     /// n-th key). In the projection only, each part equal to a key becomes a variable of the
-    /// key's alias. An ORDER BY key that is a variable named like one select item's alias is
-    /// that item's expression.
+    /// key's alias; a nested query block is not entered (its names resolve in its own scope, so
+    /// it reads a key by the key's qualified name). HAVING and ORDER BY are not substituted. An
+    /// ORDER BY key that is a variable named like one select item's alias is that item's
+    /// expression as written, also not substituted, as the reference typing results type it:
+    /// `tpc_ds/query03` and `/query52` order by the alias of the key `item.i_brand_id`, which is
+    /// then unresolved, as the aggregation's bindings are qualified by `dt`.
     fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
         // A nested block's aggregations are its own.
         let outer_aggs = self.aggs.take();
@@ -628,8 +629,9 @@ impl<'p> Converter<'p> {
         }
     }
 
-    /// A FROM source; `sources` counts the query block's sources without an alias, each named
-    /// by its binder, else `_<n>` with `n` the count before it.
+    /// A FROM source; `sources` counts the query block's sources without an alias (#789), each
+    /// named by its binder, else `_<n>` with `n` the count before it. A source named by its
+    /// binder counts; one with an alias does not.
     fn from(&mut self, source: &ast::FromSource, sources: &mut usize) -> Rel {
         match source {
             ast::FromSource::FromLet(fl) => {
@@ -958,7 +960,7 @@ fn qualifier_of(expr: &ast::Expr) -> Option<Vec<String>> {
 }
 
 /// `rex` with each part equal to a GROUP BY key (the last of equal keys) replaced by a variable
-/// of the key's alias, children first.
+/// of the key's alias, children first, outside nested query blocks.
 fn substitute_keys(rex: Rex, keys: &[(Rex, String)]) -> Rex {
     internal::rewrite_bottom_up(rex, &mut |r| match keys
         .iter()

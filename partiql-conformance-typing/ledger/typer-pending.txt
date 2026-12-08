@@ -1,80 +1,80 @@
 # Typer suite cases the typed planner does not pass yet, with the reason (see src/ledger.rs).
-TestProvider/000: slice C (PR 9b): WITH
-TestProvider/066: slice C (PR 9b): window functions
+TestProvider/000: not implemented yet: WITH
+TestProvider/066: not implemented yet: window functions
 dynamicCalls/003: typed literals are not planned yet
-exceptSchemaCases/000: slice C (PR 9b): set operations
-exceptSchemaCases/001: slice C (PR 9b): set operations
-exceptSchemaCases/002: slice C (PR 9b): set operations
-exceptSchemaCases/003: slice C (PR 9b): set operations
-exceptSchemaCases/004: slice C (PR 9b): set operations
-exceptSchemaCases/005: slice C (PR 9b): set operations
-exceptSchemaCases/006: slice C (PR 9b): set operations
-exceptSchemaCases/007: slice C (PR 9b): set operations
-exceptSchemaCases/008: slice C (PR 9b): set operations
-excludeCases/000: slice C (PR 9b): EXCLUDE
-excludeCases/001: slice C (PR 9b): EXCLUDE
-excludeCases/002: slice C (PR 9b): EXCLUDE
-excludeCases/003: slice C (PR 9b): EXCLUDE
-excludeCases/004: slice C (PR 9b): EXCLUDE
-excludeCases/005: slice C (PR 9b): EXCLUDE
-excludeCases/006: slice C (PR 9b): EXCLUDE
-excludeCases/007: slice C (PR 9b): EXCLUDE
-excludeCases/008: slice C (PR 9b): EXCLUDE
-excludeCases/009: slice C (PR 9b): EXCLUDE
-excludeCases/010: slice C (PR 9b): EXCLUDE
-excludeCases/011: slice C (PR 9b): EXCLUDE
-excludeCases/012: slice C (PR 9b): EXCLUDE
-excludeCases/013: slice C (PR 9b): EXCLUDE
-excludeCases/014: slice C (PR 9b): EXCLUDE
-excludeCases/015: slice C (PR 9b): EXCLUDE
-excludeCases/016: slice C (PR 9b): EXCLUDE
-excludeCases/017: slice C (PR 9b): EXCLUDE
-excludeCases/018: slice C (PR 9b): EXCLUDE
-excludeCases/019: slice C (PR 9b): EXCLUDE
-excludeCases/020: slice C (PR 9b): EXCLUDE
-excludeCases/021: slice C (PR 9b): EXCLUDE
-excludeCases/022: slice C (PR 9b): EXCLUDE
-excludeCases/023: slice C (PR 9b): EXCLUDE
-excludeCases/024: slice C (PR 9b): EXCLUDE
-excludeCases/025: slice C (PR 9b): EXCLUDE
-excludeCases/026: slice C (PR 9b): EXCLUDE
-excludeCases/027: slice C (PR 9b): EXCLUDE
-excludeCases/028: slice C (PR 9b): EXCLUDE
-excludeCases/029: slice C (PR 9b): EXCLUDE
-excludeCases/030: slice C (PR 9b): EXCLUDE
-excludeCases/031: slice C (PR 9b): EXCLUDE
-excludeCases/032: slice C (PR 9b): EXCLUDE
-excludeCases/033: slice C (PR 9b): EXCLUDE
-excludeCases/034: slice C (PR 9b): EXCLUDE
-excludeCases/035: slice C (PR 9b): EXCLUDE
-excludeCases/036: slice C (PR 9b): EXCLUDE
-intersectSchemaCases/000: slice C (PR 9b): set operations
-intersectSchemaCases/001: slice C (PR 9b): set operations
-intersectSchemaCases/002: slice C (PR 9b): set operations
-intersectSchemaCases/003: slice C (PR 9b): set operations
-intersectSchemaCases/004: slice C (PR 9b): set operations
-intersectSchemaCases/005: slice C (PR 9b): set operations
-intersectSchemaCases/006: slice C (PR 9b): set operations
-intersectSchemaCases/007: slice C (PR 9b): set operations
-intersectSchemaCases/008: slice C (PR 9b): set operations
-mapCases/000: slice C (PR 9b): window functions
-pivotCases/000: slice C (PR 9b): PIVOT
-scanCases/000: slice C (PR 9b): FROM ... AT
-unionSchemaCases/000: slice C (PR 9b): set operations
-unionSchemaCases/001: slice C (PR 9b): set operations
-unionSchemaCases/002: slice C (PR 9b): set operations
-unionSchemaCases/003: slice C (PR 9b): set operations
-unionSchemaCases/004: slice C (PR 9b): set operations
-unionSchemaCases/005: slice C (PR 9b): set operations
-unionSchemaCases/006: slice C (PR 9b): set operations
-unionSchemaCases/007: slice C (PR 9b): set operations
-unionSchemaCases/008: slice C (PR 9b): set operations
-unionSchemaCases/009: slice C (PR 9b): set operations
-unionSchemaCases/010: slice C (PR 9b): set operations
-unionSchemaCases/011: slice C (PR 9b): set operations
-unionSchemaCases/012: slice C (PR 9b): set operations
-unionSchemaCases/013: slice C (PR 9b): set operations
-unionSchemaCases/014: slice C (PR 9b): set operations
-unionSchemaCases/015: slice C (PR 9b): set operations
-unionSchemaCases/016: slice C (PR 9b): set operations
-unpivotCases/000: slice C (PR 9b): UNPIVOT
+exceptSchemaCases/000: not implemented yet: set operations
+exceptSchemaCases/001: not implemented yet: set operations
+exceptSchemaCases/002: not implemented yet: set operations
+exceptSchemaCases/003: not implemented yet: set operations
+exceptSchemaCases/004: not implemented yet: set operations
+exceptSchemaCases/005: not implemented yet: set operations
+exceptSchemaCases/006: not implemented yet: set operations
+exceptSchemaCases/007: not implemented yet: set operations
+exceptSchemaCases/008: not implemented yet: set operations
+excludeCases/000: not implemented yet: EXCLUDE
+excludeCases/001: not implemented yet: EXCLUDE
+excludeCases/002: not implemented yet: EXCLUDE
+excludeCases/003: not implemented yet: EXCLUDE
+excludeCases/004: not implemented yet: EXCLUDE
+excludeCases/005: not implemented yet: EXCLUDE
+excludeCases/006: not implemented yet: EXCLUDE
+excludeCases/007: not implemented yet: EXCLUDE
+excludeCases/008: not implemented yet: EXCLUDE
+excludeCases/009: not implemented yet: EXCLUDE
+excludeCases/010: not implemented yet: EXCLUDE
+excludeCases/011: not implemented yet: EXCLUDE
+excludeCases/012: not implemented yet: EXCLUDE
+excludeCases/013: not implemented yet: EXCLUDE
+excludeCases/014: not implemented yet: EXCLUDE
+excludeCases/015: not implemented yet: EXCLUDE
+excludeCases/016: not implemented yet: EXCLUDE
+excludeCases/017: not implemented yet: EXCLUDE
+excludeCases/018: not implemented yet: EXCLUDE
+excludeCases/019: not implemented yet: EXCLUDE
+excludeCases/020: not implemented yet: EXCLUDE
+excludeCases/021: not implemented yet: EXCLUDE
+excludeCases/022: not implemented yet: EXCLUDE
+excludeCases/023: not implemented yet: EXCLUDE
+excludeCases/024: not implemented yet: EXCLUDE
+excludeCases/025: not implemented yet: EXCLUDE
+excludeCases/026: not implemented yet: EXCLUDE
+excludeCases/027: not implemented yet: EXCLUDE
+excludeCases/028: not implemented yet: EXCLUDE
+excludeCases/029: not implemented yet: EXCLUDE
+excludeCases/030: not implemented yet: EXCLUDE
+excludeCases/031: not implemented yet: EXCLUDE
+excludeCases/032: not implemented yet: EXCLUDE
+excludeCases/033: not implemented yet: EXCLUDE
+excludeCases/034: not implemented yet: EXCLUDE
+excludeCases/035: not implemented yet: EXCLUDE
+excludeCases/036: not implemented yet: EXCLUDE
+intersectSchemaCases/000: not implemented yet: set operations
+intersectSchemaCases/001: not implemented yet: set operations
+intersectSchemaCases/002: not implemented yet: set operations
+intersectSchemaCases/003: not implemented yet: set operations
+intersectSchemaCases/004: not implemented yet: set operations
+intersectSchemaCases/005: not implemented yet: set operations
+intersectSchemaCases/006: not implemented yet: set operations
+intersectSchemaCases/007: not implemented yet: set operations
+intersectSchemaCases/008: not implemented yet: set operations
+mapCases/000: not implemented yet: window functions
+pivotCases/000: not implemented yet: PIVOT
+scanCases/000: not implemented yet: FROM ... AT
+unionSchemaCases/000: not implemented yet: set operations
+unionSchemaCases/001: not implemented yet: set operations
+unionSchemaCases/002: not implemented yet: set operations
+unionSchemaCases/003: not implemented yet: set operations
+unionSchemaCases/004: not implemented yet: set operations
+unionSchemaCases/005: not implemented yet: set operations
+unionSchemaCases/006: not implemented yet: set operations
+unionSchemaCases/007: not implemented yet: set operations
+unionSchemaCases/008: not implemented yet: set operations
+unionSchemaCases/009: not implemented yet: set operations
+unionSchemaCases/010: not implemented yet: set operations
+unionSchemaCases/011: not implemented yet: set operations
+unionSchemaCases/012: not implemented yet: set operations
+unionSchemaCases/013: not implemented yet: set operations
+unionSchemaCases/014: not implemented yet: set operations
+unionSchemaCases/015: not implemented yet: set operations
+unionSchemaCases/016: not implemented yet: set operations
+unpivotCases/000: not implemented yet: UNPIVOT

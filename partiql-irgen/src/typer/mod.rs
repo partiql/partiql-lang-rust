@@ -84,8 +84,8 @@ pub(crate) struct Typer<'s> {
 }
 
 impl<'s> Typer<'s> {
-    /// A typer whose plan size starts at `size` (the conversion's work: one budget for the
-    /// statement).
+    /// A typer whose plan size starts at `size` (the conversion's work and copies: one budget
+    /// for the statement).
     pub(crate) fn new(session: &'s Session, problems: &'s mut Vec<Problem>, size: usize) -> Self {
         // A limit reported while converting is not reported again.
         let limited = problems
@@ -492,11 +492,11 @@ impl<'s> Typer<'s> {
         let rel = if has_outer_reference(&rhs.rel) {
             if matches!(kind, JoinKind::Right | JoinKind::Full) {
                 // The right side of a right or full join does not see the left side, so what it
-                // refers to is an enclosing query's binding: the reference typing results plan
-                // no such query.
+                // refers to is an enclosing query's binding: such a join is not planned yet.
                 self.report(
-                    ProblemCode::InternalError,
-                    "a right or full join whose right side refers to an enclosing query",
+                    ProblemCode::NotImplemented,
+                    "not implemented yet: a right or full join whose right side refers to an \
+                     enclosing query",
                 );
             }
             let scopes = stack.push(rhs.schema());
@@ -1327,14 +1327,45 @@ fn schema_of(ty: &RelType, missing: &[bool], qualifiers: &[Option<Rc<Vec<String>
 }
 
 /// Whether `rel` (the right side of a join) refers to the scope just outside it: a variable
-/// whose depth is one more than the number of `SELECT`, subquery and `PIVOT` expressions between
-/// it and `rel`, as the reference typing results count.
+/// whose depth is one more than the number of scopes opened between it and `rel`. A `SELECT`,
+/// subquery or `PIVOT` expression opens one, and so does the right side of an inner or left
+/// join or correlate, which sees its left side ([`Typer::join`]).
 fn has_outer_reference(rel: &IrRel) -> bool {
     struct Outer {
         nesting: u32,
         found: bool,
     }
     impl partiql_ir::Visitor for Outer {
+        fn visit_rel(&mut self, rel: &IrRel) {
+            if self.found {
+                return;
+            }
+            let (left, right, join_type) = match rel.op() {
+                partiql_ir::RelOp::Join {
+                    left,
+                    right,
+                    join_type,
+                    ..
+                }
+                | partiql_ir::RelOp::Correlate {
+                    left,
+                    right,
+                    join_type,
+                    ..
+                } => (left, right, join_type),
+                _ => return partiql_ir::visit::walk_rel(self, rel),
+            };
+            if !matches!(join_type, JoinType::Inner | JoinType::Left) {
+                return partiql_ir::visit::walk_rel(self, rel);
+            }
+            self.visit_rel(left);
+            self.nesting += 1;
+            self.visit_rel(right);
+            self.nesting -= 1;
+            if let partiql_ir::RelOp::Join { condition, .. } = rel.op() {
+                self.visit_rex(condition);
+            }
+        }
         fn visit_rex(&mut self, rex: &IrRex) {
             if self.found {
                 return;
