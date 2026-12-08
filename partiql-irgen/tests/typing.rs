@@ -1981,3 +1981,25 @@ fn at_binds_each_position_as_a_bigint() {
         ]))
     );
 }
+
+#[test]
+fn long_exclude_paths_are_reported_not_overflowed() {
+    for steps in [300, 5000] {
+        let sql = format!("SELECT * EXCLUDE t{} FROM t", ".a".repeat(steps));
+        // `plan` checks the invariants, depth included.
+        let (_, problems) = plan(&sql);
+        assert_eq!(problems, [ProblemCode::NestingTooDeep], "{steps} steps");
+    }
+}
+
+#[test]
+fn many_exclude_paths_are_bounded() {
+    let paths: Vec<String> = (0..5000).map(|i| format!("t.x{i}")).collect();
+    let sql = format!("SELECT * EXCLUDE {} FROM t", paths.join(", "));
+    let (_, problems) = plan(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{:?}",
+        &problems[problems.len().saturating_sub(3)..]
+    );
+}

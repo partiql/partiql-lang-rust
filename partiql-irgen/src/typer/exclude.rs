@@ -99,7 +99,10 @@ impl Typer<'_> {
                     &mut trees.last_mut().expect("just pushed").1
                 }
             };
-            insert(tree, &path.steps);
+            // Finding each step among its siblings compares it with each of them.
+            if !self.charge(insert(tree, &path.steps)) {
+                break;
+            }
         }
         let mut fields = fields;
         let mut exclusions = Vec::with_capacity(trees.len());
@@ -236,11 +239,12 @@ fn matches_field(step: &ExcludeStep, name: &str) -> bool {
 
 /// Adds `steps` to the tree `nodes`: an equal step shares its node; a path that ends at a node
 /// removes the steps below it, and one that continues below a node where a path ended is
-/// dropped.
-fn insert(nodes: &mut Vec<Node>, steps: &[ExcludeStep]) {
+/// dropped. Returns the number of nodes compared.
+fn insert(nodes: &mut Vec<Node>, steps: &[ExcludeStep]) -> usize {
     let Some((step, rest)) = steps.split_first() else {
-        return;
+        return 0;
     };
+    let compared = nodes.len();
     let at = match nodes.iter().position(|n| &n.step == step) {
         Some(at) => at,
         None => {
@@ -254,13 +258,14 @@ fn insert(nodes: &mut Vec<Node>, steps: &[ExcludeStep]) {
     };
     let node = &mut nodes[at];
     if node.last {
-        return;
+        return compared;
     }
     if rest.is_empty() {
         node.last = true;
         node.children.clear();
+        compared
     } else {
-        insert(&mut node.children, rest);
+        compared + insert(&mut node.children, rest)
     }
 }
 

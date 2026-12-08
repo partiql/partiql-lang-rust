@@ -535,6 +535,10 @@ impl<'p> Converter<'p> {
                     }
                 });
             }
+            // Each step is a level of the plan below the exclusion.
+            if !self.nested_or(1 + steps.len(), |_| true, || false) {
+                return None;
+            }
             paths.push(ExcludePath {
                 root: part(&item.root.node.name),
                 steps,
