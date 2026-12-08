@@ -378,6 +378,20 @@ impl<'p> Converter<'p> {
         {
             return self.not_implemented("SELECT * over FROM ... AT or UNPIVOT");
         }
+        if let ast::ProjectionKind::ProjectList(items) = &sel.project.node.kind {
+            let mut non_rows = Vec::new();
+            non_row_bindings(&rel, &mut non_rows);
+            let over_non_row = items.iter().any(|item| {
+                matches!(
+                    star_operand(&item.node),
+                    Some(StarOperand::Expr(ast::Expr::VarRef(v)))
+                        if non_rows.iter().any(|n| part(&v.node.name).matches(n))
+                )
+            });
+            if over_non_row {
+                return self.not_implemented("x.* over a position or an UNPIVOT binding");
+            }
+        }
         if let Some(w) = &sel.where_clause {
             let predicate = self.expr(&w.node.expr);
             rel = over(rel, |r| RelOp::Filter(r, predicate));
@@ -1110,6 +1124,20 @@ fn binds_non_rows(rel: &Rel) -> bool {
         RelOp::Iterate(_) | RelOp::Unpivot(_) => true,
         RelOp::Join(left, right, ..) => binds_non_rows(left) || binds_non_rows(right),
         _ => false,
+    }
+}
+
+/// The names the FROM relation `rel` binds to positions (`AT`) and to unpivoted keys and
+/// values.
+fn non_row_bindings<'a>(rel: &'a Rel, out: &mut Vec<&'a str>) {
+    match &rel.op {
+        RelOp::Iterate(_) => out.extend(rel.bindings.get(1).map(String::as_str)),
+        RelOp::Unpivot(_) => out.extend(rel.bindings.iter().map(String::as_str)),
+        RelOp::Join(left, right, ..) => {
+            non_row_bindings(left, out);
+            non_row_bindings(right, out);
+        }
+        _ => {}
     }
 }
 

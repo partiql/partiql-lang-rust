@@ -2048,3 +2048,15 @@ fn a_set_operation_in_parentheses_on_the_right_of_in_is_reported() {
         "{problems:?}"
     );
 }
+
+#[test]
+fn a_star_item_over_a_position_or_unpivoted_value_is_reported() {
+    for sql in [
+        "SELECT i.* FROM t AS x AT i",
+        "SELECT v.* FROM UNPIVOT {'a': 1} AS v AT k",
+        "SELECT k.* FROM UNPIVOT {'a': 1} AS v AT k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+    }
+}

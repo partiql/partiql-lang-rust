@@ -166,6 +166,10 @@ impl Typer<'_> {
 
     /// `ty` with the tree `nodes` removed.
     fn apply(&mut self, ty: &PartiqlShape, nodes: &[Node]) -> PartiqlShape {
+        // Past the plan size limit the plan is an error: stop changing types.
+        if self.exhausted() {
+            return ty.clone();
+        }
         match ty.kind() {
             Some(ShapeKind::Row) => {
                 let mut fields: Vec<(String, PartiqlShape)> = shapes::row_fields(ty)
@@ -182,7 +186,9 @@ impl Typer<'_> {
                         continue;
                     }
                     // The step scans the row's fields.
-                    self.charge(fields.len());
+                    if !self.charge(fields.len()) {
+                        return ty.clone();
+                    }
                     if node.last {
                         let before = fields.len();
                         fields.retain(|(n, _)| !matches_field(&node.step, n));
