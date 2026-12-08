@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796674268076,
+  "lastUpdate": 1796766790555,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -57667,6 +57667,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 17615,
             "range": "± 83",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4bf16bdb12a33e01c072de02bef6fa4e8b5792e6",
+          "message": "feat(irgen): typed planner, third part, first half (joins, aggregation, ordering, subqueries) (#791)\n\n* feat(irgen): typed planner, third part, first half (joins, aggregation, ordering, subqueries)\n\nPlans joins (comma, CROSS, INNER, LEFT, RIGHT and FULL with ON), GROUP BY\nand aggregation calls, HAVING, ORDER BY, LIMIT, OFFSET, SELECT DISTINCT and\nscalar subqueries, as the reference typing results do:\n\n- The right side of an inner or left join sees the left side one scope\n  out; a right side that refers to it is a correlate over a filter of the\n  right side by the condition.\n- An aggregation binds $agg_0, ... for the calls in the projection, HAVING\n  and ORDER BY, then the GROUP BY keys; in the projection, a part equal to\n  a key is a variable of the key. A name of several parts that names no\n  binding may name a key by its qualifier.\n- A query block over a sorted relation is an ARRAY.\n- An ORDER BY name may be a select item's alias.\n- An OFFSET that is not a number is planned as a LIMIT of an error node.\n\nFROM sources without an alias are numbered per query block, across the\nsides of a join (fixes #789).\n\nSet operations, EXCLUDE, PIVOT/UNPIVOT, FROM ... AT, WITH, LET, GROUP AS\nand window functions still report NOT_IMPLEMENTED. The ledgers are\nre-derived: cases 182 -> 205, typer 240 -> 270, fixtures 218 -> 290.\n\n* feat(irgen): problem codes TYPE_UNEXPECTED, DEGREE_VIOLATION_SCALAR_SUBQUERY, VAR_REF_AMBIGUOUS\n\nThe paths that reported NOT_IMPLEMENTED in their place now report them,\nwith the severities of the reference typing results:\n\n- TYPE_UNEXPECTED (warning): a LIMIT or OFFSET that is not a number.\n- DEGREE_VIOLATION_SCALAR_SUBQUERY (error): a scalar subquery that\n  selects other than one column; it is typed as its first column.\n- VAR_REF_AMBIGUOUS (error): an ORDER BY name that is the alias of\n  several select items; it is then resolved as a variable.\n\nThe shared cases read TYPE_UNEXPECTED as a type error and the other two\nas not typed. Ledgers: typer 270 -> 272, fixtures 290 -> 291.\n\n* fix(irgen): SELECT * with GROUP BY; bound the work of key and alias lookups\n\nReview fixes for the third part of the typed planner:\n\n- SELECT * in a query block with GROUP BY is the struct of the group\n  keys (by their aliases), as in the reference typing results; it was\n  the TUPLEUNION of the FROM bindings, which the aggregation hides.\n- Comparing the parts of a projection with the GROUP BY keys and looking\n  ORDER BY names up among the select-item aliases grew with the product\n  of their counts; that work now counts toward MAX_PLAN_SIZE and reports\n  LIMIT_EXCEEDED past it.\n- Looking a name up in scope counts the bindings it scans toward the\n  plan size (an aggregation binds one per call and per key).\n- The comment on the nesting of a query block says what it counts.\n\n* fix(irgen): one plan-size budget; charge alias copies and long names\n\nReview fixes, second round:\n\n- An ORDER BY key naming a select item's alias converts the item again;\n  each copy now counts toward MAX_PLAN_SIZE, and none is made past it.\n- Name lookups among bindings and aliases charge for the length of the\n  name as well as the number of candidates.\n- The typer's plan size starts at the conversion's work, so the\n  statement has one budget.\n- SELECT * with GROUP BY no longer substitutes keys into the field\n  names of the struct of the keys.\n- MAX_PLAN_SIZE and the CHANGELOG describe the new limits and the\n  grouped SELECT *.\n\n* fix(irgen): bound ORDER BY alias copies of aggregations; count each copy once\n\nReview fixes, third round:\n\n- A copy of a select item made for an ORDER BY name of its alias also\n  counts the aggregation calls it adds, so copies of an aggregation item\n  are bounded during conversion too.\n- Those copies count toward MAX_PLAN_SIZE during conversion only, so that\n  none is made past it; the plan's size counts their nodes once, when\n  they are typed, as for any other node.\n- Past the limit a name lookup does not fall through to tables or\n  fields.\n- The limit messages and docs say what counts toward the limit; the\n  copy tests check where the limit is reached instead of a time.\n\n* fix(irgen): count nested alias copies once; stop typing past the conversion limit\n\nReview fixes, fourth round:\n\n- A copy made for an ORDER BY alias does not count again the copies\n  made inside it, and a copy past the limit drops the aggregation calls\n  it added.\n- Once conversion reaches the limit, typing starts past it too.\n- Each lookup of a name checks the limit first, so one that reaches it\n  does not fall through to the next.\n- Past the work limit, the problem limit is not reported again: one\n  LIMIT_EXCEEDED per statement.\n\n* fix(irgen): address review of #791\n\n- A lateral reference inside a nested inner or left join (or correlate) on\n  a join's right side now makes the outer join a correlate: the walk counts\n  the scope that such a right side sees.\n- GROUP BY key substitution no longer enters nested query blocks, so a\n  nested block's own bindings are not captured by an outer key; a nested\n  block still reads a key by its qualified name.\n- The converter's ORDER BY alias copies now count toward the typer's\n  starting size too, as each copy is held untyped and typed.\n- A RIGHT or FULL join whose right side refers to an enclosing query\n  reports NOT_IMPLEMENTED instead of INTERNAL_ERROR.\n- Pin the ORDER BY alias copy (not key-substituted, as tpc_ds/query03 and\n  query52 record) and the numbering of unnamed sources next to aliased ones\n  with tests.\n- Docs: the join-count and aggregation-count limits, the records behind\n  TYPE_UNEXPECTED and DEGREE_VIOLATION_SCALAR_SUBQUERY, and no record yet\n  for VAR_REF_AMBIGUOUS.\n- Ledgers: pending reasons say \"not implemented yet: <construct>\".\n\n* fix(irgen): substitute keys in nested blocks unless rebound; plan right/full joins as joins\n\n- GROUP BY key substitution enters nested query blocks again, but not for a\n  key whose variable starts with a name the nested block binds (a FROM\n  source, an aggregation binding or qualifier). A correlated subquery reads\n  an aliased or expression key again, and its charge counts only work done.\n  The charge also counts the comparisons of those names.\n- A RIGHT or FULL join is always a join: its right side does not see the\n  left side, so a reference out of it is an enclosing query's binding.\n- Narrow the wording on the ORDER BY alias copy records.\n\n* fix(irgen): keep substituted keys from being captured in nested blocks\n\n- A key is not substituted inside a nested block that binds the key's\n  alias, as well as one that binds a first name of its variables; the\n  variables of a query inside the key count too.\n- A substituted key is a local variable, so a nested FROM source, LIMIT or\n  OFFSET reads the key's binding, not a table of the same name.\n- The names of nested blocks are charged only when the projection holds a\n  nested block.\n- Document that a key read in a nested block's own FROM sources stays as\n  written.\n\n* fix(irgen): keep an implicit-attribute key from capturing a nested field\n\nA GROUP BY key whose variable starts with a name that is none of the\ngrouped block's FROM sources reads a field of one of them. Inside a nested\nblock with sources of its own, which may have that field, the key is no\nlonger substituted. The test of a nested block that binds the key's alias\nnow asserts the problem it reports.\n\n* fix(irgen): address the second review of #791\n\n- A LIMIT or OFFSET that is not a number names its clause: \"OFFSET expects\n  a number, found STRING\" (or \"a value of unknown type\").\n- A join kind other than inner, cross, left, right or full reports\n  NOT_IMPLEMENTED instead of planning an inner join.\n- Tests: the $agg_N order across the projection, HAVING and ORDER BY; an\n  aggregation without GROUP BY, COUNT(DISTINCT ..), SUM(NULL) and\n  SUM(MISSING); COUNT() planned as COUNT(*); LIMIT and OFFSET of NULL,\n  MISSING and a DYNAMIC value; the shared qualifier of an aggregation's\n  bindings with keys from two sources; a scalar subquery over open structs.\n- CHANGELOG: a shorter entry. Docs: FROM ... AT/BY; link #792, #794, #795.\n- Ledger: tpc_ds/query18's reason links #792.\n\n* test(irgen): pin only the recorded half of the shared key qualifier\n\n- The two-source qualifier test asserts only that a name qualified by\n  another key's source does not name that key, which tpc_ds/query03 and\n  query52 record; it no longer pins the unrecorded other half.\n- The aggregation order test checks that HAVING and ORDER BY read $agg_1\n  and $agg_2.\n- A join kind that is not implemented still converts its sides, so their\n  names stay bound and numbered.\n\n* test(irgen): pin aggregation UNKNOWN/VARIANT arguments and ORDER BY specs\n\nAn UNKNOWN (NULL, MISSING) or VARIANT argument of a built-in aggregation\ntakes its DYNAMIC overload and is passed uncast, as the reference typing\nresults record (tpc_ds/query03, schema_inferencer/aggs-01); the test now\nasserts it. A table test covers every ORDER BY order and nulls spec.\nThe VarRefNotFound doc says an ambiguous variable reports it too, and\nVAR_REF_AMBIGUOUS is only for an ORDER BY name. No behaviour change.\n\n* test(irgen): narrow the aggregation argument comments to what is recorded\n\nThe records have UNKNOWN aggregation arguments (unresolved names), not NULL\nor MISSING literals, and no VARIANT argument; the comments now say so. The\nVARIANT test asserts the argument's kind and the DYNAMIC parameter, and the\nORDER BY table covers NULLS LAST alone.",
+          "timestamp": "2026-12-08T13:38:57-08:00",
+          "tree_id": "4c8de54dd33bc358f6d49bf2943fb8fde80b5e21",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/4bf16bdb12a33e01c072de02bef6fa4e8b5792e6"
+        },
+        "date": 1796766788743,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 487034,
+            "range": "± 2644",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 757370,
+            "range": "± 1351",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 729667,
+            "range": "± 1594",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 753277,
+            "range": "± 1725",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 730412,
+            "range": "± 3144",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 755786,
+            "range": "± 1570",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 737477,
+            "range": "± 1314",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 761678,
+            "range": "± 1430",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 730437,
+            "range": "± 1469",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 755726,
+            "range": "± 2166",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 955395,
+            "range": "± 1625",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1240119,
+            "range": "± 3514",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1720449,
+            "range": "± 4889",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1092762,
+            "range": "± 6052",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1388858,
+            "range": "± 4692",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1871917,
+            "range": "± 4965",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3418,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 32856,
+            "range": "± 318",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 65546,
+            "range": "± 131",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1024,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14238,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 29035,
+            "range": "± 93",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 45212,
+            "range": "± 289",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 697497,
+            "range": "± 1439",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1413011,
+            "range": "± 3490",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11743855,
+            "range": "± 103573",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 72267639,
+            "range": "± 454271",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 141821175,
+            "range": "± 459095",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 445065751,
+            "range": "± 4448629",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 374523217,
+            "range": "± 434791",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7165,
+            "range": "± 26",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2056,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 218,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 524,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1657,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4789,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12419,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18009,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15123,
+            "range": "± 15",
             "unit": "ns/iter"
           }
         ]
