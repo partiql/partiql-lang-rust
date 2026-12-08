@@ -1150,15 +1150,20 @@ fn a_reference_to_the_left_inside_a_nested_join_on_the_right_is_a_correlate() {
 }
 
 #[test]
-fn a_right_or_full_join_whose_right_side_refers_out_is_not_implemented() {
-    // The right side of a right or full join does not see the left side; one that refers to an
-    // enclosing query is not planned yet.
+fn a_right_or_full_join_whose_right_side_refers_out_is_a_join() {
+    // The right side of a right or full join does not see the left side: what it refers to out
+    // of it is an enclosing query's binding, at any depth, and the join is a join.
     for sql in [
         "SELECT VALUE (SELECT VALUE b FROM t AS a RIGHT JOIN <<o>> AS b ON TRUE) FROM t AS o",
         "SELECT VALUE (SELECT VALUE b FROM t AS a FULL JOIN <<o.a>> AS b ON TRUE) FROM t AS o",
+        "SELECT VALUE (SELECT VALUE (SELECT VALUE b FROM t AS a RIGHT JOIN <<o>> AS b ON TRUE) \
+         FROM t AS p) FROM t AS o",
     ] {
-        let (_, problems) = plan_unchecked(sql);
-        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let dump = p.dump();
+        assert!(!dump.contains("RelCorrelate"), "{sql}: {dump}");
+        assert!(dump.contains("RelJoin"), "{sql}: {dump}");
     }
 }
 
@@ -1339,7 +1344,7 @@ fn looking_many_names_up_among_many_group_keys_is_bounded() {
 }
 
 #[test]
-fn group_keys_are_not_substituted_into_nested_query_blocks() {
+fn group_keys_in_nested_query_blocks_are_substituted_unless_rebound() {
     // A nested block's own binding is not the outer key, even when written like it.
     let shadowed =
         "SELECT VALUE (SELECT VALUE s.a FROM <<{'a': 'str'}>> AS s) FROM t AS s GROUP BY s.a";
@@ -1347,16 +1352,23 @@ fn group_keys_are_not_substituted_into_nested_query_blocks() {
     let renamed =
         "SELECT VALUE (SELECT VALUE s.a FROM <<{'a': 'str'}>> AS s) FROM t AS s GROUP BY s.a AS k";
     assert_eq!(ty(renamed), bag(bag(string())));
-    // A nested block still reads an outer key by its qualified name.
-    let correlated =
-        "SELECT VALUE (SELECT VALUE u.b FROM t AS u WHERE u.a = x.a) FROM t AS x GROUP BY x.a";
-    assert_eq!(ty(correlated), bag(bag(string())));
+    // A nested block reads an outer key it does not rebind, by any key: a path, an aliased path
+    // or an expression.
+    for sql in [
+        "SELECT VALUE (SELECT VALUE u.b FROM t AS u WHERE u.a = x.a) FROM t AS x GROUP BY x.a",
+        "SELECT VALUE (SELECT VALUE u.b FROM t AS u WHERE u.a = x.a) FROM t AS x GROUP BY x.a AS k",
+        "SELECT VALUE (SELECT VALUE u.b FROM t AS u WHERE u.a = x.a + 1) FROM t AS x \
+         GROUP BY x.a + 1",
+    ] {
+        assert_eq!(ty(sql), bag(bag(string())), "{sql}");
+    }
 }
 
 #[test]
 fn an_order_by_alias_of_a_grouped_item_is_the_item_as_written() {
-    // The copy is not substituted by the GROUP BY keys, as in the reference typing results
-    // (tpc_ds/query03 and /query52): a name the aggregation hides is unresolved there.
+    // The copy is not substituted by the GROUP BY keys: in the reference typing results
+    // (tpc_ds/query03 and /query52) such a copy is an error node. Here a name the aggregation
+    // hides is unresolved, with this planner's problem for an unresolved variable.
     let sql = "SELECT y.a AS k FROM t AS x, t AS y GROUP BY x.b, y.a ORDER BY k";
     let (_, problems) = plan(sql);
     assert_eq!(problems, [ProblemCode::VarRefNotFound], "{sql}");

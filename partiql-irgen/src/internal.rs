@@ -318,10 +318,26 @@ fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
     }
 }
 
-/// `rex` rebuilt children first, each node then passed to `f`. A nested query block is passed to
-/// `f` as it is, not rebuilt: its names are resolved in its own scope.
-pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn FnMut(Rex) -> Rex) -> Rex {
-    let b = |r: Box<Rex>, f: &mut dyn FnMut(Rex) -> Rex| Box::new(rewrite_bottom_up(*r, f));
+/// A bottom-up rewrite ([`rewrite_bottom_up`]).
+pub(crate) trait Rewrite {
+    /// The node to put in place of `rex`, whose children are rewritten already.
+    fn node(&mut self, rex: Rex) -> Rex;
+    /// Called before the relation of a nested query block is rewritten.
+    fn enter(&mut self, rel: &Rel);
+    /// Called after it.
+    fn leave(&mut self);
+}
+
+/// `rex` rebuilt children first (into nested query blocks too, between [`Rewrite::enter`] and
+/// [`Rewrite::leave`]), each node then passed to [`Rewrite::node`].
+pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn Rewrite) -> Rex {
+    let b = |r: Box<Rex>, f: &mut dyn Rewrite| Box::new(rewrite_bottom_up(*r, f));
+    let block = |rel: Box<Rel>, f: &mut dyn Rewrite| {
+        f.enter(&rel);
+        let rel = rewrite_rel(*rel, f);
+        f.leave();
+        Box::new(rel)
+    };
     let rebuilt = match rex {
         leaf @ (Rex::Lit(..) | Rex::Var(..) | Rex::Local { .. } | Rex::Table(..) | Rex::Error) => {
             leaf
@@ -349,7 +365,8 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn FnMut(Rex) -> Rex) -> Rex 
                 })
                 .collect(),
         ),
-        query @ (Rex::Select(..) | Rex::Subquery(..)) => query,
+        Rex::Select(rel) => Rex::Select(block(rel, f)),
+        Rex::Subquery(rel) => Rex::Subquery(block(rel, f)),
         Rex::Case(operand, branches, default) => Rex::Case(
             operand.map(|o| Rc::new(rewrite_bottom_up(Rc::unwrap_or_clone(o), f))),
             branches
@@ -359,9 +376,78 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn FnMut(Rex) -> Rex) -> Rex 
             b(default, f),
         ),
     };
-    f(rebuilt)
+    f.node(rebuilt)
 }
 
-fn all(v: Vec<Rex>, f: &mut dyn FnMut(Rex) -> Rex) -> Vec<Rex> {
+fn all(v: Vec<Rex>, f: &mut dyn Rewrite) -> Vec<Rex> {
     v.into_iter().map(|r| rewrite_bottom_up(r, f)).collect()
+}
+
+fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
+    let r = |x: Box<Rel>, f: &mut dyn Rewrite| Box::new(rewrite_rel(*x, f));
+    let op = match rel.op {
+        RelOp::Scan(x) => RelOp::Scan(rewrite_bottom_up(x, f)),
+        RelOp::Filter(i, x) => RelOp::Filter(r(i, f), rewrite_bottom_up(x, f)),
+        RelOp::Limit(i, x) => RelOp::Limit(r(i, f), rewrite_bottom_up(x, f)),
+        RelOp::Offset(i, x) => RelOp::Offset(r(i, f), rewrite_bottom_up(x, f)),
+        RelOp::Project(i, v) => RelOp::Project(r(i, f), all(v, f)),
+        RelOp::Join(l, rr, c, k) => RelOp::Join(r(l, f), r(rr, f), rewrite_bottom_up(c, f), k),
+        RelOp::Aggregate(i, calls, groups) => RelOp::Aggregate(
+            r(i, f),
+            calls
+                .into_iter()
+                .map(|c| AggCall {
+                    args: all(c.args, f),
+                    ..c
+                })
+                .collect(),
+            all(groups, f),
+        ),
+        RelOp::Sort(i, keys) => RelOp::Sort(
+            r(i, f),
+            keys.into_iter()
+                .map(|k| SortKey {
+                    rex: rewrite_bottom_up(k.rex, f),
+                    ..k
+                })
+                .collect(),
+        ),
+        RelOp::Distinct(i) => RelOp::Distinct(r(i, f)),
+        RelOp::Error => RelOp::Error,
+    };
+    Rel { op, ..rel }
+}
+
+/// The names a query block's relation binds for the expressions in it: those of its sources
+/// and aggregations (and an aggregation's qualifier), not those of nested blocks.
+pub(crate) fn block_names(rel: &Rel, f: &mut dyn FnMut(&str)) {
+    match &rel.op {
+        RelOp::Scan(_) | RelOp::Error => rel.bindings.iter().for_each(|b| f(b)),
+        RelOp::Aggregate(..) => {
+            rel.bindings.iter().for_each(|b| f(b));
+            if let Some(q) = rel.qualifier.as_ref().and_then(|q| q.first()) {
+                f(q);
+            }
+        }
+        _ => {}
+    }
+    for_each_rel_child(rel, &mut |c| {
+        if let Child::Rel(r) = c {
+            block_names(r, f);
+        }
+    });
+}
+
+/// The first part of each variable in `rex`, outside nested query blocks.
+pub(crate) fn var_roots<'a>(rex: &'a Rex, f: &mut dyn FnMut(&'a IdentPart)) {
+    if let Rex::Var(id, _) = rex {
+        if let Some(p) = id.parts().next() {
+            f(p);
+        }
+    }
+    for_each_child(rex, &mut |c| {
+        if let Child::Rex(r) = c {
+            var_roots(r, f);
+        }
+    });
 }

@@ -246,12 +246,13 @@ impl<'p> Converter<'p> {
     /// nested query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation
     /// binds; it also binds each GROUP BY key by its alias (else its binder, else `_n` for the
     /// n-th key). In the projection only, each part equal to a key becomes a variable of the
-    /// key's alias; a nested query block is not entered (its names resolve in its own scope, so
-    /// it reads a key by the key's qualified name). HAVING and ORDER BY are not substituted. An
+    /// key's alias, also in nested query blocks, except a key whose variable starts with a name
+    /// the nested block binds itself. HAVING and ORDER BY are not substituted. An
     /// ORDER BY key that is a variable named like one select item's alias is that item's
     /// expression as written, also not substituted, as the reference typing results type it:
-    /// `tpc_ds/query03` and `/query52` order by the alias of the key `item.i_brand_id`, which is
-    /// then unresolved, as the aggregation's bindings are qualified by `dt`.
+    /// `tpc_ds/query03` and `/query52` order by the alias of the key `item.i_brand_id`, whose
+    /// copy is an error node there (the aggregation's bindings are qualified by `dt`, and `item`
+    /// then names a table).
     fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
         // A nested block's aggregations are its own.
         let outer_aggs = self.aggs.take();
@@ -338,7 +339,19 @@ impl<'p> Converter<'p> {
             } else {
                 internal::node_count(&constructor)
             };
-            let key_parts: usize = groups.iter().map(|(g, _)| internal::node_count(g)).sum();
+            // Each nested block compares the names it binds with the first names of the keys'
+            // variables, one unit per comparison of up to a name's length.
+            let key_parts: usize = groups
+                .iter()
+                .map(|(g, _)| {
+                    let mut units = internal::node_count(g);
+                    internal::var_roots(g, &mut |p| {
+                        units =
+                            units.saturating_add(crate::typer::shapes::text_units(p.text().len()));
+                    });
+                    units
+                })
+                .fold(0, usize::saturating_add);
             constructor = if star {
                 constructor
             } else if self.charge(parts.saturating_mul(key_parts)) {
@@ -960,19 +973,63 @@ fn qualifier_of(expr: &ast::Expr) -> Option<Vec<String>> {
 }
 
 /// `rex` with each part equal to a GROUP BY key (the last of equal keys) replaced by a variable
-/// of the key's alias, children first, outside nested query blocks.
+/// of the key's alias, children first. Inside a nested query block that binds a name one of a
+/// key's variables starts with (a FROM source, an aggregation binding or qualifier), that key is
+/// not substituted: there the name is the block's own.
 fn substitute_keys(rex: Rex, keys: &[(Rex, String)]) -> Rex {
-    internal::rewrite_bottom_up(rex, &mut |r| match keys
+    struct Keys<'k> {
+        keys: &'k [(Rex, String)],
+        roots: Vec<Vec<&'k IdentPart>>,
+        active: Vec<bool>,
+        saved: Vec<Vec<bool>>,
+    }
+    impl internal::Rewrite for Keys<'_> {
+        fn node(&mut self, r: Rex) -> Rex {
+            let key = self
+                .keys
+                .iter()
+                .zip(&self.active)
+                .rev()
+                .find(|((k, _), on)| **on && internal::same(k, &r));
+            match key {
+                Some(((_, alias), _)) => Rex::Var(
+                    Identifier::new(vec![], IdentPart::regular(alias.clone())),
+                    VarScope::Default,
+                ),
+                None => r,
+            }
+        }
+        fn enter(&mut self, rel: &Rel) {
+            self.saved.push(self.active.clone());
+            let mut names = Vec::new();
+            internal::block_names(rel, &mut |n| names.push(n.to_string()));
+            for (on, roots) in self.active.iter_mut().zip(&self.roots) {
+                if roots.iter().any(|p| names.iter().any(|n| p.matches(n))) {
+                    *on = false;
+                }
+            }
+        }
+        fn leave(&mut self) {
+            if let Some(active) = self.saved.pop() {
+                self.active = active;
+            }
+        }
+    }
+    let roots = keys
         .iter()
-        .rev()
-        .find(|(k, _)| internal::same(k, &r))
-    {
-        Some((_, alias)) => Rex::Var(
-            Identifier::new(vec![], IdentPart::regular(alias.clone())),
-            VarScope::Default,
-        ),
-        None => r,
-    })
+        .map(|(k, _)| {
+            let mut roots = Vec::new();
+            internal::var_roots(k, &mut |p| roots.push(p));
+            roots
+        })
+        .collect();
+    let mut f = Keys {
+        keys,
+        roots,
+        active: vec![true; keys.len()],
+        saved: Vec::new(),
+    };
+    internal::rewrite_bottom_up(rex, &mut f)
 }
 
 /// Where a query appears: what a nested SELECT list becomes.

@@ -448,7 +448,8 @@ impl<'s> Typer<'s> {
     }
 
     /// A join. The right side sees the left side's bindings as an outer scope for an inner or
-    /// left join. When it refers to them, the join is a correlated join (a lateral join): the
+    /// left join (not for a right or full join, which is always a join). When it refers to
+    /// them, the join is a correlated join (a lateral join): the
     /// condition, typed over the right side with the left side as its outer scope, filters the
     /// right side. Otherwise the condition is typed over the bindings of both sides. A join's
     /// bindings are the left side's then the right side's, their types unchanged by an outer
@@ -489,16 +490,10 @@ impl<'s> Typer<'s> {
             JoinKind::Right => JoinType::Right,
             JoinKind::Full => JoinType::Full,
         };
-        let rel = if has_outer_reference(&rhs.rel) {
-            if matches!(kind, JoinKind::Right | JoinKind::Full) {
-                // The right side of a right or full join does not see the left side, so what it
-                // refers to is an enclosing query's binding: such a join is not planned yet.
-                self.report(
-                    ProblemCode::NotImplemented,
-                    "not implemented yet: a right or full join whose right side refers to an \
-                     enclosing query",
-                );
-            }
+        // The right side of a right or full join does not see the left side: what it refers to
+        // out of it is an enclosing query's binding, which a join may read.
+        let lateral = matches!(kind, JoinKind::Inner | JoinKind::Left);
+        let rel = if lateral && has_outer_reference(&rhs.rel) {
             let scopes = stack.push(rhs.schema());
             let c = self.rex(condition, &scopes, Strategy::Local);
             let rhs_ty = rhs.rel.ty().clone();
