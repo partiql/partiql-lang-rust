@@ -74,6 +74,11 @@ fn session() -> Session {
         ])),
     );
     let anything = Table::new(Name::of(["anything"]).unwrap(), PartiqlShape::Dynamic);
+    // Rows of unknown columns: an open struct.
+    let opens = Table::new(
+        Name::of(["opens"]).unwrap(),
+        bag(PartiqlShape::of(Static::Struct(StructType::new_any()))),
+    );
     // A scaled NUMERIC column, and an array to index with it.
     let nums = Table::new(
         Name::of(["nums"]).unwrap(),
@@ -81,6 +86,14 @@ fn session() -> Session {
             ("i", PartiqlShape::of(Static::NumericP(10, 2))),
             ("arr", array(int())),
         ])),
+    );
+    // A VARIANT column.
+    let variants = Table::new(
+        Name::of(["variants"]).unwrap(),
+        bag(row(&[(
+            "v",
+            PartiqlShape::of(Static::Variant(partiql_types::VariantType::new("ion"))),
+        )])),
     );
     // A schema as a logical-planner catalog builds it: node ids, an unbounded INT, a union.
     let mut ids = partiql_types::PartiqlShapeBuilder::default();
@@ -114,8 +127,10 @@ fn session() -> Session {
             t,
             dup,
             anything,
+            opens,
             legacy,
             nums,
+            variants,
             wide("w500", 500),
             wide("w1000", 1000),
         ])) as Arc<dyn TypedCatalog>])
@@ -437,11 +452,11 @@ fn where_keeps_the_input_schema() {
 #[test]
 fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
     for sql in [
-        "SELECT a FROM t ORDER BY a",
-        "SELECT a FROM t, t AS u",
-        "SELECT DISTINCT a FROM t",
-        "SELECT a FROM t GROUP BY a",
-        "SELECT VALUE (SELECT a FROM t) FROM t",
+        "SELECT a FROM t UNION SELECT a FROM t",
+        "SELECT * EXCLUDE t.a FROM t",
+        "PIVOT x.a AT x.b FROM t AS x",
+        "SELECT a FROM t GROUP BY a GROUP AS g",
+        "SELECT x FROM t AS x AT i",
         "DATE '2020-01-01'",
     ] {
         let (_, problems) = plan(sql);
@@ -1026,5 +1041,698 @@ fn path_steps_on_absent_values_never_succeed() {
             ProblemCode::PathKeyNeverSucceeds,
             ProblemCode::PathSymbolNeverSucceeds
         ]
+    );
+}
+
+/// The lines of a plan dump that start (after their indentation) with `prefix`.
+fn dump_lines<'a>(dump: &'a str, prefix: &str) -> Vec<&'a str> {
+    dump.lines()
+        .map(str::trim_start)
+        .filter(|l| l.starts_with(prefix))
+        .collect()
+}
+
+#[test]
+fn unnamed_from_sources_are_numbered_per_query_block() {
+    // Each source without an alias is numbered by the sources without an alias before it in its
+    // query block, across the sides of a join (#789): one named by its binder (`t`) counts, one
+    // with an alias (`t AS t`) does not. A nested block counts its own.
+    let (p, problems) =
+        plan("SELECT VALUE (SELECT VALUE 1 FROM <<1>>) FROM <<{'a': 1}>>, t, <<{'b': 2}>>");
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    let scans = dump_lines(&dump, "left: RelScan")
+        .into_iter()
+        .chain(dump_lines(&dump, "right: RelScan"))
+        .chain(dump_lines(&dump, "input: RelScan"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(scans.contains("Rel[_0: Row{a: Int32}]"), "{dump}");
+    assert!(scans.contains("Rel[t: Row{a: Int32, b: String}]"), "{dump}");
+    assert!(scans.contains("Rel[_2: Row{b: Int32}]"), "{dump}");
+    assert!(scans.contains("Rel[_0: Int32]"), "{dump}");
+
+    let (p, problems) = plan("SELECT VALUE 1 FROM <<{'a': 1}>>, t AS t, <<{'b': 2}>>");
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    assert!(dump.contains("Rel[_0: Row{a: Int32}]"), "{dump}");
+    assert!(dump.contains("Rel[_1: Row{b: Int32}]"), "{dump}");
+}
+
+#[test]
+fn joins_without_outer_references_type_their_condition_over_both_sides() {
+    let (p, problems) = plan("SELECT x.a FROM t AS x LEFT JOIN t AS y ON x.a = y.a");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, join) = projection(&p);
+    let RelOp::Join { join_type, .. } = join.op() else {
+        panic!("not a join: {}", p.dump());
+    };
+    assert_eq!(*join_type, partiql_ir::JoinType::Left);
+    let names: Vec<&str> = join.ty().fields().iter().map(|f| f.name()).collect();
+    assert_eq!(names, ["x", "y"]);
+    // An outer join does not widen the types of its sides.
+    assert_eq!(
+        join.ty().fields()[1].ty(),
+        &row(&[("a", int()), ("b", string())])
+    );
+}
+
+#[test]
+fn a_right_side_over_the_left_is_a_correlate_with_a_filter() {
+    let (p, problems) = plan("SELECT x.a, y FROM t AS x, x.b AS y");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, rel) = projection(&p);
+    let RelOp::Correlate {
+        right, join_type, ..
+    } = rel.op()
+    else {
+        panic!("not a correlate: {}", p.dump());
+    };
+    assert_eq!(*join_type, partiql_ir::JoinType::Inner);
+    let RelOp::Filter { input, .. } = right.op() else {
+        panic!("not a filter: {}", p.dump());
+    };
+    // The right side sees the left side one scope out.
+    let RelOp::Scan { rex, .. } = input.op() else {
+        panic!("not a scan: {}", p.dump());
+    };
+    let RexOp::PathKey { operand, .. } = rex.op() else {
+        panic!("not a path: {}", p.dump());
+    };
+    assert!(
+        matches!(
+            operand.op(),
+            RexOp::Var {
+                scope: 1,
+                offset: 0,
+                ..
+            }
+        ),
+        "{}",
+        p.dump()
+    );
+}
+
+#[test]
+fn a_reference_to_the_left_inside_a_nested_join_on_the_right_is_a_correlate() {
+    // The right side of a nested inner join, or of a nested correlate, sees one more scope, so a
+    // reference to the outer left side from inside it is one level deeper.
+    for sql in [
+        "SELECT VALUE c FROM t AS a, (SELECT VALUE e FROM t AS d, <<a>> AS e) AS c",
+        "SELECT VALUE c FROM t AS a, (SELECT VALUE e FROM t AS d, <<d, a>> AS e) AS c",
+        "SELECT VALUE c FROM t AS a, (SELECT VALUE e FROM t AS d LEFT JOIN <<a>> AS e ON TRUE) AS c",
+    ] {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let (_, rel) = projection(&p);
+        assert!(
+            matches!(rel.op(), RelOp::Correlate { .. }),
+            "{sql}: not a correlate: {}",
+            p.dump()
+        );
+    }
+    // A nested join's right side that refers only to the nested left side does not make the
+    // outer join a correlate.
+    let sql = "SELECT VALUE c FROM t AS a, (SELECT VALUE e FROM t AS d, <<d>> AS e) AS c";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{sql}: {problems:?}");
+    let (_, rel) = projection(&p);
+    assert!(
+        matches!(rel.op(), RelOp::Join { .. }),
+        "{sql}: not a join: {}",
+        p.dump()
+    );
+}
+
+#[test]
+fn a_right_or_full_join_whose_right_side_refers_out_is_a_join() {
+    // The right side of a right or full join does not see the left side: what it refers to out
+    // of it is an enclosing query's binding, at any depth, and the join is a join.
+    for sql in [
+        "SELECT VALUE (SELECT VALUE b FROM t AS a RIGHT JOIN <<o>> AS b ON TRUE) FROM t AS o",
+        "SELECT VALUE (SELECT VALUE b FROM t AS a FULL JOIN <<o.a>> AS b ON TRUE) FROM t AS o",
+        "SELECT VALUE (SELECT VALUE (SELECT VALUE b FROM t AS a RIGHT JOIN <<o>> AS b ON TRUE) \
+         FROM t AS p) FROM t AS o",
+    ] {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let dump = p.dump();
+        assert!(!dump.contains("RelCorrelate"), "{sql}: {dump}");
+        assert!(dump.contains("RelJoin"), "{sql}: {dump}");
+    }
+}
+
+#[test]
+fn aggregations_bind_their_calls_then_their_keys() {
+    let (p, problems) = plan("SELECT x.a AS k, COUNT(*) AS n, SUM(x.a) FROM t AS x GROUP BY x.a");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (constructor, agg) = projection(&p);
+    let RelOp::Aggregate {
+        measures, groups, ..
+    } = agg.op()
+    else {
+        panic!("not an aggregate: {}", p.dump());
+    };
+    let names: Vec<&str> = agg.ty().fields().iter().map(|f| f.name()).collect();
+    assert_eq!(names, ["$agg_0", "$agg_1", "a"]);
+    assert_eq!(groups.len(), 1);
+    // COUNT(*) counts the literal 1.
+    assert_eq!(measures[0].agg().name().name(), "count");
+    assert!(matches!(measures[0].args()[0].op(), RexOp::Lit { .. }));
+    assert_eq!(measures[1].agg().name().name(), "sum");
+    assert_eq!(
+        constructor.ty(),
+        &row(&[
+            ("k", int()),
+            ("n", PartiqlShape::of(Static::Int64)),
+            ("_1", PartiqlShape::of(Static::Int64))
+        ])
+    );
+}
+
+#[test]
+fn an_aggregation_call_outside_the_aggregated_clauses_is_no_scalar_function() {
+    // WHERE is not among the clauses whose aggregation calls the query block computes.
+    let (_, problems) = plan_unchecked("SELECT a FROM t WHERE COUNT(a) > 1");
+    assert!(
+        problems.contains(&ProblemCode::FunctionNotFound),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn order_by_sorts_and_the_result_is_an_array() {
+    let (p, problems) = plan("SELECT a AS k FROM t ORDER BY k DESC LIMIT 2 OFFSET 1");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(root(&p).ty(), &array(row(&[("k", int())])));
+    let (_, limit) = projection(&p);
+    let RelOp::Limit { input, .. } = limit.op() else {
+        panic!("not a limit: {}", p.dump());
+    };
+    let RelOp::Offset { input, .. } = input.op() else {
+        panic!("not an offset: {}", p.dump());
+    };
+    let RelOp::Sort { collations, .. } = input.op() else {
+        panic!("not a sort: {}", p.dump());
+    };
+    // The alias names the item's expression; DESC puts nulls first by default.
+    assert!(matches!(collations[0].column().op(), RexOp::PathKey { .. }));
+    assert_eq!(collations[0].order(), partiql_ir::Order::Desc);
+    assert_eq!(collations[0].nulls(), partiql_ir::Nulls::First);
+}
+
+#[test]
+fn each_order_by_spec_has_its_order_and_nulls() {
+    // ASC is the default order; nulls sort last for ASC and first for DESC unless given.
+    use partiql_ir::{Nulls, Order};
+    for (spec, order, nulls) in [
+        ("", Order::Asc, Nulls::Last),
+        ("ASC", Order::Asc, Nulls::Last),
+        ("ASC NULLS FIRST", Order::Asc, Nulls::First),
+        ("ASC NULLS LAST", Order::Asc, Nulls::Last),
+        ("DESC", Order::Desc, Nulls::First),
+        ("DESC NULLS FIRST", Order::Desc, Nulls::First),
+        ("DESC NULLS LAST", Order::Desc, Nulls::Last),
+        ("NULLS FIRST", Order::Asc, Nulls::First),
+        ("NULLS LAST", Order::Asc, Nulls::Last),
+    ] {
+        let sql = format!("SELECT a FROM t ORDER BY a {spec}");
+        let (p, problems) = plan(&sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let (_, sort) = projection(&p);
+        let RelOp::Sort { collations, .. } = sort.op() else {
+            panic!("not a sort: {}", p.dump());
+        };
+        assert_eq!(collations[0].order(), order, "{sql}");
+        assert_eq!(collations[0].nulls(), nulls, "{sql}");
+    }
+}
+
+#[test]
+fn an_offset_that_is_not_a_number_is_planned_as_a_limit() {
+    let (p, problems) = plan_unchecked("SELECT a FROM t OFFSET 'x'");
+    assert_eq!(problems, [ProblemCode::TypeUnexpected]);
+    let (_, limit) = projection(&p);
+    let RelOp::Limit { limit, .. } = limit.op() else {
+        panic!("not a limit: {}", p.dump());
+    };
+    assert!(matches!(limit.op(), RexOp::Error { .. }), "{}", p.dump());
+}
+
+#[test]
+fn distinct_is_over_the_projection() {
+    let (p, problems) = plan("SELECT DISTINCT a FROM t");
+    assert!(problems.is_empty(), "{problems:?}");
+    let RexOp::Select { input, .. } = root(&p).op() else {
+        panic!("not a select: {}", p.dump());
+    };
+    let RelOp::Distinct { input, .. } = input.op() else {
+        panic!("not a distinct: {}", p.dump());
+    };
+    assert!(matches!(input.op(), RelOp::Project { .. }));
+}
+
+#[test]
+fn a_select_list_in_an_expression_is_a_scalar_subquery() {
+    assert_eq!(ty("SELECT VALUE (SELECT a FROM t) FROM t"), bag(int()));
+    // Compared with a row value, it is still a scalar subquery, of its first column.
+    let (p, problems) = plan_unchecked("(1, 'x') = (SELECT a, b FROM t)");
+    assert_eq!(problems, [ProblemCode::DegreeViolationScalarSubquery]);
+    assert!(p.dump().contains("RexSubquery"), "{}", p.dump());
+    assert!(p.dump().contains("scalar: true"), "{}", p.dump());
+}
+
+#[test]
+fn after_an_aggregation_a_name_qualified_like_its_keys_is_a_key() {
+    // HAVING is not rewritten by the keys: `x.a` names the key `a`, qualified by `x`.
+    let (p, problems) = plan("SELECT COUNT(*) AS n FROM t AS x GROUP BY x.a HAVING x.a > 1");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, filter) = projection(&p);
+    let RelOp::Filter { input, .. } = filter.op() else {
+        panic!("not a filter: {}", p.dump());
+    };
+    assert!(matches!(input.op(), RelOp::Aggregate { .. }));
+    let dump = p.dump();
+    let having = dump.split("predicate:").nth(1).expect("a predicate");
+    assert!(
+        having.contains("RexVar :: Int32 {scope: 0, offset: 1}"),
+        "{dump}"
+    );
+}
+
+#[test]
+fn an_order_by_name_aliasing_several_items_is_ambiguous() {
+    // The name is then a variable: `t`'s binding has no `k`, typed as an absent value.
+    let (_, problems) = plan_unchecked("SELECT a AS k, b AS K FROM t ORDER BY k");
+    assert_eq!(
+        problems.first(),
+        Some(&ProblemCode::VarRefAmbiguous),
+        "{problems:?}"
+    );
+    // A delimited name matches by case.
+    let (_, problems) = plan("SELECT a AS k, b AS K FROM t ORDER BY \"k\"");
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn select_star_with_group_by_is_the_struct_of_the_keys() {
+    assert_eq!(
+        ty("SELECT * FROM t AS x GROUP BY x.a, x.b AS c"),
+        bag(row(&[("a", int()), ("c", string())]))
+    );
+}
+
+/// `n` items made by `item(i)`, comma-separated.
+fn items(n: usize, item: impl Fn(usize) -> String) -> String {
+    (0..n).map(item).collect::<Vec<_>>().join(", ")
+}
+
+#[test]
+fn comparing_a_projection_with_many_group_keys_is_bounded() {
+    let sql = format!(
+        "SELECT {} FROM t GROUP BY {}",
+        items(2000, |i| format!("1 AS c{i}")),
+        items(2000, |i| format!("t.a AS k{i}"))
+    );
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn looking_many_order_by_names_up_among_many_aliases_is_bounded() {
+    let sql = format!(
+        "SELECT {} FROM t ORDER BY {}",
+        items(2000, |i| format!("t.a AS c{i}")),
+        items(2000, |i| format!("c{i}"))
+    );
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn looking_many_names_up_among_many_group_keys_is_bounded() {
+    let sql = format!(
+        "SELECT VALUE 1 FROM t GROUP BY {} ORDER BY {}",
+        items(2000, |i| format!("t.a AS k{i}")),
+        items(2000, |_| "k1999".to_string())
+    );
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn group_keys_in_nested_query_blocks_are_substituted_unless_rebound() {
+    // A nested block's own binding is not the outer key, even when written like it.
+    let shadowed =
+        "SELECT VALUE (SELECT VALUE s.a FROM <<{'a': 'str'}>> AS s) FROM t AS s GROUP BY s.a";
+    assert_eq!(ty(shadowed), bag(bag(string())));
+    let renamed =
+        "SELECT VALUE (SELECT VALUE s.a FROM <<{'a': 'str'}>> AS s) FROM t AS s GROUP BY s.a AS k";
+    assert_eq!(ty(renamed), bag(bag(string())));
+    // A nested block reads an outer key it does not rebind, by any key: a path, an aliased path
+    // or an expression.
+    for sql in [
+        "SELECT VALUE (SELECT VALUE u.b FROM t AS u WHERE u.a = x.a) FROM t AS x GROUP BY x.a",
+        "SELECT VALUE (SELECT VALUE u.b FROM t AS u WHERE u.a = x.a) FROM t AS x GROUP BY x.a AS k",
+        "SELECT VALUE (SELECT VALUE u.b FROM t AS u WHERE u.a = x.a + 1) FROM t AS x \
+         GROUP BY x.a + 1",
+    ] {
+        assert_eq!(ty(sql), bag(bag(string())), "{sql}");
+    }
+}
+
+#[test]
+fn an_order_by_alias_of_a_grouped_item_is_the_item_as_written() {
+    // The copy is not substituted by the GROUP BY keys: in the reference typing results
+    // (tpc_ds/query03 and /query52) such a copy is an error node. Here a name the aggregation
+    // hides is unresolved, with this planner's problem for an unresolved variable.
+    let sql = "SELECT y.a AS k FROM t AS x, t AS y GROUP BY x.b, y.a ORDER BY k";
+    let (_, problems) = plan(sql);
+    assert_eq!(problems, [ProblemCode::VarRefNotFound], "{sql}");
+    let sql = "SELECT a + 1 AS x FROM t GROUP BY a + 1 ORDER BY x";
+    let (_, problems) = plan(sql);
+    assert_eq!(
+        problems,
+        [ProblemCode::VarRefNotFound, ProblemCode::AlwaysMissing],
+        "{sql}"
+    );
+    // The projection itself reads the keys.
+    let sql = "SELECT y.a AS k FROM t AS x, t AS y GROUP BY x.b, y.a";
+    assert_eq!(ty(sql), bag(row(&[("k", int())])));
+}
+
+#[test]
+fn a_nested_block_does_not_capture_a_substituted_key() {
+    // A substituted key is a variable of the key's alias: a nested block that binds the alias
+    // itself keeps the key as written.
+    let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS a) FROM t AS x GROUP BY x.a";
+    assert_eq!(ty(sql), bag(bag(int())), "{sql}");
+    let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS k) FROM t AS x GROUP BY x.a AS k";
+    // The key stays as written there, and `x` is hidden by the aggregation.
+    let (_, problems) = plan(sql);
+    assert_eq!(problems, [ProblemCode::VarRefNotFound], "{sql}");
+}
+
+#[test]
+fn a_substituted_key_reads_a_binding_not_a_table() {
+    // The variable reads a binding, never a table (`t` is one).
+    let sql = "SELECT VALUE (SELECT VALUE v FROM x.a AS v) FROM t AS x GROUP BY x.a AS t";
+    assert_eq!(ty(sql), bag(bag(int())), "{sql}");
+}
+
+#[test]
+fn a_key_that_holds_a_query_is_not_substituted_where_its_names_are_rebound() {
+    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE COUNT(*) FROM t AS u WHERE u.a = x.a) \
+               FROM <<{'a': 'str'}>> AS x) FROM t AS x \
+               GROUP BY (SELECT VALUE COUNT(*) FROM t AS u WHERE u.a = x.a) AS g";
+    let (p, _) = plan_unchecked(sql);
+    let dump = p.dump();
+    assert_eq!(dump.matches("RexSelect").count(), 4, "{sql}\n{dump}");
+}
+
+#[test]
+fn select_star_with_group_by_keeps_its_field_names() {
+    // A key equal to a field name's literal does not replace the name.
+    assert_eq!(
+        ty("SELECT * FROM t GROUP BY t.a, 'a'"),
+        bag(row(&[("a", int()), ("_2", string())]))
+    );
+}
+
+#[test]
+fn looking_long_names_up_is_bounded_by_their_length() {
+    let name = |i: usize| format!("{}{i}", "p".repeat(1000));
+    let sql = format!(
+        "SELECT {} FROM t ORDER BY {}",
+        items(1400, |i| format!("t.a AS {}", name(i))),
+        items(1400, name)
+    );
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+    let sql = format!(
+        "SELECT VALUE 1 FROM t GROUP BY {} ORDER BY {}",
+        items(1400, |i| format!("t.a AS {}", name(i))),
+        items(1400, name)
+    );
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn ordering_by_an_alias_many_times_is_bounded() {
+    let sql = format!(
+        "SELECT [{}] AS c FROM t ORDER BY {}",
+        items(20000, |_| "1".to_string()),
+        items(8000, |_| "c".to_string())
+    );
+    // Each copy of the item counts toward the limit before the next is made.
+    assert_eq!(conversion_limit(&sql), Some(true), "{sql:.80}");
+}
+
+#[test]
+fn ordering_by_the_alias_of_an_aggregation_many_times_is_bounded() {
+    // Each copy of the item is a new aggregation call, which counts as well.
+    let sql = format!(
+        "SELECT SUM([{}]) AS c FROM t ORDER BY {}",
+        items(20000, |_| "1".to_string()),
+        items(8000, |_| "c".to_string())
+    );
+    assert_eq!(conversion_limit(&sql), Some(true), "{sql:.80}");
+}
+
+/// Whether planning `sql` reports the plan-size limit, and if so whether converting the query
+/// reached it (so the rest of the copies were not built), or `None` when it is not reported.
+fn conversion_limit(sql: &str) -> Option<bool> {
+    let parsed = partiql_parser::Parser::default()
+        .parse(sql)
+        .expect("parses");
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    problems
+        .problems
+        .iter()
+        .find(|p| p.code() == ProblemCode::LimitExceeded)
+        .map(|p| p.message().contains("too much work"))
+}
+
+#[test]
+fn an_alias_copy_counts_toward_the_plan_twice() {
+    // A copy is held twice, untyped and typed, where the same plan written out in full holds
+    // only its typed nodes past the query text: the copy counts toward the limit for both.
+    let list = format!("[{}]", items(400_000, |_| "1".to_string()));
+    let aliased = format!("SELECT {list} AS c FROM t ORDER BY c");
+    let written = format!("SELECT {list} AS c FROM t ORDER BY {list}");
+    assert_eq!(conversion_limit(&written), None);
+    assert!(conversion_limit(&aliased).is_some());
+}
+
+#[test]
+fn nested_alias_copies_are_bounded_by_one_budget() {
+    // Each level copies the level below once per ORDER BY key: the copies grow as
+    // (keys + 1) ^ depth from a few hundred bytes of text, and the copies, the typed plan and
+    // the conversion's work share the one limit.
+    let nested = |depth: usize| {
+        let mut e = "x.a".to_string();
+        for _ in 0..depth {
+            e = format!("(SELECT {e} AS a FROM t AS x ORDER BY a, a, a, a, a)");
+        }
+        format!("SELECT VALUE {e} FROM t AS x")
+    };
+    assert_eq!(conversion_limit(&nested(5)), None);
+    let deep = nested(7);
+    assert!(deep.len() < 400, "{}", deep.len());
+    assert!(conversion_limit(&deep).is_some());
+}
+
+#[test]
+fn a_long_key_name_is_not_charged_without_a_nested_block() {
+    // The names of nested blocks are compared with the keys' first names only where there is
+    // a nested block.
+    let name = "n".repeat(64 * 1024);
+    let list = format!("[{}]", items(1100, |_| "1".to_string()));
+    let sql = format!("SELECT VALUE {list} FROM t AS {name} GROUP BY {name}.a");
+    assert_eq!(conversion_limit(&sql), None);
+}
+
+#[test]
+fn a_key_read_as_an_implicit_attribute_is_not_captured_from_a_nested_source() {
+    // `a` names no FROM source of the grouped block: it is a field of one. In a nested block
+    // with sources of its own, `a` may be a field of those, so the key stays as written there.
+    let sql =
+        "SELECT VALUE (SELECT VALUE a FROM <<{'a': 'str'}>> AS y) FROM t AS x GROUP BY a AS k";
+    assert_eq!(ty(sql), bag(bag(string())), "{sql}");
+}
+
+#[test]
+fn a_scalar_subquery_over_rows_of_unknown_columns_is_dynamic() {
+    // A star over a source of open structs is typed DYNAMIC (each row is `CASE WHEN x IS STRUCT
+    // THEN x ELSE ..`), so the subquery is DYNAMIC: its degree is known only at run time.
+    let sql = "SELECT a FROM t WHERE a = (SELECT * FROM opens)";
+    let (p, problems) = plan_unchecked(sql);
+    assert!(problems.is_empty(), "{sql}: {problems:?}");
+    let dump = p.dump();
+    assert!(dump.contains("RexSubquery :: Dynamic"), "{dump}");
+}
+
+#[test]
+fn an_aggregation_binds_the_calls_of_the_projection_having_and_order_by_in_order() {
+    let sql = "SELECT SUM(a) FROM t GROUP BY b HAVING COUNT(*) > 1 ORDER BY MAX(a)";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    let agg = dump
+        .lines()
+        .find(|l| l.contains("RelAggregate ::"))
+        .expect("an aggregation");
+    assert!(
+        agg.contains("Rel[$agg_0: Int64, $agg_1: Int64, $agg_2: Int32, b: String]"),
+        "{dump}"
+    );
+    let calls: Vec<&str> = dump
+        .lines()
+        .filter_map(|l| l.split("RoutineRef {name: \"$system\".\"").nth(1))
+        .filter_map(|l| l.split('"').next())
+        .filter(|n| ["sum", "count", "max"].contains(n))
+        .collect();
+    assert_eq!(calls, ["sum", "count", "max"], "{dump}");
+    // HAVING reads `$agg_1` and ORDER BY `$agg_2`.
+    let having = dump.split("predicate:").nth(1).expect("a predicate");
+    let having = having.split("collations").next().unwrap_or(having);
+    assert!(
+        having.contains("RexVar :: Int64 {scope: 0, offset: 1}"),
+        "{dump}"
+    );
+    let order = dump.split("collations[0]").nth(1).expect("a sort key");
+    assert!(
+        order
+            .lines()
+            .nth(1)
+            .is_some_and(|l| l.contains("RexVar :: Int32 {scope: 0, offset: 2}")),
+        "{dump}"
+    );
+}
+
+#[test]
+fn an_aggregation_without_group_by_and_its_flags() {
+    // Without GROUP BY the block is one group; DISTINCT is the measure's flag. An UNKNOWN
+    // argument takes the DYNAMIC overload and is passed as it is, with no cast, as the reference
+    // typing results record for an unresolved argument (`tpc_ds/query03`,
+    // `schema_inferencer/aggs-01`); no record has a NULL or MISSING literal argument.
+    let (p, problems) = plan("SELECT COUNT(*) AS n, COUNT(DISTINCT a) AS d FROM t");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, agg) = projection(&p);
+    let RelOp::Aggregate {
+        measures, groups, ..
+    } = agg.op()
+    else {
+        panic!("not an aggregate: {}", p.dump());
+    };
+    assert!(groups.is_empty());
+    assert!(!measures[0].is_distinct());
+    assert!(measures[1].is_distinct());
+    let (p, problems) = plan("SELECT SUM(NULL) AS s, SUM(MISSING) AS m FROM t");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, agg) = projection(&p);
+    let RelOp::Aggregate { measures, .. } = agg.op() else {
+        panic!("not an aggregate: {}", p.dump());
+    };
+    for m in measures {
+        assert_eq!(m.agg().specific(), "sum(DYNAMIC)", "{}", p.dump());
+        assert_eq!(m.agg().params(), [PartiqlShape::Dynamic], "{}", p.dump());
+        assert!(
+            matches!(m.args()[0].op(), RexOp::Lit { .. }),
+            "{}",
+            p.dump()
+        );
+    }
+    // So does a VARIANT argument (no record has one).
+    let (p, problems) = plan("SELECT SUM(x.v) AS s FROM variants AS x");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, agg) = projection(&p);
+    let RelOp::Aggregate { measures, .. } = agg.op() else {
+        panic!("not an aggregate: {}", p.dump());
+    };
+    assert_eq!(measures[0].agg().specific(), "sum(DYNAMIC)", "{}", p.dump());
+    assert_eq!(
+        measures[0].agg().params(),
+        [PartiqlShape::Dynamic],
+        "{}",
+        p.dump()
+    );
+    let arg = &measures[0].args()[0];
+    assert!(
+        matches!(arg.op(), RexOp::PathKey { .. } | RexOp::PathSymbol { .. }),
+        "{}",
+        p.dump()
+    );
+    assert_eq!(arg.ty().kind(), Some(ShapeKind::Variant), "{}", p.dump());
+}
+
+#[test]
+fn count_without_arguments_is_count_of_star() {
+    // The parser takes `COUNT()`; it is planned as `COUNT(*)`, the count of the literal 1.
+    let (a, problems) = plan("SELECT COUNT() AS n FROM t");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (b, _) = plan("SELECT COUNT(*) AS n FROM t");
+    assert_eq!(a.dump(), b.dump());
+}
+
+#[test]
+fn a_limit_or_offset_of_null_missing_or_dynamic_is_unexpected() {
+    // Only a number is a LIMIT or OFFSET: not NULL, MISSING or a DYNAMIC value.
+    for clause in ["LIMIT", "OFFSET"] {
+        for (value, found) in [
+            ("NULL", "UNKNOWN"),
+            ("MISSING", "UNKNOWN"),
+            ("x.a", "DYNAMIC"),
+        ] {
+            let sql = format!("SELECT x.a FROM anything AS x {clause} {value}");
+            let parsed = partiql_parser::Parser::default()
+                .parse(&sql)
+                .expect("parses");
+            let mut problems = Collector::default();
+            Planner::default()
+                .plan(&session(), &parsed, &mut problems)
+                .unwrap();
+            let codes: Vec<ProblemCode> = problems.problems.iter().map(|p| p.code()).collect();
+            assert_eq!(codes, [ProblemCode::TypeUnexpected], "{sql}");
+            let message = problems.problems[0].message();
+            assert_eq!(
+                message,
+                format!("{clause} expects a number, found {found}"),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn after_an_aggregation_a_name_qualified_by_another_keys_source_is_not_a_key() {
+    // The aggregation's bindings are all qualified by its first key's qualifier: a name
+    // qualified by another key's source does not name that key. The reference typing results
+    // show this half: in tpc_ds/query03 and /query52 the ORDER BY name of the key
+    // `item.i_brand_id` (after `dt.d_year`) does not name the key.
+    let sql = "SELECT COUNT(*) AS n FROM t AS t1, t AS t2 GROUP BY t1.a, t2.b HAVING t2.b = 'x'";
+    let (_, problems) = plan_unchecked(sql);
+    assert!(
+        problems.contains(&ProblemCode::VarRefNotFound),
+        "{sql}: {problems:?}"
     );
 }

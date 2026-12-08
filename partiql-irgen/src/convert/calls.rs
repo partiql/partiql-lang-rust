@@ -21,7 +21,7 @@
 
 use partiql_ast::ast;
 
-use super::{int_lit, is_regular, part, types, Converter, Position};
+use super::{int_lit, is_regular, is_sql_select, part, types, Converter, Position};
 use crate::internal::{builtin, not, Callee, LitType, Rex};
 use crate::problems::{Problem, ProblemCode};
 use partiql_value::Value;
@@ -319,9 +319,24 @@ impl Converter<'_> {
         }
     }
 
-    /// A call of the routine its name names, with positional arguments.
+    /// A call of the routine its name names, with positional arguments. The arguments of
+    /// `SIZE` and `EXISTS` are not coerced to scalars (a query is the collection itself).
     fn routine(&mut self, c: &ast::Call) -> Rex {
-        match self.positional(&c.args) {
+        let name = part(&c.func_name);
+        let args = if name.matches("SIZE") || name.matches("EXISTS") {
+            let exprs: Option<Vec<&ast::Expr>> = c
+                .args
+                .iter()
+                .map(|a| match &a.node {
+                    ast::CallArg::Positional(e) => Some(&**e),
+                    _ => None,
+                })
+                .collect();
+            exprs.map(|es| es.into_iter().map(|e| self.expr_uncoerced(e)).collect())
+        } else {
+            self.positional(&c.args)
+        };
+        match args {
             Some(args) => Rex::Call(
                 Callee::Named(partiql_catalog::typed::Identifier::new(
                     vec![],
@@ -593,17 +608,6 @@ fn integer(n: Option<i64>) -> Rex {
 
 fn null_integer() -> Rex {
     Rex::Lit(Value::Null, LitType::NullInteger)
-}
-
-/// Whether a query is a SELECT list or `SELECT *` (not `SELECT VALUE`).
-fn is_sql_select(q: &ast::Query) -> bool {
-    match &q.set.node {
-        ast::QuerySet::Select(s) => !matches!(
-            s.node.project.node.kind,
-            ast::ProjectionKind::ProjectValue(_) | ast::ProjectionKind::ProjectPivot(_)
-        ),
-        _ => false,
-    }
 }
 
 /// The aggregations of the `COLL_<agg>` routines.

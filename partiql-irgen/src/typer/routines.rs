@@ -31,7 +31,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use partiql_catalog::typed::{
-    FnOverload, IdentPart, Identifier, RoutineSignature, Session, TypedCatalog,
+    AggOverload, FnOverload, IdentPart, Identifier, RoutineSignature, Session, TypedCatalog,
     HIDDEN_ROUTINE_PREFIX,
 };
 use partiql_ir::{QualifiedName, RoutineRef};
@@ -49,10 +49,24 @@ struct Found {
     overloads: Vec<Arc<dyn FnOverload>>,
 }
 
-/// What a path entry holds for a name: its scalar routines and how many aggregations.
+/// The aggregations a name resolves to in one entry of the routine path.
+struct FoundAgg {
+    catalog: String,
+    namespace: Vec<String>,
+    name: String,
+    overloads: Vec<Arc<dyn AggOverload>>,
+}
+
+/// What a path entry holds for a name: its scalar routines and aggregations.
 struct Location {
     scalars: Vec<Found>,
-    aggregations: usize,
+    aggregations: Vec<FoundAgg>,
+}
+
+impl Location {
+    fn aggregation_count(&self) -> usize {
+        self.aggregations.iter().map(|a| a.overloads.len()).sum()
+    }
 }
 
 /// The outcome of resolving a call.
@@ -90,12 +104,15 @@ pub(crate) fn resolve(session: &Session, routine: &IdentPart, args: &[PartiqlSha
 
     // Classify: the first entry with scalar functions, and the first with aggregations.
     let scalars = locations.iter().find(|l| !l.scalars.is_empty());
-    let aggregations = locations.iter().find(|l| l.aggregations > 0);
+    let aggregations = locations.iter().find(|l| l.aggregation_count() > 0);
     match (scalars, aggregations) {
         (None, _) => return Resolution::NotFound,
         (Some(s), Some(a)) => {
             let mut what: Vec<String> = s.scalars.iter().map(|f| describe("scalar", f)).collect();
-            what.push(format!("an aggregation ({} overloads)", a.aggregations));
+            what.push(format!(
+                "an aggregation ({} overloads)",
+                a.aggregation_count()
+            ));
             return Resolution::Ambiguous(what);
         }
         (Some(_), None) => {}
@@ -185,14 +202,26 @@ fn locate(
                 .collect();
             let aggregations = rc
                 .resolve_aggregations(session, &id)
-                .iter()
-                .map(|b| {
-                    b.overloads()
+                .into_iter()
+                .filter(|b| {
+                    b.canonical_name().name() == routine.text()
+                        || (routine.is_regular() && routine.matches(b.canonical_name().name()))
+                })
+                .filter_map(|b| {
+                    let overloads: Vec<_> = b
+                        .overloads()
                         .iter()
                         .filter(|o| o.signature().arity() == agg_arity)
-                        .count()
+                        .cloned()
+                        .collect();
+                    (!overloads.is_empty()).then(|| FoundAgg {
+                        catalog: catalog.name().to_string(),
+                        namespace: b.canonical_name().namespace().levels().to_vec(),
+                        name: b.canonical_name().name().to_string(),
+                        overloads,
+                    })
                 })
-                .sum();
+                .collect();
             Location {
                 scalars,
                 aggregations,
@@ -217,11 +246,21 @@ fn legacy(
         .into_iter()
         .filter(|o| o.signature().arity() == arity)
         .collect();
-    let aggregations = catalog
+    let agg_overloads: Vec<_> = catalog
         .get_aggregations(session, &name)
-        .iter()
+        .into_iter()
         .filter(|o| o.signature().arity() == agg_arity)
-        .count();
+        .collect();
+    let aggregations = if agg_overloads.is_empty() {
+        vec![]
+    } else {
+        vec![FoundAgg {
+            catalog: catalog.name().to_string(),
+            namespace: vec![],
+            name: name.clone(),
+            overloads: agg_overloads,
+        }]
+    };
     let scalars = if overloads.is_empty() {
         vec![]
     } else {
@@ -405,5 +444,167 @@ fn declared_text(name: &str, params: &[PartiqlShape]) -> String {
         "{}({})",
         name.replace(HIDDEN_ROUTINE_PREFIX, ""),
         kinds.join(", ")
+    )
+}
+
+/// The outcome of resolving an aggregation call.
+pub(crate) enum AggResolution {
+    /// One overload: its reference (instance parameters and return type) and the type each
+    /// argument is cast to (`None`: passed as it is).
+    Static {
+        routine: Box<RoutineRef>,
+        casts: Vec<Option<PartiqlShape>>,
+        returns: PartiqlShape,
+    },
+    NotFound,
+    /// The name has aggregations of this arity, but none accepts the arguments.
+    TypeMismatch,
+    Ambiguous(Vec<String>),
+}
+
+/// The aggregation the identifier `routine` names, for arguments of types `args` (`COUNT(*)`
+/// passes one `INTEGER`), as in the reference typing results:
+/// - the name is an aggregation when the first path entry with aggregations of that name and
+///   arity comes with no scalar function of it in the first entry that has one (else it is
+///   ambiguous, or not found);
+/// - entry by entry, the first with one aggregation of that name (two are ambiguous) whose
+///   overloads accept the arguments wins: an overload whose instance has exactly the
+///   arguments' kinds, in registration order; else the **last** registered overload that takes
+///   each argument as it is (its kind, or a `DYNAMIC` parameter), by a cast to the parameter's
+///   type (a `DYNAMIC` argument, checked at run time) or by an implicit coercion
+///   ([`partiql_types::lattice::can_coerce`]);
+/// - no entry accepting the arguments is a type mismatch.
+///
+/// `arity` is the number of arguments written (0 for `COUNT(*)`), which the lookup goes by.
+pub(crate) fn resolve_agg(
+    session: &Session,
+    routine: &IdentPart,
+    arity: usize,
+    args: &[PartiqlShape],
+) -> AggResolution {
+    let locations: Vec<Location> = session
+        .path()
+        .namespaces()
+        .iter()
+        .filter_map(|entry| locate(session, entry.levels(), routine, arity))
+        .collect();
+    let scalars = locations.iter().find(|l| !l.scalars.is_empty());
+    let aggregations = locations.iter().find(|l| l.aggregation_count() > 0);
+    match (scalars, aggregations) {
+        (_, None) => return AggResolution::NotFound,
+        (Some(s), Some(a)) => {
+            let mut what: Vec<String> = s.scalars.iter().map(|f| describe("scalar", f)).collect();
+            what.push(format!(
+                "an aggregation ({} overloads)",
+                a.aggregation_count()
+            ));
+            return AggResolution::Ambiguous(what);
+        }
+        (None, Some(_)) => {}
+    }
+    let mut candidates = false;
+    for location in &locations {
+        match location.aggregations.as_slice() {
+            [] => continue,
+            [found] => {
+                candidates = true;
+                if let Some(r) = choose_agg(found, args) {
+                    return r;
+                }
+            }
+            several => {
+                let mut what: Vec<String> = several
+                    .iter()
+                    .map(|f| format!("aggregate {}", qualified_agg(f)))
+                    .collect();
+                what.sort();
+                what.dedup();
+                return AggResolution::Ambiguous(what);
+            }
+        }
+    }
+    if candidates {
+        AggResolution::TypeMismatch
+    } else {
+        AggResolution::NotFound
+    }
+}
+
+fn choose_agg(found: &FoundAgg, args: &[PartiqlShape]) -> Option<AggResolution> {
+    let instance = |o: &Arc<dyn AggOverload>| {
+        o.instance(args)
+            .filter(|i| i.parameters().len() == args.len())
+    };
+    // 1. An exact match.
+    for overload in &found.overloads {
+        if let Some(i) = instance(overload) {
+            let exact = i
+                .parameters()
+                .iter()
+                .zip(args)
+                .all(|(p, a)| normalize(p.ty()).kind() == a.kind());
+            if exact {
+                return Some(fixed_agg(found, overload, &i, vec![None; args.len()]));
+            }
+        }
+    }
+    // 2. The last overload that takes the arguments; an argument passes to a DYNAMIC parameter
+    // as it is. A built-in aggregation's DYNAMIC overload is its last, so an UNKNOWN argument
+    // takes it uncast, as the reference typing results record (`tpc_ds/query03`,
+    // `schema_inferencer/aggs-01`). So does a VARIANT argument, which no record has.
+    let mut chosen = None;
+    'candidates: for overload in &found.overloads {
+        let Some(i) = instance(overload) else {
+            continue;
+        };
+        let mut casts = vec![None; args.len()];
+        for (n, (a, p)) in args.iter().zip(i.parameters()).enumerate() {
+            let param = normalize(p.ty());
+            let (ak, pk) = (a.kind(), param.kind());
+            if ak == pk {
+                continue;
+            }
+            match (ak, pk) {
+                (Some(ShapeKind::Dynamic), _) => casts[n] = Some(param),
+                (_, Some(ShapeKind::Dynamic)) => {}
+                (Some(ak), Some(pk)) if can_coerce(ak, pk) => casts[n] = Some(param),
+                _ => continue 'candidates,
+            }
+        }
+        chosen = Some((overload, i, casts));
+    }
+    let (overload, i, casts) = chosen?;
+    Some(fixed_agg(found, overload, &i, casts))
+}
+
+fn fixed_agg(
+    found: &FoundAgg,
+    overload: &Arc<dyn AggOverload>,
+    instance: &RoutineSignature,
+    casts: Vec<Option<PartiqlShape>>,
+) -> AggResolution {
+    let params = instance
+        .parameters()
+        .iter()
+        .map(|p| normalize(p.ty()))
+        .collect();
+    let returns = normalize(instance.returns());
+    AggResolution::Static {
+        routine: Box::new(RoutineRef::new(
+            qualified_agg(found),
+            overload.specific(),
+            params,
+            returns.clone(),
+        )),
+        casts,
+        returns,
+    }
+}
+
+fn qualified_agg(found: &FoundAgg) -> QualifiedName {
+    QualifiedName::new(
+        found.catalog.clone(),
+        found.namespace.iter().cloned(),
+        found.name.clone(),
     )
 }

@@ -1,8 +1,11 @@
 //! Conversion of the AST into the untyped plan ([`crate::internal`]).
 //!
-//! A query block becomes a pipeline of relational operators (FROM, then WHERE, then the
-//! projection) under a `SELECT VALUE`: a SELECT list is the `SELECT VALUE` of a struct of its
-//! items, and `SELECT *` (or an `x.*` item) the `TUPLEUNION` of the structs of its sources.
+//! A query block becomes a pipeline of relational operators (FROM and its joins, WHERE, the
+//! aggregation, HAVING, ORDER BY, OFFSET, LIMIT, the projection, DISTINCT) under a
+//! `SELECT VALUE`: a SELECT list is the `SELECT VALUE` of a struct of its items, and `SELECT *`
+//! (or an `x.*` item) the `TUPLEUNION` of the structs of its sources. A FROM source without an
+//! alias is named by its binder, else `_n` for the n-th such source of its query block
+//! (counting from 0, across the sides of its joins).
 //! Operators, predicates and calls become calls of routines (see [`calls`]). Constructs the
 //! typer does not handle yet are reported as [`ProblemCode::NotImplemented`] and become error
 //! nodes.
@@ -15,7 +18,9 @@ use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_value::Value;
 use rust_decimal::Decimal;
 
-use crate::internal::{self, CollKind, LitType, Rel, RelOp, Rex, TupleUnionArg, VarScope};
+use crate::internal::{
+    self, AggCall, CollKind, JoinKind, LitType, Rel, RelOp, Rex, SortKey, TupleUnionArg, VarScope,
+};
 use crate::normalize::{
     binder, is_session_attribute, select_item_counter, star_operand, StarOperand,
 };
@@ -29,6 +34,20 @@ pub(crate) struct Converter<'p> {
     too_deep: bool,
     /// Whether the problem limit was reported (it is reported once).
     limited: bool,
+    /// The aggregation calls of the query block being converted, while converting the clauses
+    /// whose aggregation calls the block computes (its projection, `HAVING` and `ORDER BY`).
+    aggs: Option<Vec<AggCall>>,
+    /// The work done so far that grows faster than the query text (comparing the parts of a
+    /// projection with the GROUP BY keys, looking ORDER BY names up among the aliases), in
+    /// units of [`crate::MAX_PLAN_SIZE`]. The plan's size starts at it when typing.
+    work: usize,
+    /// The nodes of the copies made of select items for the ORDER BY names of their aliases.
+    /// They count toward [`crate::MAX_PLAN_SIZE`] here, so that none is made past it, and the
+    /// plan's size starts at them too: a copy is held untyped and then typed, and typing counts
+    /// its typed nodes as it does any other node.
+    copied: usize,
+    /// Whether the work limit was reported (it is reported once).
+    overworked: bool,
 }
 
 impl<'p> Converter<'p> {
@@ -38,13 +57,68 @@ impl<'p> Converter<'p> {
             depth: 0,
             too_deep: false,
             limited: false,
+            aggs: None,
+            work: 0,
+            copied: 0,
+            overworked: false,
         }
+    }
+
+    /// The work done so far and the nodes copied, in units of [`crate::MAX_PLAN_SIZE`]: where
+    /// typing starts the plan's size.
+    pub(crate) fn work(&self) -> usize {
+        self.work.saturating_add(self.copied)
+    }
+
+    /// Adds `units` to the conversion's work; past [`crate::MAX_PLAN_SIZE`] reports the limit
+    /// (once) and returns `false`, and the work is not done.
+    fn charge(&mut self, units: usize) -> bool {
+        self.work = self.work.saturating_add(units);
+        self.within_limit()
+    }
+
+    /// Adds `nodes` to the copies made of select items; past [`crate::MAX_PLAN_SIZE`] (with the
+    /// work) reports the limit (once) and returns `false`.
+    fn charge_copy(&mut self, nodes: usize) -> bool {
+        self.copied = self.copied.saturating_add(nodes);
+        self.within_limit()
+    }
+
+    /// Whether the work and the copies are within [`crate::MAX_PLAN_SIZE`]; reports the limit
+    /// (once) when not.
+    fn within_limit(&mut self) -> bool {
+        if self.work.saturating_add(self.copied) <= crate::MAX_PLAN_SIZE {
+            return true;
+        }
+        if !self.overworked {
+            self.overworked = true;
+            self.report(Problem::new(
+                ProblemCode::LimitExceeded,
+                format!(
+                    "the query would take too much work to convert (limit: {} units)",
+                    crate::MAX_PLAN_SIZE
+                ),
+            ));
+            // The limit is reported once: past the problem limit, problems are then dropped.
+            self.limited = true;
+        }
+        false
     }
 
     /// Runs `f` `levels` deeper; past [`crate::MAX_NESTING`] reports the nesting (once) and
     /// returns an error node instead, so that neither conversion nor typing (which follows the
     /// converted tree) recurses without bound on deeply nested query text.
     fn nested(&mut self, levels: usize, f: impl FnOnce(&mut Self) -> Rex) -> Rex {
+        self.nested_or(levels, f, || Rex::Error)
+    }
+
+    /// [`Converter::nested`] for any result: `deep` is the result past the limit.
+    fn nested_or<T>(
+        &mut self,
+        levels: usize,
+        f: impl FnOnce(&mut Self) -> T,
+        deep: impl FnOnce() -> T,
+    ) -> T {
         self.depth += levels;
         let out = if self.depth > crate::MAX_NESTING {
             if !self.too_deep {
@@ -58,7 +132,7 @@ impl<'p> Converter<'p> {
                     ),
                 ));
             }
-            Rex::Error
+            deep()
         } else {
             f(self)
         };
@@ -107,24 +181,43 @@ impl<'p> Converter<'p> {
     }
 
     fn query(&mut self, q: &ast::Query, pos: Position) -> Rex {
-        if q.order_by.is_some() {
-            return self.not_implemented("ORDER BY");
-        }
-        if q.limit_offset.is_some() {
-            return self.not_implemented("LIMIT and OFFSET");
-        }
         match &q.set.node {
             ast::QuerySet::Select(sel) => {
-                let is_sql_select = !matches!(
-                    sel.node.project.node.kind,
-                    ast::ProjectionKind::ProjectValue(_) | ast::ProjectionKind::ProjectPivot(_)
-                );
-                if pos == Position::Scalar && is_sql_select {
+                let sel = &sel.node;
+                let (limit, offset) = match q.limit_offset.as_deref() {
+                    Some(lo) => (lo.node.limit.as_deref(), lo.node.offset.as_deref()),
+                    None => (None, None),
+                };
+                let block = Block {
+                    order_by: q.order_by.as_deref().map(|o| &o.node),
+                    limit,
+                    offset,
+                };
+                // A query block is a SELECT over a project over a filter over a scan, and one
+                // level more for each other clause it has. (An aggregation without GROUP BY, or
+                // the filter over a correlated join side, is not counted here: the typed plan's
+                // depth is checked again when planning ends.)
+                let extra = [
+                    sel.project.node.setq == Some(ast::SetQuantifier::Distinct),
+                    block.order_by.is_some(),
+                    limit.is_some(),
+                    offset.is_some(),
+                    sel.group_by.is_some(),
+                    sel.having.is_some(),
+                ]
+                .into_iter()
+                .filter(|b| *b)
+                .count();
+                let rex = self.nested(4 + extra, |c| c.select(sel, &block));
+                if pos == Position::Scalar && is_sql_select(q) {
                     // A SELECT list in a scalar position is coerced to a scalar subquery.
-                    return self.not_implemented("subqueries");
+                    subquery(rex)
+                } else {
+                    rex
                 }
-                // A query block is a SELECT over a project over a filter over a scan.
-                self.nested(4, |c| c.select(&sel.node))
+            }
+            _ if q.order_by.is_some() || q.limit_offset.is_some() => {
+                self.not_implemented("ORDER BY, LIMIT and OFFSET on this query")
             }
             ast::QuerySet::Expr(e) => match pos {
                 Position::From => self.rel_source(e),
@@ -138,35 +231,201 @@ impl<'p> Converter<'p> {
         }
     }
 
-    /// A query block: FROM, WHERE and the projection, under a `SELECT VALUE`.
-    fn select(&mut self, sel: &ast::Select) -> Rex {
+    /// `e`, where a query is not coerced to a scalar (it is the collection itself).
+    pub(crate) fn expr_uncoerced(&mut self, e: &ast::Expr) -> Rex {
+        match e {
+            ast::Expr::Query(q) => self.nested(1, |c| c.query(&q.node, Position::From)),
+            _ => self.expr(e),
+        }
+    }
+
+    /// A query block: FROM, WHERE, the aggregation and HAVING, ORDER BY, OFFSET, LIMIT and the
+    /// projection (then DISTINCT), under a `SELECT VALUE`.
+    ///
+    /// The aggregation calls in the projection, HAVING and ORDER BY (in that order, not in
+    /// nested query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation
+    /// binds; it also binds each GROUP BY key by its alias (else its binder, else `_n` for the
+    /// n-th key). In the projection only, each part equal to a key becomes a variable of the
+    /// key's alias, also in nested query blocks, except a key whose variable starts with a name
+    /// the nested block binds itself. HAVING and ORDER BY are not substituted. An
+    /// ORDER BY key that is a variable named like one select item's alias is that item's
+    /// expression as written, also not substituted, as the reference typing results type it:
+    /// `tpc_ds/query03` and `/query52` order by the alias of the key `item.i_brand_id`, whose
+    /// copy is an error node there (the aggregation's bindings are qualified by `dt`, and `item`
+    /// then names a table).
+    fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
+        // A nested block's aggregations are its own.
+        let outer_aggs = self.aggs.take();
+        let out = self.select_at(sel, block);
+        self.aggs = outer_aggs;
+        out
+    }
+
+    fn select_at(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
         if sel.exclude.is_some() {
             return self.not_implemented("EXCLUDE");
         }
         if sel.from_let.is_some() {
             return self.not_implemented("LET");
         }
-        if sel.group_by.is_some() || sel.having.is_some() {
-            return self.not_implemented("GROUP BY and HAVING");
+        if let Some(g) = &sel.group_by {
+            if g.node.group_as_alias.is_some() {
+                return self.not_implemented("GROUP AS");
+            }
+            if g.node.strategy == Some(ast::GroupingStrategy::GroupPartial) {
+                return self.not_implemented("GROUP PARTIAL BY");
+            }
         }
-        if sel.project.node.setq == Some(ast::SetQuantifier::Distinct) {
-            return self.not_implemented("SELECT DISTINCT");
+        if matches!(sel.project.node.kind, ast::ProjectionKind::ProjectPivot(_)) {
+            return self.not_implemented("PIVOT");
         }
         let Some(from) = &sel.from else {
             return self.not_implemented("a query block without FROM");
         };
-        let mut rel = self.from(&from.node.source);
+        // Unnamed FROM sources are numbered per query block.
+        let mut sources = 0;
+        let mut rel = self.from(&from.node.source, &mut sources);
         if let Some(w) = &sel.where_clause {
             let predicate = self.expr(&w.node.expr);
-            let bindings = rel.bindings.clone();
+            rel = over(rel, |r| RelOp::Filter(r, predicate));
+        }
+
+        let keys: Vec<&ast::GroupKey> = sel
+            .group_by
+            .iter()
+            .flat_map(|g| g.node.keys.iter().map(|k| &k.node))
+            .collect();
+        // Each GROUP BY key is bound by its alias, else its binder, else `_n` for the n-th key.
+        let aliases: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| match &key.as_alias {
+                Some(a) => a.value.clone(),
+                None => binder(&key.expr, &mut || i + 1),
+            })
+            .collect();
+
+        // The clauses whose aggregation calls the block computes, in this order.
+        self.aggs = Some(Vec::new());
+        let grouped = sel.group_by.is_some().then_some(aliases.as_slice());
+        let projection = self.projection(sel, &rel, grouped);
+        let having = sel.having.as_ref().map(|h| self.expr(&h.node.expr));
+        let sort_keys = block
+            .order_by
+            .map(|o| self.sort_keys(o, &sel.project.node.kind));
+        let aggs = self.aggs.take().unwrap_or_default();
+
+        let Some((mut constructor, name)) = projection else {
+            return Rex::Error;
+        };
+        if sel.group_by.is_some() || !aggs.is_empty() {
+            let mut bindings: Vec<String> = (0..aggs.len()).map(|i| format!("$agg_{i}")).collect();
+            let mut groups = Vec::with_capacity(keys.len());
+            for (key, alias) in keys.iter().zip(aliases) {
+                groups.push((self.expr(&key.expr), alias.clone()));
+                bindings.push(alias);
+            }
+            // The aggregation's bindings are qualified by the first key's qualifier, else by the
+            // name of the first binding of its input.
+            let qualifier = keys
+                .first()
+                .and_then(|k| qualifier_of(&k.expr))
+                .or_else(|| rel.bindings.first().map(|b| vec![b.clone()]));
+            // Comparing each part of the projection with each key is work the plan size bounds.
+            // The struct of the keys that `SELECT *` is here has nothing to substitute.
+            let star = matches!(sel.project.node.kind, ast::ProjectionKind::ProjectStar);
+            let parts = if star {
+                0
+            } else {
+                internal::node_count(&constructor)
+            };
+            // Each nested block compares the names it binds with the keys' aliases and the first
+            // names of their variables, one unit per comparison of up to a name's length.
+            let nested = !star && internal::has_query(&constructor);
+            let key_parts: usize = groups
+                .iter()
+                .map(|(g, alias)| {
+                    let mut units = internal::node_count(g);
+                    if nested {
+                        let text = |len| crate::typer::shapes::text_units(len);
+                        units = units.saturating_add(text(alias.len()));
+                        internal::var_roots(g, &mut |p| {
+                            units = units.saturating_add(text(p.text().len()));
+                        });
+                    }
+                    units
+                })
+                .fold(0, usize::saturating_add);
+            constructor = if star {
+                constructor
+            } else if self.charge(parts.saturating_mul(key_parts)) {
+                substitute_keys(constructor, &groups, &rel.bindings)
+            } else {
+                Rex::Error
+            };
             rel = Rel {
-                op: RelOp::Filter(Box::new(rel), predicate),
+                op: RelOp::Aggregate(
+                    Box::new(rel),
+                    aggs,
+                    groups.into_iter().map(|(g, _)| g).collect(),
+                ),
                 bindings,
+                qualifier,
             };
         }
-        let (constructor, name) = match &sel.project.node.kind {
+        if let Some(predicate) = having {
+            rel = over(rel, |r| RelOp::Filter(r, predicate));
+        }
+        if let Some(keys) = sort_keys {
+            rel = over(rel, |r| RelOp::Sort(r, keys));
+        }
+        // OFFSET precedes LIMIT.
+        if let Some(offset) = block.offset {
+            let offset = self.expr(offset);
+            rel = over(rel, |r| RelOp::Offset(r, offset));
+        }
+        if let Some(limit) = block.limit {
+            let limit = self.expr(limit);
+            rel = over(rel, |r| RelOp::Limit(r, limit));
+        }
+        let mut rel = Rel {
+            op: RelOp::Project(Box::new(rel), vec![constructor]),
+            bindings: vec![name],
+            qualifier: None,
+        };
+        if sel.project.node.setq == Some(ast::SetQuantifier::Distinct) {
+            rel = over(rel, RelOp::Distinct);
+        }
+        Rex::Select(Box::new(rel))
+    }
+
+    /// The constructor of a query block's projection and the name of its binding, or `None`
+    /// when the projection could not be converted (its problem is reported). `grouped` is the
+    /// aliases of the GROUP BY keys of a block that has GROUP BY: there `SELECT *` is the struct
+    /// of the keys.
+    fn projection(
+        &mut self,
+        sel: &ast::Select,
+        rel: &Rel,
+        grouped: Option<&[String]>,
+    ) -> Option<(Rex, String)> {
+        Some(match &sel.project.node.kind {
             ast::ProjectionKind::ProjectValue(e) => (self.expr(e), binder(e, &mut || 1)),
             ast::ProjectionKind::ProjectList(items) => (self.select_list(items), "_1".to_string()),
+            ast::ProjectionKind::ProjectStar if grouped.is_some() => {
+                let fields = grouped
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|a| {
+                        let var = Rex::Var(
+                            Identifier::new(vec![], IdentPart::delimited(a.clone())),
+                            VarScope::Local,
+                        );
+                        (internal::string(a.clone()), var)
+                    })
+                    .collect();
+                (Rex::Struct(fields), "_1".to_string())
+            }
             ast::ProjectionKind::ProjectStar => {
                 // Each FROM binding contributes its struct, by its (regular) name.
                 let args = rel
@@ -185,15 +444,160 @@ impl<'p> Converter<'p> {
                     .collect();
                 (Rex::TupleUnion(args), "_1".to_string())
             }
-            ast::ProjectionKind::ProjectPivot(_) => return self.not_implemented("PIVOT"),
-            #[allow(unreachable_patterns)]
-            _ => return self.not_implemented("this projection"),
+            _ => {
+                self.not_implemented("this projection");
+                return None;
+            }
+        })
+    }
+
+    /// The sort keys of ORDER BY. A key that is a variable named like exactly one select item's
+    /// alias (ignoring case unless the variable is delimited) is that item's expression.
+    fn sort_keys(
+        &mut self,
+        order_by: &ast::OrderByExpr,
+        projection: &ast::ProjectionKind,
+    ) -> Vec<SortKey> {
+        let aliases: Vec<(&str, &ast::Expr)> = match projection {
+            ast::ProjectionKind::ProjectList(items) => items
+                .iter()
+                .filter_map(|i| match &i.node {
+                    ast::ProjectItem::ProjectExpr(pe) => {
+                        pe.as_alias.as_ref().map(|a| (a.value.as_str(), &*pe.expr))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
         };
-        let project = Rel {
-            op: RelOp::Project(Box::new(rel), vec![constructor]),
-            bindings: vec![name],
-        };
-        Rex::Select(Box::new(project))
+        let mut keys = Vec::with_capacity(order_by.sort_specs.len());
+        for spec in &order_by.sort_specs {
+            let spec = &spec.node;
+            let mut expr: &ast::Expr = &spec.expr;
+            let mut aliased = false;
+            // Looking a name up among the aliases (each comparison up to the name's length) is
+            // work the plan size bounds.
+            let lookup = match expr {
+                ast::Expr::VarRef(v) => aliases
+                    .len()
+                    .saturating_mul(1 + crate::typer::shapes::text_units(v.node.name.value.len())),
+                _ => 0,
+            };
+            if !self.charge(lookup) {
+                keys.push(SortKey {
+                    rex: Rex::Error,
+                    order: partiql_ir::Order::Asc,
+                    nulls: partiql_ir::Nulls::Last,
+                });
+                continue;
+            }
+            if let ast::Expr::VarRef(v) = expr {
+                let name = part(&v.node.name);
+                let found: Vec<&ast::Expr> = aliases
+                    .iter()
+                    .filter(|(a, _)| name.matches(a))
+                    .map(|(_, e)| *e)
+                    .collect();
+                match found.as_slice() {
+                    [] => {}
+                    [one] => {
+                        expr = one;
+                        aliased = true;
+                    }
+                    many => {
+                        let message = format!(
+                            "ORDER BY {} is the alias of {} select items",
+                            crate::typer::clip(&v.node.name.value),
+                            many.len()
+                        );
+                        self.report(Problem::new(ProblemCode::VarRefAmbiguous, message));
+                    }
+                }
+            }
+            let (order, nulls) = match (&spec.ordering_spec, &spec.null_ordering_spec) {
+                (Some(ast::OrderingSpec::Desc), Some(ast::NullOrderingSpec::Last)) => {
+                    (partiql_ir::Order::Desc, partiql_ir::Nulls::Last)
+                }
+                (Some(ast::OrderingSpec::Desc), _) => {
+                    (partiql_ir::Order::Desc, partiql_ir::Nulls::First)
+                }
+                (_, Some(ast::NullOrderingSpec::First)) => {
+                    (partiql_ir::Order::Asc, partiql_ir::Nulls::First)
+                }
+                _ => (partiql_ir::Order::Asc, partiql_ir::Nulls::Last),
+            };
+            // An alias's item is converted again for each key that names it: each copy counts
+            // toward the limit, with the aggregation calls it adds, and none is made past it.
+            let rex = if !aliased {
+                self.expr(expr)
+            } else if !self.within_limit() {
+                Rex::Error
+            } else {
+                let calls = self.aggs.as_ref().map_or(0, Vec::len);
+                let inner = self.copied;
+                let rex = self.expr(expr);
+                // Copies made inside this one are counted already.
+                let inner = self.copied - inner;
+                let added: usize = self.aggs.as_ref().map_or(0, |aggs| {
+                    aggs.iter()
+                        .skip(calls)
+                        .map(|c| 1 + c.args.iter().map(internal::node_count).sum::<usize>())
+                        .sum()
+                });
+                let nodes = (internal::node_count(&rex) + added).saturating_sub(inner);
+                if self.charge_copy(nodes) {
+                    rex
+                } else {
+                    // The copy is dropped, with the aggregation calls it added.
+                    if let Some(aggs) = &mut self.aggs {
+                        aggs.truncate(calls);
+                    }
+                    Rex::Error
+                }
+            };
+            keys.push(SortKey { rex, order, nulls });
+        }
+        keys
+    }
+
+    /// An aggregation call: in a clause whose aggregations the query block computes, the
+    /// variable the aggregation binds; elsewhere a call of the routine by name (which is then
+    /// no scalar function).
+    fn call_agg(&mut self, c: &ast::CallAgg) -> Rex {
+        let mut distinct = false;
+        let mut exprs = Vec::with_capacity(c.args.len());
+        for a in &c.args {
+            match &a.node {
+                ast::CallArg::Star() => {}
+                ast::CallArg::Positional(e) => exprs.push(&**e),
+                ast::CallArg::Named(n) if n.name.value.eq_ignore_ascii_case("distinct") => {
+                    distinct = true;
+                    exprs.push(&n.value);
+                }
+                ast::CallArg::Named(n) if n.name.value.eq_ignore_ascii_case("all") => {
+                    exprs.push(&n.value);
+                }
+                _ => return self.not_implemented("these arguments of an aggregation call"),
+            }
+        }
+        // An aggregation's arguments are not clauses of the query block.
+        let aggs = self.aggs.take();
+        let args: Vec<Rex> = exprs.into_iter().map(|e| self.expr(e)).collect();
+        self.aggs = aggs;
+        let name = part(&c.func_name);
+        match &mut self.aggs {
+            Some(aggs) => {
+                let var =
+                    Identifier::new(vec![], IdentPart::delimited(format!("$agg_{}", aggs.len())));
+                aggs.push(AggCall {
+                    name,
+                    distinct,
+                    args,
+                });
+                Rex::Var(var, VarScope::Default)
+            }
+            None => Rex::Call(internal::Callee::Named(Identifier::new(vec![], name)), args),
+        }
     }
 
     /// A SELECT list: the struct of its items, or, when an item is `x.*`, the `TUPLEUNION` of
@@ -242,17 +646,25 @@ impl<'p> Converter<'p> {
         }
     }
 
-    fn from(&mut self, source: &ast::FromSource) -> Rel {
+    /// A FROM source; `sources` counts the query block's sources without an alias (#789), each
+    /// named by its binder, else `_<n>` with `n` the count before it. A source named by its
+    /// binder counts; one with an alias does not.
+    fn from(&mut self, source: &ast::FromSource, sources: &mut usize) -> Rel {
         match source {
             ast::FromSource::FromLet(fl) => {
                 let fl = &fl.node;
                 let name = match &fl.as_alias {
                     Some(a) => a.value.clone(),
-                    // A source without an alias is named by its binder, else `_0`. A query block
-                    // has one FROM source in this part of the planner.
-                    // TODO(#789): count `_0`, `_1`, ... per query block once joins are planned.
-                    None => binder(&fl.expr, &mut || 0),
+                    None => {
+                        let n = *sources;
+                        *sources += 1;
+                        binder(&fl.expr, &mut || n)
+                    }
                 };
+                if fl.kind == ast::FromLetKind::Unpivot && fl.at_alias.is_none() {
+                    // An UNPIVOT without AT counts once more, for its key binding.
+                    *sources += 1;
+                }
                 let unsupported = match fl.kind {
                     ast::FromLetKind::Scan if fl.at_alias.is_some() => Some("FROM ... AT"),
                     ast::FromLetKind::Scan if fl.by_alias.is_some() => Some("FROM ... BY"),
@@ -270,23 +682,72 @@ impl<'p> Converter<'p> {
                 Rel {
                     op,
                     bindings: vec![name],
+                    qualifier: None,
                 }
             }
-            ast::FromSource::Join(_) => {
-                self.not_implemented("joins");
-                Rel {
+            // A join is a level of the plan above its sides.
+            ast::FromSource::Join(j) => self.nested_or(
+                1,
+                |c| c.join(&j.node, sources),
+                || Rel {
                     op: RelOp::Error,
                     bindings: vec![],
-                }
-            }
+                    qualifier: None,
+                },
+            ),
             #[allow(unreachable_patterns)]
             _ => {
                 self.not_implemented("this FROM source");
                 Rel {
                     op: RelOp::Error,
                     bindings: vec![],
+                    qualifier: None,
                 }
             }
+        }
+    }
+
+    /// `left JOIN right ON condition`: a comma, `CROSS JOIN` and `JOIN` are inner joins, a join
+    /// without `ON` is on `TRUE`.
+    fn join(&mut self, j: &ast::Join, sources: &mut usize) -> Rel {
+        let kind = match j.kind {
+            ast::JoinKind::Left => JoinKind::Left,
+            ast::JoinKind::Right => JoinKind::Right,
+            ast::JoinKind::Full => JoinKind::Full,
+            ast::JoinKind::Inner | ast::JoinKind::Cross => JoinKind::Inner,
+            #[allow(unreachable_patterns)]
+            _ => {
+                // The sides are converted, so that their names stay bound and numbered.
+                let left = self.from(&j.left, sources);
+                let right = self.from(&j.right, sources);
+                self.not_implemented("this join kind");
+                return Rel {
+                    op: RelOp::Error,
+                    bindings: left.bindings.into_iter().chain(right.bindings).collect(),
+                    qualifier: None,
+                };
+            }
+        };
+        let left = self.from(&j.left, sources);
+        let right = self.from(&j.right, sources);
+        let condition = match j.predicate.as_ref().map(|p| &p.node) {
+            None => Rex::Lit(Value::from(true), LitType::Bool),
+            Some(ast::JoinSpec::On(e)) => self.expr(e),
+            Some(ast::JoinSpec::Using(_)) => self.not_implemented("JOIN ... USING"),
+            Some(ast::JoinSpec::Natural) => self.not_implemented("NATURAL JOIN"),
+            #[allow(unreachable_patterns)]
+            Some(_) => self.not_implemented("this join condition"),
+        };
+        let bindings = left
+            .bindings
+            .iter()
+            .chain(&right.bindings)
+            .cloned()
+            .collect();
+        Rel {
+            op: RelOp::Join(Box::new(left), Box::new(right), condition, kind),
+            bindings,
+            qualifier: None,
         }
     }
 
@@ -347,7 +808,7 @@ impl<'p> Converter<'p> {
                 Rex::Error
             }
             ast::Expr::Call(c) => self.call(&c.node),
-            ast::Expr::CallAgg(_) => self.not_implemented("aggregate calls"),
+            ast::Expr::CallAgg(c) => self.call_agg(&c.node),
             ast::Expr::BinOp(b) => self.bin_op(&b.node),
             ast::Expr::UniOp(u) => self.uni_op(&u.node),
             ast::Expr::Like(l) => self.like(&l.node),
@@ -466,6 +927,148 @@ impl<'p> Converter<'p> {
             _ => self.not_implemented("this literal"),
         }
     }
+}
+
+/// The clauses of a query that apply to its query block.
+struct Block<'a> {
+    order_by: Option<&'a ast::OrderByExpr>,
+    limit: Option<&'a ast::Expr>,
+    offset: Option<&'a ast::Expr>,
+}
+
+/// `rel` under the operator `op` makes of it, with the same bindings.
+fn over(rel: Rel, op: impl FnOnce(Box<Rel>) -> RelOp) -> Rel {
+    let bindings = rel.bindings.clone();
+    let qualifier = rel.qualifier.clone();
+    Rel {
+        op: op(Box::new(rel)),
+        bindings,
+        qualifier,
+    }
+}
+
+/// The query `rex` converts to (a `SELECT VALUE`) as a scalar subquery.
+fn subquery(rex: Rex) -> Rex {
+    match rex {
+        Rex::Select(rel) => Rex::Subquery(rel),
+        other => other,
+    }
+}
+
+/// Whether a query is a SELECT list or `SELECT *` (not `SELECT VALUE`).
+pub(crate) fn is_sql_select(q: &ast::Query) -> bool {
+    match &q.set.node {
+        ast::QuerySet::Select(s) => !matches!(
+            s.node.project.node.kind,
+            ast::ProjectionKind::ProjectValue(_) | ast::ProjectionKind::ProjectPivot(_)
+        ),
+        _ => false,
+    }
+}
+
+/// The qualifier of a GROUP BY key that is a path (`t.a` is qualified by `t`, `t.a.b` by
+/// `t.a`): its root variable and its symbol steps but the last, as regular names.
+fn qualifier_of(expr: &ast::Expr) -> Option<Vec<String>> {
+    let ast::Expr::Path(p) = expr else {
+        return None;
+    };
+    let p = &p.node;
+    let mut parts = Vec::new();
+    if let ast::Expr::VarRef(v) = &*p.root {
+        parts.push(v.node.name.value.clone());
+    }
+    let before_last = p.steps.len().saturating_sub(1);
+    for step in &p.steps[..before_last] {
+        if let ast::PathStep::PathProject(s) = step {
+            if let ast::Expr::VarRef(v) = &*s.index {
+                parts.push(v.node.name.value.clone());
+            }
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// `rex` with each part equal to a GROUP BY key (the last of equal keys) replaced by a local
+/// variable of the key's alias, children first. Inside a nested query block that binds the
+/// key's alias or a name one of the key's variables starts with (a FROM source, an aggregation
+/// binding or qualifier; variables in queries in the key count too), that key is not
+/// substituted: there the name is the block's own. Nor is a key with a variable that starts
+/// with a name none of `sources` (the grouped block's FROM sources) binds, which is an implicit
+/// attribute (variables in queries in the key count too), inside any nested block that binds a
+/// name. Each holds for the whole block, its FROM sources too, which do not see its bindings: a
+/// key read there stays as written. A key left as written may then be unresolved (#795); none
+/// is captured.
+fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String]) -> Rex {
+    struct Keys<'k> {
+        keys: &'k [(Rex, String)],
+        roots: Vec<Vec<IdentPart>>,
+        /// Whether a key's variable starts with a name that is no FROM source of the grouped
+        /// block (an implicit attribute, a field of a source).
+        implicit: Vec<bool>,
+        active: Vec<bool>,
+        saved: Vec<Vec<bool>>,
+    }
+    impl internal::Rewrite for Keys<'_> {
+        fn node(&mut self, r: Rex) -> Rex {
+            let key = self
+                .keys
+                .iter()
+                .zip(&self.active)
+                .rev()
+                .find(|((k, _), on)| **on && internal::same(k, &r));
+            match key {
+                Some(((_, alias), _)) => Rex::Var(
+                    Identifier::new(vec![], IdentPart::regular(alias.clone())),
+                    VarScope::Local,
+                ),
+                None => r,
+            }
+        }
+        fn enter(&mut self, rel: &Rel) {
+            self.saved.push(self.active.clone());
+            let mut names = Vec::new();
+            internal::block_names(rel, &mut |n| names.push(n.to_string()));
+            for ((on, roots), implicit) in
+                self.active.iter_mut().zip(&self.roots).zip(&self.implicit)
+            {
+                let sourced = *implicit && !names.is_empty();
+                if sourced || roots.iter().any(|p| names.iter().any(|n| p.matches(n))) {
+                    *on = false;
+                }
+            }
+        }
+        fn leave(&mut self) {
+            if let Some(active) = self.saved.pop() {
+                self.active = active;
+            }
+        }
+    }
+    let roots = keys
+        .iter()
+        .map(|(k, alias)| {
+            let mut roots = vec![IdentPart::regular(alias.clone())];
+            internal::var_roots(k, &mut |p| roots.push(p.clone()));
+            roots
+        })
+        .collect();
+    let implicit = keys
+        .iter()
+        .map(|(k, _)| {
+            let mut implicit = false;
+            internal::var_roots(k, &mut |p| {
+                implicit = implicit || !sources.iter().any(|s| p.matches(s));
+            });
+            implicit
+        })
+        .collect();
+    let mut f = Keys {
+        keys,
+        roots,
+        implicit,
+        active: vec![true; keys.len()],
+        saved: Vec::new(),
+    };
+    internal::rewrite_bottom_up(rex, &mut f)
 }
 
 /// Where a query appears: what a nested SELECT list becomes.

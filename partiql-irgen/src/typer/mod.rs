@@ -6,7 +6,17 @@
 //! - literals carry the type conversion gave them; `NULL` and `MISSING` are `Undefined`;
 //! - a scan's binding is its source's element type (`DYNAMIC` for `DYNAMIC`, the value itself
 //!   for a non-collection); a filter keeps its input's schema; a projection's bindings are its
-//!   expressions' types; `SELECT VALUE` is a `BAG` of its constructor's type;
+//!   expressions' types; `SELECT VALUE` is a `BAG` of its constructor's type, or an `ARRAY`
+//!   when its relation is ordered (a sort orders it; a projection, filter, limit, offset or
+//!   distinct keeps its input's order; a join or an aggregation is unordered);
+//! - a join's bindings are its left side's then its right side's, with their types (an outer
+//!   join does not widen them); the right side of an inner or left join sees the left side's
+//!   bindings one scope out. A right side that refers to them is planned as a correlate over a
+//!   filter of the right side by the condition; else the condition is typed over both sides;
+//! - an aggregation binds its calls' results (`$agg_0`, ...) then its keys; each call is the
+//!   overload exactly matching its arguments' types, else the last one that takes them (with
+//!   casts); a name of several parts that names no binding may name a key by its qualifier;
+//! - LIMIT and OFFSET take a number; a scalar subquery is the type of its row's single column;
 //! - paths: see [`Typer::path_key`], [`Typer::path_symbol`], [`Typer::path_index`];
 //! - a struct constructor whose keys are all string literals is a `ROW` of its fields in order
 //!   (duplicates kept), else a `STRUCT`; a collection's element type is
@@ -29,13 +39,17 @@ use std::rc::Rc;
 
 use partiql_catalog::typed::{resolve_table, Identifier, ResolveError, Session};
 use partiql_ir::{
-    QualifiedName, Rel as IrRel, RelField, RelType, Rex as IrRex, RexOp, StructEntry,
+    Collation, JoinType, Measure, QualifiedName, Rel as IrRel, RelField, RelType, Rex as IrRex,
+    RexOp, StructEntry,
 };
 use partiql_types::{PartiqlShape, ShapeKind, Static, StructField};
 use partiql_value::Value;
 
-use crate::internal::{self, CollKind, LitType, Rel, RelOp, Rex, TupleUnionArg, VarScope};
+use crate::internal::{
+    self, AggCall, CollKind, JoinKind, LitType, Rel, RelOp, Rex, TupleUnionArg, VarScope,
+};
 use crate::problems::{Problem, ProblemCode};
+use routines::AggResolution;
 use scope::{Binding, Schema, Scopes, Strategy};
 
 /// A typed expression: the plan node and the type its parents see (which differs from the
@@ -64,12 +78,15 @@ pub(crate) struct Typer<'s> {
     problems: &'s mut Vec<Problem>,
     /// Whether a size limit was reported (it is reported once).
     limited: bool,
-    /// The size of the plan built so far for the statement ([`crate::MAX_PLAN_SIZE`]).
+    /// The size of the plan built so far for the statement, from the work of converting it
+    /// ([`crate::MAX_PLAN_SIZE`]).
     size: usize,
 }
 
 impl<'s> Typer<'s> {
-    pub(crate) fn new(session: &'s Session, problems: &'s mut Vec<Problem>) -> Self {
+    /// A typer whose plan size starts at `size` (the conversion's work and copies: one budget
+    /// for the statement).
+    pub(crate) fn new(session: &'s Session, problems: &'s mut Vec<Problem>, size: usize) -> Self {
         // A limit reported while converting is not reported again.
         let limited = problems
             .iter()
@@ -78,7 +95,7 @@ impl<'s> Typer<'s> {
             session,
             problems,
             limited,
-            size: 0,
+            size,
         }
     }
 
@@ -88,7 +105,7 @@ impl<'s> Typer<'s> {
         self.size = self.size.saturating_add(units);
         if self.size > crate::MAX_PLAN_SIZE {
             self.limit_exceeded(&format!(
-                "the plan would be too large (limit: {} units of plan nodes and type size)",
+                "the plan would be too large (limit: {} units of plan nodes, type size and the work of converting the query)",
                 crate::MAX_PLAN_SIZE
             ));
             return false;
@@ -164,10 +181,11 @@ impl<'s> Typer<'s> {
                     t.ty.kind(),
                     Some(ShapeKind::Array | ShapeKind::Bag | ShapeKind::Dynamic)
                 );
-                let ty = relation(&rel.bindings, [element]);
+                let ty = relation(&rel.bindings, [element], false);
                 TypedRel {
                     rel: IrRel::scan(ty, t.rex),
                     missing: vec![t.missing && ranged_as_itself],
+                    qualifiers: vec![None],
                 }
             }
             RelOp::Filter(input, predicate) => {
@@ -177,6 +195,7 @@ impl<'s> Typer<'s> {
                 TypedRel {
                     rel: IrRel::filter(input.rel.ty().clone(), input.rel, p.rex),
                     missing: input.missing,
+                    qualifiers: input.qualifiers,
                 }
             }
             RelOp::Project(input, projections) => {
@@ -186,23 +205,75 @@ impl<'s> Typer<'s> {
                     .iter()
                     .map(|p| self.rex(p, &scopes, Strategy::Local))
                     .collect();
-                let ty = relation(&rel.bindings, typed.iter().map(|t| t.ty.clone()));
+                // A projection keeps its input's order.
+                let ordered = input.rel.ty().is_ordered();
+                let ty = relation(&rel.bindings, typed.iter().map(|t| t.ty.clone()), ordered);
                 let missing = typed.iter().map(|t| t.missing).collect();
                 TypedRel {
                     rel: IrRel::project(ty, input.rel, typed.into_iter().map(|t| t.rex).collect()),
                     missing,
+                    qualifiers: vec![None; rel.bindings.len()],
                 }
             }
-            RelOp::Error => {
-                let ty = relation(
-                    &rel.bindings,
-                    rel.bindings.iter().map(|_| PartiqlShape::Dynamic),
-                );
+            RelOp::Join(left, right, condition, kind) => {
+                self.join(left, right, condition, *kind, outer)
+            }
+            RelOp::Aggregate(input, calls, groups) => {
+                self.aggregate(rel, input, calls, groups, outer)
+            }
+            RelOp::Sort(input, keys) => {
+                let input = self.rel(input, outer);
+                let scopes = outer.push(input.schema());
+                let collations = keys
+                    .iter()
+                    .map(|k| {
+                        let t = self.rex(&k.rex, &scopes, Strategy::Local);
+                        Collation::new(t.rex, k.order, k.nulls)
+                    })
+                    .collect();
+                let (fields, _) = input.rel.ty().clone().into_parts();
+                // A sort orders its input.
                 TypedRel {
-                    rel: IrRel::scan(ty, IrRex::error()),
-                    missing: vec![false; rel.bindings.len()],
+                    rel: IrRel::sort(RelType::new(fields, true), input.rel, collations),
+                    missing: input.missing,
+                    qualifiers: input.qualifiers,
                 }
             }
+            RelOp::Limit(input, limit) => {
+                let input = self.rel(input, outer);
+                let (limit, _) = self.limit_value("LIMIT", limit, &input, outer);
+                TypedRel {
+                    rel: IrRel::limit(input.rel.ty().clone(), input.rel, limit),
+                    missing: input.missing,
+                    qualifiers: input.qualifiers,
+                }
+            }
+            RelOp::Offset(input, offset) => {
+                let input = self.rel(input, outer);
+                let (offset, failed) = self.limit_value("OFFSET", offset, &input, outer);
+                let ty = input.rel.ty().clone();
+                // As in the reference typing results, an OFFSET that is not a number is planned as
+                // a LIMIT of the error node.
+                let rel = if failed {
+                    IrRel::limit(ty, input.rel, offset)
+                } else {
+                    IrRel::offset(ty, input.rel, offset)
+                };
+                TypedRel {
+                    rel,
+                    missing: input.missing,
+                    qualifiers: input.qualifiers,
+                }
+            }
+            RelOp::Distinct(input) => {
+                let input = self.rel(input, outer);
+                TypedRel {
+                    rel: IrRel::distinct(input.rel.ty().clone(), input.rel),
+                    missing: input.missing,
+                    qualifiers: input.qualifiers,
+                }
+            }
+            RelOp::Error => self.error_rel(rel),
         }
     }
 
@@ -350,12 +421,15 @@ impl<'s> Typer<'s> {
                     .map(|f| f.ty().clone())
                     .unwrap_or(PartiqlShape::Dynamic);
                 let constructor = IrRex::var(row.clone(), 0, 0);
-                Typed::of(IrRex::select(
-                    shapes::builder().new_bag_of(row),
-                    rel,
-                    constructor,
-                ))
+                // An ordered relation's values are an array.
+                let ty = if rel.ty().is_ordered() {
+                    shapes::builder().new_array_of(row)
+                } else {
+                    shapes::builder().new_bag_of(row)
+                };
+                Typed::of(IrRex::select(ty, rel, constructor))
             }
+            Rex::Subquery(rel) => self.subquery(rel, scopes),
             Rex::Failed(operand) => {
                 // Typed for its problems only.
                 let _ = self.rex(operand, scopes, strategy);
@@ -373,19 +447,286 @@ impl<'s> Typer<'s> {
         }
     }
 
+    /// A join. The right side sees the left side's bindings as an outer scope for an inner or
+    /// left join (not for a right or full join, which is always a join). When it refers to
+    /// them, the join is a correlated join (a lateral join): the
+    /// condition, typed over the right side with the left side as its outer scope, filters the
+    /// right side. Otherwise the condition is typed over the bindings of both sides. A join's
+    /// bindings are the left side's then the right side's, their types unchanged by an outer
+    /// join, as in the reference typing results.
+    fn join(
+        &mut self,
+        left: &Rel,
+        right: &Rel,
+        condition: &Rex,
+        kind: JoinKind,
+        outer: &Scopes,
+    ) -> TypedRel {
+        let lhs = self.rel(left, outer);
+        let stack = match kind {
+            JoinKind::Inner | JoinKind::Left => outer.push(lhs.schema()),
+            JoinKind::Right | JoinKind::Full => outer.clone(),
+        };
+        let rhs = self.rel(right, &stack);
+        let fields: Vec<RelField> = lhs
+            .rel
+            .ty()
+            .fields()
+            .iter()
+            .chain(rhs.rel.ty().fields())
+            .cloned()
+            .collect();
+        let ty = RelType::new(fields, false);
+        let missing: Vec<bool> = lhs.missing.iter().chain(&rhs.missing).copied().collect();
+        let qualifiers: Vec<_> = lhs
+            .qualifiers
+            .iter()
+            .chain(&rhs.qualifiers)
+            .cloned()
+            .collect();
+        let join_type = match kind {
+            JoinKind::Inner => JoinType::Inner,
+            JoinKind::Left => JoinType::Left,
+            JoinKind::Right => JoinType::Right,
+            JoinKind::Full => JoinType::Full,
+        };
+        // The right side of a right or full join does not see the left side: what it refers to
+        // out of it is an enclosing query's binding, which a join may read.
+        let lateral = matches!(kind, JoinKind::Inner | JoinKind::Left);
+        let rel = if lateral && has_outer_reference(&rhs.rel) {
+            let scopes = stack.push(rhs.schema());
+            let c = self.rex(condition, &scopes, Strategy::Local);
+            let rhs_ty = rhs.rel.ty().clone();
+            let filtered = IrRel::filter(rhs_ty, rhs.rel, c.rex);
+            IrRel::correlate(ty, lhs.rel, filtered, join_type)
+        } else {
+            let scopes = outer.push(schema_of(&ty, &missing, &qualifiers));
+            let c = self.rex(condition, &scopes, Strategy::Local);
+            IrRel::join(ty, lhs.rel, rhs.rel, c.rex, join_type)
+        };
+        TypedRel {
+            rel,
+            missing,
+            qualifiers,
+        }
+    }
+
+    /// An aggregation: each call resolves its aggregation ([`routines::resolve_agg`]; `COUNT(*)`
+    /// is `count(1)`), its arguments cast as the resolution says; the bindings are the calls'
+    /// return types then the keys' types, qualified as conversion says. When a call does not
+    /// resolve, its problem is reported (after typing every call) and the aggregation is an
+    /// error.
+    fn aggregate(
+        &mut self,
+        rel: &Rel,
+        input: &Rel,
+        calls: &[AggCall],
+        groups: &[Rex],
+        outer: &Scopes,
+    ) -> TypedRel {
+        let input = self.rel(input, outer);
+        let scopes = outer.push(input.schema());
+        let mut measures = Vec::with_capacity(calls.len());
+        let mut types = Vec::with_capacity(calls.len() + groups.len());
+        let mut failures = Vec::new();
+        for call in calls {
+            let typed: Vec<Typed> = call
+                .args
+                .iter()
+                .map(|a| self.rex(a, &scopes, Strategy::Local))
+                .collect();
+            let arity = typed.len();
+            let args = if arity == 0 && call.name.matches("count") {
+                vec![Typed::of(IrRex::lit(
+                    PartiqlShape::of(Static::Int32),
+                    Value::from(1),
+                ))]
+            } else {
+                typed
+            };
+            let arg_types: Vec<PartiqlShape> = args.iter().map(|a| a.ty.clone()).collect();
+            let name = clip(call.name.text());
+            match routines::resolve_agg(self.session, &call.name, arity, &arg_types) {
+                AggResolution::Static {
+                    routine,
+                    casts,
+                    returns,
+                } => {
+                    if !self.charge(calls::routine_size(&routine)) {
+                        return self.error_rel(rel);
+                    }
+                    let args = args
+                        .into_iter()
+                        .zip(casts)
+                        .map(|(a, cast)| match cast {
+                            None => a.rex,
+                            Some(target) => {
+                                self.charge(1 + 2 * shapes::size(&target));
+                                IrRex::cast(target.clone(), a.rex, target)
+                            }
+                        })
+                        .collect();
+                    measures.push(Measure::new(*routine, args, call.distinct));
+                    types.push(returns);
+                }
+                AggResolution::NotFound => failures.push((
+                    ProblemCode::FunctionNotFound,
+                    format!("aggregation {name} not found for {arity} arguments"),
+                )),
+                AggResolution::TypeMismatch => failures.push((
+                    ProblemCode::FunctionTypeMismatch,
+                    format!(
+                        "no overload of the aggregation {name} takes ({})",
+                        calls::kinds_text(&arg_types)
+                    ),
+                )),
+                AggResolution::Ambiguous(what) => failures.push((
+                    ProblemCode::FunctionAmbiguous,
+                    format!(
+                        "aggregation {name} is ambiguous: {}",
+                        clip(&what.join(", "))
+                    ),
+                )),
+            }
+        }
+        if !failures.is_empty() {
+            for (code, message) in failures {
+                self.report(code, message);
+            }
+            return self.error_rel(rel);
+        }
+        let groups: Vec<IrRex> = groups
+            .iter()
+            .map(|g| {
+                let t = self.rex(g, &scopes, Strategy::Local);
+                types.push(t.ty);
+                t.rex
+            })
+            .collect();
+        let ty = relation(&rel.bindings, types, false);
+        let qualifier = rel.qualifier.clone().map(Rc::new);
+        TypedRel {
+            rel: IrRel::aggregate(ty, input.rel, measures, groups),
+            missing: vec![false; rel.bindings.len()],
+            qualifiers: vec![qualifier; rel.bindings.len()],
+        }
+    }
+
+    /// The relation of `rel`'s bindings that could not be typed: a scan of an error node.
+    fn error_rel(&mut self, rel: &Rel) -> TypedRel {
+        let ty = relation(
+            &rel.bindings,
+            rel.bindings.iter().map(|_| PartiqlShape::Dynamic),
+            false,
+        );
+        TypedRel {
+            rel: IrRel::scan(ty, IrRex::error()),
+            missing: vec![false; rel.bindings.len()],
+            qualifiers: vec![rel.qualifier.clone().map(Rc::new); rel.bindings.len()],
+        }
+    }
+
+    /// The value of the `clause` (LIMIT or OFFSET), typed over `input` with tables first; one that
+    /// is not a number (`TINYINT` .. `DOUBLE`, `NUMERIC`, `DECIMAL`; not `NULL`, `MISSING` or
+    /// `DYNAMIC`) is an error node, and `true`.
+    fn limit_value(
+        &mut self,
+        clause: &str,
+        rex: &Rex,
+        input: &TypedRel,
+        outer: &Scopes,
+    ) -> (IrRex, bool) {
+        let t = self.rex(rex, &outer.push(input.schema()), Strategy::Global);
+        let numeric = matches!(
+            t.ty.kind(),
+            Some(
+                ShapeKind::TinyInt
+                    | ShapeKind::SmallInt
+                    | ShapeKind::Integer
+                    | ShapeKind::BigInt
+                    | ShapeKind::Numeric
+                    | ShapeKind::Decimal
+                    | ShapeKind::Real
+                    | ShapeKind::Double
+            )
+        );
+        if numeric {
+            return (t.rex, false);
+        }
+        let found = t.ty.kind().map_or("a value of unknown type", |k| k.name());
+        self.report(
+            ProblemCode::TypeUnexpected,
+            format!("{clause} expects a number, found {found}"),
+        );
+        (IrRex::error(), true)
+    }
+
+    /// A scalar subquery: typed as a `SELECT VALUE` over its relation, of the type of the single
+    /// column of its row (`DYNAMIC` for a dynamic row).
+    fn subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
+        let rel = self.rel(rel, scopes).rel;
+        let row = rel
+            .ty()
+            .fields()
+            .first()
+            .map(|f| f.ty().clone())
+            .unwrap_or(PartiqlShape::Dynamic);
+        let constructor = IrRex::var(row.clone(), 0, 0);
+        let ty = match row.kind() {
+            Some(ShapeKind::Dynamic | ShapeKind::Variant) => PartiqlShape::Dynamic,
+            Some(ShapeKind::Row) => {
+                let fields = shapes::row_fields(&row).unwrap_or_default();
+                if fields.len() != 1 {
+                    self.report(
+                        ProblemCode::DegreeViolationScalarSubquery,
+                        format!("a scalar subquery selects one column, not {}", fields.len()),
+                    );
+                }
+                fields
+                    .first()
+                    .map_or(PartiqlShape::Dynamic, |(_, t)| (*t).clone())
+            }
+            _ => {
+                // The reference typing results plan no query with such a subquery.
+                return self.error(
+                    ProblemCode::InternalError,
+                    "a subquery whose rows are not rows of known columns cannot be coerced",
+                    PartiqlShape::Dynamic,
+                );
+            }
+        };
+        Typed::of(IrRex::subquery(ty, rel, constructor, true))
+    }
+
     /// What `id` refers to, as an untyped expression over resolved variables and tables, or
     /// `None`.
     fn resolve(&mut self, id: &Identifier, scopes: &Scopes, strategy: Strategy) -> Option<Rex> {
-        match strategy {
-            Strategy::Local => self
-                .resolve_name(id, scopes)
-                .or_else(|| self.resolve_table(id))
-                .or_else(|| self.resolve_field(id, scopes)),
-            Strategy::Global => self
-                .resolve_table(id)
-                .or_else(|| self.resolve_name(id, scopes))
-                .or_else(|| self.resolve_field(id, scopes)),
+        // Past the limit nothing resolves: a lookup that reaches it does not fall through to the
+        // next.
+        #[derive(Clone, Copy)]
+        enum Lookup {
+            Name,
+            Table,
+            Field,
         }
+        let order = match strategy {
+            Strategy::Local => [Lookup::Name, Lookup::Table, Lookup::Field],
+            Strategy::Global => [Lookup::Table, Lookup::Name, Lookup::Field],
+        };
+        for lookup in order {
+            if self.exhausted() {
+                return None;
+            }
+            let found = match lookup {
+                Lookup::Name => self.resolve_name(id, scopes),
+                Lookup::Table => self.resolve_table(id),
+                Lookup::Field => self.resolve_field(id, scopes),
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
     }
 
     /// A binding whose value has a field named by `id`'s first part; all of `id` is a path on it.
@@ -399,12 +740,28 @@ impl<'s> Typer<'s> {
         Some(internal::to_path(Rex::Local { depth, offset }, id.parts()))
     }
 
-    /// A local binding named by `id`'s first part; the other parts are a path on it.
-    fn resolve_name(&self, id: &Identifier, scopes: &Scopes) -> Option<Rex> {
+    /// A local binding named by `id`'s first part, the other parts a path on it; else, for a
+    /// name of several parts, the binding it names with its qualifier.
+    fn resolve_name(&mut self, id: &Identifier, scopes: &Scopes) -> Option<Rex> {
         let mut parts = id.parts();
         let head = parts.next()?;
-        let (depth, offset) = scopes.match_root(head)?;
-        Some(internal::to_path(Rex::Local { depth, offset }, parts))
+        // A lookup scans the bindings in scope (an aggregation may bind many), each comparison
+        // up to the name's length.
+        let lookup = scopes
+            .binding_count()
+            .saturating_mul(1 + shapes::text_units(id.parts().map(|p| p.text().len()).sum()));
+        if !self.charge(lookup) {
+            return None;
+        }
+        if let Some((depth, offset)) = scopes.match_root(head) {
+            return Some(internal::to_path(Rex::Local { depth, offset }, parts));
+        }
+        let all: Vec<&partiql_catalog::typed::IdentPart> = id.parts().collect();
+        if all.len() < 2 {
+            return None;
+        }
+        let (depth, offset) = scopes.match_qualified(&all)?;
+        Some(Rex::Local { depth, offset })
     }
 
     /// A table named by a prefix of `id`; the other parts are a path on it.
@@ -926,36 +1283,109 @@ fn struct_of(fields: Vec<(Typed, Typed)>) -> IrRex {
 }
 
 /// A relation type of `names` with `types`.
-fn relation(names: &[String], types: impl IntoIterator<Item = PartiqlShape>) -> RelType {
+fn relation(
+    names: &[String],
+    types: impl IntoIterator<Item = PartiqlShape>,
+    ordered: bool,
+) -> RelType {
     let fields = names
         .iter()
         .zip(types)
         .map(|(n, t)| RelField::new(n.clone(), t))
         .collect();
-    RelType::new(fields, false)
+    RelType::new(fields, ordered)
 }
 
-/// A typed relation, with whether each of its bindings always evaluates to `MISSING`.
+/// A typed relation, with whether each of its bindings always evaluates to `MISSING`, and each
+/// binding's qualifier.
 struct TypedRel {
     rel: IrRel,
     missing: Vec<bool>,
+    qualifiers: Vec<Option<Rc<Vec<String>>>>,
 }
 
 impl TypedRel {
     /// The scope the relation's output forms.
     fn schema(&self) -> Schema {
-        Rc::new(
-            self.rel
-                .ty()
-                .fields()
-                .iter()
-                .enumerate()
-                .map(|(i, f)| Binding {
-                    name: f.name().to_string(),
-                    ty: f.ty().clone(),
-                    missing: self.missing.get(i).copied().unwrap_or(false),
-                })
-                .collect(),
-        )
+        schema_of(self.rel.ty(), &self.missing, &self.qualifiers)
     }
+}
+
+/// The scope a relation of type `ty` forms.
+fn schema_of(ty: &RelType, missing: &[bool], qualifiers: &[Option<Rc<Vec<String>>>]) -> Schema {
+    Rc::new(
+        ty.fields()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| Binding {
+                name: f.name().to_string(),
+                ty: f.ty().clone(),
+                missing: missing.get(i).copied().unwrap_or(false),
+                qualifier: qualifiers.get(i).cloned().flatten(),
+            })
+            .collect(),
+    )
+}
+
+/// Whether `rel` (the right side of a join) refers to the scope just outside it: a variable
+/// whose depth is one more than the number of scopes opened between it and `rel`. A `SELECT`,
+/// subquery or `PIVOT` expression opens one, and so does the right side of an inner or left
+/// join or correlate, which sees its left side ([`Typer::join`]).
+fn has_outer_reference(rel: &IrRel) -> bool {
+    struct Outer {
+        nesting: u32,
+        found: bool,
+    }
+    impl partiql_ir::Visitor for Outer {
+        fn visit_rel(&mut self, rel: &IrRel) {
+            if self.found {
+                return;
+            }
+            let (left, right, join_type) = match rel.op() {
+                partiql_ir::RelOp::Join {
+                    left,
+                    right,
+                    join_type,
+                    ..
+                }
+                | partiql_ir::RelOp::Correlate {
+                    left,
+                    right,
+                    join_type,
+                    ..
+                } => (left, right, join_type),
+                _ => return partiql_ir::visit::walk_rel(self, rel),
+            };
+            if !matches!(join_type, JoinType::Inner | JoinType::Left) {
+                return partiql_ir::visit::walk_rel(self, rel);
+            }
+            self.visit_rel(left);
+            self.nesting += 1;
+            self.visit_rel(right);
+            self.nesting -= 1;
+            if let partiql_ir::RelOp::Join { condition, .. } = rel.op() {
+                self.visit_rex(condition);
+            }
+        }
+        fn visit_rex(&mut self, rex: &IrRex) {
+            if self.found {
+                return;
+            }
+            match rex.op() {
+                RexOp::Var { scope, .. } => self.found = *scope == self.nesting + 1,
+                RexOp::Select { .. } | RexOp::Subquery { .. } | RexOp::Pivot { .. } => {
+                    self.nesting += 1;
+                    partiql_ir::visit::walk_rex(self, rex);
+                    self.nesting -= 1;
+                }
+                _ => partiql_ir::visit::walk_rex(self, rex),
+            }
+        }
+    }
+    let mut v = Outer {
+        nesting: 0,
+        found: false,
+    };
+    partiql_ir::Visitor::visit_rel(&mut v, rel);
+    v.found
 }

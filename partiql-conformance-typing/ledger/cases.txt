@@ -1,5 +1,6 @@
 # Shared typing cases (partiql-tests-typing) the typed planner passes, by ledger id (the case name,
 # each run of whitespace written `_`); see src/typing.rs.
+aggregationCases/AGGREGATE_over_nullable_integers:_SELECT_T1.a_FROM_T1_LEFT_JOIN_T2_AS_T2_1_ON_T2_1.d_=_(_SELECT_CASE_WHEN_COUNT(f)_=_1_THEN_MAX(f)_ELSE_0_END_AS_e_FROM_T3_AS_T3_mapping_)_LEFT_JOIN_T2_AS_T2_2_ON_T2_2.d_=_(_SELECT_CASE_WHEN_COUNT(f)_=_1_THEN_MAX(f)_ELSE_0_END_AS_e_FROM_T3_AS_T3_mapping_)_is_bag<row(a_bool)>
 basics/expr-67:_CURRENT_DATE_is_date
 basics/old-case-when-01:_CASE_WHEN_1_=_2_THEN_0_WHEN_2_=_3_THEN_1_ELSE_3_END_is_integer
 basics/old-case-when-02:_CASE_1_WHEN_1_THEN_'MATCH!'_ELSE_'NO_MATCH!'_END_is_string
@@ -107,6 +108,12 @@ decimalCastCases/cast_decimal(38,38):_CAST(1_AS_DECIMAL(38,38))_is_decimal(38,_3
 decimalCastCases/cast_decimal(38,38)_string:_CAST('1'_AS_DECIMAL(38,38))_is_decimal(38,_38)
 decimalCastCases/cast_decimal:_CAST(1_AS_DECIMAL)_is_decimal(38,_0)_with_unspecified_precision_and_scale
 decimalCastCases/cast_decimal_string:_CAST('1'_AS_DECIMAL)_is_decimal(38,_0)_with_unspecified_precision_and_scale
+distinctClauseCases/Distinct_PartiQL_Select_Value_*:_SELECT_DISTINCT_VALUE_a_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_is_bag<integer>
+distinctClauseCases/Distinct_PartiQL_Select_Value_*_with_Ordering:_SELECT_DISTINCT_VALUE_a_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_ORDER_BY_a_is_array<integer>
+distinctClauseCases/Distinct_SQL_Select:_SELECT_DISTINCT_a,_b_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_is_bag<row(a_integer,_b_string)>
+distinctClauseCases/Distinct_SQL_Select_*:_SELECT_DISTINCT_*_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_is_bag<row(a_integer,_b_string)>
+distinctClauseCases/Distinct_SQL_Select_*_with_Ordering:_SELECT_DISTINCT_*_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_ORDER_BY_a_is_array<row(a_integer,_b_string)>
+distinctClauseCases/Distinct_SQL_Select_with_Ordering:_SELECT_DISTINCT_a,_b_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_ORDER_BY_a_is_array<row(a_integer,_b_string)>
 general/1-Level_Junction:_(order_info.customer_id_=_1)_AND_(order_info.marketplace_id_=_2)_is_bool
 general/2-Level_Junction:_(order_info.customer_id_=_1)_AND_(order_info.marketplace_id_=_2)_OR_(order_info.customer_id_=_3)_AND_(order_info.marketplace_id_=_4)_is_bool
 general/BETWEEN:_order_info.customer_id_BETWEEN_1_AND_2_is_bool
@@ -125,10 +132,12 @@ general/IN:_order_info.customer_id_IN_(1,_2,_3)_is_bool
 general/INT_and_STR_Comparison:_order_info.customer_id_=_'something'_is_bool
 general/LEQ:_order_info.customer_id_<=_1_is_bool
 general/LIKE:_order_info.ship_option_LIKE_'%ABC%'_is_bool
+general/LIMIT_INT:_SELECT_*_FROM_pets_LIMIT_5_is_bag<row(id_integer,_breed_string)>
 general/LT:_order_info.customer_id_<_1_is_bool
 general/NEQ:_order_info.customer_id_<>_1_is_bool
 general/Non-tuples:_SELECT_a_FROM_<<_[_1,_1.0_]_>>_AS_a_is_bag<row(a_array<dynamic>)>
 general/Non-tuples_in_SELECT_VALUE:_SELECT_VALUE_a_FROM_<<_[_1,_1.0_]_>>_AS_a_is_bag<array<dynamic>>
+general/OFFSET_INT:_SELECT_*_FROM_pets_LIMIT_1_OFFSET_5_is_bag<row(id_integer,_breed_string)>
 general/Project_all_explicitly:_SELECT_*_FROM_pets_is_bag<row(id_integer,_breed_string)>
 general/Project_all_implicitly:_SELECT_id,_breed_FROM_pets_is_bag<row(id_integer,_breed_string)>
 general/SELECT_VALUE:_SELECT_VALUE_[1,_1.0]_FROM_<<>>_is_bag<array<dynamic>>
@@ -148,6 +157,14 @@ isTypeCases/is-type-04:_MISSING_IS_NULL_is_bool
 isTypeCases/is-type-05:_NULL_IS_NULL_is_bool
 isTypeCases/is-type-06:_MISSING_IS_MISSING_is_bool
 isTypeCases/is-type-07:_NULL_IS_MISSING_is_bool
+joinCases/CROSS_JOIN:_SELECT_*_FROM_<<{_'a':_1_}>>_AS_t1,_<<{_'b':_2.0_}>>_AS_t2_is_bag<row(a_integer,_b_decimal(2,_1))>
+joinCases/INNER_JOIN_(Lateral_references):_SELECT_VALUE_rhs_FROM_<<_[0,_1,_2],_[10,_11,_12],_[20,_21,_22]_>>_AS_lhs_INNER_JOIN_lhs_AS_rhs_ON_lhs[2]_=_rhs_is_bag<integer>
+joinCases/LEFT_JOIN:_SELECT_*_FROM_<<{_'a':_1_}>>_AS_t1_LEFT_JOIN_<<{_'b':_2.0_}>>_AS_t2_ON_TRUE_is_bag<row(a_integer,_b_decimal(2,_1))>
+joinCases/LEFT_JOIN:_SELECT_b,_a_FROM_<<{_'a':_1_}>>_AS_t1_LEFT_JOIN_<<{_'b':_2.0_}>>_AS_t2_ON_TRUE_is_bag<row(b_decimal(2,_1),_a_integer)>
+joinCases/LEFT_JOIN:_SELECT_t1.a,_t2.a_FROM_<<{_'a':_1_}>>_AS_t1_LEFT_JOIN_<<{_'a':_2.0_}>>_AS_t2_ON_t1.a_=_t2.a_is_bag<row(a_integer,_a_decimal(2,_1))>
+joinCases/LEFT_JOIN_(Lateral_references):_SELECT_VALUE_rhs_FROM_<<_[0,_1,_2],_[10,_11,_12],_[20,_21,_22]_>>_AS_lhs_LEFT_OUTER_JOIN_lhs_AS_rhs_ON_lhs[2]_=_rhs_is_bag<integer>
+joinCases/LEFT_JOIN_ALL:_SELECT_*_FROM_<<{_'a':_1_}>>_AS_t1_LEFT_JOIN_<<{_'a':_2.0_}>>_AS_t2_ON_t1.a_=_t2.a_LEFT_JOIN_<<{_'a':_'hello,_world'_}>>_AS_t3_ON_t3.a_=_'hello'_is_bag<row(a_integer,_a_decimal(2,_1),_a_string)>
+joinCases/LEFT_JOIN_ALL:_SELECT_*_FROM_<<{_'a':_1_}>>_AS_t1_LEFT_JOIN_<<{_'a':_2.0_}>>_AS_t2_ON_t1.a_=_t2.a_is_bag<row(a_integer,_a_decimal(2,_1))>
 nullIf/nullif-00:_NULLIF(1,_2)_is_integer
 nullIf/nullif-01:_NULLIF(1,_1)_is_integer
 nullIf/nullif-02:_NULLIF(t_item.t_int32,_t_item.t_int32)_is_integer
@@ -161,6 +178,8 @@ nullIf/nullif-15:_NULLIF(t_item.t_int32,_t_item.t_dynamic_num_exact)_is_integer
 nullIf/nullif-16:_NULLIF(t_item.t_dynamic_num_exact,_t_item.t_int32)_is_dynamic
 nullIf/nullif-17:_NULLIF(t_item.t_int32,_t_item.t_any)_is_integer
 nullIf/nullif-18:_NULLIF(t_item.t_any,_t_item.t_int32)_is_dynamic
+orderByCases/ORDER_BY_int:_SELECT_*_FROM_pets_ORDER_BY_id_is_array<row(id_integer,_breed_string)>
+orderByCases/ORDER_BY_str:_SELECT_*_FROM_pets_ORDER_BY_breed_is_array<row(id_integer,_breed_string)>
 pathExpressions/Index_on_global_list:_dogs[0].breed_is_string
 pathExpressions/Index_on_list_attribute_of_global_table:_SELECT_typical_allergies[0]_AS_main_allergy_FROM_dogs_is_bag<row(main_allergy_string)>
 pathExpressions/Index_on_literal_list:_[0,_1,_2,_3][0]_is_integer
@@ -172,8 +191,12 @@ scalarFunctions/UPPER_on_global_string:_UPPER(os)_is_string
 scalarFunctions/UPPER_on_global_struct:_UPPER(person.ssn)_is_string
 scalarFunctions/UPPER_on_global_table:_SELECT_UPPER(breed)_AS_upper_breed_FROM_dogs_is_bag<row(upper_breed_string)>
 scalarFunctions/UPPER_on_literal_string:_UPPER('hello_world')_is_string
+schema_inferencer/join-06:_SELECT_*_FROM_<<{_'a':_1_}>>_AS_t1_LEFT_JOIN_<<{_'a':_2.0_}>>_AS_t2_ON_t1.a_=_t2.a_LEFT_JOIN_<<{_'a':_'hello,_world'_}>>_AS_t3_ON_t3.a_=_'hello'_is_bag<row(a_integer,_a_decimal(2,_1),_a_string)>
 selectStar/Test_#8:_SELECT_*_FROM_ddb.pets_is_bag<row(id_integer,_breed_string)>
 sessionVariables/Current_User_in_WHERE:_SELECT_VALUE_a_FROM_[_0_]_AS_a_WHERE_CURRENT_USER_=_5_is_bag<integer>
+tpc_ds/query09_is_bag<row(bucket1_dynamic,_bucket2_dynamic,_bucket3_dynamic,_bucket4_dynamic,_bucket5_dynamic)>
+tpc_ds/query28_is_bag<row(B1_LP_dynamic,_B1_CNT_bigint,_B1_CNTD_bigint,_B2_LP_dynamic,_B2_CNT_bigint,_B2_CNTD_bigint,_B3_LP_dynamic,_B3_CNT_bigint,_B3_CNTD_bigint,_B4_LP_dynamic,_B4_CNT_bigint,_B4_CNTD_bigint,_B5_LP_dynamic,_B5_CNT_bigint,_B5_CNTD_bigint,_B6_LP_dynamic,_B6_CNT_bigint,_B6_CNTD_bigint)>
+tpc_ds/query41_is_array<row(i_product_name_dynamic)>
 tupleUnionCases/Empty_Tuple_Union:_TUPLEUNION()_is_row()
 tupleUnionCases/Tuple_Union_with_Literal_Struct:_TUPLEUNION({_'a':_1,_'b':_'hello'_})_is_row(a_integer,_b_string)
 tupleUnionCases/Tuple_Union_with_Literal_Struct_AND_Duplicates:_TUPLEUNION({_'a':_1,_'a':_'hello'_})_is_row(a_integer,_a_string)

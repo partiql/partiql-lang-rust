@@ -6,14 +6,16 @@
 //! with [`partiql_types::PartiqlShape`].
 //!
 //! EXPERIMENTAL: the planner types a part of the language and may change until the
-//! typed-plan RFC settles. Handled: FROM over one source (a table, a variable or any
-//! expression), WHERE, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, variables, paths
+//! typed-plan RFC settles. Handled: FROM over sources (a table, a variable or any expression)
+//! and their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
+//! GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT, OFFSET, `SELECT DISTINCT`,
+//! `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, scalar subqueries, variables, paths
 //! (symbol, key and index steps), literals, struct, array and bag constructors, `TUPLEUNION`,
 //! nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`, `LIKE`,
 //! `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
 //! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
-//! `CURRENT_DATE`. Everything else (joins, aggregation, subqueries, set operations, ordering,
-//! EXCLUDE, PIVOT/UNPIVOT, WITH, typed literals, ...) is reported as
+//! `CURRENT_DATE`. Everything else (set operations, EXCLUDE, PIVOT/UNPIVOT, `FROM ... AT/BY`,
+//! WITH, LET, GROUP AS, window functions, typed literals, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! The types follow these rules: no unions and no nullability (several possible types are
@@ -69,6 +71,9 @@ use partiql_parser::Parsed;
 /// deeper part as an error node; a typed plan that is still deeper (its shapes nest too) is
 /// replaced by an error node, with the same problem.
 ///
+/// Each join is a level, and a FROM list joins its sources left-deep, so a top-level query
+/// block plans at most 58 FROM sources (fewer when nested).
+///
 /// It is half of [`partiql_ir::MAX_DEPTH`], the depth `partiql_ir::validate` and
 /// `Plan::dump` are sized for on a 2 MiB thread stack in a debug build, so that planning a
 /// query and then validating or printing its plan keep a margin on such a stack (frames are
@@ -83,7 +88,13 @@ pub const MAX_PROBLEMS: usize = 10_000;
 
 /// How large the plan of one statement may grow, in units of plan nodes plus the size of the
 /// types they carry (a type counts each shape it is made of: fields, elements and so on), plus
-/// text: literal text, names and problem messages count one unit per 32 bytes.
+/// text: literal text, names and problem messages count one unit per 32 bytes. Work that grows
+/// faster than the query text counts too: comparing a projection's parts with the GROUP BY keys
+/// (a unit per pair of nodes), and scanning the bindings in scope or the select-item aliases for
+/// a name (a unit per candidate, more for a long name). A copy of a select item that an ORDER BY
+/// name of its alias makes counts twice, as it is held twice: once as made, once typed.
+/// Each aggregation call is a binding that each reference to an aggregation looks among, so a
+/// query block plans some 1,400 aggregation calls.
 ///
 /// Every node owns its type, so a reference to a row of W fields costs about W units: `SELECT *`
 /// over a table of W columns costs about W², which this allows up to some 1,400 columns. It
@@ -163,8 +174,10 @@ impl Planner {
         listener: &mut dyn ProblemListener,
     ) -> Result<PlanOutput, Aborted> {
         let mut problems = Vec::new();
-        let root = convert::Converter::new(&mut problems).statement(statement);
-        let rex = typer::Typer::new(session, &mut problems).statement(&root);
+        let mut converter = convert::Converter::new(&mut problems);
+        let root = converter.statement(statement);
+        let work = converter.work();
+        let rex = typer::Typer::new(session, &mut problems, work).statement(&root);
         let mut plan = Plan::query(rex);
         let too_deep = typer::deeper_than(&plan, MAX_NESTING);
         if too_deep {

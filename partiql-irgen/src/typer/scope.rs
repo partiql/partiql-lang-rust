@@ -35,6 +35,9 @@ pub(crate) struct Binding {
     pub ty: PartiqlShape,
     /// Whether the bound value always evaluates to `MISSING` (see [`super::calls`]).
     pub missing: bool,
+    /// The binding's qualifier, by which a qualified name names it (see
+    /// [`Scopes::match_qualified`]).
+    pub qualifier: Option<Rc<Vec<String>>>,
 }
 
 /// The bindings of one scope.
@@ -119,6 +122,32 @@ impl Scopes {
         None
     }
 
+    /// The binding a qualified name `q1. .. qn.name` names: in the innermost scope that has one,
+    /// the first binding named `name` whose qualifier has the parts `q1 .. qn` (each part of the
+    /// name matched by its case rule).
+    pub(crate) fn match_qualified(&self, parts: &[&IdentPart]) -> Option<(u32, u32)> {
+        let (name, qualifier) = parts.split_last()?;
+        for (depth, schema) in self.innermost_first() {
+            for (i, b) in schema.iter().enumerate() {
+                let Some(q) = &b.qualifier else {
+                    continue;
+                };
+                if name.matches(&b.name)
+                    && q.len() == qualifier.len()
+                    && qualifier.iter().zip(q.iter()).all(|(p, l)| p.matches(l))
+                {
+                    return Some((depth, i as u32));
+                }
+            }
+        }
+        None
+    }
+
+    /// The number of bindings in scope: what a name lookup scans.
+    pub(crate) fn binding_count(&self) -> usize {
+        self.0.iter().map(|s| s.len()).sum()
+    }
+
     /// The number of row fields of every binding in scope (at least 1 per binding): what a field
     /// lookup scans.
     pub(crate) fn field_count(&self) -> usize {
@@ -173,6 +202,7 @@ mod tests {
             bindings
                 .iter()
                 .map(|(n, t)| Binding {
+                    qualifier: None,
                     name: n.to_string(),
                     ty: t.clone(),
                     missing: false,
