@@ -87,6 +87,14 @@ fn session() -> Session {
             ("arr", array(int())),
         ])),
     );
+    // A VARIANT column.
+    let variants = Table::new(
+        Name::of(["variants"]).unwrap(),
+        bag(row(&[(
+            "v",
+            PartiqlShape::of(Static::Variant(partiql_types::VariantType::new("ion"))),
+        )])),
+    );
     // A schema as a logical-planner catalog builds it: node ids, an unbounded INT, a union.
     let mut ids = partiql_types::PartiqlShapeBuilder::default();
     let (i1, i2, s1) = (
@@ -122,6 +130,7 @@ fn session() -> Session {
             opens,
             legacy,
             nums,
+            variants,
             wide("w500", 500),
             wide("w1000", 1000),
         ])) as Arc<dyn TypedCatalog>])
@@ -1233,6 +1242,32 @@ fn order_by_sorts_and_the_result_is_an_array() {
 }
 
 #[test]
+fn each_order_by_spec_has_its_order_and_nulls() {
+    // ASC is the default order; nulls sort last for ASC and first for DESC unless given.
+    use partiql_ir::{Nulls, Order};
+    for (spec, order, nulls) in [
+        ("", Order::Asc, Nulls::Last),
+        ("ASC", Order::Asc, Nulls::Last),
+        ("ASC NULLS FIRST", Order::Asc, Nulls::First),
+        ("ASC NULLS LAST", Order::Asc, Nulls::Last),
+        ("DESC", Order::Desc, Nulls::First),
+        ("DESC NULLS FIRST", Order::Desc, Nulls::First),
+        ("DESC NULLS LAST", Order::Desc, Nulls::Last),
+        ("NULLS FIRST", Order::Asc, Nulls::First),
+    ] {
+        let sql = format!("SELECT a FROM t ORDER BY a {spec}");
+        let (p, problems) = plan(&sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let (_, sort) = projection(&p);
+        let RelOp::Sort { collations, .. } = sort.op() else {
+            panic!("not a sort: {}", p.dump());
+        };
+        assert_eq!(collations[0].order(), order, "{sql}");
+        assert_eq!(collations[0].nulls(), nulls, "{sql}");
+    }
+}
+
+#[test]
 fn an_offset_that_is_not_a_number_is_planned_as_a_limit() {
     let (p, problems) = plan_unchecked("SELECT a FROM t OFFSET 'x'");
     assert_eq!(problems, [ProblemCode::TypeUnexpected]);
@@ -1595,8 +1630,10 @@ fn an_aggregation_binds_the_calls_of_the_projection_having_and_order_by_in_order
 
 #[test]
 fn an_aggregation_without_group_by_and_its_flags() {
-    // Without GROUP BY the block is one group; DISTINCT is the measure's flag; a NULL or
-    // MISSING argument plans with no problem.
+    // Without GROUP BY the block is one group; DISTINCT is the measure's flag. A NULL or
+    // MISSING argument (UNKNOWN) takes the DYNAMIC overload and is passed as it is, with no
+    // cast, as the reference typing results record for UNKNOWN arguments (`tpc_ds/query03`,
+    // `schema_inferencer/aggs-01`).
     let (p, problems) = plan("SELECT COUNT(*) AS n, COUNT(DISTINCT a) AS d FROM t");
     assert!(problems.is_empty(), "{problems:?}");
     let (_, agg) = projection(&p);
@@ -1609,8 +1646,37 @@ fn an_aggregation_without_group_by_and_its_flags() {
     assert!(groups.is_empty());
     assert!(!measures[0].is_distinct());
     assert!(measures[1].is_distinct());
-    let (_, problems) = plan("SELECT SUM(NULL) AS s, SUM(MISSING) AS m FROM t");
+    let (p, problems) = plan("SELECT SUM(NULL) AS s, SUM(MISSING) AS m FROM t");
     assert!(problems.is_empty(), "{problems:?}");
+    let (_, agg) = projection(&p);
+    let RelOp::Aggregate { measures, .. } = agg.op() else {
+        panic!("not an aggregate: {}", p.dump());
+    };
+    for m in measures {
+        assert_eq!(m.agg().specific(), "sum(DYNAMIC)", "{}", p.dump());
+        assert_eq!(m.agg().params(), [PartiqlShape::Dynamic], "{}", p.dump());
+        assert!(
+            matches!(m.args()[0].op(), RexOp::Lit { .. }),
+            "{}",
+            p.dump()
+        );
+    }
+    // So does a VARIANT argument.
+    let (p, problems) = plan("SELECT SUM(x.v) AS s FROM variants AS x");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, agg) = projection(&p);
+    let RelOp::Aggregate { measures, .. } = agg.op() else {
+        panic!("not an aggregate: {}", p.dump());
+    };
+    assert_eq!(measures[0].agg().specific(), "sum(DYNAMIC)", "{}", p.dump());
+    assert!(
+        matches!(
+            measures[0].args()[0].op(),
+            RexOp::PathKey { .. } | RexOp::PathSymbol { .. }
+        ),
+        "{}",
+        p.dump()
+    );
 }
 
 #[test]

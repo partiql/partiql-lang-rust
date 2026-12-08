@@ -15,10 +15,11 @@ use std::fmt::{Display, Formatter};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProblemCode {
-    /// A variable reference resolves to no local binding, table or field, or to several (it is
-    /// ambiguous); also a symbol step whose row has no field of that name. A warning, as in the
-    /// reference typing results: an unresolved variable is typed as an absent value
-    /// (`Undefined`), a symbol step without a field as `DYNAMIC`.
+    /// A variable reference resolves to no single local binding, table or field; also a symbol
+    /// step whose row has no field of that name. A variable that names several bindings reports
+    /// this code too, as in the reference typing results ([`ProblemCode::VarRefAmbiguous`] is
+    /// only for an ORDER BY name). A warning: an unresolved variable is typed as an absent
+    /// value (`Undefined`), a symbol step without a field as `DYNAMIC`.
     VarRefNotFound,
     /// An ORDER BY name is the alias of several select items. An error (no reference typing
     /// result records this problem yet); the name is then resolved as a variable.
