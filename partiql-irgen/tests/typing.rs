@@ -74,6 +74,11 @@ fn session() -> Session {
         ])),
     );
     let anything = Table::new(Name::of(["anything"]).unwrap(), PartiqlShape::Dynamic);
+    // Rows of unknown columns: an open struct.
+    let opens = Table::new(
+        Name::of(["opens"]).unwrap(),
+        bag(PartiqlShape::of(Static::Struct(StructType::new_any()))),
+    );
     // A scaled NUMERIC column, and an array to index with it.
     let nums = Table::new(
         Name::of(["nums"]).unwrap(),
@@ -114,6 +119,7 @@ fn session() -> Session {
             t,
             dup,
             anything,
+            opens,
             legacy,
             nums,
             wide("w500", 500),
@@ -1282,7 +1288,11 @@ fn after_an_aggregation_a_name_qualified_like_its_keys_is_a_key() {
 fn an_order_by_name_aliasing_several_items_is_ambiguous() {
     // The name is then a variable: `t`'s binding has no `k`, typed as an absent value.
     let (_, problems) = plan_unchecked("SELECT a AS k, b AS K FROM t ORDER BY k");
-    assert_eq!(problems[0], ProblemCode::VarRefAmbiguous, "{problems:?}");
+    assert_eq!(
+        problems.first(),
+        Some(&ProblemCode::VarRefAmbiguous),
+        "{problems:?}"
+    );
     // A delimited name matches by case.
     let (_, problems) = plan("SELECT a AS k, b AS K FROM t ORDER BY \"k\"");
     assert!(problems.is_empty(), "{problems:?}");
@@ -1532,4 +1542,112 @@ fn a_key_read_as_an_implicit_attribute_is_not_captured_from_a_nested_source() {
     let sql =
         "SELECT VALUE (SELECT VALUE a FROM <<{'a': 'str'}>> AS y) FROM t AS x GROUP BY a AS k";
     assert_eq!(ty(sql), bag(bag(string())), "{sql}");
+}
+
+#[test]
+fn a_scalar_subquery_over_rows_of_unknown_columns_is_dynamic() {
+    // A star over a source of open structs is typed DYNAMIC (each row is `CASE WHEN x IS STRUCT
+    // THEN x ELSE ..`), so the subquery is DYNAMIC: its degree is known only at run time.
+    let sql = "SELECT a FROM t WHERE a = (SELECT * FROM opens)";
+    let (p, problems) = plan_unchecked(sql);
+    assert!(problems.is_empty(), "{sql}: {problems:?}");
+    let dump = p.dump();
+    assert!(dump.contains("RexSubquery :: Dynamic"), "{dump}");
+}
+
+#[test]
+fn an_aggregation_binds_the_calls_of_the_projection_having_and_order_by_in_order() {
+    let sql = "SELECT SUM(a) FROM t GROUP BY b HAVING COUNT(*) > 1 ORDER BY MAX(a)";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    let agg = dump
+        .lines()
+        .find(|l| l.contains("RelAggregate ::"))
+        .expect("an aggregation");
+    assert!(
+        agg.contains("Rel[$agg_0: Int64, $agg_1: Int64, $agg_2: Int32, b: String]"),
+        "{dump}"
+    );
+    let calls: Vec<&str> = dump
+        .lines()
+        .filter_map(|l| l.split("RoutineRef {name: \"$system\".\"").nth(1))
+        .filter_map(|l| l.split('"').next())
+        .filter(|n| ["sum", "count", "max"].contains(n))
+        .collect();
+    assert_eq!(calls, ["sum", "count", "max"], "{dump}");
+}
+
+#[test]
+fn an_aggregation_without_group_by_and_its_flags() {
+    // Without GROUP BY the block is one group; DISTINCT is the measure's flag; a NULL or
+    // MISSING argument resolves an overload like any other.
+    let (p, problems) = plan("SELECT COUNT(*) AS n, COUNT(DISTINCT a) AS d FROM t");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (_, agg) = projection(&p);
+    let RelOp::Aggregate {
+        measures, groups, ..
+    } = agg.op()
+    else {
+        panic!("not an aggregate: {}", p.dump());
+    };
+    assert!(groups.is_empty());
+    assert!(!measures[0].is_distinct());
+    assert!(measures[1].is_distinct());
+    let (_, problems) = plan("SELECT SUM(NULL) AS s, SUM(MISSING) AS m FROM t");
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn count_without_arguments_is_count_of_star() {
+    // The parser takes `COUNT()`; it is planned as `COUNT(*)`, the count of the literal 1.
+    let (a, problems) = plan("SELECT COUNT() AS n FROM t");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (b, _) = plan("SELECT COUNT(*) AS n FROM t");
+    assert_eq!(a.dump(), b.dump());
+}
+
+#[test]
+fn a_limit_or_offset_of_null_missing_or_dynamic_is_unexpected() {
+    // Only a number is a LIMIT or OFFSET: not NULL, MISSING or a DYNAMIC value.
+    for clause in ["LIMIT", "OFFSET"] {
+        for (value, found) in [
+            ("NULL", "UNKNOWN"),
+            ("MISSING", "UNKNOWN"),
+            ("x.a", "DYNAMIC"),
+        ] {
+            let sql = format!("SELECT x.a FROM anything AS x {clause} {value}");
+            let parsed = partiql_parser::Parser::default()
+                .parse(&sql)
+                .expect("parses");
+            let mut problems = Collector::default();
+            Planner::default()
+                .plan(&session(), &parsed, &mut problems)
+                .unwrap();
+            let codes: Vec<ProblemCode> = problems.problems.iter().map(|p| p.code()).collect();
+            assert_eq!(codes, [ProblemCode::TypeUnexpected], "{sql}");
+            let message = problems.problems[0].message();
+            assert_eq!(
+                message,
+                format!("{clause} expects a number, found {found}"),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn after_an_aggregation_a_name_qualified_by_another_keys_source_is_not_a_key() {
+    // The aggregation's bindings are all qualified by its first key's qualifier, as in the
+    // reference typing results: in tpc_ds/query03 and /query52 the ORDER BY name of the key
+    // `item.i_brand_id` (after `dt.d_year`) does not name the key.
+    let sql = "SELECT COUNT(*) AS n FROM t AS t1, t AS t2 GROUP BY t1.a, t2.b HAVING t2.b = 'x'";
+    let (_, problems) = plan_unchecked(sql);
+    assert!(
+        problems.contains(&ProblemCode::VarRefNotFound),
+        "{sql}: {problems:?}"
+    );
+    let sql = "SELECT COUNT(*) AS n FROM t AS t1, t AS t2 GROUP BY t1.a, t2.b HAVING t1.b = 'x'";
+    let (_, problems) = plan(sql);
+    assert!(problems.is_empty(), "{sql}: {problems:?}");
 }

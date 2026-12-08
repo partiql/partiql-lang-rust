@@ -14,7 +14,7 @@
 //! nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`, `LIKE`,
 //! `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
 //! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
-//! `CURRENT_DATE`. Everything else (set operations, EXCLUDE, PIVOT/UNPIVOT, `FROM ... AT`,
+//! `CURRENT_DATE`. Everything else (set operations, EXCLUDE, PIVOT/UNPIVOT, `FROM ... AT/BY`,
 //! WITH, LET, GROUP AS, window functions, typed literals, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!

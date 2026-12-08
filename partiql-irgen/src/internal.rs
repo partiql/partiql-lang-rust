@@ -60,7 +60,7 @@ pub(crate) enum Rex {
     /// A SELECT list or `SELECT *` (a `SELECT VALUE` of a struct over `rel`) used as an
     /// expression, coerced to the value of its single column. (The reference typing results
     /// coerce one compared with an array constructor `[..]` to a row value instead; the AST
-    /// does not tell `[a, b]` from the row value `(a, b)`, which is coerced to a scalar.)
+    /// does not tell `[a, b]` from the row value `(a, b)`, which is coerced to a scalar: #794.)
     Subquery(Box<Rel>),
     /// A call of the scalar routine `name`, resolved by the typer.
     Call(Callee, Vec<Rex>),

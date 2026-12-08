@@ -241,7 +241,7 @@ impl<'s> Typer<'s> {
             }
             RelOp::Limit(input, limit) => {
                 let input = self.rel(input, outer);
-                let (limit, _) = self.limit_value(limit, &input, outer);
+                let (limit, _) = self.limit_value("LIMIT", limit, &input, outer);
                 TypedRel {
                     rel: IrRel::limit(input.rel.ty().clone(), input.rel, limit),
                     missing: input.missing,
@@ -250,7 +250,7 @@ impl<'s> Typer<'s> {
             }
             RelOp::Offset(input, offset) => {
                 let input = self.rel(input, outer);
-                let (offset, failed) = self.limit_value(offset, &input, outer);
+                let (offset, failed) = self.limit_value("OFFSET", offset, &input, outer);
                 let ty = input.rel.ty().clone();
                 // As in the reference typing results, an OFFSET that is not a number is planned as
                 // a LIMIT of the error node.
@@ -626,10 +626,16 @@ impl<'s> Typer<'s> {
         }
     }
 
-    /// The value of a LIMIT or OFFSET, typed over `input` with tables first; one that is not a
-    /// number (`TINYINT` .. `DOUBLE`, `NUMERIC`, `DECIMAL`; not `DYNAMIC`) is an error node, and
-    /// `true`.
-    fn limit_value(&mut self, rex: &Rex, input: &TypedRel, outer: &Scopes) -> (IrRex, bool) {
+    /// The value of the `clause` (LIMIT or OFFSET), typed over `input` with tables first; one that
+    /// is not a number (`TINYINT` .. `DOUBLE`, `NUMERIC`, `DECIMAL`; not `NULL`, `MISSING` or
+    /// `DYNAMIC`) is an error node, and `true`.
+    fn limit_value(
+        &mut self,
+        clause: &str,
+        rex: &Rex,
+        input: &TypedRel,
+        outer: &Scopes,
+    ) -> (IrRex, bool) {
         let t = self.rex(rex, &outer.push(input.schema()), Strategy::Global);
         let numeric = matches!(
             t.ty.kind(),
@@ -647,10 +653,10 @@ impl<'s> Typer<'s> {
         if numeric {
             return (t.rex, false);
         }
-        let kind = t.ty.kind().map_or("?", |k| k.name());
+        let found = t.ty.kind().map_or("a value of unknown type", |k| k.name());
         self.report(
             ProblemCode::TypeUnexpected,
-            format!("a LIMIT or OFFSET is a number, not of type {kind}"),
+            format!("{clause} expects a number, found {found}"),
         );
         (IrRex::error(), true)
     }

@@ -714,7 +714,16 @@ impl<'p> Converter<'p> {
             ast::JoinKind::Left => JoinKind::Left,
             ast::JoinKind::Right => JoinKind::Right,
             ast::JoinKind::Full => JoinKind::Full,
-            _ => JoinKind::Inner,
+            ast::JoinKind::Inner | ast::JoinKind::Cross => JoinKind::Inner,
+            #[allow(unreachable_patterns)]
+            _ => {
+                self.not_implemented("this join kind");
+                return Rel {
+                    op: RelOp::Error,
+                    bindings: vec![],
+                    qualifier: None,
+                };
+            }
         };
         let left = self.from(&j.left, sources);
         let right = self.from(&j.right, sources);
@@ -984,8 +993,8 @@ fn qualifier_of(expr: &ast::Expr) -> Option<Vec<String>> {
 /// with a name none of `sources` (the grouped block's FROM sources) binds, which is an implicit
 /// attribute (variables in queries in the key count too), inside any nested block that binds a
 /// name. Each holds for the whole block, its FROM sources too, which do not see its bindings: a
-/// key read there stays as written. A key left as written may then be unresolved; none is
-/// captured.
+/// key read there stays as written. A key left as written may then be unresolved (#795); none
+/// is captured.
 fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String]) -> Rex {
     struct Keys<'k> {
         keys: &'k [(Rex, String)],
