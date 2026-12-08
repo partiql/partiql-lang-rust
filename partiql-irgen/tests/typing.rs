@@ -2003,3 +2003,48 @@ fn many_exclude_paths_are_bounded() {
         &problems[problems.len().saturating_sub(3)..]
     );
 }
+
+#[test]
+fn select_star_over_positions_or_unpivot_is_reported() {
+    // A position or an unpivoted value is not a row: `SELECT *` over it is not planned yet.
+    for sql in [
+        "SELECT * FROM t AS x AT i",
+        "SELECT * FROM t AS s, t AS x AT i",
+        "SELECT * FROM UNPIVOT {'a': 1} AS v AT k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+    }
+    assert_eq!(
+        ty("SELECT x.* FROM t AS x AT i"),
+        bag(row(&[("a", int()), ("b", string())]))
+    );
+}
+
+#[test]
+fn a_set_operation_past_the_plan_size_limit_is_not_a_schema_mismatch() {
+    let (_, problems) = plan("SELECT * FROM w1000 UNION SELECT * FROM w1000");
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+    assert!(
+        !problems.contains(&ProblemCode::SetOpSchemaIncompatible),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn an_aggregation_in_pivot_is_reported() {
+    let (_, problems) = plan("PIVOT COUNT(*) AT 'n' FROM t");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+}
+
+#[test]
+fn a_set_operation_in_parentheses_on_the_right_of_in_is_reported() {
+    let (_, problems) = plan("1 IN ((SELECT a FROM t UNION SELECT a FROM t))");
+    assert!(
+        !problems.is_empty() && problems.iter().all(|c| *c == ProblemCode::NotImplemented),
+        "{problems:?}"
+    );
+}

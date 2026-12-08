@@ -374,14 +374,22 @@ impl<'p> Converter<'p> {
         // Unnamed FROM sources are numbered per query block.
         let mut sources = 0;
         let mut rel = self.from(&from.node.source, &mut sources);
+        if matches!(sel.project.node.kind, ast::ProjectionKind::ProjectStar) && binds_non_rows(&rel)
+        {
+            return self.not_implemented("SELECT * over FROM ... AT or UNPIVOT");
+        }
         if let Some(w) = &sel.where_clause {
             let predicate = self.expr(&w.node.expr);
             rel = over(rel, |r| RelOp::Filter(r, predicate));
         }
         if let Some(p) = pivot {
             // The key, then the value, over the rows of the block.
+            self.aggs = Some(Vec::new());
             let key = self.expr(&p.key);
             let value = self.expr(&p.value);
+            if !self.aggs.take().unwrap_or_default().is_empty() {
+                return self.not_implemented("an aggregation call in PIVOT");
+            }
             return Rex::Pivot(Box::new(Rel {
                 op: RelOp::Project(Box::new(rel), vec![key, value]),
                 bindings: vec!["key".to_string(), "value".to_string()],
@@ -1093,6 +1101,16 @@ struct Block<'a> {
     order_by: Option<&'a ast::OrderByExpr>,
     limit: Option<&'a ast::Expr>,
     offset: Option<&'a ast::Expr>,
+}
+
+/// Whether the FROM relation `rel` binds a position (`AT`) or an unpivoted key or value: values
+/// that need not be rows.
+fn binds_non_rows(rel: &Rel) -> bool {
+    match &rel.op {
+        RelOp::Iterate(_) | RelOp::Unpivot(_) => true,
+        RelOp::Join(left, right, ..) => binds_non_rows(left) || binds_non_rows(right),
+        _ => false,
+    }
 }
 
 /// `rel` under the operator `op` makes of it, with the same bindings.

@@ -30,7 +30,8 @@ impl Typer<'_> {
     ) -> TypedRel {
         let lhs = self.rel(left, outer);
         let rhs = self.rel(right, outer);
-        if self.aborted {
+        // Past the plan size limit the sides are error nodes, not a schema mismatch.
+        if self.aborted || self.exhausted() {
             return self.error_rel(rel);
         }
         let Some(columns) = column_supertypes(lhs.rel.ty(), rhs.rel.ty()) else {
