@@ -1391,12 +1391,9 @@ fn a_nested_block_does_not_capture_a_substituted_key() {
     let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS a) FROM t AS x GROUP BY x.a";
     assert_eq!(ty(sql), bag(bag(int())), "{sql}");
     let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS k) FROM t AS x GROUP BY x.a AS k";
-    let (p, problems) = plan(sql);
-    assert_ne!(
-        root(&p).ty(),
-        &bag(bag(row(&[("a", int()), ("b", string())]))),
-        "{sql}: {problems:?}"
-    );
+    // The key stays as written there, and `x` is hidden by the aggregation.
+    let (_, problems) = plan(sql);
+    assert_eq!(problems, [ProblemCode::VarRefNotFound], "{sql}");
 }
 
 #[test]
@@ -1526,4 +1523,13 @@ fn a_long_key_name_is_not_charged_without_a_nested_block() {
     let list = format!("[{}]", items(1100, |_| "1".to_string()));
     let sql = format!("SELECT VALUE {list} FROM t AS {name} GROUP BY {name}.a");
     assert_eq!(conversion_limit(&sql), None);
+}
+
+#[test]
+fn a_key_read_as_an_implicit_attribute_is_not_captured_from_a_nested_source() {
+    // `a` names no FROM source of the grouped block: it is a field of one. In a nested block
+    // with sources of its own, `a` may be a field of those, so the key stays as written there.
+    let sql =
+        "SELECT VALUE (SELECT VALUE a FROM <<{'a': 'str'}>> AS y) FROM t AS x GROUP BY a AS k";
+    assert_eq!(ty(sql), bag(bag(string())), "{sql}");
 }

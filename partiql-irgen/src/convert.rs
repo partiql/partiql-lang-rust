@@ -359,7 +359,7 @@ impl<'p> Converter<'p> {
             constructor = if star {
                 constructor
             } else if self.charge(parts.saturating_mul(key_parts)) {
-                substitute_keys(constructor, &groups)
+                substitute_keys(constructor, &groups, &rel.bindings)
             } else {
                 Rex::Error
             };
@@ -980,12 +980,19 @@ fn qualifier_of(expr: &ast::Expr) -> Option<Vec<String>> {
 /// variable of the key's alias, children first. Inside a nested query block that binds the
 /// key's alias or a name one of the key's variables starts with (a FROM source, an aggregation
 /// binding or qualifier; variables in queries in the key count too), that key is not
-/// substituted: there the name is the block's own. This holds for the whole block, its FROM
-/// sources too, which do not see its bindings: a key read there stays as written.
-fn substitute_keys(rex: Rex, keys: &[(Rex, String)]) -> Rex {
+/// substituted: there the name is the block's own. Nor is a key with a variable that starts
+/// with a name none of `sources` (the grouped block's FROM sources) binds, which is an implicit
+/// attribute (variables in queries in the key count too), inside any nested block that binds a
+/// name. Each holds for the whole block, its FROM sources too, which do not see its bindings: a
+/// key read there stays as written. A key left as written may then be unresolved; none is
+/// captured.
+fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String]) -> Rex {
     struct Keys<'k> {
         keys: &'k [(Rex, String)],
         roots: Vec<Vec<IdentPart>>,
+        /// Whether a key's variable starts with a name that is no FROM source of the grouped
+        /// block (an implicit attribute, a field of a source).
+        implicit: Vec<bool>,
         active: Vec<bool>,
         saved: Vec<Vec<bool>>,
     }
@@ -1009,8 +1016,11 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)]) -> Rex {
             self.saved.push(self.active.clone());
             let mut names = Vec::new();
             internal::block_names(rel, &mut |n| names.push(n.to_string()));
-            for (on, roots) in self.active.iter_mut().zip(&self.roots) {
-                if roots.iter().any(|p| names.iter().any(|n| p.matches(n))) {
+            for ((on, roots), implicit) in
+                self.active.iter_mut().zip(&self.roots).zip(&self.implicit)
+            {
+                let sourced = *implicit && !names.is_empty();
+                if sourced || roots.iter().any(|p| names.iter().any(|n| p.matches(n))) {
                     *on = false;
                 }
             }
@@ -1029,9 +1039,20 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)]) -> Rex {
             roots
         })
         .collect();
+    let implicit = keys
+        .iter()
+        .map(|(k, _)| {
+            let mut implicit = false;
+            internal::var_roots(k, &mut |p| {
+                implicit = implicit || !sources.iter().any(|s| p.matches(s));
+            });
+            implicit
+        })
+        .collect();
     let mut f = Keys {
         keys,
         roots,
+        implicit,
         active: vec![true; keys.len()],
         saved: Vec::new(),
     };
