@@ -438,16 +438,35 @@ pub(crate) fn block_names(rel: &Rel, f: &mut dyn FnMut(&str)) {
     });
 }
 
-/// The first part of each variable in `rex`, outside nested query blocks.
+/// The first part of each variable in `rex`, in nested query blocks too.
 pub(crate) fn var_roots<'a>(rex: &'a Rex, f: &mut dyn FnMut(&'a IdentPart)) {
+    fn rel_roots<'a>(rel: &'a Rel, f: &mut dyn FnMut(&'a IdentPart)) {
+        for_each_rel_child(rel, &mut |c| match c {
+            Child::Rex(r) => var_roots(r, f),
+            Child::Rel(r) => rel_roots(r, f),
+        });
+    }
     if let Rex::Var(id, _) = rex {
         if let Some(p) = id.parts().next() {
             f(p);
         }
     }
+    for_each_child(rex, &mut |c| match c {
+        Child::Rex(r) => var_roots(r, f),
+        Child::Rel(r) => rel_roots(r, f),
+    });
+}
+
+/// Whether `rex` holds a nested query block.
+pub(crate) fn has_query(rex: &Rex) -> bool {
+    if matches!(rex, Rex::Select(_) | Rex::Subquery(_)) {
+        return true;
+    }
+    let mut found = false;
     for_each_child(rex, &mut |c| {
         if let Child::Rex(r) = c {
-            var_roots(r, f);
+            found = found || has_query(r);
         }
     });
+    found
 }

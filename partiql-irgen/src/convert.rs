@@ -339,16 +339,20 @@ impl<'p> Converter<'p> {
             } else {
                 internal::node_count(&constructor)
             };
-            // Each nested block compares the names it binds with the first names of the keys'
-            // variables, one unit per comparison of up to a name's length.
+            // Each nested block compares the names it binds with the keys' aliases and the first
+            // names of their variables, one unit per comparison of up to a name's length.
+            let nested = !star && internal::has_query(&constructor);
             let key_parts: usize = groups
                 .iter()
-                .map(|(g, _)| {
+                .map(|(g, alias)| {
                     let mut units = internal::node_count(g);
-                    internal::var_roots(g, &mut |p| {
-                        units =
-                            units.saturating_add(crate::typer::shapes::text_units(p.text().len()));
-                    });
+                    if nested {
+                        let text = |len| crate::typer::shapes::text_units(len);
+                        units = units.saturating_add(text(alias.len()));
+                        internal::var_roots(g, &mut |p| {
+                            units = units.saturating_add(text(p.text().len()));
+                        });
+                    }
                     units
                 })
                 .fold(0, usize::saturating_add);
@@ -972,14 +976,16 @@ fn qualifier_of(expr: &ast::Expr) -> Option<Vec<String>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-/// `rex` with each part equal to a GROUP BY key (the last of equal keys) replaced by a variable
-/// of the key's alias, children first. Inside a nested query block that binds a name one of a
-/// key's variables starts with (a FROM source, an aggregation binding or qualifier), that key is
-/// not substituted: there the name is the block's own.
+/// `rex` with each part equal to a GROUP BY key (the last of equal keys) replaced by a local
+/// variable of the key's alias, children first. Inside a nested query block that binds the
+/// key's alias or a name one of the key's variables starts with (a FROM source, an aggregation
+/// binding or qualifier; variables in queries in the key count too), that key is not
+/// substituted: there the name is the block's own. This holds for the whole block, its FROM
+/// sources too, which do not see its bindings: a key read there stays as written.
 fn substitute_keys(rex: Rex, keys: &[(Rex, String)]) -> Rex {
     struct Keys<'k> {
         keys: &'k [(Rex, String)],
-        roots: Vec<Vec<&'k IdentPart>>,
+        roots: Vec<Vec<IdentPart>>,
         active: Vec<bool>,
         saved: Vec<Vec<bool>>,
     }
@@ -994,7 +1000,7 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)]) -> Rex {
             match key {
                 Some(((_, alias), _)) => Rex::Var(
                     Identifier::new(vec![], IdentPart::regular(alias.clone())),
-                    VarScope::Default,
+                    VarScope::Local,
                 ),
                 None => r,
             }
@@ -1017,9 +1023,9 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)]) -> Rex {
     }
     let roots = keys
         .iter()
-        .map(|(k, _)| {
-            let mut roots = Vec::new();
-            internal::var_roots(k, &mut |p| roots.push(p));
+        .map(|(k, alias)| {
+            let mut roots = vec![IdentPart::regular(alias.clone())];
+            internal::var_roots(k, &mut |p| roots.push(p.clone()));
             roots
         })
         .collect();

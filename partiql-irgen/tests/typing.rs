@@ -1385,6 +1385,38 @@ fn an_order_by_alias_of_a_grouped_item_is_the_item_as_written() {
 }
 
 #[test]
+fn a_nested_block_does_not_capture_a_substituted_key() {
+    // A substituted key is a variable of the key's alias: a nested block that binds the alias
+    // itself keeps the key as written.
+    let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS a) FROM t AS x GROUP BY x.a";
+    assert_eq!(ty(sql), bag(bag(int())), "{sql}");
+    let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS k) FROM t AS x GROUP BY x.a AS k";
+    let (p, problems) = plan(sql);
+    assert_ne!(
+        root(&p).ty(),
+        &bag(bag(row(&[("a", int()), ("b", string())]))),
+        "{sql}: {problems:?}"
+    );
+}
+
+#[test]
+fn a_substituted_key_reads_a_binding_not_a_table() {
+    // The variable reads a binding, never a table (`t` is one).
+    let sql = "SELECT VALUE (SELECT VALUE v FROM x.a AS v) FROM t AS x GROUP BY x.a AS t";
+    assert_eq!(ty(sql), bag(bag(int())), "{sql}");
+}
+
+#[test]
+fn a_key_that_holds_a_query_is_not_substituted_where_its_names_are_rebound() {
+    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE COUNT(*) FROM t AS u WHERE u.a = x.a) \
+               FROM <<{'a': 'str'}>> AS x) FROM t AS x \
+               GROUP BY (SELECT VALUE COUNT(*) FROM t AS u WHERE u.a = x.a) AS g";
+    let (p, _) = plan_unchecked(sql);
+    let dump = p.dump();
+    assert_eq!(dump.matches("RexSelect").count(), 4, "{sql}\n{dump}");
+}
+
+#[test]
 fn select_star_with_group_by_keeps_its_field_names() {
     // A key equal to a field name's literal does not replace the name.
     assert_eq!(
@@ -1484,4 +1516,14 @@ fn nested_alias_copies_are_bounded_by_one_budget() {
     let deep = nested(7);
     assert!(deep.len() < 400, "{}", deep.len());
     assert!(conversion_limit(&deep).is_some());
+}
+
+#[test]
+fn a_long_key_name_is_not_charged_without_a_nested_block() {
+    // The names of nested blocks are compared with the keys' first names only where there is
+    // a nested block.
+    let name = "n".repeat(64 * 1024);
+    let list = format!("[{}]", items(1100, |_| "1".to_string()));
+    let sql = format!("SELECT VALUE {list} FROM t AS {name} GROUP BY {name}.a");
+    assert_eq!(conversion_limit(&sql), None);
 }
