@@ -38,6 +38,9 @@ pub(crate) struct Converter<'p> {
     /// The aggregation calls of the query block being converted, while converting the clauses
     /// whose aggregation calls the block computes (its projection, `HAVING` and `ORDER BY`).
     aggs: Option<Vec<AggCall>>,
+    /// The names bound to positions (`AT`) and to unpivoted keys and values by the FROM
+    /// sources converted so far in the enclosing query blocks: values that need not be rows.
+    non_rows: Vec<String>,
     /// The work done so far that grows faster than the query text (comparing the parts of a
     /// projection with the GROUP BY keys, looking ORDER BY names up among the aliases), in
     /// units of [`crate::MAX_PLAN_SIZE`]. The plan's size starts at it when typing.
@@ -59,6 +62,7 @@ impl<'p> Converter<'p> {
             too_deep: false,
             limited: false,
             aggs: None,
+            non_rows: Vec::new(),
             work: 0,
             copied: 0,
             overworked: false,
@@ -268,7 +272,10 @@ impl<'p> Converter<'p> {
     fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
         // A nested block's aggregations are its own.
         let outer_aggs = self.aggs.take();
+        // The names a block's FROM binds are visible in it and its nested blocks only.
+        let outer_names = self.non_rows.len();
         let out = self.select_at(sel, block);
+        self.non_rows.truncate(outer_names);
         self.aggs = outer_aggs;
         out
     }
@@ -379,8 +386,9 @@ impl<'p> Converter<'p> {
             return self.not_implemented("SELECT * over FROM ... AT or UNPIVOT");
         }
         if let ast::ProjectionKind::ProjectList(items) = &sel.project.node.kind {
-            let mut non_rows = Vec::new();
-            non_row_bindings(&rel, &mut non_rows);
+            // Also a name of an enclosing block's or an earlier source's; a nearer binding of
+            // the same name is taken for it too.
+            let non_rows = &self.non_rows;
             let over_non_row = items.iter().any(|item| {
                 matches!(
                     star_operand(&item.node),
@@ -853,9 +861,13 @@ impl<'p> Converter<'p> {
                 let source = self.rel_source(&fl.expr);
                 let (op, bindings) = match (&fl.kind, at) {
                     // The value, then its position.
-                    (ast::FromLetKind::Scan, Some(at)) => (RelOp::Iterate(source), vec![name, at]),
+                    (ast::FromLetKind::Scan, Some(at)) => {
+                        self.non_rows.push(at.clone());
+                        (RelOp::Iterate(source), vec![name, at])
+                    }
                     // The key, then the value.
                     (ast::FromLetKind::Unpivot, Some(at)) => {
+                        self.non_rows.extend([at.clone(), name.clone()]);
                         (RelOp::Unpivot(source), vec![at, name])
                     }
                     _ => (RelOp::Scan(source), vec![name]),
@@ -1124,20 +1136,6 @@ fn binds_non_rows(rel: &Rel) -> bool {
         RelOp::Iterate(_) | RelOp::Unpivot(_) => true,
         RelOp::Join(left, right, ..) => binds_non_rows(left) || binds_non_rows(right),
         _ => false,
-    }
-}
-
-/// The names the FROM relation `rel` binds to positions (`AT`) and to unpivoted keys and
-/// values.
-fn non_row_bindings<'a>(rel: &'a Rel, out: &mut Vec<&'a str>) {
-    match &rel.op {
-        RelOp::Iterate(_) => out.extend(rel.bindings.get(1).map(String::as_str)),
-        RelOp::Unpivot(_) => out.extend(rel.bindings.iter().map(String::as_str)),
-        RelOp::Join(left, right, ..) => {
-            non_row_bindings(left, out);
-            non_row_bindings(right, out);
-        }
-        _ => {}
     }
 }
 

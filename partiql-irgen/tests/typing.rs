@@ -2055,6 +2055,10 @@ fn a_star_item_over_a_position_or_unpivoted_value_is_reported() {
         "SELECT i.* FROM t AS x AT i",
         "SELECT v.* FROM UNPIVOT {'a': 1} AS v AT k",
         "SELECT k.* FROM UNPIVOT {'a': 1} AS v AT k",
+        // From an enclosing block, or an earlier FROM source.
+        "SELECT (SELECT i.* FROM t AS y) AS s FROM t AS x AT i",
+        "SELECT VALUE (SELECT i.* FROM t AS y) FROM t AS x AT i",
+        "SELECT z FROM t AS x AT i, (SELECT i.* FROM t AS y) AS z",
     ] {
         let (_, problems) = plan(sql);
         assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
