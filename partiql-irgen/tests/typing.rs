@@ -2757,6 +2757,41 @@ fn duplicate_with_element_names_are_not_planned() {
 }
 
 #[test]
+fn duplicate_with_element_names_read_as_a_clash() {
+    // Two delimited names differing only in case are rejected too, on purpose, until a record
+    // pins the rule: a regular reference cannot tell them apart.
+    for (sql, name) in [
+        (
+            "WITH q AS (SELECT a FROM t), Q AS (SELECT b FROM t) SELECT a FROM t",
+            "Q",
+        ),
+        (
+            "WITH \"a\" AS (SELECT a FROM t), \"A\" AS (SELECT b FROM t) SELECT a FROM t",
+            "A",
+        ),
+    ] {
+        let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+        let mut problems = Collector::default();
+        Planner::default()
+            .plan(&session(), &parsed, &mut problems)
+            .unwrap();
+        let got: Vec<(ProblemCode, String)> = problems
+            .problems
+            .iter()
+            .map(|p| (p.code(), p.message().to_string()))
+            .collect();
+        assert_eq!(
+            got,
+            [(
+                ProblemCode::NotImplemented,
+                format!("duplicate WITH element names are not supported yet: {name}")
+            )],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn many_with_elements_are_checked_for_duplicates_in_linear_work() {
     let mut sql = String::from("WITH e0 AS (SELECT a FROM t)");
     for i in 1..1500 {

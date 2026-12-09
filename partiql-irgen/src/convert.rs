@@ -204,7 +204,16 @@ impl<'p> Converter<'p> {
                 return Rex::Error;
             }
             if !seen.insert(ignore_case_key(name)) {
-                return self.not_implemented("duplicate WITH element names");
+                // The same code as the forms not converted yet (no record pins one of its own),
+                // with a message that names the clash.
+                self.report(Problem::new(
+                    ProblemCode::NotImplemented,
+                    format!(
+                        "duplicate WITH element names are not supported yet: {}",
+                        crate::typer::clip(name)
+                    ),
+                ));
+                return Rex::Error;
             }
         }
         let mut elements = Vec::with_capacity(with.withs.len());
