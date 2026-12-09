@@ -190,10 +190,15 @@ impl Typer<'_> {
     fn coerce_side(&mut self, rel: IrRel, columns: &[PartiqlShape]) -> Option<IrRel> {
         // The reference typer casts the sides of a nested set operation to the columns even
         // when its own type has them; that matters only for an `OUTER` one whose sides differ,
-        // which is not retyped yet.
+        // which is not retyped yet. Checked once, here, for the whole side.
         if !uniform(&rel) {
             return None;
         }
+        self.retype_side(rel, columns)
+    }
+
+    /// [`Typer::coerce_side`] of a side whose nested set operations' sides have the same types.
+    fn retype_side(&mut self, rel: IrRel, columns: &[PartiqlShape]) -> Option<IrRel> {
         if rel.ty().fields().iter().map(|f| f.ty()).eq(columns.iter()) {
             return Some(rel);
         }
@@ -223,7 +228,7 @@ impl Typer<'_> {
                 IrRel::project(ty, *input, out)
             }
             IrRelOp::Distinct { input, .. } => {
-                IrRel::distinct(ty, self.coerce_side(*input, columns)?)
+                IrRel::distinct(ty, self.retype_side(*input, columns)?)
             }
             // An `OUTER` set operation keeps its flag; its sides are retyped as the reference
             // typer retypes them, to the enclosing operation's columns.
@@ -234,8 +239,8 @@ impl Typer<'_> {
                 outer,
                 ..
             } => {
-                let left = self.coerce_side(*left, columns)?;
-                let right = self.coerce_side(*right, columns)?;
+                let left = self.retype_side(*left, columns)?;
+                let right = self.retype_side(*right, columns)?;
                 if outer {
                     IrRel::outer_union(ty, left, right, all)
                 } else {
@@ -249,8 +254,8 @@ impl Typer<'_> {
                 outer,
                 ..
             } => {
-                let left = self.coerce_side(*left, columns)?;
-                let right = self.coerce_side(*right, columns)?;
+                let left = self.retype_side(*left, columns)?;
+                let right = self.retype_side(*right, columns)?;
                 if outer {
                     IrRel::outer_intersect(ty, left, right, all)
                 } else {
@@ -264,8 +269,8 @@ impl Typer<'_> {
                 outer,
                 ..
             } => {
-                let left = self.coerce_side(*left, columns)?;
-                let right = self.coerce_side(*right, columns)?;
+                let left = self.retype_side(*left, columns)?;
+                let right = self.retype_side(*right, columns)?;
                 if outer {
                     IrRel::outer_except(ty, left, right, all)
                 } else {

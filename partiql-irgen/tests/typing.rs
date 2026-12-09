@@ -1946,6 +1946,8 @@ fn outer_set_operations_skip_the_column_checks_and_keep_their_sides() {
         "SELECT a FROM t OUTER UNION SELECT a, b FROM t",
         "SELECT a FROM t OUTER UNION SELECT a AS z FROM t",
         "SELECT a, b FROM t OUTER UNION SELECT b, a FROM t",
+        // The same fields in another order.
+        "SELECT a, a AS b FROM t OUTER UNION SELECT a AS b, a FROM t",
         "SELECT a FROM t OUTER UNION SELECT i AS a FROM nums",
     ] {
         let p = planned(sql, &[]);
@@ -2005,6 +2007,14 @@ fn an_outer_set_operation_under_another_one_is_retyped_with_its_sides() {
     // An OUTER side of another column type than the other side fails the enclosing operation.
     planned(
         "(SELECT a FROM t OUTER UNION SELECT b AS a FROM t) UNION SELECT a FROM t",
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
+    );
+    // So does one whose rows have the same fields in another order.
+    planned(
+        "(SELECT a, a AS b FROM t OUTER UNION SELECT a AS b, a FROM t) UNION SELECT a, a AS b FROM t",
         &[
             ProblemCode::SetOpSchemaIncompatible,
             ProblemCode::InternalError,
