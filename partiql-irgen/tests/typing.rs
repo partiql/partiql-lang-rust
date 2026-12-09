@@ -2357,3 +2357,19 @@ fn a_set_operation_names_the_nested_field_without_a_common_type() {
         assert_eq!(m.first().map(String::as_str), Some(why), "{sql}: {m:?}");
     }
 }
+
+#[test]
+fn an_absent_side_against_a_row_in_a_collection_plans() {
+    for sql in [
+        "SELECT [{'x': a}] AS s FROM t UNION SELECT NULL AS s FROM t",
+        "SELECT [{'x': a}] AS s FROM t UNION SELECT MISSING AS s FROM t",
+        "SELECT {'k': [{'x': a}]} AS s FROM t UNION SELECT {'k': NULL} AS s FROM t",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [], "{sql}");
+    }
+    let m = messages(
+        "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': CAST(a AS BIGINT)}] AS s FROM t",
+    );
+    assert!(m[0].contains("a row in a collection or map"), "{m:?}");
+}

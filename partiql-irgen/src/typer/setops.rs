@@ -70,7 +70,7 @@ impl Typer<'_> {
                 self.report(
                     ProblemCode::NotImplemented,
                     "not implemented yet: retyping a set operation's side whose projection, or a \
-                     row in it, is no struct constructor",
+                     row in it, is no struct constructor or holds a row in a collection or map",
                 );
             }
             return self.error_rel(rel);
@@ -159,8 +159,9 @@ impl Typer<'_> {
             return Some(rex);
         }
         let Some(targets) = shapes::row_fields(target) else {
-            // A row inside a collection or map would be cast whole: not rebuilt yet.
-            if has_row(target) {
+            // A row inside a collection or map would be cast whole: not rebuilt yet. An absent
+            // value (`NULL`, `MISSING`) holds no row, so its cast changes no names.
+            if has_row(target) && !matches!(rex.ty(), PartiqlShape::Undefined) {
                 return None;
             }
             // The cast carries its target twice (its type and its target).
