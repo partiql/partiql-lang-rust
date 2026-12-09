@@ -1760,7 +1760,7 @@ pub(super) mod tests {
             panic!("{:?}", measures[0]);
         };
         // The cast is the aggregation's last charge.
-        let before_cast = typer.size - shapes::cast_units(shapes::size(&target));
+        let before_cast = typer.size - shapes::cast_units(shapes::size(target));
         assert!(problems.is_empty());
         // With room for everything before it, the cast's charge fails: no aggregation is kept.
         let mut problems = Vec::new();
@@ -1795,7 +1795,7 @@ pub(super) mod tests {
             panic!("{:?}", out[0]);
         };
         // The cast is the call's last charge.
-        let before_cast = typer.size - shapes::cast_units(shapes::size(&target));
+        let before_cast = typer.size - shapes::cast_units(shapes::size(target));
         assert!(problems.is_empty());
         // With room for everything before it, the cast's charge fails: no call is kept.
         let mut problems = Vec::new();
