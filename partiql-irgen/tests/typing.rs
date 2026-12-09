@@ -2442,3 +2442,11 @@ fn an_exclude_path_message_doubles_quotes_in_names() {
         "{m:?}"
     );
 }
+
+#[test]
+fn unpivot_of_an_empty_row_binds_a_string_key_and_a_dynamic_value() {
+    assert_eq!(
+        ty("SELECT k, v FROM UNPIVOT {} AS v AT k"),
+        bag(row(&[("k", string()), ("v", PartiqlShape::Dynamic)]))
+    );
+}

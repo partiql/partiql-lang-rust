@@ -479,20 +479,18 @@ impl<'s> Typer<'s> {
             }
             Rex::Subquery(rel) => self.subquery(rel, scopes),
             Rex::Pivot(rel) => {
-                let RelOp::Project(input, parts) = &rel.op else {
-                    // Not reachable: the converter builds a projection.
-                    return self.error(
-                        ProblemCode::InternalError,
-                        "a PIVOT without its key and value",
-                        PartiqlShape::Dynamic,
-                    );
-                };
-                let [key, value] = parts.as_slice() else {
-                    return self.error(
-                        ProblemCode::InternalError,
-                        "a PIVOT without its key and value",
-                        PartiqlShape::Dynamic,
-                    );
+                // Not reachable otherwise: the converter builds a projection of the two.
+                let (input, key, value) = match &rel.op {
+                    RelOp::Project(input, parts) if parts.len() == 2 => {
+                        (input, &parts[0], &parts[1])
+                    }
+                    _ => {
+                        return self.error(
+                            ProblemCode::InternalError,
+                            "a PIVOT without its key and value",
+                            PartiqlShape::Dynamic,
+                        )
+                    }
                 };
                 let input = self.rel(input, scopes);
                 let inner = scopes.push(input.schema());
@@ -520,9 +518,9 @@ impl<'s> Typer<'s> {
     }
 
     /// `UNPIVOT x AS v AT k`, as in the reference typing results: over a `ROW` the key is a
-    /// `STRING` and the value the type of its fields when they all have one, else `DYNAMIC`; over
-    /// an open `STRUCT` the key is a `STRING` and the value `DYNAMIC`; over a `DYNAMIC` value
-    /// both are `DYNAMIC` (it may be a map, whose keys need not be strings).
+    /// `STRING` and the value the type of its fields when they all have one, else `DYNAMIC` (an
+    /// empty row too); over an open `STRUCT` the key is a `STRING` and the value `DYNAMIC`; over
+    /// a `DYNAMIC` value both are `DYNAMIC` (it may be a map, whose keys need not be strings).
     fn unpivot(&mut self, rel: &Rel, rex: &Rex, outer: &Scopes) -> TypedRel {
         let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
         let string = || PartiqlShape::of(Static::String);
@@ -531,7 +529,8 @@ impl<'s> Typer<'s> {
                 Some(fields) if !fields.is_empty() => {
                     Some((string(), shapes::any_of(fields.iter().map(|(_, ty)| *ty))))
                 }
-                _ => None,
+                Some(_) => Some((string(), PartiqlShape::Dynamic)),
+                None => None,
             },
             Some(ShapeKind::Struct) => Some((string(), PartiqlShape::Dynamic)),
             Some(ShapeKind::Dynamic) => Some((PartiqlShape::Dynamic, PartiqlShape::Dynamic)),
@@ -540,7 +539,7 @@ impl<'s> Typer<'s> {
         let Some((key, value)) = types else {
             self.report(
                 ProblemCode::NotImplemented,
-                "not implemented yet: UNPIVOT of a value that is not a struct, or of an empty row",
+                "not implemented yet: UNPIVOT of a value that is not a struct",
             );
             return self.error_rel(rel);
         };

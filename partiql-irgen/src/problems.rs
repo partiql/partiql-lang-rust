@@ -61,7 +61,9 @@ pub enum ProblemCode {
     /// planner does the same.
     SetOpSchemaIncompatible,
     /// An `EXCLUDE` path names nothing in the type of its variable. A warning, as in the
-    /// reference typing results (`excludeCases/024`); the path is kept in the plan.
+    /// reference typing results (`excludeCases/024`); the path is kept in the plan. Also
+    /// reported, with [`ProblemCode::VarRefNotFound`], for a path whose variable is no binding
+    /// or is ambiguous: that path is dropped from the plan, so it excludes nothing.
     InvalidExcludePath,
     /// A type written in the query has a parameter out of range (a zero length, a decimal scale
     /// above its precision, ...).
