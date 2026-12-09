@@ -77,18 +77,9 @@ impl Scopes {
         self.0.iter().rev().enumerate().map(|(d, s)| (d as u32, s))
     }
 
-    /// The binding named `name`: in the innermost scope that has one; `None` when that scope
-    /// has several.
-    #[cfg(test)]
-    pub(crate) fn match_root(&self, name: &IdentPart) -> Option<(u32, u32)> {
-        match self.find_root(name) {
-            Root::Found(depth, offset) => Some((depth, offset)),
-            Root::Ambiguous | Root::Absent => None,
-        }
-    }
-
-    /// [`Scopes::match_root`], telling a name no scope binds from one that the innermost scope
-    /// binding it binds several times (which is not looked up further out).
+    /// The binding named `name`, in the innermost scope that binds it; [`Root::Ambiguous`] when
+    /// that scope binds it several times (it is not looked up further out), [`Root::Absent`]
+    /// when no scope binds it.
     pub(crate) fn find_root(&self, name: &IdentPart) -> Root {
         for (depth, schema) in self.innermost_first() {
             let mut found = None;
@@ -244,9 +235,9 @@ mod tests {
         let s = Scopes::default()
             .push(schema(&[("T", int())]))
             .push(schema(&[("a", int()), ("b", int())]));
-        assert_eq!(s.match_root(&IdentPart::regular("B")), Some((0, 1)));
-        assert_eq!(s.match_root(&IdentPart::delimited("B")), None);
-        assert_eq!(s.match_root(&IdentPart::regular("t")), Some((1, 0)));
+        assert_eq!(s.find_root(&IdentPart::regular("B")), Root::Found(0, 1));
+        assert_eq!(s.find_root(&IdentPart::delimited("B")), Root::Absent);
+        assert_eq!(s.find_root(&IdentPart::regular("t")), Root::Found(1, 0));
         assert_eq!(s.get(1, 0).map(|b| b.name.as_str()), Some("T"));
         assert!(s.get(2, 0).is_none());
     }
@@ -256,8 +247,8 @@ mod tests {
         let s = Scopes::default()
             .push(schema(&[("a", int())]))
             .push(schema(&[("a", int()), ("A", int())]));
-        assert_eq!(s.match_root(&IdentPart::regular("a")), None);
-        assert_eq!(s.match_root(&IdentPart::delimited("A")), Some((0, 1)));
+        assert_eq!(s.find_root(&IdentPart::regular("a")), Root::Ambiguous);
+        assert_eq!(s.find_root(&IdentPart::delimited("A")), Root::Found(0, 1));
     }
 
     #[test]

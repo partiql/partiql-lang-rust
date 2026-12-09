@@ -197,41 +197,42 @@ impl<'p> Converter<'p> {
         }
         // Element names that a regular reference cannot tell apart: no record pins what the
         // reference typing results do with them. Each name is charged once, by its length.
-        let mut seen = std::collections::HashSet::with_capacity(with.withs.len());
+        let mut seen = std::collections::HashMap::with_capacity(with.withs.len());
         for w in &with.withs {
             let name = &w.node.query_name.value;
             if !self.charge(crate::typer::shapes::text_units(name.len()).saturating_add(1)) {
                 return Rex::Error;
             }
-            if !seen.insert(ignore_case_key(name)) {
+            if let Some(earlier) = seen.insert(ignore_case_key(name), name) {
                 // The same code as the forms not converted yet (no record pins one of its own),
                 // with a message that names the clash.
                 self.report(Problem::new(
                     ProblemCode::NotImplemented,
                     format!(
-                        "duplicate WITH element names are not supported yet: {}",
-                        crate::typer::clip(name)
+                        "duplicate WITH element names are not supported yet: {} and {}",
+                        quoted(earlier),
+                        quoted(name)
                     ),
                 ));
                 return Rex::Error;
             }
         }
         let mut elements = Vec::with_capacity(with.withs.len());
-        let mut failed = false;
         for w in &with.withs {
             let rex = match &w.node.subquery.node {
                 ast::Expr::Query(q) => self.nested(1, |c| c.query(&q.node, Position::From)),
                 _ => self.not_implemented("a WITH element that is not a query"),
             };
-            // Only a query is an element (one that failed has its problem reported).
-            if !matches!(rex, Rex::Select(_) | Rex::Error) {
-                failed = true;
-                self.not_implemented("a WITH element that is not a query");
-            }
+            // Only a SELECT is an element. Any other element is an error node, as one that
+            // failed to convert is (its problem reported), and the rest of the plan is kept.
+            let rex = match rex {
+                Rex::Select(_) | Rex::Error => rex,
+                _ => self.not_implemented("a WITH element that is not a SELECT"),
+            };
             elements.push((w.node.query_name.value.clone(), rex));
         }
         match self.query(body, Position::Top) {
-            Rex::Select(rel) if !failed => {
+            Rex::Select(rel) => {
                 let bindings = rel.bindings.clone();
                 Rex::Select(Box::new(Rel {
                     op: RelOp::With(rel, elements),
@@ -239,7 +240,7 @@ impl<'p> Converter<'p> {
                     qualifier: None,
                 }))
             }
-            Rex::Select(_) | Rex::Error => Rex::Error,
+            Rex::Error => Rex::Error,
             _ => self.not_implemented("WITH over a query that is not a SELECT"),
         }
     }
@@ -1354,6 +1355,11 @@ enum Position {
     From,
     /// Any other expression position.
     Scalar,
+}
+
+/// `name` as written in a query, delimited (an embedded `"` doubled), cut for a problem message.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", crate::typer::clip(name).replace('"', "\"\""))
 }
 
 /// A key equal for two names exactly when [`IdentPart::matches`] matches them as a regular name

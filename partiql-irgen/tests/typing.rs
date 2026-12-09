@@ -2683,14 +2683,31 @@ fn with_forms_without_a_record_are_reported() {
 
 #[test]
 fn a_with_element_that_is_not_planned_keeps_the_plan_valid() {
-    // An element that fails to convert is an error node; it stays one, typed dynamic, when the
+    // An element that is not planned (not a query, or a query not converted yet) is an error
+    // node, and the rest of the plan is kept; it stays an error node, typed dynamic, when the
     // elements are retyped for the statement (`plan` checks the plan's invariants).
     for sql in [
+        "WITH q AS (<<1,2>>) SELECT a FROM t",
         "WITH q AS (<<1,2>>) SELECT x FROM q AS x",
+        "WITH q AS (PIVOT x.a AT x.b FROM t AS x) SELECT a FROM t",
+        "WITH q AS (PIVOT x.a AT x.b FROM t AS x) SELECT y FROM q AS y",
         "WITH q AS (SELECT x.a FROM t AS x GROUP BY x.a GROUP AS g) SELECT a FROM t",
     ] {
-        let (_, problems) = plan(sql);
-        assert!(problems.contains(&ProblemCode::NotImplemented), "{sql}");
+        let (p, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+        assert!(
+            !matches!(root(&p).op(), RexOp::Error { .. }),
+            "{sql}: {}",
+            p.dump()
+        );
+        let RelOp::With { elements, .. } = with_rel(&p).op() else {
+            unreachable!()
+        };
+        assert!(
+            matches!(elements[0].representation().op(), RexOp::Error { .. }),
+            "{sql}: {}",
+            p.dump()
+        );
     }
 }
 
@@ -2760,14 +2777,20 @@ fn duplicate_with_element_names_are_not_planned() {
 fn duplicate_with_element_names_read_as_a_clash() {
     // Two delimited names differing only in case are rejected too, on purpose, until a record
     // pins the rule: a regular reference cannot tell them apart.
-    for (sql, name) in [
+    // The message names both elements as written, quoted (an embedded quote doubled).
+    for (sql, names) in [
         (
             "WITH q AS (SELECT a FROM t), Q AS (SELECT b FROM t) SELECT a FROM t",
-            "Q",
+            r#""q" and "Q""#,
         ),
         (
             "WITH \"a\" AS (SELECT a FROM t), \"A\" AS (SELECT b FROM t) SELECT a FROM t",
-            "A",
+            r#""a" and "A""#,
+        ),
+        (
+            "WITH \"x\"\"y\" AS (SELECT a FROM t), r AS (SELECT a FROM t), \
+             \"X\"\"Y\" AS (SELECT b FROM t) SELECT a FROM t",
+            r#""x""y" and "X""Y""#,
         ),
     ] {
         let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
@@ -2784,7 +2807,7 @@ fn duplicate_with_element_names_read_as_a_clash() {
             got,
             [(
                 ProblemCode::NotImplemented,
-                format!("duplicate WITH element names are not supported yet: {name}")
+                format!("duplicate WITH element names are not supported yet: {names}")
             )],
             "{sql}"
         );
@@ -2913,6 +2936,12 @@ fn a_name_bound_twice_still_resolves_by_its_qualifier() {
     // `x.a` is then the key `a` qualified by `x`, as before WITH was planned.
     planned(
         "SELECT COUNT(*) AS n FROM t AS x GROUP BY x.a, x.b AS x, x.b AS X HAVING x.a > 1",
+        &[],
+    );
+    // Nor among the WITH elements: an element of that name does not take it.
+    planned(
+        "WITH x AS (SELECT a FROM t) \
+         SELECT COUNT(*) AS n FROM t AS x GROUP BY x.a, x.b AS x, x.b AS X HAVING x.a > 1",
         &[],
     );
 }

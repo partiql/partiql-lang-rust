@@ -107,7 +107,8 @@ impl Typer<'_> {
 
     /// A reference to the `index`-th visible WITH element: a copy of its typed query, charged to
     /// the plan size. The copy adds the depth of the place it is inlined; only the check of the
-    /// whole plan bounds that, so a reference that nests too deeply loses the statement.
+    /// whole plan bounds that, so a reference that nests too deeply loses the statement
+    /// ([#801](https://github.com/partiql/partiql-lang-rust/issues/801)).
     pub(super) fn with_reference(&mut self, index: u32) -> Typed {
         let Some((size, recurring)) = self
             .withs
