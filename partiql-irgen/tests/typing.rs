@@ -2642,6 +2642,31 @@ fn a_with_element_that_is_not_planned_keeps_the_plan_valid() {
 }
 
 #[test]
+fn a_with_element_nested_too_deeply_keeps_the_plan_valid() {
+    // An element replaced for nesting too deeply, in a plan that is not too deep, stays an
+    // error node typed dynamic.
+    let nest = |over: &str| {
+        let mut q = format!("SELECT a FROM {over}");
+        for _ in 0..12 {
+            q = format!("SELECT x.a FROM ({q}) AS x");
+        }
+        q
+    };
+    let sql = format!(
+        "WITH a0 AS ({}), a1 AS ({}) SELECT a FROM t",
+        nest("t"),
+        nest("a0")
+    );
+    let (p, problems) = plan(&sql);
+    assert_eq!(problems, [ProblemCode::NestingTooDeep], "{sql}");
+    assert!(
+        !matches!(root(&p).op(), RexOp::Error { .. }),
+        "{}",
+        p.dump()
+    );
+}
+
+#[test]
 fn with_elements_are_bounded() {
     // Each element references the previous one twice: the inlined copies double in size, and
     // the plan size limit stops them.
