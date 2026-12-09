@@ -135,12 +135,40 @@ impl<'input> Iterator for PartiqlLexer<'input, '_> {
     }
 }
 
-/// Returns `slice` without its first `open` bytes and its last byte, i.e. the text
-/// between the quotes of a quoted identifier (`open` also covers a leading `@`).
-/// Unlike `trim_matches('"')`, this keeps a trailing escaped quote (`"a"""`).
-#[inline]
-fn strip_outer(slice: &str, open: usize) -> &str {
-    &slice[open..slice.len() - 1]
+/// Scans the rest of a quoted token, of which the lexer has matched the opening `open` bytes
+/// (the opening `quote`, after an `@` for a quoted @identifier), and returns the raw text between
+/// the quotes. Inside, a doubled `quote` is an escaped quote and every other character stands for
+/// itself; the first `quote` not followed by another closes the token. So the token is
+/// `'([^']|'')*'` (or its `"` form), matched greedily as a logos regex would; an unterminated
+/// one is an error spanning to the end of the input.
+///
+/// A loop, not a regex: logos compiles a regex loop such as `([^']|'')*` into functions that
+/// call each other once per byte, and without tail calls (a debug build) the stack then grows
+/// with the token's length (a string literal of some 40,000 characters overflowed a 2 MiB
+/// thread stack).
+fn quoted_rest<'input>(
+    lex: &mut logos::Lexer<'input, Token<'input>>,
+    quote: u8,
+    open: usize,
+) -> Option<&'input str> {
+    let rest = lex.remainder().as_bytes();
+    let mut i = 0;
+    loop {
+        // `quote` is ASCII, so it never matches a byte inside a multi-byte character, and every
+        // bump below ends on a character boundary.
+        let Some(at) = rest[i..].iter().position(|&b| b == quote) else {
+            lex.bump(rest.len());
+            return None;
+        };
+        let at = i + at;
+        if rest.get(at + 1) == Some(&quote) {
+            i = at + 2;
+        } else {
+            lex.bump(at + 1);
+            let slice = lex.slice();
+            return Some(&slice[open..slice.len() - 1]);
+        }
+    }
 }
 
 /// Tokens that the lexer can generate.
@@ -284,8 +312,8 @@ pub enum Token<'input> {
     // As in SQL, a `""` inside the quotes is an escaped `"` and every other character, a
     // backslash included, stands for itself. The
     // token keeps the raw text between the outer quotes; the parser unescapes it.
-    #[regex(r#""([^"]|"")*""#,
-            |lex| strip_outer(lex.slice(), 1))]
+    // (`"([^"]|"")*"`, scanned by `quoted_rest`.)
+    #[token("\"", |lex| quoted_rest(lex, b'"', 1))]
     QuotedIdent(&'input str),
 
     // unquoted @identifiers
@@ -293,8 +321,8 @@ pub enum Token<'input> {
     UnquotedAtIdentifier(&'input str),
 
     // quoted @identifiers (quoted with double quotes)
-    #[regex(r#"@"([^"]|"")*""#,
-            |lex| strip_outer(lex.slice(), 2))]
+    // (`@"([^"]|"")*"`, scanned by `quoted_rest`.)
+    #[token("@\"", |lex| quoted_rest(lex, b'"', 2))]
     QuotedAtIdentifier(&'input str),
 
     #[regex("[0-9]+", |lex| lex.slice())]
@@ -311,8 +339,8 @@ pub enum Token<'input> {
 
     // strings are single-quoted in SQL/PartiQL; `''` is an escaped `'` and every other
     // character, a backslash included, stands for itself (as in SQL)
-    #[regex(r#"'([^']|'')*'"#,
-        |lex| { let s = lex.slice(); &s[1..s.len() - 1] })]
+    // (`'([^']|'')*'`, scanned by `quoted_rest`.)
+    #[token("'", |lex| quoted_rest(lex, b'\'', 1))]
     String(&'input str),
 
     // An embed open/close tag is a (greedily-captured) odd-number of backticks
