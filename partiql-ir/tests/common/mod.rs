@@ -302,3 +302,24 @@ pub fn every_node() -> Plan {
         Rex::var(dynamic(), 0, 0),
     ))
 }
+
+/// `SELECT VALUE t FROM ((T OUTER INTERSECT T) OUTER UNION ALL (T OUTER EXCEPT ALL T)) AS t`,
+/// or the same without `OUTER` when `outer` is false.
+pub fn outer_set_ops(outer: bool) -> Plan {
+    let t = t_row();
+    let t_rel = || rel_type(&[("t", t.clone())]);
+    let scan = || {
+        Rel::scan(
+            t_rel(),
+            Rex::table(bag(t.clone()), QualifiedName::new("default", ["s"], "T")),
+        )
+    };
+    let set_ops = Rel::union_outer(
+        t_rel(),
+        Rel::intersect_outer(t_rel(), scan(), scan(), false, outer),
+        Rel::except_outer(t_rel(), scan(), scan(), true, outer),
+        true,
+        outer,
+    );
+    Plan::query(Rex::select(bag(t.clone()), set_ops, Rex::var(t, 0, 0)))
+}

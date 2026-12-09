@@ -81,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `validate` does not yet check variable scopes.
   - The dump is order-preserving, not canonical.
   - Plans are not `Send`/`Sync`.
+- partiql-ir: `RelOp::Union`, `Intersect` and `Except` carry an `outer` flag (`OUTER UNION` and so on), built with `Rel::union_outer`, `intersect_outer` and `except_outer`; `Rel::union`, `intersect` and `except` build the non-`OUTER` form. The tree view shows `outer: true` only when it is set.
 
 ### Fixed
 - partiql-types: `Display` for `Static::StringFixed` and `Static::StringVarying` no longer panics (`todo!()`); they print `Char(n)` and `Varchar(n)`.

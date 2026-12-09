@@ -195,6 +195,17 @@ fn join_type(j: JoinType) -> &'static str {
     }
 }
 
+/// A set operation's flags: `all`, then `outer` only when set, so that a plan without `OUTER`
+/// has the tree it had before the flag existed.
+fn set_op(n: TreeNode<'_>, all: bool, outer: bool) -> TreeNode<'_> {
+    let n = n.text("all", all);
+    if outer {
+        n.text("outer", true)
+    } else {
+        n
+    }
+}
+
 /// The tree view of one expression.
 pub fn rex_tree(rex: &Rex) -> TreeNode<'_> {
     let ty = Some(NodeType::Rex(rex.ty()));
@@ -361,8 +372,12 @@ pub fn rel_tree(rel: &Rel) -> TreeNode<'_> {
             .rel("left", left)
             .rel("right", right),
         RelOp::Distinct { input } => n("RelDistinct").rel("input", input),
-        RelOp::Except { left, right, all } => n("RelExcept")
-            .text("all", all)
+        RelOp::Except {
+            left,
+            right,
+            all,
+            outer,
+        } => set_op(n("RelExcept"), *all, *outer)
             .rel("left", left)
             .rel("right", right),
         RelOp::Exclude { input, exclusions } => {
@@ -379,8 +394,12 @@ pub fn rel_tree(rel: &Rel) -> TreeNode<'_> {
         RelOp::Filter { input, predicate } => n("RelFilter")
             .rel("input", input)
             .rex("predicate", predicate),
-        RelOp::Intersect { left, right, all } => n("RelIntersect")
-            .text("all", all)
+        RelOp::Intersect {
+            left,
+            right,
+            all,
+            outer,
+        } => set_op(n("RelIntersect"), *all, *outer)
             .rel("left", left)
             .rel("right", right),
         RelOp::Iterate { rex } => n("RelIterate").rex("rex", rex),
@@ -405,8 +424,12 @@ pub fn rel_tree(rel: &Rel) -> TreeNode<'_> {
                 .rel("input", input)
                 .list("collations", collations, collation_tree)
         }
-        RelOp::Union { left, right, all } => n("RelUnion")
-            .text("all", all)
+        RelOp::Union {
+            left,
+            right,
+            all,
+            outer,
+        } => set_op(n("RelUnion"), *all, *outer)
             .rel("left", left)
             .rel("right", right),
         RelOp::Unpivot { rex } => n("RelUnpivot").rex("rex", rex),

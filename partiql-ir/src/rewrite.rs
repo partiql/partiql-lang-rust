@@ -286,10 +286,16 @@ pub fn walk_rel<R: Rewriter + ?Sized>(r: &mut R, rel: Rel) -> Rel {
         RelOp::Distinct { input } => RelOp::Distinct {
             input: boxed_rel(r, input),
         },
-        RelOp::Except { left, right, all } => RelOp::Except {
+        RelOp::Except {
+            left,
+            right,
+            all,
+            outer,
+        } => RelOp::Except {
             left: boxed_rel(r, left),
             right: boxed_rel(r, right),
             all,
+            outer,
         },
         RelOp::Exclude { input, exclusions } => RelOp::Exclude {
             input: boxed_rel(r, input),
@@ -302,10 +308,16 @@ pub fn walk_rel<R: Rewriter + ?Sized>(r: &mut R, rel: Rel) -> Rel {
             input: boxed_rel(r, input),
             predicate: r.rewrite_rex(predicate),
         },
-        RelOp::Intersect { left, right, all } => RelOp::Intersect {
+        RelOp::Intersect {
+            left,
+            right,
+            all,
+            outer,
+        } => RelOp::Intersect {
             left: boxed_rel(r, left),
             right: boxed_rel(r, right),
             all,
+            outer,
         },
         RelOp::Iterate { rex } => RelOp::Iterate {
             rex: r.rewrite_rex(rex),
@@ -343,10 +355,16 @@ pub fn walk_rel<R: Rewriter + ?Sized>(r: &mut R, rel: Rel) -> Rel {
             input: boxed_rel(r, input),
             collations: collations(r, c),
         },
-        RelOp::Union { left, right, all } => RelOp::Union {
+        RelOp::Union {
+            left,
+            right,
+            all,
+            outer,
+        } => RelOp::Union {
             left: boxed_rel(r, left),
             right: boxed_rel(r, right),
             all,
+            outer,
         },
         RelOp::Unpivot { rex } => RelOp::Unpivot {
             rex: r.rewrite_rex(rex),

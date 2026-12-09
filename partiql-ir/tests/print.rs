@@ -191,3 +191,41 @@ fn dump_is_order_preserving() {
     assert_eq!(p, q);
     assert_ne!(p.dump(), q.dump());
 }
+
+/// An `OUTER` set operation prints `outer: true` after `all`.
+#[test]
+fn dump_outer_set_operations() {
+    let t = |_: &PartiqlShape| "T".to_string();
+    insta::assert_snapshot!(outer_set_ops(true).dump_with(&t), @r#"
+    Plan {version: V1}
+      action: Query
+        rex: RexSelect :: T
+          input: RelUnion :: Rel[t: T] {all: true, outer: true}
+            left: RelIntersect :: Rel[t: T] {all: false, outer: true}
+              left: RelScan :: Rel[t: T]
+                rex: RexTable :: T {table: "default"."s"."T"}
+              right: RelScan :: Rel[t: T]
+                rex: RexTable :: T {table: "default"."s"."T"}
+            right: RelExcept :: Rel[t: T] {all: true, outer: true}
+              left: RelScan :: Rel[t: T]
+                rex: RexTable :: T {table: "default"."s"."T"}
+              right: RelScan :: Rel[t: T]
+                rex: RexTable :: T {table: "default"."s"."T"}
+          constructor: RexVar :: T {scope: 0, offset: 0}
+    "#);
+}
+
+/// Without `OUTER` the attribute is left out, so plans built before the flag existed print and
+/// tree as they did.
+#[test]
+fn a_set_operation_without_outer_has_no_outer_attribute() {
+    let plan = outer_set_ops(false);
+    assert!(!plan.dump().contains("outer"), "{}", plan.dump());
+    let outer = outer_set_ops(true);
+    assert_eq!(outer.dump().matches("outer: true").count(), 3);
+    assert_eq!(
+        plan.dump(),
+        outer.dump().replace(", outer: true", ""),
+        "only the attribute differs"
+    );
+}

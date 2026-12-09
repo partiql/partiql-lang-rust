@@ -191,3 +191,65 @@ fn passes_renumbering_variables_move_exclusion_variables() {
         "{dump}"
     );
 }
+
+/// The default rewriter keeps each set operation's `OUTER` flag; equality sees the flag.
+#[test]
+fn identity_round_trip_outer_set_operations() {
+    assert_identity(outer_set_ops(true));
+    assert_identity(outer_set_ops(false));
+    assert_ne!(outer_set_ops(true), outer_set_ops(false));
+}
+
+/// A pass that rewrites the sides of an `OUTER` set operation keeps its flags.
+#[test]
+fn rewriting_the_sides_keeps_outer() {
+    struct Renamed;
+    impl Rewriter for Renamed {
+        fn rewrite_rex(&mut self, rex: Rex) -> Rex {
+            match rex.op() {
+                RexOp::Table { .. } => Rex::table(
+                    rex.ty().clone(),
+                    partiql_ir::QualifiedName::new("default", ["s"], "U"),
+                ),
+                _ => rewrite_rex(self, rex),
+            }
+        }
+    }
+    let out = Renamed.rewrite_plan(outer_set_ops(true));
+    let dump = out.dump();
+    assert_eq!(dump.matches("outer: true").count(), 3, "{dump}");
+    assert_eq!(dump.matches("\"U\"").count(), 4, "{dump}");
+    assert_eq!(
+        out.dump(),
+        outer_set_ops(true).dump().replace("\"T\"", "\"U\"")
+    );
+}
+
+/// The constructors without the flag build the non-`OUTER` form.
+#[test]
+fn constructors_without_the_flag_are_not_outer() {
+    use partiql_ir::Rel;
+    let t = t_row();
+    let t_rel = || rel_type(&[("t", t.clone())]);
+    let scan = || {
+        Rel::scan(
+            t_rel(),
+            Rex::table(
+                bag(t.clone()),
+                partiql_ir::QualifiedName::new("default", ["s"], "T"),
+            ),
+        )
+    };
+    assert_eq!(
+        Rel::union(t_rel(), scan(), scan(), true),
+        Rel::union_outer(t_rel(), scan(), scan(), true, false)
+    );
+    assert_eq!(
+        Rel::intersect(t_rel(), scan(), scan(), false),
+        Rel::intersect_outer(t_rel(), scan(), scan(), false, false)
+    );
+    assert_eq!(
+        Rel::except(t_rel(), scan(), scan(), true),
+        Rel::except_outer(t_rel(), scan(), scan(), true, false)
+    );
+}

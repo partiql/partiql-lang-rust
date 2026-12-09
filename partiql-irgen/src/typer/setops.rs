@@ -126,28 +126,43 @@ impl Typer<'_> {
                 IrRel::distinct(ty, self.coerce_side(*input, columns)?)
             }
             IrRelOp::Union {
-                left, right, all, ..
-            } => IrRel::union(
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => IrRel::union_outer(
                 ty,
                 self.coerce_side(*left, columns)?,
                 self.coerce_side(*right, columns)?,
                 all,
+                outer,
             ),
             IrRelOp::Intersect {
-                left, right, all, ..
-            } => IrRel::intersect(
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => IrRel::intersect_outer(
                 ty,
                 self.coerce_side(*left, columns)?,
                 self.coerce_side(*right, columns)?,
                 all,
+                outer,
             ),
             IrRelOp::Except {
-                left, right, all, ..
-            } => IrRel::except(
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => IrRel::except_outer(
                 ty,
                 self.coerce_side(*left, columns)?,
                 self.coerce_side(*right, columns)?,
                 all,
+                outer,
             ),
             _ => return None,
         })
