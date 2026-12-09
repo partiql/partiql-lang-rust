@@ -173,7 +173,7 @@ impl Typer<'_> {
                     return None;
                 }
                 // The cast carries its target twice (its type and its target).
-                if !self.charge(cast_units(shapes::size(target))) {
+                if !self.charge(shapes::cast_units(shapes::size(target))) {
                     return None;
                 }
                 return Some(IrRex::cast(target.clone(), rex, target.clone()));
@@ -219,12 +219,6 @@ impl Typer<'_> {
 /// The cost of a retyped schema whose columns' types have the sizes `sizes`.
 fn schema_units(sizes: impl Iterator<Item = usize>) -> usize {
     sizes.fold(0, usize::saturating_add)
-}
-
-/// The cost of a cast to a type of size `size`: the node, and its target held twice (its type
-/// and its target).
-fn cast_units(size: usize) -> usize {
-    size.saturating_mul(2).saturating_add(1)
 }
 
 /// The supertype of each pair of the two sides' columns, or why there is none: the sides differ
@@ -343,7 +337,7 @@ fn has_dynamic(shape: &PartiqlShape) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{cast_units, schema_units, shapes, Typer};
+    use super::{schema_units, shapes, Typer};
     use crate::problems::{Problem, ProblemCode};
     use partiql_ir::{Rex as IrRex, RexOp, StructEntry};
     use partiql_types::{PartiqlShape, Static, StructField};
@@ -371,10 +365,14 @@ mod tests {
         let RexOp::Struct { fields, .. } = rex.op() else {
             panic!("not a struct");
         };
-        assert!(matches!(
-            fields[0].key().op(),
-            RexOp::Lit { value: Value::String(s), .. } if s.as_str() == "y"
-        ));
+        let key = match fields[0].key().op() {
+            RexOp::Lit {
+                value: Value::String(s),
+                ..
+            } => Some(s.as_str()),
+            _ => None,
+        };
+        assert_eq!(key, Some("y"), "{:?}", fields[0].key());
         assert!(problems.is_empty());
         // With room for the rebuilt row only, the renamed key's charge fails.
         let mut problems: Vec<Problem> = Vec::new();
@@ -384,14 +382,14 @@ mod tests {
         assert!(typer.exhausted());
         // Exactly the row, then the key `y`.
         assert_eq!(typer.size, crate::MAX_PLAN_SIZE + shapes::text_units(1) + 1);
-        let codes: Vec<ProblemCode> = problems.iter().map(Problem::code).collect();
-        assert_eq!(codes, [ProblemCode::LimitExceeded]);
+        assert_eq!(
+            crate::typer::tests::codes(&problems),
+            [ProblemCode::LimitExceeded]
+        );
     }
 
     #[test]
     fn set_operation_costs_saturate() {
-        assert_eq!(cast_units(usize::MAX / 2 + 1), usize::MAX);
-        assert_eq!(cast_units(3), 7);
         assert_eq!(schema_units([usize::MAX, 1].into_iter()), usize::MAX);
         assert_eq!(schema_units([2, 3].into_iter()), 5);
     }

@@ -83,7 +83,7 @@ impl Typer<'_> {
                         Some(target) => {
                             // A coercion is a node of its own; a cast value is not "always
                             // missing" any more, as in the reference typing results.
-                            self.charge(1 + 2 * shapes::size(&target));
+                            self.charge(shapes::cast_units(shapes::size(&target)));
                             out.push(IrRex::cast(target.clone(), arg.rex, target));
                         }
                     }
@@ -97,8 +97,11 @@ impl Typer<'_> {
                 Typed::of(IrRex::call(returns, *r, out))
             }
             Resolution::Dynamic { name, candidates } => {
-                let size: usize = candidates.iter().map(routine_size).sum();
-                if !self.charge(size + shapes::text_units(name.len())) {
+                let size = candidates
+                    .iter()
+                    .map(routine_size)
+                    .fold(shapes::text_units(name.len()), usize::saturating_add);
+                if !self.charge(size) {
                     return self.exhausted_node();
                 }
                 let args = args.into_iter().map(|a| a.rex).collect();
@@ -222,21 +225,21 @@ impl Typer<'_> {
     /// `CASE WHEN x IS STRUCT THEN x ELSE {'_n': x} END`.
     pub(super) fn star_case(&mut self, operand: Typed, index: usize) -> Typed {
         // The operand is read three times: two copies, charged before they are made.
-        if !self.charge(2 * super::plan_size(&operand.rex)) {
+        if !self.charge(super::plan_size(&operand.rex).saturating_mul(2)) {
             return self.exhausted_node();
         }
         let condition = self.call(&Callee::Builtin("is_struct"), vec![operand.clone()]);
-        self.charge(1 + shapes::size(&condition.ty));
+        self.charge(shapes::size(&condition.ty).saturating_add(1));
         let name = format!("_{index}");
         let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from(name.as_str()));
         let row = shapes::builder().new_row([StructField::new(&name, operand.ty.clone())]);
-        self.charge(2 + shapes::size(&row));
+        self.charge(shapes::size(&row).saturating_add(2));
         let default = Typed::of(IrRex::struct_(
             row,
             vec![partiql_ir::StructEntry::new(key, operand.rex.clone())],
         ));
         let result = self.case(vec![(condition, operand)], default);
-        self.charge(1 + shapes::size(&result.ty));
+        self.charge(shapes::size(&result.ty).saturating_add(1));
         result
     }
 
