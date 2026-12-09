@@ -1,9 +1,6 @@
 # Fixture inputs the typed planner does not pass yet, with the reason (see src/ledger.rs).
 basics/expr-30: the parser does not keep the parentheses of IN (x), which make x a list
-tpc_ds/query02: not implemented yet: WITH
-tpc_ds/query04: not implemented yet: WITH
-tpc_ds/query05: not implemented yet: WITH
-tpc_ds/query11: not implemented yet: WITH
+tpc_ds/query05: typed literals are not planned yet
 tpc_ds/query12: the reference does not parse the text
 tpc_ds/query14: the reference does not parse the text
 tpc_ds/query16: the reference does not parse the text
@@ -12,11 +9,8 @@ tpc_ds/query20: the reference does not parse the text
 tpc_ds/query21: typed literals are not planned yet
 tpc_ds/query23: the reference does not parse the text
 tpc_ds/query24: the reference does not parse the text
-tpc_ds/query30: not implemented yet: WITH
-tpc_ds/query31: not implemented yet: WITH
 tpc_ds/query32: the reference does not parse the text
-tpc_ds/query33: not implemented yet: WITH
-tpc_ds/query36: not implemented yet: window functions
+tpc_ds/query36: the reference does not parse the text
 tpc_ds/query37: typed literals are not planned yet
 tpc_ds/query39: the reference does not parse the text
 tpc_ds/query40: typed literals are not planned yet
@@ -26,35 +20,23 @@ tpc_ds/query49: the reference does not parse the text
 tpc_ds/query50: the reference does not parse the text
 tpc_ds/query51: the reference does not parse the text
 tpc_ds/query53: the reference does not parse the text
-tpc_ds/query54: not implemented yet: WITH
-tpc_ds/query56: not implemented yet: WITH
 tpc_ds/query57: the reference does not parse the text
-tpc_ds/query58: not implemented yet: WITH
-tpc_ds/query59: not implemented yet: WITH
-tpc_ds/query60: not implemented yet: WITH
+tpc_ds/query59: a value read from a row field is not tracked as always MISSING (ALWAYS_MISSING)
 tpc_ds/query62: the reference does not parse the text
 tpc_ds/query63: the reference does not parse the text
-tpc_ds/query64: not implemented yet: WITH
 tpc_ds/query67: the reference does not parse the text
-tpc_ds/query70: not implemented yet: window functions
+tpc_ds/query70: the reference does not parse the text
 tpc_ds/query72: typed literals are not planned yet
-tpc_ds/query74: not implemented yet: WITH
-tpc_ds/query75: not implemented yet: WITH
-tpc_ds/query77: not implemented yet: WITH
-tpc_ds/query78: not implemented yet: WITH
-tpc_ds/query80: not implemented yet: WITH
-tpc_ds/query81: not implemented yet: WITH
+tpc_ds/query77: typed literals are not planned yet
+tpc_ds/query80: typed literals are not planned yet
 tpc_ds/query82: typed literals are not planned yet
-tpc_ds/query83: not implemented yet: WITH
-tpc_ds/query86: not implemented yet: window functions
+tpc_ds/query86: the reference does not parse the text
 tpc_ds/query89: the reference does not parse the text
 tpc_ds/query92: the reference does not parse the text
 tpc_ds/query94: the reference does not parse the text
 tpc_ds/query95: the reference does not parse the text
-tpc_ds/query97: not implemented yet: WITH
 tpc_ds/query98: the reference does not parse the text
 tpc_ds/query99: the reference does not parse the text
-tpc_ds/tpc-ds-01: not implemented yet: WITH
 tpc_h/tpc-h-01: typed literals are not planned yet
 tpc_h/tpc-h-02: the reference does not parse the text
 tpc_h/tpc-h-03: typed literals are not planned yet

@@ -89,10 +89,7 @@ impl Typer<'_> {
                     }
                 }
                 if always_missing && missing_call {
-                    self.report(
-                        ProblemCode::AlwaysMissing,
-                        format!("an argument of {} is always MISSING", shown()),
-                    );
+                    self.report_always_missing(&shown());
                 }
                 Typed::of(IrRex::call(returns, *r, out))
             }

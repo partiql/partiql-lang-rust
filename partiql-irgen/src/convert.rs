@@ -171,17 +171,79 @@ impl<'p> Converter<'p> {
 
     pub(crate) fn statement(&mut self, stmt: &ast::Statement) -> Rex {
         match stmt {
-            ast::Statement::Query(q) => {
-                if q.with.is_some() {
-                    return self.not_implemented("WITH");
-                }
-                self.query(&q.query.node, Position::Top)
-            }
+            ast::Statement::Query(q) => match &q.with {
+                // The WITH is a level of the plan above the query.
+                Some(with) => self.nested(1, |c| c.with(&with.node, &q.query.node)),
+                None => self.query(&q.query.node, Position::Top),
+            },
             ast::Statement::Ddl(_) | ast::Statement::Dml(_) => {
                 self.not_implemented("DDL and DML statements")
             }
             #[allow(unreachable_patterns)]
             _ => self.not_implemented("this statement"),
+        }
+    }
+
+    /// `WITH name AS (query), .. body`: a `SELECT VALUE` over a `With` of the body's relation and
+    /// the elements' queries, as the reference typing results plan it (the typer inlines each
+    /// reference to an element). `WITH RECURSIVE`, a column list, duplicate element names and a
+    /// body that is not a `SELECT` are not converted yet (the statement is an error node). An
+    /// element that is not a `SELECT` (not a query, a `PIVOT`, or a query not converted yet) is
+    /// an error node, and the rest of the plan is kept.
+    fn with(&mut self, with: &ast::WithClause, body: &ast::Query) -> Rex {
+        if with.recursive {
+            return self.not_implemented("WITH RECURSIVE");
+        }
+        if with.withs.iter().any(|w| w.node.columns.is_some()) {
+            return self.not_implemented("a WITH column list");
+        }
+        // Element names that a regular reference cannot tell apart: no record pins what the
+        // reference typing results do with them. Each name is charged once, by its length.
+        let mut seen = std::collections::HashMap::with_capacity(with.withs.len());
+        for w in &with.withs {
+            let name = &w.node.query_name.value;
+            if !self.charge(crate::typer::shapes::text_units(name.len()).saturating_add(1)) {
+                return Rex::Error;
+            }
+            if let Some(earlier) = seen.insert(ignore_case_key(name), name) {
+                // The same code as the forms not converted yet (no record pins one of its own),
+                // with a message that names the clash.
+                self.report(Problem::new(
+                    ProblemCode::NotImplemented,
+                    format!(
+                        "duplicate WITH element names are not supported yet: {} and {}",
+                        quoted(earlier),
+                        quoted(name)
+                    ),
+                ));
+                return Rex::Error;
+            }
+        }
+        let mut elements = Vec::with_capacity(with.withs.len());
+        for w in &with.withs {
+            let rex = match &w.node.subquery.node {
+                ast::Expr::Query(q) => self.nested(1, |c| c.query(&q.node, Position::From)),
+                _ => self.not_implemented("a WITH element that is not a query"),
+            };
+            // Only a SELECT is an element. Any other element is an error node, as one that
+            // failed to convert is (its problem reported), and the rest of the plan is kept.
+            let rex = match rex {
+                Rex::Select(_) | Rex::Error => rex,
+                _ => self.not_implemented("a WITH element that is not a SELECT"),
+            };
+            elements.push((w.node.query_name.value.clone(), rex));
+        }
+        match self.query(body, Position::Top) {
+            Rex::Select(rel) => {
+                let bindings = rel.bindings.clone();
+                Rex::Select(Box::new(Rel {
+                    op: RelOp::With(rel, elements),
+                    bindings,
+                    qualifier: None,
+                }))
+            }
+            Rex::Error => Rex::Error,
+            _ => self.not_implemented("WITH over a query that is not a SELECT"),
         }
     }
 
@@ -1021,6 +1083,8 @@ impl<'p> Converter<'p> {
             ast::Expr::Overlaps(o) => self.overlaps(&o.node),
             ast::Expr::Case(c) => self.case(&c.node),
             ast::Expr::GraphMatch(_) => self.not_implemented("graph matching"),
+            ast::Expr::WindowCall(_) => self.not_implemented("window functions"),
+            ast::Expr::Map(_) => self.not_implemented("MAP constructors"),
             #[allow(unreachable_patterns)]
             _ => self.not_implemented("this expression"),
         }
@@ -1295,6 +1359,40 @@ enum Position {
     Scalar,
 }
 
+/// `name` as written in a query, delimited (an embedded `"` doubled), for a problem message: cut
+/// to 200 characters before the quotes are doubled, with `...` after the closing quote when cut.
+pub(crate) fn quoted(name: &str) -> String {
+    const MAX: usize = 200;
+    let cut = match name.char_indices().nth(MAX) {
+        None => name,
+        Some((at, _)) => &name[..at],
+    };
+    let more = if cut.len() < name.len() { "..." } else { "" };
+    format!("\"{}\"{more}", cut.replace('"', "\"\""))
+}
+
+/// A key equal for two names exactly when [`IdentPart::matches`] matches them as a regular name
+/// ([`partiql_catalog::typed::equals_ignore_case`]): each character's simple lowercase mapping of
+/// its simple uppercase mapping.
+fn ignore_case_key(name: &str) -> String {
+    fn single(mut m: impl Iterator<Item = char>, c: char) -> char {
+        match (m.next(), m.next()) {
+            (Some(x), None) => x,
+            _ => c,
+        }
+    }
+    name.chars()
+        .map(|c| {
+            let up = single(c.to_uppercase(), c);
+            if up == '\u{130}' {
+                'i'
+            } else {
+                single(up.to_lowercase(), up)
+            }
+        })
+        .collect()
+}
+
 fn part(s: &ast::SymbolPrimitive) -> IdentPart {
     match s.case {
         ast::CaseSensitivity::CaseInsensitive => IdentPart::regular(s.value.clone()),
@@ -1382,4 +1480,45 @@ fn decimal(d: Decimal) -> Rex {
         scale: d.scale() as usize,
     };
     Rex::Lit(Value::from(d), ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ignore_case_key;
+    use partiql_catalog::typed::equals_ignore_case;
+
+    #[test]
+    fn the_ignore_case_key_agrees_with_equals_ignore_case() {
+        // ASCII, simple and multi-character case mappings, and the characters that map to
+        // ASCII (the Kelvin sign, the long s, capital and dotless I).
+        let chars = [
+            'a', 'A', 'k', 'K', 's', 'S', 'i', 'I', 'z', '0', '_', '\u{212A}', '\u{17F}',
+            '\u{130}', '\u{131}', '\u{DF}', '\u{1E9E}', '\u{C4}', '\u{E4}', '\u{3A3}', '\u{3C3}',
+            '\u{3C2}', '\u{1F80}', '\u{1F88}', '\u{149}', '\u{1C5}', '\u{1C4}', '\u{1C6}',
+            '\u{3F4}', '\u{3B8}', '\u{3D1}',
+        ];
+        for a in chars {
+            for b in chars {
+                let (a, b) = (a.to_string(), b.to_string());
+                assert_eq!(
+                    ignore_case_key(&a) == ignore_case_key(&b),
+                    equals_ignore_case(&a, &b),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        // Every character that has a case mapping against its mappings (for any other, both
+        // sides compare the character itself).
+        let cased = |c: &char| !c.to_uppercase().eq([*c]) || !c.to_lowercase().eq([*c]);
+        for c in (0..=0x10_FFFFu32).filter_map(char::from_u32).filter(cased) {
+            for d in c.to_uppercase().chain(c.to_lowercase()) {
+                let (a, b) = (c.to_string(), d.to_string());
+                assert_eq!(
+                    ignore_case_key(&a) == ignore_case_key(&b),
+                    equals_ignore_case(&a, &b),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
 }
