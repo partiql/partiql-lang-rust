@@ -7,12 +7,13 @@
 //! of a different degree, a column without a supertype, or a supertype with `DYNAMIC` in it make
 //! the operation fail.
 //!
-//! A row is never cast whole: a field whose value is itself a row of other names or types
+//! A row value is never cast whole (only an absent one, below): a field whose value is itself a row of other names or types
 //! (`{'x': a}` against `{'y': a}`) is rebuilt field by field in the same way, when it is a
 //! struct constructor. A side whose projection, or a nested row in it, needs retyping and is
 //! no constructor (a variable or path of a row type), or that holds a row in a collection or
 //! map whose type differs, reports [`ProblemCode::NotImplemented`].
-//! An absent value (`NULL`, `MISSING`) is cast to its target, a row too: it holds no names.
+//! An absent value (`NULL`, `MISSING`) is cast to its target, a row too: it holds no names,
+//! so the cast renames nothing.
 //!
 //! A side's EXCLUDE variables keep the types of their bindings: the side is no `SELECT` of its
 //! own (see [`super::exclude`]).
@@ -152,9 +153,11 @@ impl Typer<'_> {
         })
     }
 
-    /// A projected value retyped to `target`. To a row: a struct constructor rebuilt field by
-    /// field, each field given the target's name and its value retyped the same way (`None` for
-    /// a value that is no constructor); to another type: the value cast to it.
+    /// A projected value retyped to `target`. An absent value (`NULL`, `MISSING`): cast to it,
+    /// a row too. Another value, to a row: a struct constructor rebuilt field by field, each
+    /// field given the target's name and its value retyped the same way (`None` for a value that
+    /// is no constructor); to a type that holds a row in a collection or map: `None`; to any
+    /// other type: the value cast to it.
     fn coerce_value(&mut self, rex: IrRex, target: &PartiqlShape) -> Option<IrRex> {
         if rex.ty() == target {
             return Some(rex);
