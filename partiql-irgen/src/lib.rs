@@ -187,14 +187,16 @@ impl Planner {
         let mut converter = convert::Converter::new(&mut problems);
         let root = converter.statement(statement);
         let work = converter.work();
+        // A nesting reported while converting already says the query is too deep; one the typer
+        // reports (a WITH element or reference replaced alone) says the rest is kept.
+        let converted_too_deep = problems
+            .iter()
+            .any(|p| p.code() == ProblemCode::NestingTooDeep);
         let rex = typer::Typer::new(session, &mut problems, work).statement(&root);
         let mut plan = Plan::query(rex);
         let too_deep = typer::deeper_than(&plan, MAX_NESTING);
         if too_deep {
-            if !problems
-                .iter()
-                .any(|p| p.code() == ProblemCode::NestingTooDeep)
-            {
+            if !converted_too_deep {
                 problems.push(Problem::new(
                     ProblemCode::NestingTooDeep,
                     format!(

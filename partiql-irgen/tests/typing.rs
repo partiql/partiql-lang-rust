@@ -3255,8 +3255,8 @@ fn a_with_reference_too_deep_where_it_is_inlined_is_replaced_alone() {
     // reference to `a0` in `a1` alone (then `a1` fits at its reference).
     let mut seen = Vec::new();
     for k in 0..=13 {
-        // One plan level apart each: a SELECT DISTINCT is a level deeper than a SELECT, and a
-        // LIMIT one more.
+        // One plan level apart each (a SELECT DISTINCT is a level deeper than a SELECT, a LIMIT
+        // one more), and a level of `k` is three: every depth is planned.
         for inner in [
             "SELECT a FROM a0",
             "SELECT DISTINCT a FROM a0",
@@ -3328,6 +3328,160 @@ fn a_with_reference_too_deep_where_it_is_inlined_is_replaced_alone() {
     assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
     assert_eq!(seen.iter().filter(|o| **o == 1).count(), 2, "{seen:?}");
     assert!(seen.contains(&0) && seen.contains(&2), "{seen:?}");
+    // The first depth replaced: `a1` is then MAX_NESTING - 3 levels high, and four levels sit
+    // above its reference (the statement's SELECT, its RelWith, the projection and the scan).
+    assert_eq!(seen.iter().position(|o| *o == 1), Some(15), "{seen:?}");
+}
+
+/// The problems of `sql`, with their messages, and its plan (which holds the invariants).
+fn plan_messages(sql: &str) -> (Plan, Vec<(ProblemCode, String)>) {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    let p = Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap()
+        .plan;
+    partiql_ir::validate(&p).unwrap_or_else(|v| panic!("{sql}: {v:?}"));
+    let problems = problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.message().to_string()))
+        .collect();
+    (p, problems)
+}
+
+/// `inner` nested `k` query blocks deep.
+fn nested_blocks(inner: &str, k: usize) -> String {
+    let mut q = inner.to_string();
+    for _ in 0..k {
+        q = format!("SELECT x.a FROM ({q}) AS x");
+    }
+    q
+}
+
+#[test]
+fn a_with_reference_too_deep_under_a_case_is_replaced_alone() {
+    // A CASE's THEN and ELSE values sit under it (when it is not one of them), and so do the
+    // conditions after its first branch that can be taken: a copy too deep there is replaced
+    // alone, at every depth.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let reference = "(SELECT VALUE v FROM a1 AS v)";
+    let values = [
+        format!("CASE WHEN x.a = 1 THEN {reference} ELSE 0 END"),
+        format!("CASE WHEN x.a = 1 THEN 0 ELSE {reference} END"),
+        format!("CASE WHEN x.a = 1 THEN 0 WHEN x.a = 2 THEN {reference} END"),
+        format!(
+            "CASE WHEN x.a = 1 THEN CASE WHEN x.a = 2 THEN \
+             CASE WHEN x.a = 3 THEN {reference} END END END"
+        ),
+        // The second condition is a CASE that may be a BOOL, holding the copy in a value.
+        format!(
+            "CASE WHEN x.a = 1 THEN 0 WHEN CASE WHEN x.a = 2 THEN {reference} ELSE TRUE END \
+             THEN 1 END"
+        ),
+    ];
+    for value in &values {
+        let mut replaced = 0;
+        for k in 2..=5 {
+            for inner in [
+                "SELECT a FROM a0",
+                "SELECT DISTINCT a FROM a0",
+                "SELECT DISTINCT a FROM a0 LIMIT 1",
+            ] {
+                let a1 = nested_blocks(inner, k);
+                let sql =
+                    format!("WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE {value} FROM t AS x");
+                let (p, problems) = plan_messages(&sql);
+                assert!(
+                    !matches!(root(&p).op(), RexOp::Error { .. }),
+                    "the statement is lost: {sql}: {problems:?}"
+                );
+                assert!(
+                    problems
+                        .iter()
+                        .all(|(c, m)| *c == ProblemCode::NestingTooDeep
+                            && m.contains("where it is referenced")),
+                    "{sql}: {problems:?}"
+                );
+                if !problems.is_empty() {
+                    replaced += 1;
+                }
+            }
+        }
+        assert!(replaced > 0, "never replaced: {value}");
+    }
+    // A CASE that is its first branch (WHEN TRUE) or its default (no condition can hold) is
+    // no level: the deepest copy that fits without it is kept with it.
+    let fits = |a1: &str, value: &str| {
+        let sql = format!("WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE {value} FROM t AS x");
+        plan_messages(&sql).1.is_empty()
+    };
+    let mut deepest = None;
+    for k in 2..=5 {
+        for inner in [
+            "SELECT a FROM a0",
+            "SELECT DISTINCT a FROM a0",
+            "SELECT DISTINCT a FROM a0 LIMIT 1",
+        ] {
+            let a1 = nested_blocks(inner, k);
+            if fits(&a1, reference) {
+                deepest = Some(a1);
+            }
+        }
+    }
+    let deepest = deepest.expect("a copy that fits");
+    for value in [
+        format!("CASE WHEN TRUE THEN {reference} ELSE 0 END"),
+        format!("CASE WHEN 1 THEN 0 ELSE {reference} END"),
+    ] {
+        assert!(fits(&deepest, &value), "{value}");
+        // One level more, under a CASE that is kept, does not fit: the boundary is exact.
+        assert!(
+            !fits(
+                &deepest,
+                &format!("CASE WHEN x.a = 1 THEN {reference} ELSE 0 END")
+            ),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_statement_lost_for_its_depth_says_so_after_a_replaced_reference() {
+    // One reference is replaced alone; another, in a CASE's first condition (whose level is not
+    // counted: the CASE may be that branch), still makes the plan too deep. The problems then say
+    // the whole plan was replaced, not only that the reference was.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let mut lost = 0;
+    for inner in [
+        "SELECT a FROM a0",
+        "SELECT DISTINCT a FROM a0",
+        "SELECT DISTINCT a FROM a0 LIMIT 1",
+    ] {
+        let a1 = nested_blocks(inner, 3);
+        let sql = format!(
+            "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [CASE WHEN (SELECT VALUE v FROM a1 AS \
+             v) IS NULL THEN 0 END, (SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u \
+             FROM a1 AS u) AS v) AS w)] FROM t AS x"
+        );
+        let (p, problems) = plan_messages(&sql);
+        if matches!(root(&p).op(), RexOp::Error { .. }) {
+            lost += 1;
+            assert!(
+                problems
+                    .iter()
+                    .any(|(_, m)| m.starts_with("the typed plan is nested too deeply")),
+                "{sql}: {problems:?}"
+            );
+            assert!(
+                problems
+                    .iter()
+                    .any(|(_, m)| m.ends_with("where it is referenced (limit: 64 plan levels)")),
+                "{sql}: {problems:?}"
+            );
+        }
+    }
+    assert!(lost > 0, "no depth reaches the whole-plan check");
 }
 
 #[test]

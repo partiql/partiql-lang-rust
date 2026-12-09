@@ -190,6 +190,14 @@ impl<'s> Typer<'s> {
         }
     }
 
+    /// Runs `f` with `levels` more plan levels known above what it types ([`Typer::depth`]).
+    fn deeper<T>(&mut self, levels: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.depth = self.depth.saturating_add(levels);
+        let out = f(self);
+        self.depth -= levels;
+        out
+    }
+
     /// Runs `f` as the typing of an argument or operand (see [`Typer::opaque`]).
     fn opaquely<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.opaque += 1;
@@ -236,9 +244,7 @@ impl<'s> Typer<'s> {
     /// an error node), as every other part past it is.
     fn rel(&mut self, rel: &Rel, outer: &Scopes) -> TypedRel {
         // Each relation is a level of the plan above what it holds.
-        self.depth = self.depth.saturating_add(1);
-        let out = self.rel_at(rel, outer);
-        self.depth -= 1;
+        let out = self.deeper(1, |t| t.rel_at(rel, outer));
         let schema_size = out
             .rel
             .ty()
@@ -399,10 +405,9 @@ impl<'s> Typer<'s> {
                 missing: false,
             };
         }
-        let levels = usize::from(own_level(rex));
-        self.depth = self.depth.saturating_add(levels);
-        let t = self.rex_at(rex, scopes, strategy);
-        self.depth -= levels;
+        let t = self.deeper(usize::from(own_level(rex)), |t| {
+            t.rex_at(rex, scopes, strategy)
+        });
         self.charge(
             shapes::size(t.rex.ty())
                 .saturating_add(literal_size(&t.rex))
@@ -505,25 +510,44 @@ impl<'s> Typer<'s> {
             }
             Rex::Case(operand, branches, default) => {
                 let mut typed = Vec::with_capacity(branches.len());
+                // Whether the CASE is a node of its own: a branch that can be taken comes first and
+                // its condition is no `TRUE` literal (see `Typer::case`). Only then is a value
+                // known to sit under it ([`Typer::depth`]).
+                let mut built = false;
+                let mut first = true;
                 for (when, then) in branches {
-                    let condition = match operand {
-                        // A simple CASE compares its operand with each WHEN value.
+                    // After the first branch that can be taken, a condition is under the CASE too
+                    // when the CASE is kept; the first one may be its whole value.
+                    let condition_levels = usize::from(built);
+                    let condition = self.deeper(condition_levels, |t| match operand {
+                        // A simple CASE compares its operand with each WHEN value: the `=` call
+                        // holds them (or is an error node, which drops them).
                         Some(operand) => {
-                            let args = self.opaquely(|t| {
-                                vec![
-                                    t.rex(operand, scopes, strategy),
-                                    t.rex(when, scopes, strategy),
-                                ]
+                            let args = t.deeper(1, |t| {
+                                t.opaquely(|t| {
+                                    vec![
+                                        t.rex(operand, scopes, strategy),
+                                        t.rex(when, scopes, strategy),
+                                    ]
+                                })
                             });
-                            let eq = self.call(&internal::Callee::Builtin("eq"), args);
-                            self.charge(shapes::size(&eq.ty).saturating_add(1));
+                            let eq = t.call(&internal::Callee::Builtin("eq"), args);
+                            t.charge(shapes::size(&eq.ty).saturating_add(1));
                             eq
                         }
-                        None => self.rex(when, scopes, strategy),
-                    };
-                    typed.push((condition, self.rex(then, scopes, strategy)));
+                        None => t.rex(when, scopes, strategy),
+                    });
+                    // A branch that cannot be taken is dropped, so its value's level is moot.
+                    let taken = calls::can_be_taken(&condition);
+                    if first && taken {
+                        first = false;
+                        built = !calls::is_true_literal(&condition.rex);
+                    }
+                    let then = self.deeper(usize::from(built), |t| t.rex(then, scopes, strategy));
+                    typed.push((condition, then));
                 }
-                let default = self.rex(default, scopes, strategy);
+                // Not under the CASE when it is its default: then it is dropped, or it is the CASE.
+                let default = self.deeper(usize::from(built), |t| t.rex(default, scopes, strategy));
                 self.case(typed, default)
             }
             Rex::Coalesce(args) => {
@@ -1400,7 +1424,8 @@ fn deeper_than_by(max: usize, what: Deep<'_>) -> bool {
 
 /// Whether the typed plan of `rex` is always a node of its own above the plans of the parts it
 /// is made of, when it keeps them: not a variable (the plan of what it names), a `CASE` (which
-/// may be one of its branches), a star item's union (whose fields may be rebuilt) or a leaf.
+/// may be one of its branches; it counts for its values only when it is known to be kept), a
+/// star item's union (whose fields may be rebuilt) or a leaf.
 fn own_level(rex: &Rex) -> bool {
     match rex {
         Rex::Select(_)

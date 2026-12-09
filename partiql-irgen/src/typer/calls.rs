@@ -163,12 +163,7 @@ impl Typer<'_> {
     pub(super) fn case(&mut self, branches: Vec<(Typed, Typed)>, default: Typed) -> Typed {
         let kept: Vec<(Typed, Typed)> = branches
             .into_iter()
-            .filter(|(c, _)| {
-                matches!(
-                    c.ty.kind(),
-                    Some(ShapeKind::Bool | ShapeKind::Dynamic | ShapeKind::Variant)
-                )
-            })
+            .filter(|(c, _)| can_be_taken(c))
             .collect();
         let mut acc = Accumulator::default();
         for (_, r) in &kept {
@@ -339,7 +334,16 @@ fn is_absent_literal(rex: &IrRex) -> bool {
     )
 }
 
-fn is_true_literal(rex: &IrRex) -> bool {
+/// Whether a `CASE` branch of `condition` can be taken: its condition is a `BOOL`, or may be one.
+/// Other branches are dropped.
+pub(super) fn can_be_taken(condition: &Typed) -> bool {
+    matches!(
+        condition.ty.kind(),
+        Some(ShapeKind::Bool | ShapeKind::Dynamic | ShapeKind::Variant)
+    )
+}
+
+pub(super) fn is_true_literal(rex: &IrRex) -> bool {
     matches!(
         (rex.op(), rex.ty().kind()),
         (
