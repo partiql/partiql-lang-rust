@@ -2329,3 +2329,31 @@ fn an_unresolved_exclude_variable_names_both_causes() {
     let m = messages("SELECT 1 AS q EXCLUDE x.b FROM t AS x, t AS X");
     assert!(m[0].contains("no such variable, or ambiguous"), "{m:?}");
 }
+
+#[test]
+fn a_row_in_a_collection_of_a_side_is_not_cast_whole() {
+    for sql in [
+        "SELECT {'a': <<{'x': a}>>} AS s FROM t UNION SELECT {'a': <<{'y': a}>>} AS s FROM t",
+        "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'y': CAST(a AS BIGINT)}] AS s FROM t",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+    }
+}
+
+#[test]
+fn a_set_operation_names_the_nested_field_without_a_common_type() {
+    for (sql, why) in [
+        (
+            "SELECT {'x': a} AS s FROM t UNION SELECT {'x': a, 'y': b} AS s FROM t",
+            "column 1 (s) of the sides of UNION has rows of 1 and 2 fields",
+        ),
+        (
+            "SELECT {'x': a} AS s FROM t UNION SELECT {'x': b} AS s FROM t",
+            "column 1 (s.x) of the sides of UNION has no common type (INTEGER and STRING)",
+        ),
+    ] {
+        let m = messages(sql);
+        assert_eq!(m.first().map(String::as_str), Some(why), "{sql}: {m:?}");
+    }
+}

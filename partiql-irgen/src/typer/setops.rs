@@ -10,7 +10,8 @@
 //! A row is never cast whole: a field whose value is itself a row of other names or types
 //! (`{'x': a}` against `{'y': a}`) is rebuilt field by field in the same way, when it is a
 //! struct constructor. A side whose projection, or a nested row in it, needs retyping and is
-//! no constructor (a variable or path of a row type) reports [`ProblemCode::NotImplemented`].
+//! no constructor (a variable or path of a row type), or that holds a row in a collection or
+//! map whose type differs, reports [`ProblemCode::NotImplemented`].
 //!
 //! A side's EXCLUDE variables keep the types of their bindings: the side is no `SELECT` of its
 //! own (see [`super::exclude`]).
@@ -158,6 +159,10 @@ impl Typer<'_> {
             return Some(rex);
         }
         let Some(targets) = shapes::row_fields(target) else {
+            // A row inside a collection or map would be cast whole: not rebuilt yet.
+            if has_row(target) {
+                return None;
+            }
             // The cast carries its target twice (its type and its target).
             if !self.charge(1 + 2 * shapes::size(target)) {
                 return None;
@@ -213,47 +218,89 @@ fn column_supertypes(
     if left.degree() != right.degree() {
         return Err(degree(left.degree(), right.degree()));
     }
-    let name = |t: &PartiqlShape| t.kind().map_or("DYNAMIC", |k| k.name());
     let mut out = Vec::with_capacity(left.degree());
-    for (l, r) in left.fields().iter().zip(right.fields()) {
+    for (i, (l, r)) in left.fields().iter().zip(right.fields()).enumerate() {
         // A SELECT list is one row: its fields are the columns.
-        let rows = shapes::row_fields(l.ty()).zip(shapes::row_fields(r.ty()));
-        if let Some((lf, rf)) = &rows {
-            if lf.len() != rf.len() {
-                return Err(degree(lf.len(), rf.len()));
-            }
-        }
-        let columns: Vec<(String, &PartiqlShape, &PartiqlShape)> = match &rows {
-            Some((lf, rf)) => lf
-                .iter()
+        let columns = match (shapes::row_fields(l.ty()), shapes::row_fields(r.ty())) {
+            (Some(lf), Some(rf)) if lf.len() != rf.len() => return Err(degree(lf.len(), rf.len())),
+            (Some(lf), Some(rf)) => lf
+                .into_iter()
                 .zip(rf)
-                .map(|((n, lt), (_, rt))| (format!(" ({})", clip(n)), *lt, *rt))
+                .map(|((n, lt), (_, rt))| (Some(n.to_string()), lt, rt))
                 .collect(),
-            None => vec![(String::new(), l.ty(), r.ty())],
+            _ => vec![(None, l.ty(), r.ty())],
         };
-        let t = common_supertype(l.ty(), r.ty());
-        if t.as_ref().is_some_and(|t| !has_dynamic(t)) {
-            out.push(t.expect("checked"));
-            continue;
-        }
-        for (i, (n, lt, rt)) in columns.iter().enumerate() {
-            let col = format!("column {}{n} of the sides of {op}", i + 1);
-            match common_supertype(lt, rt) {
-                None => {
-                    return Err(format!(
-                        "{col} has no common type ({} and {})",
-                        name(lt),
-                        name(rt)
-                    ))
-                }
-                Some(PartiqlShape::Dynamic) => return Err(format!("{col} has type DYNAMIC")),
-                Some(t) if has_dynamic(&t) => return Err(format!("{col} has DYNAMIC in its type")),
-                Some(_) => {}
+        match common_supertype(l.ty(), r.ty()) {
+            Some(t) if !has_dynamic(&t) => out.push(t),
+            _ => {
+                let why = columns.iter().enumerate().find_map(|(j, (n, lt, rt))| {
+                    let index = if n.is_some() { j } else { i };
+                    explain(n.clone().unwrap_or_default(), lt, rt).map(|(path, why)| {
+                        let path = if path.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", clip(&path))
+                        };
+                        format!("column {}{path} of the sides of {op} {why}", index + 1)
+                    })
+                });
+                // Not expected: some pair above has no supertype, or one with DYNAMIC in it.
+                return Err(
+                    why.unwrap_or_else(|| format!("the sides of {op} have no common column types"))
+                );
             }
         }
-        return Err(format!("the sides of {op} have no common column types"));
     }
     Ok(out)
+}
+
+/// Why the values at `path` of two types have no supertype without `DYNAMIC` in it, and the
+/// path of the nested field where that is so (rows are compared field by field); `None` when
+/// they have one.
+fn explain(path: String, left: &PartiqlShape, right: &PartiqlShape) -> Option<(String, String)> {
+    let name = |t: &PartiqlShape| t.kind().map_or("DYNAMIC", |k| k.name());
+    if let (Some(lf), Some(rf)) = (shapes::row_fields(left), shapes::row_fields(right)) {
+        if lf.len() != rf.len() {
+            let why = format!("has rows of {} and {} fields", lf.len(), rf.len());
+            return Some((path, why));
+        }
+        let nested = lf.iter().zip(&rf).find_map(|((n, lt), (_, rt))| {
+            let path = if path.is_empty() {
+                n.to_string()
+            } else {
+                format!("{path}.{n}")
+            };
+            explain(path, lt, rt)
+        });
+        if nested.is_some() {
+            return nested;
+        }
+    }
+    match common_supertype(left, right) {
+        None => Some((
+            path,
+            format!("has no common type ({} and {})", name(left), name(right)),
+        )),
+        Some(PartiqlShape::Dynamic) => Some((path, "has type DYNAMIC".to_string())),
+        Some(t) if has_dynamic(&t) => Some((path, "has DYNAMIC in its type".to_string())),
+        Some(_) => None,
+    }
+}
+
+/// Whether `shape` is or holds a `ROW` (in a field, element or value).
+fn has_row(shape: &PartiqlShape) -> bool {
+    let PartiqlShape::Static(st) = shape else {
+        return false;
+    };
+    match st.ty() {
+        Static::Struct(s) => {
+            shape.kind() == Some(ShapeKind::Row) || s.fields().any(|f| has_row(f.ty()))
+        }
+        Static::Array(a) => has_row(a.element_type()),
+        Static::Bag(b) => has_row(b.element_type()),
+        Static::Map(m) => has_row(m.value_type()),
+        _ => false,
+    }
 }
 
 /// Whether `shape` is `DYNAMIC` (or `VARIANT`, or a union) or holds one in a field, element, key
