@@ -225,10 +225,11 @@ fn rewriting_the_sides_keeps_outer() {
     );
 }
 
-/// The constructors without the flag build the non-`OUTER` form.
+/// `Rel::union` and its siblings build the non-`OUTER` form, `Rel::outer_union` and its siblings
+/// the `OUTER` form, each keeping `all`.
 #[test]
-fn constructors_without_the_flag_are_not_outer() {
-    use partiql_ir::Rel;
+fn constructors_set_outer_and_keep_all() {
+    use partiql_ir::{Rel, RelOp};
     let t = t_row();
     let t_rel = || rel_type(&[("t", t.clone())]);
     let scan = || {
@@ -240,16 +241,36 @@ fn constructors_without_the_flag_are_not_outer() {
             ),
         )
     };
-    assert_eq!(
-        Rel::union(t_rel(), scan(), scan(), true),
-        Rel::union_outer(t_rel(), scan(), scan(), true, false)
-    );
-    assert_eq!(
-        Rel::intersect(t_rel(), scan(), scan(), false),
-        Rel::intersect_outer(t_rel(), scan(), scan(), false, false)
-    );
-    assert_eq!(
-        Rel::except(t_rel(), scan(), scan(), true),
-        Rel::except_outer(t_rel(), scan(), scan(), true, false)
-    );
+    let flags = |r: &Rel| match r.op() {
+        RelOp::Union { all, outer, .. }
+        | RelOp::Intersect { all, outer, .. }
+        | RelOp::Except { all, outer, .. } => (*all, *outer),
+        _ => panic!("not a set operation"),
+    };
+    for all in [false, true] {
+        assert_eq!(
+            flags(&Rel::union(t_rel(), scan(), scan(), all)),
+            (all, false)
+        );
+        assert_eq!(
+            flags(&Rel::intersect(t_rel(), scan(), scan(), all)),
+            (all, false)
+        );
+        assert_eq!(
+            flags(&Rel::except(t_rel(), scan(), scan(), all)),
+            (all, false)
+        );
+        assert_eq!(
+            flags(&Rel::outer_union(t_rel(), scan(), scan(), all)),
+            (all, true)
+        );
+        assert_eq!(
+            flags(&Rel::outer_intersect(t_rel(), scan(), scan(), all)),
+            (all, true)
+        );
+        assert_eq!(
+            flags(&Rel::outer_except(t_rel(), scan(), scan(), all)),
+            (all, true)
+        );
+    }
 }

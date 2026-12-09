@@ -773,3 +773,120 @@ fn rejects_a_table_in_the_wrong_catalog_body() {
     }
     assert!(applied > 100, "{applied}");
 }
+
+/// Sets `outer` on the first set operation of a record's plan; `false` when it has none.
+fn set_outer(raw: &mut J, outer: bool) -> bool {
+    first_node(&mut raw["plan"], &mut |n| {
+        let set_op = matches!(
+            n["k"].as_str(),
+            Some("RelUnion" | "RelIntersect" | "RelExcept")
+        );
+        if set_op {
+            n["a"]["outer"] = json!(outer);
+        }
+        set_op
+    })
+}
+
+/// A set operation's `OUTER` flag: a plan without it equals the record, also one that says
+/// `outer: false`; a plan with it differs from the record without it, and equals a record with it.
+#[test]
+fn compares_a_set_operations_outer_flag() {
+    common::with_big_stack(compares_a_set_operations_outer_flag_body);
+}
+
+fn compares_a_set_operations_outer_flag_body() {
+    let g = golden();
+    let mut applied = 0;
+    for r in planned(&g) {
+        let mut unset = r.raw.clone();
+        if !set_outer(&mut unset, false) {
+            continue;
+        }
+        applied += 1;
+        let plan = ir::build_plan(r).expect("builds");
+        let tree = partiql_ir::tree(&plan);
+        assert!(compare::plan_tree(r, &tree).is_ok(), "{}", r.id);
+        // An explicit `outer: false` is the same plan, and compares equal both ways.
+        let unset = Record {
+            raw: unset,
+            ..r.clone()
+        };
+        assert_eq!(ir::build_plan(&unset).expect("builds"), plan, "{}", r.id);
+        assert!(compare::plan_tree(&unset, &tree).is_ok(), "{}", r.id);
+        // `outer: true` builds the OUTER form; it differs from the record without it.
+        let mut set = r.raw.clone();
+        set_outer(&mut set, true);
+        let set = Record {
+            raw: set,
+            ..r.clone()
+        };
+        let outer_plan = ir::build_plan(&set).expect("builds");
+        let outer_tree = partiql_ir::tree(&outer_plan);
+        let diff = compare::plan_tree(r, &outer_tree).expect_err("outer differs");
+        assert!(diff.contains("attribute outer"), "{}: {diff}", r.id);
+        let diff = compare::plan_tree(&set, &tree).expect_err("outer differs");
+        assert!(diff.contains("attribute outer"), "{}: {diff}", r.id);
+        assert!(compare::plan_tree(&set, &outer_tree).is_ok(), "{}", r.id);
+    }
+    assert!(applied > 0, "no record has a set operation");
+}
+
+/// A record's `outer` that is not a boolean is malformed, not read as `false`.
+#[test]
+fn rejects_a_non_boolean_outer() {
+    common::with_big_stack(rejects_a_non_boolean_outer_body);
+}
+
+fn rejects_a_non_boolean_outer_body() {
+    let g = golden();
+    let r = planned(&g)
+        .find(|r| set_outer(&mut r.raw.clone(), false))
+        .expect("a record with a set operation");
+    let mut raw = r.raw.clone();
+    first_node(&mut raw["plan"], &mut |n| {
+        let set_op = matches!(
+            n["k"].as_str(),
+            Some("RelUnion" | "RelIntersect" | "RelExcept")
+        );
+        if set_op {
+            n["a"]["outer"] = json!("yes");
+        }
+        set_op
+    });
+    let bad = Record { raw, ..r.clone() };
+    assert!(ir::build_plan(&bad).is_err(), "{}", r.id);
+}
+
+/// `outer` is compared on every node kind: a record's stray `outer: false` on a relation that is
+/// not a set operation is reported, not taken as absent.
+#[test]
+fn rejects_outer_on_another_node_kind() {
+    common::with_big_stack(rejects_outer_on_another_node_kind_body);
+}
+
+fn rejects_outer_on_another_node_kind_body() {
+    let g = golden();
+    let mut applied = 0;
+    for r in planned(&g) {
+        let mut raw = r.raw.clone();
+        let edited = first_node(&mut raw["plan"], &mut |n| {
+            let other = n["k"].as_str().is_some_and(|k| {
+                k.starts_with("Rel") && !matches!(k, "RelUnion" | "RelIntersect" | "RelExcept")
+            });
+            if other {
+                n["a"]["outer"] = json!(false);
+            }
+            other
+        });
+        if !edited {
+            continue;
+        }
+        applied += 1;
+        let plan = ir::build_plan(r).expect("builds");
+        let stray = Record { raw, ..r.clone() };
+        let diff = compare::plan_tree(&stray, &partiql_ir::tree(&plan)).expect_err("caught");
+        assert!(diff.contains("attribute outer"), "{}: {diff}", r.id);
+    }
+    assert!(applied > 0);
+}
