@@ -6,6 +6,10 @@
 //! comparator can be too. Shapes are kept as shapes; how they are spelled is the caller's choice
 //! ([`Plan::dump_with`]); [`render_shape`] is the default.
 //!
+//! A node's boolean attribute is shown whatever its value (`all: false`), except a set
+//! operation's `outer`, which is shown only when it is set (`outer: true`): a `RelUnion`,
+//! `RelIntersect` or `RelExcept` without an `outer` attribute is not `OUTER`.
+//!
 //! EXPERIMENTAL: the tree's shape and the text format may change; they are a debugging and
 //! comparison aid, not a stable serialization. The dump is order-preserving, not canonical: data
 //! whose equality ignores order (bag and tuple literals, `AnyOf` members, struct constraint sets)

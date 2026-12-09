@@ -855,7 +855,10 @@ fn rejects_a_non_boolean_outer_body() {
         set_op
     });
     let bad = Record { raw, ..r.clone() };
-    assert!(ir::build_plan(&bad).is_err(), "{}", r.id);
+    let err = ir::build_plan(&bad)
+        .expect_err("a non-boolean outer")
+        .to_string();
+    assert!(err.contains("outer: not a boolean"), "{}: {err}", r.id);
 }
 
 /// `outer` is compared on every node kind: a record's stray `outer: false` on a relation that is

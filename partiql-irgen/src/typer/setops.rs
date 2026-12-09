@@ -125,8 +125,10 @@ impl Typer<'_> {
             IrRelOp::Distinct { input, .. } => {
                 IrRel::distinct(ty, self.coerce_side(*input, columns)?)
             }
-            // An `OUTER` set operation keeps its flag. It is not typed yet (see `convert.rs`), so
-            // whether its sides should be retyped like this is open until it is.
+            // TODO(OUTER set operations, not typed yet: see `convert.rs`): an `OUTER` set operation
+            // keeps its flag here, but the reference typer keeps its sides as typed instead of
+            // retyping them to common columns (an `OUTER UNION`'s schema is as wide as its wider
+            // side), so once it is typed these arms likely return it unchanged, or `None`.
             IrRelOp::Union {
                 left,
                 right,
