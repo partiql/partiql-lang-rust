@@ -1310,7 +1310,7 @@ fn names_size(rel: &IrRel) -> usize {
         .fields()
         .iter()
         .map(|f| shapes::text_units(f.name().len()))
-        .sum()
+        .fold(0, usize::saturating_add)
 }
 
 /// The size of `rex` in plan-size units: its `Rex` and `Rel` nodes and the size of every type
@@ -1492,4 +1492,44 @@ fn has_outer_reference(rel: &IrRel) -> bool {
     };
     partiql_ir::Visitor::visit_rel(&mut v, rel);
     v.found
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// A session with no tables, for typers built in unit tests.
+    pub(crate) fn session() -> Session {
+        Session::builder()
+            .catalog(partiql_catalog::typed::SYSTEM_CATALOG_NAME)
+            .build()
+            .unwrap()
+    }
+
+    fn codes(problems: &[Problem]) -> Vec<ProblemCode> {
+        problems.iter().map(Problem::code).collect()
+    }
+
+    #[test]
+    fn a_saturated_charge_stops_at_the_plan_size_limit() {
+        let session = session();
+        // From an empty plan: the charge saturates, fails, and the limit is reported once.
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        assert!(!typer.charge(usize::MAX));
+        assert!(typer.exhausted());
+        assert_eq!(typer.size, usize::MAX);
+        assert!(!typer.charge(usize::MAX));
+        assert!(!typer.charge(1));
+        assert_eq!(typer.size, usize::MAX);
+        assert_eq!(codes(&problems), [ProblemCode::LimitExceeded]);
+        // From just at the limit: still within it, then past it.
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, crate::MAX_PLAN_SIZE);
+        assert!(typer.charge(0));
+        assert!(!typer.exhausted());
+        assert!(!typer.charge(usize::MAX));
+        assert!(typer.exhausted());
+        assert_eq!(codes(&problems), [ProblemCode::LimitExceeded]);
+    }
 }

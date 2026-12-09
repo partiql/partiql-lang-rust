@@ -305,9 +305,17 @@ fn written(name: &str) -> String {
 
 /// The plan-size units of a routine reference: its parameter and return types and its name.
 pub(super) fn routine_size(r: &RoutineRef) -> usize {
-    let types: usize =
-        r.params().iter().map(shapes::size).sum::<usize>() + shapes::size(r.returns());
-    types + shapes::text_units(r.name().to_string().len() + r.specific().len())
+    let types = r
+        .params()
+        .iter()
+        .map(shapes::size)
+        .fold(shapes::size(r.returns()), usize::saturating_add);
+    let name = r
+        .name()
+        .to_string()
+        .len()
+        .saturating_add(r.specific().len());
+    types.saturating_add(shapes::text_units(name))
 }
 
 pub(super) fn kinds_text(types: &[PartiqlShape]) -> String {

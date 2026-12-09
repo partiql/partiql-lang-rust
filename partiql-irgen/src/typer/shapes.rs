@@ -89,22 +89,24 @@ pub(crate) fn text_units(len: usize) -> usize {
 
 /// The size of a shape: the number of shapes it is made of (itself, its fields, elements, keys,
 /// values and union members, at any depth). The unit of [`crate::MAX_PLAN_SIZE`] for types.
+/// It saturates, as the charges it feeds do (a shape that fits in memory does not reach
+/// `usize::MAX`, but the sum is not left to wrap).
 pub(crate) fn size(shape: &PartiqlShape) -> usize {
     match shape {
         PartiqlShape::Static(st) => match st.ty() {
             // A field also counts its name's length, in text units.
-            Static::Struct(s) => {
-                1 + s
-                    .fields()
-                    .map(|f| size(f.ty()) + text_units(f.name().len()))
-                    .sum::<usize>()
-            }
-            Static::Array(a) => 1 + size(a.element_type()),
-            Static::Bag(b) => 1 + size(b.element_type()),
-            Static::Map(m) => 1 + size(m.key_type()) + size(m.value_type()),
+            Static::Struct(s) => s.fields().fold(1, |n, f| {
+                n.saturating_add(size(f.ty()))
+                    .saturating_add(text_units(f.name().len()))
+            }),
+            Static::Array(a) => size(a.element_type()).saturating_add(1),
+            Static::Bag(b) => size(b.element_type()).saturating_add(1),
+            Static::Map(m) => size(m.key_type())
+                .saturating_add(size(m.value_type()))
+                .saturating_add(1),
             _ => 1,
         },
-        PartiqlShape::AnyOf(any) => 1 + any.types().map(size).sum::<usize>(),
+        PartiqlShape::AnyOf(any) => any.types().fold(1, |n, t| n.saturating_add(size(t))),
         _ => 1,
     }
 }

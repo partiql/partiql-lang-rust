@@ -343,7 +343,48 @@ fn has_dynamic(shape: &PartiqlShape) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{cast_units, schema_units};
+    use super::{cast_units, schema_units, shapes, Typer};
+    use crate::problems::{Problem, ProblemCode};
+    use partiql_ir::{Rex as IrRex, RexOp, StructEntry};
+    use partiql_types::{PartiqlShape, Static, StructField};
+    use partiql_value::Value;
+
+    fn row(name: &str) -> PartiqlShape {
+        shapes::builder().new_row([StructField::new(name, PartiqlShape::of(Static::Int32))])
+    }
+
+    /// `{'x': 1}`, typed `ROW(x INT)`.
+    fn constructor() -> IrRex {
+        let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from("x"));
+        let value = IrRex::lit(PartiqlShape::of(Static::Int32), Value::from(1));
+        IrRex::struct_(row("x"), vec![StructEntry::new(key, value)])
+    }
+
+    #[test]
+    fn a_renamed_key_is_charged() {
+        let session = crate::typer::tests::session();
+        let target = row("y");
+        // With room for it, the key takes the target's name.
+        let mut problems: Vec<Problem> = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        let rex = typer.coerce_value(constructor(), &target).expect("rebuilt");
+        let RexOp::Struct { fields, .. } = rex.op() else {
+            panic!("not a struct");
+        };
+        assert!(matches!(
+            fields[0].key().op(),
+            RexOp::Lit { value: Value::String(s), .. } if s.as_str() == "y"
+        ));
+        assert!(problems.is_empty());
+        // With room for the rebuilt row only, the renamed key's charge fails.
+        let mut problems: Vec<Problem> = Vec::new();
+        let at = crate::MAX_PLAN_SIZE - shapes::size(&target);
+        let mut typer = Typer::new(&session, &mut problems, at);
+        assert!(typer.coerce_value(constructor(), &target).is_none());
+        assert!(typer.exhausted());
+        let codes: Vec<ProblemCode> = problems.iter().map(Problem::code).collect();
+        assert_eq!(codes, [ProblemCode::LimitExceeded]);
+    }
 
     #[test]
     fn set_operation_costs_saturate() {

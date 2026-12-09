@@ -366,12 +366,27 @@ fn path_text(path: &ExcludePath) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{lookup_units, shapes};
+    use super::{insert, lookup_units, shapes, ExcludeStep, Node};
 
     #[test]
     fn a_root_lookup_cost_saturates() {
         assert_eq!(lookup_units(usize::MAX, 64, 1), usize::MAX);
         assert_eq!(lookup_units(2, 64, usize::MAX), usize::MAX);
         assert_eq!(lookup_units(3, 64, 4), 3 * (1 + shapes::text_units(64)) + 4);
+    }
+
+    #[test]
+    fn merging_paths_counts_the_nodes_compared_at_each_level() {
+        let sym = |s: &str| ExcludeStep::Symbol(s.to_string());
+        let mut tree: Vec<Node> = Vec::new();
+        // An empty tree compares nothing.
+        assert_eq!(insert(&mut tree, &[sym("a"), sym("b")]), 0);
+        // One node at the root, then one below it.
+        assert_eq!(insert(&mut tree, &[sym("a"), sym("c")]), 2);
+        // Two at the root, then two below `a`, then none below `b` (a leaf).
+        assert_eq!(insert(&mut tree, &[sym("a"), sym("b"), sym("d")]), 3);
+        assert_eq!(insert(&mut tree, &[sym("e")]), 1);
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0].children.len(), 2);
     }
 }
