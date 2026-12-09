@@ -2625,6 +2625,26 @@ fn an_inlined_with_element_reports_its_always_missing_calls_again() {
 }
 
 #[test]
+fn a_repeated_always_missing_names_its_with_element() {
+    let sql = "WITH q AS (SELECT MISSING + 1 AS m FROM t) SELECT x.m FROM q AS x";
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let messages: Vec<String> = problems
+        .problems
+        .iter()
+        .map(|p| p.message().to_string())
+        .collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(
+        messages[1],
+        "an argument of a call in the WITH element q is always MISSING"
+    );
+}
+
+#[test]
 fn a_with_over_a_set_operation_is_planned() {
     let p = planned(
         "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x UNION SELECT y.a FROM q AS y",

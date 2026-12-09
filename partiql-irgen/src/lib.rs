@@ -20,8 +20,8 @@
 //! predicates (`IS`, `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along
 //! the session's routine path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes
 //! `CURRENT_USER` and `CURRENT_DATE`. Everything else (`OUTER` set operations, `FROM ... BY`,
-//! `WITH RECURSIVE`, a `WITH` column list, duplicate `WITH` element names, LET, GROUP AS, window functions, typed literals,
-//! `MAP` constructors, ...) is reported as
+//! `WITH RECURSIVE`, a `WITH` column list, duplicate `WITH` element names, LET, GROUP AS,
+//! window functions, typed literals, `MAP` constructors, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! The types follow these rules: no unions and no nullability (several possible types are
