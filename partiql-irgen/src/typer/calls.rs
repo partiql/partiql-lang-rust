@@ -83,7 +83,9 @@ impl Typer<'_> {
                         Some(target) => {
                             // A coercion is a node of its own; a cast value is not "always
                             // missing" any more, as in the reference typing results.
-                            self.charge(shapes::cast_units(shapes::size(&target)));
+                            if !self.charge(shapes::cast_units(shapes::size(&target))) {
+                                return self.exhausted_node();
+                            }
                             out.push(IrRex::cast(target.clone(), arg.rex, target));
                         }
                     }

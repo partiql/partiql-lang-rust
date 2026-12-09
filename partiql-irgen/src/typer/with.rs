@@ -107,9 +107,9 @@ impl Typer<'_> {
     }
 
     /// A reference to the `index`-th visible WITH element: a copy of its typed query, charged to
-    /// the plan size. The copy adds the depth of the place it is inlined; only the check of the
-    /// whole plan bounds that, so a reference that nests too deeply loses the statement
-    /// ([#801](https://github.com/partiql/partiql-lang-rust/issues/801)).
+    /// the plan size. The copy adds the depth of the place it is inlined: a copy deeper than the
+    /// levels left there (past [`Typer::depth`]) is an error node, and the rest of the plan is
+    /// kept.
     pub(super) fn with_reference(&mut self, index: u32) -> Typed {
         let Some((size, recurring)) = self
             .withs
@@ -128,6 +128,21 @@ impl Typer<'_> {
                 ty: PartiqlShape::Dynamic,
                 missing: false,
             };
+        }
+        // Walking the copy costs no more than the copy, charged above.
+        let left = crate::MAX_NESTING.saturating_sub(self.depth);
+        if rex_deeper_than(&self.withs[index as usize].typed.rex, left) {
+            let name = crate::convert::quoted(&self.withs[index as usize].name);
+            // An error node has no calls to report again.
+            return self.error(
+                ProblemCode::NestingTooDeep,
+                format!(
+                    "the WITH element {name} is nested too deeply where it is referenced (limit: \
+                     {} plan levels)",
+                    crate::MAX_NESTING
+                ),
+                PartiqlShape::Dynamic,
+            );
         }
         // The reference retypes the element's typed query where it is referenced, which reports
         // again each ALWAYS_MISSING of a call that is no argument or operand of another call, a

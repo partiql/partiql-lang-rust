@@ -3239,6 +3239,98 @@ fn a_with_element_too_deep_where_it_sits_is_replaced_alone() {
 }
 
 #[test]
+fn a_with_reference_too_deep_where_it_is_inlined_is_replaced_alone() {
+    // `a1` sits under the statement's SELECT and its RelWith, and is referenced two levels
+    // deeper (under a projection and its scan): a copy that fits where the element sits but not
+    // at the reference is replaced alone, and the rest of the plan is kept.
+    let nest = |inner: &str, k: usize| {
+        let mut q = inner.to_string();
+        for _ in 0..k {
+            q = format!("SELECT x.a FROM ({q}) AS x");
+        }
+        q
+    };
+    let a0 = nest("SELECT a FROM t", 12);
+    // What each depth of `a1` gives: 0, nothing replaced; 1, the reference to `a1` alone; 2, the
+    // reference to `a0` in `a1` alone (then `a1` fits at its reference).
+    let mut seen = Vec::new();
+    for k in 0..=13 {
+        // One plan level apart each: a SELECT DISTINCT is a level deeper than a SELECT, and a
+        // LIMIT one more.
+        for inner in [
+            "SELECT a FROM a0",
+            "SELECT DISTINCT a FROM a0",
+            "SELECT DISTINCT a FROM a0 LIMIT 1",
+        ] {
+            let sql = format!(
+                "WITH a0 AS ({a0}), a1 AS ({}) SELECT x.a FROM a1 AS x",
+                nest(inner, k)
+            );
+            let parsed = partiql_parser::Parser::default().parse(&sql).expect(&sql);
+            let mut problems = Collector::default();
+            let p = Planner::default()
+                .plan(&session(), &parsed, &mut problems)
+                .unwrap()
+                .plan;
+            partiql_ir::validate(&p).unwrap_or_else(|v| panic!("{sql}: {v:?}"));
+            let problems: Vec<(ProblemCode, String)> = problems
+                .problems
+                .iter()
+                .map(|p| (p.code(), p.message().to_string()))
+                .collect();
+            assert!(
+                !matches!(root(&p).op(), RexOp::Error { .. }),
+                "the statement is lost: {sql}: {problems:?}"
+            );
+            let RelOp::With {
+                input, elements, ..
+            } = with_rel(&p).op()
+            else {
+                unreachable!()
+            };
+            let element_replaced = matches!(elements[1].representation().op(), RexOp::Error { .. });
+            let RelOp::Project { input: scan, .. } = input.op() else {
+                panic!("{}", p.dump());
+            };
+            let RelOp::Scan { rex, .. } = scan.op() else {
+                panic!("{}", p.dump());
+            };
+            let reference_replaced = matches!(rex.op(), RexOp::Error { .. });
+            let too_deep = |name: &str| {
+                vec![(
+                    ProblemCode::NestingTooDeep,
+                    format!(
+                        "the WITH element \"{name}\" is nested too deeply where it is referenced \
+                         (limit: {} plan levels)",
+                        partiql_irgen::MAX_NESTING
+                    ),
+                )]
+            };
+            // Only one reference is replaced at any depth, and the element itself never is.
+            assert!(!element_replaced, "{sql}");
+            let outcome = if problems.is_empty() {
+                assert!(!reference_replaced, "{sql}");
+                0
+            } else if problems == too_deep("a1") {
+                assert!(reference_replaced, "{sql}");
+                1
+            } else {
+                // Deeper still, the copy of `a0` inside `a1` is too deep where `a1` references it.
+                assert_eq!(problems, too_deep("a0"), "{sql}");
+                assert!(!reference_replaced, "{sql}");
+                2
+            };
+            seen.push(outcome);
+        }
+    }
+    // Deeper never does better, and the reference alone is replaced at exactly two depths: the
+    // two levels between the element's place and the reference's.
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+    assert_eq!(seen.iter().filter(|o| **o == 1).count(), 2, "{seen:?}");
+    assert!(seen.contains(&0) && seen.contains(&2), "{seen:?}");
+}
+
+#[test]
 fn with_elements_are_bounded() {
     // Each element references the previous one twice: the inlined copies double in size, and
     // the plan size limit stops them.
