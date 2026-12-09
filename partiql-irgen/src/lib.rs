@@ -6,22 +6,22 @@
 //! with [`partiql_types::PartiqlShape`].
 //!
 //! EXPERIMENTAL: the planner types a part of the language and may change until the
-//! typed-plan RFC settles. Handled: FROM over sources (a table, a variable or any expression)
-//! and their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
-//! `FROM ... AT`, `UNPIVOT` with `AT`, GROUP BY and the aggregation calls, HAVING, ORDER BY,
-//! LIMIT, OFFSET, `SELECT DISTINCT`, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`,
-//! EXCLUDE, `PIVOT`, `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists, `WITH` (each reference to
-//! an element inlined as its typed query; the plan's `RelWith` keeps the elements for
-//! information only, each typed as the statement's `SELECT VALUE`, as the reference typing
-//! results record it, so a consumer should not read an element's type as its value's), scalar
-//! subqueries,
-//! variables, paths (symbol, key and index steps), literals, struct, array and bag
-//! constructors, `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and
-//! predicates (`IS`, `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along
-//! the session's routine path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes
-//! `CURRENT_USER` and `CURRENT_DATE`. Everything else (`OUTER` set operations, `FROM ... BY`,
-//! `WITH RECURSIVE`, a `WITH` column list, duplicate `WITH` element names, LET, GROUP AS,
-//! window functions, typed literals, `MAP` constructors, ...) is reported as
+//! typed-plan RFC settles. Handled: FROM over sources (a table, a variable or any expression) and
+//! their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
+//! `FROM ... AT`, `UNPIVOT` with `AT`, GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT,
+//! OFFSET, `SELECT DISTINCT`, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, EXCLUDE, `PIVOT`,
+//! `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists (`OUTER` too, except as below), `WITH` (each
+//! reference to an element inlined as its typed query; the plan's `RelWith` keeps the elements for
+//! information only, each typed as the statement's `SELECT VALUE`, as the reference typing results
+//! record it, so a consumer should not read an element's type as its value's), scalar subqueries,
+//! variables, paths (symbol, key and index steps), literals, struct, array and bag constructors,
+//! `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`,
+//! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
+//! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
+//! `CURRENT_DATE`. Everything else (an `OUTER UNION` with exactly one failed side, an `OUTER` set
+//! operation whose sides differ in type as a side of another set operation, `FROM ... BY`,
+//! `WITH RECURSIVE`, a `WITH` column list, duplicate `WITH` element names, LET, GROUP AS, window
+//! functions, typed literals, `MAP` constructors, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! The types follow these rules: no unions and no nullability (several possible types are

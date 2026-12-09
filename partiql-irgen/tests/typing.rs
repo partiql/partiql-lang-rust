@@ -452,7 +452,6 @@ fn where_keeps_the_input_schema() {
 #[test]
 fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
     for sql in [
-        "SELECT a FROM t OUTER UNION SELECT a FROM t",
         "SELECT a FROM t UNION SELECT a FROM t ORDER BY a",
         "SELECT a FROM t GROUP BY a GROUP AS g",
         "SELECT x FROM t AS x BY i",
@@ -1883,6 +1882,356 @@ fn set_operations_without_common_column_types_stop_typing() {
             ProblemCode::InternalError,
         ],
     );
+}
+
+/// The set operation under the `SELECT VALUE` of a plan, and its `outer` and `all` flags.
+fn set_op_of(p: &Plan) -> (&Rel, bool, bool) {
+    let RexOp::Select { input, .. } = root(p).op() else {
+        panic!("{}", p.dump());
+    };
+    let flags = match input.op() {
+        RelOp::Union { all, outer, .. }
+        | RelOp::Intersect { all, outer, .. }
+        | RelOp::Except { all, outer, .. } => (*outer, *all),
+        _ => panic!("{}", p.dump()),
+    };
+    (input, flags.0, flags.1)
+}
+
+/// The kind of a set operation: `Union`, `Intersect` or `Except`.
+fn kind_of(rel: &Rel) -> &'static str {
+    match rel.op() {
+        RelOp::Union { .. } => "Union",
+        RelOp::Intersect { .. } => "Intersect",
+        RelOp::Except { .. } => "Except",
+        _ => panic!("not a set operation: {rel:?}"),
+    }
+}
+
+/// The two sides of a set operation.
+fn sides(rel: &Rel) -> (&Rel, &Rel) {
+    match rel.op() {
+        RelOp::Union { left, right, .. }
+        | RelOp::Intersect { left, right, .. }
+        | RelOp::Except { left, right, .. } => (left, right),
+        _ => panic!("not a set operation: {rel:?}"),
+    }
+}
+
+/// Whether a side's projection casts any value (a field of its row too).
+fn casts(side: &Rel) -> bool {
+    let RelOp::Project { projections, .. } = side.op() else {
+        panic!("not a projection: {side:?}");
+    };
+    projections.iter().any(|p| match p.op() {
+        RexOp::Cast { .. } => true,
+        RexOp::Struct { fields, .. } => fields
+            .iter()
+            .any(|f| matches!(f.value().op(), RexOp::Cast { .. })),
+        _ => false,
+    })
+}
+
+#[test]
+fn outer_set_operations_skip_the_column_checks_and_keep_their_sides() {
+    // Each kind is planned as itself and carries its OUTER and ALL flags, with no problem and
+    // no cast.
+    for (sql, kind, want) in [
+        (
+            "SELECT a FROM t OUTER UNION SELECT a FROM t",
+            "Union",
+            false,
+        ),
+        (
+            "SELECT a FROM t OUTER UNION ALL SELECT a FROM t",
+            "Union",
+            true,
+        ),
+        (
+            "SELECT a FROM t OUTER INTERSECT SELECT a FROM t",
+            "Intersect",
+            false,
+        ),
+        (
+            "SELECT a FROM t OUTER INTERSECT ALL SELECT a FROM t",
+            "Intersect",
+            true,
+        ),
+        (
+            "SELECT a FROM t OUTER EXCEPT SELECT a FROM t",
+            "Except",
+            false,
+        ),
+        (
+            "SELECT a FROM t OUTER EXCEPT ALL SELECT a FROM t",
+            "Except",
+            true,
+        ),
+    ] {
+        let p = planned(sql, &[]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])), "{sql}");
+        let (rel, outer, all) = set_op_of(&p);
+        assert_eq!(kind_of(rel), kind, "{sql}");
+        assert_eq!((outer, all), (true, want), "{sql}");
+    }
+    // OUTER UNION: a column of one type on both sides has that type; else it is DYNAMIC. The
+    // sides are neither checked nor cast, so a column with no common type, another number of
+    // columns, other names or fields in another order are no problem.
+    for sql in [
+        "SELECT a FROM t OUTER UNION SELECT b AS a FROM t",
+        "SELECT a FROM t OUTER UNION SELECT a, b FROM t",
+        "SELECT a FROM t OUTER UNION SELECT a AS z FROM t",
+        "SELECT a, b FROM t OUTER UNION SELECT b, a FROM t",
+        // The same fields in another order.
+        "SELECT a, a AS b FROM t OUTER UNION SELECT a AS b, a FROM t",
+        "SELECT a FROM t OUTER UNION SELECT i AS a FROM nums",
+    ] {
+        let p = planned(sql, &[]);
+        assert_eq!(root(&p).ty(), &bag(PartiqlShape::Dynamic), "{sql}");
+        let (rel, _, _) = set_op_of(&p);
+        let (left, right) = sides(rel);
+        assert!(!casts(left) && !casts(right), "{sql}: {}", p.dump());
+    }
+    // OUTER INTERSECT and EXCEPT have the left side's columns.
+    for sql in [
+        "SELECT a FROM t OUTER INTERSECT SELECT b AS a FROM t",
+        "SELECT a FROM t OUTER EXCEPT ALL SELECT a, b FROM t",
+        "SELECT a FROM t OUTER INTERSECT SELECT i AS z FROM nums",
+    ] {
+        let p = planned(sql, &[]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])), "{sql}");
+        let (rel, _, _) = set_op_of(&p);
+        let (left, right) = sides(rel);
+        assert!(!casts(left) && !casts(right), "{sql}: {}", p.dump());
+    }
+    // A column that is DYNAMIC is no problem either.
+    assert_eq!(
+        ty("SELECT x.a FROM anything AS x OUTER UNION SELECT x.a FROM anything AS x"),
+        bag(row(&[("a", PartiqlShape::Dynamic)]))
+    );
+}
+
+#[test]
+fn an_outer_set_operation_under_another_one_is_retyped_with_its_sides() {
+    // The enclosing UNION casts the OUTER UNION's sides to its column types, and keeps the
+    // OUTER flag.
+    let p = planned(
+        "(SELECT a FROM t OUTER UNION ALL SELECT a FROM t) UNION SELECT CAST(a AS BIGINT) AS a FROM t",
+        &[],
+    );
+    assert_eq!(
+        root(&p).ty(),
+        &bag(row(&[("a", PartiqlShape::of(Static::Int64))]))
+    );
+    let (rel, outer, _) = set_op_of(&p);
+    assert!(!outer, "{}", p.dump());
+    let (nested, _) = sides(rel);
+    assert!(
+        matches!(
+            nested.op(),
+            RelOp::Union {
+                outer: true,
+                all: true,
+                ..
+            }
+        ),
+        "{}",
+        p.dump()
+    );
+    let (left, right) = sides(nested);
+    assert!(casts(left) && casts(right), "{}", p.dump());
+    // An OUTER side of another column type than the other side fails the enclosing operation.
+    planned(
+        "(SELECT a FROM t OUTER UNION SELECT b AS a FROM t) UNION SELECT a FROM t",
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
+    );
+    // So does one whose rows have the same fields in another order.
+    planned(
+        "(SELECT a, a AS b FROM t OUTER UNION SELECT a AS b, a FROM t) UNION SELECT a, a AS b FROM t",
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
+    );
+    // An OUTER side whose own sides differ in type is not retyped yet.
+    let sql = "(SELECT a FROM t OUTER INTERSECT SELECT b AS a FROM t) UNION SELECT a FROM t";
+    let (_, problems) = plan(sql);
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+    let why = message_of(sql, ProblemCode::NotImplemented);
+    assert!(
+        why.contains("an OUTER set operation whose sides differ in type"),
+        "{why}"
+    );
+    // Each OUTER kind keeps its OUTER and ALL flags when retyped.
+    for (sql, want) in [
+        (
+            "(SELECT a FROM t OUTER INTERSECT ALL SELECT a FROM t) UNION SELECT CAST(a AS BIGINT) AS a FROM t",
+            "Intersect",
+        ),
+        (
+            "(SELECT a FROM t OUTER EXCEPT ALL SELECT a FROM t) UNION SELECT CAST(a AS BIGINT) AS a FROM t",
+            "Except",
+        ),
+    ] {
+        let p = planned(sql, &[]);
+        let (rel, _, _) = set_op_of(&p);
+        let (nested, _) = sides(rel);
+        let got = match nested.op() {
+            RelOp::Intersect {
+                outer: true,
+                all: true,
+                ..
+            } => "Intersect",
+            RelOp::Except {
+                outer: true,
+                all: true,
+                ..
+            } => "Except",
+            _ => panic!("{sql}: {}", p.dump()),
+        };
+        assert_eq!(got, want, "{sql}");
+        let (left, right) = sides(nested);
+        assert!(casts(left) && casts(right), "{sql}: {}", p.dump());
+    }
+}
+
+#[test]
+fn an_outer_set_operation_under_another_outer_one_is_not_retyped() {
+    // An OUTER side of an OUTER operation is neither checked nor cast.
+    let p = planned(
+        "(SELECT a FROM t OUTER UNION SELECT b AS a FROM t) OUTER UNION SELECT a FROM t",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(PartiqlShape::Dynamic));
+    let (rel, outer, _) = set_op_of(&p);
+    assert!(outer, "{}", p.dump());
+    let (nested, right) = sides(rel);
+    let (l, r) = sides(nested);
+    assert!(!casts(l) && !casts(r) && !casts(right), "{}", p.dump());
+    // OUTER INTERSECT has its left side's columns, here the OUTER UNION's DYNAMIC one.
+    assert_eq!(
+        ty("(SELECT a FROM t OUTER UNION SELECT b AS a FROM t) OUTER INTERSECT SELECT a FROM t"),
+        bag(PartiqlShape::Dynamic)
+    );
+}
+
+#[test]
+fn outer_union_sides_are_one_column_of_the_same_name() {
+    // `SELECT *` and nested set operations are sides of one column too, so an OUTER UNION of
+    // them is typed, not NOT_IMPLEMENTED.
+    for sql in [
+        "SELECT * FROM t OUTER UNION SELECT a FROM t",
+        "SELECT a FROM t OUTER UNION (SELECT a FROM t UNION SELECT a FROM t)",
+        "(SELECT * FROM t OUTER UNION SELECT a FROM t) OUTER UNION SELECT DISTINCT b FROM t",
+    ] {
+        let p = planned(sql, &[]);
+        let (rel, _, _) = set_op_of(&p);
+        let (left, right) = sides(rel);
+        for side in [rel, left, right] {
+            let names: Vec<_> = side.ty().fields().iter().map(|f| f.name()).collect();
+            assert_eq!(names, ["_1"], "{sql}: {}", p.dump());
+        }
+    }
+}
+
+/// The message of the problem of `code` that planning `sql` reports.
+fn message_of(sql: &str, code: ProblemCode) -> String {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    problems
+        .problems
+        .iter()
+        .find(|p| p.code() == code)
+        .map(|p| p.message().to_string())
+        .unwrap_or_else(|| panic!("{sql}: no {code:?}"))
+}
+
+#[test]
+fn outer_set_operations_over_a_failed_side() {
+    // A failed side has no columns. OUTER INTERSECT and EXCEPT have the left side's: none
+    // when it is the left side that failed, and the `SELECT VALUE` over them stops typing.
+    let fail = "(SELECT a FROM t UNION SELECT b FROM t)";
+    planned(
+        &format!("{fail} OUTER EXCEPT SELECT a FROM t"),
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
+    );
+    planned(
+        &format!("{fail} OUTER INTERSECT SELECT a FROM t"),
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
+    );
+    let why = message_of(
+        &format!("{fail} OUTER INTERSECT SELECT a FROM t"),
+        ProblemCode::InternalError,
+    );
+    assert!(
+        why.contains("an OUTER INTERSECT over a failed set operation"),
+        "{why}"
+    );
+    // A failed right side leaves them typed by the left side.
+    for kind in ["INTERSECT", "EXCEPT"] {
+        let sql = format!("SELECT a FROM t OUTER {kind} {fail}");
+        let p = planned(&sql, &[ProblemCode::SetOpSchemaIncompatible]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])), "{sql}");
+    }
+    // An OUTER UNION of two failed sides has no columns either.
+    planned(
+        &format!("{fail} OUTER UNION {fail}"),
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
+    );
+    // The internal error names the OUTER operation's own cause: it checked no column types.
+    let why = message_of(
+        &format!("{fail} OUTER EXCEPT SELECT a FROM t"),
+        ProblemCode::InternalError,
+    );
+    assert!(
+        why.contains("an OUTER EXCEPT over a failed set operation"),
+        "{why}"
+    );
+    let why = message_of(
+        &format!("{fail} OUTER UNION {fail}"),
+        ProblemCode::InternalError,
+    );
+    assert!(
+        why.contains("an OUTER UNION of two failed set operations"),
+        "{why}"
+    );
+    // A set operation that is not OUTER keeps its cause.
+    let why = message_of(fail, ProblemCode::InternalError);
+    assert!(
+        why.contains("whose sides have no common column types"),
+        "{why}"
+    );
+    // One with one failed side is not typed yet.
+    for sql in [
+        format!("SELECT a FROM t OUTER UNION {fail}"),
+        format!("{fail} OUTER UNION SELECT a FROM t"),
+    ] {
+        let (_, problems) = plan(&sql);
+        assert_eq!(
+            problems,
+            [
+                ProblemCode::SetOpSchemaIncompatible,
+                ProblemCode::NotImplemented
+            ],
+            "{sql}"
+        );
+    }
 }
 
 #[test]
