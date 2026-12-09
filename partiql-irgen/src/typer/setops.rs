@@ -135,6 +135,8 @@ impl Typer<'_> {
                 (false, false) => match outer_union_columns(lhs.rel.ty(), rhs.rel.ty()) {
                     Some(columns) => Some(columns),
                     None => {
+                        // Sides of SELECT lists are one column of the same name: not reached.
+                        debug_assert!(false, "OUTER UNION sides of other degrees or names");
                         self.report(
                             ProblemCode::NotImplemented,
                             "not implemented yet: an OUTER UNION of sides of other degrees or \
@@ -505,7 +507,7 @@ fn has_dynamic(shape: &PartiqlShape) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{schema_units, shapes, Typer};
+    use super::{outer_union_columns, schema_units, shapes, Typer};
     use crate::problems::{Problem, ProblemCode};
     use partiql_ir::{Rex as IrRex, RexOp, StructEntry};
     use partiql_types::{PartiqlShape, Static, StructField};
@@ -608,5 +610,29 @@ mod tests {
                 assert!(problems.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn outer_union_columns_need_the_same_degree_and_names() {
+        use partiql_ir::{RelField, RelType};
+        let rel = |fields: &[(&str, PartiqlShape)]| {
+            RelType::new(
+                fields
+                    .iter()
+                    .map(|(n, t)| RelField::new(n.to_string(), t.clone()))
+                    .collect(),
+                false,
+            )
+        };
+        let one = rel(&[("_1", row("x"))]);
+        assert_eq!(outer_union_columns(&one, &one), Some(vec![row("x")]));
+        assert_eq!(
+            outer_union_columns(&one, &rel(&[("_1", row("y"))])),
+            Some(vec![PartiqlShape::Dynamic])
+        );
+        // Another degree, or another name.
+        let two = rel(&[("_1", row("x")), ("_2", row("x"))]);
+        assert_eq!(outer_union_columns(&one, &two), None);
+        assert_eq!(outer_union_columns(&one, &rel(&[("_2", row("x"))])), None);
     }
 }

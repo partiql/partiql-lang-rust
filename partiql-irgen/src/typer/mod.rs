@@ -176,7 +176,8 @@ impl<'s> Typer<'s> {
         if std::mem::take(&mut self.set_op_failed) {
             self.report(
                 ProblemCode::InternalError,
-                "typing stopped at a set operation whose sides have no common column types",
+                "typing stopped at a set operation with no columns: its sides have no common \
+                 column types, or it is over a failed set operation",
             );
             self.abort();
         }

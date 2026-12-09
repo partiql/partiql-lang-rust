@@ -2052,6 +2052,23 @@ fn outer_set_operations_over_a_failed_side() {
             ProblemCode::InternalError,
         ],
     );
+    // The internal error names both causes: the OUTER operation checked no column types.
+    let sql = format!("{fail} OUTER EXCEPT SELECT a FROM t");
+    let parsed = partiql_parser::Parser::default().parse(&sql).unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let internal = problems
+        .problems
+        .iter()
+        .find(|p| p.code() == ProblemCode::InternalError)
+        .expect("an internal error");
+    assert!(
+        internal.message().contains("over a failed set operation"),
+        "{}",
+        internal.message()
+    );
     // One with one failed side is not typed yet.
     let (_, problems) = plan(&format!("SELECT a FROM t OUTER UNION {fail}"));
     assert_eq!(
