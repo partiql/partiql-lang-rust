@@ -8,13 +8,14 @@
 //! EXPERIMENTAL: the planner types a part of the language and may change until the
 //! typed-plan RFC settles. Handled: FROM over sources (a table, a variable or any expression)
 //! and their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
-//! GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT, OFFSET, `SELECT DISTINCT`,
-//! `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, scalar subqueries, variables, paths
-//! (symbol, key and index steps), literals, struct, array and bag constructors, `TUPLEUNION`,
-//! nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`, `LIKE`,
-//! `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
-//! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
-//! `CURRENT_DATE`. Everything else (set operations, EXCLUDE, PIVOT/UNPIVOT, `FROM ... AT/BY`,
+//! `FROM ... AT`, `UNPIVOT` with `AT`, GROUP BY and the aggregation calls, HAVING, ORDER BY,
+//! LIMIT, OFFSET, `SELECT DISTINCT`, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`,
+//! EXCLUDE, `PIVOT`, `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists, scalar subqueries,
+//! variables, paths (symbol, key and index steps), literals, struct, array and bag
+//! constructors, `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and
+//! predicates (`IS`, `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along
+//! the session's routine path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes
+//! `CURRENT_USER` and `CURRENT_DATE`. Everything else (`OUTER` set operations, `FROM ... BY`,
 //! WITH, LET, GROUP AS, window functions, typed literals, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
@@ -97,7 +98,9 @@ pub const MAX_PROBLEMS: usize = 10_000;
 /// query block plans some 1,400 aggregation calls.
 ///
 /// Every node owns its type, so a reference to a row of W fields costs about W units: `SELECT *`
-/// over a table of W columns costs about W², which this allows up to some 1,400 columns. It
+/// over a table of W columns costs about W², which this allows up to some 1,400 columns; a set
+/// operation of two such sides costs twice that and more, so a `UNION` of two `SELECT *` over
+/// tables of some 1,000 columns is past it. It
 /// bounds the work and memory of planning: a star item copies its operand once per field,
 /// `TUPLEUNION` concatenates rows, and each reference to a binding carries the binding's type,
 /// so a short query could otherwise build a very large plan. Past it,

@@ -62,6 +62,9 @@ pub(crate) enum Rex {
     /// coerce one compared with an array constructor `[..]` to a row value instead; the AST
     /// does not tell `[a, b]` from the row value `(a, b)`, which is coerced to a scalar: #794.)
     Subquery(Box<Rel>),
+    /// `PIVOT value AT key` over the rows of a query block: `rel` is the projection of the key
+    /// then the value over them.
+    Pivot(Box<Rel>),
     /// A call of the scalar routine `name`, resolved by the typer.
     Call(Callee, Vec<Rex>),
     /// `CAST(operand AS target)`.
@@ -139,6 +142,10 @@ pub(crate) struct Rel {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RelOp {
     Scan(Rex),
+    /// `FROM x AS v AT i`: the values of `x` and their positions.
+    Iterate(Rex),
+    /// `FROM UNPIVOT x AS v AT k`: the keys and values of the struct `x`.
+    Unpivot(Rex),
     Filter(Box<Rel>, Rex),
     Project(Box<Rel>, Vec<Rex>),
     /// `left JOIN right ON condition` (a comma or `CROSS JOIN` is an inner join on `TRUE`).
@@ -152,8 +159,53 @@ pub(crate) enum RelOp {
     Offset(Box<Rel>, Rex),
     /// `SELECT DISTINCT`.
     Distinct(Box<Rel>),
+    /// `EXCLUDE` paths, in the order written.
+    Exclude(Box<Rel>, Vec<ExcludePath>),
+    /// `left UNION | INTERSECT | EXCEPT right`, `ALL` when the flag is set.
+    SetOp(SetKind, bool, Box<Rel>, Box<Rel>),
     /// A relation that could not be converted; its problem is already reported.
     Error,
+}
+
+/// An `EXCLUDE` path: a variable (one part, as written) and its steps.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ExcludePath {
+    pub root: IdentPart,
+    pub steps: Vec<ExcludeStep>,
+}
+
+/// A step of an [`ExcludePath`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExcludeStep {
+    /// `.name`: matched ignoring case.
+    Symbol(String),
+    /// `."name"` or `['name']`: matched exactly.
+    Key(String),
+    /// `[n]`.
+    Index(i32),
+    /// `[*]`.
+    CollWildcard,
+    /// `.*`.
+    StructWildcard,
+}
+
+/// The kind of a set operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetKind {
+    Union,
+    Intersect,
+    Except,
+}
+
+impl SetKind {
+    /// The operator's keyword, for messages.
+    pub(crate) fn keyword(self) -> &'static str {
+        match self {
+            SetKind::Union => "UNION",
+            SetKind::Intersect => "INTERSECT",
+            SetKind::Except => "EXCEPT",
+        }
+    }
 }
 
 /// The kind of a join.
@@ -270,7 +322,7 @@ fn for_each_child<'a>(rex: &'a Rex, f: &mut dyn FnMut(Child<'a>)) {
         Rex::TupleUnion(args) => args.iter().for_each(|a| match a {
             TupleUnionArg::Expr(e) | TupleUnionArg::Star(e, _) => x(e),
         }),
-        Rex::Select(rel) | Rex::Subquery(rel) => f(Child::Rel(rel)),
+        Rex::Select(rel) | Rex::Subquery(rel) | Rex::Pivot(rel) => f(Child::Rel(rel)),
         Rex::Case(operand, branches, default) => {
             if let Some(o) = operand {
                 x(o);
@@ -287,7 +339,7 @@ fn for_each_child<'a>(rex: &'a Rex, f: &mut dyn FnMut(Child<'a>)) {
 /// Calls `f` on each child of `rel`, in order.
 fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
     match &rel.op {
-        RelOp::Scan(r) => f(Child::Rex(r)),
+        RelOp::Scan(r) | RelOp::Iterate(r) | RelOp::Unpivot(r) => f(Child::Rex(r)),
         RelOp::Filter(i, r) | RelOp::Limit(i, r) | RelOp::Offset(i, r) => {
             f(Child::Rel(i));
             f(Child::Rex(r));
@@ -313,7 +365,11 @@ fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
             f(Child::Rel(i));
             keys.iter().for_each(|k| f(Child::Rex(&k.rex)));
         }
-        RelOp::Distinct(i) => f(Child::Rel(i)),
+        RelOp::Distinct(i) | RelOp::Exclude(i, _) => f(Child::Rel(i)),
+        RelOp::SetOp(_, _, l, r) => {
+            f(Child::Rel(l));
+            f(Child::Rel(r));
+        }
         RelOp::Error => {}
     }
 }
@@ -367,6 +423,7 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn Rewrite) -> Rex {
         ),
         Rex::Select(rel) => Rex::Select(block(rel, f)),
         Rex::Subquery(rel) => Rex::Subquery(block(rel, f)),
+        Rex::Pivot(rel) => Rex::Pivot(block(rel, f)),
         Rex::Case(operand, branches, default) => Rex::Case(
             operand.map(|o| Rc::new(rewrite_bottom_up(Rc::unwrap_or_clone(o), f))),
             branches
@@ -387,6 +444,8 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
     let r = |x: Box<Rel>, f: &mut dyn Rewrite| Box::new(rewrite_rel(*x, f));
     let op = match rel.op {
         RelOp::Scan(x) => RelOp::Scan(rewrite_bottom_up(x, f)),
+        RelOp::Iterate(x) => RelOp::Iterate(rewrite_bottom_up(x, f)),
+        RelOp::Unpivot(x) => RelOp::Unpivot(rewrite_bottom_up(x, f)),
         RelOp::Filter(i, x) => RelOp::Filter(r(i, f), rewrite_bottom_up(x, f)),
         RelOp::Limit(i, x) => RelOp::Limit(r(i, f), rewrite_bottom_up(x, f)),
         RelOp::Offset(i, x) => RelOp::Offset(r(i, f), rewrite_bottom_up(x, f)),
@@ -413,6 +472,8 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
                 .collect(),
         ),
         RelOp::Distinct(i) => RelOp::Distinct(r(i, f)),
+        RelOp::Exclude(i, paths) => RelOp::Exclude(r(i, f), paths),
+        RelOp::SetOp(k, all, left, right) => RelOp::SetOp(k, all, r(left, f), r(right, f)),
         RelOp::Error => RelOp::Error,
     };
     Rel { op, ..rel }
@@ -422,7 +483,9 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
 /// and aggregations (and an aggregation's qualifier), not those of nested blocks.
 pub(crate) fn block_names(rel: &Rel, f: &mut dyn FnMut(&str)) {
     match &rel.op {
-        RelOp::Scan(_) | RelOp::Error => rel.bindings.iter().for_each(|b| f(b)),
+        RelOp::Scan(_) | RelOp::Iterate(_) | RelOp::Unpivot(_) | RelOp::Error => {
+            rel.bindings.iter().for_each(|b| f(b))
+        }
         RelOp::Aggregate(..) => {
             rel.bindings.iter().for_each(|b| f(b));
             if let Some(q) = rel.qualifier.as_ref().and_then(|q| q.first()) {
@@ -459,7 +522,7 @@ pub(crate) fn var_roots<'a>(rex: &'a Rex, f: &mut dyn FnMut(&'a IdentPart)) {
 
 /// Whether `rex` holds a nested query block.
 pub(crate) fn has_query(rex: &Rex) -> bool {
-    if matches!(rex, Rex::Select(_) | Rex::Subquery(_)) {
+    if matches!(rex, Rex::Select(_) | Rex::Subquery(_) | Rex::Pivot(_)) {
         return true;
     }
     let mut found = false;

@@ -19,7 +19,8 @@ use partiql_value::Value;
 use rust_decimal::Decimal;
 
 use crate::internal::{
-    self, AggCall, CollKind, JoinKind, LitType, Rel, RelOp, Rex, SortKey, TupleUnionArg, VarScope,
+    self, AggCall, CollKind, ExcludePath, ExcludeStep, JoinKind, LitType, Rel, RelOp, Rex, SetKind,
+    SortKey, TupleUnionArg, VarScope,
 };
 use crate::normalize::{
     binder, is_session_attribute, select_item_counter, star_operand, StarOperand,
@@ -37,6 +38,9 @@ pub(crate) struct Converter<'p> {
     /// The aggregation calls of the query block being converted, while converting the clauses
     /// whose aggregation calls the block computes (its projection, `HAVING` and `ORDER BY`).
     aggs: Option<Vec<AggCall>>,
+    /// The names bound to positions (`AT`) and to unpivoted keys and values by the FROM
+    /// sources converted so far in the enclosing query blocks: values that need not be rows.
+    non_rows: Vec<String>,
     /// The work done so far that grows faster than the query text (comparing the parts of a
     /// projection with the GROUP BY keys, looking ORDER BY names up among the aliases), in
     /// units of [`crate::MAX_PLAN_SIZE`]. The plan's size starts at it when typing.
@@ -58,6 +62,7 @@ impl<'p> Converter<'p> {
             too_deep: false,
             limited: false,
             aggs: None,
+            non_rows: Vec::new(),
             work: 0,
             copied: 0,
             overworked: false,
@@ -204,6 +209,7 @@ impl<'p> Converter<'p> {
                     offset.is_some(),
                     sel.group_by.is_some(),
                     sel.having.is_some(),
+                    sel.exclude.is_some(),
                 ]
                 .into_iter()
                 .filter(|b| *b)
@@ -223,7 +229,17 @@ impl<'p> Converter<'p> {
                 Position::From => self.rel_source(e),
                 _ => self.expr(e),
             },
-            ast::QuerySet::BagOp(_) => self.not_implemented("UNION, INTERSECT and EXCEPT"),
+            ast::QuerySet::BagOp(op) => {
+                if pos == Position::Scalar {
+                    return self.not_implemented("a set operation as a scalar subquery");
+                }
+                // The set operation is a level of the plan above its sides.
+                let rel = self.nested_or(1, |c| c.set_op(&op.node), || None);
+                match rel {
+                    Some(rel) => Rex::Select(Box::new(rel)),
+                    None => Rex::Error,
+                }
+            }
             ast::QuerySet::Values(_) => self.not_implemented("VALUES"),
             ast::QuerySet::Table(_) => self.not_implemented("TABLE"),
             #[allow(unreachable_patterns)]
@@ -256,15 +272,82 @@ impl<'p> Converter<'p> {
     fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
         // A nested block's aggregations are its own.
         let outer_aggs = self.aggs.take();
+        // The names a block's FROM binds are visible in it and its nested blocks only.
+        let outer_names = self.non_rows.len();
         let out = self.select_at(sel, block);
+        self.non_rows.truncate(outer_names);
         self.aggs = outer_aggs;
         out
     }
 
-    fn select_at(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
-        if sel.exclude.is_some() {
-            return self.not_implemented("EXCLUDE");
+    /// `lhs UNION | INTERSECT | EXCEPT [ALL | DISTINCT] rhs` of two SELECT lists (or `SELECT *`,
+    /// or set operations of them): the set operation of the relations under their `SELECT
+    /// VALUE`s, bound by the left side's names; `None` when it cannot be converted (its problem
+    /// is reported). The OUTER forms, and sides of other kinds, are not converted yet.
+    fn set_op(&mut self, op: &ast::BagOpExpr) -> Option<Rel> {
+        let kind = match op.bag_op {
+            ast::BagOperator::Union => SetKind::Union,
+            ast::BagOperator::Intersect => SetKind::Intersect,
+            ast::BagOperator::Except => SetKind::Except,
+            _ => {
+                self.not_implemented("OUTER UNION, INTERSECT and EXCEPT");
+                return None;
+            }
+        };
+        let all = op.setq == Some(ast::SetQuantifier::All);
+        let left = self.set_operand(&op.lhs.node);
+        let right = self.set_operand(&op.rhs.node);
+        let (left, right) = (left?, right?);
+        let bindings = left.bindings.clone();
+        Some(Rel {
+            op: RelOp::SetOp(kind, all, Box::new(left), Box::new(right)),
+            bindings,
+            qualifier: None,
+        })
+    }
+
+    /// A side of a set operation: the relation of a SELECT list (or `SELECT *`) or of a nested
+    /// set operation, in parentheses or not.
+    fn set_operand(&mut self, q: &ast::Query) -> Option<Rel> {
+        match &q.set.node {
+            ast::QuerySet::Expr(e) if q.order_by.is_none() && q.limit_offset.is_none() => {
+                match &**e {
+                    ast::Expr::Query(inner) => self.set_operand(&inner.node),
+                    _ => {
+                        self.not_implemented("this side of a set operation");
+                        None
+                    }
+                }
+            }
+            ast::QuerySet::BagOp(op) if q.order_by.is_none() && q.limit_offset.is_none() => {
+                self.nested_or(1, |c| c.set_op(&op.node), || None)
+            }
+            // A side with its own ORDER BY or LIMIT (in parentheses) has no record.
+            ast::QuerySet::Select(_)
+                if is_sql_select(q) && q.order_by.is_none() && q.limit_offset.is_none() =>
+            {
+                match self.query(q, Position::From) {
+                    Rex::Select(rel) => Some(*rel),
+                    // The problem is reported.
+                    _ => None,
+                }
+            }
+            _ => {
+                self.not_implemented("this side of a set operation");
+                None
+            }
         }
+    }
+
+    fn select_at(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
+        // The EXCLUDE paths, converted before the clauses, as written.
+        let exclude = match &sel.exclude {
+            Some(e) => match self.exclude_paths(&e.node) {
+                Some(paths) => Some(paths),
+                None => return Rex::Error,
+            },
+            None => None,
+        };
         if sel.from_let.is_some() {
             return self.not_implemented("LET");
         }
@@ -276,18 +359,67 @@ impl<'p> Converter<'p> {
                 return self.not_implemented("GROUP PARTIAL BY");
             }
         }
-        if matches!(sel.project.node.kind, ast::ProjectionKind::ProjectPivot(_)) {
-            return self.not_implemented("PIVOT");
-        }
+        let pivot = match &sel.project.node.kind {
+            ast::ProjectionKind::ProjectPivot(p) => {
+                // Only `PIVOT .. FROM .. [WHERE ..]` has records.
+                if sel.group_by.is_some()
+                    || sel.having.is_some()
+                    || exclude.is_some()
+                    || sel.project.node.setq.is_some()
+                    || block.order_by.is_some()
+                    || block.limit.is_some()
+                    || block.offset.is_some()
+                {
+                    return self.not_implemented(
+                        "PIVOT with GROUP BY, HAVING, EXCLUDE, DISTINCT, ORDER BY, LIMIT or OFFSET",
+                    );
+                }
+                Some(p)
+            }
+            _ => None,
+        };
         let Some(from) = &sel.from else {
             return self.not_implemented("a query block without FROM");
         };
         // Unnamed FROM sources are numbered per query block.
         let mut sources = 0;
         let mut rel = self.from(&from.node.source, &mut sources);
+        if matches!(sel.project.node.kind, ast::ProjectionKind::ProjectStar) && binds_non_rows(&rel)
+        {
+            return self.not_implemented("SELECT * over FROM ... AT or UNPIVOT");
+        }
+        if let ast::ProjectionKind::ProjectList(items) = &sel.project.node.kind {
+            // Also a name of an enclosing block's or an earlier source's; a nearer binding of
+            // the same name is taken for it too.
+            let non_rows = &self.non_rows;
+            let over_non_row = items.iter().any(|item| {
+                matches!(
+                    star_operand(&item.node),
+                    Some(StarOperand::Expr(ast::Expr::VarRef(v)))
+                        if non_rows.iter().any(|n| part(&v.node.name).matches(n))
+                )
+            });
+            if over_non_row {
+                return self.not_implemented("x.* over a position or an UNPIVOT binding");
+            }
+        }
         if let Some(w) = &sel.where_clause {
             let predicate = self.expr(&w.node.expr);
             rel = over(rel, |r| RelOp::Filter(r, predicate));
+        }
+        if let Some(p) = pivot {
+            // The key, then the value, over the rows of the block.
+            self.aggs = Some(Vec::new());
+            let key = self.expr(&p.key);
+            let value = self.expr(&p.value);
+            if !self.aggs.take().unwrap_or_default().is_empty() {
+                return self.not_implemented("an aggregation call in PIVOT");
+            }
+            return Rex::Pivot(Box::new(Rel {
+                op: RelOp::Project(Box::new(rel), vec![key, value]),
+                bindings: vec!["key".to_string(), "value".to_string()],
+                qualifier: None,
+            }));
         }
 
         let keys: Vec<&ast::GroupKey> = sel
@@ -388,6 +520,10 @@ impl<'p> Converter<'p> {
             let limit = self.expr(limit);
             rel = over(rel, |r| RelOp::Limit(r, limit));
         }
+        // EXCLUDE applies to the rows the projection reads.
+        if let Some(paths) = exclude {
+            rel = over(rel, |r| RelOp::Exclude(r, paths));
+        }
         let mut rel = Rel {
             op: RelOp::Project(Box::new(rel), vec![constructor]),
             bindings: vec![name],
@@ -397,6 +533,51 @@ impl<'p> Converter<'p> {
             rel = over(rel, RelOp::Distinct);
         }
         Rex::Select(Box::new(rel))
+    }
+
+    /// The paths of `EXCLUDE`; `None` when one cannot be converted (its problem is reported).
+    fn exclude_paths(&mut self, e: &ast::Exclusion) -> Option<Vec<ExcludePath>> {
+        let mut paths = Vec::with_capacity(e.items.len());
+        for item in &e.items {
+            let item = &item.node;
+            let mut steps = Vec::with_capacity(item.steps.len());
+            for step in &item.steps {
+                steps.push(match step {
+                    ast::ExcludePathStep::PathProject(s) => match part(&s.node) {
+                        p if p.is_regular() => ExcludeStep::Symbol(p.text().to_string()),
+                        p => ExcludeStep::Key(p.text().to_string()),
+                    },
+                    ast::ExcludePathStep::PathIndex(l) => match &l.node {
+                        ast::Lit::CharStringLit(k) | ast::Lit::NationalCharStringLit(k) => {
+                            ExcludeStep::Key(k.clone())
+                        }
+                        other => match int_lit(other).and_then(|n| i32::try_from(n).ok()) {
+                            Some(n) => ExcludeStep::Index(n),
+                            None => {
+                                self.not_implemented("this EXCLUDE path step");
+                                return None;
+                            }
+                        },
+                    },
+                    ast::ExcludePathStep::PathForEach => ExcludeStep::CollWildcard,
+                    ast::ExcludePathStep::PathUnpivot => ExcludeStep::StructWildcard,
+                    #[allow(unreachable_patterns)]
+                    _ => {
+                        self.not_implemented("this EXCLUDE path step");
+                        return None;
+                    }
+                });
+            }
+            // Each step is a level of the plan below the exclusion.
+            if !self.nested_or(1 + steps.len(), |_| true, || false) {
+                return None;
+            }
+            paths.push(ExcludePath {
+                root: part(&item.root.node.name),
+                steps,
+            });
+        }
+        Some(paths)
     }
 
     /// The constructor of a query block's projection and the name of its binding, or `None`
@@ -665,23 +846,38 @@ impl<'p> Converter<'p> {
                     // An UNPIVOT without AT counts once more, for its key binding.
                     *sources += 1;
                 }
+                let at = fl.at_alias.as_ref().map(|a| a.value.clone());
                 let unsupported = match fl.kind {
-                    ast::FromLetKind::Scan if fl.at_alias.is_some() => Some("FROM ... AT"),
-                    ast::FromLetKind::Scan if fl.by_alias.is_some() => Some("FROM ... BY"),
-                    ast::FromLetKind::Scan => None,
-                    ast::FromLetKind::Unpivot => Some("UNPIVOT"),
+                    _ if fl.by_alias.is_some() => Some("FROM ... BY"),
+                    ast::FromLetKind::Unpivot if at.is_none() => Some("UNPIVOT without AT"),
+                    ast::FromLetKind::Scan | ast::FromLetKind::Unpivot => None,
                     _ => Some("this FROM source"),
                 };
-                let op = match unsupported {
-                    Some(what) => {
-                        self.not_implemented(what);
-                        RelOp::Error
+                if let Some(what) = unsupported {
+                    self.not_implemented(what);
+                    return Rel {
+                        op: RelOp::Error,
+                        bindings: vec![name],
+                        qualifier: None,
+                    };
+                }
+                let source = self.rel_source(&fl.expr);
+                let (op, bindings) = match (&fl.kind, at) {
+                    // The value, then its position.
+                    (ast::FromLetKind::Scan, Some(at)) => {
+                        self.non_rows.push(at.clone());
+                        (RelOp::Iterate(source), vec![name, at])
                     }
-                    None => RelOp::Scan(self.rel_source(&fl.expr)),
+                    // The key, then the value.
+                    (ast::FromLetKind::Unpivot, Some(at)) => {
+                        self.non_rows.extend([at.clone(), name.clone()]);
+                        (RelOp::Unpivot(source), vec![at, name])
+                    }
+                    _ => (RelOp::Scan(source), vec![name]),
                 };
                 Rel {
                     op,
-                    bindings: vec![name],
+                    bindings,
                     qualifier: None,
                 }
             }
@@ -934,6 +1130,16 @@ struct Block<'a> {
     order_by: Option<&'a ast::OrderByExpr>,
     limit: Option<&'a ast::Expr>,
     offset: Option<&'a ast::Expr>,
+}
+
+/// Whether the FROM relation `rel` binds a position (`AT`) or an unpivoted key or value: values
+/// that need not be rows.
+fn binds_non_rows(rel: &Rel) -> bool {
+    match &rel.op {
+        RelOp::Iterate(_) | RelOp::Unpivot(_) => true,
+        RelOp::Join(left, right, ..) => binds_non_rows(left) || binds_non_rows(right),
+        _ => false,
+    }
 }
 
 /// `rel` under the operator `op` makes of it, with the same bindings.

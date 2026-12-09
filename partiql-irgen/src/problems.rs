@@ -54,6 +54,17 @@ pub enum ProblemCode {
     /// column. An error, as in the reference typing results (`basics/subquery-01`); the subquery
     /// is typed as its first column (`DYNAMIC` without one).
     DegreeViolationScalarSubquery,
+    /// The two sides of a set operation (`UNION`, `INTERSECT`, `EXCEPT`) have a different number
+    /// of columns, or columns without a supertype, or a supertype holding `DYNAMIC`. An error,
+    /// as in the reference typing results (`unionSchemaCases/009`), which then report an
+    /// [`ProblemCode::InternalError`] and plan the whole statement as an error node; the typed
+    /// planner does the same.
+    SetOpSchemaIncompatible,
+    /// An `EXCLUDE` path names nothing in the type of its variable. A warning, as in the
+    /// reference typing results (`excludeCases/024`); the path is kept in the plan. Also
+    /// reported, with [`ProblemCode::VarRefNotFound`], for a path whose variable is no binding
+    /// or is ambiguous: that path is dropped from the plan, so it excludes nothing.
+    InvalidExcludePath,
     /// A type written in the query has a parameter out of range (a zero length, a decimal scale
     /// above its precision, ...).
     InvalidType,
@@ -86,6 +97,8 @@ impl ProblemCode {
             ProblemCode::UndefinedCast => "UNDEFINED_CAST",
             ProblemCode::TypeUnexpected => "TYPE_UNEXPECTED",
             ProblemCode::DegreeViolationScalarSubquery => "DEGREE_VIOLATION_SCALAR_SUBQUERY",
+            ProblemCode::SetOpSchemaIncompatible => "SET_OP_SCHEMA_INCOMPATIBLE",
+            ProblemCode::InvalidExcludePath => "INVALID_EXCLUDE_PATH",
             ProblemCode::InvalidType => "INVALID_TYPE",
             ProblemCode::InternalError => "INTERNAL_ERROR",
             ProblemCode::NotImplemented => "NOT_IMPLEMENTED",
@@ -104,9 +117,11 @@ impl ProblemCode {
             | ProblemCode::FunctionTypeMismatch
             | ProblemCode::AlwaysMissing
             | ProblemCode::UndefinedCast
-            | ProblemCode::TypeUnexpected => Severity::Warning,
+            | ProblemCode::TypeUnexpected
+            | ProblemCode::InvalidExcludePath => Severity::Warning,
             ProblemCode::VarRefAmbiguous
             | ProblemCode::DegreeViolationScalarSubquery
+            | ProblemCode::SetOpSchemaIncompatible
             | ProblemCode::FunctionNotFound
             | ProblemCode::FunctionAmbiguous
             | ProblemCode::InvalidType
@@ -253,7 +268,7 @@ impl ProblemListener for AbortOnError {
 mod tests {
     use super::*;
 
-    const ALL: [ProblemCode; 17] = [
+    const ALL: [ProblemCode; 19] = [
         ProblemCode::VarRefNotFound,
         ProblemCode::VarRefAmbiguous,
         ProblemCode::PathKeyNeverSucceeds,
@@ -266,6 +281,8 @@ mod tests {
         ProblemCode::UndefinedCast,
         ProblemCode::TypeUnexpected,
         ProblemCode::DegreeViolationScalarSubquery,
+        ProblemCode::SetOpSchemaIncompatible,
+        ProblemCode::InvalidExcludePath,
         ProblemCode::InvalidType,
         ProblemCode::InternalError,
         ProblemCode::NotImplemented,
@@ -286,6 +303,7 @@ mod tests {
             let errors = [
                 ProblemCode::VarRefAmbiguous,
                 ProblemCode::DegreeViolationScalarSubquery,
+                ProblemCode::SetOpSchemaIncompatible,
                 ProblemCode::FunctionNotFound,
                 ProblemCode::FunctionAmbiguous,
                 ProblemCode::InvalidType,
