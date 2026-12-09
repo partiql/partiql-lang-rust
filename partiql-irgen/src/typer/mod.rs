@@ -25,7 +25,8 @@
 //!   and `x.*` items becomes a struct constructor when every argument is a row;
 //! - `FROM x AS v AT i` binds `v` as a scan does, then `i` as a `BIGINT`; `UNPIVOT`: see
 //!   [`Typer::unpivot`]; `PIVOT` is an open `STRUCT`;
-//! - `UNION`, `INTERSECT` and `EXCEPT`: see [`setops`]; EXCLUDE: see [`exclude`].
+//! - `UNION`, `INTERSECT` and `EXCEPT`: see [`setops`]; EXCLUDE: see [`exclude`]; `WITH`: see
+//!   [`with`].
 //!
 //! Table schemas are first normalized to the typer's type set ([`shapes::normalize`]).
 //!
@@ -39,6 +40,7 @@ mod routines;
 mod scope;
 mod setops;
 pub(crate) mod shapes;
+mod with;
 
 use std::rc::Rc;
 
@@ -55,7 +57,7 @@ use crate::internal::{
 };
 use crate::problems::{Problem, ProblemCode};
 use routines::AggResolution;
-use scope::{Binding, Schema, Scopes, Strategy};
+use scope::{Binding, Root, Schema, Scopes, Strategy};
 
 /// A typed expression: the plan node and the type its parents see (which differs from the
 /// node's own type only for an error node).
@@ -89,6 +91,18 @@ pub(crate) struct Typer<'s> {
     /// The size of the plan built so far for the statement, from the work of converting it
     /// ([`crate::MAX_PLAN_SIZE`]).
     size: usize,
+    /// Whether the relation just typed is a set operation whose sides have no common column
+    /// types (or have such a set operation as a side): its enclosing `SELECT VALUE` then stops
+    /// typing (see [`Typer::stop_at_failed_set_op`]).
+    set_op_failed: bool,
+    /// How many calls, casts and aggregation calls the expression being typed is an argument or
+    /// operand of (see [`with`]: what retyping an inlined WITH element does not reach).
+    opaque: usize,
+    /// The `ALWAYS_MISSING` problems reported outside of any [`Typer::opaque`] context so far:
+    /// those that retyping the expression again would report again (see [`with`]).
+    recurring_missing: usize,
+    /// The WITH elements typed so far, visible to the rest of the statement (see [`with`]).
+    withs: Vec<with::Element>,
 }
 
 impl<'s> Typer<'s> {
@@ -105,6 +119,10 @@ impl<'s> Typer<'s> {
             limited,
             aborted: false,
             size,
+            set_op_failed: false,
+            opaque: 0,
+            recurring_missing: 0,
+            withs: Vec::new(),
         }
     }
 
@@ -142,6 +160,27 @@ impl<'s> Typer<'s> {
             return IrRex::error();
         }
         rex
+    }
+
+    /// After typing a query's relation: when it is a failed set operation, reports an internal
+    /// error and stops typing, as the reference typing results do (`unionSchemaCases/009`): its
+    /// `SELECT VALUE` has no column to construct its values from.
+    fn stop_at_failed_set_op(&mut self) {
+        if std::mem::take(&mut self.set_op_failed) {
+            self.report(
+                ProblemCode::InternalError,
+                "typing stopped at a set operation whose sides have no common column types",
+            );
+            self.abort();
+        }
+    }
+
+    /// Runs `f` as the typing of an argument or operand (see [`Typer::opaque`]).
+    fn opaquely<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.opaque += 1;
+        let out = f(self);
+        self.opaque -= 1;
+        out
     }
 
     /// Stops typing the statement: the rest is not typed and reports nothing more.
@@ -320,6 +359,7 @@ impl<'s> Typer<'s> {
                 self.set_op(rel, *kind, *all, left, right, outer)
             }
             RelOp::Exclude(input, paths) => self.exclude(input, paths, outer),
+            RelOp::With(input, elements) => self.with(input, elements, outer),
             RelOp::Error => self.error_rel(rel),
         }
     }
@@ -381,6 +421,7 @@ impl<'s> Typer<'s> {
                 }
             }
             Rex::Table(name, schema) => Typed::of(IrRex::table(schema.clone(), name.clone())),
+            Rex::With(index) => self.with_reference(*index),
             Rex::PathKey(root, key) => {
                 let root = self.rex(root, scopes, strategy);
                 let key = self.rex(key, scopes, strategy);
@@ -422,11 +463,12 @@ impl<'s> Typer<'s> {
             }
             Rex::TupleUnion(args) => self.tuple_union(args, scopes, strategy),
             Rex::Call(callee, args) => {
-                let args = args.iter().map(|a| self.rex(a, scopes, strategy)).collect();
+                let args =
+                    self.opaquely(|t| args.iter().map(|a| t.rex(a, scopes, strategy)).collect());
                 self.call(callee, args)
             }
             Rex::Cast(operand, target) => {
-                let operand = self.rex(operand, scopes, strategy);
+                let operand = self.opaquely(|t| t.rex(operand, scopes, strategy));
                 self.cast(operand, target)
             }
             Rex::Case(operand, branches, default) => {
@@ -435,10 +477,12 @@ impl<'s> Typer<'s> {
                     let condition = match operand {
                         // A simple CASE compares its operand with each WHEN value.
                         Some(operand) => {
-                            let args = vec![
-                                self.rex(operand, scopes, strategy),
-                                self.rex(when, scopes, strategy),
-                            ];
+                            let args = self.opaquely(|t| {
+                                vec![
+                                    t.rex(operand, scopes, strategy),
+                                    t.rex(when, scopes, strategy),
+                                ]
+                            });
                             let eq = self.call(&internal::Callee::Builtin("eq"), args);
                             self.charge(1 + shapes::size(&eq.ty));
                             eq
@@ -461,6 +505,7 @@ impl<'s> Typer<'s> {
             }
             Rex::Select(rel) => {
                 let rel = self.rel(rel, scopes).rel;
+                self.stop_at_failed_set_op();
                 let row = rel
                     .ty()
                     .fields()
@@ -474,7 +519,7 @@ impl<'s> Typer<'s> {
                 } else {
                     shapes::builder().new_bag_of(row)
                 };
-                let rel = self.retype_exclusions(rel, &ty);
+                let rel = self.retype_for_select(rel, &ty);
                 Typed::of(IrRex::select(ty, rel, constructor))
             }
             Rex::Subquery(rel) => self.subquery(rel, scopes),
@@ -634,11 +679,12 @@ impl<'s> Typer<'s> {
         let mut types = Vec::with_capacity(calls.len() + groups.len());
         let mut failures = Vec::new();
         for call in calls {
-            let typed: Vec<Typed> = call
-                .args
-                .iter()
-                .map(|a| self.rex(a, &scopes, Strategy::Local))
-                .collect();
+            let typed: Vec<Typed> = self.opaquely(|t| {
+                call.args
+                    .iter()
+                    .map(|a| t.rex(a, &scopes, Strategy::Local))
+                    .collect()
+            });
             let arity = typed.len();
             let args = if arity == 0 && call.name.matches("count") {
                 vec![Typed::of(IrRex::lit(
@@ -769,6 +815,7 @@ impl<'s> Typer<'s> {
     /// column of its row (`DYNAMIC` for a dynamic row).
     fn subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
         let rel = self.rel(rel, scopes).rel;
+        self.stop_at_failed_set_op();
         let row = rel
             .ty()
             .fields()
@@ -857,8 +904,19 @@ impl<'s> Typer<'s> {
         if !self.charge(lookup) {
             return None;
         }
-        if let Some((depth, offset)) = scopes.match_root(head) {
-            return Some(internal::to_path(Rex::Local { depth, offset }, parts));
+        match scopes.find_root(head) {
+            Root::Found(depth, offset) => {
+                return Some(internal::to_path(Rex::Local { depth, offset }, parts))
+            }
+            // As in the reference typing results, a name bound twice in the innermost scope that
+            // binds it is not looked up further out, nor among the WITH elements.
+            Root::Ambiguous => return None,
+            Root::Absent => {}
+        }
+        // A WITH element's name is looked up after every scope's bindings (the reference keeps
+        // the elements in the outermost scope); its parts after the first are a path on it.
+        if let Some(index) = self.with_named(head, id) {
+            return Some(internal::to_path(Rex::With(index), parts));
         }
         let all: Vec<&partiql_catalog::typed::IdentPart> = id.parts().collect();
         if all.len() < 2 {
@@ -1210,6 +1268,21 @@ impl<'s> Typer<'s> {
 /// depth check does for the shapes it nests, so with `max` at half of `partiql_ir::MAX_DEPTH` a
 /// plan it accepts passes that check.
 pub(crate) fn deeper_than(plan: &partiql_ir::Plan, max: usize) -> bool {
+    deeper_than_by(max, Deep::Plan(plan))
+}
+
+/// [`deeper_than`] for an expression.
+pub(crate) fn rex_deeper_than(rex: &IrRex, max: usize) -> bool {
+    deeper_than_by(max, Deep::Rex(rex))
+}
+
+/// What [`deeper_than_by`] measures.
+enum Deep<'a> {
+    Plan(&'a partiql_ir::Plan),
+    Rex(&'a IrRex),
+}
+
+fn deeper_than_by(max: usize, what: Deep<'_>) -> bool {
     struct Depth {
         cur: usize,
         max: usize,
@@ -1272,7 +1345,10 @@ pub(crate) fn deeper_than(plan: &partiql_ir::Plan, max: usize) -> bool {
         max,
         over: false,
     };
-    partiql_ir::Visitor::visit_plan(&mut d, plan);
+    match what {
+        Deep::Plan(plan) => partiql_ir::Visitor::visit_plan(&mut d, plan),
+        Deep::Rex(rex) => partiql_ir::Visitor::visit_rex(&mut d, rex),
+    }
     d.over
 }
 

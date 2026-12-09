@@ -58,7 +58,8 @@ pub enum ProblemCode {
     /// of columns, or columns without a supertype, or a supertype holding `DYNAMIC`. An error,
     /// as in the reference typing results (`unionSchemaCases/009`), which then report an
     /// [`ProblemCode::InternalError`] and plan the whole statement as an error node; the typed
-    /// planner does the same.
+    /// planner does the same. A failed side has no columns, so a set operation over one reports
+    /// this code too (`tpc_ds/query33`); typing stops at the enclosing `SELECT`.
     SetOpSchemaIncompatible,
     /// An `EXCLUDE` path names nothing in the type of its variable. A warning, as in the
     /// reference typing results (`excludeCases/024`); the path is kept in the plan. Also

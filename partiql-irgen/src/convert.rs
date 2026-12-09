@@ -171,17 +171,55 @@ impl<'p> Converter<'p> {
 
     pub(crate) fn statement(&mut self, stmt: &ast::Statement) -> Rex {
         match stmt {
-            ast::Statement::Query(q) => {
-                if q.with.is_some() {
-                    return self.not_implemented("WITH");
-                }
-                self.query(&q.query.node, Position::Top)
-            }
+            ast::Statement::Query(q) => match &q.with {
+                // The WITH is a level of the plan above the query.
+                Some(with) => self.nested(1, |c| c.with(&with.node, &q.query.node)),
+                None => self.query(&q.query.node, Position::Top),
+            },
             ast::Statement::Ddl(_) | ast::Statement::Dml(_) => {
                 self.not_implemented("DDL and DML statements")
             }
             #[allow(unreachable_patterns)]
             _ => self.not_implemented("this statement"),
+        }
+    }
+
+    /// `WITH name AS (query), .. body`: a `SELECT VALUE` over a `With` of the body's relation and
+    /// the elements' queries, as the reference typing results plan it (the typer inlines each
+    /// reference to an element). `WITH RECURSIVE`, a column list, and an element or a body that
+    /// is not a query are not converted yet.
+    fn with(&mut self, with: &ast::WithClause, body: &ast::Query) -> Rex {
+        if with.recursive {
+            return self.not_implemented("WITH RECURSIVE");
+        }
+        if with.withs.iter().any(|w| w.node.columns.is_some()) {
+            return self.not_implemented("a WITH column list");
+        }
+        let mut elements = Vec::with_capacity(with.withs.len());
+        let mut failed = false;
+        for w in &with.withs {
+            let rex = match &w.node.subquery.node {
+                ast::Expr::Query(q) => self.nested(1, |c| c.query(&q.node, Position::From)),
+                _ => self.not_implemented("a WITH element that is not a query"),
+            };
+            // Only a query is an element (one that failed has its problem reported).
+            if !matches!(rex, Rex::Select(_) | Rex::Error) {
+                failed = true;
+                self.not_implemented("a WITH element that is not a query");
+            }
+            elements.push((w.node.query_name.value.clone(), rex));
+        }
+        match self.query(body, Position::Top) {
+            Rex::Select(rel) if !failed => {
+                let bindings = rel.bindings.clone();
+                Rex::Select(Box::new(Rel {
+                    op: RelOp::With(rel, elements),
+                    bindings,
+                    qualifier: None,
+                }))
+            }
+            Rex::Select(_) | Rex::Error => Rex::Error,
+            _ => self.not_implemented("WITH over a query that is not a SELECT"),
         }
     }
 
@@ -1014,6 +1052,8 @@ impl<'p> Converter<'p> {
             ast::Expr::Overlaps(o) => self.overlaps(&o.node),
             ast::Expr::Case(c) => self.case(&c.node),
             ast::Expr::GraphMatch(_) => self.not_implemented("graph matching"),
+            ast::Expr::WindowCall(_) => self.not_implemented("window functions"),
+            ast::Expr::Map(_) => self.not_implemented("MAP constructors"),
             #[allow(unreachable_patterns)]
             _ => self.not_implemented("this expression"),
         }

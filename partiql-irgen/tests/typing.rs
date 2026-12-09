@@ -458,7 +458,9 @@ fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
         "SELECT x FROM t AS x BY i",
         "SELECT v FROM UNPIVOT {'a': 1} AS v",
         "PIVOT x.a AT x.b FROM t AS x ORDER BY x.a",
-        "WITH q AS (SELECT a FROM t) SELECT * FROM q",
+        "WITH RECURSIVE q AS (SELECT a FROM t) SELECT * FROM q",
+        "WITH q (x) AS (SELECT a FROM t) SELECT * FROM q",
+        "SELECT LAG(x.a) OVER (ORDER BY x.a) AS l FROM t AS x",
         "DATE '2020-01-01'",
     ] {
         let (_, problems) = plan(sql);
@@ -1851,9 +1853,31 @@ fn set_operations_without_common_column_types_stop_typing() {
         );
         assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{}", p.dump());
     }
-    // Typing stops: a later problem is not reported.
+    // As in the reference typing results (`tpc_ds/query33`), typing goes on to the enclosing
+    // set operation, whose failed side has no columns, and stops at the `SELECT VALUE` over
+    // them: the problems of the other side are reported, then a second
+    // SET_OP_SCHEMA_INCOMPATIBLE.
     planned(
         "SELECT a FROM t UNION SELECT b FROM t UNION SELECT nope FROM t",
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::VarRefNotFound,
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
+    );
+    // Two failed sides have the same (no) columns: one problem each, none for the outer one.
+    planned(
+        "(SELECT a FROM t UNION SELECT b FROM t) UNION (SELECT a FROM t UNION SELECT b FROM t)",
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
+    );
+    // Past the `SELECT VALUE`, typing stops: a later problem is not reported.
+    planned(
+        "SELECT y.a FROM (SELECT a FROM t UNION SELECT b FROM t) AS y WHERE nope",
         &[
             ProblemCode::SetOpSchemaIncompatible,
             ProblemCode::InternalError,
@@ -2449,4 +2473,206 @@ fn unpivot_of_an_empty_row_binds_a_string_key_and_a_dynamic_value() {
         ty("SELECT k, v FROM UNPIVOT {} AS v AT k"),
         bag(row(&[("k", string()), ("v", PartiqlShape::Dynamic)]))
     );
+}
+
+/// The `RelWith` under the root `SELECT VALUE` of `plan`.
+fn with_rel(plan: &Plan) -> &Rel {
+    let RexOp::Select { input, .. } = root(plan).op() else {
+        panic!("{}", plan.dump());
+    };
+    assert!(matches!(input.op(), RelOp::With { .. }), "{}", plan.dump());
+    input
+}
+
+#[test]
+fn with_elements_are_inlined_where_referenced() {
+    let p = planned("WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x", &[]);
+    let want = bag(row(&[("a", int())]));
+    assert_eq!(root(&p).ty(), &want);
+    let with = with_rel(&p);
+    let RelOp::With {
+        input, elements, ..
+    } = with.op()
+    else {
+        unreachable!()
+    };
+    // The RelWith is typed as the query under it.
+    assert_eq!(with.ty(), input.ty());
+    assert_eq!(elements.len(), 1);
+    assert_eq!(elements[0].name(), "q");
+    // As the reference records it, the element's own type is the statement's.
+    assert_eq!(elements[0].representation().ty(), &want);
+    // The FROM source `q` is the element's query itself, typed as the element's query.
+    let RelOp::Project { input: scan, .. } = input.op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Scan { rex, .. } = scan.op() else {
+        panic!("{}", p.dump());
+    };
+    assert!(matches!(rex.op(), RexOp::Select { .. }), "{}", p.dump());
+    assert_eq!(rex.ty(), &bag(row(&[("a", int())])));
+    // An element's own type is the statement's even when they differ.
+    let p = planned(
+        "WITH q AS (SELECT a FROM t) SELECT VALUE x.a FROM q AS x ORDER BY x.a",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &array(int()));
+    let RelOp::With { elements, .. } = with_rel(&p).op() else {
+        unreachable!()
+    };
+    assert_eq!(elements[0].representation().ty(), &array(int()));
+}
+
+#[test]
+fn with_elements_report_their_problems_once() {
+    // Referenced twice, typed once: one VAR_REF_NOT_FOUND.
+    planned(
+        "WITH q AS (SELECT nope FROM t) SELECT x.nope AS n FROM q AS x, q AS y",
+        &[ProblemCode::VarRefNotFound],
+    );
+    // Not referenced: still typed.
+    planned(
+        "WITH q AS (SELECT nope FROM t) SELECT a FROM t",
+        &[ProblemCode::VarRefNotFound],
+    );
+}
+
+#[test]
+fn with_elements_see_the_earlier_elements_only() {
+    // `q` is not visible to `p`, which is written before it.
+    planned(
+        "WITH p AS (SELECT x.a FROM q AS x), q AS (SELECT a FROM t) SELECT y.a FROM p AS y",
+        &[
+            ProblemCode::VarRefNotFound,
+            ProblemCode::PathSymbolNeverSucceeds,
+        ],
+    );
+    let p = planned(
+        "WITH q AS (SELECT a FROM t), p AS (SELECT x.a AS b FROM q AS x) SELECT y.b FROM p AS y",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("b", int())])));
+    // Nor is an element visible to itself.
+    planned(
+        "WITH q AS (SELECT x.a FROM q AS x) SELECT y.a FROM q AS y",
+        &[
+            ProblemCode::VarRefNotFound,
+            ProblemCode::PathSymbolNeverSucceeds,
+        ],
+    );
+}
+
+#[test]
+fn with_names_resolve_after_local_bindings_and_after_tables_in_from() {
+    // In FROM, tables come first: `t` is the table.
+    let p = planned(
+        "WITH t AS (SELECT 1 AS z FROM [1]) SELECT x.a FROM t AS x",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
+    // In an expression, the element comes before a table.
+    assert_eq!(
+        ty("WITH t AS (SELECT 1 AS z FROM [1]) SELECT VALUE t FROM [1] AS y"),
+        bag(bag(row(&[("z", int())])))
+    );
+    // A local binding of the name comes first.
+    assert_eq!(
+        ty("WITH q AS (SELECT a FROM t) SELECT VALUE q FROM [1] AS q"),
+        bag(int())
+    );
+    // A nested query block sees the elements, and a name's other parts are a path on it.
+    assert_eq!(
+        ty("WITH q AS (SELECT a FROM t) SELECT VALUE (SELECT VALUE z.a FROM q AS z) FROM [1] AS y"),
+        bag(bag(int()))
+    );
+}
+
+#[test]
+fn an_inlined_with_element_reports_its_always_missing_calls_again() {
+    // As in the reference typing results (`tpc_ds/query75`): once when typed, then once per
+    // reference.
+    planned(
+        "WITH q AS (SELECT MISSING + 1 AS m FROM t) SELECT x.m FROM q AS x, q AS y",
+        &[
+            ProblemCode::AlwaysMissing,
+            ProblemCode::AlwaysMissing,
+            ProblemCode::AlwaysMissing,
+        ],
+    );
+    // One under another call's argument is not reached again.
+    planned(
+        "WITH q AS (SELECT ABS(MISSING + 1) AS m FROM t) SELECT x.m FROM q AS x, q AS y",
+        &[ProblemCode::AlwaysMissing],
+    );
+    // An element inlined in a later element is reached again with it.
+    planned(
+        "WITH q AS (SELECT MISSING + 1 AS m FROM t), p AS (SELECT x.m FROM q AS x) \
+         SELECT y.m FROM p AS y",
+        &[
+            ProblemCode::AlwaysMissing,
+            ProblemCode::AlwaysMissing,
+            ProblemCode::AlwaysMissing,
+        ],
+    );
+}
+
+#[test]
+fn with_forms_without_a_record_are_reported() {
+    for sql in [
+        "WITH RECURSIVE q AS (SELECT a FROM t) SELECT x.a FROM q AS x",
+        "WITH q (x) AS (SELECT a FROM t) SELECT y.x FROM q AS y",
+    ] {
+        let (p, problems) = plan(sql);
+        assert!(problems.contains(&ProblemCode::NotImplemented), "{sql}");
+        assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{}", p.dump());
+    }
+}
+
+#[test]
+fn with_elements_are_bounded() {
+    // Each element references the previous one twice: the inlined copies double in size, and
+    // the plan size limit stops them.
+    let mut sql = String::from("WITH a0 AS (SELECT a FROM t)");
+    for i in 1..40 {
+        sql.push_str(&format!(
+            ", a{i} AS (SELECT x.a FROM a{} AS x, a{} AS y)",
+            i - 1,
+            i - 1
+        ));
+    }
+    sql.push_str(" SELECT z.a FROM a39 AS z");
+    let (_, problems) = plan(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+    // Each element nests the previous one: past the nesting limit an element is an error node.
+    let mut sql = String::from("WITH a0 AS (SELECT a FROM t)");
+    for i in 1..200 {
+        sql.push_str(&format!(", a{i} AS (SELECT x.a FROM a{} AS x)", i - 1));
+    }
+    sql.push_str(" SELECT z.a FROM a199 AS z");
+    let (_, problems) = plan(&sql);
+    assert!(
+        problems.contains(&ProblemCode::NestingTooDeep),
+        "{problems:?}"
+    );
+    // The ALWAYS_MISSING an inlined element repeats are bounded by the problem limit.
+    let mut sql = String::from("WITH a0 AS (SELECT MISSING + 1 AS m FROM t)");
+    for i in 1..40 {
+        sql.push_str(&format!(
+            ", a{i} AS (SELECT x.m FROM a{} AS x, a{} AS y)",
+            i - 1,
+            i - 1
+        ));
+    }
+    sql.push_str(" SELECT z.m FROM a39 AS z");
+    let (_, problems) = plan_unchecked(&sql);
+    // The limit's own problem, and the NESTING_TOO_DEEP of the plan's final depth check.
+    assert!(
+        problems.len() <= partiql_irgen::MAX_PROBLEMS + 2,
+        "{}",
+        problems.len()
+    );
+    assert!(problems.contains(&ProblemCode::LimitExceeded));
 }
