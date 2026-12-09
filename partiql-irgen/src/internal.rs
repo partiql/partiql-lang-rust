@@ -197,6 +197,17 @@ pub(crate) enum SetKind {
     Except,
 }
 
+impl SetKind {
+    /// The operator's keyword, for messages.
+    pub(crate) fn keyword(self) -> &'static str {
+        match self {
+            SetKind::Union => "UNION",
+            SetKind::Intersect => "INTERSECT",
+            SetKind::Except => "EXCEPT",
+        }
+    }
+}
+
 /// The kind of a join.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JoinKind {

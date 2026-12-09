@@ -2160,3 +2160,172 @@ fn an_ambiguous_exclude_variable_is_reported_as_any_ambiguous_variable() {
     );
     assert!(exclusions(&p).0.is_empty());
 }
+
+#[test]
+fn unpivot_of_a_dynamic_value_binds_dynamic_keys() {
+    // Its keys may be of any type (a map's, say): only a struct's are strings.
+    assert_eq!(
+        ty("SELECT k, v FROM anything AS a, UNPIVOT a AS v AT k"),
+        bag(row(&[
+            ("k", PartiqlShape::Dynamic),
+            ("v", PartiqlShape::Dynamic)
+        ]))
+    );
+    assert_eq!(
+        ty("SELECT VALUE k FROM opens AS o, UNPIVOT o AS v AT k"),
+        bag(string())
+    );
+}
+
+/// The value of the first field of the left side's projection of a set operation.
+fn left_field(p: &Plan) -> &Rex {
+    let RexOp::Select { input, .. } = root(p).op() else {
+        panic!("{}", p.dump());
+    };
+    let (RelOp::Union { left, .. } | RelOp::Intersect { left, .. } | RelOp::Except { left, .. }) =
+        input.op()
+    else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Project { projections, .. } = left.op() else {
+        panic!("{}", p.dump());
+    };
+    let RexOp::Struct { fields, .. } = projections[0].op() else {
+        panic!("{}", p.dump());
+    };
+    fields[0].value()
+}
+
+#[test]
+fn nested_rows_of_a_side_are_rebuilt_field_by_field() {
+    // A nested row of other names: rebuilt with the merged names, not cast whole.
+    let p = planned(
+        "SELECT {'x': a} AS s FROM t UNION SELECT {'y': a} AS s FROM t",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("s", row(&[("_", int())]))])));
+    let RexOp::Struct { fields, .. } = left_field(&p).op() else {
+        panic!("{}", p.dump());
+    };
+    assert!(
+        matches!(fields[0].key().op(), RexOp::Lit { value: partiql_value::Value::String(s), .. } if s.as_str() == "_"),
+        "{}",
+        p.dump()
+    );
+    // A nested field of another type: that field is cast.
+    let bigint = PartiqlShape::of(Static::Int64);
+    let p = planned(
+        "SELECT {'x': a} AS s FROM t UNION SELECT {'x': CAST(a AS BIGINT)} AS s FROM t",
+        &[],
+    );
+    let RexOp::Struct { fields, .. } = left_field(&p).op() else {
+        panic!("{}", p.dump());
+    };
+    assert!(
+        matches!(fields[0].value().op(), RexOp::Cast { .. }),
+        "{}",
+        p.dump()
+    );
+    assert_eq!(fields[0].value().ty(), &bigint);
+    // A nested row that is no constructor is not rebuilt yet.
+    let (_, problems) = plan(
+        "SELECT x AS s FROM t AS x UNION SELECT {'a': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x",
+    );
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+}
+
+#[test]
+fn a_select_star_side_is_coerced_too() {
+    let bigint = PartiqlShape::of(Static::Int64);
+    assert_eq!(
+        ty("SELECT * FROM t UNION SELECT CAST(a AS BIGINT) AS a, b FROM t"),
+        bag(row(&[("a", bigint), ("b", string())]))
+    );
+}
+
+/// The messages of the problems `sql` reports.
+fn messages(sql: &str) -> Vec<String> {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    problems
+        .problems
+        .iter()
+        .map(|p| p.message().to_string())
+        .collect()
+}
+
+#[test]
+fn a_set_operation_without_common_column_types_says_why() {
+    for (sql, why) in [
+        (
+            "SELECT a FROM t EXCEPT SELECT a, b FROM t",
+            "the sides of EXCEPT have 1 and 2 columns",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT b AS a FROM t",
+            "column 1 (a) of the sides of UNION has no common type (INTEGER and STRING)",
+        ),
+        (
+            "SELECT x.a FROM anything AS x INTERSECT SELECT a FROM t",
+            "column 1 (a) of the sides of INTERSECT has type DYNAMIC",
+        ),
+    ] {
+        let m = messages(sql);
+        assert_eq!(m.first().map(String::as_str), Some(why), "{sql}: {m:?}");
+    }
+}
+
+#[test]
+fn exclude_paths_merge_in_either_order() {
+    // A shorter path after a longer one removes the longer one.
+    let p = planned(
+        "SELECT * EXCLUDE x.a.b, x.a FROM [{'a': {'b': 1}, 'c': 2}] AS x",
+        &[],
+    );
+    let (ex, _) = exclusions(&p);
+    assert_eq!(ex.len(), 1);
+    assert_eq!(ex[0].items().len(), 1);
+    assert!(ex[0].items()[0].items().is_empty());
+    assert_eq!(root(&p).ty(), &bag(row(&[("c", int())])));
+}
+
+#[test]
+fn exclude_index_steps_bags_and_distinct() {
+    // An index changes no type.
+    let p = planned("SELECT * EXCLUDE n.arr[0] FROM nums AS n", &[]);
+    assert_eq!(root(&p).ty(), &ty("SELECT * FROM nums AS n"));
+    // An index on a row matches nothing.
+    planned(
+        "SELECT * EXCLUDE t.a[0] FROM t",
+        &[ProblemCode::InvalidExcludePath],
+    );
+    // A wildcard over a bag applies to its elements.
+    assert_eq!(
+        ty("SELECT * EXCLUDE x.r[*].a FROM [{'r': <<{'a': 1, 'b': 2}>>}] AS x"),
+        bag(row(&[("r", bag(row(&[("b", int())])))]))
+    );
+    // Under DISTINCT, the variable is typed as the result too.
+    let p = planned("SELECT DISTINCT * EXCLUDE t.a FROM t", &[]);
+    let RexOp::Select { input, .. } = root(&p).op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Distinct { input, .. } = input.op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Project { input, .. } = input.op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Exclude { exclusions, .. } = input.op() else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(exclusions[0].var().ty(), root(&p).ty());
+}
+
+#[test]
+fn an_unresolved_exclude_variable_names_both_causes() {
+    let m = messages("SELECT 1 AS q EXCLUDE x.b FROM t AS x, t AS X");
+    assert!(m[0].contains("no such variable, or ambiguous"), "{m:?}");
+}

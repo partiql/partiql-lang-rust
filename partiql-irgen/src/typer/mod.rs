@@ -517,33 +517,32 @@ impl<'s> Typer<'s> {
         }
     }
 
-    /// `UNPIVOT x AS v AT k`: the key is a `STRING`; the value is the type of the fields of a
-    /// `ROW` when they all have one, else `DYNAMIC`, and `DYNAMIC` for an open `STRUCT` or a
-    /// `DYNAMIC` value, as in the reference typing results.
+    /// `UNPIVOT x AS v AT k`, as in the reference typing results: over a `ROW` the key is a
+    /// `STRING` and the value the type of its fields when they all have one, else `DYNAMIC`; over
+    /// an open `STRUCT` the key is a `STRING` and the value `DYNAMIC`; over a `DYNAMIC` value
+    /// both are `DYNAMIC` (it may be a map, whose keys need not be strings).
     fn unpivot(&mut self, rel: &Rel, rex: &Rex, outer: &Scopes) -> TypedRel {
         let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
-        let value = match t.ty.kind() {
+        let string = || PartiqlShape::of(Static::String);
+        let types = match t.ty.kind() {
             Some(ShapeKind::Row) => match shapes::row_fields(&t.ty) {
                 Some(fields) if !fields.is_empty() => {
-                    Some(shapes::any_of(fields.iter().map(|(_, ty)| *ty)))
+                    Some((string(), shapes::any_of(fields.iter().map(|(_, ty)| *ty))))
                 }
                 _ => None,
             },
-            Some(ShapeKind::Struct | ShapeKind::Dynamic) => Some(PartiqlShape::Dynamic),
+            Some(ShapeKind::Struct) => Some((string(), PartiqlShape::Dynamic)),
+            Some(ShapeKind::Dynamic) => Some((PartiqlShape::Dynamic, PartiqlShape::Dynamic)),
             _ => None,
         };
-        let Some(value) = value else {
+        let Some((key, value)) = types else {
             self.report(
                 ProblemCode::NotImplemented,
                 "not implemented yet: UNPIVOT of a value that is not a struct, or of an empty row",
             );
             return self.error_rel(rel);
         };
-        let ty = relation(
-            &rel.bindings,
-            [PartiqlShape::of(Static::String), value],
-            false,
-        );
+        let ty = relation(&rel.bindings, [key, value], false);
         TypedRel {
             rel: IrRel::unpivot(ty, t.rex),
             missing: vec![false, false],

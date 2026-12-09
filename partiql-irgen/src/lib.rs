@@ -98,7 +98,9 @@ pub const MAX_PROBLEMS: usize = 10_000;
 /// query block plans some 1,400 aggregation calls.
 ///
 /// Every node owns its type, so a reference to a row of W fields costs about W units: `SELECT *`
-/// over a table of W columns costs about W², which this allows up to some 1,400 columns. It
+/// over a table of W columns costs about W², which this allows up to some 1,400 columns; a set
+/// operation of two such sides costs twice that and more, so a `UNION` of two `SELECT *` over
+/// tables of some 1,000 columns is past it. It
 /// bounds the work and memory of planning: a star item copies its operand once per field,
 /// `TUPLEUNION` concatenates rows, and each reference to a binding carries the binding's type,
 /// so a short query could otherwise build a very large plan. Past it,

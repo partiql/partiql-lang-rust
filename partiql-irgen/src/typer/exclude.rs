@@ -62,10 +62,14 @@ impl Typer<'_> {
             let [offset] = found.as_slice() else {
                 self.report(
                     ProblemCode::InvalidExcludePath,
-                    format!("EXCLUDE {}: no such variable", path_text(path)),
+                    format!(
+                        "EXCLUDE {}: no such variable, or ambiguous",
+                        path_text(path)
+                    ),
                 );
                 // A variable that names several bindings reports this code too, as any variable
-                // does (see `ProblemCode::VarRefNotFound`).
+                // does (see `ProblemCode::VarRefNotFound`). The path is dropped: the plan has no
+                // exclusion for it.
                 self.report(
                     ProblemCode::VarRefNotFound,
                     format!(
@@ -135,6 +139,12 @@ impl Typer<'_> {
         };
         match ty.kind() {
             Some(ShapeKind::Row) => {
+                if !matches!(
+                    step,
+                    ExcludeStep::Symbol(_) | ExcludeStep::Key(_) | ExcludeStep::StructWildcard
+                ) {
+                    return false;
+                }
                 let fields = shapes::row_fields(ty).unwrap_or_default();
                 // The step scans the row's fields.
                 if !self.charge(fields.len()) {
@@ -145,12 +155,6 @@ impl Typer<'_> {
                     .filter(|(n, _)| matches_field(step, n))
                     .map(|(_, t)| *t)
                     .collect();
-                if !matches!(
-                    step,
-                    ExcludeStep::Symbol(_) | ExcludeStep::Key(_) | ExcludeStep::StructWildcard
-                ) {
-                    return false;
-                }
                 if rest.is_empty() {
                     return !matched.is_empty() || *step == ExcludeStep::StructWildcard;
                 }
