@@ -37,11 +37,10 @@ impl Typer<'_> {
         outer: &Scopes,
     ) -> TypedRel {
         let visible = self.withs.len();
-        let mut typed_elements = Vec::with_capacity(elements.len());
         for (name, rex) in elements {
             let before = self.recurring_missing;
             let mut typed = self.rex(rex, outer, Strategy::Local);
-            let recurring = self.recurring_missing.saturating_sub(before);
+            let mut recurring = self.recurring_missing.saturating_sub(before);
             // An element inlines the earlier ones, so a chain of them could nest without bound;
             // past the limit, the element is an error node.
             if rex_deeper_than(&typed.rex, crate::MAX_NESTING) {
@@ -54,9 +53,10 @@ impl Typer<'_> {
                     ),
                     PartiqlShape::Dynamic,
                 );
+                // An error node has no calls to report again.
+                recurring = 0;
             }
             let size = plan_size(&typed.rex);
-            typed_elements.push(WithElement::new(name.clone(), typed.rex.clone()));
             self.withs.push(Element {
                 name: name.clone(),
                 typed,
@@ -65,7 +65,11 @@ impl Typer<'_> {
             });
         }
         let input = self.rel(input, outer);
-        self.withs.truncate(visible);
+        let typed_elements = self
+            .withs
+            .drain(visible..)
+            .map(|w| WithElement::new(w.name, w.typed.rex))
+            .collect();
         TypedRel {
             rel: IrRel::with(input.rel.ty().clone(), input.rel, typed_elements),
             missing: input.missing,
@@ -147,15 +151,22 @@ impl Typer<'_> {
                 input, elements, ..
             } => {
                 let input = self.retype_exclusions(*input, ty);
-                let elements = elements
-                    .into_iter()
-                    .map(|e| {
-                        let (name, rex) = e.into_parts();
-                        let (_, op) = rex.into_parts();
-                        WithElement::new(name, IrRex::from_parts(ty.clone(), op))
-                    })
-                    .collect();
-                self.charge(1 + shapes::size(ty));
+                // Each element holds a copy of `ty`: charged before it is made.
+                let cost = elements
+                    .len()
+                    .saturating_mul(shapes::size(ty).saturating_add(1));
+                let elements = if self.charge(cost) {
+                    elements
+                        .into_iter()
+                        .map(|e| {
+                            let (name, rex) = e.into_parts();
+                            let (_, op) = rex.into_parts();
+                            WithElement::new(name, IrRex::from_parts(ty.clone(), op))
+                        })
+                        .collect()
+                } else {
+                    elements
+                };
                 IrRel::with(rel_ty, input, elements)
             }
             other => self.retype_exclusions(IrRel::from_parts(rel_ty, other), ty),

@@ -909,14 +909,16 @@ impl<'s> Typer<'s> {
                 return Some(internal::to_path(Rex::Local { depth, offset }, parts))
             }
             // As in the reference typing results, a name bound twice in the innermost scope that
-            // binds it is not looked up further out, nor among the WITH elements.
-            Root::Ambiguous => return None,
-            Root::Absent => {}
-        }
-        // A WITH element's name is looked up after every scope's bindings (the reference keeps
-        // the elements in the outermost scope); its parts after the first are a path on it.
-        if let Some(index) = self.with_named(head, id) {
-            return Some(internal::to_path(Rex::With(index), parts));
+            // binds it is not looked up further out, nor among the WITH elements; it may still
+            // name a binding by its qualifier, below.
+            Root::Ambiguous => {}
+            Root::Absent => {
+                // A WITH element's name is looked up after every scope's bindings (the reference
+                // keeps the elements in the outermost scope); its other parts are a path on it.
+                if let Some(index) = self.with_named(head, id) {
+                    return Some(internal::to_path(Rex::With(index), parts));
+                }
+            }
         }
         let all: Vec<&partiql_catalog::typed::IdentPart> = id.parts().collect();
         if all.len() < 2 {

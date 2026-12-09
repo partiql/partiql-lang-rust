@@ -2676,3 +2676,36 @@ fn with_elements_are_bounded() {
     );
     assert!(problems.contains(&ProblemCode::LimitExceeded));
 }
+
+#[test]
+fn a_name_bound_twice_still_resolves_by_its_qualifier() {
+    // `x` is bound twice by the aggregation (the aliases `x` and `X`): the root is ambiguous, and
+    // `x.a` is then the key `a` qualified by `x`, as before WITH was planned.
+    planned(
+        "SELECT COUNT(*) AS n FROM t AS x GROUP BY x.a, x.b AS x, x.b AS X HAVING x.a > 1",
+        &[],
+    );
+}
+
+#[test]
+fn retyping_with_elements_for_the_statement_is_bounded() {
+    // Each element's own type is the statement's: a wide statement type over many elements is
+    // charged per element, so it stops at the plan size limit.
+    let mut sql = String::from("WITH e0 AS (SELECT VALUE 1 FROM <<1>>)");
+    for i in 1..3000 {
+        sql.push_str(&format!(", e{i} AS (SELECT VALUE 1 FROM <<1>>)"));
+    }
+    sql.push_str(" SELECT VALUE {");
+    for i in 0..3000 {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(&format!("'f{i}': 1"));
+    }
+    sql.push_str("} FROM <<1>> AS z");
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+}
