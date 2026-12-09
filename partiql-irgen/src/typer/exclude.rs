@@ -48,8 +48,7 @@ impl Typer<'_> {
         let mut trees: Vec<(usize, Vec<Node>)> = Vec::new();
         for path in paths {
             // The lookup scans the bindings, each comparison up to the name's length.
-            let units =
-                fields.len() * (1 + shapes::text_units(path.root.text().len())) + path.steps.len();
+            let units = lookup_units(fields.len(), path.root.text().len(), path.steps.len());
             if !self.charge(units) {
                 break;
             }
@@ -285,6 +284,14 @@ impl Typer<'_> {
     }
 }
 
+/// The cost of resolving an EXCLUDE path's variable among `bindings` bindings: a comparison
+/// with each, up to the name's length, and a unit per step.
+fn lookup_units(bindings: usize, name_len: usize, steps: usize) -> usize {
+    bindings
+        .saturating_mul(1 + shapes::text_units(name_len))
+        .saturating_add(steps)
+}
+
 /// Whether a struct step matches the field `name`.
 fn matches_field(step: &ExcludeStep, name: &str) -> bool {
     match step {
@@ -323,7 +330,7 @@ fn insert(nodes: &mut Vec<Node>, steps: &[ExcludeStep]) -> usize {
         node.children.clear();
         compared
     } else {
-        compared + insert(&mut node.children, rest)
+        compared.saturating_add(insert(&mut node.children, rest))
     }
 }
 
@@ -355,4 +362,32 @@ fn path_text(path: &ExcludePath) -> String {
         }
     }
     clip(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{insert, lookup_units, shapes, ExcludeStep, Node};
+
+    #[test]
+    fn a_root_lookup_cost_saturates() {
+        assert_eq!(lookup_units(usize::MAX, 64, 1), usize::MAX);
+        assert_eq!(lookup_units(2, 64, usize::MAX), usize::MAX);
+        assert_eq!(lookup_units(3, 64, 4), 3 * (1 + shapes::text_units(64)) + 4);
+    }
+
+    #[test]
+    fn merging_paths_counts_the_nodes_compared_at_each_level() {
+        let sym = |s: &str| ExcludeStep::Symbol(s.to_string());
+        let mut tree: Vec<Node> = Vec::new();
+        // An empty tree compares nothing.
+        assert_eq!(insert(&mut tree, &[sym("a"), sym("b")]), 0);
+        // One node at the root, then one below it.
+        assert_eq!(insert(&mut tree, &[sym("a"), sym("c")]), 2);
+        // One at the root, then two below `a`, then none below `b` (a leaf). The sum saturates,
+        // but no tree here can be large enough to reach `usize::MAX`.
+        assert_eq!(insert(&mut tree, &[sym("a"), sym("b"), sym("d")]), 3);
+        assert_eq!(insert(&mut tree, &[sym("e")]), 1);
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0].children.len(), 2);
+    }
 }

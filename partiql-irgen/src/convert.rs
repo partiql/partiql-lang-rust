@@ -722,10 +722,17 @@ impl<'p> Converter<'p> {
                 let added: usize = self.aggs.as_ref().map_or(0, |aggs| {
                     aggs.iter()
                         .skip(calls)
-                        .map(|c| 1 + c.args.iter().map(internal::node_count).sum::<usize>())
-                        .sum()
+                        .map(|c| {
+                            c.args
+                                .iter()
+                                .map(internal::node_count)
+                                .fold(1, usize::saturating_add)
+                        })
+                        .fold(0, usize::saturating_add)
                 });
-                let nodes = (internal::node_count(&rex) + added).saturating_sub(inner);
+                let nodes = internal::node_count(&rex)
+                    .saturating_add(added)
+                    .saturating_sub(inner);
                 if self.charge_copy(nodes) {
                     rex
                 } else {

@@ -173,7 +173,7 @@ impl<'s> Typer<'s> {
         }
         let problem = Problem::new(code, message);
         // A problem's message is kept until planning ends, so it counts toward the plan size.
-        self.charge(1 + shapes::text_units(problem.message().len()));
+        self.charge(shapes::text_units(problem.message().len()).saturating_add(1));
         self.problems.push(problem);
     }
 
@@ -181,14 +181,14 @@ impl<'s> Typer<'s> {
     /// the scope its parent sees.
     fn rel(&mut self, rel: &Rel, outer: &Scopes) -> TypedRel {
         let out = self.rel_at(rel, outer);
-        let schema_size: usize = out
+        let schema_size = out
             .rel
             .ty()
             .fields()
             .iter()
             .map(|f| shapes::size(f.ty()))
-            .sum();
-        self.charge(1 + 2 * (schema_size + names_size(&out.rel)));
+            .fold(names_size(&out.rel), usize::saturating_add);
+        self.charge(shapes::cast_units(schema_size));
         out
     }
 
@@ -335,7 +335,11 @@ impl<'s> Typer<'s> {
             };
         }
         let t = self.rex_at(rex, scopes, strategy);
-        self.charge(1 + shapes::size(t.rex.ty()) + literal_size(&t.rex));
+        self.charge(
+            shapes::size(t.rex.ty())
+                .saturating_add(literal_size(&t.rex))
+                .saturating_add(1),
+        );
         t
     }
 
@@ -440,7 +444,7 @@ impl<'s> Typer<'s> {
                                 self.rex(when, scopes, strategy),
                             ];
                             let eq = self.call(&internal::Callee::Builtin("eq"), args);
-                            self.charge(1 + shapes::size(&eq.ty));
+                            self.charge(shapes::size(&eq.ty).saturating_add(1));
                             eq
                         }
                         None => self.rex(when, scopes, strategy),
@@ -665,7 +669,7 @@ impl<'s> Typer<'s> {
                         .map(|(a, cast)| match cast {
                             None => a.rex,
                             Some(target) => {
-                                self.charge(1 + 2 * shapes::size(&target));
+                                self.charge(shapes::cast_units(shapes::size(&target)));
                                 IrRex::cast(target.clone(), a.rex, target)
                             }
                         })
@@ -851,9 +855,14 @@ impl<'s> Typer<'s> {
         let head = parts.next()?;
         // A lookup scans the bindings in scope (an aggregation may bind many), each comparison
         // up to the name's length.
-        let lookup = scopes
-            .binding_count()
-            .saturating_mul(1 + shapes::text_units(id.parts().map(|p| p.text().len()).sum()));
+        let lookup = scopes.binding_count().saturating_mul(
+            shapes::text_units(
+                id.parts()
+                    .map(|p| p.text().len())
+                    .fold(0, usize::saturating_add),
+            )
+            .saturating_add(1),
+        );
         if !self.charge(lookup) {
             return None;
         }
@@ -1094,14 +1103,19 @@ impl<'s> Typer<'s> {
                         .filter(|p| p.code() != ProblemCode::LimitExceeded)
                         .cloned()
                         .collect();
-                    if self.problems.len() + 2 * again.len() > crate::MAX_PROBLEMS {
+                    if self
+                        .problems
+                        .len()
+                        .saturating_add(again.len().saturating_mul(2))
+                        > crate::MAX_PROBLEMS
+                    {
                         self.limit_exceeded("too many problems: star items repeat no more");
                     } else {
-                        let units: usize = again
+                        let units = again
                             .iter()
                             .map(|p| shapes::text_units(p.message().len()) + 1)
-                            .sum();
-                        self.charge(2 * units);
+                            .fold(0, usize::saturating_add);
+                        self.charge(units.saturating_mul(2));
                         self.problems.extend(again.iter().cloned());
                         self.problems.extend(again);
                     }
@@ -1310,7 +1324,7 @@ fn names_size(rel: &IrRel) -> usize {
         .fields()
         .iter()
         .map(|f| shapes::text_units(f.name().len()))
-        .sum()
+        .fold(0, usize::saturating_add)
 }
 
 /// The size of `rex` in plan-size units: its `Rex` and `Rel` nodes and the size of every type
@@ -1319,11 +1333,11 @@ fn plan_size(rex: &IrRex) -> usize {
     struct Count(usize);
     impl partiql_ir::Visitor for Count {
         fn visit_rex(&mut self, rex: &IrRex) {
-            self.0 = self.0.saturating_add(1 + literal_size(rex));
+            self.0 = self.0.saturating_add(literal_size(rex).saturating_add(1));
             partiql_ir::visit::walk_rex(self, rex);
         }
         fn visit_rel(&mut self, rel: &IrRel) {
-            self.0 = self.0.saturating_add(1 + names_size(rel));
+            self.0 = self.0.saturating_add(names_size(rel).saturating_add(1));
             partiql_ir::visit::walk_rel(self, rel);
         }
         fn visit_shape(&mut self, shape: &PartiqlShape) {
@@ -1492,4 +1506,45 @@ fn has_outer_reference(rel: &IrRel) -> bool {
     };
     partiql_ir::Visitor::visit_rel(&mut v, rel);
     v.found
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// A session with no tables, for typers built in unit tests.
+    pub(crate) fn session() -> Session {
+        Session::builder()
+            .catalog(partiql_catalog::typed::SYSTEM_CATALOG_NAME)
+            .build()
+            .unwrap()
+    }
+
+    /// The codes of `problems`, in order.
+    pub(crate) fn codes(problems: &[Problem]) -> Vec<ProblemCode> {
+        problems.iter().map(Problem::code).collect()
+    }
+
+    #[test]
+    fn a_saturated_charge_stops_at_the_plan_size_limit() {
+        let session = session();
+        // From an empty plan: the charge saturates, fails, and the limit is reported once.
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        assert!(!typer.charge(usize::MAX));
+        assert!(typer.exhausted());
+        assert_eq!(typer.size, usize::MAX);
+        assert!(!typer.charge(usize::MAX));
+        assert!(!typer.charge(1));
+        assert_eq!(typer.size, usize::MAX);
+        assert_eq!(codes(&problems), [ProblemCode::LimitExceeded]);
+        // From just at the limit: still within it, then past it.
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, crate::MAX_PLAN_SIZE);
+        assert!(typer.charge(0));
+        assert!(!typer.exhausted());
+        assert!(!typer.charge(usize::MAX));
+        assert!(typer.exhausted());
+        assert_eq!(codes(&problems), [ProblemCode::LimitExceeded]);
+    }
 }
