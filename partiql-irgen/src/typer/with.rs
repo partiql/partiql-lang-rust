@@ -10,7 +10,7 @@
 //!   `SELECT VALUE`, as the reference records it (its query's relation keeps its own type).
 
 use partiql_catalog::typed::{IdentPart, Identifier};
-use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, WithElement};
+use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};
 use partiql_types::PartiqlShape;
 
 use super::scope::{Scopes, Strategy};
@@ -160,6 +160,10 @@ impl Typer<'_> {
                         .into_iter()
                         .map(|e| {
                             let (name, rex) = e.into_parts();
+                            // An element that is not planned stays an error node, typed dynamic.
+                            if matches!(rex.op(), IrRexOp::Error { .. }) {
+                                return WithElement::new(name, rex);
+                            }
                             let (_, op) = rex.into_parts();
                             WithElement::new(name, IrRex::from_parts(ty.clone(), op))
                         })

@@ -2629,6 +2629,19 @@ fn with_forms_without_a_record_are_reported() {
 }
 
 #[test]
+fn a_with_element_that_is_not_planned_keeps_the_plan_valid() {
+    // An element that fails to convert is an error node; it stays one, typed dynamic, when the
+    // elements are retyped for the statement (`plan` checks the plan's invariants).
+    for sql in [
+        "WITH q AS (<<1,2>>) SELECT x FROM q AS x",
+        "WITH q AS (SELECT x.a FROM t AS x GROUP BY x.a GROUP AS g) SELECT a FROM t",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(problems.contains(&ProblemCode::NotImplemented), "{sql}");
+    }
+}
+
+#[test]
 fn with_elements_are_bounded() {
     // Each element references the previous one twice: the inlined copies double in size, and
     // the plan size limit stops them.
