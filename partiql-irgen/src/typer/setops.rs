@@ -105,7 +105,7 @@ impl Typer<'_> {
             .map(|(f, t)| partiql_ir::RelField::new(f.name(), t.clone()))
             .collect();
         // The retyped schema is a new one in the plan.
-        if !self.charge(columns.iter().map(shapes::size).sum()) {
+        if !self.charge(schema_units(columns.iter().map(shapes::size))) {
             return None;
         }
         let ty = RelType::new(fields, ordered);
@@ -173,7 +173,7 @@ impl Typer<'_> {
                     return None;
                 }
                 // The cast carries its target twice (its type and its target).
-                if !self.charge(1 + 2 * shapes::size(target)) {
+                if !self.charge(cast_units(shapes::size(target))) {
                     return None;
                 }
                 return Some(IrRex::cast(target.clone(), rex, target.clone()));
@@ -202,7 +202,7 @@ impl Typer<'_> {
                     value: Value::String(_),
                     ..
                 } => {
-                    if !self.charge(1 + shapes::text_units(name.len())) {
+                    if !self.charge(shapes::text_units(name.len()).saturating_add(1)) {
                         return None;
                     }
                     IrRex::lit(PartiqlShape::of(Static::String), Value::from(name))
@@ -214,6 +214,17 @@ impl Typer<'_> {
         }
         Some(IrRex::struct_(target.clone(), entries))
     }
+}
+
+/// The cost of a retyped schema whose columns' types have the sizes `sizes`.
+fn schema_units(sizes: impl Iterator<Item = usize>) -> usize {
+    sizes.fold(0, usize::saturating_add)
+}
+
+/// The cost of a cast to a type of size `size`: the node, and its target held twice (its type
+/// and its target).
+fn cast_units(size: usize) -> usize {
+    size.saturating_mul(2).saturating_add(1)
 }
 
 /// The supertype of each pair of the two sides' columns, or why there is none: the sides differ
@@ -327,5 +338,18 @@ fn has_dynamic(shape: &PartiqlShape) -> bool {
             _ => shape.kind() == Some(ShapeKind::Variant),
         },
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cast_units, schema_units};
+
+    #[test]
+    fn set_operation_costs_saturate() {
+        assert_eq!(cast_units(usize::MAX / 2 + 1), usize::MAX);
+        assert_eq!(cast_units(3), 7);
+        assert_eq!(schema_units([usize::MAX, 1].into_iter()), usize::MAX);
+        assert_eq!(schema_units([2, 3].into_iter()), 5);
     }
 }

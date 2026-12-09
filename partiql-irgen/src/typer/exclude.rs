@@ -48,8 +48,7 @@ impl Typer<'_> {
         let mut trees: Vec<(usize, Vec<Node>)> = Vec::new();
         for path in paths {
             // The lookup scans the bindings, each comparison up to the name's length.
-            let units =
-                fields.len() * (1 + shapes::text_units(path.root.text().len())) + path.steps.len();
+            let units = lookup_units(fields.len(), path.root.text().len(), path.steps.len());
             if !self.charge(units) {
                 break;
             }
@@ -285,6 +284,14 @@ impl Typer<'_> {
     }
 }
 
+/// The cost of resolving an EXCLUDE path's variable among `bindings` bindings: a comparison
+/// with each, up to the name's length, and a unit per step.
+fn lookup_units(bindings: usize, name_len: usize, steps: usize) -> usize {
+    bindings
+        .saturating_mul(1 + shapes::text_units(name_len))
+        .saturating_add(steps)
+}
+
 /// Whether a struct step matches the field `name`.
 fn matches_field(step: &ExcludeStep, name: &str) -> bool {
     match step {
@@ -323,7 +330,7 @@ fn insert(nodes: &mut Vec<Node>, steps: &[ExcludeStep]) -> usize {
         node.children.clear();
         compared
     } else {
-        compared + insert(&mut node.children, rest)
+        compared.saturating_add(insert(&mut node.children, rest))
     }
 }
 
@@ -355,4 +362,16 @@ fn path_text(path: &ExcludePath) -> String {
         }
     }
     clip(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup_units;
+
+    #[test]
+    fn a_root_lookup_cost_saturates() {
+        assert_eq!(lookup_units(usize::MAX, 64, 1), usize::MAX);
+        assert_eq!(lookup_units(2, 64, usize::MAX), usize::MAX);
+        assert_eq!(lookup_units(3, 64, 4), 3 * 3 + 4);
+    }
 }

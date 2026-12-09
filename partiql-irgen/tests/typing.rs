@@ -2023,12 +2023,11 @@ fn at_binds_each_position_as_a_bigint() {
         root(&p).ty(),
         &bag(row(&[
             ("x", row(&[("a", int()), ("b", string())])),
-            ("i", bigint)
+            ("i", bigint.clone())
         ]))
     );
     // Over a bag or a value that is no collection, the position is MISSING at run time; it is
     // still typed BIGINT.
-    let bigint = PartiqlShape::of(Static::Int64);
     for sql in [
         "SELECT i FROM 1 AS x AT i",
         "SELECT i FROM <<1, 2>> AS x AT i",
