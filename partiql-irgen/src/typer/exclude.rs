@@ -366,12 +366,12 @@ fn path_text(path: &ExcludePath) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::lookup_units;
+    use super::{lookup_units, shapes};
 
     #[test]
     fn a_root_lookup_cost_saturates() {
         assert_eq!(lookup_units(usize::MAX, 64, 1), usize::MAX);
         assert_eq!(lookup_units(2, 64, usize::MAX), usize::MAX);
-        assert_eq!(lookup_units(3, 64, 4), 3 * 3 + 4);
+        assert_eq!(lookup_units(3, 64, 4), 3 * (1 + shapes::text_units(64)) + 4);
     }
 }
