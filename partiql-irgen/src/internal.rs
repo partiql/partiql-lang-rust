@@ -164,8 +164,14 @@ pub(crate) enum RelOp {
     Distinct(Box<Rel>),
     /// `EXCLUDE` paths, in the order written.
     Exclude(Box<Rel>, Vec<ExcludePath>),
-    /// `left UNION | INTERSECT | EXCEPT right`, `ALL` when the flag is set.
-    SetOp(SetKind, bool, Box<Rel>, Box<Rel>),
+    /// `left [OUTER] UNION | INTERSECT | EXCEPT [ALL] right`.
+    SetOp {
+        kind: SetKind,
+        all: bool,
+        outer: bool,
+        left: Box<Rel>,
+        right: Box<Rel>,
+    },
     /// `WITH name AS (query), .. input`: the statement's query over its WITH elements, each a
     /// name and its query, in the order written.
     With(Box<Rel>, Vec<(String, Rex)>),
@@ -377,9 +383,9 @@ fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
             keys.iter().for_each(|k| f(Child::Rex(&k.rex)));
         }
         RelOp::Distinct(i) | RelOp::Exclude(i, _) => f(Child::Rel(i)),
-        RelOp::SetOp(_, _, l, r) => {
-            f(Child::Rel(l));
-            f(Child::Rel(r));
+        RelOp::SetOp { left, right, .. } => {
+            f(Child::Rel(left));
+            f(Child::Rel(right));
         }
         RelOp::With(i, elements) => {
             elements.iter().for_each(|(_, r)| f(Child::Rex(r)));
@@ -491,7 +497,19 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
         ),
         RelOp::Distinct(i) => RelOp::Distinct(r(i, f)),
         RelOp::Exclude(i, paths) => RelOp::Exclude(r(i, f), paths),
-        RelOp::SetOp(k, all, left, right) => RelOp::SetOp(k, all, r(left, f), r(right, f)),
+        RelOp::SetOp {
+            kind,
+            all,
+            outer,
+            left,
+            right,
+        } => RelOp::SetOp {
+            kind,
+            all,
+            outer,
+            left: r(left, f),
+            right: r(right, f),
+        },
         RelOp::With(i, elements) => {
             let elements = elements
                 .into_iter()

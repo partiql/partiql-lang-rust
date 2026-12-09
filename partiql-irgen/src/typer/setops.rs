@@ -18,6 +18,16 @@
 //!
 //! A side's EXCLUDE variables keep the types of their bindings: the side is no `SELECT` of its
 //! own (see [`super::exclude`]).
+//!
+//! An `OUTER` set operation, as in the reference typing results, neither checks its sides
+//! against each other nor casts them: `OUTER INTERSECT` and `OUTER EXCEPT` have the left side's
+//! columns, and each column of an `OUTER UNION` has the type of both sides' columns when that is
+//! one type, else `DYNAMIC` (a row's fields compare in order).
+//! It reports no problem of its own. A failed side has no columns: an `OUTER INTERSECT` or
+//! `OUTER EXCEPT` whose left side failed, or an `OUTER UNION` of two failed sides, then fails
+//! too; an `OUTER UNION` of one failed side reports [`ProblemCode::NotImplemented`]. As a side of
+//! another set operation, an `OUTER` one keeps its flag and is retyped with its sides like any
+//! other; one whose own sides' types differ reports [`ProblemCode::NotImplemented`].
 
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, RelType, Rex as IrRex, RexOp, StructEntry};
 use partiql_types::lattice::common_supertype;
@@ -31,14 +41,15 @@ use crate::internal::{Rel, SetKind};
 use crate::problems::ProblemCode;
 
 impl Typer<'_> {
-    /// `left <kind> [ALL] right`, typed over `outer` (each side is a query of its own).
+    /// `left [OUTER] <kind> [ALL] right` (`OUTER` when `is_outer`), typed over `outer` (each
+    /// side is a query of its own).
     pub(super) fn set_op(
         &mut self,
         rel: &Rel,
         kind: SetKind,
         all: bool,
-        left: &Rel,
-        right: &Rel,
+        is_outer: bool,
+        (left, right): (&Rel, &Rel),
         outer: &Scopes,
     ) -> TypedRel {
         // Whether each side is a set operation that failed (see `Typer::set_op_failed`).
@@ -49,6 +60,9 @@ impl Typer<'_> {
         // Past the plan size limit the sides are error nodes, not a schema mismatch.
         if self.aborted || self.exhausted() {
             return self.error_rel(rel);
+        }
+        if is_outer {
+            return self.outer_set_op(rel, kind, all, (lhs, left_failed), (rhs, right_failed));
         }
         if left_failed || right_failed {
             // As in the reference typing results (`tpc_ds/query33`): a failed side has no
@@ -106,9 +120,80 @@ impl Typer<'_> {
         }
     }
 
+    /// `left OUTER <kind> [ALL] right` of the typed sides, each with whether it is a set operation
+    /// that failed (see the module docs).
+    fn outer_set_op(
+        &mut self,
+        rel: &Rel,
+        kind: SetKind,
+        all: bool,
+        (lhs, left_failed): (TypedRel, bool),
+        (rhs, right_failed): (TypedRel, bool),
+    ) -> TypedRel {
+        let columns = match kind {
+            SetKind::Union => match (left_failed, right_failed) {
+                (false, false) => match outer_union_columns(lhs.rel.ty(), rhs.rel.ty()) {
+                    Some(columns) => Some(columns),
+                    None => {
+                        self.report(
+                            ProblemCode::NotImplemented,
+                            "not implemented yet: an OUTER UNION of sides of other degrees or \
+                             column names",
+                        );
+                        return self.error_rel(rel);
+                    }
+                },
+                // No columns on either side: none in the union.
+                (true, true) => None,
+                _ => {
+                    self.report(
+                        ProblemCode::NotImplemented,
+                        "not implemented yet: an OUTER UNION with a side that is a failed set \
+                         operation",
+                    );
+                    return self.error_rel(rel);
+                }
+            },
+            SetKind::Intersect | SetKind::Except if left_failed => None,
+            SetKind::Intersect | SetKind::Except => Some(
+                lhs.rel
+                    .ty()
+                    .fields()
+                    .iter()
+                    .map(|f| f.ty().clone())
+                    .collect(),
+            ),
+        };
+        let Some(columns) = columns else {
+            // As for a failed set operation: its `SELECT VALUE` has no columns to construct its
+            // values from.
+            self.set_op_failed = true;
+            return self.error_rel(rel);
+        };
+        let ty = super::relation(&rel.bindings, columns, false);
+        let (left, right) = (lhs.rel, rhs.rel);
+        let rel_out = match kind {
+            SetKind::Union => IrRel::outer_union(ty, left, right, all),
+            SetKind::Intersect => IrRel::outer_intersect(ty, left, right, all),
+            SetKind::Except => IrRel::outer_except(ty, left, right, all),
+        };
+        let n = rel.bindings.len();
+        TypedRel {
+            rel: rel_out,
+            missing: vec![false; n],
+            qualifiers: vec![None; n],
+        }
+    }
+
     /// A side of a set operation retyped to `columns`: its projection's fields cast and renamed
     /// (through a `DISTINCT` and nested set operations); `None` for a side this cannot rebuild.
     fn coerce_side(&mut self, rel: IrRel, columns: &[PartiqlShape]) -> Option<IrRel> {
+        // The reference typer casts the sides of a nested set operation to the columns even
+        // when its own type has them; that matters only for an `OUTER` one whose sides differ,
+        // which is not retyped yet.
+        if !uniform(&rel) {
+            return None;
+        }
         if rel.ty().fields().iter().map(|f| f.ty()).eq(columns.iter()) {
             return Some(rel);
         }
@@ -140,11 +225,8 @@ impl Typer<'_> {
             IrRelOp::Distinct { input, .. } => {
                 IrRel::distinct(ty, self.coerce_side(*input, columns)?)
             }
-            // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): OUTER set operations
-            // are not typed yet (see `convert.rs`). An `OUTER` set operation keeps its flag here,
-            // but the reference typer keeps its sides as typed instead of retyping them to common
-            // columns (an `OUTER UNION`'s schema is as wide as its wider side), so once it is
-            // typed these arms likely return it unchanged, or `None`.
+            // An `OUTER` set operation keeps its flag; its sides are retyped as the reference
+            // typer retypes them, to the enclosing operation's columns.
             IrRelOp::Union {
                 left,
                 right,
@@ -254,6 +336,46 @@ impl Typer<'_> {
             entries.push(StructEntry::new(key, value));
         }
         Some(IrRex::struct_(target.clone(), entries))
+    }
+}
+
+/// The columns of `left OUTER UNION right`: the type of both sides' columns when that is one
+/// type, else `DYNAMIC`; `None` when the sides differ in degree or in their columns' names,
+/// which sides of SELECT lists do not (each is one column, of the same name).
+fn outer_union_columns(left: &RelType, right: &RelType) -> Option<Vec<PartiqlShape>> {
+    if left.degree() != right.degree() {
+        return None;
+    }
+    left.fields()
+        .iter()
+        .zip(right.fields())
+        .map(|(l, r)| {
+            (l.name() == r.name()).then(|| {
+                if l.ty() == r.ty() {
+                    l.ty().clone()
+                } else {
+                    PartiqlShape::Dynamic
+                }
+            })
+        })
+        .collect()
+}
+
+/// Whether the sides of every set operation in `rel` (through a `DISTINCT`) have the same
+/// column types: those of an `OUTER` one need not.
+fn uniform(rel: &IrRel) -> bool {
+    match rel.op() {
+        IrRelOp::Union { left, right, .. }
+        | IrRelOp::Intersect { left, right, .. }
+        | IrRelOp::Except { left, right, .. } => {
+            let (l, r) = (left.ty().fields(), right.ty().fields());
+            l.len() == r.len()
+                && l.iter().zip(r).all(|(l, r)| l.ty() == r.ty())
+                && uniform(left)
+                && uniform(right)
+        }
+        IrRelOp::Distinct { input, .. } => uniform(input),
+        _ => true,
     }
 }
 

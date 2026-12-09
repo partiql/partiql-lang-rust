@@ -362,9 +362,13 @@ impl<'s> Typer<'s> {
                     qualifiers: input.qualifiers,
                 }
             }
-            RelOp::SetOp(kind, all, left, right) => {
-                self.set_op(rel, *kind, *all, left, right, outer)
-            }
+            RelOp::SetOp {
+                kind,
+                all,
+                outer: is_outer,
+                left,
+                right,
+            } => self.set_op(rel, *kind, *all, *is_outer, (left, right), outer),
             RelOp::Exclude(input, paths) => self.exclude(input, paths, outer),
             RelOp::With(input, elements) => self.with(input, elements, outer),
             RelOp::Error => self.error_rel(rel),

@@ -342,22 +342,21 @@ impl<'p> Converter<'p> {
         out
     }
 
-    /// `lhs UNION | INTERSECT | EXCEPT [ALL | DISTINCT] rhs` of two SELECT lists (or `SELECT *`,
-    /// or set operations of them): the set operation of the relations under their `SELECT
-    /// VALUE`s, bound by the left side's names; `None` when it cannot be converted (its problem
-    /// is reported). The OUTER forms, and sides of other kinds, are not converted yet.
+    /// `lhs [OUTER] UNION | INTERSECT | EXCEPT [ALL | DISTINCT] rhs` of two SELECT lists (or
+    /// `SELECT *`, or set operations of them): the set operation of the relations under their
+    /// `SELECT VALUE`s, bound by the left side's names; `None` when it cannot be converted (its
+    /// problem is reported). Sides of other kinds are not converted yet.
     fn set_op(&mut self, op: &ast::BagOpExpr) -> Option<Rel> {
-        let kind = match op.bag_op {
-            ast::BagOperator::Union => SetKind::Union,
-            ast::BagOperator::Intersect => SetKind::Intersect,
-            ast::BagOperator::Except => SetKind::Except,
-            // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): OUTER set operations.
-            // `partiql_ir` holds them (`Rel::outer_union` and its siblings), but they are not
-            // typed yet. The reference typer keeps an OUTER operation's sides as typed (an
-            // `OUTER UNION`'s schema is as wide as its wider side), which `Typer::coerce_side`
-            // does not do yet either.
+        let (kind, outer) = match op.bag_op {
+            ast::BagOperator::Union => (SetKind::Union, false),
+            ast::BagOperator::Intersect => (SetKind::Intersect, false),
+            ast::BagOperator::Except => (SetKind::Except, false),
+            ast::BagOperator::OuterUnion => (SetKind::Union, true),
+            ast::BagOperator::OuterIntersect => (SetKind::Intersect, true),
+            ast::BagOperator::OuterExcept => (SetKind::Except, true),
+            // The operator is `#[non_exhaustive]`.
             _ => {
-                self.not_implemented("OUTER UNION, INTERSECT and EXCEPT");
+                self.not_implemented("this set operator");
                 return None;
             }
         };
@@ -367,7 +366,13 @@ impl<'p> Converter<'p> {
         let (left, right) = (left?, right?);
         let bindings = left.bindings.clone();
         Some(Rel {
-            op: RelOp::SetOp(kind, all, Box::new(left), Box::new(right)),
+            op: RelOp::SetOp {
+                kind,
+                all,
+                outer,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
             bindings,
             qualifier: None,
         })
