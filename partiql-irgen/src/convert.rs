@@ -186,8 +186,10 @@ impl<'p> Converter<'p> {
 
     /// `WITH name AS (query), .. body`: a `SELECT VALUE` over a `With` of the body's relation and
     /// the elements' queries, as the reference typing results plan it (the typer inlines each
-    /// reference to an element). `WITH RECURSIVE`, a column list, duplicate element names, and an
-    /// element or a body that is not a query are not converted yet.
+    /// reference to an element). `WITH RECURSIVE`, a column list, duplicate element names and a
+    /// body that is not a `SELECT` are not converted yet (the statement is an error node). An
+    /// element that is not a `SELECT` (not a query, a `PIVOT`, or a query not converted yet) is
+    /// an error node, and the rest of the plan is kept.
     fn with(&mut self, with: &ast::WithClause, body: &ast::Query) -> Rex {
         if with.recursive {
             return self.not_implemented("WITH RECURSIVE");
@@ -1357,9 +1359,16 @@ enum Position {
     Scalar,
 }
 
-/// `name` as written in a query, delimited (an embedded `"` doubled), cut for a problem message.
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", crate::typer::clip(name).replace('"', "\"\""))
+/// `name` as written in a query, delimited (an embedded `"` doubled), for a problem message: cut
+/// to 200 characters before the quotes are doubled, with `...` after the closing quote when cut.
+pub(crate) fn quoted(name: &str) -> String {
+    const MAX: usize = 200;
+    let cut = match name.char_indices().nth(MAX) {
+        None => name,
+        Some((at, _)) => &name[..at],
+    };
+    let more = if cut.len() < name.len() { "..." } else { "" };
+    format!("\"{}\"{more}", cut.replace('"', "\"\""))
 }
 
 /// A key equal for two names exactly when [`IdentPart::matches`] matches them as a regular name

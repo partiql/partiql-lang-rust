@@ -9,7 +9,8 @@
 //!   query's relation; each element's own type there is the type of the statement's
 //!   `SELECT VALUE`, as the reference records it (its query's relation keeps its own type). So
 //!   an element's type there is not the type of its value: the elements are for information
-//!   only, as every reference is inlined, and no lowering reads them.
+//!   only, as every reference is inlined, and no lowering reads them. An element that is not
+//!   planned stays an error node typed `DYNAMIC`.
 
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};
@@ -55,7 +56,7 @@ impl Typer<'_> {
                     ProblemCode::NestingTooDeep,
                     format!(
                         "the WITH element {} is nested too deeply (limit: {} plan levels)",
-                        super::clip(name),
+                        crate::convert::quoted(name),
                         crate::MAX_NESTING
                     ),
                     PartiqlShape::Dynamic,

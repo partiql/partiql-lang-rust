@@ -2792,6 +2792,14 @@ fn duplicate_with_element_names_read_as_a_clash() {
              \"X\"\"Y\" AS (SELECT b FROM t) SELECT a FROM t",
             r#""x""y" and "X""Y""#,
         ),
+        // A long name is cut, with the mark after the closing quote.
+        (
+            &format!(
+                "WITH \"{n}\" AS (SELECT a FROM t), \"{n}\" AS (SELECT a FROM t) SELECT a FROM t",
+                n = "n".repeat(300)
+            ),
+            &format!("\"{n}\"... and \"{n}\"...", n = "n".repeat(200)),
+        ),
     ] {
         let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
         let mut problems = Collector::default();
