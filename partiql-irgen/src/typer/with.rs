@@ -1,0 +1,198 @@
+//! `WITH`, as the reference typing results plan it (`tpc_ds/tpc-ds-01`):
+//! - the elements are typed once each, in order, each seeing the earlier ones only (a name of
+//!   itself or of a later element does not resolve to it), and report their problems once;
+//! - a reference to an element is the element's typed query itself, inlined, wherever it is
+//!   (a FROM source, an expression, a nested query block); a name resolves to an element after
+//!   every scope's bindings and before a qualified name, so a FROM source, which looks tables
+//!   up first, takes a table of the same name over an element;
+//! - the plan keeps the elements in a `RelWith` over the statement's query, typed as that
+//!   query's relation; each element's own type there is the type of the statement's
+//!   `SELECT VALUE`, as the reference records it (its query's relation keeps its own type). So
+//!   an element's type there is not the type of its value: the elements are for information
+//!   only, as every reference is inlined, and no lowering reads them. An element that is not
+//!   planned stays an error node typed `DYNAMIC`.
+
+use partiql_catalog::typed::{IdentPart, Identifier};
+use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};
+use partiql_types::PartiqlShape;
+
+use super::scope::{Scopes, Strategy};
+use super::{plan_size, rex_deeper_than, shapes, Typed, TypedRel, Typer};
+use crate::internal::{Rel, Rex};
+use crate::problems::ProblemCode;
+
+/// The levels an element may nest: it sits under the statement's `SELECT` and its `RelWith`, so
+/// at [`crate::MAX_NESTING`] less those two.
+const ELEMENT_NESTING: usize = crate::MAX_NESTING.saturating_sub(2);
+
+/// A typed WITH element visible to the rest of the statement.
+pub(super) struct Element {
+    name: String,
+    typed: Typed,
+    /// Its size in units of [`crate::MAX_PLAN_SIZE`]: what each inlined copy costs.
+    size: usize,
+    /// The `ALWAYS_MISSING` problems each inlined copy reports again.
+    recurring: usize,
+}
+
+impl Typer<'_> {
+    /// `WITH elements input`: the elements typed in order, then `input` with all of them visible.
+    pub(super) fn with(
+        &mut self,
+        input: &Rel,
+        elements: &[(String, Rex)],
+        outer: &Scopes,
+    ) -> TypedRel {
+        let visible = self.withs.len();
+        for (name, rex) in elements {
+            let before = self.recurring_missing;
+            let mut typed = self.rex(rex, outer, Strategy::Local);
+            let mut recurring = self.recurring_missing.saturating_sub(before);
+            // An element inlines the earlier ones, so a chain of them could nest without bound;
+            // past the limit where it sits in the plan (under the statement's `SELECT` and its
+            // `RelWith`), the element is an error node, and the rest of the plan is kept.
+            if rex_deeper_than(&typed.rex, ELEMENT_NESTING) {
+                typed = self.error(
+                    ProblemCode::NestingTooDeep,
+                    format!(
+                        "the WITH element {} is nested too deeply (limit: {} plan levels)",
+                        crate::convert::quoted(name),
+                        crate::MAX_NESTING
+                    ),
+                    PartiqlShape::Dynamic,
+                );
+                // An error node has no calls to report again.
+                recurring = 0;
+            }
+            let size = plan_size(&typed.rex);
+            self.withs.push(Element {
+                name: name.clone(),
+                typed,
+                size,
+                recurring,
+            });
+        }
+        let input = self.rel(input, outer);
+        let typed_elements = self
+            .withs
+            .drain(visible..)
+            .map(|w| WithElement::new(w.name, w.typed.rex))
+            .collect();
+        TypedRel {
+            rel: IrRel::with(input.rel.ty().clone(), input.rel, typed_elements),
+            missing: input.missing,
+            qualifiers: input.qualifiers,
+        }
+    }
+
+    /// The index of the first visible WITH element named by `head` (the first part of `id`),
+    /// charging the lookup to the plan size.
+    pub(super) fn with_named(&mut self, head: &IdentPart, id: &Identifier) -> Option<u32> {
+        if self.withs.is_empty() {
+            return None;
+        }
+        let text = id
+            .parts()
+            .map(|p| p.text().len())
+            .fold(0, usize::saturating_add);
+        let lookup = self
+            .withs
+            .len()
+            .saturating_mul(shapes::text_units(text).saturating_add(1));
+        if !self.charge(lookup) {
+            return None;
+        }
+        let index = self.withs.iter().position(|w| head.matches(&w.name))?;
+        u32::try_from(index).ok()
+    }
+
+    /// A reference to the `index`-th visible WITH element: a copy of its typed query, charged to
+    /// the plan size. The copy adds the depth of the place it is inlined; only the check of the
+    /// whole plan bounds that, so a reference that nests too deeply loses the statement
+    /// ([#801](https://github.com/partiql/partiql-lang-rust/issues/801)).
+    pub(super) fn with_reference(&mut self, index: u32) -> Typed {
+        let Some((size, recurring)) = self
+            .withs
+            .get(index as usize)
+            .map(|w| (w.size, w.recurring))
+        else {
+            return self.error(
+                ProblemCode::InternalError,
+                "a reference to a WITH element that is not in scope",
+                PartiqlShape::Dynamic,
+            );
+        };
+        if !self.charge(size) {
+            return Typed {
+                rex: IrRex::error(),
+                ty: PartiqlShape::Dynamic,
+                missing: false,
+            };
+        }
+        // The reference retypes the element's typed query where it is referenced, which reports
+        // again each ALWAYS_MISSING of a call that is no argument or operand of another call, a
+        // cast or an aggregation call (retyping keeps those as they are): `tpc_ds/query75`
+        // references a WITH element twice and reports its 6 such problems three times.
+        if recurring > 0 {
+            let routine = format!(
+                "a call in the WITH element {}",
+                super::clip(&self.withs[index as usize].name)
+            );
+            for _ in 0..recurring {
+                if self.aborted || self.limited {
+                    break;
+                }
+                self.report_always_missing(&routine);
+            }
+        }
+        self.withs[index as usize].typed.clone()
+    }
+
+    /// Reports `ALWAYS_MISSING` for a call of `routine`, counting it among the problems retyping
+    /// reports again when no call, cast or aggregation call holds it.
+    pub(super) fn report_always_missing(&mut self, routine: &str) {
+        self.report(
+            ProblemCode::AlwaysMissing,
+            format!("an argument of {routine} is always MISSING"),
+        );
+        if self.opaque == 0 {
+            self.recurring_missing = self.recurring_missing.saturating_add(1);
+        }
+    }
+
+    /// The relation of a `SELECT VALUE` of type `ty`, with its exclusion variables typed `ty`
+    /// (see [`Typer::retype_exclusions`]) and, over a `RelWith`, each element's query typed `ty`
+    /// too, as the reference records both.
+    pub(super) fn retype_for_select(&mut self, rel: IrRel, ty: &PartiqlShape) -> IrRel {
+        let (rel_ty, op) = rel.into_parts();
+        match op {
+            IrRelOp::With {
+                input, elements, ..
+            } => {
+                let input = self.retype_exclusions(*input, ty);
+                // Each element holds a copy of `ty`: charged before it is made.
+                let cost = elements
+                    .len()
+                    .saturating_mul(shapes::size(ty).saturating_add(1));
+                let elements = if self.charge(cost) {
+                    elements
+                        .into_iter()
+                        .map(|e| {
+                            let (name, rex) = e.into_parts();
+                            // An element that is not planned stays an error node, typed dynamic.
+                            if matches!(rex.op(), IrRexOp::Error { .. }) {
+                                return WithElement::new(name, rex);
+                            }
+                            let (_, op) = rex.into_parts();
+                            WithElement::new(name, IrRex::from_parts(ty.clone(), op))
+                        })
+                        .collect()
+                } else {
+                    elements
+                };
+                IrRel::with(rel_ty, input, elements)
+            }
+            other => self.retype_exclusions(IrRel::from_parts(rel_ty, other), ty),
+        }
+    }
+}

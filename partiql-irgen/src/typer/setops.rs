@@ -5,7 +5,8 @@
 //! differ is named `_`), and each side's projection is rebuilt to that type: a field of a
 //! different type is cast to the field's supertype, and a renamed field takes the new name. Sides
 //! of a different degree, a column without a supertype, or a supertype with `DYNAMIC` in it make
-//! the operation fail.
+//! the operation fail: it reports the problem and is typed as having no columns, so an
+//! enclosing set operation fails too, and the `SELECT VALUE` over them stops typing.
 //!
 //! A row value is never cast whole (only an absent one, below): a field whose value is itself a row
 //! of other names or types (`{'x': a}` against `{'y': a}`) is rebuilt field by field in the same
@@ -40,23 +41,37 @@ impl Typer<'_> {
         right: &Rel,
         outer: &Scopes,
     ) -> TypedRel {
+        // Whether each side is a set operation that failed (see `Typer::set_op_failed`).
         let lhs = self.rel(left, outer);
+        let left_failed = std::mem::take(&mut self.set_op_failed);
         let rhs = self.rel(right, outer);
+        let right_failed = std::mem::take(&mut self.set_op_failed);
         // Past the plan size limit the sides are error nodes, not a schema mismatch.
         if self.aborted || self.exhausted() {
+            return self.error_rel(rel);
+        }
+        if left_failed || right_failed {
+            // As in the reference typing results (`tpc_ds/query33`): a failed side has no
+            // columns, so the sides differ in degree unless both failed.
+            if !(left_failed && right_failed) {
+                self.report(
+                    ProblemCode::SetOpSchemaIncompatible,
+                    format!(
+                        "a side of {} is a set operation that failed, so it has no columns",
+                        kind.keyword()
+                    ),
+                );
+            }
+            self.set_op_failed = true;
             return self.error_rel(rel);
         }
         let columns = match column_supertypes(lhs.rel.ty(), rhs.rel.ty(), kind) {
             Ok(columns) => columns,
             Err(why) => {
-                // As in the reference typing results: the problem, then an internal error, and
-                // the statement is not typed further.
+                // As in the reference typing results: the problem; the enclosing `SELECT VALUE`
+                // then reports an internal error and the statement is not typed further.
                 self.report(ProblemCode::SetOpSchemaIncompatible, why);
-                self.report(
-                    ProblemCode::InternalError,
-                    "typing stopped at a set operation whose sides have no common column types",
-                );
-                self.abort();
+                self.set_op_failed = true;
                 return self.error_rel(rel);
             }
         };

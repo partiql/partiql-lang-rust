@@ -49,6 +49,9 @@ pub(crate) enum Rex {
     },
     /// A resolved table and its schema.
     Table(QualifiedName, PartiqlShape),
+    /// A resolved WITH element: the `n`-th element visible to the typer (made by the typer's
+    /// name resolution only, never by conversion).
+    With(u32),
     PathKey(Box<Rex>, Box<Rex>),
     PathSymbol(Box<Rex>, String),
     PathIndex(Box<Rex>, Box<Rex>),
@@ -163,6 +166,9 @@ pub(crate) enum RelOp {
     Exclude(Box<Rel>, Vec<ExcludePath>),
     /// `left UNION | INTERSECT | EXCEPT right`, `ALL` when the flag is set.
     SetOp(SetKind, bool, Box<Rel>, Box<Rel>),
+    /// `WITH name AS (query), .. input`: the statement's query over its WITH elements, each a
+    /// name and its query, in the order written.
+    With(Box<Rel>, Vec<(String, Rex)>),
     /// A relation that could not be converted; its problem is already reported.
     Error,
 }
@@ -308,7 +314,12 @@ enum Child<'a> {
 fn for_each_child<'a>(rex: &'a Rex, f: &mut dyn FnMut(Child<'a>)) {
     let mut x = |r: &'a Rex| f(Child::Rex(r));
     match rex {
-        Rex::Lit(..) | Rex::Var(..) | Rex::Local { .. } | Rex::Table(..) | Rex::Error => {}
+        Rex::Lit(..)
+        | Rex::Var(..)
+        | Rex::Local { .. }
+        | Rex::Table(..)
+        | Rex::With(_)
+        | Rex::Error => {}
         Rex::PathKey(a, b) | Rex::PathIndex(a, b) | Rex::NullIf(a, b) => {
             x(a);
             x(b);
@@ -370,6 +381,10 @@ fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
             f(Child::Rel(l));
             f(Child::Rel(r));
         }
+        RelOp::With(i, elements) => {
+            elements.iter().for_each(|(_, r)| f(Child::Rex(r)));
+            f(Child::Rel(i));
+        }
         RelOp::Error => {}
     }
 }
@@ -395,9 +410,12 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn Rewrite) -> Rex {
         Box::new(rel)
     };
     let rebuilt = match rex {
-        leaf @ (Rex::Lit(..) | Rex::Var(..) | Rex::Local { .. } | Rex::Table(..) | Rex::Error) => {
-            leaf
-        }
+        leaf @ (Rex::Lit(..)
+        | Rex::Var(..)
+        | Rex::Local { .. }
+        | Rex::Table(..)
+        | Rex::With(_)
+        | Rex::Error) => leaf,
         Rex::PathKey(a, k) => Rex::PathKey(b(a, f), b(k, f)),
         Rex::PathIndex(a, i) => Rex::PathIndex(b(a, f), b(i, f)),
         Rex::NullIf(a, n) => Rex::NullIf(b(a, f), b(n, f)),
@@ -474,6 +492,13 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
         RelOp::Distinct(i) => RelOp::Distinct(r(i, f)),
         RelOp::Exclude(i, paths) => RelOp::Exclude(r(i, f), paths),
         RelOp::SetOp(k, all, left, right) => RelOp::SetOp(k, all, r(left, f), r(right, f)),
+        RelOp::With(i, elements) => {
+            let elements = elements
+                .into_iter()
+                .map(|(n, x)| (n, rewrite_bottom_up(x, f)))
+                .collect();
+            RelOp::With(r(i, f), elements)
+        }
         RelOp::Error => RelOp::Error,
     };
     Rel { op, ..rel }
