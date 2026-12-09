@@ -216,7 +216,9 @@ impl<'s> Typer<'s> {
                     t.ty.kind(),
                     Some(ShapeKind::Array | ShapeKind::Bag | ShapeKind::Dynamic)
                 );
-                // The position is a BIGINT, whatever the source.
+                // The position is typed BIGINT, never MISSING, whatever the source, as in the
+                // reference typing results. At run time it is MISSING over a bag or a value that
+                // is no collection (spec 5.1.1); the type does not narrow for that.
                 let ty = relation(
                     &rel.bindings,
                     [element, PartiqlShape::of(Static::Int64)],

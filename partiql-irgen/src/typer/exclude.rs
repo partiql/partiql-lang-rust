@@ -338,17 +338,17 @@ fn item(node: &Node) -> ExclusionItem {
     }
 }
 
-/// A path as written, for messages.
+/// A path as written, for messages: a quoted name has its `"` doubled, as in the query.
 fn path_text(path: &ExcludePath) -> String {
     let mut out = if path.root.is_regular() {
         path.root.text().to_string()
     } else {
-        format!("\"{}\"", path.root.text())
+        format!("\"{}\"", path.root.text().replace('"', "\"\""))
     };
     for step in &path.steps {
         match step {
             ExcludeStep::Symbol(s) => out.push_str(&format!(".{s}")),
-            ExcludeStep::Key(k) => out.push_str(&format!(".\"{k}\"")),
+            ExcludeStep::Key(k) => out.push_str(&format!(".\"{}\"", k.replace('"', "\"\""))),
             ExcludeStep::Index(i) => out.push_str(&format!("[{i}]")),
             ExcludeStep::CollWildcard => out.push_str("[*]"),
             ExcludeStep::StructWildcard => out.push_str(".*"),

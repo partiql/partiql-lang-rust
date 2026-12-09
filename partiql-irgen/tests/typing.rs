@@ -1758,6 +1758,44 @@ fn set_operations_are_typed_by_the_column_supertypes() {
         "{}",
         p.dump()
     );
+    // Each kind carries its `ALL` flag, nested sides too.
+    for (sql, want) in [
+        ("SELECT a FROM t INTERSECT ALL SELECT a FROM t", true),
+        ("SELECT a FROM t EXCEPT ALL SELECT a FROM t", true),
+        ("SELECT a FROM t UNION SELECT a FROM t", false),
+        ("SELECT a FROM t INTERSECT DISTINCT SELECT a FROM t", false),
+        ("SELECT a FROM t EXCEPT SELECT a FROM t", false),
+    ] {
+        let p = planned(sql, &[]);
+        let RexOp::Select { input, .. } = root(&p).op() else {
+            panic!("{}", p.dump());
+        };
+        let all = match input.op() {
+            RelOp::Union { all, .. } | RelOp::Intersect { all, .. } | RelOp::Except { all, .. } => {
+                *all
+            }
+            _ => panic!("{}", p.dump()),
+        };
+        assert_eq!(all, want, "{sql}");
+    }
+    let p = planned(
+        "(SELECT a FROM t EXCEPT ALL SELECT a FROM t) UNION SELECT CAST(a AS BIGINT) AS a FROM t",
+        &[],
+    );
+    let RexOp::Select { input, .. } = root(&p).op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Union {
+        left, all: false, ..
+    } = input.op()
+    else {
+        panic!("{}", p.dump());
+    };
+    assert!(
+        matches!(left.op(), RelOp::Except { all: true, .. }),
+        "{}",
+        p.dump()
+    );
     // Columns of other names are named `_`, on both sides.
     assert_eq!(
         ty("SELECT a FROM t INTERSECT SELECT a AS z FROM t"),
@@ -1988,6 +2026,15 @@ fn at_binds_each_position_as_a_bigint() {
             ("i", bigint)
         ]))
     );
+    // Over a bag or a value that is no collection, the position is MISSING at run time; it is
+    // still typed BIGINT.
+    let bigint = PartiqlShape::of(Static::Int64);
+    for sql in [
+        "SELECT i FROM 1 AS x AT i",
+        "SELECT i FROM <<1, 2>> AS x AT i",
+    ] {
+        assert_eq!(ty(sql), bag(row(&[("i", bigint.clone())])), "{sql}");
+    }
 }
 
 #[test]
@@ -2364,6 +2411,8 @@ fn an_absent_side_against_a_row_in_a_collection_plans() {
         "SELECT [{'x': a}] AS s FROM t UNION SELECT NULL AS s FROM t",
         "SELECT [{'x': a}] AS s FROM t UNION SELECT MISSING AS s FROM t",
         "SELECT {'k': [{'x': a}]} AS s FROM t UNION SELECT {'k': NULL} AS s FROM t",
+        "SELECT {'x': a} AS s FROM t UNION SELECT NULL AS s FROM t",
+        "SELECT {'k': {'x': a}} AS s FROM t UNION SELECT {'k': NULL} AS s FROM t",
     ] {
         let (_, problems) = plan(sql);
         assert_eq!(problems, [], "{sql}");
@@ -2372,4 +2421,24 @@ fn an_absent_side_against_a_row_in_a_collection_plans() {
         "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': CAST(a AS BIGINT)}] AS s FROM t",
     );
     assert!(m[0].contains("a row in a collection or map"), "{m:?}");
+}
+
+#[test]
+fn an_exclude_index_past_the_int_range_is_reported() {
+    let (_, problems) = plan("SELECT * EXCLUDE n.arr[2147483648] FROM nums AS n");
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
+}
+
+#[test]
+fn an_exclude_path_message_doubles_quotes_in_names() {
+    let m = messages(r#"SELECT * EXCLUDE "x""y".a, x."a""b" FROM t AS x"#);
+    assert!(
+        m.iter().any(|m| m.contains(r#"EXCLUDE "x""y".a:"#)),
+        "{m:?}"
+    );
+    assert!(
+        m.iter()
+            .any(|m| m.contains(r#"EXCLUDE x."a""b" matches nothing"#)),
+        "{m:?}"
+    );
 }
