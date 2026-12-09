@@ -2676,6 +2676,15 @@ fn a_with_name_is_looked_up_before_an_implicit_column() {
     // A qualified column is still the column.
     let p = planned("WITH a AS (SELECT a FROM t) SELECT x.a FROM t AS x", &[]);
     assert_eq!(root(&p).ty(), &col);
+    // In an expression, an element is a binding, so it is found before a table of its name.
+    let p = planned(
+        "WITH t AS (SELECT b FROM t) SELECT VALUE t FROM t AS x",
+        &[],
+    );
+    assert_eq!(
+        root(&p).ty(),
+        &bag(bag(row(&[("b", PartiqlShape::of(Static::String))])))
+    );
 }
 
 #[test]
@@ -2691,6 +2700,16 @@ fn duplicate_with_element_names_are_not_planned() {
         assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
         assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{}", p.dump());
     }
+}
+
+#[test]
+fn many_with_elements_are_checked_for_duplicates_in_linear_work() {
+    let mut sql = String::from("WITH e0 AS (SELECT a FROM t)");
+    for i in 1..1500 {
+        sql.push_str(&format!(", e{i} AS (SELECT a FROM t)"));
+    }
+    sql.push_str(" SELECT a FROM t");
+    planned(&sql, &[]);
 }
 
 #[test]
@@ -2724,6 +2743,30 @@ fn a_with_element_too_deep_where_it_sits_is_replaced_alone() {
         }
     }
     assert!(replaced > 0);
+    // At the boundary: the element just within the limit where it sits is kept, the one just
+    // past it is replaced alone.
+    let wrap = |q: &str| {
+        let mut q = q.to_string();
+        for _ in 0..5 {
+            q = format!("SELECT x.a FROM ({q}) AS x");
+        }
+        q
+    };
+    for (inner, expected) in [
+        ("SELECT DISTINCT a FROM a0", &[][..]),
+        (
+            "SELECT DISTINCT a FROM a0 LIMIT 1",
+            &[ProblemCode::NestingTooDeep][..],
+        ),
+    ] {
+        let sql = format!(
+            "WITH a0 AS ({}), a1 AS ({}) SELECT a FROM t",
+            nest("t", 12),
+            wrap(inner)
+        );
+        let p = planned(&sql, expected);
+        assert!(!matches!(root(&p).op(), RexOp::Error { .. }), "{inner}");
+    }
 }
 
 #[test]

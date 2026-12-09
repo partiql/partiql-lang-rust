@@ -195,21 +195,15 @@ impl<'p> Converter<'p> {
         if with.withs.iter().any(|w| w.node.columns.is_some()) {
             return self.not_implemented("a WITH column list");
         }
-        // A later element of a name that a regular reference cannot tell from an earlier one's
-        // would never be reached; no record pins what the reference typing results do with it.
-        // The comparisons are charged: each name against the earlier ones.
-        for (i, w) in with.withs.iter().enumerate() {
+        // Element names that a regular reference cannot tell apart: no record pins what the
+        // reference typing results do with them. Each name is charged once, by its length.
+        let mut seen = std::collections::HashSet::with_capacity(with.withs.len());
+        for w in &with.withs {
             let name = &w.node.query_name.value;
-            let units =
-                i.saturating_mul(crate::typer::shapes::text_units(name.len()).saturating_add(1));
-            if !self.charge(units) {
+            if !self.charge(crate::typer::shapes::text_units(name.len()).saturating_add(1)) {
                 return Rex::Error;
             }
-            let part = IdentPart::regular(name.clone());
-            if with.withs[..i]
-                .iter()
-                .any(|e| part.matches(&e.node.query_name.value))
-            {
+            if !seen.insert(ignore_case_key(name)) {
                 return self.not_implemented("duplicate WITH element names");
             }
         }
@@ -1353,6 +1347,28 @@ enum Position {
     Scalar,
 }
 
+/// A key equal for two names exactly when [`IdentPart::matches`] matches them as a regular name
+/// ([`partiql_catalog::typed::equals_ignore_case`]): each character's simple lowercase mapping of
+/// its simple uppercase mapping.
+fn ignore_case_key(name: &str) -> String {
+    fn single(mut m: impl Iterator<Item = char>, c: char) -> char {
+        match (m.next(), m.next()) {
+            (Some(x), None) => x,
+            _ => c,
+        }
+    }
+    name.chars()
+        .map(|c| {
+            let up = single(c.to_uppercase(), c);
+            if up == '\u{130}' {
+                'i'
+            } else {
+                single(up.to_lowercase(), up)
+            }
+        })
+        .collect()
+}
+
 fn part(s: &ast::SymbolPrimitive) -> IdentPart {
     match s.case {
         ast::CaseSensitivity::CaseInsensitive => IdentPart::regular(s.value.clone()),
@@ -1440,4 +1456,43 @@ fn decimal(d: Decimal) -> Rex {
         scale: d.scale() as usize,
     };
     Rex::Lit(Value::from(d), ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ignore_case_key;
+    use partiql_catalog::typed::equals_ignore_case;
+
+    #[test]
+    fn the_ignore_case_key_agrees_with_equals_ignore_case() {
+        // ASCII, simple and multi-character case mappings, and the characters that map to
+        // ASCII (the Kelvin sign, the long s, capital and dotless I).
+        let chars = [
+            'a', 'A', 'k', 'K', 's', 'S', 'i', 'I', 'z', '0', '_', '\u{212A}', '\u{17F}',
+            '\u{130}', '\u{131}', '\u{DF}', '\u{1E9E}', '\u{C4}', '\u{E4}', '\u{3A3}', '\u{3C3}',
+            '\u{3C2}', '\u{1F80}', '\u{1F88}', '\u{149}', '\u{1C5}', '\u{1C4}', '\u{1C6}',
+            '\u{3F4}', '\u{3B8}', '\u{3D1}',
+        ];
+        for a in chars {
+            for b in chars {
+                let (a, b) = (a.to_string(), b.to_string());
+                assert_eq!(
+                    ignore_case_key(&a) == ignore_case_key(&b),
+                    equals_ignore_case(&a, &b),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        // Every character of the Basic Multilingual Plane against its simple case mappings.
+        for c in (0..0x1_0000u32).filter_map(char::from_u32) {
+            for d in c.to_uppercase().chain(c.to_lowercase()) {
+                let (a, b) = (c.to_string(), d.to_string());
+                assert_eq!(
+                    ignore_case_key(&a) == ignore_case_key(&b),
+                    equals_ignore_case(&a, &b),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
 }
