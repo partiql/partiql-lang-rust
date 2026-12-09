@@ -7,7 +7,9 @@
 //!   up first, takes a table of the same name over an element;
 //! - the plan keeps the elements in a `RelWith` over the statement's query, typed as that
 //!   query's relation; each element's own type there is the type of the statement's
-//!   `SELECT VALUE`, as the reference records it (its query's relation keeps its own type).
+//!   `SELECT VALUE`, as the reference records it (its query's relation keeps its own type). So
+//!   an element's type there is not the type of its value: the elements are for information
+//!   only, as every reference is inlined, and no lowering reads them.
 
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};
@@ -129,11 +131,17 @@ impl Typer<'_> {
         // again each ALWAYS_MISSING of a call that is no argument or operand of another call, a
         // cast or an aggregation call (retyping keeps those as they are): `tpc_ds/query75`
         // references a WITH element twice and reports its 6 such problems three times.
-        for _ in 0..recurring {
-            if self.aborted || self.limited {
-                break;
+        if recurring > 0 {
+            let routine = format!(
+                "a call in the WITH element {}",
+                super::clip(&self.withs[index as usize].name)
+            );
+            for _ in 0..recurring {
+                if self.aborted || self.limited {
+                    break;
+                }
+                self.report_always_missing(&routine);
             }
-            self.report_always_missing("a call in a WITH element");
         }
         self.withs[index as usize].typed.clone()
     }

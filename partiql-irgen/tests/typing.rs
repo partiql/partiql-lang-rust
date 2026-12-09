@@ -2598,11 +2598,20 @@ fn an_inlined_with_element_reports_its_always_missing_calls_again() {
             ProblemCode::AlwaysMissing,
         ],
     );
-    // One under another call's argument is not reached again.
-    planned(
-        "WITH q AS (SELECT ABS(MISSING + 1) AS m FROM t) SELECT x.m FROM q AS x, q AS y",
-        &[ProblemCode::AlwaysMissing],
-    );
+    // One under another call's argument, a cast's operand, a simple CASE's operand or WHEN
+    // value, or an aggregation call's argument is not reached again.
+    for m in [
+        "ABS(MISSING + 1)",
+        "CAST(MISSING + 1 AS INT)",
+        "CASE MISSING + 1 WHEN 1 THEN 1 END",
+        "CASE 1 WHEN MISSING + 1 THEN 1 END",
+        "SUM(MISSING + 1)",
+    ] {
+        planned(
+            &format!("WITH q AS (SELECT {m} AS m FROM t) SELECT x.m FROM q AS x, q AS y"),
+            &[ProblemCode::AlwaysMissing],
+        );
+    }
     // An element inlined in a later element is reached again with it.
     planned(
         "WITH q AS (SELECT MISSING + 1 AS m FROM t), p AS (SELECT x.m FROM q AS x) \
@@ -2613,6 +2622,31 @@ fn an_inlined_with_element_reports_its_always_missing_calls_again() {
             ProblemCode::AlwaysMissing,
         ],
     );
+}
+
+#[test]
+fn a_with_over_a_set_operation_is_planned() {
+    let p = planned(
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x UNION SELECT y.a FROM q AS y",
+        &[],
+    );
+    let RelOp::With { input, .. } = with_rel(&p).op() else {
+        unreachable!()
+    };
+    assert!(matches!(input.op(), RelOp::Union { .. }), "{}", p.dump());
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
+    // Sides that do not match stop typing at the statement's SELECT.
+    let (p, problems) = plan(
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x UNION SELECT y.a, y.a AS b FROM q AS y",
+    );
+    assert_eq!(
+        problems,
+        [
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError
+        ]
+    );
+    assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{}", p.dump());
 }
 
 #[test]

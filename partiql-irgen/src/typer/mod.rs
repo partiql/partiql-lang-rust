@@ -96,7 +96,9 @@ pub(crate) struct Typer<'s> {
     /// typing (see [`Typer::stop_at_failed_set_op`]).
     set_op_failed: bool,
     /// How many calls, casts and aggregation calls the expression being typed is an argument or
-    /// operand of (see [`with`]: what retyping an inlined WITH element does not reach).
+    /// operand of (see [`with`]: what retyping an inlined WITH element does not reach). The set
+    /// of such contexts is the one `tpc_ds/query75` records, kept for parity; others (a searched
+    /// CASE branch, a constructor, a path root) have no record and are not opaque.
     opaque: usize,
     /// The `ALWAYS_MISSING` problems reported outside of any [`Typer::opaque`] context so far:
     /// those that retyping the expression again would report again (see [`with`]).
@@ -159,6 +161,11 @@ impl<'s> Typer<'s> {
         if self.aborted {
             return IrRex::error();
         }
+        // A failed set operation is always consumed by the query that holds it.
+        debug_assert!(
+            !self.set_op_failed,
+            "a failed set operation was not consumed"
+        );
         rex
     }
 

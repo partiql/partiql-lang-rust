@@ -1483,8 +1483,10 @@ mod tests {
                 );
             }
         }
-        // Every character against its case mappings.
-        for c in (0..=0x10_FFFFu32).filter_map(char::from_u32) {
+        // Every character that has a case mapping against its mappings (for any other, both
+        // sides compare the character itself).
+        let cased = |c: &char| !c.to_uppercase().eq([*c]) || !c.to_lowercase().eq([*c]);
+        for c in (0..=0x10_FFFFu32).filter_map(char::from_u32).filter(cased) {
             for d in c.to_uppercase().chain(c.to_lowercase()) {
                 let (a, b) = (c.to_string(), d.to_string());
                 assert_eq!(
