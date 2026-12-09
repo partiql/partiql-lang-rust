@@ -383,7 +383,8 @@ mod tests {
         assert_eq!(insert(&mut tree, &[sym("a"), sym("b")]), 0);
         // One node at the root, then one below it.
         assert_eq!(insert(&mut tree, &[sym("a"), sym("c")]), 2);
-        // Two at the root, then two below `a`, then none below `b` (a leaf).
+        // One at the root, then two below `a`, then none below `b` (a leaf). The sum saturates,
+        // but no tree here can be large enough to reach `usize::MAX`.
         assert_eq!(insert(&mut tree, &[sym("a"), sym("b"), sym("d")]), 3);
         assert_eq!(insert(&mut tree, &[sym("e")]), 1);
         assert_eq!(tree.len(), 2);

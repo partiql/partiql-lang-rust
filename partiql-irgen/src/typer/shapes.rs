@@ -89,8 +89,8 @@ pub(crate) fn text_units(len: usize) -> usize {
 
 /// The size of a shape: the number of shapes it is made of (itself, its fields, elements, keys,
 /// values and union members, at any depth). The unit of [`crate::MAX_PLAN_SIZE`] for types.
-/// It saturates, as the charges it feeds do (a shape that fits in memory does not reach
-/// `usize::MAX`, but the sum is not left to wrap).
+/// It saturates (a shape that fits in memory does not reach `usize::MAX`, but the sum is not
+/// left to wrap); `Typer::charge` saturates the total too.
 pub(crate) fn size(shape: &PartiqlShape) -> usize {
     match shape {
         PartiqlShape::Static(st) => match st.ty() {

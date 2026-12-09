@@ -382,6 +382,8 @@ mod tests {
         let mut typer = Typer::new(&session, &mut problems, at);
         assert!(typer.coerce_value(constructor(), &target).is_none());
         assert!(typer.exhausted());
+        // Exactly the row, then the key `y`.
+        assert_eq!(typer.size, crate::MAX_PLAN_SIZE + shapes::text_units(1) + 1);
         let codes: Vec<ProblemCode> = problems.iter().map(Problem::code).collect();
         assert_eq!(codes, [ProblemCode::LimitExceeded]);
     }
