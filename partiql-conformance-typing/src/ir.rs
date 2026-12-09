@@ -1009,6 +1009,13 @@ impl Builder<'_> {
         let rel = |role: &str| -> BResult<Rel> { self.rel(n.one(role)?, w) };
         let ty = || self.rel_ty(&n);
         let all = || flag(n.attr("all")?, w);
+        // A set operation's `OUTER`; absent is `false`.
+        let outer = || {
+            n.opt_attr("outer")
+                .map(|v| flag(v, &format!("{w}: outer")))
+                .transpose()
+                .map(|o| o.unwrap_or(false))
+        };
         Ok(match n.kind {
             "RelAggregate" => {
                 n.only(&["input", "measures[]", "groups[]"])?;
@@ -1040,7 +1047,12 @@ impl Builder<'_> {
             }
             "RelExcept" => {
                 n.only(&["left", "right"])?;
-                Rel::except(ty()?, rel("left")?, rel("right")?, all()?)
+                let build = if outer()? {
+                    Rel::outer_except
+                } else {
+                    Rel::except
+                };
+                build(ty()?, rel("left")?, rel("right")?, all()?)
             }
             "RelExclude" => {
                 n.only(&["input", "exclusions[]"])?;
@@ -1071,7 +1083,12 @@ impl Builder<'_> {
             }
             "RelIntersect" => {
                 n.only(&["left", "right"])?;
-                Rel::intersect(ty()?, rel("left")?, rel("right")?, all()?)
+                let build = if outer()? {
+                    Rel::outer_intersect
+                } else {
+                    Rel::intersect
+                };
+                build(ty()?, rel("left")?, rel("right")?, all()?)
             }
             "RelIterate" => {
                 n.only(&["rex"])?;
@@ -1114,7 +1131,12 @@ impl Builder<'_> {
             }
             "RelUnion" => {
                 n.only(&["left", "right"])?;
-                Rel::union(ty()?, rel("left")?, rel("right")?, all()?)
+                let build = if outer()? {
+                    Rel::outer_union
+                } else {
+                    Rel::union
+                };
+                build(ty()?, rel("left")?, rel("right")?, all()?)
             }
             "RelUnpivot" => {
                 n.only(&["rex"])?;

@@ -95,11 +95,13 @@ pub enum RelOp {
     },
     #[non_exhaustive]
     Distinct { input: Box<Rel> },
+    /// `left EXCEPT [ALL] right`; `OUTER EXCEPT` when `outer`.
     #[non_exhaustive]
     Except {
         left: Box<Rel>,
         right: Box<Rel>,
         all: bool,
+        outer: bool,
     },
     /// `EXCLUDE` paths.
     #[non_exhaustive]
@@ -109,11 +111,13 @@ pub enum RelOp {
     },
     #[non_exhaustive]
     Filter { input: Box<Rel>, predicate: Rex },
+    /// `left INTERSECT [ALL] right`; `OUTER INTERSECT` when `outer`.
     #[non_exhaustive]
     Intersect {
         left: Box<Rel>,
         right: Box<Rel>,
         all: bool,
+        outer: bool,
     },
     /// Iterates a collection, binding each element (`FROM x AS v` over a non-table value).
     #[non_exhaustive]
@@ -145,11 +149,13 @@ pub enum RelOp {
         input: Box<Rel>,
         collations: Vec<Collation>,
     },
+    /// `left UNION [ALL] right`; `OUTER UNION` when `outer`.
     #[non_exhaustive]
     Union {
         left: Box<Rel>,
         right: Box<Rel>,
         all: bool,
+        outer: bool,
     },
     /// `UNPIVOT`: binds each (value, key) of a struct.
     #[non_exhaustive]
@@ -538,6 +544,7 @@ impl Rel {
         )
     }
 
+    /// `left EXCEPT [ALL] right` (for `OUTER EXCEPT`, see [`Rel::outer_except`]).
     pub fn except(ty: RelType, left: Rel, right: Rel, all: bool) -> Self {
         Rel::from_parts(
             ty,
@@ -545,6 +552,20 @@ impl Rel {
                 left: boxed(left),
                 right: boxed(right),
                 all,
+                outer: false,
+            },
+        )
+    }
+
+    /// `left OUTER EXCEPT [ALL] right`.
+    pub fn outer_except(ty: RelType, left: Rel, right: Rel, all: bool) -> Self {
+        Rel::from_parts(
+            ty,
+            RelOp::Except {
+                left: boxed(left),
+                right: boxed(right),
+                all,
+                outer: true,
             },
         )
     }
@@ -569,6 +590,7 @@ impl Rel {
         )
     }
 
+    /// `left INTERSECT [ALL] right` (for `OUTER INTERSECT`, see [`Rel::outer_intersect`]).
     pub fn intersect(ty: RelType, left: Rel, right: Rel, all: bool) -> Self {
         Rel::from_parts(
             ty,
@@ -576,6 +598,20 @@ impl Rel {
                 left: boxed(left),
                 right: boxed(right),
                 all,
+                outer: false,
+            },
+        )
+    }
+
+    /// `left OUTER INTERSECT [ALL] right`.
+    pub fn outer_intersect(ty: RelType, left: Rel, right: Rel, all: bool) -> Self {
+        Rel::from_parts(
+            ty,
+            RelOp::Intersect {
+                left: boxed(left),
+                right: boxed(right),
+                all,
+                outer: true,
             },
         )
     }
@@ -640,6 +676,7 @@ impl Rel {
         )
     }
 
+    /// `left UNION [ALL] right` (for `OUTER UNION`, see [`Rel::outer_union`]).
     pub fn union(ty: RelType, left: Rel, right: Rel, all: bool) -> Self {
         Rel::from_parts(
             ty,
@@ -647,6 +684,20 @@ impl Rel {
                 left: boxed(left),
                 right: boxed(right),
                 all,
+                outer: false,
+            },
+        )
+    }
+
+    /// `left OUTER UNION [ALL] right`.
+    pub fn outer_union(ty: RelType, left: Rel, right: Rel, all: bool) -> Self {
+        Rel::from_parts(
+            ty,
+            RelOp::Union {
+                left: boxed(left),
+                right: boxed(right),
+                all,
+                outer: true,
             },
         )
     }

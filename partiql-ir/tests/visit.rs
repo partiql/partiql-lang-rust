@@ -102,3 +102,14 @@ fn visitor_reaches_every_rex_and_rel() {
     c.visit_plan(&plan);
     assert_eq!(c.0, count_sources(&tree(&plan)));
 }
+
+/// The visitor reaches both sides of `OUTER` set operations: 3 set operations, 4 scans, their
+/// 4 tables, the `SELECT VALUE` and its variable.
+#[test]
+fn visitor_reaches_both_sides_of_outer_set_operations() {
+    let plan = outer_set_ops(true);
+    let mut c = Count::default();
+    c.visit_plan(&plan);
+    assert_eq!(c.0, count_sources(&tree(&plan)));
+    assert_eq!(c.0, 13);
+}

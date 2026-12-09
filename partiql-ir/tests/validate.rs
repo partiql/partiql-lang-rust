@@ -1202,3 +1202,10 @@ fn rejects_a_non_scalar_subquery_of_the_wrong_kind() {
         )]
     );
 }
+
+/// `OUTER` set operations validate, with and without `ALL`.
+#[test]
+fn accepts_outer_set_operations() {
+    assert_eq!(validate(&outer_set_ops(true)), Ok(()));
+    assert_eq!(validate(&outer_set_ops(false)), Ok(()));
+}

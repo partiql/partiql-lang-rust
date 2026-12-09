@@ -191,3 +191,86 @@ fn passes_renumbering_variables_move_exclusion_variables() {
         "{dump}"
     );
 }
+
+/// The default rewriter keeps each set operation's `OUTER` flag; equality sees the flag.
+#[test]
+fn identity_round_trip_outer_set_operations() {
+    assert_identity(outer_set_ops(true));
+    assert_identity(outer_set_ops(false));
+    assert_ne!(outer_set_ops(true), outer_set_ops(false));
+}
+
+/// A pass that rewrites the sides of an `OUTER` set operation keeps its flags.
+#[test]
+fn rewriting_the_sides_keeps_outer() {
+    struct Renamed;
+    impl Rewriter for Renamed {
+        fn rewrite_rex(&mut self, rex: Rex) -> Rex {
+            match rex.op() {
+                RexOp::Table { .. } => Rex::table(
+                    rex.ty().clone(),
+                    partiql_ir::QualifiedName::new("default", ["s"], "U"),
+                ),
+                _ => rewrite_rex(self, rex),
+            }
+        }
+    }
+    let out = Renamed.rewrite_plan(outer_set_ops(true));
+    let dump = out.dump();
+    assert_eq!(dump.matches("outer: true").count(), 3, "{dump}");
+    assert_eq!(dump.matches("\"U\"").count(), 4, "{dump}");
+    assert_eq!(
+        out.dump(),
+        outer_set_ops(true).dump().replace("\"T\"", "\"U\"")
+    );
+}
+
+/// `Rel::union` and its siblings build the non-`OUTER` form, `Rel::outer_union` and its siblings
+/// the `OUTER` form, each keeping `all`.
+#[test]
+fn constructors_set_outer_and_keep_all() {
+    use partiql_ir::{Rel, RelOp};
+    let t = t_row();
+    let t_rel = || rel_type(&[("t", t.clone())]);
+    let scan = || {
+        Rel::scan(
+            t_rel(),
+            Rex::table(
+                bag(t.clone()),
+                partiql_ir::QualifiedName::new("default", ["s"], "T"),
+            ),
+        )
+    };
+    let flags = |r: &Rel| match r.op() {
+        RelOp::Union { all, outer, .. }
+        | RelOp::Intersect { all, outer, .. }
+        | RelOp::Except { all, outer, .. } => (*all, *outer),
+        _ => panic!("not a set operation"),
+    };
+    for all in [false, true] {
+        assert_eq!(
+            flags(&Rel::union(t_rel(), scan(), scan(), all)),
+            (all, false)
+        );
+        assert_eq!(
+            flags(&Rel::intersect(t_rel(), scan(), scan(), all)),
+            (all, false)
+        );
+        assert_eq!(
+            flags(&Rel::except(t_rel(), scan(), scan(), all)),
+            (all, false)
+        );
+        assert_eq!(
+            flags(&Rel::outer_union(t_rel(), scan(), scan(), all)),
+            (all, true)
+        );
+        assert_eq!(
+            flags(&Rel::outer_intersect(t_rel(), scan(), scan(), all)),
+            (all, true)
+        );
+        assert_eq!(
+            flags(&Rel::outer_except(t_rel(), scan(), scan(), all)),
+            (all, true)
+        );
+    }
+}

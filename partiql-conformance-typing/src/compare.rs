@@ -29,12 +29,13 @@ use crate::ir::{
 /// Attributes compared as text between a record and `partiql_ir::tree` of its
 /// plan: numbers, booleans and enum names, which both sides spell alike up to
 /// case.
-pub const COMPARED_ATTRS: [&str; 16] = [
+pub const COMPARED_ATTRS: [&str; 17] = [
     "version",
     "ignore_nulls",
     "scope",
     "offset",
     "all",
+    "outer",
     "scalar",
     "distinct",
     "join_type",
@@ -233,8 +234,14 @@ impl Cx<'_> {
                     other => format!("{other:?}"),
                 })
         };
+        // The tree shows a set operation's `outer` only when it is set, so a record's
+        // `outer: false` on a set operation is the same as no `outer`.
+        let set_op = matches!(n.kind, "RelUnion" | "RelIntersect" | "RelExcept");
         for k in COMPARED_ATTRS {
-            let ours = n.opt_attr(k).and_then(attr_text);
+            let ours = match n.opt_attr(k) {
+                Some(J::Bool(false)) if set_op && k == "outer" => None,
+                v => v.and_then(attr_text),
+            };
             let theirs = theirs_text(k);
             // Enum names differ only in case between the two spellings (`INNER` / `Inner`).
             if ours.as_deref().map(str::to_ascii_lowercase)

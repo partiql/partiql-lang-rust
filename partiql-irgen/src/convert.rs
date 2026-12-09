@@ -351,6 +351,11 @@ impl<'p> Converter<'p> {
             ast::BagOperator::Union => SetKind::Union,
             ast::BagOperator::Intersect => SetKind::Intersect,
             ast::BagOperator::Except => SetKind::Except,
+            // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): OUTER set operations.
+            // `partiql_ir` holds them (`Rel::outer_union` and its siblings), but they are not
+            // typed yet. The reference typer keeps an OUTER operation's sides as typed (an
+            // `OUTER UNION`'s schema is as wide as its wider side), which `Typer::coerce_side`
+            // does not do yet either.
             _ => {
                 self.not_implemented("OUTER UNION, INTERSECT and EXCEPT");
                 return None;

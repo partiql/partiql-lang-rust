@@ -302,3 +302,31 @@ pub fn every_node() -> Plan {
         Rex::var(dynamic(), 0, 0),
     ))
 }
+
+/// A set-operation constructor: `Rel::union`, `Rel::outer_union` and so on.
+type SetOp = fn(RelType, Rel, Rel, bool) -> Rel;
+
+/// `SELECT VALUE t FROM ((T OUTER INTERSECT T) OUTER UNION ALL (T OUTER EXCEPT ALL T)) AS t`,
+/// or the same without `OUTER` when `outer` is false.
+pub fn outer_set_ops(outer: bool) -> Plan {
+    let t = t_row();
+    let t_rel = || rel_type(&[("t", t.clone())]);
+    let scan = || {
+        Rel::scan(
+            t_rel(),
+            Rex::table(bag(t.clone()), QualifiedName::new("default", ["s"], "T")),
+        )
+    };
+    let (union, intersect, except): (SetOp, SetOp, SetOp) = if outer {
+        (Rel::outer_union, Rel::outer_intersect, Rel::outer_except)
+    } else {
+        (Rel::union, Rel::intersect, Rel::except)
+    };
+    let set_ops = union(
+        t_rel(),
+        intersect(t_rel(), scan(), scan(), false),
+        except(t_rel(), scan(), scan(), true),
+        true,
+    );
+    Plan::query(Rex::select(bag(t.clone()), set_ops, Rex::var(t, 0, 0)))
+}

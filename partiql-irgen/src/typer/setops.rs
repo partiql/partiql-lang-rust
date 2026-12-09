@@ -140,30 +140,56 @@ impl Typer<'_> {
             IrRelOp::Distinct { input, .. } => {
                 IrRel::distinct(ty, self.coerce_side(*input, columns)?)
             }
+            // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): OUTER set operations
+            // are not typed yet (see `convert.rs`). An `OUTER` set operation keeps its flag here,
+            // but the reference typer keeps its sides as typed instead of retyping them to common
+            // columns (an `OUTER UNION`'s schema is as wide as its wider side), so once it is
+            // typed these arms likely return it unchanged, or `None`.
             IrRelOp::Union {
-                left, right, all, ..
-            } => IrRel::union(
-                ty,
-                self.coerce_side(*left, columns)?,
-                self.coerce_side(*right, columns)?,
+                left,
+                right,
                 all,
-            ),
+                outer,
+                ..
+            } => {
+                let left = self.coerce_side(*left, columns)?;
+                let right = self.coerce_side(*right, columns)?;
+                if outer {
+                    IrRel::outer_union(ty, left, right, all)
+                } else {
+                    IrRel::union(ty, left, right, all)
+                }
+            }
             IrRelOp::Intersect {
-                left, right, all, ..
-            } => IrRel::intersect(
-                ty,
-                self.coerce_side(*left, columns)?,
-                self.coerce_side(*right, columns)?,
+                left,
+                right,
                 all,
-            ),
+                outer,
+                ..
+            } => {
+                let left = self.coerce_side(*left, columns)?;
+                let right = self.coerce_side(*right, columns)?;
+                if outer {
+                    IrRel::outer_intersect(ty, left, right, all)
+                } else {
+                    IrRel::intersect(ty, left, right, all)
+                }
+            }
             IrRelOp::Except {
-                left, right, all, ..
-            } => IrRel::except(
-                ty,
-                self.coerce_side(*left, columns)?,
-                self.coerce_side(*right, columns)?,
+                left,
+                right,
                 all,
-            ),
+                outer,
+                ..
+            } => {
+                let left = self.coerce_side(*left, columns)?;
+                let right = self.coerce_side(*right, columns)?;
+                if outer {
+                    IrRel::outer_except(ty, left, right, all)
+                } else {
+                    IrRel::except(ty, left, right, all)
+                }
+            }
             _ => return None,
         })
     }
@@ -407,5 +433,53 @@ mod tests {
     fn set_operation_costs_saturate() {
         assert_eq!(schema_units([usize::MAX, 1].into_iter()), usize::MAX);
         assert_eq!(schema_units([2, 3].into_iter()), 5);
+    }
+
+    /// A nested set operation retyped to its parent's columns keeps its `OUTER` and `ALL` flags.
+    #[test]
+    fn a_retyped_set_operation_keeps_its_flags() {
+        use partiql_ir::{Rel as IrRel, RelField, RelOp as IrRelOp, RelType};
+        type Build = fn(RelType, IrRel, IrRel, bool) -> IrRel;
+        let int = PartiqlShape::of(Static::Int32);
+        let bigint = PartiqlShape::of(Static::Int64);
+        let schema = |t: &PartiqlShape| RelType::new(vec![RelField::new("a", t.clone())], false);
+        // `SELECT 1 AS a FROM <<1>>`, one INT column.
+        let side = || {
+            let input = IrRel::scan(
+                RelType::new(vec![], false),
+                IrRex::lit(PartiqlShape::of(Static::Int32), Value::from(1)),
+            );
+            let one = IrRex::lit(PartiqlShape::of(Static::Int32), Value::from(1));
+            IrRel::project(schema(&int), input, vec![one])
+        };
+        let builds: [(Build, bool); 6] = [
+            (IrRel::union, false),
+            (IrRel::intersect, false),
+            (IrRel::except, false),
+            (IrRel::outer_union, true),
+            (IrRel::outer_intersect, true),
+            (IrRel::outer_except, true),
+        ];
+        let session = crate::typer::tests::session();
+        for (build, outer) in builds {
+            for all in [false, true] {
+                let mut problems: Vec<Problem> = Vec::new();
+                let mut typer = Typer::new(&session, &mut problems, 0);
+                let rel = build(schema(&int), side(), side(), all);
+                // Retyped to BIGINT: rebuilt through the set operation's arm, not returned as is.
+                let out = typer
+                    .coerce_side(rel, std::slice::from_ref(&bigint))
+                    .expect("rebuilt");
+                assert_eq!(out.ty().fields()[0].ty(), &bigint);
+                let flags = match out.op() {
+                    IrRelOp::Union { all, outer, .. }
+                    | IrRelOp::Intersect { all, outer, .. }
+                    | IrRelOp::Except { all, outer, .. } => (*all, *outer),
+                    other => panic!("not a set operation: {other:?}"),
+                };
+                assert_eq!(flags, (all, outer), "{out:?}");
+                assert!(problems.is_empty());
+            }
+        }
     }
 }
