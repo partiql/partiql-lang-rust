@@ -774,15 +774,18 @@ fn rejects_a_table_in_the_wrong_catalog_body() {
     assert!(applied > 100, "{applied}");
 }
 
-/// Sets `outer` on the first set operation of a record's plan; `false` when it has none.
-fn set_outer(raw: &mut J, outer: bool) -> bool {
+/// Whether a plan node kind is a set operation.
+fn is_set_op(kind: &str) -> bool {
+    matches!(kind, "RelUnion" | "RelIntersect" | "RelExcept")
+}
+
+/// Sets `outer` to `value` on the first set operation of a record's plan; `false` when it has
+/// none.
+fn set_outer(raw: &mut J, value: J) -> bool {
     first_node(&mut raw["plan"], &mut |n| {
-        let set_op = matches!(
-            n["k"].as_str(),
-            Some("RelUnion" | "RelIntersect" | "RelExcept")
-        );
+        let set_op = n["k"].as_str().is_some_and(is_set_op);
         if set_op {
-            n["a"]["outer"] = json!(outer);
+            n["a"]["outer"] = value.clone();
         }
         set_op
     })
@@ -800,23 +803,23 @@ fn compares_a_set_operations_outer_flag_body() {
     let mut applied = 0;
     for r in planned(&g) {
         let mut unset = r.raw.clone();
-        if !set_outer(&mut unset, false) {
+        if !set_outer(&mut unset, json!(false)) {
             continue;
         }
         applied += 1;
         let plan = ir::build_plan(r).expect("builds");
         let tree = partiql_ir::tree(&plan);
-        assert!(compare::plan_tree(r, &tree).is_ok(), "{}", r.id);
+        assert_eq!(compare::plan_tree(r, &tree), Ok(()), "{}", r.id);
         // An explicit `outer: false` is the same plan, and compares equal both ways.
         let unset = Record {
             raw: unset,
             ..r.clone()
         };
         assert_eq!(ir::build_plan(&unset).expect("builds"), plan, "{}", r.id);
-        assert!(compare::plan_tree(&unset, &tree).is_ok(), "{}", r.id);
+        assert_eq!(compare::plan_tree(&unset, &tree), Ok(()), "{}", r.id);
         // `outer: true` builds the OUTER form; it differs from the record without it.
         let mut set = r.raw.clone();
-        set_outer(&mut set, true);
+        set_outer(&mut set, json!(true));
         let set = Record {
             raw: set,
             ..r.clone()
@@ -827,7 +830,7 @@ fn compares_a_set_operations_outer_flag_body() {
         assert!(diff.contains("attribute outer"), "{}: {diff}", r.id);
         let diff = compare::plan_tree(&set, &tree).expect_err("outer differs");
         assert!(diff.contains("attribute outer"), "{}: {diff}", r.id);
-        assert!(compare::plan_tree(&set, &outer_tree).is_ok(), "{}", r.id);
+        assert_eq!(compare::plan_tree(&set, &outer_tree), Ok(()), "{}", r.id);
     }
     assert!(applied > 0, "no record has a set operation");
 }
@@ -841,19 +844,10 @@ fn rejects_a_non_boolean_outer() {
 fn rejects_a_non_boolean_outer_body() {
     let g = golden();
     let r = planned(&g)
-        .find(|r| set_outer(&mut r.raw.clone(), false))
+        .find(|r| set_outer(&mut r.raw.clone(), json!(false)))
         .expect("a record with a set operation");
     let mut raw = r.raw.clone();
-    first_node(&mut raw["plan"], &mut |n| {
-        let set_op = matches!(
-            n["k"].as_str(),
-            Some("RelUnion" | "RelIntersect" | "RelExcept")
-        );
-        if set_op {
-            n["a"]["outer"] = json!("yes");
-        }
-        set_op
-    });
+    set_outer(&mut raw, json!("yes"));
     let bad = Record { raw, ..r.clone() };
     let err = ir::build_plan(&bad)
         .expect_err("a non-boolean outer")
@@ -874,9 +868,9 @@ fn rejects_outer_on_another_node_kind_body() {
     for r in planned(&g) {
         let mut raw = r.raw.clone();
         let edited = first_node(&mut raw["plan"], &mut |n| {
-            let other = n["k"].as_str().is_some_and(|k| {
-                k.starts_with("Rel") && !matches!(k, "RelUnion" | "RelIntersect" | "RelExcept")
-            });
+            let other = n["k"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("Rel") && !is_set_op(k));
             if other {
                 n["a"]["outer"] = json!(false);
             }
