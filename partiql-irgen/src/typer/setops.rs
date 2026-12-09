@@ -125,10 +125,11 @@ impl Typer<'_> {
             IrRelOp::Distinct { input, .. } => {
                 IrRel::distinct(ty, self.coerce_side(*input, columns)?)
             }
-            // TODO(OUTER set operations, not typed yet: see `convert.rs`): an `OUTER` set operation
-            // keeps its flag here, but the reference typer keeps its sides as typed instead of
-            // retyping them to common columns (an `OUTER UNION`'s schema is as wide as its wider
-            // side), so once it is typed these arms likely return it unchanged, or `None`.
+            // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): OUTER set operations
+            // are not typed yet (see `convert.rs`). An `OUTER` set operation keeps its flag here,
+            // but the reference typer keeps its sides as typed instead of retyping them to common
+            // columns (an `OUTER UNION`'s schema is as wide as its wider side), so once it is
+            // typed these arms likely return it unchanged, or `None`.
             IrRelOp::Union {
                 left,
                 right,
