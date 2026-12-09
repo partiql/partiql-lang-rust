@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796766790555,
+  "lastUpdate": 1796835675074,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -57931,6 +57931,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15123,
             "range": "± 15",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aff1b765aec3fae984c839e11b5c1660ffc5e407",
+          "message": "feat(irgen): typed planner, third part, second half (set operations, EXCLUDE, PIVOT, UNPIVOT, AT) (#796)\n\n* feat(irgen): typed planner, third part, second half (set operations, EXCLUDE, PIVOT, UNPIVOT, AT)\n\n- UNION, INTERSECT and EXCEPT (ALL or not) of SELECT lists, nested or in\n  parentheses: each column has the supertype of the two sides' columns, a\n  field whose names differ is named `_`, and a side of another type is cast.\n  Sides of another degree, without a supertype, or with DYNAMIC in the\n  supertype report SET_OP_SCHEMA_INCOMPATIBLE then INTERNAL_ERROR, and typing\n  stops, as in the reference typing results.\n- EXCLUDE: the paths of each binding merge into one tree (a shorter path\n  subsumes a longer one); symbol steps match ignoring case, key steps exactly;\n  `[*]` and `.*` apply to elements and fields. A path that matches nothing\n  reports INVALID_EXCLUDE_PATH (a warning) and changes no type; one whose\n  variable is no binding also reports VAR_REF_NOT_FOUND and is left out. Each\n  exclusion's variable is typed as the SELECT's result, as recorded.\n- PIVOT over FROM and WHERE: an open STRUCT.\n- UNPIVOT ... AT: the key is a STRING, the value the fields' common type\n  (DYNAMIC for several types or an open struct).\n- FROM ... AT: the position is a BIGINT.\n- OUTER set operations, set operations with ORDER BY or LIMIT, or as scalar\n  subqueries, UNPIVOT without AT, FROM ... BY and PIVOT with other clauses\n  still report NOT_IMPLEMENTED.\n- Ledgers re-derived from the test runs.\n\n* fix(irgen): bound EXCLUDE path depth and the cost of merging many paths\n\nAn EXCLUDE path's steps count as plan levels under MAX_NESTING, so a long\npath reports NESTING_TOO_DEEP instead of an over-deep plan or a stack\noverflow; merging paths charges each sibling compared to MAX_PLAN_SIZE.\n\n* fix(irgen): address review round 2\n\n- SELECT * over FROM ... AT or UNPIVOT reports NOT_IMPLEMENTED (a position\n  or unpivoted value need not be a row, and the plan would be invalid).\n- A set operation whose sides ran past the plan size limit reports no\n  schema mismatch.\n- An aggregation call in PIVOT reports NOT_IMPLEMENTED.\n\n* fix(irgen): address review round 3\n\n- EXCLUDE stops changing types once the plan is past its size limit.\n- x.* over a position (AT) or an UNPIVOT key or value reports NOT_IMPLEMENTED\n  rather than an invalid plan.\n\n* fix(irgen): address review round 4\n\nx.* over a position or an UNPIVOT key or value bound by an enclosing query\nblock or an earlier FROM source also reports NOT_IMPLEMENTED: the converter\nkeeps the names those sources bind while it converts the blocks that see them.\n\n* fix(irgen): address the review of #796\n\n- EXCLUDE: each visit of a type while removing paths is charged that type's\n  size, and returns whether anything changed instead of copying and comparing;\n  siblings that match one field (case variants) each pay for it.\n- EXCLUDE: each exclusion variable retyped as the SELECT's result is charged\n  the size of that type; past the plan size limit it keeps its type.\n- A set-operation side in parentheses with its own ORDER BY or LIMIT reports\n  NOT_IMPLEMENTED, as the unparenthesized form does.\n- Docs: a side's EXCLUDE variables keep their binding types; nested rows of a\n  side are cast whole; an ambiguous EXCLUDE variable reports VAR_REF_NOT_FOUND\n  as any ambiguous variable does.\n- Tests: an invalid EXCLUDE path changes no type (root and bindings).\n\n* fix(irgen): address the bot review of #796\n\n- UNPIVOT of a DYNAMIC value binds its key as DYNAMIC too: the value may\n  be a map whose keys are not strings.\n- Set operations no longer cast a nested row whole. A nested struct\n  constructor is rebuilt field by field, with renamed keys and casts on\n  inner fields; a row value that is no constructor and needs retyping\n  reports NOT_IMPLEMENTED.\n- SET_OP_SCHEMA_INCOMPATIBLE says why: the column counts, the column\n  with no common type and both types, or the column typed DYNAMIC.\n- Sides are coerced one at a time, and a failed charge stops the\n  rebuild without a NOT_IMPLEMENTED report past the size limit.\n- An unresolved EXCLUDE variable's message says \"or ambiguous\", and the\n  comment says the path is dropped from the plan.\n- valid() rejects a non-struct step before it scans the row.\n- MAX_PLAN_SIZE docs note that a UNION of two wide SELECT * sides is\n  past the limit.\n- Tests: EXCLUDE merge order, index steps, bags, DISTINCT, a SELECT *\n  side, nested rows, and the new messages.\n\n* fix(irgen): no whole cast of a row in a collection of a set-op side\n\n- A side value whose target type holds a row inside a collection or\n  map is no longer cast whole; it reports NOT_IMPLEMENTED.\n- SET_OP_SCHEMA_INCOMPATIBLE names the nested field that has no common\n  type (s.x), and says when nested rows differ in their field counts.\n\n* fix(irgen): an absent set-op side value still plans against a nested row\n\n- A NULL or MISSING value whose target holds a row in a collection or\n  map is cast as before: it holds no row, so no names change.\n- The NOT_IMPLEMENTED message names the row-in-a-collection case.\n\n* fix(irgen): address the bot review of #796, round 2\n\n- An absent value (NULL, MISSING) is cast to a row column of a set\n  operation, as it is to a row inside a collection: it holds no names.\n- EXCLUDE messages double a quote in a quoted name, as in the query.\n- The AT position comment says why it is typed BIGINT although it is\n  MISSING at run time over a bag or a value that is no collection.\n- Tests: the ALL flag of each set operation kind, nested sides too; AT\n  over a scalar and a bag; an EXCLUDE index past the INT range.\n\n* docs(irgen): name the absent-value cast in the set-op coercion docs\n\nThe module doc and the coerce_value doc said a row is never cast\nwhole and that a row target needs a struct constructor. Since e2bd190\na NULL or MISSING value is cast to a row target; both docs now say so,\nand coerce_value's doc lists the row-in-a-collection case.\n\n* fix(irgen): address the bot review of #796, round 3\n\n- UNPIVOT of an empty row binds the key as STRING and the value as\n  DYNAMIC, as the reference typing results do for an open struct,\n  instead of reporting NOT_IMPLEMENTED.\n- The InvalidExcludePath doc also covers a path whose variable is no\n  binding or is ambiguous: reported with VAR_REF_NOT_FOUND and dropped\n  from the plan.\n- The setops module doc paragraph is rewrapped, and the PIVOT arm\n  reports its internal error from one match.",
+          "timestamp": "2026-12-09T08:46:59-08:00",
+          "tree_id": "acae6a5a386950b3a2013b9ccb5998068a95f7d0",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/aff1b765aec3fae984c839e11b5c1660ffc5e407"
+        },
+        "date": 1796835672398,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 492721,
+            "range": "± 2823",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 767572,
+            "range": "± 2769",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 736880,
+            "range": "± 4155",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 764495,
+            "range": "± 4736",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 738753,
+            "range": "± 3163",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 767253,
+            "range": "± 5267",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 745585,
+            "range": "± 2491",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 772460,
+            "range": "± 5047",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 738925,
+            "range": "± 3023",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 766399,
+            "range": "± 4372",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 966554,
+            "range": "± 3861",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1258125,
+            "range": "± 6557",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1742737,
+            "range": "± 7794",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1108533,
+            "range": "± 4918",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1414740,
+            "range": "± 5572",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1893168,
+            "range": "± 23010",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3468,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 33038,
+            "range": "± 148",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 64932,
+            "range": "± 278",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1039,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14300,
+            "range": "± 76",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 28972,
+            "range": "± 207",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 42141,
+            "range": "± 317",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 705297,
+            "range": "± 4311",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1418385,
+            "range": "± 4784",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12045648,
+            "range": "± 38947",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 73276028,
+            "range": "± 704460",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 147455766,
+            "range": "± 2119510",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 493706676,
+            "range": "± 11352038",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 371752543,
+            "range": "± 529533",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7388,
+            "range": "± 51",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2104,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 227,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 521,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1675,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4893,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12513,
+            "range": "± 51",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 19421,
+            "range": "± 97",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15296,
+            "range": "± 74",
             "unit": "ns/iter"
           }
         ]
