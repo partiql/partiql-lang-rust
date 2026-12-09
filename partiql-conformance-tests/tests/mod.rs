@@ -60,7 +60,7 @@ impl From<EvaluationMode> for partiql_vm::EvaluationMode {
 
 #[track_caller]
 #[inline]
-pub(crate) fn parse(statement: &str) -> ParserResult {
+pub(crate) fn parse(statement: &str) -> ParserResult<'_> {
     let result = partiql_parser::Parser::default().parse(statement);
 
     #[cfg(feature = "test_pretty_print")]
@@ -120,7 +120,7 @@ pub(crate) fn fail_syntax(statement: &str) {
 #[track_caller]
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn pass_syntax(statement: &str) -> Parsed {
+pub(crate) fn pass_syntax(statement: &str) -> Parsed<'_> {
     let res = parse(statement);
     assert!(
         res.is_ok(),
