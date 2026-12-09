@@ -1,5 +1,4 @@
 # Typer suite cases the typed planner does not pass yet, with the reason (see src/ledger.rs).
-TestProvider/000: not implemented yet: WITH RECURSIVE
 TestProvider/066: not implemented yet: window functions
 dynamicCalls/003: typed literals are not planned yet
 exceptSchemaCases/003: typed literals are not planned yet

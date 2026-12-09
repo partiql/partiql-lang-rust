@@ -138,8 +138,11 @@ fn reading(code: ProblemCode) -> Reading {
         | ProblemCode::InvalidType
         | ProblemCode::InternalError
         | ProblemCode::NotImplemented
+        | ProblemCode::FeatureNotSupported
         | ProblemCode::NestingTooDeep
         | ProblemCode::LimitExceeded => Reading::NotTyped,
+        // Not reported yet (see its documentation); read so it fails no case by accident.
+        ProblemCode::Experimental => Reading::NotTyped,
         _ => Reading::NotTyped,
     }
 }

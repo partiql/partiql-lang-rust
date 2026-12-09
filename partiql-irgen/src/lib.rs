@@ -18,10 +18,12 @@
 //! `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`,
 //! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
 //! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
-//! `CURRENT_DATE`. Everything else (an `OUTER UNION` with exactly one failed side, an `OUTER` set
-//! operation whose sides differ in type as a side of another set operation, `FROM ... BY`,
-//! `WITH RECURSIVE`, a `WITH` column list, duplicate `WITH` element names, LET, GROUP AS, window
-//! functions, typed literals, `MAP` constructors, ...) is reported as
+//! `CURRENT_DATE`. `WITH RECURSIVE` and a `WITH` column list are planned as the reference typing
+//! results plan them (as a `WITH` whose elements do not see themselves, the column list ignored)
+//! and reported as [`ProblemCode::FeatureNotSupported`], an error. Everything else (an
+//! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
+//! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
+//! GROUP AS, window functions, typed literals, `MAP` constructors, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! The types follow these rules: no unions and no nullability (several possible types are

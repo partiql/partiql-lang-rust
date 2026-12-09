@@ -457,8 +457,6 @@ fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
         "SELECT x FROM t AS x BY i",
         "SELECT v FROM UNPIVOT {'a': 1} AS v",
         "PIVOT x.a AT x.b FROM t AS x ORDER BY x.a",
-        "WITH RECURSIVE q AS (SELECT a FROM t) SELECT * FROM q",
-        "WITH q (x) AS (SELECT a FROM t) SELECT * FROM q",
         "SELECT LAG(x.a) OVER (ORDER BY x.a) AS l FROM t AS x",
         "DATE '2020-01-01'",
     ] {
@@ -3019,15 +3017,67 @@ fn a_with_over_a_set_operation_is_planned() {
 }
 
 #[test]
-fn with_forms_without_a_record_are_reported() {
-    for sql in [
+fn with_recursive_and_column_lists_are_reported_as_not_supported_and_planned() {
+    // As the reference typing results do (`TestProvider/000`): `WITH RECURSIVE` reports
+    // FEATURE_NOT_SUPPORTED once and is planned as a `WITH`, its elements not recursive.
+    let plain = planned("WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x", &[]);
+    let recursive = planned(
         "WITH RECURSIVE q AS (SELECT a FROM t) SELECT x.a FROM q AS x",
-        "WITH q (x) AS (SELECT a FROM t) SELECT y.x FROM q AS y",
-    ] {
-        let (p, problems) = plan(sql);
-        assert!(problems.contains(&ProblemCode::NotImplemented), "{sql}");
-        assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{}", p.dump());
-    }
+        &[ProblemCode::FeatureNotSupported],
+    );
+    assert_eq!(recursive, plain, "{}", recursive.dump());
+    assert_eq!(
+        messages("WITH RECURSIVE q AS (SELECT a FROM t), r AS (SELECT b FROM t) SELECT * FROM q"),
+        ["not supported: WITH RECURSIVE"]
+    );
+    // An element does not see itself: its own name is resolved as without RECURSIVE.
+    let (p, problems) = plan("WITH RECURSIVE q AS (SELECT r.a FROM q AS r) SELECT x.a FROM q AS x");
+    let (_, without) = plan("WITH q AS (SELECT r.a FROM q AS r) SELECT x.a FROM q AS x");
+    assert_eq!(
+        problems[0],
+        ProblemCode::FeatureNotSupported,
+        "{}",
+        p.dump()
+    );
+    assert_eq!(problems[1..], without[..], "{}", p.dump());
+    assert!(!without.contains(&ProblemCode::FeatureNotSupported));
+    // A column list reports FEATURE_NOT_SUPPORTED once per element that has one, and the list
+    // is ignored: the element has its query's columns.
+    let listed = planned(
+        "WITH q (x) AS (SELECT a FROM t) SELECT x.a FROM q AS x",
+        &[ProblemCode::FeatureNotSupported],
+    );
+    assert_eq!(listed, plain, "{}", listed.dump());
+    let sql = "WITH RECURSIVE q (x) AS (SELECT a FROM t), r AS (SELECT b FROM t), \
+               s (y, z) AS (SELECT a, b FROM t) SELECT * FROM q";
+    assert_eq!(
+        messages(sql),
+        [
+            "not supported: WITH RECURSIVE",
+            "not supported: WITH clause column list (element \"q\")",
+            "not supported: WITH clause column list (element \"s\")",
+        ]
+    );
+    // The listed name is not a column: the row has no field `x`.
+    let (p, problems) = plan("WITH q (x) AS (SELECT a FROM t) SELECT y.x AS x FROM q AS y");
+    assert_eq!(
+        problems,
+        [
+            ProblemCode::FeatureNotSupported,
+            ProblemCode::VarRefNotFound
+        ],
+        "{}",
+        p.dump()
+    );
+    // An error: a strict listener stops at it.
+    let parsed = partiql_parser::Parser::default()
+        .parse("WITH RECURSIVE q AS (SELECT a FROM t) SELECT * FROM q")
+        .unwrap();
+    let mut strict = AbortOnError::default();
+    let aborted = Planner::default()
+        .plan(&session(), &parsed, &mut strict)
+        .unwrap_err();
+    assert_eq!(aborted.problem.code(), ProblemCode::FeatureNotSupported);
 }
 
 #[test]

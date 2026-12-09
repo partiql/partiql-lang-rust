@@ -186,16 +186,33 @@ impl<'p> Converter<'p> {
 
     /// `WITH name AS (query), .. body`: a `SELECT VALUE` over a `With` of the body's relation and
     /// the elements' queries, as the reference typing results plan it (the typer inlines each
-    /// reference to an element). `WITH RECURSIVE`, a column list, duplicate element names and a
-    /// body that is not a `SELECT` are not converted yet (the statement is an error node). An
-    /// element that is not a `SELECT` (not a query, a `PIVOT`, or a query not converted yet) is
-    /// an error node, and the rest of the plan is kept.
+    /// reference to an element). As there, `WITH RECURSIVE` reports
+    /// [`ProblemCode::FeatureNotSupported`] once and is planned as a `WITH` (an element does not
+    /// see itself), and so does each element with a column list, the list ignored. Duplicate
+    /// element names and a body that is not a `SELECT` are not converted yet (the statement is
+    /// an error node). An element that is not a `SELECT` (not a query, a `PIVOT`, or a query not
+    /// converted yet) is an error node, and the rest of the plan is kept.
     fn with(&mut self, with: &ast::WithClause, body: &ast::Query) -> Rex {
         if with.recursive {
-            return self.not_implemented("WITH RECURSIVE");
+            self.report(Problem::new(
+                ProblemCode::FeatureNotSupported,
+                "not supported: WITH RECURSIVE",
+            ));
         }
-        if with.withs.iter().any(|w| w.node.columns.is_some()) {
-            return self.not_implemented("a WITH column list");
+        for w in &with.withs {
+            if w.node.columns.is_some() {
+                let name = &w.node.query_name.value;
+                if !self.charge(crate::typer::shapes::text_units(name.len()).saturating_add(1)) {
+                    return Rex::Error;
+                }
+                self.report(Problem::new(
+                    ProblemCode::FeatureNotSupported,
+                    format!(
+                        "not supported: WITH clause column list (element {})",
+                        quoted(name)
+                    ),
+                ));
+            }
         }
         // Element names that a regular reference cannot tell apart: no record pins what the
         // reference typing results do with them. Each name is charged once, by its length.
