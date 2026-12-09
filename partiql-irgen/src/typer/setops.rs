@@ -120,7 +120,7 @@ impl Typer<'_> {
             .map(|(f, t)| partiql_ir::RelField::new(f.name(), t.clone()))
             .collect();
         // The retyped schema is a new one in the plan.
-        if !self.charge(columns.iter().map(shapes::size).sum()) {
+        if !self.charge(schema_units(columns.iter().map(shapes::size))) {
             return None;
         }
         let ty = RelType::new(fields, ordered);
@@ -188,7 +188,7 @@ impl Typer<'_> {
                     return None;
                 }
                 // The cast carries its target twice (its type and its target).
-                if !self.charge(1 + 2 * shapes::size(target)) {
+                if !self.charge(shapes::cast_units(shapes::size(target))) {
                     return None;
                 }
                 return Some(IrRex::cast(target.clone(), rex, target.clone()));
@@ -217,7 +217,7 @@ impl Typer<'_> {
                     value: Value::String(_),
                     ..
                 } => {
-                    if !self.charge(1 + shapes::text_units(name.len())) {
+                    if !self.charge(shapes::text_units(name.len()).saturating_add(1)) {
                         return None;
                     }
                     IrRex::lit(PartiqlShape::of(Static::String), Value::from(name))
@@ -229,6 +229,11 @@ impl Typer<'_> {
         }
         Some(IrRex::struct_(target.clone(), entries))
     }
+}
+
+/// The cost of a retyped schema whose columns' types have the sizes `sizes`.
+fn schema_units(sizes: impl Iterator<Item = usize>) -> usize {
+    sizes.fold(0, usize::saturating_add)
 }
 
 /// The supertype of each pair of the two sides' columns, or why there is none: the sides differ
@@ -342,5 +347,65 @@ fn has_dynamic(shape: &PartiqlShape) -> bool {
             _ => shape.kind() == Some(ShapeKind::Variant),
         },
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{schema_units, shapes, Typer};
+    use crate::problems::{Problem, ProblemCode};
+    use partiql_ir::{Rex as IrRex, RexOp, StructEntry};
+    use partiql_types::{PartiqlShape, Static, StructField};
+    use partiql_value::Value;
+
+    fn row(name: &str) -> PartiqlShape {
+        shapes::builder().new_row([StructField::new(name, PartiqlShape::of(Static::Int32))])
+    }
+
+    /// `{'x': 1}`, typed `ROW(x INT)`.
+    fn constructor() -> IrRex {
+        let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from("x"));
+        let value = IrRex::lit(PartiqlShape::of(Static::Int32), Value::from(1));
+        IrRex::struct_(row("x"), vec![StructEntry::new(key, value)])
+    }
+
+    #[test]
+    fn a_renamed_key_is_charged() {
+        let session = crate::typer::tests::session();
+        let target = row("y");
+        // With room for it, the key takes the target's name.
+        let mut problems: Vec<Problem> = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        let rex = typer.coerce_value(constructor(), &target).expect("rebuilt");
+        let RexOp::Struct { fields, .. } = rex.op() else {
+            panic!("not a struct");
+        };
+        let key = match fields[0].key().op() {
+            RexOp::Lit {
+                value: Value::String(s),
+                ..
+            } => Some(s.as_str()),
+            _ => None,
+        };
+        assert_eq!(key, Some("y"), "{:?}", fields[0].key());
+        assert!(problems.is_empty());
+        // With room for the rebuilt row only, the renamed key's charge fails.
+        let mut problems: Vec<Problem> = Vec::new();
+        let at = crate::MAX_PLAN_SIZE - shapes::size(&target);
+        let mut typer = Typer::new(&session, &mut problems, at);
+        assert!(typer.coerce_value(constructor(), &target).is_none());
+        assert!(typer.exhausted());
+        // Exactly the row, then the key `y`.
+        assert_eq!(typer.size, crate::MAX_PLAN_SIZE + shapes::text_units(1) + 1);
+        assert_eq!(
+            crate::typer::tests::codes(&problems),
+            [ProblemCode::LimitExceeded]
+        );
+    }
+
+    #[test]
+    fn set_operation_costs_saturate() {
+        assert_eq!(schema_units([usize::MAX, 1].into_iter()), usize::MAX);
+        assert_eq!(schema_units([2, 3].into_iter()), 5);
     }
 }

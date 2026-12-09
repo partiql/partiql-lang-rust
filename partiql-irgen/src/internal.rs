@@ -268,8 +268,8 @@ pub(crate) fn node_count(rex: &Rex) -> usize {
     fn child(c: Child<'_>) -> usize {
         let mut n = 1;
         match c {
-            Child::Rex(r) => for_each_child(r, &mut |c| n += child(c)),
-            Child::Rel(r) => for_each_rel_child(r, &mut |c| n += child(c)),
+            Child::Rex(r) => for_each_child(r, &mut |c| n = child(c).saturating_add(n)),
+            Child::Rel(r) => for_each_rel_child(r, &mut |c| n = child(c).saturating_add(n)),
         }
         n
     }

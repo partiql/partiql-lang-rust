@@ -87,24 +87,32 @@ pub(crate) fn text_units(len: usize) -> usize {
     len / crate::TEXT_UNIT_BYTES
 }
 
+/// The plan-size units of a cast to a type of size `size`: the node, and its target held twice
+/// (its type and its target). It saturates.
+pub(super) fn cast_units(size: usize) -> usize {
+    size.saturating_mul(2).saturating_add(1)
+}
+
 /// The size of a shape: the number of shapes it is made of (itself, its fields, elements, keys,
 /// values and union members, at any depth). The unit of [`crate::MAX_PLAN_SIZE`] for types.
+/// It saturates (a shape that fits in memory does not reach `usize::MAX`, but the sum is not
+/// left to wrap); `Typer::charge` saturates the total too.
 pub(crate) fn size(shape: &PartiqlShape) -> usize {
     match shape {
         PartiqlShape::Static(st) => match st.ty() {
             // A field also counts its name's length, in text units.
-            Static::Struct(s) => {
-                1 + s
-                    .fields()
-                    .map(|f| size(f.ty()) + text_units(f.name().len()))
-                    .sum::<usize>()
-            }
-            Static::Array(a) => 1 + size(a.element_type()),
-            Static::Bag(b) => 1 + size(b.element_type()),
-            Static::Map(m) => 1 + size(m.key_type()) + size(m.value_type()),
+            Static::Struct(s) => s.fields().fold(1, |n, f| {
+                n.saturating_add(size(f.ty()))
+                    .saturating_add(text_units(f.name().len()))
+            }),
+            Static::Array(a) => size(a.element_type()).saturating_add(1),
+            Static::Bag(b) => size(b.element_type()).saturating_add(1),
+            Static::Map(m) => size(m.key_type())
+                .saturating_add(size(m.value_type()))
+                .saturating_add(1),
             _ => 1,
         },
-        PartiqlShape::AnyOf(any) => 1 + any.types().map(size).sum::<usize>(),
+        PartiqlShape::AnyOf(any) => any.types().fold(1, |n, t| n.saturating_add(size(t))),
         _ => 1,
     }
 }
@@ -197,6 +205,53 @@ mod tests {
 
     fn string() -> PartiqlShape {
         PartiqlShape::of(Static::String)
+    }
+
+    #[test]
+    fn sizes_count_each_shape_and_long_field_names() {
+        let long = "a_field_name_of_forty_bytes_exactly_____";
+        assert_eq!(long.len(), 40);
+        let any = builder().any_of([int(), string()]);
+        assert!(matches!(any, PartiqlShape::AnyOf(_)), "{any:?}");
+        let cases = [
+            ("a scalar", int(), 1),
+            // 1 for the row, 1 per field type, and 40 / 32 = 1 unit for the long name.
+            (
+                "a row of three fields",
+                builder().new_row([
+                    StructField::new("a", int()),
+                    StructField::new("b", string()),
+                    StructField::new(long, int()),
+                ]),
+                5,
+            ),
+            ("an empty row", builder().new_row([]), 1),
+            (
+                "a map",
+                builder().new_map(string(), int()).expect("a map"),
+                3,
+            ),
+            (
+                "an array of bags",
+                builder().new_array_of(builder().new_bag_of(int())),
+                3,
+            ),
+            (
+                "a bag of rows",
+                builder().new_bag_of(builder().new_row([StructField::new("x", int())])),
+                3,
+            ),
+            ("a union of two", any, 3),
+        ];
+        for (what, shape, want) in cases {
+            assert_eq!(size(&shape), want, "{what}: {shape:?}");
+        }
+    }
+
+    #[test]
+    fn cast_units_saturate() {
+        assert_eq!(cast_units(3), 7);
+        assert_eq!(cast_units(usize::MAX / 2 + 1), usize::MAX);
     }
 
     #[test]
