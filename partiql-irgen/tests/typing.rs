@@ -1898,6 +1898,16 @@ fn set_op_of(p: &Plan) -> (&Rel, bool, bool) {
     (input, flags.0, flags.1)
 }
 
+/// The kind of a set operation: `Union`, `Intersect` or `Except`.
+fn kind_of(rel: &Rel) -> &'static str {
+    match rel.op() {
+        RelOp::Union { .. } => "Union",
+        RelOp::Intersect { .. } => "Intersect",
+        RelOp::Except { .. } => "Except",
+        _ => panic!("not a set operation: {rel:?}"),
+    }
+}
+
 /// The two sides of a set operation.
 fn sides(rel: &Rel) -> (&Rel, &Rel) {
     match rel.op() {
@@ -1924,18 +1934,44 @@ fn casts(side: &Rel) -> bool {
 
 #[test]
 fn outer_set_operations_skip_the_column_checks_and_keep_their_sides() {
-    // Each kind carries its OUTER and ALL flags, with no problem and no cast.
-    for (sql, want) in [
-        ("SELECT a FROM t OUTER UNION SELECT a FROM t", false),
-        ("SELECT a FROM t OUTER UNION ALL SELECT a FROM t", true),
-        ("SELECT a FROM t OUTER INTERSECT SELECT a FROM t", false),
-        ("SELECT a FROM t OUTER INTERSECT ALL SELECT a FROM t", true),
-        ("SELECT a FROM t OUTER EXCEPT SELECT a FROM t", false),
-        ("SELECT a FROM t OUTER EXCEPT ALL SELECT a FROM t", true),
+    // Each kind is planned as itself and carries its OUTER and ALL flags, with no problem and
+    // no cast.
+    for (sql, kind, want) in [
+        (
+            "SELECT a FROM t OUTER UNION SELECT a FROM t",
+            "Union",
+            false,
+        ),
+        (
+            "SELECT a FROM t OUTER UNION ALL SELECT a FROM t",
+            "Union",
+            true,
+        ),
+        (
+            "SELECT a FROM t OUTER INTERSECT SELECT a FROM t",
+            "Intersect",
+            false,
+        ),
+        (
+            "SELECT a FROM t OUTER INTERSECT ALL SELECT a FROM t",
+            "Intersect",
+            true,
+        ),
+        (
+            "SELECT a FROM t OUTER EXCEPT SELECT a FROM t",
+            "Except",
+            false,
+        ),
+        (
+            "SELECT a FROM t OUTER EXCEPT ALL SELECT a FROM t",
+            "Except",
+            true,
+        ),
     ] {
         let p = planned(sql, &[]);
         assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])), "{sql}");
-        let (_, outer, all) = set_op_of(&p);
+        let (rel, outer, all) = set_op_of(&p);
+        assert_eq!(kind_of(rel), kind, "{sql}");
         assert_eq!((outer, all), (true, want), "{sql}");
     }
     // OUTER UNION: a column of one type on both sides has that type; else it is DYNAMIC. The
@@ -1988,7 +2024,7 @@ fn an_outer_set_operation_under_another_one_is_retyped_with_its_sides() {
         &bag(row(&[("a", PartiqlShape::of(Static::Int64))]))
     );
     let (rel, outer, _) = set_op_of(&p);
-    assert!(!outer);
+    assert!(!outer, "{}", p.dump());
     let (nested, _) = sides(rel);
     assert!(
         matches!(
@@ -2071,7 +2107,7 @@ fn an_outer_set_operation_under_another_outer_one_is_not_retyped() {
     );
     assert_eq!(root(&p).ty(), &bag(PartiqlShape::Dynamic));
     let (rel, outer, _) = set_op_of(&p);
-    assert!(outer);
+    assert!(outer, "{}", p.dump());
     let (nested, right) = sides(rel);
     let (l, r) = sides(nested);
     assert!(!casts(l) && !casts(r) && !casts(right), "{}", p.dump());
@@ -2128,11 +2164,27 @@ fn outer_set_operations_over_a_failed_side() {
             ProblemCode::InternalError,
         ],
     );
-    let p = planned(
-        &format!("SELECT a FROM t OUTER INTERSECT {fail}"),
-        &[ProblemCode::SetOpSchemaIncompatible],
+    planned(
+        &format!("{fail} OUTER INTERSECT SELECT a FROM t"),
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
     );
-    assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
+    let why = message_of(
+        &format!("{fail} OUTER INTERSECT SELECT a FROM t"),
+        ProblemCode::InternalError,
+    );
+    assert!(
+        why.contains("an OUTER INTERSECT over a failed set operation"),
+        "{why}"
+    );
+    // A failed right side leaves them typed by the left side.
+    for kind in ["INTERSECT", "EXCEPT"] {
+        let sql = format!("SELECT a FROM t OUTER {kind} {fail}");
+        let p = planned(&sql, &[ProblemCode::SetOpSchemaIncompatible]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])), "{sql}");
+    }
     // An OUTER UNION of two failed sides has no columns either.
     planned(
         &format!("{fail} OUTER UNION {fail}"),
@@ -2166,14 +2218,20 @@ fn outer_set_operations_over_a_failed_side() {
         "{why}"
     );
     // One with one failed side is not typed yet.
-    let (_, problems) = plan(&format!("SELECT a FROM t OUTER UNION {fail}"));
-    assert_eq!(
-        problems,
-        [
-            ProblemCode::SetOpSchemaIncompatible,
-            ProblemCode::NotImplemented
-        ]
-    );
+    for sql in [
+        format!("SELECT a FROM t OUTER UNION {fail}"),
+        format!("{fail} OUTER UNION SELECT a FROM t"),
+    ] {
+        let (_, problems) = plan(&sql);
+        assert_eq!(
+            problems,
+            [
+                ProblemCode::SetOpSchemaIncompatible,
+                ProblemCode::NotImplemented
+            ],
+            "{sql}"
+        );
+    }
 }
 
 #[test]

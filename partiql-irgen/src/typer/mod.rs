@@ -95,7 +95,7 @@ pub(crate) struct Typer<'s> {
     /// sides have no common column types (or have such a set operation as a side), or an `OUTER`
     /// one over failed sides. Its enclosing `SELECT VALUE` then stops typing (see
     /// [`Typer::stop_at_failed_set_op`]).
-    set_op_failed: Option<String>,
+    set_op_failed: Option<&'static str>,
     /// How many calls, casts, simple CASE comparisons and aggregation calls the expression being
     /// typed is an argument or operand of (see [`with`]: what retyping an inlined WITH element does not reach). The set
     /// of such contexts is the one `tpc_ds/query75` records, kept for parity; others (a searched

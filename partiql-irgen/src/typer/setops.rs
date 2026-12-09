@@ -76,7 +76,7 @@ impl Typer<'_> {
                     ),
                 );
             }
-            self.set_op_failed = Some(NO_COMMON_COLUMN_TYPES.to_string());
+            self.set_op_failed = Some(NO_COMMON_COLUMN_TYPES);
             return self.error_rel(rel);
         }
         let columns = match column_supertypes(lhs.rel.ty(), rhs.rel.ty(), kind) {
@@ -85,7 +85,7 @@ impl Typer<'_> {
                 // As in the reference typing results: the problem; the enclosing `SELECT VALUE`
                 // then reports an internal error and the statement is not typed further.
                 self.report(ProblemCode::SetOpSchemaIncompatible, why);
-                self.set_op_failed = Some(NO_COMMON_COLUMN_TYPES.to_string());
+                self.set_op_failed = Some(NO_COMMON_COLUMN_TYPES);
                 return self.error_rel(rel);
             }
         };
@@ -147,18 +147,20 @@ impl Typer<'_> {
         // A failed side has no columns: what has none then too.
         let no_columns = match kind {
             SetKind::Union if left_failed && right_failed => {
-                Some("an OUTER UNION of two failed set operations")
+                Some("an OUTER UNION of two failed set operations: it has no columns")
             }
             SetKind::Intersect if left_failed => {
-                Some("an OUTER INTERSECT over a failed set operation")
+                Some("an OUTER INTERSECT over a failed set operation: it has no columns")
             }
-            SetKind::Except if left_failed => Some("an OUTER EXCEPT over a failed set operation"),
+            SetKind::Except if left_failed => {
+                Some("an OUTER EXCEPT over a failed set operation: it has no columns")
+            }
             _ => None,
         };
         if let Some(what) = no_columns {
             // As for a failed set operation: its `SELECT VALUE` has no columns to construct its
             // values from.
-            self.set_op_failed = Some(format!("{what}: it has no columns"));
+            self.set_op_failed = Some(what);
             return self.error_rel(rel);
         }
         let columns = match kind {
