@@ -356,7 +356,7 @@ impl<'p> Converter<'p> {
             ast::BagOperator::OuterExcept => (SetKind::Except, true),
             // The operator is `#[non_exhaustive]`.
             _ => {
-                self.not_implemented("this set operator");
+                self.not_implemented(&format!("the set operator {:?}", op.bag_op));
                 return None;
             }
         };
@@ -380,6 +380,10 @@ impl<'p> Converter<'p> {
 
     /// A side of a set operation: the relation of a SELECT list (or `SELECT *`) or of a nested
     /// set operation, in parentheses or not.
+    ///
+    /// Invariant: each side is one column named `_1` (the row of a SELECT list; a nested set
+    /// operation is bound by its left side's names), so the two sides of an `OUTER UNION` have
+    /// the same degree and column names.
     fn set_operand(&mut self, q: &ast::Query) -> Option<Rel> {
         match &q.set.node {
             ast::QuerySet::Expr(e) if q.order_by.is_none() && q.limit_offset.is_none() => {

@@ -91,10 +91,11 @@ pub(crate) struct Typer<'s> {
     /// The size of the plan built so far for the statement, from the work of converting it
     /// ([`crate::MAX_PLAN_SIZE`]).
     size: usize,
-    /// Whether the relation just typed is a set operation whose sides have no common column
-    /// types (or have such a set operation as a side): its enclosing `SELECT VALUE` then stops
-    /// typing (see [`Typer::stop_at_failed_set_op`]).
-    set_op_failed: bool,
+    /// When the relation just typed is a set operation with no columns, what it is: one whose
+    /// sides have no common column types (or have such a set operation as a side), or an `OUTER`
+    /// one over failed sides. Its enclosing `SELECT VALUE` then stops typing (see
+    /// [`Typer::stop_at_failed_set_op`]).
+    set_op_failed: Option<String>,
     /// How many calls, casts, simple CASE comparisons and aggregation calls the expression being
     /// typed is an argument or operand of (see [`with`]: what retyping an inlined WITH element does not reach). The set
     /// of such contexts is the one `tpc_ds/query75` records, kept for parity; others (a searched
@@ -121,7 +122,7 @@ impl<'s> Typer<'s> {
             limited,
             aborted: false,
             size,
-            set_op_failed: false,
+            set_op_failed: None,
             opaque: 0,
             recurring_missing: 0,
             withs: Vec::new(),
@@ -163,7 +164,7 @@ impl<'s> Typer<'s> {
         }
         // A failed set operation is always consumed by the query that holds it.
         debug_assert!(
-            !self.set_op_failed,
+            self.set_op_failed.is_none(),
             "a failed set operation was not consumed"
         );
         rex
@@ -173,11 +174,10 @@ impl<'s> Typer<'s> {
     /// error and stops typing, as the reference typing results do (`unionSchemaCases/009`): its
     /// `SELECT VALUE` has no column to construct its values from.
     fn stop_at_failed_set_op(&mut self) {
-        if std::mem::take(&mut self.set_op_failed) {
+        if let Some(what) = std::mem::take(&mut self.set_op_failed) {
             self.report(
                 ProblemCode::InternalError,
-                "typing stopped at a set operation with no columns: its sides have no common \
-                 column types, or it is over a failed set operation",
+                format!("typing stopped at {what}"),
             );
             self.abort();
         }

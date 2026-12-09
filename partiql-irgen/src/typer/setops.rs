@@ -54,9 +54,9 @@ impl Typer<'_> {
     ) -> TypedRel {
         // Whether each side is a set operation that failed (see `Typer::set_op_failed`).
         let lhs = self.rel(left, outer);
-        let left_failed = std::mem::take(&mut self.set_op_failed);
+        let left_failed = std::mem::take(&mut self.set_op_failed).is_some();
         let rhs = self.rel(right, outer);
-        let right_failed = std::mem::take(&mut self.set_op_failed);
+        let right_failed = std::mem::take(&mut self.set_op_failed).is_some();
         // Past the plan size limit the sides are error nodes, not a schema mismatch.
         if self.aborted || self.exhausted() {
             return self.error_rel(rel);
@@ -76,7 +76,7 @@ impl Typer<'_> {
                     ),
                 );
             }
-            self.set_op_failed = true;
+            self.set_op_failed = Some(NO_COMMON_COLUMN_TYPES.to_string());
             return self.error_rel(rel);
         }
         let columns = match column_supertypes(lhs.rel.ty(), rhs.rel.ty(), kind) {
@@ -85,10 +85,24 @@ impl Typer<'_> {
                 // As in the reference typing results: the problem; the enclosing `SELECT VALUE`
                 // then reports an internal error and the statement is not typed further.
                 self.report(ProblemCode::SetOpSchemaIncompatible, why);
-                self.set_op_failed = true;
+                self.set_op_failed = Some(NO_COMMON_COLUMN_TYPES.to_string());
                 return self.error_rel(rel);
             }
         };
+        // The reference typer casts the sides of a nested set operation to the columns even
+        // when its own type has them; that differs only for an `OUTER` one whose sides differ.
+        if !nested_sides_share_types(&lhs.rel) || !nested_sides_share_types(&rhs.rel) {
+            // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): cast those sides too.
+            self.report(
+                ProblemCode::NotImplemented,
+                format!(
+                    "not implemented yet: a side of {} that is an OUTER set operation whose sides \
+                     differ in type",
+                    kind.keyword()
+                ),
+            );
+            return self.error_rel(rel);
+        }
         let coerced = match self.coerce_side(lhs.rel, &columns) {
             Some(left) => self
                 .coerce_side(rhs.rel, &columns)
@@ -130,47 +144,57 @@ impl Typer<'_> {
         (lhs, left_failed): (TypedRel, bool),
         (rhs, right_failed): (TypedRel, bool),
     ) -> TypedRel {
+        // A failed side has no columns: what has none then too.
+        let no_columns = match kind {
+            SetKind::Union if left_failed && right_failed => {
+                Some("an OUTER UNION of two failed set operations")
+            }
+            SetKind::Intersect if left_failed => {
+                Some("an OUTER INTERSECT over a failed set operation")
+            }
+            SetKind::Except if left_failed => Some("an OUTER EXCEPT over a failed set operation"),
+            _ => None,
+        };
+        if let Some(what) = no_columns {
+            // As for a failed set operation: its `SELECT VALUE` has no columns to construct its
+            // values from.
+            self.set_op_failed = Some(format!("{what}: it has no columns"));
+            return self.error_rel(rel);
+        }
         let columns = match kind {
-            SetKind::Union => match (left_failed, right_failed) {
-                (false, false) => match outer_union_columns(lhs.rel.ty(), rhs.rel.ty()) {
-                    Some(columns) => Some(columns),
-                    None => {
-                        // Sides of SELECT lists are one column of the same name: not reached.
-                        debug_assert!(false, "OUTER UNION sides of other degrees or names");
-                        self.report(
-                            ProblemCode::NotImplemented,
-                            "not implemented yet: an OUTER UNION of sides of other degrees or \
-                             column names",
-                        );
-                        return self.error_rel(rel);
-                    }
-                },
-                // No columns on either side: none in the union.
-                (true, true) => None,
-                _ => {
+            SetKind::Union if left_failed || right_failed => {
+                // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): the reference
+                // types this union's column as DYNAMIC, named `_0`.
+                self.report(
+                    ProblemCode::NotImplemented,
+                    "not implemented yet: an OUTER UNION with a side that is a failed set \
+                     operation",
+                );
+                return self.error_rel(rel);
+            }
+            SetKind::Union => match outer_union_columns(lhs.rel.ty(), rhs.rel.ty()) {
+                Some(columns) => columns,
+                None => {
+                    // Not reached: the sides of SELECT lists are one column of the same name
+                    // (see `Converter::set_operand`).
+                    // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): the
+                    // reference types a column missing on one side as DYNAMIC, and names a
+                    // column whose names differ `_i` (0-based).
                     self.report(
                         ProblemCode::NotImplemented,
-                        "not implemented yet: an OUTER UNION with a side that is a failed set \
-                         operation",
+                        "not implemented yet: an OUTER UNION of sides of other degrees or column \
+                         names",
                     );
                     return self.error_rel(rel);
                 }
             },
-            SetKind::Intersect | SetKind::Except if left_failed => None,
-            SetKind::Intersect | SetKind::Except => Some(
-                lhs.rel
-                    .ty()
-                    .fields()
-                    .iter()
-                    .map(|f| f.ty().clone())
-                    .collect(),
-            ),
-        };
-        let Some(columns) = columns else {
-            // As for a failed set operation: its `SELECT VALUE` has no columns to construct its
-            // values from.
-            self.set_op_failed = true;
-            return self.error_rel(rel);
+            SetKind::Intersect | SetKind::Except => lhs
+                .rel
+                .ty()
+                .fields()
+                .iter()
+                .map(|f| f.ty().clone())
+                .collect(),
         };
         let ty = super::relation(&rel.bindings, columns, false);
         let (left, right) = (lhs.rel, rhs.rel);
@@ -189,18 +213,9 @@ impl Typer<'_> {
 
     /// A side of a set operation retyped to `columns`: its projection's fields cast and renamed
     /// (through a `DISTINCT` and nested set operations); `None` for a side this cannot rebuild.
+    /// The side's nested `OUTER` set operations have sides of the same types (checked by the
+    /// caller with [`nested_sides_share_types`]).
     fn coerce_side(&mut self, rel: IrRel, columns: &[PartiqlShape]) -> Option<IrRel> {
-        // The reference typer casts the sides of a nested set operation to the columns even
-        // when its own type has them; that matters only for an `OUTER` one whose sides differ,
-        // which is not retyped yet. Checked once, here, for the whole side.
-        if !uniform(&rel) {
-            return None;
-        }
-        self.retype_side(rel, columns)
-    }
-
-    /// [`Typer::coerce_side`] of a side whose nested set operations' sides have the same types.
-    fn retype_side(&mut self, rel: IrRel, columns: &[PartiqlShape]) -> Option<IrRel> {
         if rel.ty().fields().iter().map(|f| f.ty()).eq(columns.iter()) {
             return Some(rel);
         }
@@ -230,7 +245,7 @@ impl Typer<'_> {
                 IrRel::project(ty, *input, out)
             }
             IrRelOp::Distinct { input, .. } => {
-                IrRel::distinct(ty, self.retype_side(*input, columns)?)
+                IrRel::distinct(ty, self.coerce_side(*input, columns)?)
             }
             // An `OUTER` set operation keeps its flag; its sides are retyped as the reference
             // typer retypes them, to the enclosing operation's columns.
@@ -241,8 +256,8 @@ impl Typer<'_> {
                 outer,
                 ..
             } => {
-                let left = self.retype_side(*left, columns)?;
-                let right = self.retype_side(*right, columns)?;
+                let left = self.coerce_side(*left, columns)?;
+                let right = self.coerce_side(*right, columns)?;
                 if outer {
                     IrRel::outer_union(ty, left, right, all)
                 } else {
@@ -256,8 +271,8 @@ impl Typer<'_> {
                 outer,
                 ..
             } => {
-                let left = self.retype_side(*left, columns)?;
-                let right = self.retype_side(*right, columns)?;
+                let left = self.coerce_side(*left, columns)?;
+                let right = self.coerce_side(*right, columns)?;
                 if outer {
                     IrRel::outer_intersect(ty, left, right, all)
                 } else {
@@ -271,8 +286,8 @@ impl Typer<'_> {
                 outer,
                 ..
             } => {
-                let left = self.retype_side(*left, columns)?;
-                let right = self.retype_side(*right, columns)?;
+                let left = self.coerce_side(*left, columns)?;
+                let right = self.coerce_side(*right, columns)?;
                 if outer {
                     IrRel::outer_except(ty, left, right, all)
                 } else {
@@ -368,23 +383,43 @@ fn outer_union_columns(left: &RelType, right: &RelType) -> Option<Vec<PartiqlSha
         .collect()
 }
 
-/// Whether the sides of every set operation in `rel` (through a `DISTINCT`) have the same
-/// column types: those of an `OUTER` one need not.
-fn uniform(rel: &IrRel) -> bool {
+/// Whether the sides of every `OUTER` set operation in `rel` (through a `DISTINCT` and nested set
+/// operations) have the same column types. Only an `OUTER` one's sides can differ: those of any
+/// other were cast to its columns when it was typed, and its sides checked, so the walk stops
+/// there and costs one step per `OUTER` operation in a row.
+fn nested_sides_share_types(rel: &IrRel) -> bool {
     match rel.op() {
-        IrRelOp::Union { left, right, .. }
-        | IrRelOp::Intersect { left, right, .. }
-        | IrRelOp::Except { left, right, .. } => {
+        IrRelOp::Union {
+            left,
+            right,
+            outer: true,
+            ..
+        }
+        | IrRelOp::Intersect {
+            left,
+            right,
+            outer: true,
+            ..
+        }
+        | IrRelOp::Except {
+            left,
+            right,
+            outer: true,
+            ..
+        } => {
             let (l, r) = (left.ty().fields(), right.ty().fields());
             l.len() == r.len()
                 && l.iter().zip(r).all(|(l, r)| l.ty() == r.ty())
-                && uniform(left)
-                && uniform(right)
+                && nested_sides_share_types(left)
+                && nested_sides_share_types(right)
         }
-        IrRelOp::Distinct { input, .. } => uniform(input),
+        IrRelOp::Distinct { input, .. } => nested_sides_share_types(input),
         _ => true,
     }
 }
+
+/// What a set operation with no columns is, for the internal error that stops typing at it.
+const NO_COMMON_COLUMN_TYPES: &str = "a set operation whose sides have no common column types";
 
 /// The cost of a retyped schema whose columns' types have the sizes `sizes`.
 fn schema_units(sizes: impl Iterator<Item = usize>) -> usize {
