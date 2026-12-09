@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796845263667,
+  "lastUpdate": 1796857366475,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -58987,6 +58987,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15408,
             "range": "± 116",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "49c006490bb55a979a7fc300eca3a72de9e81a73",
+          "message": "feat(irgen): type OUTER UNION, INTERSECT and EXCEPT (#804)\n\n* feat(irgen): type OUTER UNION, INTERSECT and EXCEPT\n\nAs in the reference typing results, an OUTER set operation neither\nchecks its sides against each other nor casts them. OUTER INTERSECT and\nOUTER EXCEPT have the left side's columns; each OUTER UNION column has\nthe type of both sides' columns when that is one type, else DYNAMIC.\nAn OUTER operation reports no problem of its own.\n\nA failed side has no columns: an OUTER INTERSECT or EXCEPT whose left\nside failed, or an OUTER UNION of two failed sides, fails too. As a\nside of another set operation, an OUTER one keeps its flag and its\nsides are cast to the enclosing columns.\n\nNot typed yet (NOT_IMPLEMENTED): an OUTER UNION with one failed side,\nand an OUTER side whose own sides differ in type under another set\noperation.\n\nCorrects the TODOs that said nested OUTER sides are not retyped.\n\nRefs #800\n\n* fix(irgen): address review of OUTER set-operation typing\n\n- Check that nested set operations' sides share their types once per\n  retyped side, not again at every level of the nesting.\n- Test OUTER UNION over rows with the same fields in another order, so\n  the order of fields is pinned for same-typed fields too.\n- Crate docs and changelog: OUTER set operations are typed, and only\n  their own sides go uncast.\n\n* fix(irgen): address review of OUTER set operations\n\n- The internal error after a set operation with no columns now names\n  both causes: sides with no common column types, or a set operation\n  over a failed one (an OUTER one checks no column types).\n- OUTER UNION sides of other degrees or column names are not reached\n  from SQL: a debug assertion says so, and a unit test pins both checks.\n- Crate docs rewrapped at 100 columns.\n\n* test(irgen): pin OUTER set-operation messages and nested cases\n\nRed at 70e3076: the internal error after an OUTER operation over failed\nsides should name that operation, and an OUTER side whose own sides\ndiffer in type should get its own NOT_IMPLEMENTED message.\n\nAlso pins, already passing: nested OUTER INTERSECT ALL and OUTER EXCEPT\nALL keep their flags when retyped; an OUTER operation under another\nOUTER one is neither checked nor cast; SELECT *, nested set operations\nand DISTINCT sides are one column named _1.\n\n* fix(irgen): address the second review of OUTER set operations\n\n- A set operation with no columns records why, and the internal error\n  that stops typing at it says so: an OUTER INTERSECT or EXCEPT over a\n  failed set operation, an OUTER UNION of two, or (unchanged) sides with\n  no common column types.\n- An OUTER side whose own sides differ in type reports its own\n  NOT_IMPLEMENTED message, checked once in the set operation.\n- That check walks only nested OUTER operations: the sides of any other\n  set operation were already cast to its columns. It is renamed\n  nested_sides_share_types.\n- The debug assertion on OUTER UNION sides of other degrees or names is\n  gone; the converter documents that sides are one column named _1.\n- TODOs linking #800 at the arms the reference types and this does not.\n- The crate docs list the OUTER cases still not implemented; the\n  changelog entry is shorter; an unknown set operator is named.\n\n* test(irgen): cover every OUTER failed-side arm and the planned kind\n\n- Tests reach each failed-side arm: a failed left side of OUTER\n  INTERSECT (with its message), a failed left side of OUTER UNION, and\n  a failed right side of OUTER EXCEPT.\n- The OUTER kinds test checks that each kind is planned as itself, so\n  swapping INTERSECT and EXCEPT fails it.\n- The flag assertions print the plan on failure.\n- set_op_failed holds static text: each arm names its full reason.",
+          "timestamp": "2026-12-09T14:47:57-08:00",
+          "tree_id": "fe47509f5be89180d47e91c40dfb2a6ffad4201d",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/49c006490bb55a979a7fc300eca3a72de9e81a73"
+        },
+        "date": 1796857364025,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 540006,
+            "range": "± 7875",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 838459,
+            "range": "± 7321",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 808196,
+            "range": "± 9808",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 836443,
+            "range": "± 8688",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 807393,
+            "range": "± 11343",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 838158,
+            "range": "± 9088",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 814630,
+            "range": "± 9274",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 846878,
+            "range": "± 9399",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 809458,
+            "range": "± 8558",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 839965,
+            "range": "± 10244",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1053935,
+            "range": "± 13725",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1386552,
+            "range": "± 16750",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1918547,
+            "range": "± 21028",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1210810,
+            "range": "± 13168",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1536413,
+            "range": "± 16368",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2065282,
+            "range": "± 20720",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3740,
+            "range": "± 50",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 35802,
+            "range": "± 374",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 70393,
+            "range": "± 820",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1140,
+            "range": "± 15",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15506,
+            "range": "± 162",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 31405,
+            "range": "± 376",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 47287,
+            "range": "± 749",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 802181,
+            "range": "± 5473",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1611158,
+            "range": "± 8833",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13442233,
+            "range": "± 97460",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 85023480,
+            "range": "± 1013703",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 166230027,
+            "range": "± 909328",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 548966315,
+            "range": "± 3321465",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 419136209,
+            "range": "± 7352907",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8300,
+            "range": "± 60",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2463,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 315,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 596,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1861,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5603,
+            "range": "± 44",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14217,
+            "range": "± 100",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 20763,
+            "range": "± 157",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17474,
+            "range": "± 167",
             "unit": "ns/iter"
           }
         ]
