@@ -2689,8 +2689,8 @@ fn a_with_name_is_looked_up_before_an_implicit_column() {
 
 #[test]
 fn duplicate_with_element_names_are_not_planned() {
-    // A later element of a name a reference cannot tell from an earlier one's is never reached:
-    // no record pins it, so it is not planned.
+    // Element names that a regular reference cannot tell apart (ignoring case): no record pins
+    // them, so they are not planned.
     for sql in [
         "WITH q AS (SELECT a FROM t), q AS (SELECT b FROM t) SELECT y.b FROM q AS y",
         "WITH q AS (SELECT a FROM t), Q AS (SELECT b FROM t) SELECT y.b FROM q AS y",

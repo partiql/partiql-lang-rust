@@ -1483,8 +1483,8 @@ mod tests {
                 );
             }
         }
-        // Every character of the Basic Multilingual Plane against its simple case mappings.
-        for c in (0..0x1_0000u32).filter_map(char::from_u32) {
+        // Every character against its case mappings.
+        for c in (0..=0x10_FFFFu32).filter_map(char::from_u32) {
             for d in c.to_uppercase().chain(c.to_lowercase()) {
                 let (a, b) = (c.to_string(), d.to_string());
                 assert_eq!(
