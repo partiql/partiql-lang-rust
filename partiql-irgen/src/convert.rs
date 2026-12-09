@@ -186,9 +186,10 @@ impl<'p> Converter<'p> {
 
     /// `WITH name AS (query), .. body`: a `SELECT VALUE` over a `With` of the body's relation and
     /// the elements' queries, as the reference typing results plan it (the typer inlines each
-    /// reference to an element). As there, `WITH RECURSIVE` reports
+    /// reference to an element). As there (`TestProvider/000`), `WITH RECURSIVE` reports
     /// [`ProblemCode::FeatureNotSupported`] once and is planned as a `WITH` (an element does not
-    /// see itself), and so does each element with a column list, the list ignored. Duplicate
+    /// see itself). Each element with a column list reports it too and is planned without the
+    /// list (no record has one; this follows the reference typer's own rules). Duplicate
     /// element names and a body that is not a `SELECT` are not converted yet (the statement is
     /// an error node). An element that is not a `SELECT` (not a query, a `PIVOT`, or a query not
     /// converted yet) is an error node, and the rest of the plan is kept.
@@ -201,10 +202,8 @@ impl<'p> Converter<'p> {
         }
         for w in &with.withs {
             if w.node.columns.is_some() {
+                // The name is charged below; `quoted` bounds the message.
                 let name = &w.node.query_name.value;
-                if !self.charge(crate::typer::shapes::text_units(name.len()).saturating_add(1)) {
-                    return Rex::Error;
-                }
                 self.report(Problem::new(
                     ProblemCode::FeatureNotSupported,
                     format!(

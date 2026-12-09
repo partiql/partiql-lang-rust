@@ -75,14 +75,15 @@ pub enum ProblemCode {
     InternalError,
     /// The query uses a construct this planner does not type yet.
     NotImplemented,
-    /// The query uses a construct that the reference typing results reject as not supported
-    /// (`WITH RECURSIVE`, a `WITH` column list): an error. The statement is still planned, as
-    /// the reference plans it (`TestProvider/000`): `WITH RECURSIVE` as a `WITH` whose elements
-    /// do not see themselves, and a column list ignored.
+    /// The query uses a construct that the reference typer rejects as not supported: an error.
+    /// The statement is still planned. `WITH RECURSIVE` is planned as a `WITH` whose elements do
+    /// not see themselves, as the reference typing results record (`TestProvider/000`); a `WITH`
+    /// column list is ignored, as the reference typer does (no record has one).
     FeatureNotSupported,
     /// The query uses a construct that the reference typing results mark as experimental: a
     /// warning. No construct reports it yet: the ones the reference marks so (window functions
-    /// and `MAP` constructors) are not typed yet and report [`ProblemCode::NotImplemented`].
+    /// and `MAP` constructors) report [`ProblemCode::NotImplemented`]. Their records also report
+    /// it with a source location, which a [`Problem`] does not carry yet.
     Experimental,
     /// The query nests deeper than the planner handles ([`crate::MAX_NESTING`]).
     NestingTooDeep,

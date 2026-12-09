@@ -3078,6 +3078,36 @@ fn with_recursive_and_column_lists_are_reported_as_not_supported_and_planned() {
         .plan(&session(), &parsed, &mut strict)
         .unwrap_err();
     assert_eq!(aborted.problem.code(), ProblemCode::FeatureNotSupported);
+    let parsed = partiql_parser::Parser::default()
+        .parse("WITH q (x) AS (SELECT a FROM t) SELECT * FROM q")
+        .unwrap();
+    let mut strict = AbortOnError::default();
+    let aborted = Planner::default()
+        .plan(&session(), &parsed, &mut strict)
+        .unwrap_err();
+    assert_eq!(aborted.problem.code(), ProblemCode::FeatureNotSupported);
+}
+
+#[test]
+fn column_list_problems_are_bounded() {
+    // One problem per element with a list, up to MAX_PROBLEMS, then one LIMIT_EXCEEDED.
+    let n = partiql_irgen::MAX_PROBLEMS + 5;
+    let elements: Vec<String> = (0..n)
+        .map(|i| format!("q{i} (x) AS (SELECT a FROM t)"))
+        .collect();
+    let sql = format!("WITH {} SELECT a FROM t", elements.join(", "));
+    let (_, problems) = plan_unchecked(&sql);
+    assert_eq!(problems.len(), partiql_irgen::MAX_PROBLEMS + 1);
+    assert!(problems[..partiql_irgen::MAX_PROBLEMS]
+        .iter()
+        .all(|c| *c == ProblemCode::FeatureNotSupported));
+    assert_eq!(problems.last(), Some(&ProblemCode::LimitExceeded));
+    // A long element name is cut in the message.
+    let long = "n".repeat(10_000);
+    let m = messages(&format!(
+        "WITH {long} (x) AS (SELECT a FROM t) SELECT a FROM t"
+    ));
+    assert!(m[0].len() < 300, "{}", m[0].len());
 }
 
 #[test]
