@@ -186,14 +186,32 @@ impl<'p> Converter<'p> {
 
     /// `WITH name AS (query), .. body`: a `SELECT VALUE` over a `With` of the body's relation and
     /// the elements' queries, as the reference typing results plan it (the typer inlines each
-    /// reference to an element). `WITH RECURSIVE`, a column list, and an element or a body that
-    /// is not a query are not converted yet.
+    /// reference to an element). `WITH RECURSIVE`, a column list, duplicate element names, and an
+    /// element or a body that is not a query are not converted yet.
     fn with(&mut self, with: &ast::WithClause, body: &ast::Query) -> Rex {
         if with.recursive {
             return self.not_implemented("WITH RECURSIVE");
         }
         if with.withs.iter().any(|w| w.node.columns.is_some()) {
             return self.not_implemented("a WITH column list");
+        }
+        // A later element of a name that a regular reference cannot tell from an earlier one's
+        // would never be reached; no record pins what the reference typing results do with it.
+        // The comparisons are charged: each name against the earlier ones.
+        for (i, w) in with.withs.iter().enumerate() {
+            let name = &w.node.query_name.value;
+            let units =
+                i.saturating_mul(crate::typer::shapes::text_units(name.len()).saturating_add(1));
+            if !self.charge(units) {
+                return Rex::Error;
+            }
+            let part = IdentPart::regular(name.clone());
+            if with.withs[..i]
+                .iter()
+                .any(|e| part.matches(&e.node.query_name.value))
+            {
+                return self.not_implemented("duplicate WITH element names");
+            }
         }
         let mut elements = Vec::with_capacity(with.withs.len());
         let mut failed = false;

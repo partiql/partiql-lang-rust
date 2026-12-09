@@ -18,6 +18,10 @@ use super::{plan_size, rex_deeper_than, shapes, Typed, TypedRel, Typer};
 use crate::internal::{Rel, Rex};
 use crate::problems::ProblemCode;
 
+/// The levels an element may nest: it sits under the statement's `SELECT` and its `RelWith`, so
+/// at [`crate::MAX_NESTING`] less those two.
+const ELEMENT_NESTING: usize = crate::MAX_NESTING.saturating_sub(2);
+
 /// A typed WITH element visible to the rest of the statement.
 pub(super) struct Element {
     name: String,
@@ -42,8 +46,9 @@ impl Typer<'_> {
             let mut typed = self.rex(rex, outer, Strategy::Local);
             let mut recurring = self.recurring_missing.saturating_sub(before);
             // An element inlines the earlier ones, so a chain of them could nest without bound;
-            // past the limit, the element is an error node.
-            if rex_deeper_than(&typed.rex, crate::MAX_NESTING) {
+            // past the limit where it sits in the plan (under the statement's `SELECT` and its
+            // `RelWith`), the element is an error node, and the rest of the plan is kept.
+            if rex_deeper_than(&typed.rex, ELEMENT_NESTING) {
                 typed = self.error(
                     ProblemCode::NestingTooDeep,
                     format!(
@@ -83,11 +88,14 @@ impl Typer<'_> {
         if self.withs.is_empty() {
             return None;
         }
-        let text: usize = id.parts().map(|p| p.text().len()).sum();
+        let text = id
+            .parts()
+            .map(|p| p.text().len())
+            .fold(0, usize::saturating_add);
         let lookup = self
             .withs
             .len()
-            .saturating_mul(1 + shapes::text_units(text));
+            .saturating_mul(shapes::text_units(text).saturating_add(1));
         if !self.charge(lookup) {
             return None;
         }

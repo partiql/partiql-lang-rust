@@ -2666,6 +2666,67 @@ fn a_with_element_nested_too_deeply_keeps_the_plan_valid() {
 }
 
 #[test]
+fn a_with_name_is_looked_up_before_an_implicit_column() {
+    // As in the reference typing results, an unqualified name is a binding (a WITH element among
+    // them) before a table, and an implicit column of a FROM binding last.
+    let col = bag(row(&[("a", int())]));
+    assert_eq!(root(&planned("SELECT a FROM t", &[])).ty(), &col);
+    let p = planned("WITH a AS (SELECT a FROM t) SELECT a FROM t", &[]);
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", col.clone())])));
+    // A qualified column is still the column.
+    let p = planned("WITH a AS (SELECT a FROM t) SELECT x.a FROM t AS x", &[]);
+    assert_eq!(root(&p).ty(), &col);
+}
+
+#[test]
+fn duplicate_with_element_names_are_not_planned() {
+    // A later element of a name a reference cannot tell from an earlier one's is never reached:
+    // no record pins it, so it is not planned.
+    for sql in [
+        "WITH q AS (SELECT a FROM t), q AS (SELECT b FROM t) SELECT y.b FROM q AS y",
+        "WITH q AS (SELECT a FROM t), Q AS (SELECT b FROM t) SELECT y.b FROM q AS y",
+        "WITH q AS (SELECT a FROM t), r AS (SELECT a FROM t), \"Q\" AS (SELECT b FROM t) SELECT y.a FROM r AS y",
+    ] {
+        let (p, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+        assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{}", p.dump());
+    }
+}
+
+#[test]
+fn a_with_element_too_deep_where_it_sits_is_replaced_alone() {
+    // The element sits under the statement's SELECT and its RelWith: past the limit there, at
+    // every depth, only the element is replaced (it is not referenced, so the plan is kept).
+    let nest = |over: &str, k: usize| {
+        let mut q = format!("SELECT a FROM {over}");
+        for _ in 0..k {
+            q = format!("SELECT x.a FROM ({q}) AS x");
+        }
+        q
+    };
+    let mut replaced = 0;
+    for k in 0..=13 {
+        let sql = format!(
+            "WITH a0 AS ({}), a1 AS ({}) SELECT a FROM t",
+            nest("t", 12),
+            nest("a0", k)
+        );
+        let (p, problems) = plan(&sql);
+        assert!(
+            !matches!(root(&p).op(), RexOp::Error { .. }),
+            "k = {k}: {problems:?}"
+        );
+        if problems.is_empty() {
+            assert_eq!(replaced, 0, "k = {k}: a shallower element was replaced");
+        } else {
+            assert_eq!(problems, [ProblemCode::NestingTooDeep], "k = {k}");
+            replaced += 1;
+        }
+    }
+    assert!(replaced > 0);
+}
+
+#[test]
 fn with_elements_are_bounded() {
     // Each element references the previous one twice: the inlined copies double in size, and
     // the plan size limit stops them.
