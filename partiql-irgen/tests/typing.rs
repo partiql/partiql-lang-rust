@@ -3870,7 +3870,11 @@ fn a_with_variable_chain_nested_too_deeply_in_its_types_replaces_the_element_alo
     let (p, problems) = plan_with_problems(&sql, false);
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(problems[0].0, ProblemCode::NestingTooDeep);
-    assert!(!matches!(root(&p).op(), RexOp::Error { .. }));
+    assert!(
+        !matches!(root(&p).op(), RexOp::Error { .. }),
+        "{}",
+        p.dump()
+    );
     let RelOp::With { elements, .. } = with_rel(&p).op() else {
         unreachable!()
     };

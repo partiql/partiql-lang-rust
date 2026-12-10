@@ -141,7 +141,10 @@ pub struct PlannerOptions {
     /// not report the element's `ALWAYS_MISSING` problems again. Name resolution is the same
     /// either way. With no copies, planning charges no more of [`MAX_PLAN_SIZE`] and the plan
     /// nests no deeper, so a statement past [`MAX_PLAN_SIZE`] or [`MAX_NESTING`] when inlined
-    /// may plan as variables.
+    /// may plan as variables. But each element carries the earlier element's type one level
+    /// deeper, so a chain of elements can nest past the limit through its types alone: that
+    /// element becomes an error node typed `DYNAMIC`, with `NESTING_TOO_DEEP`, and later
+    /// references to it see `DYNAMIC`.
     ///
     /// The plan does not record this setting, and its `RelWith` element types mean different
     /// things in each mode (with `true`, the statement's type, for information only), so a

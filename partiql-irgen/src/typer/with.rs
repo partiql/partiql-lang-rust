@@ -23,6 +23,10 @@
 //! reads it. With no copies, planning charges no more of [`crate::MAX_PLAN_SIZE`] than when
 //! inlined and the plan nests no deeper, so past [`crate::MAX_PLAN_SIZE`] or
 //! [`crate::MAX_NESTING`] a statement may plan as variables where it does not when inlined.
+//! But each element carries the earlier element's type one level deeper, so a chain of
+//! elements can nest past `ELEMENT_NESTING` through its types alone, with its query text
+//! flat: that element becomes an error node typed `DYNAMIC`, with `NESTING_TOO_DEEP`, and later
+//! references to it see `DYNAMIC`.
 
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};
