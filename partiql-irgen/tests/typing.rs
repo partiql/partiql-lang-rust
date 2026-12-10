@@ -3028,18 +3028,17 @@ fn with_recursive_and_column_lists_are_reported_as_not_supported_and_planned() {
     assert_eq!(recursive, plain, "{}", recursive.dump());
     assert_eq!(
         messages("WITH RECURSIVE q AS (SELECT a FROM t), r AS (SELECT b FROM t) SELECT * FROM q"),
-        ["not supported: WITH RECURSIVE"]
+        ["not supported: WITH RECURSIVE (planned as a non-recursive WITH)"]
     );
     // An element does not see itself: its own name is resolved as without RECURSIVE.
     let (p, problems) = plan("WITH RECURSIVE q AS (SELECT r.a FROM q AS r) SELECT x.a FROM q AS x");
     let (_, without) = plan("WITH q AS (SELECT r.a FROM q AS r) SELECT x.a FROM q AS x");
     assert_eq!(
-        problems[0],
-        ProblemCode::FeatureNotSupported,
+        problems,
+        [&[ProblemCode::FeatureNotSupported][..], &without[..]].concat(),
         "{}",
         p.dump()
     );
-    assert_eq!(problems[1..], without[..], "{}", p.dump());
     assert!(!without.contains(&ProblemCode::FeatureNotSupported));
     // A column list reports FEATURE_NOT_SUPPORTED once per element that has one, and the list
     // is ignored: the element has its query's columns.
@@ -3053,9 +3052,9 @@ fn with_recursive_and_column_lists_are_reported_as_not_supported_and_planned() {
     assert_eq!(
         messages(sql),
         [
-            "not supported: WITH RECURSIVE",
-            "not supported: WITH clause column list (element \"q\")",
-            "not supported: WITH clause column list (element \"s\")",
+            "not supported: WITH RECURSIVE (planned as a non-recursive WITH)",
+            "not supported: a WITH column list (element \"q\"; the list is ignored)",
+            "not supported: a WITH column list (element \"s\"; the list is ignored)",
         ]
     );
     // The listed name is not a column: the row has no field `x`.
@@ -3070,22 +3069,21 @@ fn with_recursive_and_column_lists_are_reported_as_not_supported_and_planned() {
         p.dump()
     );
     // An error: a strict listener stops at it.
-    let parsed = partiql_parser::Parser::default()
-        .parse("WITH RECURSIVE q AS (SELECT a FROM t) SELECT * FROM q")
-        .unwrap();
-    let mut strict = AbortOnError::default();
-    let aborted = Planner::default()
-        .plan(&session(), &parsed, &mut strict)
-        .unwrap_err();
-    assert_eq!(aborted.problem.code(), ProblemCode::FeatureNotSupported);
-    let parsed = partiql_parser::Parser::default()
-        .parse("WITH q (x) AS (SELECT a FROM t) SELECT * FROM q")
-        .unwrap();
-    let mut strict = AbortOnError::default();
-    let aborted = Planner::default()
-        .plan(&session(), &parsed, &mut strict)
-        .unwrap_err();
-    assert_eq!(aborted.problem.code(), ProblemCode::FeatureNotSupported);
+    for sql in [
+        "WITH RECURSIVE q AS (SELECT a FROM t) SELECT * FROM q",
+        "WITH q (x) AS (SELECT a FROM t) SELECT * FROM q",
+    ] {
+        let parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+        let mut strict = AbortOnError::default();
+        let aborted = Planner::default()
+            .plan(&session(), &parsed, &mut strict)
+            .unwrap_err();
+        assert_eq!(
+            aborted.problem.code(),
+            ProblemCode::FeatureNotSupported,
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -3113,8 +3111,11 @@ fn not_supported_with_forms_plan_as_the_plain_with() {
         let (p, problems) = plan_unchecked(sql);
         let (want, want_problems) = plan_unchecked(plain);
         assert_eq!(p, want, "{sql}: {}", p.dump());
-        assert_eq!(problems[0], ProblemCode::FeatureNotSupported, "{sql}");
-        assert_eq!(problems[1..], want_problems[..], "{sql}");
+        assert_eq!(
+            problems,
+            [&[ProblemCode::FeatureNotSupported][..], &want_problems[..]].concat(),
+            "{sql}"
+        );
     }
     // The plain form fails `validate` with no WITH at all.
     let (p, problems) = plan_unchecked("SELECT * FROM <<1>> AS x");
@@ -3136,12 +3137,19 @@ fn column_list_problems_are_bounded() {
         .iter()
         .all(|c| *c == ProblemCode::FeatureNotSupported));
     assert_eq!(problems.last(), Some(&ProblemCode::LimitExceeded));
-    // A long element name is cut in the message.
+    // A long element name is clipped in the message to its first 200 characters, as every
+    // name in a problem message is, followed by `...`.
     let long = "n".repeat(10_000);
     let m = messages(&format!(
         "WITH {long} (x) AS (SELECT a FROM t) SELECT a FROM t"
     ));
-    assert!(m[0].len() < 300, "{}", m[0].len());
+    assert_eq!(
+        m,
+        [format!(
+            "not supported: a WITH column list (element \"{}\"...; the list is ignored)",
+            "n".repeat(200)
+        )]
+    );
 }
 
 #[test]

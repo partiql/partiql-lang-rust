@@ -197,7 +197,7 @@ impl<'p> Converter<'p> {
         if with.recursive {
             self.report(Problem::new(
                 ProblemCode::FeatureNotSupported,
-                "not supported: WITH RECURSIVE",
+                "not supported: WITH RECURSIVE (planned as a non-recursive WITH)",
             ));
         }
         for w in &with.withs {
@@ -207,7 +207,7 @@ impl<'p> Converter<'p> {
                 self.report(Problem::new(
                     ProblemCode::FeatureNotSupported,
                     format!(
-                        "not supported: WITH clause column list (element {})",
+                        "not supported: a WITH column list (element {}; the list is ignored)",
                         quoted(name)
                     ),
                 ));
