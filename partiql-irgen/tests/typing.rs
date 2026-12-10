@@ -3089,6 +3089,40 @@ fn with_recursive_and_column_lists_are_reported_as_not_supported_and_planned() {
 }
 
 #[test]
+fn not_supported_with_forms_plan_as_the_plain_with() {
+    // Also where the plain WITH itself gives a plan outside `validate`'s invariants: `SELECT *`
+    // over a value that is not a row, the documented exception (see the crate documentation).
+    for (sql, plain) in [
+        (
+            "WITH q (x) AS (VALUES (1)) SELECT * FROM q",
+            "WITH q AS (VALUES (1)) SELECT * FROM q",
+        ),
+        (
+            "WITH RECURSIVE q AS (VALUES (1)) SELECT * FROM q",
+            "WITH q AS (VALUES (1)) SELECT * FROM q",
+        ),
+        (
+            "WITH RECURSIVE q AS (SELECT a FROM t), q AS (SELECT b FROM t) SELECT * FROM q",
+            "WITH q AS (SELECT a FROM t), q AS (SELECT b FROM t) SELECT * FROM q",
+        ),
+        (
+            "WITH RECURSIVE q AS (SELECT a FROM t) 1 + 1",
+            "WITH q AS (SELECT a FROM t) 1 + 1",
+        ),
+    ] {
+        let (p, problems) = plan_unchecked(sql);
+        let (want, want_problems) = plan_unchecked(plain);
+        assert_eq!(p, want, "{sql}: {}", p.dump());
+        assert_eq!(problems[0], ProblemCode::FeatureNotSupported, "{sql}");
+        assert_eq!(problems[1..], want_problems[..], "{sql}");
+    }
+    // The plain form fails `validate` with no WITH at all.
+    let (p, problems) = plan_unchecked("SELECT * FROM <<1>> AS x");
+    assert!(problems.is_empty());
+    assert!(partiql_ir::validate(&p).is_err());
+}
+
+#[test]
 fn column_list_problems_are_bounded() {
     // One problem per element with a list, up to MAX_PROBLEMS, then one LIMIT_EXCEEDED.
     let n = partiql_irgen::MAX_PROBLEMS + 5;

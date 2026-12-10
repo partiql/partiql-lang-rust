@@ -75,15 +75,22 @@ pub enum ProblemCode {
     InternalError,
     /// The query uses a construct this planner does not type yet.
     NotImplemented,
-    /// The query uses a construct that the reference typer rejects as not supported: an error.
-    /// The statement is still planned. `WITH RECURSIVE` is planned as a `WITH` whose elements do
-    /// not see themselves, as the reference typing results record (`TestProvider/000`); a `WITH`
-    /// column list is ignored, as the reference typer does (no record has one).
+    /// The query uses `WITH RECURSIVE` or a `WITH` column list, which the reference typer rejects
+    /// as not supported: an error. The `WITH` is then planned as usual: `WITH RECURSIVE` as a
+    /// `WITH` whose elements do not see themselves, as the reference typing results record
+    /// (`TestProvider/000`), and a column list ignored, as the reference typer does (no record has
+    /// one). So the statement is still an error node where a `WITH` without them would be one
+    /// (duplicate element names, a body that is not a `SELECT`, a size limit).
+    ///
+    /// The reference also reports this code for `IGNORE NULLS` in a window function call and for
+    /// a window that references another window; window functions report
+    /// [`ProblemCode::NotImplemented`] here.
     FeatureNotSupported,
-    /// The query uses a construct that the reference typing results mark as experimental: a
-    /// warning. No construct reports it yet: the ones the reference marks so (window functions
-    /// and `MAP` constructors) report [`ProblemCode::NotImplemented`]. Their records also report
-    /// it with a source location, which a [`Problem`] does not carry yet.
+    /// The query uses a construct that the reference typer marks as experimental: a warning.
+    /// Nothing reports it yet: the reference reports it for window functions and `MAP`
+    /// constructors, which report [`ProblemCode::NotImplemented`] here. (The reference parser
+    /// also reports it for them, with a source location; this planner reports no parser
+    /// problems.)
     Experimental,
     /// The query nests deeper than the planner handles ([`crate::MAX_NESTING`]).
     NestingTooDeep,
