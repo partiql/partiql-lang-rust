@@ -220,8 +220,10 @@ fn pretty_expr_in() {
 /// text parses back to the same kind of right side.
 #[test]
 fn pretty_expr_in_operation_roundtrip() {
-    use partiql_ast::ast::{Expr, QuerySet};
-    fn rhs(statement: &AstNode<Statement>) -> std::mem::Discriminant<Expr> {
+    use partiql_ast::ast::{Expr, Lit, QuerySet};
+    /// The kind of the right side of the `IN`: a list or a bag, whether a literal or built of
+    /// expressions, or else the variant.
+    fn rhs(statement: &AstNode<Statement>) -> String {
         let Statement::Query(q) = &statement.node else {
             panic!("not a query")
         };
@@ -235,7 +237,13 @@ fn pretty_expr_in_operation_roundtrip() {
         let Expr::In(i) = e else {
             panic!("not IN: {e:?}")
         };
-        std::mem::discriminant(&*i.node.rhs)
+        match &*i.node.rhs {
+            Expr::List(_) => "list".to_string(),
+            Expr::Bag(_) => "bag".to_string(),
+            Expr::Lit(l) if matches!(l.node, Lit::ListLit(_)) => "list".to_string(),
+            Expr::Lit(l) if matches!(l.node, Lit::BagLit(_)) => "bag".to_string(),
+            rhs => format!("{:?}", std::mem::discriminant(rhs)),
+        }
     }
     for q in [
         "x IN a || b",
@@ -246,6 +254,9 @@ fn pretty_expr_in_operation_roundtrip() {
         "x NOT IN a || b",
         "x IN ((g MATCH (n)))",
         "x NOT IN ((g MATCH (n)))",
+        "(a, b) IN ((1, 2))",
+        "x IN ([1, 2])",
+        "x IN (`[1, 2]`)",
     ] {
         let parsed = common::parse(q).unwrap();
         pretty_print_roundtrip_test(&parsed.statements[0]);

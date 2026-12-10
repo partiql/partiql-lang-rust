@@ -1399,8 +1399,9 @@ impl Program {
                             result
                         }
                         ValueRef::Null | ValueRef::Missing => ValueRef::Null,
-                        // A value that is no collection: whether the value `=` it (`x IN 1`;
-                        // the parser reads `x IN (1)` as `x IN [1]`)
+                        // A value that is no collection (`x IN 1`, without parentheses; the
+                        // parser reads `x IN (1)` as `x IN [1]`): this evaluator compares the
+                        // two with `=`
                         other => match compare::eq(val, other, arena)? {
                             ValueRef::Missing => ValueRef::Null,
                             result => result,

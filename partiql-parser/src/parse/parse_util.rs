@@ -645,11 +645,13 @@ pub(crate) fn bare_map_var() -> ast::VarRef {
 }
 
 /// The right side of an `IN` predicate: a value written alone in parentheses, `x IN (e)`, is a
-/// list of that one value spanning the parentheses (`x IN (1)` is `x IN [1]`), unless the
-/// value is a query, a graph match (a bag of bindings, as a query is) or already a list or a
-/// bag. Without the parentheses (`x IN e`)
-/// the value is the collection itself. `rhs` was parsed from `text[lo..hi]`; the parentheses
-/// of a lone value make no node, so its node is narrower than that text.
+/// list of that one value spanning the parentheses (`x IN (1)` is `x IN [1]`), as the reference
+/// reads it, unless the value is a query, an array written `[..]` or a bag written `<<..>>`.
+/// A graph match, a bag of bindings, is kept as a query is. A row written `(a, b)` is no array,
+/// so `x IN ((1, 2))` is `x IN [[1, 2]]`, and an embedded document is a literal, so
+/// ``x IN (`[1]`)`` is `x IN [`[1]`]`. Without the parentheses (`x IN e`) the value is the
+/// collection itself. `rhs` was parsed from `text[lo..hi]`; the parentheses of a lone value
+/// make no node, so its node is narrower than that text.
 pub(crate) fn in_rhs<Id: NodeIdGenerator>(
     state: &mut ParserState<'_, Id>,
     text: &str,
@@ -657,9 +659,22 @@ pub(crate) fn in_rhs<Id: NodeIdGenerator>(
     lo: ByteOffset,
     hi: ByteOffset,
 ) -> Expr {
+    let located = |e: &Expr| {
+        state
+            .locations
+            .get(&e.id())
+            .map(|l| (l.start.0.to_usize(), l.end.0.to_usize()))
+    };
+    // A list or a bag is kept when written as an array or a bag, not as a row `(a, b)`.
+    let constructor = |e: &Expr| {
+        located(e)
+            .and_then(|(start, end)| text.get(start..end))
+            .is_some_and(|t| t.starts_with('[') || t.starts_with("<<"))
+    };
     let kept = match &rhs {
-        Expr::Error | Expr::Query(_) | Expr::GraphMatch(_) | Expr::List(_) | Expr::Bag(_) => true,
-        Expr::Lit(l) => matches!(l.node, Lit::ListLit(_) | Lit::BagLit(_)),
+        Expr::Error | Expr::Query(_) | Expr::GraphMatch(_) => true,
+        Expr::List(_) | Expr::Bag(_) => constructor(&rhs),
+        Expr::Lit(l) if matches!(l.node, Lit::ListLit(_) | Lit::BagLit(_)) => constructor(&rhs),
         _ => false,
     };
     if kept {

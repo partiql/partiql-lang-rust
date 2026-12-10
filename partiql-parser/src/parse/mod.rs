@@ -2503,6 +2503,11 @@ mod tests {
                 "t1 IN (1 + 2)",
                 "t1 IN (-1)",
                 "t1 NOT IN (t2)",
+                // A row is no array; an embedded document and an operation are values.
+                "t1 IN ((1, 2))",
+                "t1 IN ((t2, 3))",
+                "t1 IN (`[1, 2]`)",
+                "t1 IN ([1, 2] || [3])",
             ] {
                 assert!(wrapped(q), "{q}");
             }
@@ -2512,8 +2517,8 @@ mod tests {
                 "t1 IN ([t2])",
                 "t1 IN (<<1>>)",
                 "t1 IN (<<t2>>)",
-                "t1 IN ((1, 2))",
                 "t1 IN (1, 2)",
+                "t1 IN ((1, 2), (3, 4))",
                 "t1 IN (t2) || ')'",
                 "t1 IN (t2).a",
                 "t1 IN ((g MATCH (n)))",
