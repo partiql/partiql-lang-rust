@@ -450,7 +450,7 @@ mod tests {
 
     impl CompilationCatalog for MockCompilationCatalog {
         fn get_table(&self, path: &[BindingsName<'_>]) -> Option<DataSourceHandle> {
-            let table_name = match path.get(0)? {
+            let table_name = match path.first()? {
                 BindingsName::CaseSensitive(s) => s.as_ref(),
                 BindingsName::CaseInsensitive(s) => s.as_ref(),
                 _ => return None,
