@@ -186,10 +186,11 @@ impl<'p> Converter<'p> {
 
     /// `WITH name AS (query), .. body`: a `SELECT VALUE` over a `With` of the body's relation and
     /// the elements' queries, as the reference typing results plan it (the typer inlines each
-    /// reference to an element). As there (`TestProvider/000`), `WITH RECURSIVE` reports
-    /// [`ProblemCode::FeatureNotSupported`] once and is planned as a `WITH` (an element does not
-    /// see itself). Each element with a column list reports it too and is planned without the
-    /// list (no record has one; this follows the reference typer's own rules). Duplicate
+    /// reference to an element). As recorded for reference release 1.6.1 (`TestProvider/000`),
+    /// `WITH RECURSIVE` reports [`ProblemCode::FeatureNotSupported`] once and is planned as a
+    /// `WITH` (an element does not see itself). Each element with a column list reports it too
+    /// and is planned without the list (no record has one; release 1.6.1 ignores it). A later
+    /// reference may plan both differently (see [`ProblemCode::FeatureNotSupported`]). Duplicate
     /// element names and a body that is not a `SELECT` are not converted yet (the statement is
     /// an error node). An element that is not a `SELECT` (not a query, a `PIVOT`, or a query not
     /// converted yet) is an error node, and the rest of the plan is kept.

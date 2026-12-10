@@ -190,6 +190,10 @@ impl TypeChecker for IrgenChecker {
 /// unresolved name is a type error.
 #[test]
 fn checker_reads_problems() {
+    // EXPERIMENTAL, a warning the reference still types, leaves the typing as it is (nothing
+    // reports it yet, so no case reaches this reading).
+    assert_eq!(reading(ProblemCode::Experimental), Reading::Note);
+    assert_eq!(reading(ProblemCode::FeatureNotSupported), Reading::NotTyped);
     let session = Session::empty();
     match IrgenChecker.check("DATE '2020-01-01'", &session) {
         Typed::Unsupported(why) => assert!(why.contains("NOT_IMPLEMENTED"), "{why}"),

@@ -75,15 +75,19 @@ pub enum ProblemCode {
     InternalError,
     /// The query uses a construct this planner does not type yet.
     NotImplemented,
-    /// The query uses `WITH RECURSIVE` or a `WITH` column list, which the reference typer rejects
-    /// as not supported: an error. The `WITH` is then planned as usual: `WITH RECURSIVE` as a
-    /// `WITH` whose elements do not see themselves, as the reference typing results record
-    /// (`TestProvider/000`), and a column list ignored, as the reference typer does (no record has
-    /// one). So the statement is still an error node where a `WITH` without them would be one
-    /// (duplicate element names, a body that is not a `SELECT`, a size limit).
+    /// The query uses a construct that the reference typing results reject as not supported, and
+    /// the planner plans it as they do: an error.
     ///
-    /// The reference also reports this code for `IGNORE NULLS` in a window function call and for
-    /// a window that references another window; window functions report
+    /// Reported today for `WITH RECURSIVE` and a `WITH` column list. The `WITH` is then planned as
+    /// usual, as recorded for reference release 1.6.1, the release the typing results come from:
+    /// `WITH RECURSIVE` as a `WITH` whose elements do not see themselves (`TestProvider/000`), and
+    /// a column list ignored (no record has one; release 1.6.1 ignores it). A later reference may
+    /// plan both differently; regenerating the records would show it in the ledgers. The
+    /// statement is still an error node where a `WITH` without them would be one (duplicate
+    /// element names, a body that is not a `SELECT`, a size limit).
+    ///
+    /// The reference also reports this code for other constructs, such as `IGNORE NULLS` in a
+    /// window function call and a window that references another window; those report
     /// [`ProblemCode::NotImplemented`] here.
     FeatureNotSupported,
     /// The query uses a construct that the reference typer marks as experimental: a warning.

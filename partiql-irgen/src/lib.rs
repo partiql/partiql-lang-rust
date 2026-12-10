@@ -19,9 +19,10 @@
 //! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
 //! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
 //! `CURRENT_DATE`. `WITH RECURSIVE` and a `WITH` column list are reported as
-//! [`ProblemCode::FeatureNotSupported`], an error, and the `WITH` is then planned as the reference
-//! typer plans it: its elements do not see themselves, and the column list is ignored (so it is
-//! still an error node where a `WITH` without them is one). Everything else (an
+//! [`ProblemCode::FeatureNotSupported`], an error, and the `WITH` is then planned as recorded for
+//! reference release 1.6.1, which the typing results come from: its elements do not see
+//! themselves, and the column list is ignored (so it is still an error node where a `WITH`
+//! without them is one). Everything else (an
 //! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
 //! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
 //! GROUP AS, window functions, typed literals, `MAP` constructors, ...) is reported as
