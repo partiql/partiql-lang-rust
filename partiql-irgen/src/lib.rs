@@ -144,6 +144,10 @@ pub struct PlannerOptions {
     /// either way. With no copies, planning charges no more of [`MAX_PLAN_SIZE`] and the plan
     /// nests no deeper, so a statement past [`MAX_PLAN_SIZE`] or [`MAX_NESTING`] when inlined
     /// may plan as variables.
+    ///
+    /// The plan does not record this setting, and its `RelWith` element types mean different
+    /// things in each mode (with `true`, the statement's type, for information only), so a
+    /// consumer of the plan must be built for the setting its planner uses.
     pub inline_with: bool,
 }
 

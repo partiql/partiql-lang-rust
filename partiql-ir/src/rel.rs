@@ -175,6 +175,13 @@ pub enum RelOp {
         partitions: Vec<Rex>,
     },
     /// `WITH name AS (..), .. input`.
+    ///
+    /// A producer either inlines each reference to an element, so that no variable refers to the
+    /// elements, or plans references as variables (the typed planner's `inline_with` option):
+    /// the `RelWith` then opens a scope whose `offset` indexes `elements` (each binding typed as
+    /// its element's query), seen by `input` and by each later element, not by itself or an
+    /// earlier one, outside the scopes they open. The plan does not record which, so a consumer
+    /// relies on its producer's setting.
     #[non_exhaustive]
     With {
         input: Box<Rel>,
