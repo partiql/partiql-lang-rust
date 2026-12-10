@@ -389,7 +389,9 @@ pub enum Token<'input> {
     // Number literals: `Int` is `[0-9]+`, `Real` is `[0-9]+\.[0-9]*` or `\.[0-9]+`, and
     // `ExpReal` is either form of `Real`, or an `Int`, followed by `[eE][-+]?[0-9]+`. The lexer
     // matches only a number's first digit (or `.` and first digit), `number_rest` scans the
-    // rest, and `PartiqlLexer` then names the token by its text (`number_token`).
+    // rest, and `PartiqlLexer` then names the token by its text (`number_token`). So the raw
+    // logos lexer (`Token::lexer`) yields `Int` or `Real` for every number, an exponent form
+    // included; use `PartiqlLexer`, not `Token::lexer`, to lex numbers.
     #[regex("[0-9]", number_rest)]
     Int(&'input str),
 
