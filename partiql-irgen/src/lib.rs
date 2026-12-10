@@ -207,8 +207,8 @@ impl Planner {
         }
         let too_deep = typer::deeper_than(&plan, MAX_NESTING);
         if too_deep {
-            // Past the problem limit, nothing more is reported.
-            if !converted_too_deep && problems.len() < MAX_PROBLEMS {
+            // Past the problem limit (its own problem reported), nothing more is reported.
+            if !converted_too_deep && problems.len() <= MAX_PROBLEMS {
                 problems.push(Problem::new(
                     ProblemCode::NestingTooDeep,
                     format!(

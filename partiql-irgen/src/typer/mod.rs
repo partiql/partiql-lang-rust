@@ -524,14 +524,14 @@ impl<'s> Typer<'s> {
                 let mut typed = Vec::with_capacity(branches.len());
                 // Whether the CASE is a node of its own: a branch that can be taken comes first and
                 // its condition is no `TRUE` literal (see `Typer::case`). Only then is a value
-                // known to sit under it ([`Typer::depth`]).
+                // known to sit under it ([`Typer::depth`]); a condition always is.
                 let mut built = false;
                 let mut first = true;
                 for (when, then) in branches {
-                    // After the first branch that can be taken, a condition is under the CASE too
-                    // when the CASE is kept; the first one may be its whole value.
-                    let condition_levels = usize::from(built);
-                    let condition = self.deeper(condition_levels, |t| match operand {
+                    // A condition that holds a kept copy is taken and no TRUE literal, so the CASE
+                    // is a node above it (any other condition is dropped, or follows a TRUE one
+                    // that is the whole CASE).
+                    let condition = self.deeper(1, |t| match operand {
                         // A simple CASE compares its operand with each WHEN value. (Under the `=`
                         // call, but not counted: it casts them first, unless they are DYNAMIC.)
                         Some(operand) => {
@@ -1434,7 +1434,8 @@ fn deeper_than_by(max: usize, what: Deep<'_>) -> bool {
 
 /// Whether the typed plan of `rex` is always a node of its own above the plans of the parts it
 /// is made of, when it keeps them: not a variable (the plan of what it names), a `CASE` (which
-/// may be one of its branches; it counts for its values only when it is known to be kept), a
+/// may be one of its branches; it counts for its conditions, and for its values once it is
+/// known to be kept), a
 /// star item's union (whose fields may be rebuilt) or a leaf.
 fn own_level(rex: &Rex) -> bool {
     match rex {

@@ -132,17 +132,25 @@ impl Typer<'_> {
         // Walking the copy costs no more than the copy, charged above.
         let left = crate::MAX_NESTING.saturating_sub(self.depth);
         if self.bound_references && rex_deeper_than(&self.withs[index as usize].typed.rex, left) {
-            let name = crate::convert::quoted(&self.withs[index as usize].name);
-            // An error node has no calls to report again.
-            return self.error(
+            let element = &self.withs[index as usize];
+            let name = crate::convert::quoted(&element.name);
+            // Its parents see the copy's type, so they keep and drop the same parts as when the
+            // statement was typed without bounding references. An error node has no calls to
+            // report again.
+            let (ty, missing) = (element.typed.ty.clone(), element.typed.missing);
+            self.report(
                 ProblemCode::NestingTooDeep,
                 format!(
                     "the WITH element {name} is nested too deeply where it is referenced (limit: \
                      {} plan levels)",
                     crate::MAX_NESTING
                 ),
-                PartiqlShape::Dynamic,
             );
+            return Typed {
+                rex: IrRex::error(),
+                ty,
+                missing,
+            };
         }
         // The reference retypes the element's typed query where it is referenced, which reports
         // again each ALWAYS_MISSING of a call that is no argument or operand of another call, a
