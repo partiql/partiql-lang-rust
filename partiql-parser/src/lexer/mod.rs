@@ -663,6 +663,275 @@ mod tests {
         assert!(ok);
     }
 
+    /// Lexes `text` on a thread with a 2 MiB stack, like `lex_on_small_stack`, and summarizes
+    /// each result as `start..end Token`, with long payloads shown by their length, plus the
+    /// number of lines the lexer recorded.
+    fn lex_summary_on_small_stack(text: String) -> (Vec<String>, usize) {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut tracker = LineOffsetTracker::default();
+                let toks = PartiqlLexer::new(&text, &mut tracker)
+                    .map(|t| match t {
+                        Ok((ByteOffset(s), tok, ByteOffset(e))) => {
+                            format!("{s}..{e} {}", tok_summary(&tok))
+                        }
+                        Err(ParseError::LexicalError(l)) => {
+                            format!("{}..{} {:?}", l.location.start, l.location.end, l.inner)
+                        }
+                        Err(e) => format!("unexpected {e:?}"),
+                    })
+                    .collect();
+                (toks, tracker.num_lines())
+            })
+            .expect("spawn")
+            .join()
+            .expect("lexer thread")
+    }
+
+    fn tok_summary(tok: &Token<'_>) -> String {
+        match tok {
+            Token::Int(s) => format!("Int({})", s.len()),
+            Token::Real(s) => format!("Real({})", s.len()),
+            Token::ExpReal(s) => format!("ExpReal({})", s.len()),
+            Token::CommentBlock(s) => format!("CommentBlock({})", s.len()),
+            Token::EmbeddedDoc(s) => format!("EmbeddedDoc({})", s.len()),
+            Token::UnquotedIdent(s) => format!("UnquotedIdent({})", s.len()),
+            t => t.to_string(),
+        }
+    }
+
+    /// Asserts that each `(text, tokens)` case lexes, on a 2 MiB stack, to `tokens` on one line.
+    fn assert_lexes_on_small_stack(cases: Vec<(String, Vec<String>)>) {
+        for (text, expected) in cases {
+            let head = text.chars().take(12).collect::<String>();
+            assert_eq!(
+                lex_summary_on_small_stack(text),
+                (expected, 1),
+                "input starting {head:?}"
+            );
+        }
+    }
+
+    const LONG: usize = 60_000;
+
+    /// A long number literal (integer, decimal or exponent form) lexes on a 2 MiB stack in a
+    /// debug build: the lexer's stack use does not grow with the number's length.
+    #[test]
+    fn long_number_literals_lex_on_a_small_stack() {
+        const N: usize = LONG;
+        let d = "1".repeat(N);
+        let t = |s: &[&str]| s.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let cases = vec![
+            (d.clone(), t(&[&format!("0..{N} Int({N})")])),
+            (
+                format!("{d}.{d}"),
+                t(&[&format!("0..{} Real({})", 2 * N + 1, 2 * N + 1)]),
+            ),
+            (
+                format!(".{d}"),
+                t(&[&format!("0..{} Real({})", N + 1, N + 1)]),
+            ),
+            (
+                format!("{d}."),
+                t(&[&format!("0..{} Real({})", N + 1, N + 1)]),
+            ),
+            (
+                format!("{d}e{d}"),
+                t(&[&format!("0..{} ExpReal({})", 2 * N + 1, 2 * N + 1)]),
+            ),
+            (
+                format!("{d}.{d}E-{d}"),
+                t(&[&format!("0..{} ExpReal({})", 3 * N + 3, 3 * N + 3)]),
+            ),
+            (
+                format!(".{d}e+{d}"),
+                t(&[&format!("0..{} ExpReal({})", 2 * N + 3, 2 * N + 3)]),
+            ),
+            (
+                format!("1e{d}"),
+                t(&[&format!("0..{} ExpReal({})", N + 2, N + 2)]),
+            ),
+            // An exponent marker without digits is not part of the number.
+            (
+                format!("{d}e"),
+                t(&[
+                    &format!("0..{N} Int({N})"),
+                    &format!("{N}..{} UnquotedIdent(1)", N + 1),
+                ]),
+            ),
+            (
+                format!("{d}.e+"),
+                t(&[
+                    &format!("0..{} Real({})", N + 1, N + 1),
+                    &format!("{}..{} UnquotedIdent(1)", N + 1, N + 2),
+                    &format!("{}..{} +", N + 2, N + 3),
+                ]),
+            ),
+            (
+                format!("{d}.{d}.{d}"),
+                t(&[
+                    &format!("0..{} Real({})", 2 * N + 1, 2 * N + 1),
+                    &format!("{}..{} Real({})", 2 * N + 1, 3 * N + 2, N + 1),
+                ]),
+            ),
+            // A multi-byte character right after the digits.
+            (
+                format!("{d}\u{e9}"),
+                t(&[
+                    &format!("0..{N} Int({N})"),
+                    &format!("b{N}..b{} InvalidInput(\"\u{e9}\")", N + 2),
+                ]),
+            ),
+            (
+                format!("\u{e9}{d}"),
+                t(&[
+                    "b0..b2 InvalidInput(\"\u{e9}\")",
+                    &format!("2..{} Int({N})", N + 2),
+                ]),
+            ),
+        ];
+        assert_lexes_on_small_stack(cases);
+    }
+
+    /// A long block comment lexes on a 2 MiB stack in a debug build: the lexer's stack use does
+    /// not grow with the comment's length, its nesting depth or the characters in it.
+    #[test]
+    fn long_block_comments_lex_on_a_small_stack() {
+        const N: usize = LONG;
+        let t = |s: &[&str]| s.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let comment = |body: String| {
+            let len = body.len() + 4;
+            (
+                format!("/*{body}*/"),
+                t(&[&format!("0..{len} CommentBlock({len})")]),
+            )
+        };
+        let cases = vec![
+            comment("a".repeat(N)),
+            comment("\u{e9}".repeat(N)),
+            comment("*".repeat(N)),
+            comment("/a".repeat(N)),
+            comment("a*".repeat(N)),
+            comment(format!("{}{}", "/*".repeat(N), "*/".repeat(N))),
+            (
+                format!("x /*{}*/ y", "\u{e9}a".repeat(N)),
+                t(&[
+                    "0..1 UnquotedIdent(1)",
+                    &format!("2..{} CommentBlock({})", 3 * N + 6, 3 * N + 4),
+                    &format!("{}..{} UnquotedIdent(1)", 3 * N + 7, 3 * N + 8),
+                ]),
+            ),
+            // Unterminated: the error spans to the end of the input, and lexing resumes after
+            // the opening `/*`, as for a short comment.
+            (
+                format!("/*{}", "a".repeat(N)),
+                t(&[
+                    &format!("b0..b{} UnterminatedComment", N + 2),
+                    &format!("2..{} UnquotedIdent({N})", N + 2),
+                ]),
+            ),
+        ];
+        assert_lexes_on_small_stack(cases);
+        // Newlines inside the comment are recorded.
+        for nl in ["\n", "\r\n", "\u{2028}", "\u{85}"] {
+            let body = format!("a{nl}").repeat(N);
+            let len = body.len() + 4;
+            assert_eq!(
+                lex_summary_on_small_stack(format!("/*{body}*/")),
+                (vec![format!("0..{len} CommentBlock({len})")], N + 1),
+                "newline {nl:?}"
+            );
+        }
+    }
+
+    /// A long embedded doc (backtick literal) lexes on a 2 MiB stack in a debug build: the
+    /// lexer's stack use does not grow with the doc's length or with a run of backticks.
+    #[test]
+    fn long_embedded_docs_lex_on_a_small_stack() {
+        const N: usize = LONG;
+        let t = |s: &[&str]| s.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let a = "a".repeat(N);
+        let ticks = |k: usize| "`".repeat(k);
+        let doc = |text: String, len: usize, value: usize| {
+            (text, t(&[&format!("0..{len} EmbeddedDoc({value})")]))
+        };
+        let cases = vec![
+            doc(format!("`{a}`"), N + 2, N),
+            doc(format!("`{}`", "\u{e9}".repeat(N)), 2 * N + 2, 2 * N),
+            doc(format!("`{}`", "'\"/*".repeat(N)), 4 * N + 2, 4 * N),
+            // Backticks inside a doc fenced by a longer run of backticks.
+            doc(format!("```{a}`{a}```"), 2 * N + 7, 2 * N + 1),
+            doc(format!("```{a}``{a}```"), 2 * N + 8, 2 * N + 2),
+            // Long fences.
+            doc(
+                format!("{}a{}", ticks(2 * N + 1), ticks(2 * N + 1)),
+                4 * N + 3,
+                1,
+            ),
+            // An even run of backticks is an empty doc.
+            doc(ticks(2 * N), 2 * N, 0),
+            doc(format!("`{}`", "``".repeat(N)), 2 * N + 2, 0),
+            (
+                format!("SELECT `{a}` FROM t"),
+                t(&[
+                    "0..6 SELECT",
+                    &format!("7..{} EmbeddedDoc({N})", N + 9),
+                    &format!("{}..{} FROM", N + 10, N + 14),
+                    &format!("{}..{} UnquotedIdent(1)", N + 15, N + 16),
+                ]),
+            ),
+            // Unterminated: the error spans to the end of the input, and lexing resumes after
+            // the opening backtick, as for a short doc.
+            (
+                format!("`{a}"),
+                t(&[
+                    &format!("b0..b{} UnterminatedDocLiteral", N + 1),
+                    &format!("1..{} UnquotedIdent({N})", N + 1),
+                ]),
+            ),
+            (
+                ticks(2 * N + 1),
+                t(&[&format!("b0..b{} UnterminatedDocLiteral", 2 * N + 1)]),
+            ),
+        ];
+        assert_lexes_on_small_stack(cases);
+        // Newlines inside the doc are recorded.
+        for nl in ["\n", "\r\n", "\u{2028}", "\u{85}"] {
+            let body = format!("a{nl}").repeat(N);
+            let len = body.len() + 2;
+            assert_eq!(
+                lex_summary_on_small_stack(format!("`{body}`")),
+                (vec![format!("0..{len} EmbeddedDoc({})", len - 2)], N + 1),
+                "newline {nl:?}"
+            );
+        }
+    }
+
+    /// A query with a long number, block comment and embedded doc parses on a 2 MiB stack in a
+    /// debug build.
+    #[test]
+    fn long_number_comment_and_doc_parse_on_a_small_stack() {
+        let z = "0".repeat(LONG);
+        let text = format!(
+            "SELECT {z}7 AS w, 1.{z}5 AS v, {z}1.{z}5e3 AS x, `{}` AS y /* {} */ FROM t",
+            "a".repeat(LONG),
+            "a".repeat(LONG)
+        );
+        let errors = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                crate::Parser::default()
+                    .parse(&text)
+                    .err()
+                    .map(|e| format!("{:?}", e.errors))
+            })
+            .expect("spawn")
+            .join()
+            .expect("parser thread");
+        assert_eq!(errors, None);
+    }
+
     #[test]
     fn unterminated_ion_comment() {
         let query = r" `/*12345678`";
