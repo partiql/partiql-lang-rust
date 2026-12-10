@@ -1054,8 +1054,8 @@ mod tests {
         };
         let small = shapes(1_000, false).into_iter().zip(shapes(1_000, true));
         let large = shapes(2_000, false).into_iter().zip(shapes(2_000, true));
-        for ((a, b), (c, d)) in small.zip(large) {
-            assert_linear(steps(&a, &b), steps(&c, &d));
+        for ((x, x_rev), (y, y_rev)) in small.zip(large) {
+            assert_linear(steps(&x, &x_rev), steps(&y, &y_rev));
         }
     }
 
