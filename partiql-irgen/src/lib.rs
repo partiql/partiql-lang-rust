@@ -109,7 +109,8 @@ pub const MAX_PROBLEMS: usize = 10_000;
 /// bounds the work and memory of planning: a star item copies its operand once per field,
 /// `TUPLEUNION` concatenates rows, and each reference to a binding carries the binding's type,
 /// so a short query could otherwise build a very large plan. Each reference to a `WITH` element
-/// is a copy of the element's typed query and costs its size again, so elements that reference
+/// is, unless [`PlannerOptions::inline_with`] is `false`, a copy of the element's typed query
+/// and costs its size again, so elements that reference
 /// the one before twice double in cost. Past it,
 /// [`ProblemCode::LimitExceeded`] is reported once and the rest of the statement is planned as
 /// error nodes.
@@ -118,10 +119,34 @@ pub const MAX_PLAN_SIZE: usize = 2_000_000;
 /// How many bytes of text make one unit of [`MAX_PLAN_SIZE`].
 pub(crate) const TEXT_UNIT_BYTES: usize = 32;
 
-/// Options of the [`Planner`]. None yet.
-#[derive(Debug, Clone, Default)]
+/// Options of the [`Planner`].
+///
+/// Built from [`PlannerOptions::default`], whose fields can then be set:
+///
+/// ```
+/// let mut options = partiql_irgen::PlannerOptions::default();
+/// options.inline_with = false;
+/// let planner = partiql_irgen::Planner::new(options);
+/// # let _ = planner;
+/// ```
+#[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct PlannerOptions {}
+pub struct PlannerOptions {
+    /// Whether a reference to a `WITH` element is planned as a copy of the element's typed
+    /// query (`true`, the default, as in the reference typing results), or as a variable that
+    /// refers to the element (`false`): the `RelWith` opens a scope whose fields are its
+    /// elements, seen by its input and by each later element, and a reference to the `i`-th
+    /// element is a `RexVar` at offset `i` of that scope, typed as the element's query. With
+    /// `false`, each element of the `RelWith` is typed as its own query, and a reference does
+    /// not report the element's problems again. Name resolution is the same either way.
+    pub inline_with: bool,
+}
+
+impl Default for PlannerOptions {
+    fn default() -> Self {
+        PlannerOptions { inline_with: true }
+    }
+}
 
 /// What planning produced.
 #[derive(Debug, Clone)]
@@ -134,8 +159,6 @@ pub struct PlanOutput {
 /// The typed planner.
 #[derive(Debug, Clone, Default)]
 pub struct Planner {
-    // Not read yet: options come with the later parts of the planner.
-    #[allow(dead_code)]
     options: PlannerOptions,
 }
 
@@ -187,7 +210,9 @@ impl Planner {
         let mut converter = convert::Converter::new(&mut problems);
         let root = converter.statement(statement);
         let work = converter.work();
-        let rex = typer::Typer::new(session, &mut problems, work).statement(&root);
+        let rex = typer::Typer::new(session, &mut problems, work)
+            .inlining_with(self.options.inline_with)
+            .statement(&root);
         let mut plan = Plan::query(rex);
         let too_deep = typer::deeper_than(&plan, MAX_NESTING);
         if too_deep {

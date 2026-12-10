@@ -106,6 +106,8 @@ pub(crate) struct Typer<'s> {
     recurring_missing: usize,
     /// The WITH elements typed so far, visible to the rest of the statement (see [`with`]).
     withs: Vec<with::Element>,
+    /// Whether a reference to a WITH element is inlined ([`crate::PlannerOptions::inline_with`]).
+    inline_with: bool,
 }
 
 impl<'s> Typer<'s> {
@@ -126,7 +128,14 @@ impl<'s> Typer<'s> {
             opaque: 0,
             recurring_missing: 0,
             withs: Vec::new(),
+            inline_with: true,
         }
+    }
+
+    /// This typer, inlining a reference to a WITH element or not (see [`with`]).
+    pub(crate) fn inlining_with(mut self, inline: bool) -> Self {
+        self.inline_with = inline;
+        self
     }
 
     /// Adds `units` to the statement's plan size; past [`crate::MAX_PLAN_SIZE`] reports the limit

@@ -11,12 +11,21 @@
 //!   an element's type there is not the type of its value: the elements are for information
 //!   only, as every reference is inlined, and no lowering reads them. An element that is not
 //!   planned stays an error node typed `DYNAMIC`.
+//!
+//! With [`crate::PlannerOptions::inline_with`] `false`, the elements are typed and resolved the
+//! same way, but nothing is inlined: the `RelWith` opens a scope whose bindings are its elements
+//! (each typed as its query), which its input and each later element see, outside the scopes
+//! they open; a reference to an element is a variable of that scope, typed as the element's
+//! query, and does not report the element's problems again. Each element in the `RelWith` keeps
+//! its own query's type, as a lowering reads it.
 
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};
 use partiql_types::PartiqlShape;
 
-use super::scope::{Scopes, Strategy};
+use std::rc::Rc;
+
+use super::scope::{Binding, Scopes, Strategy};
 use super::{plan_size, rex_deeper_than, shapes, Typed, TypedRel, Typer};
 use crate::internal::{Rel, Rex};
 use crate::problems::ProblemCode;
@@ -43,27 +52,19 @@ impl Typer<'_> {
         elements: &[(String, Rex)],
         outer: &Scopes,
     ) -> TypedRel {
+        if !self.inline_with {
+            return self.with_scope(input, elements, outer);
+        }
         let visible = self.withs.len();
         for (name, rex) in elements {
             let before = self.recurring_missing;
-            let mut typed = self.rex(rex, outer, Strategy::Local);
-            let mut recurring = self.recurring_missing.saturating_sub(before);
-            // An element inlines the earlier ones, so a chain of them could nest without bound;
-            // past the limit where it sits in the plan (under the statement's `SELECT` and its
-            // `RelWith`), the element is an error node, and the rest of the plan is kept.
-            if rex_deeper_than(&typed.rex, ELEMENT_NESTING) {
-                typed = self.error(
-                    ProblemCode::NestingTooDeep,
-                    format!(
-                        "the WITH element {} is nested too deeply (limit: {} plan levels)",
-                        crate::convert::quoted(name),
-                        crate::MAX_NESTING
-                    ),
-                    PartiqlShape::Dynamic,
-                );
-                // An error node has no calls to report again.
-                recurring = 0;
-            }
+            let (typed, too_deep) = self.with_element(name, rex, outer);
+            // An element too deep is an error node, which has no calls to report again.
+            let recurring = if too_deep {
+                0
+            } else {
+                self.recurring_missing.saturating_sub(before)
+            };
             let size = plan_size(&typed.rex);
             self.withs.push(Element {
                 name: name.clone(),
@@ -83,6 +84,59 @@ impl Typer<'_> {
             missing: input.missing,
             qualifiers: input.qualifiers,
         }
+    }
+
+    /// `WITH elements input` with references as variables ([`crate::PlannerOptions::inline_with`]
+    /// `false`): the elements are the bindings of a scope over `outer`, each typed seeing the
+    /// earlier ones, then `input` seeing all of them.
+    fn with_scope(&mut self, input: &Rel, elements: &[(String, Rex)], outer: &Scopes) -> TypedRel {
+        let mut schema: Rc<Vec<Binding>> = Rc::new(Vec::with_capacity(elements.len()));
+        let mut typed_elements = Vec::with_capacity(elements.len());
+        for (name, rex) in elements {
+            let (typed, _) = self.with_element(name, rex, &outer.push(Rc::clone(&schema)));
+            // The binding holds a copy of the element's type: charged as a scope is.
+            self.charge(
+                shapes::size(&typed.ty)
+                    .saturating_add(shapes::text_units(name.len()))
+                    .saturating_add(1),
+            );
+            // The scope above was dropped, so this does not copy the bindings.
+            Rc::make_mut(&mut schema).push(Binding {
+                name: name.clone(),
+                ty: typed.ty,
+                missing: typed.missing,
+                qualifier: None,
+            });
+            typed_elements.push(WithElement::new(name.clone(), typed.rex));
+        }
+        let input = self.rel(input, &outer.push(schema));
+        TypedRel {
+            rel: IrRel::with(input.rel.ty().clone(), input.rel, typed_elements),
+            missing: input.missing,
+            qualifiers: input.qualifiers,
+        }
+    }
+
+    /// The element `name AS (rex)`, typed in `scopes`, and whether it nests too deeply (it is
+    /// then an error node).
+    fn with_element(&mut self, name: &str, rex: &Rex, scopes: &Scopes) -> (Typed, bool) {
+        let typed = self.rex(rex, scopes, Strategy::Local);
+        // An element inlines the earlier ones, so a chain of them could nest without bound;
+        // past the limit where it sits in the plan (under the statement's `SELECT` and its
+        // `RelWith`), the element is an error node, and the rest of the plan is kept.
+        if rex_deeper_than(&typed.rex, ELEMENT_NESTING) {
+            let error = self.error(
+                ProblemCode::NestingTooDeep,
+                format!(
+                    "the WITH element {} is nested too deeply (limit: {} plan levels)",
+                    crate::convert::quoted(name),
+                    crate::MAX_NESTING
+                ),
+                PartiqlShape::Dynamic,
+            );
+            return (error, true);
+        }
+        (typed, false)
     }
 
     /// The index of the first visible WITH element named by `head` (the first part of `id`),
@@ -161,11 +215,18 @@ impl Typer<'_> {
     }
 
     /// The relation of a `SELECT VALUE` of type `ty`, with its exclusion variables typed `ty`
-    /// (see [`Typer::retype_exclusions`]) and, over a `RelWith`, each element's query typed `ty`
-    /// too, as the reference records both.
+    /// (see [`Typer::retype_exclusions`]) and, over a `RelWith` whose references are inlined,
+    /// each element's query typed `ty` too, as the reference records both.
     pub(super) fn retype_for_select(&mut self, rel: IrRel, ty: &PartiqlShape) -> IrRel {
         let (rel_ty, op) = rel.into_parts();
         match op {
+            IrRelOp::With {
+                input, elements, ..
+            } if !self.inline_with => {
+                // An element keeps its own query's type, as a lowering reads it.
+                let input = self.retype_exclusions(*input, ty);
+                IrRel::with(rel_ty, input, elements)
+            }
             IrRelOp::With {
                 input, elements, ..
             } => {
