@@ -3517,9 +3517,9 @@ fn a_too_deep_with_copy_that_the_plan_drops_changes_nothing() {
 
 #[test]
 fn a_statement_lost_for_its_depth_says_so_after_a_replaced_reference() {
-    // One reference is replaced alone; another, in a CASE's first condition (whose level is not
-    // counted: the CASE may be that branch), still makes the plan too deep. The problems then say
-    // the whole plan was replaced, not only that the reference was.
+    // One reference is replaced alone; another, under the cast that `IS NULL` adds to its argument
+    // (a level not counted: it is known only once the argument is typed), still makes the plan too
+    // deep. The problems then say the whole plan was replaced, not only that the reference was.
     let a0 = nested_blocks("SELECT a FROM t", 12);
     let mut lost = 0;
     for inner in [

@@ -114,6 +114,8 @@ pub(crate) struct Typer<'s> {
     depth: usize,
     /// Whether a WITH reference is bounded by the depth left at it ([`Typer::bounding_references`]).
     bound_references: bool,
+    /// Whether a WITH element was inlined at a reference.
+    inlined: bool,
 }
 
 impl<'s> Typer<'s> {
@@ -136,6 +138,7 @@ impl<'s> Typer<'s> {
             withs: Vec::new(),
             depth: 0,
             bound_references: false,
+            inlined: false,
         }
     }
 
@@ -146,6 +149,12 @@ impl<'s> Typer<'s> {
     pub(crate) fn bounding_references(mut self) -> Self {
         self.bound_references = true;
         self
+    }
+
+    /// Whether typing inlined a WITH element at a reference (only then can bounding references
+    /// change the plan).
+    pub(crate) fn inlined(&self) -> bool {
+        self.inlined
     }
 
     /// Adds `units` to the statement's plan size; past [`crate::MAX_PLAN_SIZE`] reports the limit

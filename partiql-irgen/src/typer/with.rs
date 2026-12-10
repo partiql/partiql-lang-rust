@@ -129,6 +129,7 @@ impl Typer<'_> {
                 missing: false,
             };
         }
+        self.inlined = true;
         // Walking the copy costs no more than the copy, charged above.
         let left = crate::MAX_NESTING.saturating_sub(self.depth);
         if self.bound_references && rex_deeper_than(&self.withs[index as usize].typed.rex, left) {
