@@ -16,7 +16,8 @@
 //! same way, but nothing is inlined: the `RelWith` opens a scope whose bindings are its elements
 //! (each typed as its query), which its input and each later element see, outside the scopes
 //! they open; a reference to an element is a variable of that scope, typed as the element's
-//! query, and does not report the element's problems again. Each element in the `RelWith` keeps
+//! query, and does not report the element's problems again. An element is found by its name
+//! only, never as the binding that has a field of an unqualified name, as when inlined. Each element in the `RelWith` keeps
 //! its own query's type, as a lowering reads it.
 
 use partiql_catalog::typed::{IdentPart, Identifier};
@@ -106,6 +107,7 @@ impl Typer<'_> {
                 ty: typed.ty,
                 missing: typed.missing,
                 qualifier: None,
+                with_element: true,
             });
             typed_elements.push(WithElement::new(name.clone(), typed.rex));
         }
@@ -121,8 +123,8 @@ impl Typer<'_> {
     /// then an error node).
     fn with_element(&mut self, name: &str, rex: &Rex, scopes: &Scopes) -> (Typed, bool) {
         let typed = self.rex(rex, scopes, Strategy::Local);
-        // An element inlines the earlier ones, so a chain of them could nest without bound;
-        // past the limit where it sits in the plan (under the statement's `SELECT` and its
+        // An inlined element holds the earlier ones, so a chain of them could nest without
+        // bound; past the limit where it sits in the plan (under the statement's `SELECT` and its
         // `RelWith`), the element is an error node, and the rest of the plan is kept.
         if rex_deeper_than(&typed.rex, ELEMENT_NESTING) {
             let error = self.error(

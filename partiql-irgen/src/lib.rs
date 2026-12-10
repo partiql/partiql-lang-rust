@@ -110,8 +110,8 @@ pub const MAX_PROBLEMS: usize = 10_000;
 /// `TUPLEUNION` concatenates rows, and each reference to a binding carries the binding's type,
 /// so a short query could otherwise build a very large plan. Each reference to a `WITH` element
 /// is, unless [`PlannerOptions::inline_with`] is `false`, a copy of the element's typed query
-/// and costs its size again, so elements that reference
-/// the one before twice double in cost. Past it,
+/// and costs its size again, so elements that reference the one before twice double in cost.
+/// Past it,
 /// [`ProblemCode::LimitExceeded`] is reported once and the rest of the statement is planned as
 /// error nodes.
 pub const MAX_PLAN_SIZE: usize = 2_000_000;

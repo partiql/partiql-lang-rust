@@ -38,6 +38,9 @@ pub(crate) struct Binding {
     /// The binding's qualifier, by which a qualified name names it (see
     /// [`Scopes::match_qualified`]).
     pub qualifier: Option<Rc<Vec<String>>>,
+    /// Whether the binding is a WITH element (see [`super::with`]): found by its name only,
+    /// never by a field of it, nor listed among the names in scope, as an inlined element is not.
+    pub with_element: bool,
 }
 
 /// What a binding name resolves to among the scopes ([`Scopes::find_root`]).
@@ -98,14 +101,17 @@ impl Scopes {
         Root::Absent
     }
 
-    /// The binding whose value has a field `name`: in the innermost scope with a candidate, a
-    /// binding known to have the field (a `ROW` that has it), else the only binding that may
+    /// The binding whose value has a field `name` (a WITH element is never one): in the
+    /// innermost scope with a candidate, a binding known to have the field (a `ROW` that has it), else the only binding that may
     /// have it (`STRUCT`, `DYNAMIC`, `VARIANT`); `None` when that is ambiguous.
     pub(crate) fn match_struct(&self, name: &IdentPart) -> Option<(u32, u32)> {
         for (depth, schema) in self.innermost_first() {
             let mut found: Option<(u32, u32)> = None;
             let mut known = false;
             for (i, b) in schema.iter().enumerate() {
+                if b.with_element {
+                    continue;
+                }
                 match contains_key(&b.ty, name) {
                     Some(true) => {
                         if found.is_some() && known {
@@ -173,10 +179,16 @@ impl Scopes {
             .fold(0, usize::saturating_add)
     }
 
-    /// The names of the bindings of the innermost scope that has any, comma-separated and cut
+    /// The names of the bindings of the innermost scope that has any other than WITH elements,
+    /// comma-separated and cut
     /// to about 200 characters (for messages; built without copying more than that).
     pub(crate) fn local_names_text(&self) -> String {
-        let Some(schema) = self.0.iter().rev().find(|s| !s.is_empty()) else {
+        let Some(schema) = self
+            .0
+            .iter()
+            .rev()
+            .find(|s| s.iter().any(|b| !b.with_element))
+        else {
             return String::new();
         };
         let mut out = String::new();
@@ -221,6 +233,7 @@ mod tests {
                     name: n.to_string(),
                     ty: t.clone(),
                     missing: false,
+                    with_element: false,
                 })
                 .collect(),
         )

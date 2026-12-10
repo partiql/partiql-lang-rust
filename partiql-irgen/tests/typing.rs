@@ -3593,3 +3593,106 @@ fn a_with_element_that_is_not_planned_is_a_dynamic_variable() {
     assert_eq!(var_of(scan), Some((1, 0)), "{}", p.dump());
     assert_eq!(scan.ty(), &PartiqlShape::Dynamic);
 }
+
+/// The plan of `sql` and its problem codes with WITH references inlined or not; every plan
+/// holds the typed plan's invariants.
+fn plan_in_mode(sql: &str, inline_with: bool) -> (Plan, Vec<ProblemCode>) {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    let mut options = partiql_irgen::PlannerOptions::default();
+    options.inline_with = inline_with;
+    let out = Planner::new(options)
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    if let Err(v) = partiql_ir::validate(&out.plan) {
+        panic!("{sql}: {v:?}\n{}", out.plan.dump());
+    }
+    let codes = problems.problems.iter().map(|p| p.code()).collect();
+    (out.plan, codes)
+}
+
+/// The problems of `sql` (codes and messages) with WITH references inlined or not.
+fn problems_in_mode(sql: &str, inline_with: bool) -> Vec<(ProblemCode, String)> {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    let mut options = partiql_irgen::PlannerOptions::default();
+    options.inline_with = inline_with;
+    let out = Planner::new(options)
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    if let Err(v) = partiql_ir::validate(&out.plan) {
+        panic!("{sql}: {v:?}\n{}", out.plan.dump());
+    }
+    problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.message().to_string()))
+        .collect()
+}
+
+#[test]
+fn with_names_resolve_and_report_alike_in_both_modes() {
+    for sql in [
+        // An element that is not planned is not the binding of an unknown field.
+        "WITH q AS (<<1,2>>) SELECT nope FROM t",
+        "WITH q AS (<<1,2>>) SELECT VALUE nope FROM [1] AS v",
+        "WITH q AS (PIVOT x.a AT x.b FROM t AS x) SELECT VALUE nope FROM [1] AS v",
+        // Nor are the elements listed among the names in scope.
+        "WITH q AS (SELECT a FROM t) SELECT VALUE x FROM nope AS x",
+        "WITH q AS (SELECT a FROM t) SELECT VALUE nope FROM q AS x",
+        "WITH q AS (SELECT nope FROM t) SELECT x.nope AS n FROM q AS x, q AS y",
+        "WITH p AS (SELECT x.a FROM q AS x), q AS (SELECT a FROM t) SELECT y.a FROM p AS y",
+        "WITH q AS (SELECT x.a FROM q AS x) SELECT y.a FROM q AS y",
+        "WITH t AS (SELECT 1 AS z FROM [1]) SELECT x.a FROM t AS x",
+        "WITH q AS (SELECT a FROM t) SELECT VALUE q FROM [1] AS q",
+    ] {
+        assert_eq!(
+            problems_in_mode(sql, false),
+            problems_in_mode(sql, true),
+            "{sql}"
+        );
+    }
+    // Field lookup still finds the fields of the query blocks' bindings.
+    let p = planned_with_vars(
+        "WITH q AS (<<1,2>>) SELECT nope FROM t",
+        &[ProblemCode::NotImplemented, ProblemCode::VarRefNotFound],
+    );
+    assert_eq!(
+        root(&p).ty(),
+        &bag(row(&[("nope", PartiqlShape::Undefined)]))
+    );
+}
+
+#[test]
+fn a_with_reference_as_a_variable_does_not_nest_the_element_it_refers_to() {
+    // Inlined, `a1` holds `a0` and is replaced past the limit where it sits (see
+    // `a_with_element_too_deep_where_it_sits_is_replaced_alone`); as a variable it holds a
+    // reference only, so it is kept at every depth.
+    let nest = |over: &str, k: usize| {
+        let mut q = format!("SELECT a FROM {over}");
+        for _ in 0..k {
+            q = format!("SELECT x.a FROM ({q}) AS x");
+        }
+        q
+    };
+    let mut inlined_replaced = 0;
+    for k in 0..=13 {
+        let sql = format!(
+            "WITH a0 AS ({}), a1 AS ({}) SELECT a FROM t",
+            nest("t", 12),
+            nest("a0", k)
+        );
+        let (_, inlined) = plan_in_mode(&sql, true);
+        if inlined == [ProblemCode::NestingTooDeep] {
+            inlined_replaced += 1;
+        }
+        let (p, codes) = plan_in_mode(&sql, false);
+        assert_eq!(codes, [], "k = {k}");
+        assert!(
+            !matches!(p_element(&p, 1).op(), RexOp::Error { .. }),
+            "k = {k}: {}",
+            p.dump()
+        );
+    }
+    assert!(inlined_replaced > 0);
+}

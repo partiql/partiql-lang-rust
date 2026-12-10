@@ -1539,6 +1539,7 @@ fn schema_of(ty: &RelType, missing: &[bool], qualifiers: &[Option<Rc<Vec<String>
                 ty: f.ty().clone(),
                 missing: missing.get(i).copied().unwrap_or(false),
                 qualifier: qualifiers.get(i).cloned().flatten(),
+                with_element: false,
             })
             .collect(),
     )
