@@ -3882,7 +3882,7 @@ fn a_with_variable_chain_nested_too_deeply_in_its_types_replaces_the_element_alo
         .collect();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
-        problems[0].1.contains(&format!("a{}", errors[0])),
+        problems[0].1.contains(&format!("\"a{}\"", errors[0])),
         "{problems:?}"
     );
 }
