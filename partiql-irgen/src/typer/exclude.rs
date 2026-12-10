@@ -346,6 +346,12 @@ fn item(node: &Node) -> ExclusionItem {
 }
 
 /// A path as written, for messages: a quoted name has its `"` doubled, as in the query.
+///
+/// The root is printed by this rule, not by `IdentPart`'s `Display`, which does not double an
+/// embedded `"`. So the VAR_REF_NOT_FOUND message for the same root prints it differently: here
+/// `"a""b"`, there `"a"b"`. Whether printed names escape `"` is
+/// [#811](https://github.com/partiql/partiql-lang-rust/issues/811), which should bring this
+/// printer and `Display` into line.
 fn path_text(path: &ExcludePath) -> String {
     let mut out = if path.root.is_regular() {
         path.root.text().to_string()
