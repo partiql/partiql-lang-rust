@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796938768466,
+  "lastUpdate": 1796939065712,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -60307,6 +60307,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15106,
             "range": "± 38",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "41e441e65b737156700569b124501ede1eec1614",
+          "message": "fix(irgen): quote a delimited EXCLUDE variable in its not-found message (#812)\n\n* fix(irgen): quote a delimited EXCLUDE variable in its not-found message\n\nThe VAR_REF_NOT_FOUND message for an EXCLUDE path whose variable is no\nbinding named the variable by its bare text, so `EXCLUDE \"T\".a` read\n`variable T not found`, the same as for `t`. It now prints the variable\nwith IdentPart's Display, as the message for any other variable does:\n`variable \"T\" not found, or ambiguous (in scope: t)`. A regular variable\nis still named bare.\n\nAdds tests for IdentPart's Display: a delimited part prints in double\nquotes and a regular part bare. A `\"` inside a delimited part is printed\nas is, as the reference typing results print it; whether to escape it is\n#811, now noted on the Display impl.\n\nProblem messages are not compared by the typing-conformance suites, so\nthe ledgers are unchanged.\n\nRefs #811\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(irgen): note that the EXCLUDE path text escapes a quote and Display does not\n\n`path_text` doubles an embedded `\"` in a quoted root, while `IdentPart`'s\nDisplay, which the VAR_REF_NOT_FOUND message for the same root now uses,\ndoes not. So `EXCLUDE \"a\"\"b\".x` prints the root `\"a\"\"b\"` in one problem\nand `\"a\"b\"` in the other. The doc comment says so and points at #811,\nwhich should bring the two printers into line.\n\nRefs #811\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(irgen): build every variable-not-found message in one function\n\nThe VAR_REF_NOT_FOUND message for an unresolved EXCLUDE root and the one\nfor any other variable were the same format string written out twice, so\nthey matched only by being kept in step. Both now call\n`var_not_found_message` in typer/mod.rs. The text is unchanged. A test\nchecks that a variable not found as an EXCLUDE root and as an expression\ngets the same message, for a delimited and a regular name.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(irgen): say what var_not_found_message shares and what it does not\n\nThe doc said the variable-not-found messages \"can't drift apart\". They\nshare how the name is printed and the message format, but each caller\nstill builds its own in-scope list (the expression path from the local\nnames, the EXCLUDE path from the bindings' field names), so for long or\nmany names the lists can differ. The doc now says so.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T13:29:01-08:00",
+          "tree_id": "c2b90533aec219b93407515d511d3dee0a040f7d",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/41e441e65b737156700569b124501ede1eec1614"
+        },
+        "date": 1796939064384,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 565833,
+            "range": "± 7606",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 861930,
+            "range": "± 9950",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 832913,
+            "range": "± 10170",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 850308,
+            "range": "± 9767",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 826590,
+            "range": "± 10495",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 857108,
+            "range": "± 12759",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 843637,
+            "range": "± 10231",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 878032,
+            "range": "± 8178",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 842057,
+            "range": "± 8149",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 871447,
+            "range": "± 8696",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1081375,
+            "range": "± 14596",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1415119,
+            "range": "± 15682",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1974300,
+            "range": "± 21676",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1237000,
+            "range": "± 16463",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1573371,
+            "range": "± 19668",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2117007,
+            "range": "± 26489",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3837,
+            "range": "± 46",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 38139,
+            "range": "± 574",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 74165,
+            "range": "± 1111",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1153,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15908,
+            "range": "± 241",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 32181,
+            "range": "± 446",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 47615,
+            "range": "± 727",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 791624,
+            "range": "± 10017",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1589852,
+            "range": "± 16059",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13378377,
+            "range": "± 259873",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 83431836,
+            "range": "± 1260444",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 164825995,
+            "range": "± 2671273",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 560962368,
+            "range": "± 3075751",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 425047441,
+            "range": "± 1098658",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8266,
+            "range": "± 45",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2395,
+            "range": "± 33",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 253,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 599,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1843,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5700,
+            "range": "± 29",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14709,
+            "range": "± 91",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21602,
+            "range": "± 123",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17449,
+            "range": "± 212",
             "unit": "ns/iter"
           }
         ]
