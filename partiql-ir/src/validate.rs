@@ -42,9 +42,11 @@
 //! keys); so `MAP{NULL: 1}` has no map type, and a typer reports such a map as an error. Other
 //! types (e.g. a `RexCall`'s) are set by the typer and are only checked for their kind, below.
 //!
-//! A node whose operator fixes its type's kind has a type of that kind, and not `DYNAMIC`:
-//! `EXISTS`/`UNIQUE`, `IN` and quantified comparisons with a subquery are `BOOL`; struct, spread
-//! and pivot constructors are structs (or rows); array and bag constructors are an `ARRAY` and a
+//! A node whose operator fixes its type's kind has a type of that kind, and not `DYNAMIC` (but
+//! for a spread): `EXISTS`/`UNIQUE`, `IN` and quantified comparisons with a subquery are `BOOL`;
+//! struct, spread and pivot constructors are structs (or rows), and a spread may also be
+//! `DYNAMIC`, as the reference typing results type the spread of a `DYNAMIC` argument (e.g.
+//! `SELECT *` over a value that is not a row); array and bag constructors are an `ARRAY` and a
 //! `BAG`; `SELECT` and a non-scalar subquery are a `BAG` or `ARRAY`. A literal with a present
 //! value has a type that can hold it: `DYNAMIC` holds any value, an integer may be typed as any
 //! numeric type, a tuple as a struct or map, and a variant (an embedded document) as any type;
@@ -553,9 +555,15 @@ fn kind_mismatch(rex: &Rex) -> Option<ExpectedKind> {
         RexOp::SubqueryTest { .. } | RexOp::SubqueryIn { .. } | RexOp::SubqueryComp { .. } => {
             (is(|s| matches!(s, Static::Bool)), ExpectedKind::Bool)
         }
-        RexOp::Struct { .. } | RexOp::Spread { .. } | RexOp::Pivot { .. } => {
+        RexOp::Struct { .. } | RexOp::Pivot { .. } => {
             (is(|s| matches!(s, Static::Struct(_))), ExpectedKind::Struct)
         }
+        // A spread of a `DYNAMIC` argument may be typed `DYNAMIC`, as the reference typing
+        // results type it.
+        RexOp::Spread { .. } => (
+            is(|s| matches!(s, Static::Struct(_))) || matches!(ty, PartiqlShape::Dynamic),
+            ExpectedKind::Struct,
+        ),
         RexOp::Array { .. } => (is(|s| matches!(s, Static::Array(_))), ExpectedKind::Array),
         RexOp::Bag { .. } => (is(|s| matches!(s, Static::Bag(_))), ExpectedKind::Bag),
         RexOp::Select { .. } | RexOp::Subquery { scalar: false, .. } => (

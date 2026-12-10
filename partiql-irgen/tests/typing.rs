@@ -291,9 +291,9 @@ fn select_star_expands_rows_into_their_fields() {
     let (proj, _) = projection(&p);
     assert!(matches!(proj.op(), RexOp::Struct { .. }));
     // Over a value that is not a row, each source is `CASE WHEN x IS STRUCT THEN x ELSE
-    // {'_1': x} END`, and SELECT * the spread of those, typed DYNAMIC (the one plan shape
-    // `validate` rejects, as in the reference typing results).
-    let (p, problems) = plan_unchecked("SELECT * FROM anything");
+    // {'_1': x} END`, and SELECT * the spread of those, typed DYNAMIC, as in the reference
+    // typing results.
+    let (p, problems) = plan("SELECT * FROM anything");
     assert!(problems.is_empty(), "{problems:?}");
     let (proj, _) = projection(&p);
     assert_eq!(proj.ty(), &PartiqlShape::Dynamic);
@@ -301,6 +301,41 @@ fn select_star_expands_rows_into_their_fields() {
         panic!("{}", p.dump());
     };
     assert!(matches!(args[0].op(), RexOp::Case { .. }), "{}", p.dump());
+}
+
+#[test]
+fn a_star_over_a_value_that_is_not_a_row_is_a_valid_dynamic_spread() {
+    // DYNAMIC, an open struct, a scalar, a VARIANT, a path from an AT binding: each star item is
+    // tested by a CASE typed DYNAMIC, so the spread is DYNAMIC, as the reference typing results
+    // type it, and the plan validates.
+    for (sql, problems) in [
+        ("SELECT * FROM anything AS x", &[][..]),
+        ("SELECT x.* FROM anything AS x", &[]),
+        ("SELECT * FROM opens AS x", &[]),
+        ("SELECT x.* FROM opens AS x", &[]),
+        ("SELECT * FROM <<1>> AS x", &[]),
+        ("SELECT v.* FROM variants AS x, x.v AS v", &[]),
+        ("SELECT x.a, x.* FROM anything AS x", &[]),
+        (
+            "SELECT i.a.* FROM t AS x AT i",
+            &[
+                ProblemCode::PathSymbolNeverSucceeds,
+                ProblemCode::PathSymbolNeverSucceeds,
+                ProblemCode::PathSymbolNeverSucceeds,
+                ProblemCode::AlwaysMissing,
+            ],
+        ),
+    ] {
+        let p = planned(sql, problems);
+        assert_eq!(root(&p).ty(), &bag(PartiqlShape::Dynamic), "{sql}");
+        let (proj, _) = projection(&p);
+        assert!(
+            matches!(proj.op(), RexOp::Spread { .. }),
+            "{sql}: {}",
+            p.dump()
+        );
+        assert_eq!(proj.ty(), &PartiqlShape::Dynamic, "{sql}");
+    }
 }
 
 #[test]
@@ -3127,8 +3162,8 @@ fn with_recursive_and_column_lists_are_reported_as_not_supported_and_planned() {
 
 #[test]
 fn not_supported_with_forms_plan_as_the_plain_with() {
-    // Also where the plain WITH itself gives a plan outside `validate`'s invariants: `SELECT *`
-    // over a value that is not a row, the documented exception (see the crate documentation).
+    // Also where the plain WITH gives `SELECT *` over a value that is not a row (a spread typed
+    // DYNAMIC).
     for (sql, plain) in [
         (
             "WITH q (x) AS (VALUES (1)) SELECT * FROM q",
@@ -3147,8 +3182,8 @@ fn not_supported_with_forms_plan_as_the_plain_with() {
             "WITH q AS (SELECT a FROM t) 1 + 1",
         ),
     ] {
-        let (p, problems) = plan_unchecked(sql);
-        let (want, want_problems) = plan_unchecked(plain);
+        let (p, problems) = plan(sql);
+        let (want, want_problems) = plan(plain);
         assert_eq!(p, want, "{sql}: {}", p.dump());
         assert_eq!(
             problems,
@@ -3156,10 +3191,6 @@ fn not_supported_with_forms_plan_as_the_plain_with() {
             "{sql}"
         );
     }
-    // The plain form fails `validate` with no WITH at all.
-    let (p, problems) = plan_unchecked("SELECT * FROM <<1>> AS x");
-    assert!(problems.is_empty());
-    assert!(partiql_ir::validate(&p).is_err());
 }
 
 #[test]

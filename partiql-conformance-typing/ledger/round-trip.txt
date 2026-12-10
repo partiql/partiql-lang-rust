@@ -1,11 +1,4 @@
 # Golden plans partiql-ir cannot hold whole, with the reason (see tests/round_trip.rs).
-fixtures:basics/select-01: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:basics/select-04: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:basics/select-05: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:basics/select-06: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:basics/select-07: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:basics/select-08: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:basics/select-09: validate: type is not a struct or row at action.rex.input.projections[0].type
 fixtures:schema_inferencer/exclude-01: lossy: CONTAINS_EXCLUDED_FIELD type flag
 fixtures:schema_inferencer/exclude-02: lossy: CONTAINS_EXCLUDED_FIELD type flag
 fixtures:schema_inferencer/exclude-03: lossy: CONTAINS_EXCLUDED_FIELD type flag
@@ -43,22 +36,7 @@ fixtures:schema_inferencer/exclude-35: lossy: CONTAINS_EXCLUDED_FIELD type flag
 fixtures:schema_inferencer/exclude-36: lossy: CONTAINS_EXCLUDED_FIELD type flag
 fixtures:schema_inferencer/exclude-37: lossy: CONTAINS_EXCLUDED_FIELD type flag
 fixtures:schema_inferencer/exclude-38: lossy: CONTAINS_EXCLUDED_FIELD type flag
-fixtures:schema_inferencer/exclude-39: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:schema_inferencer/exclude-40: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:schema_inferencer/order_by-01: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:schema_inferencer/order_by-02: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:schema_inferencer/order_by-03: validate: type is not a struct or row at action.rex.input.projections[0].type
-fixtures:subquery/subquery-02: validate: type is not a struct or row at action.rex.input.input.right.rex.input.projections[0].type; type is not a struct or row at action.rex.input.projections[0].type
-fixtures:tpc_ds/query10: validate: type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[0].args[1].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[0].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[1].args[0].input.projections[0].type
-fixtures:tpc_ds/query35: validate: type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[0].args[1].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[0].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[1].args[0].input.projections[0].type
-fixtures:tpc_ds/query69: validate: type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[0].args[1].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[0].args[0].operand.args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.input.predicate.args[1].args[1].args[0].operand.args[0].input.projections[0].type
 fixtures:tpc_ds/query72: unrepresentable: interval literal
-fixtures:tpc_h/tpc-h-21: validate: type is not a struct or row at action.rex.input.input.input.input.predicate.args[0].args[0].args[0].args[1].args[0].input.projections[0].type; type is not a struct or row at action.rex.input.input.input.input.predicate.args[0].args[0].args[1].args[0].operand.args[0].input.projections[0].type
-fixtures:tpc_h/tpc-h-22: validate: type is not a struct or row at action.rex.input.input.input.input.rex.input.input.predicate.args[1].args[0].operand.args[0].input.projections[0].type
-typer:TestProvider/000: validate: type is not a struct or row at action.rex.input.elements[0].representation.input.projections[0].type; type is not a struct or row at action.rex.input.input.input.rex.input.projections[0].type; type is not a struct or row at action.rex.input.input.projections[0].type
-typer:TestProvider/001: validate: type is not a struct or row at action.rex.input.projections[0].type
-typer:TestProvider/002: validate: type is not a struct or row at action.rex.input.projections[0].type
-typer:TestProvider/008: validate: type is not a struct or row at action.rex.input.projections[0].type
 typer:excludeCases/000: lossy: CONTAINS_EXCLUDED_FIELD type flag
 typer:excludeCases/001: lossy: CONTAINS_EXCLUDED_FIELD type flag
 typer:excludeCases/002: lossy: CONTAINS_EXCLUDED_FIELD type flag
@@ -95,7 +73,3 @@ typer:excludeCases/032: lossy: CONTAINS_EXCLUDED_FIELD type flag
 typer:excludeCases/034: lossy: CONTAINS_EXCLUDED_FIELD type flag
 typer:excludeCases/035: lossy: CONTAINS_EXCLUDED_FIELD type flag
 typer:excludeCases/036: lossy: CONTAINS_EXCLUDED_FIELD type flag
-typer:tupleUnionCases/004: validate: type is not a struct or row at action.rex.input.projections[0].type
-typer:tupleUnionCases/005: validate: type is not a struct or row at action.rex.input.projections[0].type
-typer:tupleUnionCases/006: validate: type is not a struct or row at action.rex.input.projections[0].type
-typer:tupleUnionCases/007: validate: type is not a struct or row at action.rex.input.projections[0].type
