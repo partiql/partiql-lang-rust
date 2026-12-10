@@ -106,6 +106,8 @@ pub(crate) struct Typer<'s> {
     recurring_missing: usize,
     /// The WITH elements typed so far, visible to the rest of the statement (see [`with`]).
     withs: Vec<with::Element>,
+    /// Whether a reference to a WITH element is inlined ([`crate::PlannerOptions::inline_with`]).
+    inline_with: bool,
     /// The levels of the plan known to sit above the relation or expression being typed: each
     /// relation, and each expression that always holds what it is made of in a node of its own
     /// (see [`own_level`]). It is a lower bound, so a WITH element inlined where it is
@@ -139,11 +141,18 @@ impl<'s> Typer<'s> {
             opaque: 0,
             recurring_missing: 0,
             withs: Vec::new(),
+            inline_with: true,
             depth: 0,
             bound_references: false,
             in_element: false,
             inlined: false,
         }
+    }
+
+    /// This typer, inlining a reference to a WITH element or not (see [`with`]).
+    pub(crate) fn inlining_with(mut self, inline: bool) -> Self {
+        self.inline_with = inline;
+        self
     }
 
     /// The typer that replaces a WITH reference too deep where it is inlined (see
@@ -983,18 +992,28 @@ impl<'s> Typer<'s> {
         let head = parts.next()?;
         // A lookup scans the bindings in scope (an aggregation may bind many), each comparison
         // up to the name's length.
-        let lookup = scopes.binding_count().saturating_mul(
-            shapes::text_units(
-                id.parts()
-                    .map(|p| p.text().len())
-                    .fold(0, usize::saturating_add),
-            )
-            .saturating_add(1),
-        );
-        if !self.charge(lookup) {
+        let per_binding = shapes::text_units(
+            id.parts()
+                .map(|p| p.text().len())
+                .fold(0, usize::saturating_add),
+        )
+        .saturating_add(1);
+        if !self.charge(scopes.binding_count().saturating_mul(per_binding)) {
             return None;
         }
-        match scopes.find_root(head) {
+        let root = scopes.find_root(head);
+        // A lookup that reaches the WITH elements' scope (they are not inlined, see [`with`])
+        // scans them too, charged as a lookup among inlined elements is.
+        let reached_elements = match root {
+            Root::Found(depth, offset) => scopes.get(depth, offset).is_some_and(|b| b.with_element),
+            Root::Absent => true,
+            Root::Ambiguous => false,
+        };
+        let elements = scopes.with_element_count();
+        if reached_elements && elements > 0 && !self.charge(elements.saturating_mul(per_binding)) {
+            return None;
+        }
+        match root {
             Root::Found(depth, offset) => {
                 return Some(internal::to_path(Rex::Local { depth, offset }, parts))
             }
@@ -1645,6 +1664,7 @@ fn schema_of(ty: &RelType, missing: &[bool], qualifiers: &[Option<Rc<Vec<String>
                 ty: f.ty().clone(),
                 missing: missing.get(i).copied().unwrap_or(false),
                 qualifier: qualifiers.get(i).cloned().flatten(),
+                with_element: false,
             })
             .collect(),
     )

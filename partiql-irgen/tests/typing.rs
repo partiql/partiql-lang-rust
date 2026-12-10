@@ -4097,3 +4097,577 @@ fn retyping_with_elements_for_the_statement_is_bounded() {
         "{problems:?}"
     );
 }
+
+/// The plan of `sql` and its problems (codes and messages) with WITH references inlined or not
+/// (`inline_with`); every plan holds the typed plan's invariants.
+fn plan_with_problems(sql: &str, inline_with: bool) -> (Plan, Vec<(ProblemCode, String)>) {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    let mut options = partiql_irgen::PlannerOptions::default();
+    options.inline_with = inline_with;
+    let out = Planner::new(options)
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    if let Err(v) = partiql_ir::validate(&out.plan) {
+        panic!("{sql}: {v:?}\n{}", out.plan.dump());
+    }
+    let problems = problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.message().to_string()))
+        .collect();
+    (out.plan, problems)
+}
+
+/// The plan of `sql` and its problem codes with WITH references inlined or not.
+fn plan_in_mode(sql: &str, inline_with: bool) -> (Plan, Vec<ProblemCode>) {
+    let (plan, problems) = plan_with_problems(sql, inline_with);
+    (plan, problems.into_iter().map(|(c, _)| c).collect())
+}
+
+/// The problems of `sql` (codes and messages) with WITH references inlined or not.
+fn problems_in_mode(sql: &str, inline_with: bool) -> Vec<(ProblemCode, String)> {
+    plan_with_problems(sql, inline_with).1
+}
+
+/// The plan of `sql` with WITH references planned as variables, with the problems `expected`.
+fn planned_with_vars(sql: &str, expected: &[ProblemCode]) -> Plan {
+    let (plan, codes) = plan_in_mode(sql, false);
+    assert_eq!(codes, expected, "{sql}");
+    plan
+}
+
+/// The `RelWith`'s elements' names and types, and its input.
+fn with_parts(plan: &Plan) -> (Vec<(&str, &PartiqlShape)>, &Rel) {
+    let RelOp::With {
+        input, elements, ..
+    } = with_rel(plan).op()
+    else {
+        unreachable!()
+    };
+    let elements = elements
+        .iter()
+        .map(|e| (e.name(), e.representation().ty()))
+        .collect();
+    (elements, input)
+}
+
+/// The expressions of the FROM sources (`RelScan`) in `rel`, outermost and leftmost first.
+fn scans(rel: &Rel) -> Vec<&Rex> {
+    fn walk<'a>(rel: &'a Rel, out: &mut Vec<&'a Rex>) {
+        match rel.op() {
+            RelOp::Scan { rex, .. } => out.push(rex),
+            RelOp::Project { input, .. }
+            | RelOp::Filter { input, .. }
+            | RelOp::Sort { input, .. } => walk(input, out),
+            RelOp::Join { left, right, .. } => {
+                walk(left, out);
+                walk(right, out);
+            }
+            other => panic!("not walked: {other:?}"),
+        }
+    }
+    let mut out = Vec::new();
+    walk(rel, &mut out);
+    out
+}
+
+/// The `(scope, offset)` of a variable, else `None`.
+fn var_of(rex: &Rex) -> Option<(u32, u32)> {
+    match rex.op() {
+        RexOp::Var { scope, offset, .. } => Some((*scope, *offset)),
+        _ => None,
+    }
+}
+
+#[test]
+fn with_references_are_inlined_by_default() {
+    assert!(partiql_irgen::PlannerOptions::default().inline_with);
+    let p = planned("WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x", &[]);
+    let (_, input) = with_parts(&p);
+    assert!(
+        matches!(scans(input)[0].op(), RexOp::Select { .. }),
+        "{}",
+        p.dump()
+    );
+}
+
+#[test]
+fn a_with_reference_can_be_a_variable_of_the_rel_with_scope() {
+    let p = planned_with_vars("WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x", &[]);
+    let q = bag(row(&[("a", int())]));
+    assert_eq!(root(&p).ty(), &q);
+    let (elements, input) = with_parts(&p);
+    // The element is typed as its own query.
+    assert_eq!(elements, vec![("q", &q)]);
+    assert!(
+        matches!(p_element(&p, 0).op(), RexOp::Select { .. }),
+        "{}",
+        p.dump()
+    );
+    // The FROM source is field 0 of the RelWith's scope, out past the scan's own (empty) scope.
+    let scan = scans(input)[0];
+    assert_eq!(var_of(scan), Some((1, 0)), "{}", p.dump());
+    assert_eq!(scan.ty(), &q);
+    // The element keeps its own type when the statement's differs.
+    let p = planned_with_vars(
+        "WITH q AS (SELECT a FROM t) SELECT VALUE x.a FROM q AS x ORDER BY x.a",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &array(int()));
+    assert_eq!(with_parts(&p).0, vec![("q", &q)]);
+}
+
+/// The query of the `i`-th element of the root's `RelWith`.
+fn p_element(plan: &Plan, i: usize) -> &Rex {
+    let RelOp::With { elements, .. } = with_rel(plan).op() else {
+        unreachable!()
+    };
+    elements[i].representation()
+}
+
+#[test]
+fn a_with_element_can_reference_an_earlier_one_as_a_variable() {
+    let p = planned_with_vars(
+        "WITH q AS (SELECT a FROM t), p AS (SELECT x.a AS b FROM q AS x) SELECT y.b FROM p AS y",
+        &[],
+    );
+    let q = bag(row(&[("a", int())]));
+    let pt = bag(row(&[("b", int())]));
+    assert_eq!(root(&p).ty(), &pt);
+    let (elements, input) = with_parts(&p);
+    assert_eq!(elements, vec![("q", &q), ("p", &pt)]);
+    // `p`'s FROM source is field 0 (`q`) of the same scope.
+    let RexOp::Select { input: p_rel, .. } = p_element(&p, 1).op() else {
+        panic!("{}", p.dump());
+    };
+    let scan = scans(p_rel)[0];
+    assert_eq!(var_of(scan), Some((1, 0)), "{}", p.dump());
+    assert_eq!(scan.ty(), &q);
+    // The statement's FROM source is field 1 (`p`).
+    let scan = scans(input)[0];
+    assert_eq!(var_of(scan), Some((1, 1)), "{}", p.dump());
+    assert_eq!(scan.ty(), &pt);
+    // An element still sees neither itself nor a later one.
+    planned_with_vars(
+        "WITH q AS (SELECT x.a FROM q AS x) SELECT y.a FROM q AS y",
+        &[
+            ProblemCode::VarRefNotFound,
+            ProblemCode::PathSymbolNeverSucceeds,
+        ],
+    );
+    planned_with_vars(
+        "WITH p AS (SELECT x.a FROM q AS x), q AS (SELECT a FROM t) SELECT y.a FROM p AS y",
+        &[
+            ProblemCode::VarRefNotFound,
+            ProblemCode::PathSymbolNeverSucceeds,
+        ],
+    );
+}
+
+#[test]
+fn a_with_reference_in_a_nested_query_block_counts_the_scopes_out() {
+    let p = planned_with_vars(
+        "WITH q AS (SELECT a FROM t) SELECT VALUE (SELECT VALUE z.a FROM q AS z) FROM [1] AS y",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(bag(int())));
+    let (_, input) = with_parts(&p);
+    let RelOp::Project { projections, .. } = input.op() else {
+        panic!("{}", p.dump());
+    };
+    let RexOp::Select { input: inner, .. } = projections[0].op() else {
+        panic!("{}", p.dump());
+    };
+    // Out past the inner scan's scope and the outer block's `y`.
+    let scan = scans(inner)[0];
+    assert_eq!(var_of(scan), Some((2, 0)), "{}", p.dump());
+    assert_eq!(scan.ty(), &bag(row(&[("a", int())])));
+    // A reference in an expression is a variable too.
+    let p = planned_with_vars(
+        "WITH t AS (SELECT 1 AS z FROM [1]) SELECT VALUE t FROM [1] AS y",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(bag(row(&[("z", int())]))));
+    let (_, input) = with_parts(&p);
+    let RelOp::Project { projections, .. } = input.op() else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(var_of(&projections[0]), Some((1, 0)), "{}", p.dump());
+}
+
+#[test]
+fn with_names_resolve_the_same_when_references_are_variables() {
+    // In FROM, tables come first: `t` is the table.
+    let p = planned_with_vars(
+        "WITH t AS (SELECT 1 AS z FROM [1]) SELECT x.a FROM t AS x",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
+    let (_, input) = with_parts(&p);
+    assert!(
+        matches!(scans(input)[0].op(), RexOp::Table { .. }),
+        "{}",
+        p.dump()
+    );
+    // A local binding of the name comes first.
+    let p = planned_with_vars(
+        "WITH q AS (SELECT a FROM t) SELECT VALUE q FROM [1] AS q",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(int()));
+}
+
+#[test]
+fn a_join_of_two_with_references_is_a_join_of_two_variables() {
+    let p = planned_with_vars(
+        "WITH q AS (SELECT a FROM t), p AS (SELECT a AS b FROM t) \
+         SELECT x.a, y.b FROM q AS x, p AS y",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int()), ("b", int())])));
+    let (_, input) = with_parts(&p);
+    let RelOp::Project { input: join, .. } = input.op() else {
+        panic!("{}", p.dump());
+    };
+    // Neither side refers to the other, so it is no correlation.
+    assert!(matches!(join.op(), RelOp::Join { .. }), "{}", p.dump());
+    let s = scans(input);
+    assert_eq!(var_of(s[0]), Some((1, 0)), "{}", p.dump());
+    // The right side also sees the left side's scope.
+    assert_eq!(var_of(s[1]), Some((2, 1)), "{}", p.dump());
+}
+
+#[test]
+fn a_with_element_used_twice_is_typed_and_reports_once() {
+    let p = planned_with_vars(
+        "WITH q AS (SELECT a FROM t) SELECT x.a AS a1, y.a AS a2 FROM q AS x, q AS y",
+        &[],
+    );
+    let (elements, input) = with_parts(&p);
+    assert_eq!(elements.len(), 1);
+    let s = scans(input);
+    assert_eq!(var_of(s[0]), Some((1, 0)), "{}", p.dump());
+    assert_eq!(var_of(s[1]), Some((2, 0)), "{}", p.dump());
+    // A reference does not retype the element, so its problems are reported once.
+    planned_with_vars(
+        "WITH q AS (SELECT MISSING + 1 AS m FROM t) SELECT x.m FROM q AS x, q AS y",
+        &[ProblemCode::AlwaysMissing],
+    );
+    planned_with_vars(
+        "WITH q AS (SELECT nope FROM t) SELECT x.nope AS n FROM q AS x, q AS y",
+        &[ProblemCode::VarRefNotFound],
+    );
+}
+
+#[test]
+fn a_with_element_that_is_not_planned_is_a_dynamic_variable() {
+    for sql in [
+        "WITH q AS (<<1,2>>) SELECT a FROM t",
+        "WITH q AS (<<1,2>>) SELECT x FROM q AS x",
+        "WITH q AS (PIVOT x.a AT x.b FROM t AS x) SELECT y FROM q AS y",
+        "WITH q AS (SELECT x.a FROM t AS x GROUP BY x.a GROUP AS g) SELECT a FROM t",
+    ] {
+        let p = planned_with_vars(sql, &[ProblemCode::NotImplemented]);
+        let (elements, _) = with_parts(&p);
+        assert_eq!(elements, vec![("q", &PartiqlShape::Dynamic)], "{sql}");
+        assert!(
+            matches!(p_element(&p, 0).op(), RexOp::Error { .. }),
+            "{sql}: {}",
+            p.dump()
+        );
+    }
+    let p = planned_with_vars(
+        "WITH q AS (<<1,2>>) SELECT x FROM q AS x",
+        &[ProblemCode::NotImplemented],
+    );
+    let (_, input) = with_parts(&p);
+    let scan = scans(input)[0];
+    assert_eq!(var_of(scan), Some((1, 0)), "{}", p.dump());
+    assert_eq!(scan.ty(), &PartiqlShape::Dynamic);
+}
+
+#[test]
+fn with_names_resolve_and_report_alike_in_both_modes() {
+    for sql in [
+        // An element that is not planned is not the binding of an unknown field.
+        "WITH q AS (<<1,2>>) SELECT nope FROM t",
+        "WITH q AS (<<1,2>>) SELECT VALUE nope FROM [1] AS v",
+        "WITH q AS (PIVOT x.a AT x.b FROM t AS x) SELECT VALUE nope FROM [1] AS v",
+        // Nor are the elements listed among the names in scope.
+        "WITH q AS (SELECT a FROM t) SELECT VALUE x FROM nope AS x",
+        "WITH q AS (SELECT a FROM t) SELECT VALUE nope FROM q AS x",
+        "WITH q AS (SELECT nope FROM t) SELECT x.nope AS n FROM q AS x, q AS y",
+        "WITH p AS (SELECT x.a FROM q AS x), q AS (SELECT a FROM t) SELECT y.a FROM p AS y",
+        "WITH q AS (SELECT x.a FROM q AS x) SELECT y.a FROM q AS y",
+        "WITH t AS (SELECT 1 AS z FROM [1]) SELECT x.a FROM t AS x",
+        "WITH q AS (SELECT a FROM t) SELECT VALUE q FROM [1] AS q",
+        // A name under each clause, a set operation's side and a correlated right side.
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x WHERE nope > 1",
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x GROUP BY x.a, nope",
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x ORDER BY nope LIMIT 1 OFFSET 1",
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x UNION SELECT nope FROM q AS y",
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x, (SELECT VALUE nope FROM q AS z) AS y",
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM t AS y, q AS x WHERE x.a = y.a",
+    ] {
+        assert_eq!(
+            problems_in_mode(sql, false),
+            problems_in_mode(sql, true),
+            "{sql}"
+        );
+    }
+    // Field lookup still finds the fields of the query blocks' bindings.
+    let p = planned_with_vars(
+        "WITH q AS (<<1,2>>) SELECT nope FROM t",
+        &[ProblemCode::NotImplemented, ProblemCode::VarRefNotFound],
+    );
+    assert_eq!(
+        root(&p).ty(),
+        &bag(row(&[("nope", PartiqlShape::Undefined)]))
+    );
+}
+
+#[test]
+fn a_with_reference_as_a_variable_does_not_nest_the_element_it_refers_to() {
+    // Inlined, `a1` holds `a0` and is replaced past the limit where it sits (see
+    // `a_with_element_too_deep_where_it_sits_is_replaced_alone`); as a variable it holds a
+    // reference only, so it is kept at every depth.
+    let nest = |over: &str, k: usize| {
+        let mut q = format!("SELECT a FROM {over}");
+        for _ in 0..k {
+            q = format!("SELECT x.a FROM ({q}) AS x");
+        }
+        q
+    };
+    let mut inlined_replaced = 0;
+    for k in 0..=13 {
+        let sql = format!(
+            "WITH a0 AS ({}), a1 AS ({}) SELECT a FROM t",
+            nest("t", 12),
+            nest("a0", k)
+        );
+        let (_, inlined) = plan_in_mode(&sql, true);
+        if inlined == [ProblemCode::NestingTooDeep] {
+            inlined_replaced += 1;
+        }
+        let (p, codes) = plan_in_mode(&sql, false);
+        assert_eq!(codes, [], "k = {k}");
+        assert!(
+            !matches!(p_element(&p, 1).op(), RexOp::Error { .. }),
+            "k = {k}: {}",
+            p.dump()
+        );
+    }
+    assert!(inlined_replaced > 0);
+}
+
+#[test]
+fn many_with_elements_cost_the_same_lookups_in_both_modes() {
+    // A name found among a query block's bindings does not scan the elements, in either mode;
+    // charged per element per lookup, these would pass the plan size limit as variables only.
+    let elements: Vec<String> = (0..3000)
+        .map(|i| format!("e{i} AS (SELECT VALUE v FROM [1] AS v)"))
+        .collect();
+    let sql = format!("WITH {} SELECT VALUE w FROM [1] AS w", elements.join(", "));
+    assert_eq!(problems_in_mode(&sql, false), []);
+    assert_eq!(problems_in_mode(&sql, true), []);
+}
+
+#[test]
+fn a_with_element_costs_the_same_in_both_modes() {
+    // The binding of an element takes its type: it is not charged again. This element sits
+    // under the plan size limit when inlined, and charging its type once more would pass it.
+    let fields: Vec<String> = (0..230_000).map(|i| format!("'f{i}': {i}")).collect();
+    let sql = format!(
+        "WITH e AS (SELECT VALUE {{{}}} FROM [1] AS v) SELECT VALUE 1 FROM [1] AS w",
+        fields.join(", ")
+    );
+    assert_eq!(problems_in_mode(&sql, true), []);
+    assert_eq!(problems_in_mode(&sql, false), []);
+}
+
+#[test]
+fn a_with_chain_past_the_plan_size_limit_inlined_plans_as_variables() {
+    // Each element references the one before twice, so inlined copies double in size.
+    let mut elements = vec!["e0 AS (SELECT a FROM t)".to_string()];
+    for i in 1..40 {
+        elements.push(format!(
+            "e{i} AS (SELECT x.a FROM e{} AS x, e{} AS y)",
+            i - 1,
+            i - 1
+        ));
+    }
+    let sql = format!("WITH {} SELECT z.a FROM e39 AS z", elements.join(", "));
+    let (_, inlined) = plan_in_mode(&sql, true);
+    assert!(inlined.contains(&ProblemCode::LimitExceeded), "{inlined:?}");
+    let (p, codes) = plan_in_mode(&sql, false);
+    assert_eq!(codes, [], "{sql}");
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
+}
+
+/// The `(scope, offset)` of every FROM source (`RelScan`) under `rel` that is a variable, in plan
+/// order (nested queries and set operation sides included).
+fn scan_vars(rel: &Rel) -> Vec<(u32, u32)> {
+    struct Scans(Vec<(u32, u32)>);
+    impl partiql_ir::Visitor for Scans {
+        fn visit_rel(&mut self, rel: &Rel) {
+            if let RelOp::Scan { rex, .. } = rel.op() {
+                if let Some(v) = var_of(rex) {
+                    self.0.push(v);
+                }
+            }
+            partiql_ir::visit::walk_rel(self, rel);
+        }
+    }
+    let mut scans = Scans(Vec::new());
+    partiql_ir::Visitor::visit_rel(&mut scans, rel);
+    scans.0
+}
+
+#[test]
+fn with_variables_count_the_scopes_out_under_every_clause() {
+    for (sql, want) in [
+        // Each side of a set operation sees the RelWith past its scan's scope.
+        (
+            "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x UNION SELECT y.a FROM q AS y",
+            vec![(1, 0), (1, 0)],
+        ),
+        // In a correlated FROM subquery: past its scan's scope, the subquery source's scan scope
+        // and the left side `y`.
+        (
+            "WITH q AS (SELECT a FROM t) \
+             SELECT y.a FROM t AS y, (SELECT VALUE z.a FROM q AS z WHERE z.a = y.a) AS w",
+            vec![(3, 0)],
+        ),
+        // In HAVING: past the subquery's scan scope and the aggregation's.
+        (
+            "WITH q AS (SELECT a FROM t) \
+             SELECT x.a FROM q AS x GROUP BY x.a HAVING EXISTS (SELECT VALUE z FROM q AS z)",
+            vec![(1, 0), (2, 0)],
+        ),
+        // In ORDER BY: past the subquery's scan scope and the sorted input's.
+        (
+            "WITH q AS (SELECT a FROM t) \
+             SELECT VALUE x.a FROM q AS x ORDER BY (SELECT VALUE z.a FROM q AS z)",
+            vec![(1, 0), (2, 0)],
+        ),
+    ] {
+        let p = planned_with_vars(sql, &[]);
+        let (_, input) = with_parts(&p);
+        assert_eq!(scan_vars(input), want, "{sql}\n{}", p.dump());
+    }
+}
+
+#[test]
+fn with_variables_under_exclude_and_past_the_nesting_limit() {
+    // EXCLUDE retypes its variable, not the element, which keeps its own query's type.
+    let p = planned_with_vars(
+        "WITH q AS (SELECT a, b FROM t) SELECT x.* EXCLUDE x.a FROM q AS x",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("b", string())])));
+    let (elements, input) = with_parts(&p);
+    assert_eq!(
+        elements,
+        vec![("q", &bag(row(&[("a", int()), ("b", string())])))]
+    );
+    assert_eq!(scan_vars(input), vec![(1, 0)], "{}", p.dump());
+    // An element whose query text nests past the limit is caught by the converter, before it is
+    // typed (the statement reports NESTING_TOO_DEEP), so it is never an error node here and the
+    // plan is kept.
+    let mut q = "SELECT a FROM t".to_string();
+    let mut deep = 0;
+    for k in 0..=16 {
+        if k > 0 {
+            q = format!("SELECT x.a FROM ({q}) AS x");
+        }
+        let sql = format!("WITH a0 AS ({q}) SELECT VALUE y FROM a0 AS y");
+        let (p, codes) = plan_in_mode(&sql, false);
+        assert!(
+            !matches!(p_element(&p, 0).op(), RexOp::Error { .. }),
+            "k = {k}"
+        );
+        let (_, input) = with_parts(&p);
+        assert_eq!(scan_vars(input), vec![(1, 0)], "k = {k}");
+        if codes == [ProblemCode::NestingTooDeep] {
+            deep += 1;
+        } else {
+            assert_eq!(codes, [], "k = {k}");
+        }
+    }
+    assert!(deep > 0);
+}
+
+#[test]
+fn a_lookup_charges_the_with_elements_only_where_it_reaches_them() {
+    let elements: Vec<String> = (0..3000)
+        .map(|i| format!("e{i} AS (SELECT VALUE v FROM [1] AS v)"))
+        .collect();
+    let with = elements.join(", ");
+    // A name bound twice in the query block is not looked up among the elements: here `x.a` is
+    // a field of `y`, found by field lookup, and the elements are charged for none of the 1,000.
+    let items = vec!["x.a"; 1000].join(", ");
+    let sql = format!(
+        "WITH {with} SELECT VALUE [{items}] FROM [{{'x': {{'a': 1}}}}] AS y, [1] AS x, [2] AS x"
+    );
+    assert_eq!(problems_in_mode(&sql, false), []);
+    assert_eq!(problems_in_mode(&sql, true), []);
+    // A name no scope binds is looked up among the elements before the tables, and each such
+    // lookup is charged for them in both modes alike: 1,000 of them pass the plan size limit.
+    let items = vec!["t"; 1000].join(", ");
+    let sql = format!("WITH {with} SELECT VALUE [{items}] FROM [1] AS w");
+    let inlined = problems_in_mode(&sql, true);
+    assert!(
+        inlined
+            .iter()
+            .any(|(c, _)| *c == ProblemCode::LimitExceeded),
+        "{inlined:?}"
+    );
+    assert_eq!(problems_in_mode(&sql, false), inlined);
+}
+
+#[test]
+fn a_with_variable_chain_nested_too_deeply_in_its_types_replaces_the_element_alone() {
+    // As variables, each element carries the one before's type, one level deeper each time,
+    // while its query text stays flat: past the limit where it sits, only that element is an
+    // error node (typed dynamic, so the later ones see it as such), and the plan is kept.
+    let mut elements = vec!["a0 AS (SELECT VALUE v FROM [1] AS v)".to_string()];
+    for i in 1..80 {
+        elements.push(format!("a{i} AS (SELECT VALUE a{} FROM [1] AS v)", i - 1));
+    }
+    let sql = format!(
+        "WITH {} SELECT VALUE z FROM [a79] AS z",
+        elements.join(", ")
+    );
+    let (p, problems) = plan_with_problems(&sql, false);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].0, ProblemCode::NestingTooDeep);
+    assert!(
+        !matches!(root(&p).op(), RexOp::Error { .. }),
+        "{}",
+        p.dump()
+    );
+    let RelOp::With { elements, .. } = with_rel(&p).op() else {
+        unreachable!()
+    };
+    let errors: Vec<usize> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e.representation().op(), RexOp::Error { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        problems[0].1.contains(&format!("\"a{}\"", errors[0])),
+        "{problems:?}"
+    );
+    // The error element is typed DYNAMIC, and the next one, which refers to it, sees that.
+    let (types, _) = with_parts(&p);
+    assert_eq!(types[errors[0]].1, &PartiqlShape::Dynamic, "{}", p.dump());
+    assert_eq!(
+        types[errors[0] + 1].1,
+        &bag(PartiqlShape::Dynamic),
+        "{}",
+        p.dump()
+    );
+}

@@ -11,12 +11,30 @@
 //!   an element's type there is not the type of its value: the elements are for information
 //!   only, as every reference is inlined, and no lowering reads them. An element that is not
 //!   planned stays an error node typed `DYNAMIC`.
+//!
+//! With [`crate::PlannerOptions::inline_with`] `false`, the elements are typed and resolved the
+//! same way, but nothing is inlined: the `RelWith` opens a scope whose bindings are its elements
+//! (each typed as its query), which its input and each later element see, outside the scopes
+//! they open; a reference to an element is a variable of that scope, typed as the element's
+//! query, and does not report the element's `ALWAYS_MISSING` problems again. An element is
+//! found by its name only, after the bindings of every other scope, with a name lookup charged
+//! as among inlined elements, never as the binding that has a field of an unqualified name nor
+//! by a qualified name. Each element in the `RelWith` keeps its own query's type, as a lowering
+//! reads it. With no copies, planning charges no more of [`crate::MAX_PLAN_SIZE`] than when
+//! inlined and the plan nests no deeper, so past [`crate::MAX_PLAN_SIZE`] or
+//! [`crate::MAX_NESTING`] a statement may plan as variables where it does not when inlined.
+//! But each element carries the earlier element's type one level deeper, so a chain of
+//! elements can nest past `ELEMENT_NESTING` through its types alone, with its query text
+//! flat: that element becomes an error node typed `DYNAMIC`, with `NESTING_TOO_DEEP`, and later
+//! references to it see `DYNAMIC`.
 
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};
 use partiql_types::PartiqlShape;
 
-use super::scope::{Scopes, Strategy};
+use std::rc::Rc;
+
+use super::scope::{Binding, Scopes, Strategy};
 use super::{plan_size, rex_deeper_than, shapes, Typed, TypedRel, Typer};
 use crate::internal::{Rel, Rex};
 use crate::problems::ProblemCode;
@@ -43,29 +61,19 @@ impl Typer<'_> {
         elements: &[(String, Rex)],
         outer: &Scopes,
     ) -> TypedRel {
+        if !self.inline_with {
+            return self.with_scope(input, elements, outer);
+        }
         let visible = self.withs.len();
         for (name, rex) in elements {
             let before = self.recurring_missing;
-            let in_element = std::mem::replace(&mut self.in_element, true);
-            let mut typed = self.rex(rex, outer, Strategy::Local);
-            self.in_element = in_element;
-            let mut recurring = self.recurring_missing.saturating_sub(before);
-            // An element inlines the earlier ones, so a chain of them could nest without bound;
-            // past the limit where it sits in the plan (under the statement's `SELECT` and its
-            // `RelWith`), the element is an error node, and the rest of the plan is kept.
-            if rex_deeper_than(&typed.rex, ELEMENT_NESTING) {
-                typed = self.error(
-                    ProblemCode::NestingTooDeep,
-                    format!(
-                        "the WITH element {} is nested too deeply (limit: {} plan levels)",
-                        crate::convert::quoted(name),
-                        crate::MAX_NESTING
-                    ),
-                    PartiqlShape::Dynamic,
-                );
-                // An error node has no calls to report again.
-                recurring = 0;
-            }
+            let (typed, too_deep) = self.with_element(name, rex, outer);
+            // An element too deep is an error node, which has no calls to report again.
+            let recurring = if too_deep {
+                0
+            } else {
+                self.recurring_missing.saturating_sub(before)
+            };
             let size = plan_size(&typed.rex);
             self.withs.push(Element {
                 name: name.clone(),
@@ -85,6 +93,62 @@ impl Typer<'_> {
             missing: input.missing,
             qualifiers: input.qualifiers,
         }
+    }
+
+    /// `WITH elements input` with references as variables ([`crate::PlannerOptions::inline_with`]
+    /// `false`): the elements are the bindings of a scope over `outer`, each typed seeing the
+    /// earlier ones, then `input` seeing all of them.
+    fn with_scope(&mut self, input: &Rel, elements: &[(String, Rex)], outer: &Scopes) -> TypedRel {
+        let mut schema: Rc<Vec<Binding>> = Rc::new(Vec::with_capacity(elements.len()));
+        let mut typed_elements = Vec::with_capacity(elements.len());
+        for (name, rex) in elements {
+            let (typed, _) = self.with_element(name, rex, &outer.push(Rc::clone(&schema)));
+            // The binding takes the element's type, not a copy (as an inlined element is kept
+            // uncharged), and the scope above was dropped, so this does not copy the bindings.
+            Rc::make_mut(&mut schema).push(Binding {
+                name: name.clone(),
+                ty: typed.ty,
+                missing: typed.missing,
+                qualifier: None,
+                with_element: true,
+            });
+            typed_elements.push(WithElement::new(name.clone(), typed.rex));
+        }
+        let input = self.rel(input, &outer.push(schema));
+        TypedRel {
+            rel: IrRel::with(input.rel.ty().clone(), input.rel, typed_elements),
+            missing: input.missing,
+            qualifiers: input.qualifiers,
+        }
+    }
+
+    /// The element `name AS (rex)`, typed in `scopes`, and whether it nests too deeply (it is
+    /// then an error node).
+    fn with_element(&mut self, name: &str, rex: &Rex, scopes: &Scopes) -> (Typed, bool) {
+        // The references in the element's own query are left to this check
+        // ([`Typer::with_reference`]).
+        let in_element = std::mem::replace(&mut self.in_element, true);
+        let typed = self.rex(rex, scopes, Strategy::Local);
+        self.in_element = in_element;
+        // An inlined element holds the earlier ones, so a chain of them could nest without
+        // bound; past the limit where it sits in the plan (under the statement's `SELECT` and its
+        // `RelWith`), the element is an error node, and the rest of the plan is kept. As
+        // variables, an element holds no other element's plan but does carry its type, so a
+        // chain of elements can still nest past the limit in its types: the check catches that
+        // too. (`with_scope` ignores the flag only because it reports no problems again.)
+        if rex_deeper_than(&typed.rex, ELEMENT_NESTING) {
+            let error = self.error(
+                ProblemCode::NestingTooDeep,
+                format!(
+                    "the WITH element {} is nested too deeply (limit: {} plan levels)",
+                    crate::convert::quoted(name),
+                    crate::MAX_NESTING
+                ),
+                PartiqlShape::Dynamic,
+            );
+            return (error, true);
+        }
+        (typed, false)
     }
 
     /// Whether `rex`, seen by its parents as `ty`, is a WITH reference replaced for its depth
@@ -212,11 +276,18 @@ impl Typer<'_> {
     }
 
     /// The relation of a `SELECT VALUE` of type `ty`, with its exclusion variables typed `ty`
-    /// (see [`Typer::retype_exclusions`]) and, over a `RelWith`, each element's query typed `ty`
-    /// too, as the reference records both.
+    /// (see [`Typer::retype_exclusions`]) and, over a `RelWith` whose references are inlined,
+    /// each element's query typed `ty` too, as the reference records both.
     pub(super) fn retype_for_select(&mut self, rel: IrRel, ty: &PartiqlShape) -> IrRel {
         let (rel_ty, op) = rel.into_parts();
         match op {
+            IrRelOp::With {
+                input, elements, ..
+            } if !self.inline_with => {
+                // An element keeps its own query's type, as a lowering reads it.
+                let input = self.retype_exclusions(*input, ty);
+                IrRel::with(rel_ty, input, elements)
+            }
             IrRelOp::With {
                 input, elements, ..
             } => {
