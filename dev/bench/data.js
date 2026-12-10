@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796937979280,
+  "lastUpdate": 1796938768466,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -60043,6 +60043,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16053,
             "range": "± 142",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1981242db0b1fb9755714adf428922e87258f985",
+          "message": "fix(irgen): stop at failed plan-size charges; replace only a too-deep WITH reference (#810)\n\n* fix(irgen): stop at a failed charge, and bound an inlined WITH copy at its reference\n\nThree plan-size charges ignored their result, so typing went on past\nLIMIT_EXCEEDED. Each now stops the work it guards, as the other charges do:\n\n- the relation's schema copy (`Typer::rel`): the relation is an error\n  (a scan of an error node);\n- an aggregation argument's implicit cast: the aggregation is an error;\n- a call argument's implicit cast: the call is an error node.\n\nA reference to a WITH element inlines a copy of its typed query, which adds\nthe depth of the place it is referenced. Only the check of the whole plan\nbounded that, so a copy too deep at its reference lost the whole statement.\nThe typer now counts the plan levels known to sit above what it types (each\nrelation, and each expression that always holds its parts in a node of its\nown), and a copy deeper than the levels left at its reference is replaced\nalone by an error node, with NESTING_TOO_DEEP. The count is a lower bound, so\nno copy that fits is replaced; the whole-plan check still bounds the rest.\n\nPartially addresses #801: These are noted as TODO(#801) at with_reference and own_level, and in the MAX_NESTING doc.\n\n* fix(irgen): drop needless borrows in the new charge tests\n\n* fix(irgen): count a kept CASE's levels at a WITH reference; say when the plan is lost\n\n- A CASE is a level above its THEN and ELSE values, and above its\n  conditions after the first branch that can be taken, once it is known to\n  be kept (a branch that can be taken comes first and its condition is no\n  TRUE literal). A simple CASE's WHEN values also sit under its `=` call.\n  So a too-deep WITH copy there is replaced alone too.\n- The whole-plan depth check no longer stays silent after a WITH element or\n  reference was replaced alone: it reports that the typed plan was replaced,\n  unless the nesting was already reported while converting.\n- The WITH depth test pins the first depth replaced, so an off-by-one in the\n  depth left at a reference fails it.\n\n* fix(irgen): bound WITH references only when the plan is too deep without it\n\nThe check at a WITH reference runs before the typer knows whether the plan\nkeeps the copy: a CASE branch that cannot be taken, the branches after a\nWHEN TRUE, the argument of a call that does not resolve and the root of a\npath that never succeeds drop theirs. So it reported NESTING_TOO_DEEP, and\nchanged types, for copies the plan never holds.\n\nThe statement is now typed as before; only when that plan is too deep is it\ntyped again with the references bounded. A plan that fits is unchanged, and\ntyping takes at most twice the work, each pass within the plan size limit.\n\nAlso: the simple CASE's `=` is no longer counted as a level (it casts its\narguments first, a level that is not counted), and past MAX_PROBLEMS the\nwhole-plan problem is not reported.\n\n* fix(irgen): a replaced WITH reference keeps the copy's type; count CASE conditions\n\n- A reference replaced for its depth is an error node its parents see with\n  the copy's type and MISSING flag, so the bounded typing keeps and drops\n  the same parts as the first: a CASE branch that cannot be taken, a call\n  that does not resolve and a path that never succeeds stay as they were.\n- Every CASE condition counts the CASE as a level: one that holds a kept\n  copy is taken and no TRUE literal, so the CASE is a node above it.\n- The whole-plan problem is reported up to MAX_PROBLEMS problems included;\n  only past the limit, after its own problem, is nothing more reported.\n- Tests: a first-typing problem is reported once; the problem limit at its\n  boundary; the replaced reference's type.\n\n* perf(irgen): type again for WITH depth only when a reference was inlined\n\nA too-deep plan whose typing inlined no WITH element cannot change by bounding references, so it is not typed a second time. Also corrects a test comment: the uncounted level there is the cast IS NULL adds to its argument.\n\n* fix(irgen): a set operation keeps a WITH reference replaced for its depth\n\nA replaced reference is an error node of the copy's type for its parents. Retyping a set operation's column treated it as a value to rebuild and lost the whole set operation; it is now kept as it is. The plan's depth is also walked once when no second typing is needed.\n\n* fix(irgen): keep only a replaced WITH reference's error node in a set operation\n\nRetyping a set operation's column kept every error node in the second typing, so a union the first typing dropped could be kept. An error node is now kept only when the type it was typed with is already the column's, as the first typing keeps the copy then.\n\n* fix(irgen): bound only a statement's WITH references, as the first typing decides elements\n\nIn the second typing, a reference inside a later WITH element was bounded too, so an element the first typing replaced where it sits could be kept, changing every reference to it. References inside an element are now left to the element's own check. A set operation also keeps an unresolved name's error node (typed MISSING) as the first typing does: cast.\n\n* fix(irgen): a collapsed CASE keeps a replaced WITH reference's type; exact problem limit\n\nA CASE that is its first TRUE branch or its default was typed from that value's node, which is DYNAMIC for a WITH reference replaced for its depth, so an enclosing CASE could keep a branch the first typing dropped. It now keeps the reference's type and MISSING flag. The whole-plan depth problem is reported only below the problem limit; at the limit the limit's own problem is reported once instead, unless a limit problem already was.\n\n* refactor(irgen): one check for a replaced WITH reference; document the depth limits\n\nThe CASE collapse and the set operation retype now share one check for a WITH reference replaced for its depth, and an error node of another type than DYNAMIC or MISSING is now a debug assertion, so a new one cannot be taken for such a reference. The docs of MAX_NESTING, with_reference and own_level state the new behaviour, the plan's inconsistent types under a replaced reference, and the cases #801 still covers. Charges whose result is not needed say why, and two test checks no longer read Debug output.\n\n* docs(irgen): note that a dropped replaced WITH reference still reports; test messages\n\nThe with_reference TODO and the MAX_NESTING doc now also say that a too-deep WITH reference in a part the plan drops still reports NESTING_TOO_DEEP. Two test checks print what they saw.",
+          "timestamp": "2026-12-10T13:25:06-08:00",
+          "tree_id": "9a067868271d53f807eb6d11323fe9021b33503c",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/1981242db0b1fb9755714adf428922e87258f985"
+        },
+        "date": 1796938767157,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 499649,
+            "range": "± 3714",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 774915,
+            "range": "± 1419",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 745983,
+            "range": "± 1017",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 770857,
+            "range": "± 1972",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 733327,
+            "range": "± 7264",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 758799,
+            "range": "± 6622",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 753841,
+            "range": "± 936",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 780484,
+            "range": "± 1121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 750402,
+            "range": "± 1818",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 773627,
+            "range": "± 2545",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 979816,
+            "range": "± 1032",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1265469,
+            "range": "± 1960",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1750303,
+            "range": "± 3859",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1113986,
+            "range": "± 6747",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1372074,
+            "range": "± 8398",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1837918,
+            "range": "± 22698",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3418,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 33362,
+            "range": "± 95",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 66757,
+            "range": "± 193",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1039,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 13972,
+            "range": "± 70",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 28412,
+            "range": "± 116",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 44567,
+            "range": "± 59",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 711854,
+            "range": "± 1318",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1440386,
+            "range": "± 4818",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12311447,
+            "range": "± 91220",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 75718645,
+            "range": "± 585106",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 147075659,
+            "range": "± 701258",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 539771273,
+            "range": "± 3964299",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 370173862,
+            "range": "± 412586",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7197,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2131,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 251,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 19,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 512,
+            "range": "± 37",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1618,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4846,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12723,
+            "range": "± 37",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18334,
+            "range": "± 94",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15106,
+            "range": "± 38",
             "unit": "ns/iter"
           }
         ]
