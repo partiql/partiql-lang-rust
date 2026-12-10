@@ -4,7 +4,6 @@ tpc_ds/query05: typed literals are not planned yet
 tpc_ds/query12: the reference does not parse the text
 tpc_ds/query14: the reference does not parse the text
 tpc_ds/query16: the reference does not parse the text
-tpc_ds/query18: the parser reads CAST(..) in an aggregation's argument as the variable cast (#792)
 tpc_ds/query20: the reference does not parse the text
 tpc_ds/query21: typed literals are not planned yet
 tpc_ds/query23: the reference does not parse the text

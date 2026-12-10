@@ -53,29 +53,40 @@ impl<'input, 'tracker> TokenParser<'input, 'tracker> {
         self.buffered.pop_front()
     }
 
-    /// Rebuffer a previously [`flush_1`]ed [`Token`].
-    #[inline]
-    pub fn unflush_1(&mut self, tok: Option<BufferedToken<'input>>) {
-        if let Some(t) = tok {
-            self.buffered.push_front(t);
-            self.consumed_c += 1;
-        }
-    }
-
     /// Unbuffer and return the all consumed [`Token`]s. Never buffers new tokens.
     #[inline]
     pub fn flush(&mut self) -> Vec<BufferedToken<'input>> {
-        let len = std::mem::replace(&mut self.consumed_c, 0);
-        self.buffered.drain(0..len).collect()
+        self.flush_from(0)
     }
 
-    /// Rebuffer previously [`flush`]ed [`Token`]s.
+    /// The number of consumed [`Token`]s still buffered; a mark for [`flush_from`](Self::flush_from).
     #[inline]
-    pub fn unflush(&mut self, toks: Vec<BufferedToken<'input>>) {
-        self.consumed_c += toks.len();
-        for tok in toks.into_iter().rev() {
-            self.buffered.push_front(tok);
-        }
+    pub fn consumed(&self) -> usize {
+        self.consumed_c
+    }
+
+    /// Unbuffer and return the consumed [`Token`]s after the first `mark`, which stay
+    /// buffered. Never buffers new tokens.
+    #[inline]
+    pub fn flush_from(&mut self, mark: usize) -> Vec<BufferedToken<'input>> {
+        let mark = mark.min(self.consumed_c);
+        let len = std::mem::replace(&mut self.consumed_c, mark);
+        self.buffered.drain(mark..len).collect()
+    }
+
+    /// Unbuffer and return the most-recently consumed [`Token`]. Never buffers new tokens.
+    #[inline]
+    pub fn flush_last(&mut self) -> Option<BufferedToken<'input>> {
+        let last = self.consumed_c.checked_sub(1)?;
+        self.consumed_c = last;
+        self.buffered.remove(last)
+    }
+
+    /// Rebuffer a [`flush_last`](Self::flush_last)ed [`Token`] as the most-recently consumed one.
+    #[inline]
+    pub fn unflush_last(&mut self, tok: BufferedToken<'input>) {
+        self.buffered.insert(self.consumed_c, tok);
+        self.consumed_c += 1;
     }
 
     /// Matches `target` against the least-recently buffered [`Token`], buffering one first if necessary.

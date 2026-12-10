@@ -3,8 +3,6 @@ use regex::{Regex, RegexSet, RegexSetBuilder};
 
 use std::collections::VecDeque;
 
-use std::ops::Range;
-
 use crate::error::LexError;
 
 use crate::lexer::{InternalLexResult, LexResult, PartiqlLexer, Spanned, Token};
@@ -352,9 +350,15 @@ where
         if let Some(id) = fn_candidate {
             if let Some(((_, Token::OpenParen, _), _)) = self.parser.peek_n(next_idx) {
                 if let Some(fn_expr) = self.fn_exprs.find(id) {
+                    let mark = self.parser.consumed();
                     let replacement = match self.rewrite_fn_expr(fn_expr) {
                         Ok(rewrites) => rewrites,
-                        Err(_err) => self.parser.flush().into_iter().map(|(t, _)| t).collect(),
+                        Err(_err) => self
+                            .parser
+                            .flush_from(mark)
+                            .into_iter()
+                            .map(|(t, _)| t)
+                            .collect(),
                     };
                     return (tok, Some(replacement));
                 }
@@ -365,10 +369,18 @@ where
     }
 
     /// Parse and rewrite the [`Token`]s representing the specified function expression.
+    ///
+    /// If no pattern matches, the tokens consumed so far are kept as written, except that the
+    /// function expressions nested in them that were rewritten stay rewritten; the tokens
+    /// after them are preprocessed as any others.
+    ///
+    /// Only the [`Token`]s consumed from here on are flushed: those consumed before, by an
+    /// enclosing function expression, stay buffered.
     fn rewrite_fn_expr(
         &mut self,
         fn_expr: &'input FnExpr<'input>,
     ) -> Result<SpannedTokenVec<'input>, Spanned<LexError<'input>, ByteOffset>> {
+        let mark = self.parser.consumed();
         // Consume the opening '('
         self.parser.expect(&Token::OpenParen)?;
 
@@ -382,17 +394,14 @@ where
         // the `<`s of `MAP<k, v>` types still open; they nest like parentheses
         let mut map_angles = 0;
         let mut after_map = false;
-        let mut span: Option<Range<ByteOffset>> = None;
+        // the substitutions if no pattern matches: only the rewritten nested function expressions
+        let mut kept: Substitutions<'input> = vec![];
         while nesting > 0 && !patterns.is_empty() {
             let is_nested = nesting > 1;
             let next_tok = self.parser.peek_n(0);
             match &next_tok {
                 None => break,
-                Some(buffered @ ((s, tok, e), _)) => {
-                    span = match span {
-                        None => Some(*s..*e),
-                        Some(range) => Some(range.start..*e),
-                    };
+                Some(buffered @ ((_, tok, _), _)) => {
                     let closing_angles = match tok {
                         Token::GreaterThan => 1,
                         Token::CloseDblAngle => 2,
@@ -413,6 +422,7 @@ where
                             nesting -= closing_angles;
                         }
                         patterns.iter_mut().for_each(|(_, subs)| subs.push(None));
+                        kept.push(None);
                         self.parser.consume();
                         continue;
                     }
@@ -422,6 +432,7 @@ where
                         | Token::OpenDblAngle
                         | Token::OpenCurly => {
                             patterns.iter_mut().for_each(|(_, subs)| subs.push(None));
+                            kept.push(None);
                             nesting += 1;
                             self.parser.consume();
                         }
@@ -430,28 +441,30 @@ where
                         | Token::CloseDblAngle
                         | Token::CloseCurly => {
                             patterns.iter_mut().for_each(|(_, subs)| subs.push(None));
+                            kept.push(None);
                             nesting -= 1;
                             self.parser.consume();
                         }
                         Token::CommentBlock(_) | Token::CommentLine(_) => {
                             patterns.iter_mut().for_each(|(_, subs)| subs.push(None));
+                            kept.push(None);
                             self.parser.consume();
                         }
                         Token::UnquotedIdent(id) | Token::QuotedIdent(id)
                             if self.fn_exprs.contains(id) =>
                         {
                             let buffered: BufferedToken<'input> = (*buffered).clone();
-                            // backup the state of the buffered tokens
-                            let backup = self.parser.flush();
 
-                            // try to parse the identifier as the beginning of a nested fn_expr
+                            // try to parse the identifier as the beginning of a nested fn_expr,
+                            // which flushes only its own tokens
                             self.parser.consume();
-                            let name = self.parser.flush_1();
+                            let name = self.parser.flush_last();
                             let (first, rest) = self.parse_fn_expr(buffered.clone(), 0);
 
-                            // re-buffer the identifier and backed-up buffered tokens
-                            self.parser.unflush_1(name);
-                            self.parser.unflush(backup);
+                            // re-buffer the identifier
+                            if let Some(name) = name {
+                                self.parser.unflush_last(name);
+                            }
 
                             // see whether parsing as a nested fn_expr succeeded
                             match rest {
@@ -463,14 +476,16 @@ where
                                         &buffered,
                                         is_nested,
                                         patterns,
-                                        Some(replacement),
+                                        Some(replacement.clone()),
                                     );
+                                    kept.push(Some(replacement));
                                 }
                                 None => {
                                     // could not parse the identifier as a fn_expr; put back the identifier
                                     self.parser.unconsume();
                                     patterns =
                                         self.process_patterns(&buffered, is_nested, patterns, None);
+                                    kept.push(None);
                                     self.parser.consume();
                                 }
                             }
@@ -478,6 +493,7 @@ where
                         _ => {
                             let buffered = (*buffered).clone();
                             patterns = self.process_patterns(&buffered, is_nested, patterns, None);
+                            kept.push(None);
                             self.parser.consume();
                         }
                     }
@@ -492,13 +508,31 @@ where
                 .find_map(|(args, subs)| if args.len() == 1 { Some(subs) } else { None });
 
         // Rewrite the consumed tokens as per the substitution list
-        match pattern {
-            None => {
-                let range = span.unwrap_or_else(|| 0.into()..0.into());
-                Err((range.start, LexError::Unknown, range.end))
+        let toks = self.parser.flush_from(mark);
+        Ok(match pattern {
+            None => Self::keep_tokens(toks, kept),
+            Some(subs) => Self::rewrite_tokens(toks, subs),
+        })
+    }
+
+    /// The buffered [`Token`]s of a function expression no pattern matched: as written, from its
+    /// `(` on, except for the tokens with a substitution in `kept` (one entry per token after the
+    /// `(`), the rewritten nested function expressions.
+    #[inline]
+    fn keep_tokens(
+        toks: Vec<BufferedToken<'input>>,
+        kept: Substitutions<'input>,
+    ) -> SpannedTokenVec<'input> {
+        let mut toks = toks.into_iter().map(|(t, _)| t);
+        let mut rewrite: SpannedTokenVec<'input> = toks.next().into_iter().collect();
+        let mut kept = kept.into_iter();
+        for t in toks {
+            match kept.next().flatten() {
+                None => rewrite.push(t),
+                Some(subs) => rewrite.extend(subs),
             }
-            Some(subs) => Ok(Self::rewrite_tokens(self.parser.flush(), subs)),
         }
+        rewrite
     }
 
     /// Match the next [`Token`] against a list of patterns and return a new list of patterns.

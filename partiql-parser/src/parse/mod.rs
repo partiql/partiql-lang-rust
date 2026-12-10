@@ -216,9 +216,13 @@ mod tests {
     /// The Debug text of the statement parsed from `q`, without its node ids, so that two
     /// parses can be compared.
     fn shape(q: &str) -> String {
-        let debug = format!("{:?}", parse!(q));
+        without_ids(&format!("{:?}", parse!(q)))
+    }
+
+    /// `debug`, the Debug text of a tree, without its node ids.
+    fn without_ids(debug: &str) -> String {
         let mut out = String::with_capacity(debug.len());
-        let mut rest = debug.as_str();
+        let mut rest = debug;
         while let Some(i) = rest.find("NodeId(") {
             out.push_str(&rest[..i + "NodeId(".len()]);
             rest = rest[i + "NodeId(".len()..].trim_start_matches(|c: char| c.is_ascii_digit());
@@ -2880,6 +2884,219 @@ mod tests {
             parse!(
                 r"cast(trim(LEADING 'Foo' from substring('BarFooBar' from 4 for 6)) AS VARCHAR(20))"
             );
+        }
+
+        /// The value of the first argument of the call `q`, a scalar or an aggregation call,
+        /// as its Debug text without node ids, or the parse errors if `q` does not parse.
+        fn first_arg_shape(q: &str) -> String {
+            arg_shape(q, None)
+        }
+
+        /// The value of the argument of the call `q` named `name` (any case), or of its first
+        /// argument without `name`, as [`first_arg_shape`] gives it.
+        fn arg_shape(q: &str, name: Option<&str>) -> String {
+            let stmt = match parse_partiql(q) {
+                Ok(data) => data.statements.into_iter().next().unwrap().node,
+                Err(e) => return format!("{:?}", e.errors),
+            };
+            let ast::Statement::Query(ast::TopLevelQuery { query, .. }) = stmt else {
+                return format!("not a query: {stmt:?}");
+            };
+            let args = match query.node.set.node {
+                ast::QuerySet::Expr(e) => match *e {
+                    ast::Expr::Call(c) => c.node.args,
+                    ast::Expr::CallAgg(c) => c.node.args,
+                    other => return format!("not a call: {other:?}"),
+                },
+                other => return format!("not a bare expression: {other:?}"),
+            };
+            let arg = match name {
+                None => args.into_iter().next().map(|a| a.node),
+                Some(name) => args.into_iter().map(|a| a.node).find(|a| {
+                    matches!(a, ast::CallArg::Named(ast::CallArgNamed { name: n, .. })
+                        if n.value.eq_ignore_ascii_case(name))
+                }),
+            };
+            match arg {
+                Some(ast::CallArg::Positional(e)) => without_ids(&format!("{e:?}")),
+                Some(ast::CallArg::Named(ast::CallArgNamed { value, .. })) => {
+                    without_ids(&format!("{value:?}"))
+                }
+                other => format!("the argument is not a value: {other:?}"),
+            }
+        }
+
+        // A special form (or an aggregation call) as the first argument of a call parses as it
+        // does on its own, also where the call is itself a special form that the argument does
+        // not complete, such as an aggregation call without `ALL` or `DISTINCT`.
+        #[test]
+        fn special_form_as_first_argument() {
+            let forms = [
+                "CAST(x AS INT)",
+                "CAST(x AS NUMERIC(12, 2))",
+                "CAST(x AS VARCHAR(3))",
+                "TRIM(x)",
+                "TRIM(LEADING 'a' FROM x)",
+                "TRIM(FROM x)",
+                "SUBSTRING(x FROM 2 FOR 3)",
+                "SUBSTRING(x, 2, 3)",
+                "EXTRACT(YEAR FROM x)",
+                "POSITION('a' IN x)",
+                "OVERLAY('hello' PLACING 'XX' FROM 2)",
+                "CASE WHEN x THEN 1 ELSE 0 END",
+                "COUNT(a)",
+                "COUNT(*)",
+                "COUNT(DISTINCT a)",
+                "SUM(ALL CAST(a AS INT))",
+                "COUNT(DISTINCT SUM(ALL CAST(a AS INT)))",
+                "UPPER(CAST(x AS STRING))",
+            ];
+            let calls = [
+                "SUM({})",
+                "COUNT({})",
+                "AVG({})",
+                "MAX(ALL {})",
+                "MIN(DISTINCT {})",
+                "ABS({})",
+                "TRIM({})",
+                "SUBSTRING({}, 1, 2)",
+                "POSITION({} IN 'a')",
+            ];
+            let mut wrong = vec![];
+            for form in forms {
+                let expected = without_ids(&format!("{:?}", parse_expr(form)));
+                for call in calls {
+                    let q = call.replace("{}", form);
+                    if first_arg_shape(&q) != expected {
+                        wrong.push(q);
+                    }
+                }
+            }
+            // not read yet, for other reasons: after ALL or DISTINCT, or before POSITION's IN, an
+            // argument that is itself a special form its arguments do not complete, or that has
+            // a keyword in it
+            let not_yet = [
+                "MAX(ALL SUBSTRING(x, 2, 3))",
+                "MIN(DISTINCT SUBSTRING(x, 2, 3))",
+                "POSITION(SUBSTRING(x, 2, 3) IN 'a')",
+                "MAX(ALL CASE WHEN x THEN 1 ELSE 0 END)",
+                "MIN(DISTINCT CASE WHEN x THEN 1 ELSE 0 END)",
+                "POSITION(CASE WHEN x THEN 1 ELSE 0 END IN 'a')",
+                "POSITION(COUNT(a) IN 'a')",
+                "POSITION(COUNT(*) IN 'a')",
+            ];
+            assert_eq!(wrong, not_yet, "argument not parsed as on its own");
+        }
+
+        // Inputs that parsed before, to the trees of their text, still do, among them a special
+        // form whose last operand has a call followed by a keyword, a sole subquery argument,
+        // and a nested special form with a keyword in an operand. Each argument is compared with
+        // its value parsed on its own.
+        #[test]
+        fn special_forms_that_parsed_before() {
+            // (call, argument, the argument's value as it parses on its own); the argument is
+            // named, or without a name the first one
+            let cases = [
+                (
+                    "TRIM(BOTH ' ' FROM MAX(n) || CASE WHEN b THEN 'x' END)",
+                    Some("from"),
+                    "MAX(n) || CASE WHEN b THEN 'x' END",
+                ),
+                (
+                    "TRIM(LEADING 'a' FROM SUM(x) AND y)",
+                    Some("from"),
+                    "SUM(x) AND y",
+                ),
+                (
+                    "TRIM(FROM MAX(x) || CASE WHEN y THEN 'a' END)",
+                    Some("from"),
+                    "MAX(x) || CASE WHEN y THEN 'a' END",
+                ),
+                (
+                    "SUBSTRING(s FROM 1 FOR COUNT(x) + CASE WHEN b THEN 1 END)",
+                    Some("for"),
+                    "COUNT(x) + CASE WHEN b THEN 1 END",
+                ),
+                (
+                    "POSITION('a' IN MAX(d) || CASE WHEN b THEN 'x' END)",
+                    Some("in"),
+                    "MAX(d) || CASE WHEN b THEN 'x' END",
+                ),
+                (
+                    "SUM(DISTINCT COUNT(x) + CASE WHEN b THEN 1 END)",
+                    Some("distinct"),
+                    "COUNT(x) + CASE WHEN b THEN 1 END",
+                ),
+                (
+                    "TRIM(SUBSTRING(a AND b FROM 2))",
+                    None,
+                    r#"SUBSTRING(a AND b, "FROM": 2)"#,
+                ),
+                (
+                    "SUBSTRING(SUBSTRING(a LIKE b FROM 1 FOR 2), 1, 2)",
+                    None,
+                    r#"SUBSTRING(a LIKE b, "FROM": 1, "FOR": 2)"#,
+                ),
+                (
+                    "TRIM(TRIM(a OR b FROM y))",
+                    None,
+                    r#"TRIM(a OR b, "FROM": y)"#,
+                ),
+            ];
+            let mut wrong = vec![];
+            for (q, name, value) in cases {
+                let expected = without_ids(&format!("{:?}", parse_expr(value)));
+                if arg_shape(q, name) != expected {
+                    wrong.push(q);
+                }
+            }
+            assert!(wrong.is_empty(), "parsed differently: {wrong:#?}");
+            for q in [
+                "TRIM(SELECT x FROM t WHERE y)",
+                "SELECT UPPER(TRIM(SELECT n FROM t WHERE id = 1)) FROM u",
+                "TRIM(SELECT x FROM t AS u)",
+                "SUBSTRING(SELECT x FROM t WHERE y)",
+            ] {
+                parse!(q);
+            }
+        }
+
+        // An aggregation call as an aggregation call's argument is accepted by the parser,
+        // as any expression is; the parser does not judge whether it is valid there.
+        #[test]
+        fn nested_aggregation_call() {
+            for (q, inner) in [
+                ("SELECT SUM(COUNT(a)) AS s FROM t GROUP BY b", "COUNT(a)"),
+                (
+                    "SELECT SUM(COUNT(DISTINCT a)) AS s FROM t",
+                    "COUNT(DISTINCT a)",
+                ),
+                ("SELECT AVG(MAX(DISTINCT a)) FROM t", "MAX(DISTINCT a)"),
+            ] {
+                // the outer call's one argument is the inner call, as it parses on its own
+                let inner = without_ids(&format!("{:?}", parse_expr(inner)));
+                let q = shape(q);
+                assert!(q.contains(&format!("node: Positional({inner})")), "{q}");
+            }
+        }
+
+        // Many special forms nested in one argument of a special form are preprocessed in
+        // linear time, here a list of 20,000 of them (a list, as a chain of 20,000 operators
+        // nests that deep).
+        #[test]
+        fn many_special_forms_in_one_argument() {
+            let casts = format!("[{}]", vec!["CAST(a AS INT)"; 20_000].join(", "));
+            for q in [
+                format!("CAST({casts} AS INT)"),
+                format!("SUM(CAST({casts} AS INT))"),
+                format!("TRIM(FROM {casts})"),
+            ] {
+                let start = std::time::Instant::now();
+                assert!(parse_partiql(&q).is_ok());
+                // about a second in a debug build; quadratic preprocessing took some 20
+                let elapsed = start.elapsed();
+                assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+            }
         }
     }
 
