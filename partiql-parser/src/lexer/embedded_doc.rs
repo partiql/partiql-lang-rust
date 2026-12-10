@@ -25,7 +25,10 @@ type EmbeddedDocStringResult<'input> = SpannedResult<&'input str, ByteOffset, Le
 #[derive(Logos, Debug, Clone, PartialEq)]
 enum EmbeddedDocToken {
     // Things that aren't newlines or backticks: a run of characters other than those and
-    // `/*'"` (`[^/*'"`\r\n\u0085\u2028\u2029]+`, scanned by `bump_text_run`).
+    // `/*'"` (`[^/*'"`\r\n\u0085\u2028\u2029]+`, scanned by `bump_text_run`). `/`, `*`, `'`
+    // and `"` mean nothing inside a doc and are not tokens here: each one is an error token that
+    // `next_internal` passes over. They end a run only so that the tokens, and so the spans,
+    // stay the same as with the skip regex this replaces.
     #[regex(r#"[^/*'"`\r\n\u0085\u2028\u2029]"#, |lex| bump_text_run(lex, b"/*'\"`"))]
     Text,
 
@@ -77,7 +80,9 @@ impl<'input, 'tracker> EmbeddedDocLexer<'input, 'tracker> {
 
     /// Parses a single embedded Doc value, quoted between backticks (`), and returns it
     fn next_internal(&mut self) -> Option<EmbeddedDocStringResult<'input>> {
-        // Text before the opening backticks is skipped.
+        // Text before the opening backticks is skipped. `PartiqlLexer` always passes input that
+        // starts at the opening backtick, so this loop runs only when `EmbeddedDocLexer` is
+        // called directly on other input.
         let next_token = loop {
             match self.lexer.next() {
                 Some(Ok(EmbeddedDocToken::Text)) => {}

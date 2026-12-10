@@ -180,6 +180,10 @@ fn quoted_rest<'input>(lex: &mut logos::Lexer<'input, Token<'input>>) -> Option<
 /// A loop, not a regex, for the reason given at [`quoted_rest`]: `[0-9]+` can be followed by
 /// a `.` or an exponent, so logos compiles it into functions that call each other once per
 /// digit (a number of some 10,000 digits overflowed a 2 MiB thread stack in a debug build).
+///
+/// It returns the text, not the [`Token`]: logos lets a callback return the token itself only
+/// for a variant without a field (as [`backticks`] does), and `Int`, `Real` and `ExpReal` each
+/// carry their text.
 fn number_rest<'input>(lex: &mut logos::Lexer<'input, Token<'input>>) -> &'input str {
     let rest = lex.remainder().as_bytes();
     let digits = |from: usize| {
@@ -388,9 +392,10 @@ pub enum Token<'input> {
     // Number literals: `Int` is `[0-9]+`, `Real` is `[0-9]+\.[0-9]*` or `\.[0-9]+`, and
     // `ExpReal` is either form of `Real`, or an `Int`, followed by `[eE][-+]?[0-9]+`. The lexer
     // matches only a number's first digit (or `.` and first digit), `number_rest` scans the
-    // rest, and `PartiqlLexer` then names the token by its text (`number_token`). So the raw
-    // logos lexer (`Token::lexer`) yields `Int` or `Real` for every number, an exponent form
-    // included; use `PartiqlLexer`, not `Token::lexer`, to lex numbers.
+    // rest, and `PartiqlLexer` then names the token by its text (`number_token`); a callback
+    // cannot pick the variant itself, because these variants carry a field. So the raw logos
+    // lexer (`Token::lexer`) yields `Int` or `Real` for every number, an exponent form included;
+    // use `PartiqlLexer`, not `Token::lexer`, to lex numbers.
     #[regex("[0-9]", number_rest)]
     Int(&'input str),
 
