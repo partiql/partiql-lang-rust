@@ -457,7 +457,7 @@ fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
         "SELECT x FROM t AS x BY i",
         "SELECT v FROM UNPIVOT {'a': 1} AS v",
         "PIVOT x.a AT x.b FROM t AS x ORDER BY x.a",
-        "SELECT LAG(x.a) OVER (ORDER BY x.a) AS l FROM t AS x",
+        "SELECT LAG(x.a) OVER w AS l FROM t AS x",
         "DATE '2020-01-01'",
     ] {
         let (_, problems) = plan(sql);
@@ -3445,5 +3445,219 @@ fn retyping_with_elements_for_the_statement_is_bounded() {
     assert!(
         problems.contains(&ProblemCode::LimitExceeded),
         "{problems:?}"
+    );
+}
+
+/// The window of `sql`'s projection, which must be one.
+fn window_of(plan: &Plan) -> &Rel {
+    let (_, input) = projection(plan);
+    assert!(
+        matches!(input.op(), RelOp::Window { .. }),
+        "{}",
+        plan.dump()
+    );
+    input
+}
+
+#[test]
+fn window_functions_are_typed_as_the_reference_types_them() {
+    use ProblemCode::{Experimental, FeatureNotSupported, FunctionNotFound};
+    // Each call reports EXPERIMENTAL twice, as the reference parser and typer do; RANK,
+    // DENSE_RANK and ROW_NUMBER are BIGINT.
+    for f in ["RANK", "DENSE_RANK", "ROW_NUMBER"] {
+        let sql = format!("SELECT {f}() OVER (ORDER BY x.a) AS r FROM t AS x");
+        let p = planned(&sql, &[Experimental, Experimental]);
+        assert_eq!(
+            root(&p).ty(),
+            &bag(row(&[("r", PartiqlShape::of(Static::Int64))]))
+        );
+    }
+    // PERCENT_RANK and CUME_DIST have no signature: FUNCTION_NOT_FOUND, typed DYNAMIC.
+    for f in ["PERCENT_RANK", "CUME_DIST"] {
+        let sql = format!("SELECT {f}() OVER () AS r FROM t AS x");
+        let p = planned(&sql, &[Experimental, Experimental, FunctionNotFound]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("r", PartiqlShape::Dynamic)])));
+    }
+    // LAG without an offset or a default: a BIGINT 1 and a NULL typed DYNAMIC, so the call is
+    // typed by its value.
+    let p = planned(
+        "SELECT LAG(x.a) OVER (PARTITION BY x.b ORDER BY x.a DESC) AS l FROM t AS x",
+        &[Experimental, Experimental],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("l", int())])));
+    let RelOp::Window {
+        functions,
+        collations,
+        partitions,
+        ..
+    } = window_of(&p).op()
+    else {
+        unreachable!()
+    };
+    let sig = functions[0].signature();
+    assert_eq!(sig.name(), "lag");
+    assert_eq!(
+        sig.params(),
+        [
+            int(),
+            PartiqlShape::of(Static::Int64),
+            PartiqlShape::Dynamic
+        ]
+    );
+    assert!(!sig.is_ignore_nulls());
+    let args = functions[0].args();
+    assert!(matches!(args[1].op(), RexOp::Lit { .. }), "{}", p.dump());
+    assert_eq!(args[1].ty(), &PartiqlShape::of(Static::Int64));
+    assert_eq!(args[2].ty(), &PartiqlShape::Dynamic);
+    assert_eq!(collations[0].order(), partiql_ir::Order::Desc);
+    assert_eq!(collations[0].nulls(), partiql_ir::Nulls::First);
+    assert_eq!(partitions[0].ty(), &string());
+    // A value and a default of different types: DYNAMIC. IGNORE NULLS is not supported, and
+    // the call is still typed.
+    let p = planned(
+        "SELECT LEAD(x.a, 2, 'none') IGNORE NULLS OVER (ORDER BY x.a) AS l FROM t AS x",
+        &[Experimental, Experimental, FeatureNotSupported],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("l", PartiqlShape::Dynamic)])));
+    let RelOp::Window { functions, .. } = window_of(&p).op() else {
+        unreachable!()
+    };
+    assert!(functions[0].signature().is_ignore_nulls());
+    // A call inside an expression of the projection, and SELECT VALUE.
+    let p = planned(
+        "SELECT VALUE RANK() OVER (ORDER BY x.a) + 1 FROM t AS x",
+        &[Experimental, Experimental],
+    );
+    window_of(&p);
+}
+
+#[test]
+fn each_window_function_call_is_a_window_over_the_next_ones() {
+    use ProblemCode::Experimental;
+    let p = planned(
+        "SELECT RANK() OVER (ORDER BY x.a) AS r, ROW_NUMBER() OVER (ORDER BY x.b) AS n \
+         FROM t AS x ORDER BY x.a LIMIT 1",
+        &[Experimental; 4],
+    );
+    let i64 = PartiqlShape::of(Static::Int64);
+    assert_eq!(
+        root(&p).ty(),
+        &array(row(&[("r", i64.clone()), ("n", i64)]))
+    );
+    let (_, limit) = projection(&p);
+    let RelOp::Limit { input: sort, .. } = limit.op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Sort { input: outer, .. } = sort.op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Window {
+        input: inner,
+        functions,
+        ..
+    } = outer.op()
+    else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(functions[0].signature().name(), "rank");
+    let names: Vec<&str> = outer.ty().fields().iter().map(|f| f.name()).collect();
+    assert_eq!(names, ["x", "$window_func_1", "$window_func_0"]);
+    let RelOp::Window { functions, .. } = inner.op() else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(functions[0].signature().name(), "row_number");
+}
+
+#[test]
+fn window_functions_elsewhere_are_not_implemented_yet() {
+    for sql in [
+        "SELECT x.a FROM t AS x WHERE RANK() OVER (ORDER BY x.a) = 1",
+        "SELECT x.a FROM t AS x ORDER BY RANK() OVER (ORDER BY x.a)",
+        "SELECT x.a, RANK() OVER (ORDER BY x.a) AS r FROM t AS x GROUP BY x.a",
+        "SELECT COUNT(*) AS c, RANK() OVER (ORDER BY x.a) AS r FROM t AS x",
+        "SELECT LAG(RANK() OVER (ORDER BY x.a)) OVER (ORDER BY x.a) AS l FROM t AS x",
+        "SELECT RANK() OVER w AS r FROM t AS x",
+        "SELECT RANK() OVER (w ORDER BY x.a) AS r FROM t AS x",
+        "SELECT RANK() OVER (PARTITION BY x.a + 1) AS r FROM t AS x",
+        "SELECT RANK() OVER (PARTITION BY @x) AS r FROM t AS x",
+        "PIVOT RANK() OVER (ORDER BY x.a) AT x.b FROM t AS x",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(
+            problems.contains(&ProblemCode::NotImplemented),
+            "{sql}: {problems:?}"
+        );
+        // The reference parser reports every call, planned or not.
+        assert!(
+            problems.contains(&ProblemCode::Experimental),
+            "{sql}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn window_function_calls_are_located_as_the_reference_parser_locates_them() {
+    use partiql_common::syntax::location::{BytePosition, Location};
+    let sql = "SELECT y, LAG(x.a) OVER (ORDER BY x.a) AS l FROM t AS x";
+    let parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let located: Vec<_> = problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.location().cloned()))
+        .collect();
+    let start = sql.find("LAG").unwrap();
+    let end = sql.find(" AS l").unwrap();
+    let call = Location {
+        start: BytePosition::from(start),
+        end: BytePosition::from(end),
+    };
+    assert_eq!(
+        located,
+        [
+            (ProblemCode::Experimental, Some(call)),
+            (ProblemCode::Experimental, None),
+            (ProblemCode::VarRefNotFound, None),
+        ]
+    );
+    // Without the parser's locations, no problem has one.
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan_statement(&session(), &parsed.statements[0].node, &mut problems)
+        .unwrap();
+    assert_eq!(problems.problems.len(), 3);
+    assert!(problems.problems.iter().all(|p| p.location().is_none()));
+}
+
+#[test]
+fn many_window_function_calls_stop_at_the_nesting_limit() {
+    // Each call is a window over the next one's: past the nesting limit the rest are not
+    // planned, and planning neither recurses without bound nor overflows its stack.
+    let items: Vec<String> = (0..100)
+        .map(|i| format!("RANK() OVER () AS r{i}"))
+        .collect();
+    let sql = format!("SELECT {} FROM t", items.join(", "));
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::NestingTooDeep),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_window_function_call_is_reported_once_however_often_it_is_converted() {
+    // ORDER BY the alias of a window function call copies the call (not planned there yet);
+    // the call in the text is reported once, as the reference parser does.
+    let (_, problems) = plan("SELECT RANK() OVER (ORDER BY x.a) AS r FROM t AS x ORDER BY r");
+    assert_eq!(
+        problems,
+        [
+            ProblemCode::Experimental,
+            ProblemCode::NotImplemented,
+            ProblemCode::Experimental
+        ]
     );
 }

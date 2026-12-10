@@ -47,7 +47,7 @@ use std::rc::Rc;
 use partiql_catalog::typed::{resolve_table, Identifier, ResolveError, Session};
 use partiql_ir::{
     Collation, JoinType, Measure, QualifiedName, Rel as IrRel, RelField, RelType, Rex as IrRex,
-    RexOp, StructEntry,
+    RexOp, StructEntry, WindowFunction, WindowSignature,
 };
 use partiql_types::{PartiqlShape, ShapeKind, Static, StructField};
 use partiql_value::Value;
@@ -328,6 +328,9 @@ impl<'s> Typer<'s> {
                     missing: input.missing,
                     qualifiers: input.qualifiers,
                 }
+            }
+            RelOp::Window(input, call, partitions, keys) => {
+                self.window(rel, input, call, partitions, keys, outer)
             }
             RelOp::Limit(input, limit) => {
                 let input = self.rel(input, outer);
@@ -775,6 +778,95 @@ impl<'s> Typer<'s> {
             rel: IrRel::aggregate(ty, input.rel, measures, groups),
             missing: vec![false; rel.bindings.len()],
             qualifiers: vec![qualifier; rel.bindings.len()],
+        }
+    }
+
+    /// A window function call over `input`, as the reference typing results (release 1.6.1)
+    /// type it: each window reports [`ProblemCode::Experimental`], and `IGNORE NULLS`
+    /// [`ProblemCode::FeatureNotSupported`] (the call is still typed). `RANK`, `DENSE_RANK` and
+    /// `ROW_NUMBER` are `BIGINT`; `LEAD` and `LAG` take the types of their arguments and return
+    /// the common type of the value and the default (as `COALESCE` of the two is typed);
+    /// `PERCENT_RANK` and `CUME_DIST` have no signature there: they report
+    /// [`ProblemCode::FunctionNotFound`] and are `DYNAMIC`. The window binds the input's bindings,
+    /// then the call's value; it is unordered.
+    fn window(
+        &mut self,
+        rel: &Rel,
+        input: &Rel,
+        call: &internal::WindowCall,
+        partitions: &[Rex],
+        keys: &[internal::SortKey],
+        outer: &Scopes,
+    ) -> TypedRel {
+        self.report(ProblemCode::Experimental, "experimental: window");
+        let input = self.rel(input, outer);
+        let scopes = outer.push(input.schema());
+        let args: Vec<Typed> = call
+            .args
+            .iter()
+            .map(|a| self.rex(a, &scopes, Strategy::Local))
+            .collect();
+        if call.ignore_nulls {
+            self.report(
+                ProblemCode::FeatureNotSupported,
+                "not supported: IGNORE NULLS",
+            );
+        }
+        let (params, returns) = match (call.name, args.as_slice()) {
+            ("rank" | "dense_rank" | "row_number", []) => (vec![], PartiqlShape::of(Static::Int64)),
+            ("lead" | "lag", [value, _, default]) => {
+                let mut acc = calls::Accumulator::default();
+                acc.add(value);
+                acc.add(default);
+                let (returns, _) = acc.result();
+                (args.iter().map(|a| a.ty.clone()).collect(), returns)
+            }
+            (name, _) => {
+                self.report(
+                    ProblemCode::FunctionNotFound,
+                    format!("no window function {name} with {} arguments", args.len()),
+                );
+                (vec![], PartiqlShape::Dynamic)
+            }
+        };
+        let signature_size = params
+            .iter()
+            .chain([&returns])
+            .map(shapes::size)
+            .fold(1, usize::saturating_add);
+        self.charge(signature_size);
+        let partitions = partitions
+            .iter()
+            .map(|p| self.rex(p, &scopes, Strategy::Local).rex)
+            .collect();
+        let collations = keys
+            .iter()
+            .map(|k| {
+                let t = self.rex(&k.rex, &scopes, Strategy::Local);
+                Collation::new(t.rex, k.order, k.nulls)
+            })
+            .collect();
+        let (mut fields, _) = input.rel.ty().clone().into_parts();
+        let name = rel.bindings.last().cloned().unwrap_or_default();
+        fields.push(RelField::new(name, returns.clone()));
+        let signature = WindowSignature::new(call.name, params, returns, call.ignore_nulls);
+        let function = WindowFunction::new(signature, args.into_iter().map(|a| a.rex).collect());
+        let mut missing = input.missing;
+        missing.push(false);
+        let mut qualifiers = input.qualifiers;
+        qualifiers.push(None);
+        TypedRel {
+            rel: IrRel::window(
+                RelType::new(fields, false),
+                None,
+                input.rel,
+                vec![],
+                vec![function],
+                collations,
+                partitions,
+            ),
+            missing,
+            qualifiers,
         }
     }
 

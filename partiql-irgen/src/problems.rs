@@ -9,6 +9,8 @@
 
 use std::fmt::{Display, Formatter};
 
+use partiql_common::syntax::location::{BytePosition, Location};
+
 /// What kind of problem was found. Each code has a fixed [`Severity`].
 ///
 /// EXPERIMENTAL: more codes come with more of the typed planner.
@@ -86,15 +88,17 @@ pub enum ProblemCode {
     /// statement is still an error node where a `WITH` without them would be one (duplicate
     /// element names, a body that is not a `SELECT`, a size limit).
     ///
-    /// The reference also reports this code for other constructs, such as `IGNORE NULLS` in a
-    /// window function call and a window that references another window; those report
-    /// [`ProblemCode::NotImplemented`] here.
+    /// Also reported, as the reference typing results do (`TestProvider/066`), for `IGNORE NULLS`
+    /// in a `LEAD` or `LAG` window function call, which is then typed as usual. The reference
+    /// also reports this code for a window that references another window; this planner
+    /// reports [`ProblemCode::NotImplemented`] for a named window.
     FeatureNotSupported,
-    /// The query uses a construct that the reference typer marks as experimental: a warning.
-    /// Nothing reports it yet: the reference reports it for window functions and `MAP`
-    /// constructors, which report [`ProblemCode::NotImplemented`] here. (The reference parser
-    /// also reports it for them, with a source location; this planner reports no parser
-    /// problems.)
+    /// The query uses a construct that the reference marks as experimental: a warning.
+    /// Reported for window functions as the reference typing results record it (`TestProvider/066`,
+    /// `tpc_ds/query44`): once per window function call, at its [`Problem::location`], as the
+    /// reference parser reports it, and once per window the call is planned as, without a
+    /// location, as the reference typer reports it. The reference also reports it for `MAP`
+    /// constructors, which report [`ProblemCode::NotImplemented`] here.
     Experimental,
     /// The query nests deeper than the planner handles ([`crate::MAX_NESTING`]).
     NestingTooDeep,
@@ -187,20 +191,37 @@ impl Severity {
 
 /// One problem found while planning.
 ///
-/// Problems carry no source location yet.
+/// A problem may have a source location: the byte range of the query text it is about, as the
+/// parser's [`partiql_parser::Parsed::locations`] holds it (convert it to a line and column with
+/// [`partiql_parser::Parsed::offsets`]). Only the problems that the reference parser reports with
+/// a location have one, and only when the statement is planned with its locations
+/// ([`crate::Planner::plan`]); the others have none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     code: ProblemCode,
     message: String,
+    location: Option<Location<BytePosition>>,
 }
 
 impl Problem {
-    /// A problem of `code`, described by `message`.
+    /// A problem of `code`, described by `message`, without a location.
     pub fn new(code: ProblemCode, message: impl Into<String>) -> Self {
         Problem {
             code,
             message: message.into(),
+            location: None,
         }
+    }
+
+    /// The problem at `location`, a byte range of the query text.
+    pub fn with_location(mut self, location: Location<BytePosition>) -> Self {
+        self.location = Some(location);
+        self
+    }
+
+    /// The byte range of the query text the problem is about, when it has one.
+    pub fn location(&self) -> Option<&Location<BytePosition>> {
+        self.location.as_ref()
     }
 
     /// What kind of problem it is.

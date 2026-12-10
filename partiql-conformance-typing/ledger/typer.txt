@@ -65,6 +65,7 @@ TestProvider/062
 TestProvider/063
 TestProvider/064
 TestProvider/065
+TestProvider/066
 aggregationCases/000
 aggregationCases/001
 aggregationCases/002

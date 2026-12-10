@@ -158,6 +158,9 @@ pub(crate) enum RelOp {
     Aggregate(Box<Rel>, Vec<AggCall>, Vec<Rex>),
     /// `ORDER BY`.
     Sort(Box<Rel>, Vec<SortKey>),
+    /// A window function call over the input, in its window's partitions (column references)
+    /// and sort keys; it binds the input's bindings, then the call's value.
+    Window(Box<Rel>, WindowCall, Vec<Rex>, Vec<SortKey>),
     Limit(Box<Rel>, Rex),
     Offset(Box<Rel>, Rex),
     /// `SELECT DISTINCT`.
@@ -236,6 +239,15 @@ pub(crate) struct AggCall {
     pub name: IdentPart,
     pub distinct: bool,
     pub args: Vec<Rex>,
+}
+
+/// A window function call of [`RelOp::Window`]: its name (lowercase) and arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WindowCall {
+    pub name: &'static str,
+    pub args: Vec<Rex>,
+    /// `IGNORE NULLS`.
+    pub ignore_nulls: bool,
 }
 
 /// A sort key of `ORDER BY`.
@@ -382,6 +394,12 @@ fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
             f(Child::Rel(i));
             keys.iter().for_each(|k| f(Child::Rex(&k.rex)));
         }
+        RelOp::Window(i, call, partitions, keys) => {
+            f(Child::Rel(i));
+            call.args.iter().for_each(|r| f(Child::Rex(r)));
+            partitions.iter().for_each(|r| f(Child::Rex(r)));
+            keys.iter().for_each(|k| f(Child::Rex(&k.rex)));
+        }
         RelOp::Distinct(i) | RelOp::Exclude(i, _) => f(Child::Rel(i)),
         RelOp::SetOp { left, right, .. } => {
             f(Child::Rel(left));
@@ -495,6 +513,20 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
                 })
                 .collect(),
         ),
+        RelOp::Window(i, call, partitions, keys) => RelOp::Window(
+            r(i, f),
+            WindowCall {
+                args: all(call.args, f),
+                ..call
+            },
+            all(partitions, f),
+            keys.into_iter()
+                .map(|k| SortKey {
+                    rex: rewrite_bottom_up(k.rex, f),
+                    ..k
+                })
+                .collect(),
+        ),
         RelOp::Distinct(i) => RelOp::Distinct(r(i, f)),
         RelOp::Exclude(i, paths) => RelOp::Exclude(r(i, f), paths),
         RelOp::SetOp {
@@ -533,6 +565,12 @@ pub(crate) fn block_names(rel: &Rel, f: &mut dyn FnMut(&str)) {
             rel.bindings.iter().for_each(|b| f(b));
             if let Some(q) = rel.qualifier.as_ref().and_then(|q| q.first()) {
                 f(q);
+            }
+        }
+        // The input's names are its own; a window binds its call's value.
+        RelOp::Window(..) => {
+            if let Some(b) = rel.bindings.last() {
+                f(b);
             }
         }
         _ => {}

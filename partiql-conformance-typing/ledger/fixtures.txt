@@ -318,6 +318,7 @@ tpc_ds/query38
 tpc_ds/query41
 tpc_ds/query42
 tpc_ds/query43
+tpc_ds/query44
 tpc_ds/query45
 tpc_ds/query46
 tpc_ds/query48
