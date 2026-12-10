@@ -97,7 +97,10 @@ pub enum ProblemCode {
     /// Reported for window functions as the reference typing results record it (`TestProvider/066`,
     /// `tpc_ds/query44`): once per window function call, at its [`Problem::location`], as the
     /// reference parser reports it, and once per window the call is planned as, without a
-    /// location, as the reference typer reports it. The reference also reports it for `MAP`
+    /// location, as the reference typer reports it. The reference parser reports every call in
+    /// the text; this planner reports a call when it converts it, so a call in a part of the
+    /// statement that reports [`ProblemCode::NotImplemented`] first (a query block without
+    /// FROM, with GROUP AS, ...) is not reported. The reference also reports it for `MAP`
     /// constructors, which report [`ProblemCode::NotImplemented`] here.
     Experimental,
     /// The query nests deeper than the planner handles ([`crate::MAX_NESTING`]).

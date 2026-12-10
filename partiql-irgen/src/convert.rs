@@ -55,6 +55,9 @@ pub(crate) struct Converter<'p> {
     /// The window function calls reported as [`ProblemCode::Experimental`] so far: each call in
     /// the text is reported once, also when a copy of a select item converts it again.
     windows_reported: HashSet<NodeId>,
+    /// What a window function call is, where [`Converter::windows`] is `None`: the problem it
+    /// reports.
+    no_windows: &'static str,
     /// The names bound to positions (`AT`) and to unpivoted keys and values by the FROM
     /// sources converted so far in the enclosing query blocks: values that need not be rows.
     non_rows: Vec<String>,
@@ -82,6 +85,7 @@ impl<'p> Converter<'p> {
             aggs: None,
             windows: None,
             windows_reported: HashSet::new(),
+            no_windows: OUTSIDE_THE_PROJECTION,
             non_rows: Vec::new(),
             work: 0,
             copied: 0,
@@ -574,9 +578,13 @@ impl<'p> Converter<'p> {
         let projection = self.projection(sel, &rel, grouped);
         let windows = self.windows.take().unwrap_or_default();
         let having = sel.having.as_ref().map(|h| self.expr(&h.node.expr));
+        // ORDER BY sees no window function call (the reference does not plan one there, nor one
+        // ORDER BY copies by its select item's alias).
+        let outer = std::mem::replace(&mut self.no_windows, IN_ORDER_BY);
         let sort_keys = block
             .order_by
             .map(|o| self.sort_keys(o, &sel.project.node.kind));
+        self.no_windows = outer;
         let aggs = self.aggs.take().unwrap_or_default();
 
         let Some((mut constructor, name)) = projection else {
@@ -648,7 +656,20 @@ impl<'p> Converter<'p> {
             rel = over(rel, |r| RelOp::Filter(r, predicate));
         }
         // Each call is a window over the next one's, the last call's over the block's rows; each
-        // binds its value as `$window_func_<n>`, after its input's bindings.
+        // binds its value as `$window_func_<n>`, after its input's bindings. The projection
+        // references the values by position: the n-th call's is the (calls - 1 - n)-th after the
+        // block's bindings.
+        if !windows.is_empty() {
+            constructor = if self.charge(internal::node_count(&constructor)) {
+                let mut values = WindowValues {
+                    base: rel.bindings.len(),
+                    calls: windows.len(),
+                };
+                internal::rewrite_bottom_up(constructor, &mut values)
+            } else {
+                Rex::Error
+            };
+        }
         for (i, (call, partitions, keys)) in windows.into_iter().enumerate().rev() {
             let mut bindings = rel.bindings.clone();
             bindings.push(format!("$window_func_{i}"));
@@ -906,20 +927,24 @@ impl<'p> Converter<'p> {
         }
         // A window function call's own parts are not the projection.
         let Some(mut windows) = self.windows.take() else {
-            return self.not_implemented("window functions outside a SELECT list or SELECT VALUE");
+            return self.not_implemented(self.no_windows);
         };
         // Each call is a level of the plan: past the nesting limit, counted from where the call
         // is written, it is not planned, so the chain of windows is bounded (operators above it
         // are counted when planning ends, which then replaces a plan still too deep).
+        let outer = std::mem::replace(&mut self.no_windows, NESTED_IN_A_WINDOW);
         let window = self.nested_or(1 + windows.len(), |c| c.window(&w.node), || None);
+        self.no_windows = outer;
         let rex = match window {
             Some(window) => {
-                let name = format!("$window_func_{}", windows.len());
+                // The n-th call's value, by its position among the window bindings
+                // ([`window_values`] resolves it).
+                let n = u32::try_from(windows.len()).unwrap_or(u32::MAX);
                 windows.push(window);
-                Rex::Var(
-                    Identifier::new(vec![], IdentPart::delimited(name)),
-                    VarScope::Default,
-                )
+                Rex::Local {
+                    depth: WINDOW_VALUE,
+                    offset: n,
+                }
             }
             None => Rex::Error,
         };
@@ -1650,6 +1675,48 @@ fn is_cast_call(c: &ast::Call) -> bool {
 /// Whether a name is regular (unquoted: matched ignoring case).
 fn is_regular(s: &ast::SymbolPrimitive) -> bool {
     matches!(s.case, ast::CaseSensitivity::CaseInsensitive)
+}
+
+/// The problem of a window function call outside a SELECT list or `SELECT VALUE`.
+const OUTSIDE_THE_PROJECTION: &str = "window function calls outside a SELECT list or SELECT VALUE";
+/// The problem of a window function call in a part of another.
+const NESTED_IN_A_WINDOW: &str =
+    "a window function call in the arguments, partitions or ordering of another";
+/// The problem of a window function call in ORDER BY, written or copied by an alias.
+const IN_ORDER_BY: &str = "window function calls in ORDER BY";
+
+/// The depth of [`Rex::Local`] that stands for the value of a query block's n-th window function
+/// call (its offset), until [`WindowValues`] resolves it; never a scope's depth.
+const WINDOW_VALUE: u32 = u32::MAX;
+
+/// The rewrite of a projection's window function call values ([`WINDOW_VALUE`]) to the bindings
+/// of its block's windows: `base` bindings of the block's rows, then one per call, the last
+/// call's first.
+struct WindowValues {
+    base: usize,
+    calls: usize,
+}
+
+impl internal::Rewrite for WindowValues {
+    fn node(&mut self, r: Rex) -> Rex {
+        match r {
+            Rex::Local {
+                depth: WINDOW_VALUE,
+                offset,
+            } => {
+                let n = offset as usize;
+                let at = self.base + (self.calls - 1 - n);
+                Rex::Local {
+                    depth: 0,
+                    offset: u32::try_from(at).unwrap_or(u32::MAX),
+                }
+            }
+            r => r,
+        }
+    }
+    // A nested query block's window values are its own, resolved already.
+    fn enter(&mut self, _: &Rel) {}
+    fn leave(&mut self) {}
 }
 
 /// The order and null order of a sort key: `ASC NULLS LAST` unless written, `DESC` with

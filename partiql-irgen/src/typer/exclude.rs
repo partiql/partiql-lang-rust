@@ -128,6 +128,7 @@ impl Typer<'_> {
             rel: IrRel::exclude(ty, input.rel, exclusions),
             missing: input.missing,
             qualifiers: input.qualifiers,
+            hidden: input.hidden,
         }
     }
 

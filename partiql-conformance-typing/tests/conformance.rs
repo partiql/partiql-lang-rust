@@ -66,7 +66,13 @@ impl Producer for Irgen {
             .map(|p| Problem {
                 code: p.code().name().to_string(),
                 severity: p.severity().name().to_string(),
-                kind: "SEMANTIC".to_string(),
+                // A located problem is one the reference parser reports: a SYNTAX problem.
+                kind: if p.location().is_some() {
+                    "SYNTAX"
+                } else {
+                    "SEMANTIC"
+                }
+                .to_string(),
                 location: p.location().map(|l| {
                     let (start, end) = (l.start.0.to_usize(), l.end.0.to_usize());
                     Location::of_node(&record.sql, start, end)

@@ -254,6 +254,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::scan(ty, t.rex),
                     missing: vec![t.missing && ranged_as_itself],
                     qualifiers: vec![None],
+                    hidden: Vec::new(),
                 }
             }
             RelOp::Iterate(rex) => {
@@ -275,6 +276,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::iterate(ty, t.rex),
                     missing: vec![t.missing && ranged_as_itself, false],
                     qualifiers: vec![None, None],
+                    hidden: Vec::new(),
                 }
             }
             RelOp::Unpivot(rex) => self.unpivot(rel, rex, outer),
@@ -286,6 +288,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::filter(input.rel.ty().clone(), input.rel, p.rex),
                     missing: input.missing,
                     qualifiers: input.qualifiers,
+                    hidden: input.hidden,
                 }
             }
             RelOp::Project(input, projections) => {
@@ -303,6 +306,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::project(ty, input.rel, typed.into_iter().map(|t| t.rex).collect()),
                     missing,
                     qualifiers: vec![None; rel.bindings.len()],
+                    hidden: Vec::new(),
                 }
             }
             RelOp::Join(left, right, condition, kind) => {
@@ -327,6 +331,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::sort(RelType::new(fields, true), input.rel, collations),
                     missing: input.missing,
                     qualifiers: input.qualifiers,
+                    hidden: input.hidden,
                 }
             }
             RelOp::Window(input, call, partitions, keys) => {
@@ -339,6 +344,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::limit(input.rel.ty().clone(), input.rel, limit),
                     missing: input.missing,
                     qualifiers: input.qualifiers,
+                    hidden: input.hidden,
                 }
             }
             RelOp::Offset(input, offset) => {
@@ -356,6 +362,7 @@ impl<'s> Typer<'s> {
                     rel,
                     missing: input.missing,
                     qualifiers: input.qualifiers,
+                    hidden: input.hidden,
                 }
             }
             RelOp::Distinct(input) => {
@@ -364,6 +371,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::distinct(input.rel.ty().clone(), input.rel),
                     missing: input.missing,
                     qualifiers: input.qualifiers,
+                    hidden: input.hidden,
                 }
             }
             RelOp::SetOp {
@@ -612,6 +620,7 @@ impl<'s> Typer<'s> {
             rel: IrRel::unpivot(ty, t.rex),
             missing: vec![false, false],
             qualifiers: vec![None, None],
+            hidden: Vec::new(),
         }
     }
 
@@ -676,6 +685,7 @@ impl<'s> Typer<'s> {
             rel,
             missing,
             qualifiers,
+            hidden: Vec::new(),
         }
     }
 
@@ -778,6 +788,7 @@ impl<'s> Typer<'s> {
             rel: IrRel::aggregate(ty, input.rel, measures, groups),
             missing: vec![false; rel.bindings.len()],
             qualifiers: vec![qualifier; rel.bindings.len()],
+            hidden: Vec::new(),
         }
     }
 
@@ -855,6 +866,11 @@ impl<'s> Typer<'s> {
         missing.push(false);
         let mut qualifiers = input.qualifiers;
         qualifiers.push(None);
+        // The call's value is referenced by its position, not its name, which a binding of the
+        // input may have too.
+        let mut hidden = input.hidden;
+        hidden.resize(qualifiers.len() - 1, false);
+        hidden.push(true);
         TypedRel {
             rel: IrRel::window(
                 RelType::new(fields, false),
@@ -867,6 +883,7 @@ impl<'s> Typer<'s> {
             ),
             missing,
             qualifiers,
+            hidden,
         }
     }
 
@@ -881,6 +898,7 @@ impl<'s> Typer<'s> {
             rel: IrRel::scan(ty, IrRex::error()),
             missing: vec![false; rel.bindings.len()],
             qualifiers: vec![rel.qualifier.clone().map(Rc::new); rel.bindings.len()],
+            hidden: Vec::new(),
         }
     }
 
@@ -1596,18 +1614,27 @@ fn relation(
     RelType::new(fields, ordered)
 }
 
-/// A typed relation, with whether each of its bindings always evaluates to `MISSING`, and each
-/// binding's qualifier.
+/// A typed relation, with whether each of its bindings always evaluates to `MISSING`, each
+/// binding's qualifier, and whether each is hidden from names ([`Binding::hidden`]; none when
+/// `hidden` is shorter).
 struct TypedRel {
     rel: IrRel,
     missing: Vec<bool>,
     qualifiers: Vec<Option<Rc<Vec<String>>>>,
+    hidden: Vec<bool>,
 }
 
 impl TypedRel {
     /// The scope the relation's output forms.
     fn schema(&self) -> Schema {
-        schema_of(self.rel.ty(), &self.missing, &self.qualifiers)
+        let mut schema = schema_of(self.rel.ty(), &self.missing, &self.qualifiers);
+        if self.hidden.contains(&true) {
+            let bindings = Rc::make_mut(&mut schema);
+            for (b, hidden) in bindings.iter_mut().zip(&self.hidden) {
+                b.hidden = *hidden;
+            }
+        }
+        schema
     }
 }
 
@@ -1622,6 +1649,7 @@ fn schema_of(ty: &RelType, missing: &[bool], qualifiers: &[Option<Rc<Vec<String>
                 ty: f.ty().clone(),
                 missing: missing.get(i).copied().unwrap_or(false),
                 qualifier: qualifiers.get(i).cloned().flatten(),
+                hidden: false,
             })
             .collect(),
     )

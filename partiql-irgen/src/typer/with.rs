@@ -82,6 +82,7 @@ impl Typer<'_> {
             rel: IrRel::with(input.rel.ty().clone(), input.rel, typed_elements),
             missing: input.missing,
             qualifiers: input.qualifiers,
+            hidden: input.hidden,
         }
     }
 
