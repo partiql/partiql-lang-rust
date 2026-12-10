@@ -4661,4 +4661,13 @@ fn a_with_variable_chain_nested_too_deeply_in_its_types_replaces_the_element_alo
         problems[0].1.contains(&format!("\"a{}\"", errors[0])),
         "{problems:?}"
     );
+    // The error element is typed DYNAMIC, and the next one, which refers to it, sees that.
+    let (types, _) = with_parts(&p);
+    assert_eq!(types[errors[0]].1, &PartiqlShape::Dynamic, "{}", p.dump());
+    assert_eq!(
+        types[errors[0] + 1].1,
+        &bag(PartiqlShape::Dynamic),
+        "{}",
+        p.dump()
+    );
 }
