@@ -114,6 +114,9 @@ pub(crate) struct Typer<'s> {
     depth: usize,
     /// Whether a WITH reference is bounded by the depth left at it ([`Typer::bounding_references`]).
     bound_references: bool,
+    /// Whether a WITH element's own query is being typed: its references are left to the check
+    /// of the element where it sits, as when references are not bounded.
+    in_element: bool,
     /// Whether a WITH element was inlined at a reference.
     inlined: bool,
 }
@@ -138,6 +141,7 @@ impl<'s> Typer<'s> {
             withs: Vec::new(),
             depth: 0,
             bound_references: false,
+            in_element: false,
             inlined: false,
         }
     }

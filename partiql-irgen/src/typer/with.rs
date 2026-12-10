@@ -46,7 +46,9 @@ impl Typer<'_> {
         let visible = self.withs.len();
         for (name, rex) in elements {
             let before = self.recurring_missing;
+            let in_element = std::mem::replace(&mut self.in_element, true);
             let mut typed = self.rex(rex, outer, Strategy::Local);
+            self.in_element = in_element;
             let mut recurring = self.recurring_missing.saturating_sub(before);
             // An element inlines the earlier ones, so a chain of them could nest without bound;
             // past the limit where it sits in the plan (under the statement's `SELECT` and its
@@ -132,7 +134,10 @@ impl Typer<'_> {
         self.inlined = true;
         // Walking the copy costs no more than the copy, charged above.
         let left = crate::MAX_NESTING.saturating_sub(self.depth);
-        if self.bound_references && rex_deeper_than(&self.withs[index as usize].typed.rex, left) {
+        if self.bound_references
+            && !self.in_element
+            && rex_deeper_than(&self.withs[index as usize].typed.rex, left)
+        {
             let element = &self.withs[index as usize];
             let name = crate::convert::quoted(&element.name);
             // Its parents see the copy's type, so they keep and drop the same parts as when the
