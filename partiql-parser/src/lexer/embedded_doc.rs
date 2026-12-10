@@ -18,6 +18,10 @@ type EmbeddedDocStringResult<'input> = SpannedResult<&'input str, ByteOffset, Le
 /// Embedded values are prefixed and suffixed with a matching odd number of backticks (e.g.,
 /// `foo`, ```foo```, `````foo`````, etc.) in order to allow embedded backticks.
 #[derive(Logos, Debug, Clone, PartialEq)]
+// TODO: this skip regex makes logos call one function per byte, so in a debug build stack use
+// grows with the length of the embedded document (some 10,000 characters overflow a 2 MiB thread).
+// Expected: stack use does not grow with token length, as for quoted tokens (`quoted_rest` in
+// `partiql.rs`). Follow-up to the long-literal fix.
 #[logos(skip r#"[^/*'"`\r\n\u0085\u2028\u2029]+"#)] // skip things that aren't newlines or backticks
 enum EmbeddedDocToken {
     // Skip newlines, but record their position.

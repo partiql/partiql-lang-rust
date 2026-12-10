@@ -104,6 +104,8 @@ enum Reading {
     TypeError,
     /// The planner did not type the statement, so no case may pass on it.
     NotTyped,
+    /// A note that leaves the typing as it is: the statement is checked as typed.
+    Note,
 }
 
 /// Reads a problem code by its variant, so a renamed or removed code is a compile error here.
@@ -138,8 +140,13 @@ fn reading(code: ProblemCode) -> Reading {
         | ProblemCode::InvalidType
         | ProblemCode::InternalError
         | ProblemCode::NotImplemented
+        | ProblemCode::FeatureNotSupported
         | ProblemCode::NestingTooDeep
         | ProblemCode::LimitExceeded => Reading::NotTyped,
+        // A warning on a statement the reference still plans and types (`tpc_ds/query44` is
+        // planned with it): it does not change the result type, so it is neither a type error
+        // nor a reason to leave the statement untyped.
+        ProblemCode::Experimental => Reading::Note,
         _ => Reading::NotTyped,
     }
 }
@@ -183,6 +190,10 @@ impl TypeChecker for IrgenChecker {
 /// unresolved name is a type error.
 #[test]
 fn checker_reads_problems() {
+    // EXPERIMENTAL, a warning the reference still types, leaves the typing as it is (nothing
+    // reports it yet, so no case reaches this reading).
+    assert_eq!(reading(ProblemCode::Experimental), Reading::Note);
+    assert_eq!(reading(ProblemCode::FeatureNotSupported), Reading::NotTyped);
     let session = Session::empty();
     match IrgenChecker.check("DATE '2020-01-01'", &session) {
         Typed::Unsupported(why) => assert!(why.contains("NOT_IMPLEMENTED"), "{why}"),

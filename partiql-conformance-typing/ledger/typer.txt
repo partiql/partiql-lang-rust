@@ -1,4 +1,5 @@
 # Typer suite cases the typed planner (partiql-irgen) passes (see src/ledger.rs).
+TestProvider/000
 TestProvider/001
 TestProvider/002
 TestProvider/003

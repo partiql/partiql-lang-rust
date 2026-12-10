@@ -31,7 +31,7 @@ use crate::plan::{Action, Plan, Version};
 use crate::refs::RoutineRef;
 use crate::rel::{Collation, ExclusionItem, JoinType, Nulls, Order, Rel, RelOp, RelType};
 use crate::rex::{Comparison, MapEntry, Quantifier, Rex, RexOp, SubqueryTest};
-use partiql_types::{PartiqlShape, Static, StructType};
+use partiql_types::{PartiqlShape, Static, StructConstraint, StructType};
 use partiql_value::{Graph, SimpleGraph, Value};
 use std::collections::HashMap;
 
@@ -587,12 +587,17 @@ fn write_shape(out: &mut String, shape: &PartiqlShape) {
 }
 
 /// Whether `s` is one of the typed planner's two struct kinds: a row exactly as built by
-/// `StructType::new_row`, or `StructType::new_any()` (`STRUCT`).
-// Rebuilding and comparing clones the fields, so this costs O(size of the subtree) per struct
-// level, superlinear in row nesting depth (bounded by `MAX_DEPTH`). partiql-types exposes no
-// getter for a struct's constraints that would make it O(1).
+/// `StructType::new_row`, or `StructType::new_any()` (`STRUCT`). Costs O(1) per struct, so the
+/// checks and the printer stay linear in a plan's size however deeply its rows nest.
 pub(crate) fn is_canonical_struct(s: &StructType) -> bool {
-    *s == StructType::new_row(s.fields().cloned()) || *s == StructType::new_any()
+    // The same as `*s == StructType::new_row(s.fields().cloned()) || *s == StructType::new_any()`,
+    // decided by `s`'s own constraints: comparing would walk every nested type, at every level
+    // of a nested row. `new_any()` has no constraints. `new_row` has exactly four: the three
+    // `is_row` checks (`Open(false)`, `Ordered(true)` and a `FieldList`, not a `Fields` set) and
+    // `DuplicateAttrs(true)`; with them `s.fields()` is the one `FieldList`, so it equals itself.
+    let c = s.constraints();
+    c.is_empty()
+        || (c.len() == 4 && s.is_row() && c.contains(&StructConstraint::DuplicateAttrs(true)))
 }
 
 /// A name as written in a dump: bare if it is a non-empty run of ASCII letters, digits, `_` and

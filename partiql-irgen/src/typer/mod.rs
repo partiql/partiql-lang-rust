@@ -108,6 +108,19 @@ pub(crate) struct Typer<'s> {
     withs: Vec<with::Element>,
     /// Whether a reference to a WITH element is inlined ([`crate::PlannerOptions::inline_with`]).
     inline_with: bool,
+    /// The levels of the plan known to sit above the relation or expression being typed: each
+    /// relation, and each expression that always holds what it is made of in a node of its own
+    /// (see [`own_level`]). It is a lower bound, so a WITH element inlined where it is
+    /// referenced is bounded by the depth left there ([`Typer::with_reference`]) without
+    /// replacing a copy that fits; the check of the whole plan bounds the rest.
+    depth: usize,
+    /// Whether a WITH reference is bounded by the depth left at it ([`Typer::bounding_references`]).
+    bound_references: bool,
+    /// Whether a WITH element's own query is being typed: its references are left to the check
+    /// of the element where it sits, as when references are not bounded.
+    in_element: bool,
+    /// Whether a WITH element was inlined at a reference.
+    inlined: bool,
 }
 
 impl<'s> Typer<'s> {
@@ -129,6 +142,10 @@ impl<'s> Typer<'s> {
             recurring_missing: 0,
             withs: Vec::new(),
             inline_with: true,
+            depth: 0,
+            bound_references: false,
+            in_element: false,
+            inlined: false,
         }
     }
 
@@ -136,6 +153,21 @@ impl<'s> Typer<'s> {
     pub(crate) fn inlining_with(mut self, inline: bool) -> Self {
         self.inline_with = inline;
         self
+    }
+
+    /// The typer that replaces a WITH reference too deep where it is inlined (see
+    /// [`Typer::with_reference`]). The check runs before the typer knows whether the plan keeps
+    /// the copy (a CASE branch that cannot be taken, a call that does not resolve drop theirs), so
+    /// a statement is typed so only when it is too deep without it.
+    pub(crate) fn bounding_references(mut self) -> Self {
+        self.bound_references = true;
+        self
+    }
+
+    /// Whether typing inlined a WITH element at a reference (only then can bounding references
+    /// change the plan).
+    pub(crate) fn inlined(&self) -> bool {
+        self.inlined
     }
 
     /// Adds `units` to the statement's plan size; past [`crate::MAX_PLAN_SIZE`] reports the limit
@@ -192,6 +224,14 @@ impl<'s> Typer<'s> {
         }
     }
 
+    /// Runs `f` with `levels` more plan levels known above what it types ([`Typer::depth`]).
+    fn deeper<T>(&mut self, levels: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.depth = self.depth.saturating_add(levels);
+        let out = f(self);
+        self.depth -= levels;
+        out
+    }
+
     /// Runs `f` as the typing of an argument or operand (see [`Typer::opaque`]).
     fn opaquely<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.opaque += 1;
@@ -205,8 +245,14 @@ impl<'s> Typer<'s> {
         self.aborted = true;
     }
 
-    /// Reports `code` and returns an error node that its parents see as `ty`.
+    /// Reports `code` and returns an error node that its parents see as `ty`: DYNAMIC or MISSING,
+    /// as only a replaced WITH reference is seen as another type
+    /// ([`Typer::is_replaced_reference`]).
     fn error(&mut self, code: ProblemCode, message: impl Into<String>, ty: PartiqlShape) -> Typed {
+        debug_assert!(
+            matches!(ty, PartiqlShape::Dynamic | PartiqlShape::Undefined),
+            "an error node seen as {ty:?} would be taken for a replaced WITH reference"
+        );
         self.report(code, message);
         // An error node always evaluates to `MISSING`, as in the reference typing results.
         Typed {
@@ -234,9 +280,11 @@ impl<'s> Typer<'s> {
     }
 
     /// Types a relation, charging its schema to the plan size twice: once in the plan, once as
-    /// the scope its parent sees.
+    /// the scope its parent sees. Past the plan size limit the relation is an error (a scan of
+    /// an error node), as every other part past it is.
     fn rel(&mut self, rel: &Rel, outer: &Scopes) -> TypedRel {
-        let out = self.rel_at(rel, outer);
+        // Each relation is a level of the plan above what it holds.
+        let out = self.deeper(1, |t| t.rel_at(rel, outer));
         let schema_size = out
             .rel
             .ty()
@@ -244,7 +292,9 @@ impl<'s> Typer<'s> {
             .iter()
             .map(|f| shapes::size(f.ty()))
             .fold(names_size(&out.rel), usize::saturating_add);
-        self.charge(shapes::cast_units(schema_size));
+        if !self.charge(shapes::cast_units(schema_size)) {
+            return self.error_rel(rel);
+        }
         out
     }
 
@@ -395,7 +445,10 @@ impl<'s> Typer<'s> {
                 missing: false,
             };
         }
-        let t = self.rex_at(rex, scopes, strategy);
+        let t = self.deeper(usize::from(own_level(rex)), |t| {
+            t.rex_at(rex, scopes, strategy)
+        });
+        // The node is built already; past the limit, the next expression typed is an error node.
         self.charge(
             shapes::size(t.rex.ty())
                 .saturating_add(literal_size(&t.rex))
@@ -426,11 +479,7 @@ impl<'s> Typer<'s> {
                     },
                     None => self.error(
                         ProblemCode::VarRefNotFound,
-                        format!(
-                            "variable {} not found, or ambiguous (in scope: {})",
-                            clip(&id.to_string()),
-                            scopes.local_names_text()
-                        ),
+                        var_not_found_message(&id.to_string(), &scopes.local_names_text()),
                         PartiqlShape::Undefined,
                     ),
                 }
@@ -498,25 +547,43 @@ impl<'s> Typer<'s> {
             }
             Rex::Case(operand, branches, default) => {
                 let mut typed = Vec::with_capacity(branches.len());
+                // Whether the CASE is a node of its own: a branch that can be taken comes first and
+                // its condition is no `TRUE` literal (see `Typer::case`). Only then is a value
+                // known to sit under it ([`Typer::depth`]); a condition always is.
+                let mut built = false;
+                let mut first = true;
                 for (when, then) in branches {
-                    let condition = match operand {
-                        // A simple CASE compares its operand with each WHEN value.
+                    // A condition that holds a kept copy is taken and no TRUE literal, so the CASE
+                    // is a node above it (any other condition is dropped, or follows a TRUE one
+                    // that is the whole CASE).
+                    let condition = self.deeper(1, |t| match operand {
+                        // A simple CASE compares its operand with each WHEN value. (Under the `=`
+                        // call, but not counted: it casts them first, unless they are DYNAMIC.)
                         Some(operand) => {
-                            let args = self.opaquely(|t| {
+                            let args = t.opaquely(|t| {
                                 vec![
                                     t.rex(operand, scopes, strategy),
                                     t.rex(when, scopes, strategy),
                                 ]
                             });
-                            let eq = self.call(&internal::Callee::Builtin("eq"), args);
-                            self.charge(shapes::size(&eq.ty).saturating_add(1));
+                            let eq = t.call(&internal::Callee::Builtin("eq"), args);
+                            // As for each expression: the next one typed stops past the limit.
+                            t.charge(shapes::size(&eq.ty).saturating_add(1));
                             eq
                         }
-                        None => self.rex(when, scopes, strategy),
-                    };
-                    typed.push((condition, self.rex(then, scopes, strategy)));
+                        None => t.rex(when, scopes, strategy),
+                    });
+                    // A branch that cannot be taken is dropped, so its value's level is moot.
+                    let taken = calls::can_be_taken(&condition);
+                    if first && taken {
+                        first = false;
+                        built = !calls::is_true_literal(&condition.rex);
+                    }
+                    let then = self.deeper(usize::from(built), |t| t.rex(then, scopes, strategy));
+                    typed.push((condition, then));
                 }
-                let default = self.rex(default, scopes, strategy);
+                // Not under the CASE when it is its default: then it is dropped, or it is the CASE.
+                let default = self.deeper(usize::from(built), |t| t.rex(default, scopes, strategy));
                 self.case(typed, default)
             }
             Rex::Coalesce(args) => {
@@ -730,17 +797,19 @@ impl<'s> Typer<'s> {
                     if !self.charge(calls::routine_size(&routine)) {
                         return self.error_rel(rel);
                     }
-                    let args = args
-                        .into_iter()
-                        .zip(casts)
-                        .map(|(a, cast)| match cast {
-                            None => a.rex,
+                    let mut cast_args = Vec::with_capacity(args.len());
+                    for (a, cast) in args.into_iter().zip(casts) {
+                        match cast {
+                            None => cast_args.push(a.rex),
                             Some(target) => {
-                                self.charge(shapes::cast_units(shapes::size(&target)));
-                                IrRex::cast(target.clone(), a.rex, target)
+                                if !self.charge(shapes::cast_units(shapes::size(&target))) {
+                                    return self.error_rel(rel);
+                                }
+                                cast_args.push(IrRex::cast(target.clone(), a.rex, target));
                             }
-                        })
-                        .collect();
+                        }
+                    }
+                    let args = cast_args;
                     measures.push(Measure::new(*routine, args, call.distinct));
                     types.push(returns);
                 }
@@ -1399,6 +1468,40 @@ fn deeper_than_by(max: usize, what: Deep<'_>) -> bool {
     d.over
 }
 
+/// Whether the typed plan of `rex` is always a node of its own above the plans of the parts it
+/// is made of, when it keeps them: not a variable (the plan of what it names), a `CASE` (which
+/// may be one of its branches; it counts for its conditions, and for its values once it is
+/// known to be kept), a star item's union (whose fields may be rebuilt) or a leaf.
+///
+/// TODO(https://github.com/partiql/partiql-lang-rust/issues/801): levels the typer adds without
+/// an expression of their own (an implicit cast around an argument, a correlated join's filter)
+/// are not counted, so a WITH reference under them can still lose the whole statement.
+fn own_level(rex: &Rex) -> bool {
+    match rex {
+        Rex::Select(_)
+        | Rex::Subquery(_)
+        | Rex::Pivot(_)
+        | Rex::Call(..)
+        | Rex::Cast(..)
+        | Rex::PathKey(..)
+        | Rex::PathSymbol(..)
+        | Rex::PathIndex(..)
+        | Rex::Collection(..)
+        | Rex::Struct(_)
+        | Rex::Coalesce(_)
+        | Rex::NullIf(..) => true,
+        Rex::Lit(..)
+        | Rex::Var(..)
+        | Rex::Local { .. }
+        | Rex::Table(..)
+        | Rex::With(_)
+        | Rex::TupleUnion(_)
+        | Rex::Case(..)
+        | Rex::Failed(_)
+        | Rex::Error => false,
+    }
+}
+
 /// `text`, cut to at most 200 characters for a problem message (names in the query can be long,
 /// and a star item reports its operand's problems three times).
 pub(crate) fn clip(text: &str) -> String {
@@ -1407,6 +1510,18 @@ pub(crate) fn clip(text: &str) -> String {
         None => text.to_string(),
         Some((at, _)) => format!("{}...", &text[..at]),
     }
+}
+
+/// The message of [`ProblemCode::VarRefNotFound`] for a variable that resolves to no binding, or
+/// to several: `name` is the variable as printed (a delimited part in double quotes) and
+/// `in_scope` the names in scope, already clipped. Every such variable is reported through this
+/// one function, so they share how the name is printed and the message format. Each caller still
+/// builds its own `in_scope` list, so for long or many names the lists can differ.
+pub(crate) fn var_not_found_message(name: &str, in_scope: &str) -> String {
+    format!(
+        "variable {} not found, or ambiguous (in scope: {in_scope})",
+        clip(name)
+    )
 }
 
 /// The size of the text a node holds (a literal's text or bytes, a symbol step's symbol, a
@@ -1655,6 +1770,127 @@ pub(super) mod tests {
         assert!(!typer.exhausted());
         assert!(!typer.charge(usize::MAX));
         assert!(typer.exhausted());
+        assert_eq!(codes(&problems), [ProblemCode::LimitExceeded]);
+    }
+
+    /// The internal form of the single statement `sql`.
+    fn converted(sql: &str) -> Rex {
+        let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+        let mut problems = Vec::new();
+        let rex =
+            crate::convert::Converter::new(&mut problems).statement(&parsed.statements[0].node);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        rex
+    }
+
+    /// The relation of the `SELECT` `rex`, down `levels` inputs.
+    fn rel_of(rex: &Rex, levels: usize) -> &Rel {
+        let Rex::Select(rel) = rex else {
+            panic!("not a SELECT: {rex:?}");
+        };
+        let mut rel: &Rel = rel;
+        for _ in 0..levels {
+            rel = match &rel.op {
+                RelOp::Project(input, _) | RelOp::Aggregate(input, _, _) => input,
+                other => panic!("no input: {other:?}"),
+            };
+        }
+        rel
+    }
+
+    /// Whether `rel` is a scan of an error node (see [`Typer::error_rel`]).
+    fn is_error_rel(rel: &IrRel) -> bool {
+        matches!(rel.op(), partiql_ir::RelOp::Scan { rex, .. } if matches!(rex.op(), RexOp::Error { .. }))
+    }
+
+    #[test]
+    fn a_relation_whose_scope_copy_exceeds_the_limit_is_an_error() {
+        let session = session();
+        let root = converted("SELECT VALUE 1 FROM <<{'a': 1}>> AS x");
+        let scan = rel_of(&root, 1);
+        let outer = Scopes::default().push(Rc::new(vec![]));
+        // The work of typing the scan itself, then its schema charged on top of it.
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        typer.rel_at(scan, &outer);
+        let work = typer.size;
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        let kept = typer.rel(scan, &outer);
+        assert!(!is_error_rel(&kept.rel));
+        assert!(typer.size > work);
+        // With room for the scan only, the schema's charge fails: the scan is not kept.
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, crate::MAX_PLAN_SIZE - work);
+        let out = typer.rel(scan, &outer);
+        assert!(typer.exhausted());
+        assert!(is_error_rel(&out.rel), "{:?}", out.rel);
+        assert_eq!(codes(&problems), [ProblemCode::LimitExceeded]);
+    }
+
+    #[test]
+    fn an_aggregation_whose_argument_cast_exceeds_the_limit_is_an_error() {
+        let session = session();
+        // A NULL argument is cast to the type of ANY's parameter.
+        let root = converted("SELECT ANY(x.a) AS m FROM <<{'a': NULL}>> AS x");
+        let agg = rel_of(&root, 1);
+        let RelOp::Aggregate(input, calls, groups) = &agg.op else {
+            unreachable!()
+        };
+        let outer = Scopes::default().push(Rc::new(vec![]));
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        let kept = typer.aggregate(agg, input, calls, groups, &outer);
+        let partiql_ir::RelOp::Aggregate { measures, .. } = kept.rel.op() else {
+            panic!("{:?}", kept.rel);
+        };
+        let RexOp::Cast { target, .. } = measures[0].args()[0].op() else {
+            panic!("{:?}", measures[0]);
+        };
+        // The cast is the aggregation's last charge.
+        let before_cast = typer.size - shapes::cast_units(shapes::size(target));
+        assert!(problems.is_empty());
+        // With room for everything before it, the cast's charge fails: no aggregation is kept.
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, crate::MAX_PLAN_SIZE - before_cast);
+        let out = typer.aggregate(agg, input, calls, groups, &outer);
+        assert!(typer.exhausted());
+        assert!(is_error_rel(&out.rel), "{:?}", out.rel);
+        assert_eq!(codes(&problems), [ProblemCode::LimitExceeded]);
+    }
+
+    #[test]
+    fn a_call_whose_argument_cast_exceeds_the_limit_is_an_error() {
+        let session = session();
+        // `1 + 1.5e0`: the INT is cast to DOUBLE.
+        let args = || {
+            vec![
+                Typed::of(IrRex::lit(PartiqlShape::of(Static::Int32), Value::from(1))),
+                Typed::of(IrRex::lit(
+                    PartiqlShape::of(Static::Float64),
+                    Value::from(1.5),
+                )),
+            ]
+        };
+        let plus = internal::Callee::Builtin("plus");
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        let kept = typer.call(&plus, args());
+        let RexOp::Call { args: out, .. } = kept.rex.op() else {
+            panic!("{:?}", kept.rex);
+        };
+        let RexOp::Cast { target, .. } = out[0].op() else {
+            panic!("{:?}", out[0]);
+        };
+        // The cast is the call's last charge.
+        let before_cast = typer.size - shapes::cast_units(shapes::size(target));
+        assert!(problems.is_empty());
+        // With room for everything before it, the cast's charge fails: no call is kept.
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, crate::MAX_PLAN_SIZE - before_cast);
+        let out = typer.call(&plus, args());
+        assert!(typer.exhausted());
+        assert!(matches!(out.rex.op(), RexOp::Error { .. }), "{:?}", out.rex);
         assert_eq!(codes(&problems), [ProblemCode::LimitExceeded]);
     }
 }

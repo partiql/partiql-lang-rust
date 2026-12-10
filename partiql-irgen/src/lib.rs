@@ -20,10 +20,14 @@
 //! `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`,
 //! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
 //! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
-//! `CURRENT_DATE`. Everything else (an `OUTER UNION` with exactly one failed side, an `OUTER` set
-//! operation whose sides differ in type as a side of another set operation, `FROM ... BY`,
-//! `WITH RECURSIVE`, a `WITH` column list, duplicate `WITH` element names, LET, GROUP AS, window
-//! functions, typed literals, `MAP` constructors, ...) is reported as
+//! `CURRENT_DATE`. `WITH RECURSIVE` and a `WITH` column list are reported as
+//! [`ProblemCode::FeatureNotSupported`], an error, and the `WITH` is then planned as recorded for
+//! reference release 1.6.1, which the typing results come from: its elements do not see
+//! themselves, and the column list is ignored (so it is still an error node where a `WITH`
+//! without them is one). Everything else (an
+//! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
+//! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
+//! GROUP AS, window functions, typed literals, `MAP` constructors, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! The types follow these rules: no unions and no nullability (several possible types are
@@ -77,7 +81,11 @@ use partiql_parser::Parsed;
 /// How deeply a query may nest, in levels of the plan (an expression, a path step, a query
 /// block's operators), before the planner reports [`ProblemCode::NestingTooDeep`] and plans the
 /// deeper part as an error node; a typed plan that is still deeper (its shapes nest too) is
-/// replaced by an error node, with the same problem.
+/// replaced by an error node, with the same problem. A WITH element too deep only where it is
+/// inlined is replaced alone at that reference, with its own problem, and the rest of the
+/// statement is kept; under levels that depth check does not see (an implicit cast, a star
+/// item, a correlated join's filter), or for a copy deep because of its type, the statement can
+/// still be lost; and a too-deep reference in a part the plan drops can still report the problem.
 ///
 /// Each join is a level, and a FROM list joins its sources left-deep, so a top-level query
 /// block plans at most 58 FROM sources (fewer when nested).
@@ -220,21 +228,48 @@ impl Planner {
         let mut converter = convert::Converter::new(&mut problems);
         let root = converter.statement(statement);
         let work = converter.work();
-        let rex = typer::Typer::new(session, &mut problems, work)
-            .inlining_with(self.options.inline_with)
-            .statement(&root);
+        // A nesting reported while converting already says the query is too deep; one the typer
+        // reports (a WITH element or reference replaced alone) says the rest is kept.
+        let converted_too_deep = problems
+            .iter()
+            .any(|p| p.code() == ProblemCode::NestingTooDeep);
+        let converted = problems.len();
+        let mut typer =
+            typer::Typer::new(session, &mut problems, work).inlining_with(self.options.inline_with);
+        let rex = typer.statement(&root);
+        let inlined = typer.inlined();
         let mut plan = Plan::query(rex);
-        let too_deep = typer::deeper_than(&plan, MAX_NESTING);
+        let mut too_deep = typer::deeper_than(&plan, MAX_NESTING);
+        if inlined && too_deep {
+            // Typed again, replacing each WITH reference too deep where it is inlined: only then,
+            // as that check cannot tell a copy the plan keeps from one it drops. At most twice the
+            // work of typing, as each pass has the plan size limit.
+            problems.truncate(converted);
+            let rex = typer::Typer::new(session, &mut problems, work)
+                .inlining_with(self.options.inline_with)
+                .bounding_references()
+                .statement(&root);
+            plan = Plan::query(rex);
+            too_deep = typer::deeper_than(&plan, MAX_NESTING);
+        }
         if too_deep {
-            if !problems
-                .iter()
-                .any(|p| p.code() == ProblemCode::NestingTooDeep)
-            {
+            // As the typer reports: at the problem limit, the limit's own problem once instead.
+            if converted_too_deep {
+                // Already said.
+            } else if problems.len() < MAX_PROBLEMS {
                 problems.push(Problem::new(
                     ProblemCode::NestingTooDeep,
                     format!(
                         "the typed plan is nested too deeply (limit: {MAX_NESTING} plan levels)"
                     ),
+                ));
+            } else if !problems
+                .iter()
+                .any(|p| p.code() == ProblemCode::LimitExceeded)
+            {
+                problems.push(Problem::new(
+                    ProblemCode::LimitExceeded,
+                    "too many problems: no more are reported",
                 ));
             }
             plan = Plan::query(partiql_ir::Rex::error());
