@@ -178,19 +178,40 @@ impl Typer<'_> {
             if is_true_literal(&c.rex) {
                 // As in the reference typing results: a first branch whose condition is `TRUE`
                 // is the whole CASE.
-                return Typed::of(fit(r));
+                let kept = self.replaced_reference(&r);
+                return Self::collapsed(fit(r), kept);
             }
             out.push(CaseBranch::new(c.rex, fit(r)));
         }
         for (c, r) in kept {
             out.push(CaseBranch::new(c.rex, fit(r)));
         }
+        let kept = self.replaced_reference(&default);
         let default = fit(default);
         if out.is_empty() {
             // No branch can be taken: the CASE is its default.
-            return Typed::of(default);
+            return Self::collapsed(default, kept);
         }
         Typed::of(IrRex::case(ty, None, out, Some(default)))
+    }
+
+    /// A CASE that is one of its values: typed as that value, which keeps a replaced WITH
+    /// reference's type and MISSING flag (`kept`) as its parents see it.
+    fn collapsed(rex: IrRex, kept: Option<(PartiqlShape, bool)>) -> Typed {
+        match kept {
+            Some((ty, missing)) => Typed { rex, ty, missing },
+            None => Typed::of(rex),
+        }
+    }
+
+    /// The type and MISSING flag of `t` when it is a WITH reference replaced for its depth: an
+    /// error node typed as its copy, a query (no other error node is typed other than DYNAMIC
+    /// or MISSING).
+    fn replaced_reference(&self, t: &Typed) -> Option<(PartiqlShape, bool)> {
+        let replaced = self.bound_references
+            && matches!(t.rex.op(), RexOp::Error { .. })
+            && !matches!(t.ty, PartiqlShape::Undefined | PartiqlShape::Dynamic);
+        replaced.then(|| (t.ty.clone(), t.missing))
     }
 
     /// `COALESCE(args)`.

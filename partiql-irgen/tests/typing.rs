@@ -3766,6 +3766,41 @@ fn an_unresolved_name_in_a_set_operation_is_cast_beside_a_replaced_reference() {
 }
 
 #[test]
+fn a_collapsed_case_keeps_a_replaced_reference_s_type() {
+    // A CASE that is its first TRUE branch, or its default, is that value: a replaced reference
+    // there keeps its copy's type, so an enclosing CASE drops the branch it cannot take, as when
+    // nothing is replaced.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let deep =
+        "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
+    let mut replaced = 0;
+    for k in 2..=5 {
+        let a1 = nested_blocks("SELECT a FROM a0", k);
+        for inner in [
+            "CASE WHEN TRUE THEN a1 END",
+            "CASE WHEN 1 THEN 0 ELSE a1 END",
+        ] {
+            let sql = format!(
+                "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [CASE WHEN ({inner}) THEN 1 ELSE 2 \
+                 END, {deep}] FROM t AS x"
+            );
+            let (p, problems) = plan_messages(&sql);
+            if matches!(root(&p).op(), RexOp::Error { .. }) {
+                continue;
+            }
+            if problems
+                .iter()
+                .any(|(_, m)| m.contains("nested too deeply where it is referenced"))
+            {
+                replaced += 1;
+            }
+            assert!(!p.dump().contains("RexCase"), "{sql}");
+        }
+    }
+    assert!(replaced > 0);
+}
+
+#[test]
 fn the_whole_plan_problem_respects_the_problem_limit() {
     // The plan is lost for its depth; `n` other problems are reported first. Up to the limit the
     // whole-plan problem is reported too; past it, the limit's own problem is the last.
@@ -3775,7 +3810,8 @@ fn the_whole_plan_problem_respects_the_problem_limit() {
         "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
     let first = "CASE WHEN (SELECT VALUE v FROM a1 AS v) IS NULL THEN 0 END";
     let max = partiql_irgen::MAX_PROBLEMS;
-    for (unknown, whole_plan) in [(max - 2, true), (max - 1, true), (max, false)] {
+    // Each `nv` reports one problem, after the one the statement reports first.
+    for (unknown, whole_plan) in [(max - 2, true), (max - 1, false), (max, false)] {
         let sql = format!(
             "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [{first}, {deep}{}] FROM t AS x",
             ", nv".repeat(unknown)
@@ -3791,6 +3827,12 @@ fn the_whole_plan_problem_respects_the_problem_limit() {
             "{unknown}: {} problems",
             problems.len()
         );
+        // Past the limit, its own problem is reported once instead.
+        let limit = problems
+            .iter()
+            .filter(|(c, _)| *c == ProblemCode::LimitExceeded)
+            .count();
+        assert_eq!(limit, usize::from(!whole_plan), "{unknown}");
         assert!(problems.len() <= max + 1, "{unknown}: {}", problems.len());
     }
 }

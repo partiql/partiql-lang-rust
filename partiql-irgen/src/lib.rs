@@ -210,13 +210,23 @@ impl Planner {
             too_deep = typer::deeper_than(&plan, MAX_NESTING);
         }
         if too_deep {
-            // Past the problem limit (its own problem reported), nothing more is reported.
-            if !converted_too_deep && problems.len() <= MAX_PROBLEMS {
+            // As the typer reports: at the problem limit, the limit's own problem once instead.
+            if converted_too_deep {
+                // Already said.
+            } else if problems.len() < MAX_PROBLEMS {
                 problems.push(Problem::new(
                     ProblemCode::NestingTooDeep,
                     format!(
                         "the typed plan is nested too deeply (limit: {MAX_NESTING} plan levels)"
                     ),
+                ));
+            } else if !problems
+                .iter()
+                .any(|p| p.code() == ProblemCode::LimitExceeded)
+            {
+                problems.push(Problem::new(
+                    ProblemCode::LimitExceeded,
+                    "too many problems: no more are reported",
                 ));
             }
             plan = Plan::query(partiql_ir::Rex::error());
