@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-parser: `MAP` is now a reserved keyword, so that `MAP<...>` after `IS` or in `CAST(... AS ...)` cannot also read as `map < ...`; `map` must be quoted wherever it names something: a variable (`SELECT "map" FROM t`), a path step (`t."map"`), a function (`"map"(1)`), a table (`FROM "map"`), an alias (`AS "map"`) or the name of a function argument (`f("map": 1)`; a quoted argument name matches case-sensitively). Identifiers that merely start with `map`, such as `map_keys`, are unaffected. A bare `MAP` after `IS` (`x IS MAP`, `NULL IS MAP`, `x IS NOT MAP`) still parses, with the tree it had before (`IS <expr>` with the name `MAP`, as for `x IS INT`); only `MAP<...>` makes an `IsType`.
 
 ### Added
+- partiql-types: `StructType::constraints()`, the constraints a struct was built with (read-only).
 - partiql-conformance-typing (new, not published): reference typed plans for the PartiQL typing cases, a plan comparator, a runner for the shared `partiql-tests-typing` cases, and ratchet ledgers.
 - partiql-types (EXPERIMENTAL): `PartiqlShape::of(Static)`, a nullable static shape without a node id (as `PartiqlNoIdShapeBuilder` builds it), and `PartiqlShape::element_type()`, the element of an `ARRAY` or `BAG`.
 - partiql-irgen (EXPERIMENTAL): first part of the typed planner. `Planner::plan` lowers a parsed statement to a typed `partiql_ir::Plan` against a `partiql_catalog::typed::Session` and reports problems to a `ProblemListener`; other constructs report `NOT_IMPLEMENTED`. Planning is bounded on untrusted text by `MAX_NESTING`, `MAX_PROBLEMS` and `MAX_PLAN_SIZE`.
@@ -85,6 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Plans are not `Send`/`Sync`.
 
 ### Fixed
+- partiql-ir: `validate` (and `Plan::dump`) take time linear in a plan's size when its rows nest deeply. Each nested struct used to be checked against a rebuilt row with `==`, which compares the whole subtree below it, so the cost was about cubic in nesting depth (some 30 s for one row nested 480 deep, in a debug build). The cast and map type checks also compared deep rows, including rows nested in unions and in structs that are not rows, in quadratic time; they now compare shapes structurally, also in linear time.
 - partiql-types: `Display` for `Static::StringFixed` and `Static::StringVarying` no longer panics (`todo!()`); they print `Char(n)` and `Varchar(n)`.
 - partiql-extension-ddl: a shape with no DDL form (e.g. `Graph`) returns `ShapeEncodingError::UnsupportedEncoding` instead of panicking.
 - partiql-extension-ddl: a field name containing `"` or `\` is an `UnsupportedEncoding` error; a name such as `a" INT,"b` used to produce an extra column. Other characters, including control characters, are written as before.

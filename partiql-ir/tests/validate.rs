@@ -1209,3 +1209,313 @@ fn accepts_outer_set_operations() {
     assert_eq!(validate(&outer_set_ops(true)), Ok(()));
     assert_eq!(validate(&outer_set_ops(false)), Ok(()));
 }
+
+/// `ROW<a: ROW<a: ... INT>>`, `depth` rows deep.
+fn deep_row(depth: usize) -> PartiqlShape {
+    (0..depth).fold(int(), |t, _| row(&[("a", t)]))
+}
+
+/// Validating is linear in the plan's size, also when its rows nest deeply: checking that each
+/// nested struct is a row used to compare the whole subtree below it, at every level (about 0.6 s
+/// for one 120-deep row in a debug build, so a minute for this plan).
+#[test]
+fn deep_rows_validate_in_linear_time() {
+    let deep = deep_row(120);
+    let values = (0..100).map(|_| Rex::var(deep.clone(), 0, 0)).collect();
+    let plan = Plan::query(Rex::array(array_of_dynamic(), values));
+    let start = std::time::Instant::now();
+    assert_eq!(validate(&plan), Ok(()));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "validate took {elapsed:?}"
+    );
+}
+
+/// Only a struct with exactly the constraints of `StructType::new_row` is a row: a closed,
+/// ordered field list without `DuplicateAttrs(true)`, or with another constraint added, is not,
+/// also when nested in a row.
+#[test]
+fn only_the_canonical_row_is_accepted() {
+    use StructConstraint::*;
+    let fields = || vec![StructField::new("a", int())];
+    let with =
+        |cs: Vec<StructConstraint>| b().new_struct(StructType::new(cs.into_iter().collect()));
+    let no_dup = with(vec![Open(false), Ordered(true), FieldList(fields())]);
+    let dup_false = with(vec![
+        Open(false),
+        Ordered(true),
+        DuplicateAttrs(false),
+        FieldList(fields()),
+    ]);
+    let extra = with(vec![
+        Open(false),
+        Ordered(true),
+        DuplicateAttrs(true),
+        FieldList(fields()),
+        Fields([StructField::new("b", int())].into_iter().collect()),
+    ]);
+    let nested = row(&[("x", no_dup.clone())]);
+    let plan = Plan::query(Rex::array(
+        array_of_dynamic(),
+        vec![
+            Rex::var(no_dup, 0, 0),
+            Rex::var(dup_false, 0, 0),
+            Rex::var(extra, 0, 0),
+            Rex::var(nested, 0, 0),
+            Rex::var(deep_row(3), 0, 0),
+        ],
+    ));
+    assert_eq!(
+        kinds(&plan),
+        [
+            ("action.rex.values[0].type", ViolationKind::NoCanonicalForm),
+            ("action.rex.values[1].type", ViolationKind::NoCanonicalForm),
+            ("action.rex.values[2].type", ViolationKind::NoCanonicalForm),
+            (
+                "action.rex.values[3].type.fields[0:x]",
+                ViolationKind::NoCanonicalForm
+            ),
+        ]
+        .map(|(p, k)| (p.to_string(), k))
+    );
+}
+
+/// The cast check compares a cast's type with its target in time linear in their size, also
+/// when a deep row sits in a union or in a struct that is not a row: `==` on shapes hashes the
+/// whole subtree below each nested struct, so comparing two deep rows with it took time
+/// quadratic in their depth (about 0.1 s per cast at 400 levels in a debug build, so tens of
+/// seconds for this plan).
+#[test]
+fn deep_cast_types_compare_in_linear_time() {
+    use StructConstraint::*;
+    let deep = deep_row(400);
+    let in_struct = b().new_struct(StructType::new(
+        [
+            Open(false),
+            Fields([StructField::new("w", deep.clone())].into_iter().collect()),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    let in_union = b().any_of([int(), deep.clone()]);
+    let casts = [deep, in_struct, in_union]
+        .iter()
+        .flat_map(|ty| (0..150).map(|_| Rex::cast(ty.clone(), str_lit("x"), ty.clone())))
+        .collect();
+    let plan = Plan::query(Rex::array(array_of_dynamic(), casts));
+    let start = std::time::Instant::now();
+    let violations = partiql_ir::validate_with_max_depth(&plan, 1_000).unwrap_err();
+    let elapsed = start.elapsed();
+    // The union and the non-row struct are reported, but no cast type differs from its target.
+    assert!(violations
+        .iter()
+        .all(|v| *v.kind() != ViolationKind::CastTypeNotTarget));
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "validate took {elapsed:?}"
+    );
+}
+
+/// The cast check compares wide sets in time linear in their size also when their elements are
+/// in a different order on the two sides: a union, and the field set of a struct that is not a
+/// row, each with 12,000 elements, against the same set reversed. (A guard for the structural
+/// comparison: scanning the other set for each element would take some 40 s in a debug build.)
+#[test]
+fn wide_reordered_sets_compare_in_linear_time() {
+    use StructConstraint::*;
+    const N: usize = 12_000;
+    let names: Vec<String> = (0..N).map(|i| format!("f{i}")).collect();
+    let members: Vec<_> = names.iter().map(|n| row(&[(n.as_str(), int())])).collect();
+    let union = |m: &[PartiqlShape]| b().any_of(m.iter().cloned());
+    let fields: Vec<_> = names.iter().map(|n| StructField::new(n, int())).collect();
+    let field_set = |f: &[StructField]| {
+        b().new_struct(StructType::new(
+            [Open(false), Fields(f.iter().cloned().collect())]
+                .into_iter()
+                .collect(),
+        ))
+    };
+    let reversed_members: Vec<_> = members.iter().rev().cloned().collect();
+    let reversed_fields: Vec<_> = fields.iter().rev().cloned().collect();
+    let casts = vec![
+        Rex::cast(union(&members), str_lit("x"), union(&reversed_members)),
+        Rex::cast(
+            field_set(&fields),
+            str_lit("x"),
+            field_set(&reversed_fields),
+        ),
+    ];
+    let plan = Plan::query(Rex::array(array_of_dynamic(), casts));
+    let start = std::time::Instant::now();
+    let violations = validate(&plan).unwrap_err();
+    let elapsed = start.elapsed();
+    // The union and the non-row struct are reported, but the sets are equal.
+    assert!(violations
+        .iter()
+        .all(|v| *v.kind() != ViolationKind::CastTypeNotTarget));
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "validate took {elapsed:?}"
+    );
+}
+
+/// Comparing unions nested in unions, reordered at every level, walks each pair of members at
+/// most once: `X(0) = INT`, `X(d) = <<X(d-1) | INT>> | <<X(d-1) | STRING>>`, against the same
+/// shape with the two outer members swapped at every level. (A guard for the structural
+/// comparison: walking a member against the one at its own position before looking it up by
+/// hash would walk the subtree twice per level, so time would grow exponentially with `d`,
+/// some 20 s at `d = 15` in a debug build.)
+#[test]
+fn nested_reordered_unions_compare_in_linear_time() {
+    fn x(d: usize, swapped: bool) -> PartiqlShape {
+        if d == 0 {
+            return int();
+        }
+        let inner = x(d - 1, swapped);
+        let a = bag(b().any_of([inner.clone(), int()]));
+        let c = bag(b().any_of([inner, string()]));
+        if swapped {
+            b().any_of([c, a])
+        } else {
+            b().any_of([a, c])
+        }
+    }
+    let plan = Plan::query(Rex::cast(x(15, false), str_lit("x"), x(15, true)));
+    let start = std::time::Instant::now();
+    let violations = partiql_ir::validate_with_max_depth(&plan, 1_000).unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(violations
+        .iter()
+        .all(|v| *v.kind() != ViolationKind::CastTypeNotTarget));
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "validate took {elapsed:?}"
+    );
+}
+
+/// The cast check agrees with `==` on every pair of a set of shapes that differ in field names,
+/// field order, field count, optional fields, nullability, nesting, collection kind, struct kind
+/// (row, `STRUCT`, a non-canonical struct) and the order of set elements (union members, struct
+/// constraints and field sets).
+#[test]
+fn cast_check_agrees_with_shape_equality() {
+    use StructConstraint::*;
+    let nn_int = || b().new_non_nullable_static(Static::Int32);
+    let fields_struct = |name: &str| {
+        b().new_struct(StructType::new(
+            [
+                Open(false),
+                Fields(
+                    [StructField::new(name, row(&[("a", int())]))]
+                        .into_iter()
+                        .collect(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    };
+    let optional_row = b().new_struct(StructType::new_row([StructField::new_optional("a", int())]));
+    let fields_set = |fields: &[(&str, PartiqlShape)]| {
+        b().new_struct(StructType::new(
+            [
+                Open(false),
+                Fields(
+                    fields
+                        .iter()
+                        .map(|(n, t)| StructField::new(n, t.clone()))
+                        .collect(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    };
+    let shapes = vec![
+        dynamic(),
+        int(),
+        nn_int(),
+        string(),
+        row(&[]),
+        row(&[("a", int())]),
+        row(&[("b", int())]),
+        row(&[("a", string())]),
+        row(&[("a", nn_int())]),
+        row(&[("a", int()), ("b", int())]),
+        row(&[("b", int()), ("a", int())]),
+        row(&[("a", int()), ("a", int())]),
+        optional_row,
+        row(&[("a", row(&[("a", int())]))]),
+        row(&[("a", row(&[("b", int())]))]),
+        row(&[("a", row(&[("a", row(&[("a", int())]))]))]),
+        b().new_struct(StructType::new_any()),
+        b().new_struct_of_dyn(),
+        fields_struct("x"),
+        fields_struct("y"),
+        bag(int()),
+        bag(row(&[("a", int())])),
+        bag(row(&[("b", int())])),
+        b().new_array_of(row(&[("a", int())])),
+        b().new_map(string(), row(&[("a", int())])).unwrap(),
+        b().new_map(string(), row(&[("b", int())])).unwrap(),
+        // Sets: unions and the field set of a struct that is not a row, in either order.
+        b().any_of([int(), string()]),
+        b().any_of([string(), int()]),
+        b().any_of([int(), row(&[("a", int())])]),
+        b().any_of([int(), row(&[("b", int())])]),
+        b().any_of([row(&[("a", int())]), row(&[("b", int())])]),
+        b().any_of([row(&[("b", int())]), row(&[("a", int())])]),
+        fields_set(&[("a", int()), ("b", string())]),
+        fields_set(&[("b", string()), ("a", int())]),
+        fields_set(&[("a", int()), ("b", int())]),
+        fields_set(&[("a", fields_set(&[("a", int())]))]),
+        fields_set(&[("a", fields_set(&[("b", int())]))]),
+        // Out of order, with a set nested in an element that is itself reordered.
+        fields_set(&[
+            ("a", fields_set(&[("x", int()), ("y", string())])),
+            ("b", int()),
+        ]),
+        fields_set(&[
+            ("b", int()),
+            ("a", fields_set(&[("y", string()), ("x", int())])),
+        ]),
+        b().any_of([int(), fields_set(&[("x", int()), ("y", string())])]),
+        b().any_of([fields_set(&[("y", string()), ("x", int())]), int()]),
+        b().new_struct(StructType::new(
+            [Open(true), Ordered(true)].into_iter().collect(),
+        )),
+        b().new_struct(StructType::new(
+            [Ordered(true), Open(true)].into_iter().collect(),
+        )),
+        b().new_struct(StructType::new([Open(true)].into_iter().collect())),
+        // A reordered union inside an out-of-order field set.
+        fields_set(&[("a", b().any_of([int(), string()])), ("b", int())]),
+        fields_set(&[("b", int()), ("a", b().any_of([string(), int()]))]),
+        // A row built with its constraints in another order, inside an out-of-order union.
+        b().any_of([int(), row(&[("a", int())])]),
+        b().any_of([
+            b().new_struct(StructType::new(
+                [
+                    FieldList(vec![StructField::new("a", int())]),
+                    DuplicateAttrs(true),
+                    Ordered(true),
+                    Open(false),
+                ]
+                .into_iter()
+                .collect(),
+            )),
+            int(),
+        ]),
+    ];
+    for ty in &shapes {
+        for target in &shapes {
+            let plan = Plan::query(Rex::cast(ty.clone(), str_lit("x"), target.clone()));
+            let mismatch = validate(&plan).err().is_some_and(|v| {
+                v.iter()
+                    .any(|v| *v.kind() == ViolationKind::CastTypeNotTarget)
+            });
+            assert_eq!(mismatch, ty != target, "{ty:?} as {target:?}");
+        }
+    }
+}

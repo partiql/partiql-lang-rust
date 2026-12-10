@@ -1209,6 +1209,15 @@ impl StructType {
         StructType { constraints }
     }
 
+    /// The struct's constraints, as given to [`StructType::new`] (or set by
+    /// [`StructType::new_row`] / [`StructType::new_any`]). Reading them does not walk the field
+    /// types, so a caller can classify a struct by its own constraints alone, without comparing
+    /// it (`==` compares every nested type).
+    #[inline]
+    pub fn constraints(&self) -> &IndexSet<StructConstraint> {
+        &self.constraints
+    }
+
     #[inline]
     pub fn new_any() -> Self {
         StructType {

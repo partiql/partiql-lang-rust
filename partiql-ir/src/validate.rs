@@ -66,11 +66,14 @@ use crate::print::{is_canonical_struct, name_text, tree, Attr, NodeType, Source,
 use crate::rel::{Rel, RelOp};
 use crate::rex::{Rex, RexOp};
 use crate::visit::{walk_rel, walk_rex, Visitor};
-use partiql_types::{PartiqlNoIdShapeBuilder, PartiqlShape, ShapeResultError, Static};
+use partiql_types::{
+    PartiqlNoIdShapeBuilder, PartiqlShape, ShapeResultError, Static, StructConstraint, StructField,
+};
 use partiql_value::datum::Datum;
 use partiql_value::{DateTime, Graph, Value};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter, Write};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// One broken invariant, at a path from the plan root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -642,7 +645,198 @@ fn literal_fits(value: &Value, ty: &PartiqlShape) -> bool {
 
 /// Equal (`==`) and with equal unspecified-parameter flags, which `==` ignores.
 fn same_type(a: &PartiqlShape, b: &PartiqlShape) -> bool {
-    a == b && same_params(a, b)
+    ShapeEq::default().shape(a, b) && same_params(a, b)
+}
+
+/// `a == b` for shapes, in time linear in their size. `==` looks a struct's field list (and a
+/// union's members) up in a hashed set, which hashes the whole subtree below it, at every level:
+/// comparing two deep rows with it is quadratic in their depth. `ShapeEq` walks every shape
+/// that nests others itself (structs, unions, collections and maps) and compares sets as
+/// `IndexSet` equality does (same size, and every element of one equal to one of the other),
+/// pairing elements by a structural hash computed once per shape, so that only pairs whose
+/// hashes agree are walked. Leaves (scalars, `DYNAMIC`, `Undefined`) are compared with `==`.
+#[derive(Default)]
+struct ShapeEq {
+    /// Structural hashes of the shapes hashed so far, by address (the shapes are borrowed for
+    /// the whole comparison).
+    hashes: HashMap<*const PartiqlShape, u64>,
+}
+
+impl ShapeEq {
+    fn shape(&mut self, a: &PartiqlShape, b: &PartiqlShape) -> bool {
+        match (a, b) {
+            (PartiqlShape::AnyOf(x), PartiqlShape::AnyOf(y)) => set_eq(
+                self,
+                &x.types().collect::<Vec<_>>(),
+                &y.types().collect::<Vec<_>>(),
+                Self::shape,
+                Self::shape_hash,
+            ),
+            (PartiqlShape::Static(x), PartiqlShape::Static(y)) => {
+                x.ty_id() == y.ty_id()
+                    && x.is_nullable() == y.is_nullable()
+                    && match (x.ty(), y.ty()) {
+                        (Static::Bag(s), Static::Bag(t)) => {
+                            self.shape(s.element_type(), t.element_type())
+                        }
+                        (Static::Array(s), Static::Array(t)) => {
+                            self.shape(s.element_type(), t.element_type())
+                        }
+                        (Static::Map(s), Static::Map(t)) => {
+                            self.shape(s.key_type(), t.key_type())
+                                && self.shape(s.value_type(), t.value_type())
+                        }
+                        (Static::Struct(s), Static::Struct(t)) => set_eq(
+                            self,
+                            &s.constraints().iter().collect::<Vec<_>>(),
+                            &t.constraints().iter().collect::<Vec<_>>(),
+                            Self::constraint,
+                            Self::constraint_hash,
+                        ),
+                        // Scalars, or two different kinds (`==` compares the variant first).
+                        (s, t) => s == t,
+                    }
+            }
+            // Leaves, or two different kinds.
+            _ => a == b,
+        }
+    }
+
+    fn constraint(&mut self, c: &StructConstraint, d: &StructConstraint) -> bool {
+        match (c, d) {
+            (StructConstraint::FieldList(v), StructConstraint::FieldList(w)) => {
+                v.len() == w.len() && v.iter().zip(w).all(|(f, g)| self.field(f, g))
+            }
+            (StructConstraint::Fields(v), StructConstraint::Fields(w)) => set_eq(
+                self,
+                &v.iter().collect::<Vec<_>>(),
+                &w.iter().collect::<Vec<_>>(),
+                Self::field,
+                Self::field_hash,
+            ),
+            // Flags, or two different kinds (`==` compares the variant first).
+            (c, d) => c == d,
+        }
+    }
+
+    fn field(&mut self, f: &StructField, g: &StructField) -> bool {
+        f.name() == g.name() && f.is_optional() == g.is_optional() && self.shape(f.ty(), g.ty())
+    }
+
+    /// A hash of `shape` that agrees with [`ShapeEq::shape`]: equal shapes hash equally
+    /// (sets hash independently of their order). Each shape is hashed once.
+    fn shape_hash(&mut self, shape: &PartiqlShape) -> u64 {
+        let key: *const PartiqlShape = shape;
+        if let Some(h) = self.hashes.get(&key) {
+            return *h;
+        }
+        let mut h = DefaultHasher::new();
+        std::mem::discriminant(shape).hash(&mut h);
+        match shape {
+            PartiqlShape::AnyOf(a) => {
+                let members: Vec<u64> = a.types().map(|t| self.shape_hash(t)).collect();
+                unordered(&members).hash(&mut h);
+            }
+            PartiqlShape::Static(st) => {
+                st.ty_id().hash(&mut h);
+                st.is_nullable().hash(&mut h);
+                std::mem::discriminant(st.ty()).hash(&mut h);
+                match st.ty() {
+                    Static::Bag(b) => self.shape_hash(b.element_type()).hash(&mut h),
+                    Static::Array(a) => self.shape_hash(a.element_type()).hash(&mut h),
+                    Static::Map(m) => {
+                        self.shape_hash(m.key_type()).hash(&mut h);
+                        self.shape_hash(m.value_type()).hash(&mut h);
+                    }
+                    Static::Struct(s) => {
+                        let cs: Vec<u64> = s
+                            .constraints()
+                            .iter()
+                            .map(|c| self.constraint_hash(c))
+                            .collect();
+                        unordered(&cs).hash(&mut h);
+                    }
+                    // Scalars: their own hash agrees with their `==`.
+                    other => other.hash(&mut h),
+                }
+            }
+            other => other.hash(&mut h),
+        }
+        let h = h.finish();
+        self.hashes.insert(key, h);
+        h
+    }
+
+    fn constraint_hash(&mut self, c: &StructConstraint) -> u64 {
+        let mut h = DefaultHasher::new();
+        std::mem::discriminant(c).hash(&mut h);
+        match c {
+            StructConstraint::FieldList(v) => {
+                for f in v {
+                    self.field_hash(f).hash(&mut h);
+                }
+            }
+            StructConstraint::Fields(v) => {
+                let fs: Vec<u64> = v.iter().map(|f| self.field_hash(f)).collect();
+                unordered(&fs).hash(&mut h);
+            }
+            other => other.hash(&mut h),
+        }
+        h.finish()
+    }
+
+    fn field_hash(&mut self, f: &StructField) -> u64 {
+        let mut h = DefaultHasher::new();
+        f.name().hash(&mut h);
+        f.is_optional().hash(&mut h);
+        self.shape_hash(f.ty()).hash(&mut h);
+        h.finish()
+    }
+}
+
+/// An order-independent combination of element hashes (as `partiql-types` hashes a set).
+fn unordered(hashes: &[u64]) -> (usize, u64, u64) {
+    hashes
+        .iter()
+        .fold((hashes.len(), 0u64, 0u64), |(n, sum, xor), h| {
+            (n, sum.wrapping_add(*h), xor ^ h)
+        })
+}
+
+/// `IndexSet` equality of two sets (as slices of distinct elements) under `eq`: the same size,
+/// and every element of `xs` equal to one of `ys`. Every element is hashed (by `hash`, which
+/// agrees with `eq`), and `eq` runs only on pairs whose hashes agree, so a comparison that
+/// fails never walks a subtree and each element is walked against its partner alone. While the
+/// sets are in the same order each element is paired with the one at its position; from the
+/// first that differs, the rest of `xs` is looked up among the rest of `ys` by hash. (The
+/// elements before it are matched pairwise, and a set's elements are distinct, so none of the
+/// rest equals one of them.)
+fn set_eq<T: ?Sized>(
+    cx: &mut ShapeEq,
+    xs: &[&T],
+    ys: &[&T],
+    eq: fn(&mut ShapeEq, &T, &T) -> bool,
+    hash: fn(&mut ShapeEq, &T) -> u64,
+) -> bool {
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let hx: Vec<u64> = xs.iter().map(|x| hash(cx, x)).collect();
+    let hy: Vec<u64> = ys.iter().map(|y| hash(cx, y)).collect();
+    let Some(first) = (0..xs.len()).find(|&i| !(hx[i] == hy[i] && eq(cx, xs[i], ys[i]))) else {
+        return true;
+    };
+    let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (k, h) in hy.iter().enumerate().skip(first) {
+        by_hash.entry(*h).or_default().push(k);
+    }
+    (first..xs.len()).all(|i| {
+        by_hash.get(&hx[i]).is_some_and(|ks| {
+            ks.iter()
+                // `xs[first]` was already compared with `ys[first]` if their hashes agree.
+                .any(|&k| !(i == first && k == first) && eq(cx, xs[i], ys[k]))
+        })
+    })
 }
 
 /// Compares the `TypeParams` of two shapes that are `==`, position by position.
