@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796939065712,
+  "lastUpdate": 1796940984361,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -60571,6 +60571,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 17449,
             "range": "± 212",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "754dd728112374eb83bcedfd8c9ae57bcececd3b",
+          "message": "feat(irgen): option to plan WITH references as variables (#809)\n\n* feat(irgen): option to plan WITH references as variables\n\nAdds `PlannerOptions::inline_with`, default `true` (references are\ninlined, as before). With `false`, the `RelWith` opens a scope whose\nbindings are its elements, seen by its input and by each later element;\na reference to the i-th element is a `RexVar` at offset i of that scope,\ntyped as the element's query, and does not report the element's problems\nagain. Each element in the `RelWith` keeps its own query's type, so a\nconsumer that renders SQL from the plan can write `FROM cte1` instead of\nrepeating the element's query. Name resolution is unchanged.\n\nCloses #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: a WITH element is never the binding of an unknown field\n\nWith `inline_with` false, the WITH elements are bindings of a scope,\nso an unqualified name that matched no field of the query blocks'\nbindings could resolve as a field of an element that was not planned\n(typed DYNAMIC), losing its VAR_REF_NOT_FOUND. The elements are now\nfound by their name only, and are not listed among the names in scope\nin a problem message, as when they are inlined. A test compares the\nproblems of both modes over the WITH name-resolution cases.\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: charge a lookup among WITH variables as among inlined elements\n\nWith `inline_with` false, every name and field lookup counted the WITH\nelements' bindings, even when an inner scope bound the name, so a\nstatement of some 3,000 elements passed the plan size limit only in\nthat mode. A name lookup now charges the elements only when it reaches\ntheir scope, as a lookup among inlined elements does, and a field\nlookup does not count them. Doc comments say that only ALWAYS_MISSING\nproblems are not reported again.\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: WITH variables cost no more than inlined elements\n\nWith `inline_with` false, each element's binding was charged its type\nsize again, though it takes the element's type rather than copying it,\nso a wide element passed the plan size limit only in that mode; the\ncharge is dropped. A qualified name no longer scans the WITH scope,\nwhose bindings have no qualifier, so an ambiguous name of several parts\ndoes no work per element. The docs say that the plan as variables is\nsmaller and less deeply nested than when inlined.\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: document WITH variables in the crate docs; more parity tests\n\nThe crate docs name the `inline_with` option, and its docs say what\nholds: planning as variables charges no more of the plan size and nests\nno deeper than inlining. Tests pin that a chain of elements past the\nplan size limit when inlined plans as variables, and that problems are\nthe same in both modes for names under WHERE, GROUP BY, ORDER BY,\nLIMIT/OFFSET, a set operation's side and a correlated right side.\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* ir, irgen: document the RelWith scope of WITH variables\n\n`RelOp::With` and `RexOp::Var` now say that a `RelWith` whose\nreferences are variables opens a scope whose offsets index its\nelements, seen by its input and by each later element, and that the\nplan does not record whether references were inlined. The\n`inline_with` docs say that a consumer must be built for the setting\nits planner uses, since the element types mean different things in\neach mode.\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: pin WITH variable depths and lookup charges; review nits\n\nTests pin the scope and offset of WITH variables under a set\noperation's sides, a correlated FROM subquery, HAVING and ORDER BY, a\nWITH variable under EXCLUDE, an element nested past the limit (caught\nbefore typing, so the plan keeps it), and both arms that decide whether\na lookup is charged for the elements (a name bound twice, which is not;\na name no scope binds, which is). The mode test helpers share one\nplanning helper. The RelOp::With doc keeps the IR's scope rule and no\nlonger names a producer's option; the CHANGELOG line is shorter.\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: pin the wide WITH element under the limit; doc wording\n\nThe wide-element test now asserts that the statement plans without\nproblems in both modes, so it sits under the plan size limit and a\nsecond charge of the element's type would pass it. Doc fixes: a missing\nword in the with.rs module doc, and the MAX_PLAN_SIZE and\nlocal_names_text paragraphs reflowed.\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: say why the WITH nesting check is a guard for variables\n\nThe comment on `with_element` now also covers WITH references as\nvariables: an element holds no other element, and the converter's\nnesting check catches one this deep first, so the check stays as a\nguard and `with_scope` ignores its flag. Comment only.\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: the WITH nesting check also bounds variables' types\n\nCorrects f3438ab: as variables, an element holds no other element's\nplan but carries its type, so a chain of elements can nest past the\nlimit in its types while its text stays flat, and `with_element`'s\ncheck is what catches it, replacing that element alone. The comments\nsay so, and a test pins it: a chain of 80 elements plans as variables\nwith one element an error node and one NESTING_TOO_DEEP. The check\nfails that test when skipped as variables.\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: match the WITH element's quoted name in the type-depth test\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: document the WITH chain nested through its types; assert message\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* irgen: pin the types around a WITH element nested through its types; changelog\n\nRefs #807\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T14:01:01-08:00",
+          "tree_id": "a10d82b82f1aa904a28358e193801a68f6b8243f",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/754dd728112374eb83bcedfd8c9ae57bcececd3b"
+        },
+        "date": 1796940982808,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 562794,
+            "range": "± 3783",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 872090,
+            "range": "± 2046",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 839945,
+            "range": "± 4707",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 869042,
+            "range": "± 2743",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 842634,
+            "range": "± 2807",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 872313,
+            "range": "± 3004",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 850243,
+            "range": "± 2593",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 877643,
+            "range": "± 2933",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 844414,
+            "range": "± 2526",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 872211,
+            "range": "± 3401",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1102507,
+            "range": "± 3297",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1429273,
+            "range": "± 4346",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1987971,
+            "range": "± 5083",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1257519,
+            "range": "± 3493",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1601066,
+            "range": "± 9599",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2155458,
+            "range": "± 3985",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4167,
+            "range": "± 15",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 39027,
+            "range": "± 134",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 76850,
+            "range": "± 503",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1187,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16161,
+            "range": "± 55",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 32949,
+            "range": "± 161",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 51640,
+            "range": "± 167",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 809910,
+            "range": "± 3409",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1637202,
+            "range": "± 5970",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13565246,
+            "range": "± 55677",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 84881380,
+            "range": "± 669127",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 165985575,
+            "range": "± 552676",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 512096781,
+            "range": "± 16409147",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 430334162,
+            "range": "± 2517271",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8258,
+            "range": "± 46",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2585,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 296,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 589,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1897,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5674,
+            "range": "± 23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14529,
+            "range": "± 86",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21214,
+            "range": "± 117",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17589,
+            "range": "± 92",
             "unit": "ns/iter"
           }
         ]
