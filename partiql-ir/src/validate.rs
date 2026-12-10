@@ -74,6 +74,7 @@ use partiql_value::{DateTime, Graph, Value};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter, Write};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::marker::PhantomData;
 
 /// One broken invariant, at a path from the plan root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -663,17 +664,19 @@ fn same_type(a: &PartiqlShape, b: &PartiqlShape) -> bool {
 // TODO: once `partiql-types` compares and hashes shapes in linear time itself (for example by
 // caching a structural hash), replace `ShapeEq` with `==`.
 #[derive(Default)]
-struct ShapeEq {
-    /// Structural hashes of the shapes hashed so far, by address (the shapes are borrowed for
-    /// the whole comparison).
+struct ShapeEq<'a> {
+    /// Structural hashes of the shapes hashed so far, by address. Every shape compared or
+    /// hashed is borrowed for `'a`, the life of this `ShapeEq`, so no key can be freed and its
+    /// address reused while the map holds it.
     hashes: HashMap<*const PartiqlShape, u64>,
+    shapes: PhantomData<&'a PartiqlShape>,
     /// Calls of `shape` and `shape_hash` so far: the work done, for the tests.
     #[cfg(test)]
     steps: usize,
 }
 
-impl ShapeEq {
-    fn shape(&mut self, a: &PartiqlShape, b: &PartiqlShape) -> bool {
+impl<'a> ShapeEq<'a> {
+    fn shape(&mut self, a: &'a PartiqlShape, b: &'a PartiqlShape) -> bool {
         #[cfg(test)]
         {
             self.steps += 1;
@@ -716,7 +719,7 @@ impl ShapeEq {
         }
     }
 
-    fn constraint(&mut self, c: &StructConstraint, d: &StructConstraint) -> bool {
+    fn constraint(&mut self, c: &'a StructConstraint, d: &'a StructConstraint) -> bool {
         match (c, d) {
             (StructConstraint::FieldList(v), StructConstraint::FieldList(w)) => {
                 v.len() == w.len() && v.iter().zip(w).all(|(f, g)| self.field(f, g))
@@ -733,13 +736,13 @@ impl ShapeEq {
         }
     }
 
-    fn field(&mut self, f: &StructField, g: &StructField) -> bool {
+    fn field(&mut self, f: &'a StructField, g: &'a StructField) -> bool {
         f.name() == g.name() && f.is_optional() == g.is_optional() && self.shape(f.ty(), g.ty())
     }
 
     /// A hash of `shape` that agrees with [`ShapeEq::shape`]: equal shapes hash equally
     /// (sets hash independently of their order). Each shape is hashed once.
-    fn shape_hash(&mut self, shape: &PartiqlShape) -> u64 {
+    fn shape_hash(&mut self, shape: &'a PartiqlShape) -> u64 {
         #[cfg(test)]
         {
             self.steps += 1;
@@ -785,7 +788,7 @@ impl ShapeEq {
         h
     }
 
-    fn constraint_hash(&mut self, c: &StructConstraint) -> u64 {
+    fn constraint_hash(&mut self, c: &'a StructConstraint) -> u64 {
         let mut h = DefaultHasher::new();
         std::mem::discriminant(c).hash(&mut h);
         match c {
@@ -803,7 +806,7 @@ impl ShapeEq {
         h.finish()
     }
 
-    fn field_hash(&mut self, f: &StructField) -> u64 {
+    fn field_hash(&mut self, f: &'a StructField) -> u64 {
         let mut h = DefaultHasher::new();
         f.name().hash(&mut h);
         f.is_optional().hash(&mut h);
@@ -830,12 +833,12 @@ fn unordered(hashes: &[u64]) -> (usize, u64, u64) {
 /// first that differs, the rest of `xs` is looked up among the rest of `ys` by hash. (The
 /// elements before it are matched pairwise, and a set's elements are distinct, so none of the
 /// rest equals one of them.)
-fn set_eq<T: ?Sized>(
-    cx: &mut ShapeEq,
-    xs: &[&T],
-    ys: &[&T],
-    eq: fn(&mut ShapeEq, &T, &T) -> bool,
-    hash: fn(&mut ShapeEq, &T) -> u64,
+fn set_eq<'a, T: ?Sized>(
+    cx: &mut ShapeEq<'a>,
+    xs: &[&'a T],
+    ys: &[&'a T],
+    eq: fn(&mut ShapeEq<'a>, &'a T, &'a T) -> bool,
+    hash: fn(&mut ShapeEq<'a>, &'a T) -> u64,
 ) -> bool {
     if xs.len() != ys.len() {
         return false;

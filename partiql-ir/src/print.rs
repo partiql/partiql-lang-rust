@@ -592,16 +592,12 @@ fn write_shape(out: &mut String, shape: &PartiqlShape) {
 pub(crate) fn is_canonical_struct(s: &StructType) -> bool {
     // The same as `*s == StructType::new_row(s.fields().cloned()) || *s == StructType::new_any()`,
     // decided by `s`'s own constraints: comparing would walk every nested type, at every level
-    // of a nested row. `new_any()` has no constraints. `new_row` has exactly these four, and
-    // with them `s.fields()` is the one field list, so its field list equals itself.
+    // of a nested row. `new_any()` has no constraints. `new_row` has exactly four: the three
+    // `is_row` checks (`Open(false)`, `Ordered(true)` and a field list) and
+    // `DuplicateAttrs(true)`; with them `s.fields()` is the one field list, so it equals itself.
     let c = s.constraints();
     c.is_empty()
-        || (c.len() == 4
-            && c.contains(&StructConstraint::Open(false))
-            && c.contains(&StructConstraint::Ordered(true))
-            && c.contains(&StructConstraint::DuplicateAttrs(true))
-            && c.iter()
-                .any(|k| matches!(k, StructConstraint::FieldList(_))))
+        || (c.len() == 4 && s.is_row() && c.contains(&StructConstraint::DuplicateAttrs(true)))
 }
 
 /// A name as written in a dump: bare if it is a non-empty run of ASCII letters, digits, `_` and
