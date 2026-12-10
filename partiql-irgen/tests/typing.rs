@@ -3647,6 +3647,51 @@ fn a_replaced_with_reference_under_a_set_operation_keeps_it() {
 }
 
 #[test]
+fn a_set_operation_the_plan_drops_is_dropped_beside_a_replaced_reference() {
+    // A UNION whose retyping fails is dropped the same way whether or not a reference elsewhere is
+    // replaced for its depth: the same problems, and no union kept.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let deep =
+        "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
+    let mut compared = 0;
+    for k in 0..=5 {
+        for inner in ["SELECT a FROM a0", "SELECT DISTINCT a FROM a0"] {
+            let a1 = nested_blocks(inner, k);
+            for other in ["nope", "<<{'a': 1.5e0}>>", "[{'a': 1}]"] {
+                let union = format!(
+                    "(SELECT VALUE z FROM (SELECT a1 AS c FROM t AS x UNION SELECT {other} AS c \
+                     FROM t AS x) AS z)"
+                );
+                let sql = |items: &str| {
+                    let sql = format!(
+                        "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [{items}] FROM t AS y"
+                    );
+                    let (p, problems) = plan_messages(&sql);
+                    let others: Vec<ProblemCode> = problems
+                        .iter()
+                        .map(|(c, _)| *c)
+                        .filter(|c| *c != ProblemCode::NestingTooDeep)
+                        .collect();
+                    let lost = matches!(root(&p).op(), RexOp::Error { .. });
+                    (sql, lost, others, p.dump().contains("Union"))
+                };
+                let (_, lost, others, union_kept) = sql(&union);
+                let (with_deep, deep_lost, deep_others, deep_union_kept) =
+                    sql(&format!("{union}, {deep}"));
+                // Only plans that are kept compare.
+                if lost || deep_lost {
+                    continue;
+                }
+                compared += 1;
+                assert_eq!(deep_others, others, "{with_deep}");
+                assert_eq!(deep_union_kept, union_kept, "{with_deep}");
+            }
+        }
+    }
+    assert!(compared > 0);
+}
+
+#[test]
 fn the_whole_plan_problem_respects_the_problem_limit() {
     // The plan is lost for its depth; `n` other problems are reported first. Up to the limit the
     // whole-plan problem is reported too; past it, the limit's own problem is the last.
