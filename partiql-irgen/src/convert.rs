@@ -1229,6 +1229,7 @@ impl<'p> Converter<'p> {
                         self.report(Problem::new(ProblemCode::InvalidType, why));
                         Rex::Error
                     }
+                    // As the reference reports it: see `ProblemCode::InternalError`.
                     Err(datetime::LitError::Rejected(why)) => {
                         self.report(Problem::new(ProblemCode::InternalError, why));
                         Rex::Error

@@ -7,13 +7,17 @@
 //!   ZONE` takes none);
 //! - `TIMESTAMP 'YYYY-MM-DD hh:mm:ss[.f]'`, one whitespace character between the date and the
 //!   time, with an offset as for `TIME`;
-//! - the precision is the one written, from 0 to 9, else 6, whatever digits the text has; a
-//!   fraction's digits past the ninth are dropped.
+//! - the precision is the one written, from 0 to 9, else 6, whatever digits the text has; the
+//!   value keeps the fraction as written, not rounded to the precision (`TIME(0) '12:00:00.5'`
+//!   holds half a second), as the reference's planner keeps it; a fraction's digits past the
+//!   ninth are dropped.
 //!
-//! The reference rejects other text, an offset `-00:00` and an offset beyond 18 hours: its
-//! parser or its planner fails, and it reports an
-//! [`ProblemCode::InternalError`](crate::ProblemCode::InternalError) (`tpc_h/tpc-h-03`); so does
-//! this planner, for the literal. A literal precision out of range, not an integer or not
+//! The reference rejects other text, an offset `-00:00` and an offset beyond 18 hours, and
+//! reports an [`ProblemCode::InternalError`](crate::ProblemCode::InternalError); so does this
+//! planner, for the literal. Its parser rejects text not of the form and a time zone clause the
+//! text does not agree with (the typing records `tpc_h/tpc-h-03` and others have text not of
+//! the form); its planner rejects text of the form that is no value, such as `2023-02-29`,
+//! `24:00:00` or those offsets (no record has such a literal). A literal precision out of range, not an integer or not
 //! alone (`TIME(10)`, `TIME(1.5)`, `TIME(3, 4)`) is an
 //! [`ProblemCode::InvalidType`](crate::ProblemCode::InvalidType), as the same parameter of a
 //! `CAST` target is (the reference parser rejects all three; it wraps a precision beyond 32
@@ -449,10 +453,30 @@ mod tests {
             literal(&no_tz, "2024-01-01 00:00:00").unwrap().1,
             LitType::Timestamp(6)
         );
+        // The value keeps the fraction the precision does not hold.
         let p0 = [with_precision("TIMESTAMP", 0)];
         assert_eq!(
-            literal(&p0, "2024-01-01 00:00:00.5").unwrap().1,
-            LitType::Timestamp(0)
+            literal(&p0, "2024-01-01 00:00:00.5").unwrap(),
+            (
+                DateTime::from_ymdhms_nano_offset_minutes(
+                    2024,
+                    NonZeroU8::new(1).unwrap(),
+                    1,
+                    0,
+                    0,
+                    0,
+                    500_000_000,
+                    None
+                ),
+                LitType::Timestamp(0)
+            )
+        );
+        assert_eq!(
+            literal(&[with_precision("TIME", 0)], "12:00:00.5").unwrap(),
+            (
+                DateTime::from_hms_nano(12, 0, 0, 500_000_000),
+                LitType::Time(0)
+            )
         );
         for bad in [
             "2024-01-01T00:00:00",

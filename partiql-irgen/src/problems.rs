@@ -72,8 +72,11 @@ pub enum ProblemCode {
     /// A broken invariant: the query holds a node the planner cannot handle (e.g. a parse-error
     /// placeholder), or the session or a catalog fails a lookup (e.g. its current catalog is
     /// missing). Problems the query causes have their own codes, except one: a datetime literal
-    /// whose text is not a value of its type (`DATE '2024-02-30'`), which the reference typing
-    /// results report with this code (`tpc_h/tpc-h-03`); the literal is an error node.
+    /// whose text the reference rejects, which it reports with this code. Its records have text
+    /// not of the literal's form (`DATE ':2'`, `tpc_h/tpc-h-03`); text of the right form that is
+    /// no value (`DATE '2023-02-29'`) fails in the reference's planner, which reports such a
+    /// failure with this code too, though no record has one of these literals. The literal is
+    /// an error node.
     InternalError,
     /// The query uses a construct this planner does not type yet.
     NotImplemented,

@@ -286,6 +286,10 @@ fn datetime_literals() {
 /// A datetime literal the reference rejects is an error node: text that is not a value of its
 /// type is an internal error there, a precision out of range an invalid type; an interval or
 /// a type form the reference does not parse is not implemented.
+///
+/// Only text not of the literal's form (`DATE ':2'`) has a typing record (`tpc_h/tpc-h-03`).
+/// The other rows follow the reference's parser and planner source, not a record: a record
+/// that disagrees with one of them is new information, not a regression.
 #[test]
 fn datetime_literals_the_reference_rejects() {
     for (sql, code) in [
