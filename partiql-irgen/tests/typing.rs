@@ -2631,6 +2631,35 @@ fn unpivot_of_a_dynamic_value_binds_dynamic_keys() {
         ty("SELECT VALUE k FROM opens AS o, UNPIVOT o AS v AT k"),
         bag(string())
     );
+    // A VARIANT value is typed as a DYNAMIC one.
+    assert_eq!(
+        ty("SELECT k, v FROM variants AS x, UNPIVOT x.v AS v AT k"),
+        bag(row(&[
+            ("k", PartiqlShape::Dynamic),
+            ("v", PartiqlShape::Dynamic)
+        ]))
+    );
+}
+
+#[test]
+fn unpivot_of_a_value_that_is_not_a_struct_names_its_type() {
+    for (sql, kind) in [
+        ("SELECT VALUE v FROM UNPIVOT 1 AS v AT k", "INTEGER"),
+        ("SELECT VALUE v FROM UNPIVOT [1] AS v AT k", "ARRAY"),
+        (
+            "SELECT VALUE v FROM t AS x, UNPIVOT x.b AS v AT k",
+            "STRING",
+        ),
+    ] {
+        let m = messages(sql);
+        assert_eq!(
+            m,
+            [format!(
+                "not implemented yet: UNPIVOT of a value that is not a struct ({kind})"
+            )],
+            "{sql}"
+        );
+    }
 }
 
 /// The value of the first field of the left side's projection of a set operation.

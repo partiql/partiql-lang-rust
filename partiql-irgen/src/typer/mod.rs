@@ -657,7 +657,9 @@ impl<'s> Typer<'s> {
     /// `UNPIVOT x AS v AT k`, as in the reference typing results: over a `ROW` the key is a
     /// `STRING` and the value the type of its fields when they all have one, else `DYNAMIC` (an
     /// empty row too); over an open `STRUCT` the key is a `STRING` and the value `DYNAMIC`; over
-    /// a `DYNAMIC` value both are `DYNAMIC` (it may be a map, whose keys need not be strings).
+    /// a `DYNAMIC` or `VARIANT` value both are `DYNAMIC` (it may be a map, whose keys need not be
+    /// strings). Over another value it reports [`ProblemCode::NotImplemented`], naming the
+    /// value's type.
     fn unpivot(&mut self, rel: &Rel, rex: &Rex, outer: &Scopes) -> TypedRel {
         let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
         let string = || PartiqlShape::of(Static::String);
@@ -670,13 +672,16 @@ impl<'s> Typer<'s> {
                 None => None,
             },
             Some(ShapeKind::Struct) => Some((string(), PartiqlShape::Dynamic)),
-            Some(ShapeKind::Dynamic) => Some((PartiqlShape::Dynamic, PartiqlShape::Dynamic)),
+            Some(ShapeKind::Dynamic | ShapeKind::Variant) => {
+                Some((PartiqlShape::Dynamic, PartiqlShape::Dynamic))
+            }
             _ => None,
         };
         let Some((key, value)) = types else {
+            let kind = t.ty.kind().map_or("DYNAMIC", |k| k.name());
             self.report(
                 ProblemCode::NotImplemented,
-                "not implemented yet: UNPIVOT of a value that is not a struct",
+                format!("not implemented yet: UNPIVOT of a value that is not a struct ({kind})"),
             );
             return self.error_rel(rel);
         };
