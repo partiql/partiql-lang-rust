@@ -643,3 +643,44 @@ pub(crate) fn bare_map_var() -> ast::VarRef {
         qualifier: ast::ScopeQualifier::Unqualified,
     }
 }
+
+/// The right side of an `IN` predicate: a value written alone in parentheses, `x IN (e)`, is a
+/// list of that one value spanning the parentheses (`x IN (1)` is `x IN [1]`), unless the
+/// value is a query, a graph match (a bag of bindings, as a query is) or already a list or a
+/// bag. Without the parentheses (`x IN e`)
+/// the value is the collection itself. `rhs` was parsed from `text[lo..hi]`; the parentheses
+/// of a lone value make no node, so its node is narrower than that text.
+pub(crate) fn in_rhs<Id: NodeIdGenerator>(
+    state: &mut ParserState<'_, Id>,
+    text: &str,
+    rhs: Expr,
+    lo: ByteOffset,
+    hi: ByteOffset,
+) -> Expr {
+    let kept = match &rhs {
+        Expr::Error | Expr::Query(_) | Expr::GraphMatch(_) | Expr::List(_) | Expr::Bag(_) => true,
+        Expr::Lit(l) => matches!(l.node, Lit::ListLit(_) | Lit::BagLit(_)),
+        _ => false,
+    };
+    if kept {
+        return rhs;
+    }
+    let (start, end) = (lo.to_usize(), hi.to_usize());
+    let parenthesized = text
+        .get(start..end)
+        .is_some_and(|t| t.starts_with('(') && t.ends_with(')'))
+        && state
+            .locations
+            .get(&rhs.id())
+            .is_some_and(|l| l.start.0.to_usize() > start || l.end.0.to_usize() < end);
+    if parenthesized {
+        Expr::List(state.node(
+            ast::List {
+                values: vec![Box::new(rhs)],
+            },
+            lo..hi,
+        ))
+    } else {
+        rhs
+    }
+}
