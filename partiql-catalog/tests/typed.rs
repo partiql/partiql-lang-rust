@@ -115,6 +115,24 @@ fn identifier_parts_and_display() {
     assert!(Identifier::regular_parts(Vec::<String>::new()).is_none());
 }
 
+/// A delimited part prints in double quotes, so that it reads apart from a regular part of the
+/// same letters; a regular part prints bare.
+#[test]
+fn ident_part_display_quotes_delimited_parts() {
+    assert_eq!(IdentPart::regular("foo").to_string(), "foo");
+    assert_eq!(IdentPart::regular("Foo").to_string(), "Foo");
+    assert_eq!(IdentPart::delimited("Foo").to_string(), "\"Foo\"");
+    assert_eq!(IdentPart::delimited("foo").to_string(), "\"foo\"");
+    assert_ne!(
+        IdentPart::delimited("Foo").to_string(),
+        IdentPart::regular("foo").to_string()
+    );
+    assert_eq!(IdentPart::delimited("").to_string(), "\"\"");
+    // An embedded `"` is printed as is, not doubled. This pins the current output, not a
+    // settled choice: whether to double it is #811.
+    assert_eq!(IdentPart::delimited("a\"b").to_string(), "\"a\"b\"");
+}
+
 /// Identifier equality compares the text only.
 #[test]
 fn identifier_equality_ignores_regular_flag() {

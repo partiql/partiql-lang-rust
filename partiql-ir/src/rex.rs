@@ -138,7 +138,9 @@ pub enum RexOp {
     /// ([`crate::RelType::fields`]). Which operators open a scope, and whether a `Join`'s right
     /// side sees its left's fields, are fixed together with the typed planner (planned, not yet
     /// in this repository); until then [`crate::validate`] does not check `scope` or `offset`.
-    /// A [`crate::RelOp::Correlate`]'s right side does see its left.
+    /// A [`crate::RelOp::Correlate`]'s right side does see its left. A
+    /// [`crate::RelOp::With`] whose references are variables opens a scope that is not a
+    /// relation's schema: its `offset` indexes the `elements` (see [`crate::RelOp::With`]).
     #[non_exhaustive]
     Var { scope: u32, offset: u32 },
 }

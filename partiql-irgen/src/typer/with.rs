@@ -11,12 +11,30 @@
 //!   an element's type there is not the type of its value: the elements are for information
 //!   only, as every reference is inlined, and no lowering reads them. An element that is not
 //!   planned stays an error node typed `DYNAMIC`.
+//!
+//! With [`crate::PlannerOptions::inline_with`] `false`, the elements are typed and resolved the
+//! same way, but nothing is inlined: the `RelWith` opens a scope whose bindings are its elements
+//! (each typed as its query), which its input and each later element see, outside the scopes
+//! they open; a reference to an element is a variable of that scope, typed as the element's
+//! query, and does not report the element's `ALWAYS_MISSING` problems again. An element is
+//! found by its name only, after the bindings of every other scope, with a name lookup charged
+//! as among inlined elements, never as the binding that has a field of an unqualified name nor
+//! by a qualified name. Each element in the `RelWith` keeps its own query's type, as a lowering
+//! reads it. With no copies, planning charges no more of [`crate::MAX_PLAN_SIZE`] than when
+//! inlined and the plan nests no deeper, so past [`crate::MAX_PLAN_SIZE`] or
+//! [`crate::MAX_NESTING`] a statement may plan as variables where it does not when inlined.
+//! But each element carries the earlier element's type one level deeper, so a chain of
+//! elements can nest past `ELEMENT_NESTING` through its types alone, with its query text
+//! flat: that element becomes an error node typed `DYNAMIC`, with `NESTING_TOO_DEEP`, and later
+//! references to it see `DYNAMIC`.
 
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};
 use partiql_types::PartiqlShape;
 
-use super::scope::{Scopes, Strategy};
+use std::rc::Rc;
+
+use super::scope::{Binding, Scopes, Strategy};
 use super::{plan_size, rex_deeper_than, shapes, Typed, TypedRel, Typer};
 use crate::internal::{Rel, Rex};
 use crate::problems::ProblemCode;
@@ -43,27 +61,19 @@ impl Typer<'_> {
         elements: &[(String, Rex)],
         outer: &Scopes,
     ) -> TypedRel {
+        if !self.inline_with {
+            return self.with_scope(input, elements, outer);
+        }
         let visible = self.withs.len();
         for (name, rex) in elements {
             let before = self.recurring_missing;
-            let mut typed = self.rex(rex, outer, Strategy::Local);
-            let mut recurring = self.recurring_missing.saturating_sub(before);
-            // An element inlines the earlier ones, so a chain of them could nest without bound;
-            // past the limit where it sits in the plan (under the statement's `SELECT` and its
-            // `RelWith`), the element is an error node, and the rest of the plan is kept.
-            if rex_deeper_than(&typed.rex, ELEMENT_NESTING) {
-                typed = self.error(
-                    ProblemCode::NestingTooDeep,
-                    format!(
-                        "the WITH element {} is nested too deeply (limit: {} plan levels)",
-                        crate::convert::quoted(name),
-                        crate::MAX_NESTING
-                    ),
-                    PartiqlShape::Dynamic,
-                );
-                // An error node has no calls to report again.
-                recurring = 0;
-            }
+            let (typed, too_deep) = self.with_element(name, rex, outer);
+            // An element too deep is an error node, which has no calls to report again.
+            let recurring = if too_deep {
+                0
+            } else {
+                self.recurring_missing.saturating_sub(before)
+            };
             let size = plan_size(&typed.rex);
             self.withs.push(Element {
                 name: name.clone(),
@@ -83,6 +93,71 @@ impl Typer<'_> {
             missing: input.missing,
             qualifiers: input.qualifiers,
         }
+    }
+
+    /// `WITH elements input` with references as variables ([`crate::PlannerOptions::inline_with`]
+    /// `false`): the elements are the bindings of a scope over `outer`, each typed seeing the
+    /// earlier ones, then `input` seeing all of them.
+    fn with_scope(&mut self, input: &Rel, elements: &[(String, Rex)], outer: &Scopes) -> TypedRel {
+        let mut schema: Rc<Vec<Binding>> = Rc::new(Vec::with_capacity(elements.len()));
+        let mut typed_elements = Vec::with_capacity(elements.len());
+        for (name, rex) in elements {
+            let (typed, _) = self.with_element(name, rex, &outer.push(Rc::clone(&schema)));
+            // The binding takes the element's type, not a copy (as an inlined element is kept
+            // uncharged), and the scope above was dropped, so this does not copy the bindings.
+            Rc::make_mut(&mut schema).push(Binding {
+                name: name.clone(),
+                ty: typed.ty,
+                missing: typed.missing,
+                qualifier: None,
+                with_element: true,
+            });
+            typed_elements.push(WithElement::new(name.clone(), typed.rex));
+        }
+        let input = self.rel(input, &outer.push(schema));
+        TypedRel {
+            rel: IrRel::with(input.rel.ty().clone(), input.rel, typed_elements),
+            missing: input.missing,
+            qualifiers: input.qualifiers,
+        }
+    }
+
+    /// The element `name AS (rex)`, typed in `scopes`, and whether it nests too deeply (it is
+    /// then an error node).
+    fn with_element(&mut self, name: &str, rex: &Rex, scopes: &Scopes) -> (Typed, bool) {
+        // The references in the element's own query are left to this check
+        // ([`Typer::with_reference`]).
+        let in_element = std::mem::replace(&mut self.in_element, true);
+        let typed = self.rex(rex, scopes, Strategy::Local);
+        self.in_element = in_element;
+        // An inlined element holds the earlier ones, so a chain of them could nest without
+        // bound; past the limit where it sits in the plan (under the statement's `SELECT` and its
+        // `RelWith`), the element is an error node, and the rest of the plan is kept. As
+        // variables, an element holds no other element's plan but does carry its type, so a
+        // chain of elements can still nest past the limit in its types: the check catches that
+        // too. (`with_scope` ignores the flag only because it reports no problems again.)
+        if rex_deeper_than(&typed.rex, ELEMENT_NESTING) {
+            let error = self.error(
+                ProblemCode::NestingTooDeep,
+                format!(
+                    "the WITH element {} is nested too deeply (limit: {} plan levels)",
+                    crate::convert::quoted(name),
+                    crate::MAX_NESTING
+                ),
+                PartiqlShape::Dynamic,
+            );
+            return (error, true);
+        }
+        (typed, false)
+    }
+
+    /// Whether `rex`, seen by its parents as `ty`, is a WITH reference replaced for its depth
+    /// ([`Typer::with_reference`]): an error node typed as its copy, a query. Every other error
+    /// node is seen as DYNAMIC or MISSING (checked in [`Typer::error`]).
+    pub(super) fn is_replaced_reference(&self, rex: &IrRex, ty: &PartiqlShape) -> bool {
+        self.bound_references
+            && matches!(rex.op(), IrRexOp::Error { .. })
+            && !matches!(ty, PartiqlShape::Undefined | PartiqlShape::Dynamic)
     }
 
     /// The index of the first visible WITH element named by `head` (the first part of `id`),
@@ -107,9 +182,22 @@ impl Typer<'_> {
     }
 
     /// A reference to the `index`-th visible WITH element: a copy of its typed query, charged to
-    /// the plan size. The copy adds the depth of the place it is inlined; only the check of the
-    /// whole plan bounds that, so a reference that nests too deeply loses the statement
-    /// ([#801](https://github.com/partiql/partiql-lang-rust/issues/801)).
+    /// the plan size. The copy adds the depth of the place it is inlined: when bounding references
+    /// ([`Typer::bounding_references`]), a copy deeper than the levels left there (past
+    /// [`Typer::depth`]) is an error node, and the rest of the plan is kept.
+    ///
+    /// Such an error node is seen by its parents as the copy (its type and MISSING flag), so they
+    /// keep and drop what they did with the copy. The plan is then knowingly inconsistent under
+    /// it: the node is DYNAMIC, and its parents' casts and overloads were chosen for the copy's
+    /// type. The statement reports NESTING_TOO_DEEP, so such a plan is not to be evaluated.
+    ///
+    /// TODO(https://github.com/partiql/partiql-lang-rust/issues/801): the depth left is a lower
+    /// bound ([`Typer::depth`]), so a reference under an implicit cast, a star item's union or a
+    /// correlated join's filter can still lose the whole statement, and a copy deep because of its
+    /// type cannot be saved. A replaced reference reports its problem when it is typed, before its
+    /// parents decide whether to keep it, so one in a part the plan then drops (a branch that
+    /// cannot be taken, the arguments of a call that does not resolve) still reports
+    /// NESTING_TOO_DEEP, although the plan does not hold it.
     pub(super) fn with_reference(&mut self, index: u32) -> Typed {
         let Some((size, recurring)) = self
             .withs
@@ -127,6 +215,33 @@ impl Typer<'_> {
                 rex: IrRex::error(),
                 ty: PartiqlShape::Dynamic,
                 missing: false,
+            };
+        }
+        self.inlined = true;
+        // Walking the copy costs no more than the copy, charged above.
+        let left = crate::MAX_NESTING.saturating_sub(self.depth);
+        if self.bound_references
+            && !self.in_element
+            && rex_deeper_than(&self.withs[index as usize].typed.rex, left)
+        {
+            let element = &self.withs[index as usize];
+            let name = crate::convert::quoted(&element.name);
+            // Its parents see the copy's type, so they keep and drop the same parts as when the
+            // statement was typed without bounding references. An error node has no calls to
+            // report again.
+            let (ty, missing) = (element.typed.ty.clone(), element.typed.missing);
+            self.report(
+                ProblemCode::NestingTooDeep,
+                format!(
+                    "the WITH element {name} is nested too deeply where it is referenced (limit: \
+                     {} plan levels)",
+                    crate::MAX_NESTING
+                ),
+            );
+            return Typed {
+                rex: IrRex::error(),
+                ty,
+                missing,
             };
         }
         // The reference retypes the element's typed query where it is referenced, which reports
@@ -161,11 +276,18 @@ impl Typer<'_> {
     }
 
     /// The relation of a `SELECT VALUE` of type `ty`, with its exclusion variables typed `ty`
-    /// (see [`Typer::retype_exclusions`]) and, over a `RelWith`, each element's query typed `ty`
-    /// too, as the reference records both.
+    /// (see [`Typer::retype_exclusions`]) and, over a `RelWith` whose references are inlined,
+    /// each element's query typed `ty` too, as the reference records both.
     pub(super) fn retype_for_select(&mut self, rel: IrRel, ty: &PartiqlShape) -> IrRel {
         let (rel_ty, op) = rel.into_parts();
         match op {
+            IrRelOp::With {
+                input, elements, ..
+            } if !self.inline_with => {
+                // An element keeps its own query's type, as a lowering reads it.
+                let input = self.retype_exclusions(*input, ty);
+                IrRel::with(rel_ty, input, elements)
+            }
             IrRelOp::With {
                 input, elements, ..
             } => {

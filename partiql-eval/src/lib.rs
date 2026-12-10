@@ -785,7 +785,7 @@ mod tests {
         lg.add_flow_with_branch_num(project, sink, 0);
 
         let out = evaluate(lg, join_data());
-        println!("{:?}", &out);
+        println!("{:?}", out);
 
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
@@ -827,7 +827,7 @@ mod tests {
         lg.add_flow_with_branch_num(project, sink, 0);
 
         let out = evaluate(lg, join_data_sensors());
-        println!("{:?}", &out);
+        println!("{:?}", out);
 
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
@@ -872,7 +872,7 @@ mod tests {
         lg.add_flow_with_branch_num(project, sink, 0);
 
         let out = evaluate(lg, join_data_sensors_with_empty_table());
-        println!("{:?}", &out);
+        println!("{:?}", out);
 
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
@@ -922,7 +922,7 @@ mod tests {
         lg.add_flow_with_branch_num(project, sink, 0);
 
         let out = evaluate(lg, join_data_sensors_with_empty_table());
-        println!("{:?}", &out);
+        println!("{:?}", out);
 
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
@@ -1016,7 +1016,7 @@ mod tests {
         lg.add_flow(project, sink);
 
         let out = evaluate(lg, case_when_data());
-        println!("{:?}", &out);
+        println!("{:?}", out);
 
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
@@ -1058,7 +1058,7 @@ mod tests {
         lg.add_flow(project, sink);
 
         let out = evaluate(lg, case_when_data());
-        println!("{:?}", &out);
+        println!("{:?}", out);
 
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
@@ -1099,7 +1099,7 @@ mod tests {
         lg.add_flow(project, sink);
 
         let out = evaluate(lg, case_when_data());
-        println!("{:?}", &out);
+        println!("{:?}", out);
 
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
@@ -1141,7 +1141,7 @@ mod tests {
         lg.add_flow(project, sink);
 
         let out = evaluate(lg, case_when_data());
-        println!("{:?}", &out);
+        println!("{:?}", out);
 
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
@@ -1384,7 +1384,7 @@ mod tests {
         lg.add_flow(expq, sink);
 
         let out = evaluate(lg, MapBindings::default());
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Integer(42));
     }
 
@@ -1398,7 +1398,7 @@ mod tests {
             lg.add_flow(expq, sink);
 
             let out = evaluate(lg, MapBindings::default());
-            println!("{:?}", &out);
+            println!("{:?}", out);
             assert_eq!(out, expected);
         }
         let list = ValueExpr::Lit(Box::new(Value::List(Box::new(list![1, 2, 3])).into()));
@@ -1460,7 +1460,7 @@ mod tests {
         lg.add_flow(project, sink);
 
         let out = evaluate(lg, data_3_tuple());
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
                 tuple![("b", 1)],
@@ -1486,7 +1486,7 @@ mod tests {
         lg.add_flow(project, sink);
 
         let out = evaluate(lg, data_3_tuple());
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
                 tuple![("a", 1)],
@@ -1523,7 +1523,7 @@ mod tests {
         lg.add_flow(select_value, sink);
 
         let out = evaluate(lg, data_3_tuple());
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![2, 4, 6];
             assert_eq!(*bag, expected);
@@ -1564,7 +1564,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
                 tuple![("a", 1), ("b", 1)],
@@ -1605,7 +1605,7 @@ mod tests {
         lg.add_flow(project, sink);
 
         let out = evaluate(lg, data_3_tuple());
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
                 tuple![("test", 2)],
@@ -1651,7 +1651,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![tuple![("legit", 1)], tuple![]];
             assert_eq!(*bag, expected);
@@ -1693,7 +1693,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![tuple![("same", 1), ("same", 2)]];
             assert_eq!(*bag, expected);
@@ -1732,7 +1732,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![list![1, 1], list![2, 2]];
             assert_eq!(*bag, expected);
@@ -1767,7 +1767,7 @@ mod tests {
         lg.add_flow(select_value, sink);
 
         let out = evaluate(lg, data_3_tuple());
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![list![2], list![4], list![6]];
             assert_eq!(*bag, expected);
@@ -1806,7 +1806,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![bag![1, 1], bag![2, 2]];
             assert_eq!(*bag, expected);
@@ -1846,7 +1846,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected =
                 bag![tuple![("a", 1), ("b", 1)], tuple![("a", 2)],];
@@ -1885,7 +1885,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![list![1, 1], list![2, Value::Missing]];
             assert_eq!(*bag, expected);
@@ -1916,7 +1916,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![1, Value::Missing];
             assert_eq!(*bag, expected);
@@ -1954,7 +1954,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![bag![1, 1], bag![2, Value::Missing]];
             assert_eq!(*bag, expected);
@@ -2036,7 +2036,7 @@ mod tests {
         ]);
 
         let out = evaluate(logical, data_customer());
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
                 tuple![("firstName", "jason"), ("doubleName", "jasonjason")],
@@ -2089,7 +2089,7 @@ mod tests {
         logical.extend_with_flows(&[(scan, filter), (filter, project), (project, sink)]);
 
         let out = evaluate(logical, data_3_tuple());
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
                 tuple![("b", 1)],
@@ -2152,7 +2152,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
                 tuple![
@@ -2217,7 +2217,7 @@ mod tests {
         bindings.insert("data", data.into());
 
         let out = evaluate(lg, bindings);
-        println!("{:?}", &out);
+        println!("{:?}", out);
         assert_matches!(out, Value::Bag(bag) => {
             let expected = bag![
                 tuple![

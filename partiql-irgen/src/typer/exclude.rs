@@ -22,7 +22,7 @@ use partiql_catalog::typed::equals_ignore_case;
 use partiql_ir::{Exclusion, ExclusionItem, Rel as IrRel, RelField, RelOp as IrRelOp, RelType};
 use partiql_types::{PartiqlShape, ShapeKind, StructField};
 
-use super::{clip, shapes, TypedRel, Typer};
+use super::{clip, shapes, var_not_found_message, TypedRel, Typer};
 use crate::internal::{ExcludePath, ExcludeStep, Rel};
 use crate::problems::ProblemCode;
 
@@ -71,16 +71,15 @@ impl Typer<'_> {
                 // exclusion for it.
                 self.report(
                     ProblemCode::VarRefNotFound,
-                    format!(
-                        "variable {} not found, or ambiguous (in scope: {})",
-                        clip(path.root.text()),
-                        clip(
+                    var_not_found_message(
+                        &path.root.to_string(),
+                        &clip(
                             &fields
                                 .iter()
                                 .map(|f| f.name())
                                 .collect::<Vec<_>>()
-                                .join(", ")
-                        )
+                                .join(", "),
+                        ),
                     ),
                 );
                 continue;
@@ -346,6 +345,12 @@ fn item(node: &Node) -> ExclusionItem {
 }
 
 /// A path as written, for messages: a quoted name has its `"` doubled, as in the query.
+///
+/// The root is printed by this rule, not by `IdentPart`'s `Display`, which does not double an
+/// embedded `"`. So the VAR_REF_NOT_FOUND message for the same root prints it differently: here
+/// `"a""b"`, there `"a"b"`. Whether printed names escape `"` is
+/// [#811](https://github.com/partiql/partiql-lang-rust/issues/811), which should bring this
+/// printer and `Display` into line.
 fn path_text(path: &ExcludePath) -> String {
     let mut out = if path.root.is_regular() {
         path.root.text().to_string()
