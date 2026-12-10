@@ -10,11 +10,14 @@
 //!
 //! A row value is never cast whole (only an absent one, below): a field whose value is itself a row
 //! of other names or types (`{'x': a}` against `{'y': a}`) is rebuilt field by field in the same
-//! way, when it is a struct constructor. A side whose projection, or a nested row in it, needs
-//! retyping and is no constructor (a variable or path of a row type), or that holds a row in a
-//! collection or map whose type differs, reports [`ProblemCode::NotImplemented`]. An absent value
-//! (`NULL`, `MISSING`) is cast to its target, a row too: it holds no names, so the cast renames
-//! nothing.
+//! way. A struct constructor is rebuilt from its fields; another row value (a variable or path of
+//! a row type), as the reference typer rebuilds it, from each field read by key (`x.a`) and
+//! retyped, which needs the fields' names to be the column's and distinct. A value that holds a
+//! row in a collection or map is cast whole, as the reference typer casts it, when the rows'
+//! names are the column's at every level. Otherwise (a renamed field of a row that is no
+//! constructor, or of a row in a collection or map) the side reports
+//! [`ProblemCode::NotImplemented`]. An absent value (`NULL`, `MISSING`) is cast to its target, a
+//! row too: it holds no names, so the cast renames nothing.
 //!
 //! A side's EXCLUDE variables keep the types of their bindings: the side is no `SELECT` of its
 //! own (see [`super::exclude`]).
@@ -114,8 +117,8 @@ impl Typer<'_> {
             if !self.exhausted() {
                 self.report(
                     ProblemCode::NotImplemented,
-                    "not implemented yet: retyping a set operation's side whose projection, or a \
-                     row in it, is no struct constructor or holds a row in a collection or map",
+                    "not implemented yet: renaming the fields of a row in a set operation's side \
+                     that is no struct constructor, or of a row in a collection or map",
                 );
             }
             return self.error_rel(rel);
@@ -309,9 +312,10 @@ impl Typer<'_> {
 
     /// A projected value retyped to `target`. An absent value (`NULL`, `MISSING`): cast to it,
     /// a row too. Another value, to a row: a struct constructor rebuilt field by field, each
-    /// field given the target's name and its value retyped the same way (`None` for a value that
-    /// is no constructor); to a type that holds a row in a collection or map: `None`; to any
-    /// other type: the value cast to it.
+    /// field given the target's name and its value retyped the same way; another row value
+    /// rebuilt from its fields read by key (see [`Typer::coerce_row_by_path`]); to a type that
+    /// holds a row in a collection or map: cast to it when the rows' names agree, else `None`;
+    /// to any other type: the value cast to it.
     ///
     /// `seen` is the type the value was typed with, when bounding WITH references: an error node
     /// of that type already the target's stands for a replaced copy the first typing kept as it
@@ -335,7 +339,9 @@ impl Typer<'_> {
         let targets = match shapes::row_fields(target) {
             Some(targets) if !absent => targets,
             _ => {
-                if !absent && has_row(target) {
+                // As the reference typer does, a value that holds a row in a collection or map
+                // is cast whole; a cast renames nothing, so only when the names agree.
+                if !absent && has_row(target) && !same_names(rex.ty(), target) {
                     return None;
                 }
                 // The cast carries its target twice (its type and its target).
@@ -352,7 +358,7 @@ impl Typer<'_> {
             None
         };
         let RexOp::Struct { fields, .. } = op else {
-            return None;
+            return self.coerce_row_by_path(IrRex::from_parts(ty, op), target, &targets);
         };
         if fields.len() != targets.len() {
             return None;
@@ -385,6 +391,82 @@ impl Typer<'_> {
             entries.push(StructEntry::new(key, value));
         }
         Some(IrRex::struct_(target.clone(), entries))
+    }
+
+    /// A row value that is no struct constructor (a variable or path, say) retyped to the row
+    /// `targets`, as the reference typer retypes it: each field read by key and retyped as
+    /// [`Typer::coerce_value`] retypes it, into a struct of the target type. `None` when the
+    /// value is no row of as many fields, or when a field's name is not the target's or is
+    /// another field's too: a key reads the first field of its name (the reference reads the
+    /// target's name, which then reads another field or none).
+    fn coerce_row_by_path(
+        &mut self,
+        rex: IrRex,
+        target: &PartiqlShape,
+        targets: &[(&str, &PartiqlShape)],
+    ) -> Option<IrRex> {
+        let source: Vec<(String, PartiqlShape)> = shapes::row_fields(rex.ty())?
+            .into_iter()
+            .map(|(n, t)| (n.to_string(), t.clone()))
+            .collect();
+        if source.len() != targets.len() {
+            return None;
+        }
+        // The names compare pairwise: quadratic in the row's width, charged first.
+        let n = source.len();
+        if !self.charge(n.saturating_mul(n)) {
+            return None;
+        }
+        let unique = source
+            .iter()
+            .enumerate()
+            .all(|(i, (a, _))| source[..i].iter().all(|(b, _)| a != b));
+        if !unique || source.iter().zip(targets).any(|((s, _), (t, _))| s != t) {
+            return None;
+        }
+        // Each field reads its own copy of the value, under a key; and the row is a new type.
+        let copies = super::plan_size(&rex).saturating_mul(n);
+        let keys = targets
+            .iter()
+            .map(|(name, _)| shapes::text_units(name.len()).saturating_add(1))
+            .fold(0, usize::saturating_add);
+        if !self.charge(
+            copies
+                .saturating_add(keys)
+                .saturating_add(shapes::size(target)),
+        ) {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(n);
+        for ((name, ty), (_, field_ty)) in targets.iter().zip(source) {
+            let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from(*name));
+            let value = IrRex::path_key(field_ty, rex.clone(), key.clone());
+            let value = self.coerce_value(value, ty, None)?;
+            entries.push(StructEntry::new(key, value));
+        }
+        Some(IrRex::struct_(target.clone(), entries))
+    }
+}
+
+/// Whether `value` and `target` name the fields of their rows alike, at every level (rows in
+/// fields, collections and map values compare too); the kinds around them are the target's, a
+/// supertype of the value's.
+fn same_names(value: &PartiqlShape, target: &PartiqlShape) -> bool {
+    if let (Some(v), Some(t)) = (shapes::row_fields(value), shapes::row_fields(target)) {
+        return v.len() == t.len()
+            && v.iter()
+                .zip(&t)
+                .all(|((vn, vt), (tn, tt))| vn == tn && same_names(vt, tt));
+    }
+    let (PartiqlShape::Static(v), PartiqlShape::Static(t)) = (value, target) else {
+        return true;
+    };
+    match (v.ty(), t.ty()) {
+        (Static::Array(v), Static::Array(t)) => same_names(v.element_type(), t.element_type()),
+        (Static::Bag(v), Static::Bag(t)) => same_names(v.element_type(), t.element_type()),
+        (Static::Map(v), Static::Map(t)) => same_names(v.value_type(), t.value_type()),
+        // Another pairing of kinds holds no row on the value's side that a cast could rename.
+        _ => true,
     }
 }
 

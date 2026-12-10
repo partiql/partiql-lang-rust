@@ -2734,11 +2734,132 @@ fn nested_rows_of_a_side_are_rebuilt_field_by_field() {
         p.dump()
     );
     assert_eq!(fields[0].value().ty(), &bigint);
-    // A nested row that is no constructor is not rebuilt yet.
-    let (_, problems) = plan(
+    // A nested row that is no constructor is rebuilt from its fields read by key (see
+    // `a_row_that_is_no_constructor_is_rebuilt_by_path`).
+    planned(
         "SELECT x AS s FROM t AS x UNION SELECT {'a': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x",
+        &[],
     );
-    assert_eq!(problems, [ProblemCode::NotImplemented]);
+}
+
+/// The `(key, value)` entries of a struct constructor, else a panic.
+fn struct_entries(rex: &Rex) -> Vec<(&str, &Rex)> {
+    let RexOp::Struct { fields, .. } = rex.op() else {
+        panic!("not a struct: {rex:?}");
+    };
+    fields
+        .iter()
+        .map(|f| match f.key().op() {
+            RexOp::Lit {
+                value: partiql_value::Value::String(s),
+                ..
+            } => (s.as_str(), f.value()),
+            other => panic!("not a string key: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_row_that_is_no_constructor_is_rebuilt_by_path() {
+    // As the reference typer does: each field is read by key from the row and cast where its
+    // type differs; the struct has the column's type.
+    let bigint = PartiqlShape::of(Static::Int64);
+    let column = row(&[("a", bigint.clone()), ("b", string())]);
+    let p = planned(
+        "SELECT x AS s FROM t AS x UNION SELECT {'a': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("s", column.clone())])));
+    let s = left_field(&p);
+    assert_eq!(s.ty(), &column, "{}", p.dump());
+    let entries = struct_entries(s);
+    assert_eq!(
+        entries.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    // `a` is cast from `x.a`; `b`, of the column's type already, is `x.b` as it is.
+    let RexOp::Cast {
+        operand, target, ..
+    } = entries[0].1.op()
+    else {
+        panic!("a is not cast: {}", p.dump());
+    };
+    assert_eq!(target, &bigint);
+    assert!(
+        matches!(operand.op(), RexOp::PathKey { .. }),
+        "{}",
+        p.dump()
+    );
+    assert_eq!(operand.ty(), &int());
+    assert!(
+        matches!(entries[1].1.op(), RexOp::PathKey { .. }),
+        "{}",
+        p.dump()
+    );
+    assert_eq!(entries[1].1.ty(), &string());
+    // A row nested in a constructor, and a row nested in a row variable's field.
+    planned(
+        "SELECT {'k': x} AS s FROM t AS x UNION SELECT {'k': {'a': CAST(x.a AS BIGINT), 'b': x.b}} AS s FROM t AS x",
+        &[],
+    );
+    let p = planned(
+        "SELECT y.r AS s FROM (SELECT {'k': x} AS r FROM t AS x) AS y UNION \
+         SELECT {'k': {'a': CAST(1 AS BIGINT), 'b': 'z'}} AS s FROM t",
+        &[],
+    );
+    let entries = struct_entries(left_field(&p));
+    assert_eq!(entries[0].0, "k");
+    assert_eq!(struct_entries(entries[0].1).len(), 2, "{}", p.dump());
+}
+
+#[test]
+fn a_row_that_is_no_constructor_is_not_renamed() {
+    // Its fields would be read by the column's names, which it does not have; or one key would
+    // read two fields of one name.
+    for sql in [
+        "SELECT x AS s FROM t AS x UNION SELECT {'a': x.a, 'c': x.b} AS s FROM t AS x",
+        "SELECT x AS s FROM t AS x UNION SELECT {'A': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x",
+        "SELECT y.r AS s FROM (SELECT {'a': 1, 'a': 2} AS r FROM t) AS y UNION \
+         SELECT {'a': CAST(1 AS BIGINT), 'a': CAST(2 AS BIGINT)} AS s FROM t",
+    ] {
+        let m = messages(sql);
+        assert_eq!(
+            m.first().map(String::as_str),
+            Some(
+                "not implemented yet: renaming the fields of a row in a set operation's side that \
+                 is no struct constructor, or of a row in a collection or map"
+            ),
+            "{sql}: {m:?}"
+        );
+    }
+}
+
+#[test]
+fn a_row_in_a_collection_of_the_same_names_is_cast_whole() {
+    // As the reference typer does: the collection is cast to the column's type.
+    let bigint = PartiqlShape::of(Static::Int64);
+    for (sql, column) in [
+        (
+            "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': CAST(a AS BIGINT)}] AS s FROM t",
+            array(row(&[("x", bigint.clone())])),
+        ),
+        (
+            "SELECT <<{'x': a, 'y': [{'z': a}]}>> AS s FROM t UNION \
+             SELECT <<{'x': a, 'y': [{'z': CAST(a AS BIGINT)}]}>> AS s FROM t",
+            bag(row(&[
+                ("x", int()),
+                ("y", array(row(&[("z", bigint.clone())]))),
+            ])),
+        ),
+    ] {
+        let p = planned(sql, &[]);
+        let s = left_field(&p);
+        let RexOp::Cast { target, .. } = s.op() else {
+            panic!("not a cast: {}", p.dump());
+        };
+        assert_eq!(target, &column, "{sql}");
+        assert_eq!(s.ty(), &column, "{sql}");
+    }
 }
 
 #[test]
@@ -2847,7 +2968,7 @@ fn a_row_in_a_collection_of_a_side_is_not_cast_whole() {
         assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
     }
     let m = messages(
-        "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': CAST(a AS BIGINT)}] AS s FROM t",
+        "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'y': CAST(a AS BIGINT)}] AS s FROM t",
     );
     assert!(m[0].contains("a row in a collection or map"), "{m:?}");
 }
