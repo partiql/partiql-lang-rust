@@ -588,6 +588,90 @@ mod tests {
         );
     }
 
+    /// Lexes `text` on a thread with a 2 MiB stack (Rust's default for spawned threads), so that
+    /// the result does not depend on the test runner's stack size (`RUST_MIN_STACK`).
+    fn lex_on_small_stack(text: String) -> Vec<String> {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut tracker = LineOffsetTracker::default();
+                PartiqlLexer::new(&text, &mut tracker)
+                    .map(|t| match t {
+                        Ok((s, tok, e)) => format!("{s:?}..{e:?} {}", tok_len(&tok)),
+                        Err(e) => format!("error {e}"),
+                    })
+                    .collect()
+            })
+            .expect("spawn")
+            .join()
+            .expect("lexer thread")
+    }
+
+    fn tok_len(tok: &Token<'_>) -> String {
+        match tok {
+            Token::String(s) => format!("String({})", s.len()),
+            Token::QuotedIdent(s) => format!("QuotedIdent({})", s.len()),
+            Token::QuotedAtIdentifier(s) => format!("QuotedAtIdentifier({})", s.len()),
+            t => t.to_string(),
+        }
+    }
+
+    /// A long quoted token (string literal or quoted identifier) lexes on a 2 MiB stack in a
+    /// debug build: the lexer's stack use does not grow with the token's length.
+    #[test]
+    fn long_quoted_tokens_lex_on_a_small_stack() {
+        const N: usize = 60_000;
+        let a = "a".repeat(N);
+        let span = |len: usize, tok: &str| format!("ByteOffset(0)..ByteOffset({len}) {tok}({N})");
+        let cases = [
+            (format!("'{a}'"), span(N + 2, "String")),
+            (format!("'{}'", "''".repeat(N / 2)), span(N + 2, "String")),
+            (
+                format!("'{}'", "\u{e9}".repeat(N / 2)),
+                span(N + 2, "String"),
+            ),
+            (format!("\"{a}\""), span(N + 2, "QuotedIdent")),
+            (
+                format!("\"{}\"", "\"\"".repeat(N / 2)),
+                span(N + 2, "QuotedIdent"),
+            ),
+            (format!("@\"{a}\""), span(N + 3, "QuotedAtIdentifier")),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(lex_on_small_stack(text), [expected]);
+        }
+        // Unterminated: one error spanning to the end of the input.
+        for (text, len) in [
+            (format!("'{a}"), N + 1),
+            (format!("\"{a}"), N + 1),
+            (format!("@\"{a}"), N + 2),
+        ] {
+            let toks = lex_on_small_stack(text);
+            assert_eq!(toks.len(), 1);
+            let tok = &toks[0];
+            let shown = || format!("{}...{}", &tok[..60], &tok[tok.len() - 40..]);
+            assert!(
+                tok.starts_with("error Lexing error: invalid input"),
+                "{}",
+                shown()
+            );
+            assert!(tok.ends_with(&format!("at `(b0..b{len})`")), "{}", shown());
+        }
+    }
+
+    /// A 60,000-character string literal parses on a 2 MiB stack in a debug build.
+    #[test]
+    fn long_string_literal_parses_on_a_small_stack() {
+        let text = format!("SELECT '{}' AS x FROM t", "a".repeat(60_000));
+        let ok = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || crate::Parser::default().parse(&text).is_ok())
+            .expect("spawn")
+            .join()
+            .expect("parser thread");
+        assert!(ok);
+    }
+
     #[test]
     fn unterminated_ion_comment() {
         let query = r" `/*12345678`";

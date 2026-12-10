@@ -512,9 +512,7 @@ fn eval_vm_mode(
 
     let mut values = vec![];
     for take in runs {
-        let iter = match vm.execute().expect("execute failed") {
-            ExecutionResult::Query(iter) => iter,
-        };
+        let ExecutionResult::Query(iter) = vm.execute().expect("execute failed");
 
         let mut results: Vec<Value> = Vec::new();
         for row_result in iter.take(take.unwrap_or(usize::MAX)) {

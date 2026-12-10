@@ -83,7 +83,9 @@ impl Typer<'_> {
                         Some(target) => {
                             // A coercion is a node of its own; a cast value is not "always
                             // missing" any more, as in the reference typing results.
-                            self.charge(shapes::cast_units(shapes::size(&target)));
+                            if !self.charge(shapes::cast_units(shapes::size(&target))) {
+                                return self.exhausted_node();
+                            }
                             out.push(IrRex::cast(target.clone(), arg.rex, target));
                         }
                     }
@@ -152,7 +154,8 @@ impl Typer<'_> {
                 PartiqlShape::Dynamic,
             );
         }
-        // The node carries the target twice (its type and its target).
+        // The node carries the target twice (its type and its target). One node: past the limit,
+        // the next expression typed is an error node, so its result is not needed here.
         self.charge(shapes::size(target));
         Typed::of(IrRex::cast(target.clone(), operand.rex, target.clone()))
     }
@@ -161,12 +164,7 @@ impl Typer<'_> {
     pub(super) fn case(&mut self, branches: Vec<(Typed, Typed)>, default: Typed) -> Typed {
         let kept: Vec<(Typed, Typed)> = branches
             .into_iter()
-            .filter(|(c, _)| {
-                matches!(
-                    c.ty.kind(),
-                    Some(ShapeKind::Bool | ShapeKind::Dynamic | ShapeKind::Variant)
-                )
-            })
+            .filter(|(c, _)| can_be_taken(c))
             .collect();
         let mut acc = Accumulator::default();
         for (_, r) in &kept {
@@ -181,19 +179,36 @@ impl Typer<'_> {
             if is_true_literal(&c.rex) {
                 // As in the reference typing results: a first branch whose condition is `TRUE`
                 // is the whole CASE.
-                return Typed::of(fit(r));
+                let kept = self.replaced_reference(&r);
+                return Self::collapsed(fit(r), kept);
             }
             out.push(CaseBranch::new(c.rex, fit(r)));
         }
         for (c, r) in kept {
             out.push(CaseBranch::new(c.rex, fit(r)));
         }
+        let kept = self.replaced_reference(&default);
         let default = fit(default);
         if out.is_empty() {
             // No branch can be taken: the CASE is its default.
-            return Typed::of(default);
+            return Self::collapsed(default, kept);
         }
         Typed::of(IrRex::case(ty, None, out, Some(default)))
+    }
+
+    /// A CASE that is one of its values: typed as that value, which keeps a replaced WITH
+    /// reference's type and MISSING flag (`kept`) as its parents see it.
+    fn collapsed(rex: IrRex, kept: Option<(PartiqlShape, bool)>) -> Typed {
+        match kept {
+            Some((ty, missing)) => Typed { rex, ty, missing },
+            None => Typed::of(rex),
+        }
+    }
+
+    /// The type and MISSING flag of `t` when it is a WITH reference replaced for its depth.
+    fn replaced_reference(&self, t: &Typed) -> Option<(PartiqlShape, bool)> {
+        self.is_replaced_reference(&t.rex, &t.ty)
+            .then(|| (t.ty.clone(), t.missing))
     }
 
     /// `COALESCE(args)`.
@@ -226,6 +241,7 @@ impl Typer<'_> {
             return self.exhausted_node();
         }
         let condition = self.call(&Callee::Builtin("is_struct"), vec![operand.clone()]);
+        // These charges build one node each: past the limit, the next expression typed stops.
         self.charge(shapes::size(&condition.ty).saturating_add(1));
         let name = format!("_{index}");
         let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from(name.as_str()));
@@ -337,7 +353,16 @@ fn is_absent_literal(rex: &IrRex) -> bool {
     )
 }
 
-fn is_true_literal(rex: &IrRex) -> bool {
+/// Whether a `CASE` branch of `condition` can be taken: its condition is a `BOOL`, or may be one.
+/// Other branches are dropped.
+pub(super) fn can_be_taken(condition: &Typed) -> bool {
+    matches!(
+        condition.ty.kind(),
+        Some(ShapeKind::Bool | ShapeKind::Dynamic | ShapeKind::Variant)
+    )
+}
+
+pub(super) fn is_true_literal(rex: &IrRex) -> bool {
     matches!(
         (rex.op(), rex.ty().kind()),
         (
