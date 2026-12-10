@@ -73,6 +73,7 @@ pub use problems::{
 
 use partiql_ast::ast;
 use partiql_catalog::typed::Session;
+use partiql_common::syntax::metadata::LocationMap;
 use partiql_ir::Plan;
 use partiql_parser::Parsed;
 
@@ -161,7 +162,7 @@ impl Planner {
         listener: &mut dyn ProblemListener,
     ) -> Result<PlanOutput, Aborted> {
         match parsed.statements.as_slice() {
-            [stmt] => self.plan_statement(session, &stmt.node, listener),
+            [stmt] => self.plan_located(session, &stmt.node, Some(&parsed.locations), listener),
             other => {
                 let message = match other.len() {
                     0 => "no statement to plan".to_string(),
@@ -178,7 +179,10 @@ impl Planner {
         }
     }
 
-    /// Plans one statement in `session`, reporting problems to `listener`.
+    /// Plans one statement in `session`, reporting problems to `listener`. Without the parser's
+    /// locations, `TRIM(BOTH FROM x)` and its `LEADING` and `TRAILING` forms cannot be told from
+    /// `TRIM(BOTH ' ' FROM x)` and are planned as it is (`trim_chars(x, ' ')`, which trims the
+    /// same); [`Planner::plan`] plans them as the routines without characters.
     ///
     /// Returns `Err` only when the listener aborts.
     pub fn plan_statement(
@@ -187,8 +191,20 @@ impl Planner {
         statement: &ast::Statement,
         listener: &mut dyn ProblemListener,
     ) -> Result<PlanOutput, Aborted> {
+        self.plan_located(session, statement, None, listener)
+    }
+
+    /// [`Planner::plan_statement`], with the parser's locations of the statement's nodes, when
+    /// given.
+    fn plan_located(
+        &self,
+        session: &Session,
+        statement: &ast::Statement,
+        locations: Option<&LocationMap>,
+        listener: &mut dyn ProblemListener,
+    ) -> Result<PlanOutput, Aborted> {
         let mut problems = Vec::new();
-        let mut converter = convert::Converter::new(&mut problems);
+        let mut converter = convert::Converter::new(&mut problems, locations);
         let root = converter.statement(statement);
         let work = converter.work();
         let rex = typer::Typer::new(session, &mut problems, work).statement(&root);

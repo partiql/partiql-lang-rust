@@ -962,3 +962,134 @@ fn trim_from_alone_trims_spaces() {
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(call(root(&p)).0, "trim");
 }
+
+/// `TRIM(LEADING | TRAILING | BOTH FROM x)` trims spaces as the routine without characters, as
+/// in the reference typing results; the parser writes the default `' '` into the call, a
+/// literal of no width. Written characters keep the routine that takes them.
+#[test]
+fn trim_without_characters_is_the_routine_without_them() {
+    for (sql, routine, arity) in [
+        ("TRIM(BOTH FROM ' a ')", "trim", 1),
+        ("TRIM(LEADING FROM ' a ')", "trim_leading", 1),
+        ("TRIM(TRAILING FROM ' a ')", "trim_trailing", 1),
+        ("trim(both from ' a ')", "trim", 1),
+        ("TRIM(BOTH ' ' FROM ' a ')", "trim_chars", 2),
+        ("TRIM(LEADING ' ' FROM ' a ')", "trim_leading_chars", 2),
+        ("TRIM(TRAILING ' ' FROM ' a ')", "trim_trailing_chars", 2),
+    ] {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let (name, args) = call(root(&p));
+        assert_eq!((name.as_str(), args.len()), (routine, arity), "{sql}");
+    }
+}
+
+/// Without the parser's locations, the default characters cannot be told from written ones.
+#[test]
+fn a_statement_planned_without_locations_trims_the_default_characters() {
+    let parsed = partiql_parser::Parser::default()
+        .parse("TRIM(LEADING FROM ' a ')")
+        .unwrap();
+    let mut problems = Collector::default();
+    let out = Planner::default()
+        .plan_statement(&session(), &parsed.statements[0].node, &mut problems)
+        .unwrap();
+    assert!(problems.problems.is_empty(), "{:?}", problems.problems);
+    let (name, args) = call(root(&out.plan));
+    assert_eq!((name.as_str(), args.len()), ("trim_leading_chars", 2));
+}
+
+/// The parser's default characters of `TRIM(BOTH FROM x)` are a `' '` literal of no width, at
+/// the position of `FROM`; written characters span their text. The planner tells them apart by
+/// this.
+#[test]
+fn the_default_trim_characters_have_no_width() {
+    use partiql_ast::ast;
+    fn chars_span(sql: &str) -> (usize, usize) {
+        let parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+        let ast::Statement::Query(q) = &parsed.statements[0].node else {
+            panic!("{sql}");
+        };
+        let ast::QuerySet::Expr(e) = &q.query.node.set.node else {
+            panic!("{sql}");
+        };
+        let ast::Expr::Call(c) = &**e else {
+            panic!("{sql}");
+        };
+        let ast::CallArg::Named(n) = &c.node.args[0].node else {
+            panic!("{sql}");
+        };
+        let ast::Expr::Lit(l) = &*n.value else {
+            panic!("{sql}");
+        };
+        assert!(
+            matches!(&l.node, ast::Lit::CharStringLit(s) if s == " "),
+            "{sql}"
+        );
+        let loc = parsed.locations.get(&l.id).expect("located");
+        (loc.start.0.to_usize(), loc.end.0.to_usize())
+    }
+    assert_eq!(chars_span("TRIM(BOTH FROM x)"), (10, 10));
+    assert_eq!(chars_span("TRIM(LEADING FROM x)"), (13, 13));
+    assert_eq!(chars_span("TRIM(TRAILING FROM x)"), (14, 14));
+    assert_eq!(chars_span("TRIM(BOTH ' ' FROM x)"), (10, 13));
+}
+
+/// `IS TIME(p)` and `IS TIMESTAMP(p)` test the type without its precision, as in the reference
+/// typing results. (The parser rejects a precision out of 0 to 9.)
+#[test]
+fn a_datetime_type_test_ignores_the_precision() {
+    for (sql, routine) in [
+        ("1 IS TIME(3)", "is_time"),
+        ("1 IS TIME(0) WITHOUT TIME ZONE", "is_time"),
+        ("1 IS TIMESTAMP(9)", "is_timestamp"),
+        ("1 IS TIMESTAMP(6) WITHOUT TIME ZONE", "is_timestamp"),
+    ] {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let (name, args) = call(root(&p));
+        assert_eq!((name.as_str(), args.len()), (routine, 1), "{sql}");
+    }
+    let (p, problems) = plan("1 IS NOT TIME(3)");
+    assert!(problems.is_empty(), "{problems:?}");
+    let (not, args) = call(root(&p));
+    assert_eq!(
+        (not.as_str(), call(uncast(&args[0])).0.as_str()),
+        ("not", "is_time")
+    );
+    // No builtin, as for `IS TIME WITH TIME ZONE`.
+    assert_eq!(
+        plan("1 IS TIME(3) WITH TIME ZONE").1,
+        [ProblemCode::FunctionNotFound]
+    );
+    assert!(partiql_parser::Parser::default()
+        .parse("1 IS TIME(10)")
+        .is_err());
+}
+
+/// `SUBSTRING(x FOR l)` starts at 1: the reference typing results plan `substring(x, 1, l)`,
+/// the start a literal typed `NUMERIC(38, 0)`.
+#[test]
+fn substring_for_a_length_alone_starts_at_one() {
+    let (p, problems) = plan("SUBSTRING('abc' FOR 2)");
+    assert!(problems.is_empty(), "{problems:?}\n{}", p.dump());
+    let (name, args) = call(root(&p));
+    assert_eq!(
+        (name.as_str(), args.len()),
+        ("substring", 3),
+        "{problems:?}\n{}",
+        p.dump()
+    );
+    let start = uncast(&args[1]);
+    assert!(
+        matches!(start.op(), RexOp::Lit { value, .. } if *value == partiql_value::Value::from(1)),
+        "{}",
+        p.dump()
+    );
+    assert_eq!(
+        *start.ty(),
+        PartiqlShape::of(Static::DecimalP(38, 0)),
+        "{}",
+        p.dump()
+    );
+}

@@ -15,6 +15,7 @@ mod types;
 
 use partiql_ast::ast;
 use partiql_catalog::typed::{IdentPart, Identifier};
+use partiql_common::syntax::metadata::LocationMap;
 use partiql_value::Value;
 use rust_decimal::Decimal;
 
@@ -29,6 +30,8 @@ use crate::problems::{Problem, ProblemCode};
 
 pub(crate) struct Converter<'p> {
     problems: &'p mut Vec<Problem>,
+    /// The parser's locations of the statement's nodes, when planned with them.
+    locations: Option<&'p LocationMap>,
     /// The nesting of the node being converted, in levels of the plan it becomes.
     depth: usize,
     /// Whether nesting too deep was reported (it is reported once).
@@ -55,9 +58,10 @@ pub(crate) struct Converter<'p> {
 }
 
 impl<'p> Converter<'p> {
-    pub(crate) fn new(problems: &'p mut Vec<Problem>) -> Self {
+    pub(crate) fn new(problems: &'p mut Vec<Problem>, locations: Option<&'p LocationMap>) -> Self {
         Converter {
             problems,
+            locations,
             depth: 0,
             too_deep: false,
             limited: false,
