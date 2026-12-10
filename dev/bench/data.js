@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796937919456,
+  "lastUpdate": 1796937979280,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -59779,6 +59779,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 17565,
             "range": "± 169",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "351be374e1ba8fec96f0e5abed079c2ac865aaa9",
+          "message": "fix(ir): validate deeply nested rows in linear time (#808)\n\n* fix(ir): validate deeply nested rows in linear time\n\npartiql_ir::validate slowed sharply on deeply nested rows: about 0.6 s\nfor one row nested 120 deep and 30 s for 480 levels, in a debug build.\n\nCause: check_shape asks is_canonical_struct of every nested struct, and\nthat rebuilt the struct as a row from cloned fields and compared it with\n`==`. Struct equality looks the field list up in the constraint set,\nwhich hashes the whole subtree below it, at every level; so one check\ncost more than the subtree's size, and checking every level was about\ncubic in nesting depth. The cast and map checks compared shapes with\n`==` too, in time quadratic in nesting depth, also for a deep row\ninside a union or inside a struct that is not a row.\n\nFix:\n- partiql-types: add StructType::constraints(), a read-only accessor for\n  the constraints a struct was built with (additive).\n- partiql-ir: is_canonical_struct decides from the struct's own\n  constraints (none for new_any(); exactly new_row's four), in O(1).\n  It is used by the validator and by the plan printer.\n- partiql-ir: the cast and map checks compare shapes with ShapeEq, a\n  structural equality that walks structs (their constraints), unions,\n  collections and maps itself and compares sets as IndexSet equality\n  does, pairing elements by a structural hash that agrees with the\n  equality and is computed once per shape, and walking only pairs whose\n  hashes agree. So the comparison is linear in the shapes' size, in depth\n  and in width, reordered sets included.\n\nVerified: validate on a row nested 480 deep takes 0.9 ms (was 31 s).\nNew tests, each failing before (the first two on main, the last two on\nearlier versions of this change):\n- deep_rows_validate_in_linear_time: 100 rows nested 120 deep; 27.6 s\n  before, under a 10 s bound after.\n- deep_cast_types_compare_in_linear_time: 150 casts each of a 400-deep\n  row, of the row inside a non-row struct and of the row inside a union;\n  24.3 s before, under a 10 s bound after.\n- wide_reordered_sets_compare_in_linear_time: a 12,000-member union and\n  a 12,000-field non-row struct cast to the same set reversed; 39.7 s\n  before, under a 10 s bound after.\n- nested_reordered_unions_compare_in_linear_time: unions of bags of\n  unions 15 levels deep, swapped at every level; 22.3 s before, under a\n  10 s bound after (0.7 s; main takes 1.4 s).\nonly_the_canonical_row_is_accepted and\ncast_check_agrees_with_shape_equality (every pair of 50 shapes,\nincluding reordered and nested reordered sets, against `==`; every\nmutation tried of the new equality and hash is caught) pin the\nbehaviour, which is unchanged.\n\n* chore: fix clippy lints in tests and benches\n\n`cargo clippy --all-targets -- -D warnings` failed on main with the\ncurrent stable toolchain (1.99): redundant borrows in println! arguments,\nelided lifetimes on ParserResult and Parsed, unused Catalog imports,\nassert! with an equality, path.get(0), and a match on a single\ninfallible pattern. Applied clippy's suggestions. Test and bench code\nonly; no library code changes.\n\n* fix(ir): address review of the linear validate change\n\n- Pin each condition of the row check: an open, unordered or field-set\n  struct with the row's other constraints is not a row.\n- Add a test that fails if StructType::new_row changes the constraints\n  the row check expects.\n- Count the shape comparison's steps in unit tests, so that linear work\n  in depth, width and reordered nesting is checked deterministically;\n  drop the two wall-clock guards that never failed before the fix.\n- Document that ShapeEq duplicates the shape types' equality and that\n  == on shapes is still quadratic in nesting depth.\n- Mark StructType::constraints() EXPERIMENTAL and say why it returns an\n  IndexSet.\n- Fold the CHANGELOG fix entry into the partiql-ir entry.\n- Compute the unordered set hash with a plain loop.\n\n* chore(ir): merge the constraints() CHANGELOG line and rename test bindings\n\n* refactor(ir): reuse StructType::is_row and tie ShapeEq's hash cache to a lifetime\n\n- is_canonical_struct checks is_row() plus DuplicateAttrs(true) and the\n  constraint count; behaviour unchanged.\n- ShapeEq<'a> borrows every shape it compares or hashes for 'a, so a\n  cached address cannot be freed and reused while the cache holds it.\n\n* docs(ir): tighten the row-check and ShapeEq cache comments",
+          "timestamp": "2026-12-10T13:11:13-08:00",
+          "tree_id": "9ef7b8ee008ca8f5e60d0269ba93d1ac531b757d",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/351be374e1ba8fec96f0e5abed079c2ac865aaa9"
+        },
+        "date": 1796937977036,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 519579,
+            "range": "± 6865",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 800858,
+            "range": "± 3919",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 773734,
+            "range": "± 4401",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 801779,
+            "range": "± 6827",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 773652,
+            "range": "± 4066",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 802676,
+            "range": "± 4119",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 781587,
+            "range": "± 6198",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 807486,
+            "range": "± 5922",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 775882,
+            "range": "± 7314",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 800222,
+            "range": "± 5015",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1017215,
+            "range": "± 6205",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1319552,
+            "range": "± 6299",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1829439,
+            "range": "± 10622",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1162902,
+            "range": "± 10196",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1483528,
+            "range": "± 9250",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1987402,
+            "range": "± 15602",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3612,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 34628,
+            "range": "± 249",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 67984,
+            "range": "± 493",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1085,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15055,
+            "range": "± 106",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 30519,
+            "range": "± 214",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 47997,
+            "range": "± 521",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 738401,
+            "range": "± 4885",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1494228,
+            "range": "± 12591",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12987492,
+            "range": "± 211188",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 77976666,
+            "range": "± 634807",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 151469942,
+            "range": "± 981916",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 549593301,
+            "range": "± 4611831",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 384387799,
+            "range": "± 1668111",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7477,
+            "range": "± 145",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2272,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 234,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 19,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 527,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1736,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5059,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13163,
+            "range": "± 87",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 19209,
+            "range": "± 134",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 16053,
+            "range": "± 142",
             "unit": "ns/iter"
           }
         ]
