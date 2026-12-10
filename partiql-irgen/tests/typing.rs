@@ -3799,6 +3799,29 @@ fn window_function_calls_in_blocks_not_converted_are_not_reported() {
     ));
 }
 
+/// The window function call that is the first select item of `parsed`'s query, to edit.
+fn first_window_call<'a>(
+    parsed: &'a mut partiql_parser::Parsed<'_>,
+) -> &'a mut partiql_ast::ast::AstNode<partiql_ast::ast::WindowCall> {
+    use partiql_ast::ast::{Expr, ProjectItem, ProjectionKind, QuerySet, Statement};
+    let Statement::Query(q) = &mut parsed.statements[0].node else {
+        panic!("not a query")
+    };
+    let QuerySet::Select(sel) = &mut q.query.node.set.node else {
+        panic!("not a SELECT")
+    };
+    let ProjectionKind::ProjectList(items) = &mut sel.node.project.node.kind else {
+        panic!("not a SELECT list")
+    };
+    let ProjectItem::ProjectExpr(item) = &mut items[0].node else {
+        panic!("not an expression item")
+    };
+    let Expr::WindowCall(w) = &mut *item.expr else {
+        panic!("not a window function call")
+    };
+    w
+}
+
 #[test]
 fn a_window_function_the_parser_does_not_name_is_not_implemented() {
     // The parser makes window function calls of its names only; a statement built otherwise
@@ -3806,22 +3829,7 @@ fn a_window_function_the_parser_does_not_name_is_not_implemented() {
     let mut parsed = partiql_parser::Parser::default()
         .parse("SELECT RANK() OVER () AS r FROM t")
         .unwrap();
-    let partiql_ast::ast::Statement::Query(q) = &mut parsed.statements[0].node else {
-        unreachable!()
-    };
-    let partiql_ast::ast::QuerySet::Select(sel) = &mut q.query.node.set.node else {
-        unreachable!()
-    };
-    let partiql_ast::ast::ProjectionKind::ProjectList(items) = &mut sel.node.project.node.kind
-    else {
-        unreachable!()
-    };
-    let partiql_ast::ast::ProjectItem::ProjectExpr(item) = &mut items[0].node else {
-        unreachable!()
-    };
-    let partiql_ast::ast::Expr::WindowCall(w) = &mut *item.expr else {
-        unreachable!()
-    };
+    let w = first_window_call(&mut parsed);
     w.node.call.node.func_name.value = "NTILE".to_string();
     let mut problems = Collector::default();
     Planner::default()
@@ -3888,22 +3896,7 @@ fn a_window_function_offset_that_is_no_literal_is_not_implemented() {
     let mut parsed = partiql_parser::Parser::default()
         .parse("SELECT LAG(x.a, 1) OVER (ORDER BY x.a) AS l FROM t AS x")
         .unwrap();
-    let partiql_ast::ast::Statement::Query(q) = &mut parsed.statements[0].node else {
-        unreachable!()
-    };
-    let partiql_ast::ast::QuerySet::Select(sel) = &mut q.query.node.set.node else {
-        unreachable!()
-    };
-    let partiql_ast::ast::ProjectionKind::ProjectList(items) = &mut sel.node.project.node.kind
-    else {
-        unreachable!()
-    };
-    let partiql_ast::ast::ProjectItem::ProjectExpr(item) = &mut items[0].node else {
-        unreachable!()
-    };
-    let partiql_ast::ast::Expr::WindowCall(w) = &mut *item.expr else {
-        unreachable!()
-    };
+    let w = first_window_call(&mut parsed);
     let value = w.node.call.node.args[0].clone();
     w.node.call.node.args[1] = value;
     let mut problems = Collector::default();
@@ -3918,4 +3911,21 @@ fn a_window_function_offset_that_is_no_literal_is_not_implemented() {
     assert!(problems.problems[1]
         .message()
         .contains("this offset of a window function call"));
+}
+
+#[test]
+fn a_window_function_call_in_a_nested_block_has_that_blocks_message() {
+    // A nested block does not keep the reason of the clause around it: a call in the WHERE of
+    // a subquery in ORDER BY is outside a SELECT list, not in ORDER BY.
+    let sql = "SELECT x.a FROM t AS x \
+               ORDER BY (SELECT VALUE y.a FROM t AS y WHERE RANK() OVER () = 1)";
+    let m = messages(sql);
+    assert!(
+        m.contains(
+            &"not implemented yet: window function calls outside a SELECT list or SELECT VALUE"
+                .to_string()
+        ),
+        "{m:?}"
+    );
+    assert!(!m.iter().any(|m| m.contains("in ORDER BY")), "{m:?}");
 }

@@ -389,14 +389,16 @@ impl<'p> Converter<'p> {
     fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
         // A nested block's aggregations are its own.
         let outer_aggs = self.aggs.take();
-        // So are its window function calls.
+        // So are its window function calls, and the reason one is not planned where it is.
         let outer_windows = self.windows.take();
+        let outer_reason = std::mem::replace(&mut self.no_windows, OUTSIDE_THE_PROJECTION);
         // The names a block's FROM binds are visible in it and its nested blocks only.
         let outer_names = self.non_rows.len();
         let out = self.select_at(sel, block);
         self.non_rows.truncate(outer_names);
         self.aggs = outer_aggs;
         self.windows = outer_windows;
+        self.no_windows = outer_reason;
         out
     }
 
