@@ -135,11 +135,11 @@ impl<'input> Iterator for PartiqlLexer<'input, '_> {
     }
 }
 
-/// Scans the rest of a quoted token, of which the lexer has matched the opening (the opening
-/// quote, after an `@` for a quoted @identifier), and returns the raw text between the quotes. Inside, a doubled `quote` is an escaped quote and every other character stands for
-/// itself; the first `quote` not followed by another closes the token. So the token is
-/// `'([^']|'')*'` (or its `"` form), matched greedily as a logos regex would; an unterminated
-/// one is an error spanning to the end of the input.
+/// Called after the lexer matches the opening quote (`'`, `"` or `@"`); scans the rest of the
+/// token and returns the raw text between the quotes. Inside, a doubled quote is an escaped
+/// quote and every other character stands for itself; the first quote not followed by another
+/// closes the token. So the token is `'([^']|'')*'` (or its `"` form), matched greedily as a
+/// logos regex would; an unterminated one is an error spanning to the end of the input.
 ///
 /// A loop, not a regex: logos compiles a regex loop such as `([^']|'')*` into functions that
 /// call each other once per byte, and without tail calls (a debug build) the stack then grows
