@@ -13,9 +13,12 @@
 //! The reference rejects other text, an offset `-00:00` and an offset beyond 18 hours: its
 //! parser or its planner fails, and it reports an
 //! [`ProblemCode::InternalError`](crate::ProblemCode::InternalError) (`tpc_h/tpc-h-03`); so does
-//! this planner, for the literal. A precision out of range is an
-//! [`ProblemCode::InvalidType`](crate::ProblemCode::InvalidType), as in a `CAST` target. Type
-//! forms the reference does not parse (`DATE(3) '..'`, `ZONE '..'`) are not converted.
+//! this planner, for the literal. A literal precision out of range, not an integer or not
+//! alone (`TIME(10)`, `TIME(1.5)`, `TIME(3, 4)`) is an
+//! [`ProblemCode::InvalidType`](crate::ProblemCode::InvalidType), as the same parameter of a
+//! `CAST` target is (the reference parser rejects all three; it wraps a precision beyond 32
+//! bits around before checking it, which this planner does not). Other type forms the reference
+//! does not parse (`DATE(3) '..'`, `ZONE '..'`, `TIME(INT) '..'`) are not converted.
 
 use partiql_ast::ast;
 use partiql_value::DateTime;
@@ -35,8 +38,8 @@ const DEFAULT_PRECISION: usize = 6;
 pub(crate) enum LitError {
     /// A type form this planner does not convert; the text names it.
     NotImplemented(String),
-    /// A precision out of range, which the reference rejects as it does in a `CAST` target;
-    /// the text says why.
+    /// A precision out of range, not an integer or not alone, which is an invalid type in a
+    /// `CAST` target too; the text says why.
     InvalidType(String),
     /// Text the reference rejects; the text says why.
     Rejected(String),
@@ -72,7 +75,7 @@ pub(crate) fn literal(
         }
         Form::Time => {
             let t = time(text.as_bytes()).ok_or_else(|| rejected("not a TIME:"))?;
-            let offset = zone_offset(t.offset, zone).ok_or_else(|| rejected(zone_reason(zone)))?;
+            let offset = zone_offset(t.offset, zone).map_err(rejected)?;
             let p = precision.unwrap_or(DEFAULT_PRECISION);
             Ok(match offset {
                 None => (
@@ -99,7 +102,7 @@ pub(crate) fn literal(
                 .then(|| Some((date(&b[..10])?, time(&b[11..])?)))
                 .flatten();
             let ((y, mo, d), t) = parsed.ok_or_else(|| rejected("not a TIMESTAMP:"))?;
-            let offset = zone_offset(t.offset, zone).ok_or_else(|| rejected(zone_reason(zone)))?;
+            let offset = zone_offset(t.offset, zone).map_err(rejected)?;
             let p = precision.unwrap_or(DEFAULT_PRECISION);
             let value = DateTime::from_ymdhms_nano_offset_minutes(
                 y, mo, d, t.hour, t.minute, t.second, t.nanos, offset,
@@ -114,27 +117,20 @@ pub(crate) fn literal(
     }
 }
 
-/// The reason a literal's offset and its time zone clause disagree.
-fn zone_reason(zone: Zone) -> &'static str {
-    match zone {
-        Zone::With => "WITH TIME ZONE needs an offset in the literal text:",
-        Zone::Without => "WITHOUT TIME ZONE takes no offset in the literal text:",
-        Zone::Unwritten => "not a valid offset:",
-    }
-}
-
-/// The literal's offset in minutes, if it has one, when the clause allows it; `None` outside.
-fn zone_offset(offset: Option<i32>, zone: Zone) -> Option<Option<i32>> {
+/// The literal's offset in minutes, if it has one, when the time zone clause allows it;
+/// otherwise why not.
+fn zone_offset(offset: Option<i32>, zone: Zone) -> Result<Option<i32>, &'static str> {
     match (offset, zone) {
-        (None, Zone::With) | (Some(_), Zone::Without) => None,
-        (offset, _) => Some(offset),
+        (None, Zone::With) => Err("WITH TIME ZONE needs an offset in the literal text:"),
+        (Some(_), Zone::Without) => Err("WITHOUT TIME ZONE takes no offset in the literal text:"),
+        (offset, _) => Ok(offset),
     }
 }
 
 /// The type form: `DATE`, or `TIME` or `TIMESTAMP` with an optional precision and time zone
 /// clause.
 fn form(parts: &[ast::CustomTypePart]) -> Result<(Form, Option<usize>, Zone), LitError> {
-    let not_converted = || LitError::NotImplemented("a typed literal of this type".to_string());
+    let not_converted = || LitError::NotImplemented("typed literals of this type".to_string());
     let (head, params) = match parts.first() {
         Some(ast::CustomTypePart::Name(n)) => (n, None),
         Some(ast::CustomTypePart::Parameterized(n, ps)) => (n, Some(ps.as_slice())),
@@ -176,9 +172,19 @@ fn form(parts: &[ast::CustomTypePart]) -> Result<(Form, Option<usize>, Zone), Li
                     "the precision of a datetime literal must be from 0 to {MAX_PRECISION}"
                 )))
             }
-            _ => return Err(not_converted()),
+            None => {
+                return Err(LitError::InvalidType(
+                    "the precision of a datetime literal must be an integer".to_string(),
+                ))
+            }
         },
-        Some(_) => return Err(not_converted()),
+        // A type, not a literal (`TIME(INT)`), is no precision at all.
+        Some([_]) => return Err(not_converted()),
+        Some(_) => {
+            return Err(LitError::InvalidType(
+                "a datetime literal takes one precision".to_string(),
+            ))
+        }
     };
     Ok((form, precision, zone))
 }
@@ -426,6 +432,23 @@ mod tests {
                 LitType::TimestampTz(6)
             )
         );
+        let tz = [name("TIMESTAMP"), name("WITH"), name("TIME"), name("ZONE")];
+        assert!(rejected(&tz, "2024-01-01 00:00:00"));
+        assert_eq!(
+            literal(&tz, "2024-01-01 00:00:00-08:00").unwrap().1,
+            LitType::TimestampTz(6)
+        );
+        let no_tz = [
+            name("TIMESTAMP"),
+            name("WITHOUT"),
+            name("TIME"),
+            name("ZONE"),
+        ];
+        assert!(rejected(&no_tz, "2024-01-01 00:00:00+01:00"));
+        assert_eq!(
+            literal(&no_tz, "2024-01-01 00:00:00").unwrap().1,
+            LitType::Timestamp(6)
+        );
         let p0 = [with_precision("TIMESTAMP", 0)];
         assert_eq!(
             literal(&p0, "2024-01-01 00:00:00.5").unwrap().1,
@@ -445,6 +468,38 @@ mod tests {
     #[test]
     fn type_forms() {
         assert!(invalid_type(&[with_precision("TIME", 10)], "12:00:00"));
+        let two = ast::CustomTypePart::Parameterized(
+            ast::SymbolPrimitive {
+                value: "TIME".to_string(),
+                case: ast::CaseSensitivity::CaseInsensitive,
+            },
+            vec![
+                ast::CustomTypeParam::Lit(ast::Lit::Int32Lit(3)),
+                ast::CustomTypeParam::Lit(ast::Lit::Int32Lit(4)),
+            ],
+        );
+        assert!(invalid_type(&[two], "12:00:00"));
+        let decimal = ast::CustomTypePart::Parameterized(
+            ast::SymbolPrimitive {
+                value: "TIME".to_string(),
+                case: ast::CaseSensitivity::CaseInsensitive,
+            },
+            vec![ast::CustomTypeParam::Lit(ast::Lit::DecimalLit(
+                rust_decimal::Decimal::new(15, 1),
+            ))],
+        );
+        assert!(invalid_type(&[decimal], "12:00:00"));
+        let a_type = ast::CustomTypePart::Parameterized(
+            ast::SymbolPrimitive {
+                value: "TIME".to_string(),
+                case: ast::CaseSensitivity::CaseInsensitive,
+            },
+            vec![ast::CustomTypeParam::Type(ast::Type::Integer4Type)],
+        );
+        assert!(matches!(
+            literal(&[a_type], "12:00:00"),
+            Err(LitError::NotImplemented(_))
+        ));
         assert!(invalid_type(
             &[with_precision("TIMESTAMP", -1)],
             "2024-01-01 00:00:00"
