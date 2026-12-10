@@ -1037,6 +1037,44 @@ fn the_default_trim_characters_have_no_width() {
 
 /// `IS TIME(p)` and `IS TIMESTAMP(p)` test the type without its precision, as in the reference
 /// typing results. (The parser rejects a precision out of 0 to 9.)
+/// A precision the parser does not take (out of range, not an integer) is an invalid type in
+/// `IS TIME(p)`, as in a `TIME(p) '..'` literal; the text cannot write one, so the test edits
+/// the parsed statement.
+#[test]
+fn a_datetime_type_test_with_a_bad_precision_is_an_invalid_type() {
+    use partiql_ast::ast;
+    for bad in [
+        ast::Lit::Int32Lit(10),
+        ast::Lit::DecimalLit(rust_decimal::Decimal::new(15, 1)),
+    ] {
+        let mut parsed = partiql_parser::Parser::default()
+            .parse("1 IS TIME(3)")
+            .unwrap();
+        let ast::Statement::Query(q) = &mut parsed.statements[0].node else {
+            panic!("not a query")
+        };
+        let ast::QuerySet::Expr(e) = &mut q.query.node.set.node else {
+            panic!("not an expression")
+        };
+        let ast::Expr::IsType(is) = &mut **e else {
+            panic!("not IS: {e:?}")
+        };
+        let ast::Type::CustomType(ty) = &mut is.node.ty else {
+            panic!("not a custom type")
+        };
+        let Some(ast::CustomTypePart::Parameterized(_, params)) = ty.parts.first_mut() else {
+            panic!("no precision")
+        };
+        params[0] = ast::CustomTypeParam::Lit(bad.clone());
+        let mut problems = Collector::default();
+        Planner::default()
+            .plan_statement(&session(), &parsed.statements[0].node, &mut problems)
+            .unwrap();
+        let codes: Vec<_> = problems.problems.iter().map(|p| p.code()).collect();
+        assert_eq!(codes, [ProblemCode::InvalidType], "{bad:?}");
+    }
+}
+
 #[test]
 fn a_datetime_type_test_ignores_the_precision() {
     for (sql, routine) in [
@@ -1067,8 +1105,8 @@ fn a_datetime_type_test_ignores_the_precision() {
         .is_err());
 }
 
-/// `SUBSTRING(x FOR l)` starts at 1: the reference typing results plan `substring(x, 1, l)`,
-/// the start a literal typed `NUMERIC(38, 0)`.
+/// `SUBSTRING(x FOR l)` starts at 1: the reference's planner plans `substring(x, 1, l)`, the
+/// start a literal typed `NUMERIC(38, 0)` (no typing record has this form yet).
 #[test]
 fn substring_for_a_length_alone_starts_at_one() {
     let (p, problems) = plan("SUBSTRING('abc' FOR 2)");
@@ -1082,7 +1120,7 @@ fn substring_for_a_length_alone_starts_at_one() {
     );
     let start = uncast(&args[1]);
     assert!(
-        matches!(start.op(), RexOp::Lit { value, .. } if *value == partiql_value::Value::from(1)),
+        matches!(start.op(), RexOp::Lit { value, .. } if *value == partiql_value::Value::from(rust_decimal::Decimal::ONE)),
         "{}",
         p.dump()
     );

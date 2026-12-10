@@ -17,6 +17,10 @@
 //!   `SUBSTRING(x FOR l)` is `substring(x, 1, l)`;
 //! - `CURRENT_USER` and `CURRENT_DATE` are `current_user()` and `current_date()`.
 //!
+//! `TRIM(<spec> FROM x)` without characters, `SUBSTRING(x FOR l)` and `IS TIME(p)` or
+//! `IS TIMESTAMP(p)` follow the reference's planner source: no typing record has these forms
+//! yet.
+//!
 //! `CAST`, `CASE`, `COALESCE` and `NULLIF` have their own plan nodes. Any other call is a call
 //! of the routine its name names.
 
@@ -223,8 +227,17 @@ impl Converter<'_> {
                                     ));
                                     return Rex::Error;
                                 }
-                                None => return self.not_implemented("this IS predicate"),
+                                // As for the precision of a `TIME(1.5) '..'` literal.
+                                None => {
+                                    self.report(Problem::new(
+                                        ProblemCode::InvalidType,
+                                        "the precision of a time or timestamp type must be an \
+                                         integer",
+                                    ));
+                                    return Rex::Error;
+                                }
                             },
+                            // A type, not a literal (`TIME(INT)`), or more than one.
                             _ => return self.not_implemented("this IS predicate"),
                         }
                         std::iter::once(ast::CustomTypePart::Name(n.clone()))
@@ -488,13 +501,14 @@ impl Converter<'_> {
     }
 
     /// `SUBSTRING(x FROM s [FOR l])` and `SUBSTRING(x FOR l)`, which starts at 1: as in the
-    /// reference typing results, the start is then a literal 1 typed `NUMERIC(38, 0)`. Other
+    /// reference's planner, the start is then a literal 1 typed `NUMERIC(38, 0)`, here a
+    /// decimal value of that type (no typing record has this form yet). Other
     /// forms are calls of `substring` by name.
     fn substring(&mut self, c: &ast::Call) -> Rex {
         if let [x, len] = c.args.as_slice() {
             if let (ast::CallArg::Positional(x), Some(l)) = (&x.node, named_arg(len, "FOR")) {
                 let start = Rex::Lit(
-                    Value::from(1i64),
+                    Value::from(rust_decimal::Decimal::ONE),
                     LitType::Decimal {
                         precision: 38,
                         scale: 0,
