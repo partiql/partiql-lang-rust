@@ -79,7 +79,7 @@ use partiql_parser::Parsed;
 /// inlined is replaced alone at that reference, with its own problem, and the rest of the
 /// statement is kept; under levels that depth check does not see (an implicit cast, a star
 /// item, a correlated join's filter), or for a copy deep because of its type, the statement can
-/// still be lost.
+/// still be lost; and a too-deep reference in a part the plan drops can still report the problem.
 ///
 /// Each join is a level, and a FROM list joins its sources left-deep, so a top-level query
 /// block plans at most 58 FROM sources (fewer when nested).

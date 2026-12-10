@@ -3461,7 +3461,8 @@ fn a_with_reference_too_deep_under_a_case_is_replaced_alone() {
     }
     // One level more, under a CASE that is kept, does not fit: the boundary is exact.
     let kept = format!("CASE WHEN x.a = 1 THEN {reference} ELSE 0 END");
-    assert_eq!(problems_of(&deepest, &kept).len(), 2);
+    let problems = problems_of(&deepest, &kept);
+    assert_eq!(problems.len(), 2, "{problems:?}");
 }
 
 /// Whether `sql` replaces the WITH element `a1` where it sits, and no reference alone.
@@ -3765,7 +3766,10 @@ fn an_unresolved_name_in_a_set_operation_is_cast_beside_a_replaced_reference() {
     };
     let (alone, _) = casts(union);
     let (deep_only, replaced) = casts(deep);
-    assert!(replaced);
+    assert!(
+        replaced,
+        "the deep reference beside the UNION was not replaced"
+    );
     let (both, _) = casts(&format!("{union}, {deep}"));
     assert_eq!(both, alone + deep_only);
 }

@@ -130,7 +130,10 @@ impl Typer<'_> {
     /// TODO(https://github.com/partiql/partiql-lang-rust/issues/801): the depth left is a lower
     /// bound ([`Typer::depth`]), so a reference under an implicit cast, a star item's union or a
     /// correlated join's filter can still lose the whole statement, and a copy deep because of its
-    /// type cannot be saved.
+    /// type cannot be saved. A replaced reference reports its problem when it is typed, before its
+    /// parents decide whether to keep it, so one in a part the plan then drops (a branch that
+    /// cannot be taken, the arguments of a call that does not resolve) still reports
+    /// NESTING_TOO_DEEP, although the plan does not hold it.
     pub(super) fn with_reference(&mut self, index: u32) -> Typed {
         let Some((size, recurring)) = self
             .withs
