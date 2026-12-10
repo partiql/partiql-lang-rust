@@ -16,9 +16,10 @@
 //! same way, but nothing is inlined: the `RelWith` opens a scope whose bindings are its elements
 //! (each typed as its query), which its input and each later element see, outside the scopes
 //! they open; a reference to an element is a variable of that scope, typed as the element's
-//! query, and does not report the element's problems again. An element is found by its name
-//! only, never as the binding that has a field of an unqualified name, as when inlined. Each element in the `RelWith` keeps
-//! its own query's type, as a lowering reads it.
+//! query, and does not report the element's `ALWAYS_MISSING` problems again. An element is
+//! found by its name only, after the bindings of every other scope and charged as when inlined,
+//! never as the binding that has a field of an unqualified name. Each element in the `RelWith`
+//! keeps its own query's type, as a lowering reads it.
 
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};

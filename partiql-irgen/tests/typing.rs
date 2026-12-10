@@ -3696,3 +3696,15 @@ fn a_with_reference_as_a_variable_does_not_nest_the_element_it_refers_to() {
     }
     assert!(inlined_replaced > 0);
 }
+
+#[test]
+fn many_with_elements_cost_the_same_lookups_in_both_modes() {
+    // A name found among a query block's bindings does not scan the elements, in either mode;
+    // charged per element per lookup, these would pass the plan size limit as variables only.
+    let elements: Vec<String> = (0..3000)
+        .map(|i| format!("e{i} AS (SELECT VALUE v FROM [1] AS v)"))
+        .collect();
+    let sql = format!("WITH {} SELECT VALUE w FROM [1] AS w", elements.join(", "));
+    assert_eq!(problems_in_mode(&sql, false), []);
+    assert_eq!(problems_in_mode(&sql, true), []);
+}

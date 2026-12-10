@@ -102,16 +102,17 @@ impl Scopes {
     }
 
     /// The binding whose value has a field `name` (a WITH element is never one): in the
-    /// innermost scope with a candidate, a binding known to have the field (a `ROW` that has it), else the only binding that may
-    /// have it (`STRUCT`, `DYNAMIC`, `VARIANT`); `None` when that is ambiguous.
+    /// innermost scope with a candidate, a binding known to have the field (a `ROW` that has
+    /// it), else the only binding that may have it (`STRUCT`, `DYNAMIC`, `VARIANT`); `None` when
+    /// that is ambiguous.
     pub(crate) fn match_struct(&self, name: &IdentPart) -> Option<(u32, u32)> {
         for (depth, schema) in self.innermost_first() {
             let mut found: Option<(u32, u32)> = None;
             let mut known = false;
+            if is_with_scope(schema) {
+                continue;
+            }
             for (i, b) in schema.iter().enumerate() {
-                if b.with_element {
-                    continue;
-                }
                 match contains_key(&b.ty, name) {
                     Some(true) => {
                         if found.is_some() && known {
@@ -161,19 +162,31 @@ impl Scopes {
         None
     }
 
-    /// The number of bindings in scope: what a name lookup scans.
+    /// The number of bindings in scope other than WITH elements: what a name lookup scans
+    /// before it reaches the elements (see [`Scopes::with_element_count`]).
     pub(crate) fn binding_count(&self) -> usize {
         self.0
             .iter()
+            .filter(|s| !is_with_scope(s))
             .map(|s| s.len())
             .fold(0, usize::saturating_add)
     }
 
-    /// The number of row fields of every binding in scope (at least 1 per binding): what a field
-    /// lookup scans.
+    /// The number of WITH element bindings in scope: what a name lookup that reaches them scans.
+    pub(crate) fn with_element_count(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|s| is_with_scope(s))
+            .map(|s| s.len())
+            .fold(0, usize::saturating_add)
+    }
+
+    /// The number of row fields of every binding in scope other than WITH elements (at least 1
+    /// per binding): what a field lookup scans.
     pub(crate) fn field_count(&self) -> usize {
         self.0
             .iter()
+            .filter(|s| !is_with_scope(s))
             .flat_map(|s| s.iter())
             .map(|b| shapes::row_fields(&b.ty).map_or(1, |f| f.len().max(1)))
             .fold(0, usize::saturating_add)
@@ -187,7 +200,7 @@ impl Scopes {
             .0
             .iter()
             .rev()
-            .find(|s| s.iter().any(|b| !b.with_element))
+            .find(|s| !s.is_empty() && !is_with_scope(s))
         else {
             return String::new();
         };
@@ -203,6 +216,12 @@ impl Scopes {
         }
         out
     }
+}
+
+/// Whether `schema` is the scope of a `RelWith`'s elements: its bindings are all WITH elements,
+/// and no other scope has one (see [`super::with`]).
+fn is_with_scope(schema: &Schema) -> bool {
+    schema.first().is_some_and(|b| b.with_element)
 }
 
 /// Whether a value of `ty` has a field `name`: known yes, known no, or unknown (`None`).

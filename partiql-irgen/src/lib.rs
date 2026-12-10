@@ -138,7 +138,8 @@ pub struct PlannerOptions {
     /// elements, seen by its input and by each later element, and a reference to the `i`-th
     /// element is a `RexVar` at offset `i` of that scope, typed as the element's query. With
     /// `false`, each element of the `RelWith` is typed as its own query, and a reference does
-    /// not report the element's problems again. Name resolution is the same either way.
+    /// not report the element's `ALWAYS_MISSING` problems again. Name resolution is the same
+    /// either way.
     pub inline_with: bool,
 }
 

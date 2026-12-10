@@ -923,18 +923,28 @@ impl<'s> Typer<'s> {
         let head = parts.next()?;
         // A lookup scans the bindings in scope (an aggregation may bind many), each comparison
         // up to the name's length.
-        let lookup = scopes.binding_count().saturating_mul(
-            shapes::text_units(
-                id.parts()
-                    .map(|p| p.text().len())
-                    .fold(0, usize::saturating_add),
-            )
-            .saturating_add(1),
-        );
-        if !self.charge(lookup) {
+        let per_binding = shapes::text_units(
+            id.parts()
+                .map(|p| p.text().len())
+                .fold(0, usize::saturating_add),
+        )
+        .saturating_add(1);
+        if !self.charge(scopes.binding_count().saturating_mul(per_binding)) {
             return None;
         }
-        match scopes.find_root(head) {
+        let root = scopes.find_root(head);
+        // A lookup that reaches the WITH elements' scope (they are not inlined, see [`with`])
+        // scans them too, charged as a lookup among inlined elements is.
+        let reached_elements = match root {
+            Root::Found(depth, offset) => scopes.get(depth, offset).is_some_and(|b| b.with_element),
+            Root::Absent => true,
+            Root::Ambiguous => false,
+        };
+        let elements = scopes.with_element_count();
+        if reached_elements && elements > 0 && !self.charge(elements.saturating_mul(per_binding)) {
+            return None;
+        }
+        match root {
             Root::Found(depth, offset) => {
                 return Some(internal::to_path(Rex::Local { depth, offset }, parts))
             }
