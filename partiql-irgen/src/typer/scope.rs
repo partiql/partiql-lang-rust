@@ -147,6 +147,10 @@ impl Scopes {
     pub(crate) fn match_qualified(&self, parts: &[&IdentPart]) -> Option<(u32, u32)> {
         let (name, qualifier) = parts.split_last()?;
         for (depth, schema) in self.innermost_first() {
+            // A WITH element has no qualifier.
+            if is_with_scope(schema) {
+                continue;
+            }
             for (i, b) in schema.iter().enumerate() {
                 let Some(q) = &b.qualifier else {
                     continue;

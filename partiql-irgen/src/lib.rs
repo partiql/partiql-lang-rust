@@ -139,7 +139,8 @@ pub struct PlannerOptions {
     /// element is a `RexVar` at offset `i` of that scope, typed as the element's query. With
     /// `false`, each element of the `RelWith` is typed as its own query, and a reference does
     /// not report the element's `ALWAYS_MISSING` problems again. Name resolution is the same
-    /// either way.
+    /// either way. With no copies, the plan is smaller and less deeply nested, so a statement
+    /// past [`MAX_PLAN_SIZE`] or [`MAX_NESTING`] when inlined may plan as variables.
     pub inline_with: bool,
 }
 

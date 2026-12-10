@@ -17,9 +17,12 @@
 //! (each typed as its query), which its input and each later element see, outside the scopes
 //! they open; a reference to an element is a variable of that scope, typed as the element's
 //! query, and does not report the element's `ALWAYS_MISSING` problems again. An element is
-//! found by its name only, after the bindings of every other scope and charged as when inlined,
-//! never as the binding that has a field of an unqualified name. Each element in the `RelWith`
-//! keeps its own query's type, as a lowering reads it.
+//! found by its name only, after the bindings of every other scope, with a name lookup charged
+//! as among inlined elements, never as the binding that has a field of an unqualified name nor
+//! by a qualified name. Each element in the `RelWith` keeps its own query's type, as a lowering
+//! reads it. With no copies, the plan is smaller and less deeply nested than when inlined, so
+//! past [`crate::MAX_PLAN_SIZE`] or [`crate::MAX_NESTING`] a statement may plan as variables
+//! where it does not inlined.
 
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};
@@ -96,13 +99,8 @@ impl Typer<'_> {
         let mut typed_elements = Vec::with_capacity(elements.len());
         for (name, rex) in elements {
             let (typed, _) = self.with_element(name, rex, &outer.push(Rc::clone(&schema)));
-            // The binding holds a copy of the element's type: charged as a scope is.
-            self.charge(
-                shapes::size(&typed.ty)
-                    .saturating_add(shapes::text_units(name.len()))
-                    .saturating_add(1),
-            );
-            // The scope above was dropped, so this does not copy the bindings.
+            // The binding takes the element's type, not a copy (as an inlined element is kept
+            // uncharged), and the scope above was dropped, so this does not copy the bindings.
             Rc::make_mut(&mut schema).push(Binding {
                 name: name.clone(),
                 ty: typed.ty,
