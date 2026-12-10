@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796929521641,
+  "lastUpdate": 1796937919456,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -59515,6 +59515,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16874,
             "range": "± 83",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a926ac0cf80fe87cfd4b50f122abfe8d9fb3fd05",
+          "message": "fix(parser): lex long quoted tokens without deep recursion (#806)\n\n* fix(parser): lex long quoted tokens without deep recursion\n\nA string literal or quoted identifier of some 40,000 characters or more\noverflowed a 2 MiB thread stack in a debug build (Rust's default stack\nfor spawned threads, test threads included), aborting the process.\n\nCause: logos compiles a regex loop such as '([^']|'')*' into state\nfunctions that call each other once per input byte. Only a loop with a\nsingle target state becomes an iterative loop; this one has several (the\nquote, the escape, multi-byte characters). Release builds turn the calls\ninto jumps, debug builds do not, so stack use grew with the token's\nlength.\n\nFix: the three quoted tokens (String, QuotedIdent, QuotedAtIdentifier)\nnow match only their opening quote, and a callback scans the rest in a\nloop with the same rules: a doubled quote is an escaped quote, the first\nsingle quote closes the token, and an unterminated token is one error\nspanning to the end of the input. The grammar, the Token variants and\nthe public API are unchanged.\n\nVerified: lexer token streams (every token, span, error and line count)\nare identical before and after on about 700,000 generated inputs over\nquotes, @, backticks, newlines and multi-byte characters. New tests lex\n60,000-character quoted tokens and parse a 60,000-character string\nliteral on a 2 MiB thread; both aborted with a stack overflow before.\n\nNot covered here: numeric literals, block comments and embedded-doc\nliterals of similar length still overflow a debug build's 2 MiB stack;\nrelease builds are unaffected.\n\n* chore: fix clippy lints in tests and benches\n\n`cargo clippy --all-targets -- -D warnings` failed on main with the\ncurrent stable toolchain (1.99): redundant borrows in println! arguments,\nelided lifetimes on ParserResult and Parsed, unused Catalog imports,\nassert! with an equality, path.get(0), and a match on a single\ninfallible pattern. Applied clippy's suggestions. Test and bench code\nonly; no library code changes.\n\n* fix(parser): address review of the long quoted token fix\n\n- quoted_rest derives the opening's length and its quote from the\n  matched opening, so the token attributes pass no arguments.\n- The token attributes point to quoted_rest instead of repeating its\n  regex.\n- The long-token test asserts that an unterminated token's error spans\n  to the end of the input, and also covers unterminated quoted\n  identifiers and quoted @identifiers.\n- TODOs at the numeric literal regexes and the comment and embedded\n  document skip regexes: their stack use still grows with token length\n  in a debug build.\n\n* chore: leave the clippy cleanup outside partiql-parser to its own change\n\nRestores the 10 test, bench and source files outside partiql-parser\nthat the lint-only commit had touched, so that this PR changes only\npartiql-parser. The partiql-parser bench fix stays, so that clippy\n--all-targets passes for the crate this PR changes.\n\n* docs(parser): rewrap the quoted_rest doc comment\n\n* docs(changelog): note the long quoted token fix\n\n* docs(changelog): word the stack overflow precisely",
+          "timestamp": "2026-12-10T13:09:54-08:00",
+          "tree_id": "da8c02b924bd1bb897df3ecf3784c04d10d87630",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/a926ac0cf80fe87cfd4b50f122abfe8d9fb3fd05"
+        },
+        "date": 1796937917058,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 553579,
+            "range": "± 4930",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 860467,
+            "range": "± 5325",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 828474,
+            "range": "± 6984",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 857341,
+            "range": "± 7527",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 831488,
+            "range": "± 6318",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 859411,
+            "range": "± 5324",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 839755,
+            "range": "± 4599",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 865669,
+            "range": "± 5179",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 830628,
+            "range": "± 4939",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 858425,
+            "range": "± 4583",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1088178,
+            "range": "± 7258",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1413202,
+            "range": "± 10459",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1969596,
+            "range": "± 13176",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1244470,
+            "range": "± 14283",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1584668,
+            "range": "± 8956",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2124145,
+            "range": "± 10713",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3856,
+            "range": "± 35",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 37271,
+            "range": "± 343",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 73533,
+            "range": "± 555",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1168,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16119,
+            "range": "± 119",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 32876,
+            "range": "± 251",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 51508,
+            "range": "± 626",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 790693,
+            "range": "± 4586",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1602910,
+            "range": "± 12559",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13324589,
+            "range": "± 122692",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 84549872,
+            "range": "± 482125",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 164552806,
+            "range": "± 587419",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 545587590,
+            "range": "± 2720034",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 419440430,
+            "range": "± 984608",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8169,
+            "range": "± 70",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2371,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 257,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 579,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1797,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5598,
+            "range": "± 61",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14168,
+            "range": "± 103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21259,
+            "range": "± 142",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17565,
+            "range": "± 169",
             "unit": "ns/iter"
           }
         ]
