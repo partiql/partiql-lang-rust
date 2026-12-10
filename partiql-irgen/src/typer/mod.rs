@@ -1389,7 +1389,8 @@ pub(crate) fn clip(text: &str) -> String {
 /// The message of [`ProblemCode::VarRefNotFound`] for a variable that resolves to no binding, or
 /// to several: `name` is the variable as printed (a delimited part in double quotes) and
 /// `in_scope` the names in scope, already clipped. Every such variable is reported through this
-/// one function, so the messages can't drift apart.
+/// one function, so they share how the name is printed and the message format. Each caller still
+/// builds its own `in_scope` list, so for long or many names the lists can differ.
 pub(crate) fn var_not_found_message(name: &str, in_scope: &str) -> String {
     format!(
         "variable {} not found, or ambiguous (in scope: {in_scope})",
