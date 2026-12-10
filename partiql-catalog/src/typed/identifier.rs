@@ -146,6 +146,8 @@ impl Hash for IdentPart {
 
 impl fmt::Display for IdentPart {
     /// A regular part as its text, a delimited part in double quotes.
+    /// A `"` inside a delimited part is printed as is, not doubled (see
+    /// [#811](https://github.com/partiql/partiql-lang-rust/issues/811)).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.regular {
             write!(f, "{}", self.text)

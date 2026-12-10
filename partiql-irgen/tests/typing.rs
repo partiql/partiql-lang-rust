@@ -2570,6 +2570,28 @@ fn a_set_operation_side_with_order_by_or_limit_is_reported() {
 }
 
 #[test]
+fn an_exclude_variable_not_found_is_named_as_written() {
+    // A delimited variable is named in double quotes, as any variable is, so that `"T"` and `t`
+    // read differently; a regular one is named bare.
+    for (sql, name) in [
+        ("SELECT * EXCLUDE \"T\".a FROM t", "\"T\""),
+        ("SELECT * EXCLUDE s.a FROM t", "s"),
+    ] {
+        let found: Vec<String> = messages(sql)
+            .into_iter()
+            .filter(|m| m.starts_with("variable "))
+            .collect();
+        assert_eq!(
+            found,
+            [format!(
+                "variable {name} not found, or ambiguous (in scope: t)"
+            )],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn an_ambiguous_exclude_variable_is_reported_as_any_ambiguous_variable() {
     // As for any variable outside ORDER BY: VAR_REF_NOT_FOUND, and the path is left out.
     let (p, problems) = plan("SELECT 1 AS q EXCLUDE x.b FROM t AS x, t AS X");

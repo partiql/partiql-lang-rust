@@ -73,7 +73,7 @@ impl Typer<'_> {
                     ProblemCode::VarRefNotFound,
                     format!(
                         "variable {} not found, or ambiguous (in scope: {})",
-                        clip(path.root.text()),
+                        clip(&path.root.to_string()),
                         clip(
                             &fields
                                 .iter()
