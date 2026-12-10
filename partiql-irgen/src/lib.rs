@@ -192,11 +192,23 @@ impl Planner {
         let converted_too_deep = problems
             .iter()
             .any(|p| p.code() == ProblemCode::NestingTooDeep);
+        let converted = problems.len();
         let rex = typer::Typer::new(session, &mut problems, work).statement(&root);
         let mut plan = Plan::query(rex);
+        if typer::deeper_than(&plan, MAX_NESTING) {
+            // Typed again, replacing each WITH reference too deep where it is inlined: only then,
+            // as that check cannot tell a copy the plan keeps from one it drops. At most twice the
+            // work of typing, as each pass has the plan size limit.
+            problems.truncate(converted);
+            let rex = typer::Typer::new(session, &mut problems, work)
+                .bounding_references()
+                .statement(&root);
+            plan = Plan::query(rex);
+        }
         let too_deep = typer::deeper_than(&plan, MAX_NESTING);
         if too_deep {
-            if !converted_too_deep {
+            // Past the problem limit, nothing more is reported.
+            if !converted_too_deep && problems.len() < MAX_PROBLEMS {
                 problems.push(Problem::new(
                     ProblemCode::NestingTooDeep,
                     format!(

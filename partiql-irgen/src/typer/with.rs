@@ -107,9 +107,9 @@ impl Typer<'_> {
     }
 
     /// A reference to the `index`-th visible WITH element: a copy of its typed query, charged to
-    /// the plan size. The copy adds the depth of the place it is inlined: a copy deeper than the
-    /// levels left there (past [`Typer::depth`]) is an error node, and the rest of the plan is
-    /// kept.
+    /// the plan size. The copy adds the depth of the place it is inlined: when bounding references
+    /// ([`Typer::bounding_references`]), a copy deeper than the levels left there (past
+    /// [`Typer::depth`]) is an error node, and the rest of the plan is kept.
     pub(super) fn with_reference(&mut self, index: u32) -> Typed {
         let Some((size, recurring)) = self
             .withs
@@ -131,7 +131,7 @@ impl Typer<'_> {
         }
         // Walking the copy costs no more than the copy, charged above.
         let left = crate::MAX_NESTING.saturating_sub(self.depth);
-        if rex_deeper_than(&self.withs[index as usize].typed.rex, left) {
+        if self.bound_references && rex_deeper_than(&self.withs[index as usize].typed.rex, left) {
             let name = crate::convert::quoted(&self.withs[index as usize].name);
             // An error node has no calls to report again.
             return self.error(

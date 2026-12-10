@@ -112,6 +112,8 @@ pub(crate) struct Typer<'s> {
     /// referenced is bounded by the depth left there ([`Typer::with_reference`]) without
     /// replacing a copy that fits; the check of the whole plan bounds the rest.
     depth: usize,
+    /// Whether a WITH reference is bounded by the depth left at it ([`Typer::bounding_references`]).
+    bound_references: bool,
 }
 
 impl<'s> Typer<'s> {
@@ -133,7 +135,17 @@ impl<'s> Typer<'s> {
             recurring_missing: 0,
             withs: Vec::new(),
             depth: 0,
+            bound_references: false,
         }
+    }
+
+    /// The typer that replaces a WITH reference too deep where it is inlined (see
+    /// [`Typer::with_reference`]). The check runs before the typer knows whether the plan keeps
+    /// the copy (a CASE branch that cannot be taken, a call that does not resolve drop theirs), so
+    /// a statement is typed so only when it is too deep without it.
+    pub(crate) fn bounding_references(mut self) -> Self {
+        self.bound_references = true;
+        self
     }
 
     /// Adds `units` to the statement's plan size; past [`crate::MAX_PLAN_SIZE`] reports the limit
@@ -520,16 +532,14 @@ impl<'s> Typer<'s> {
                     // when the CASE is kept; the first one may be its whole value.
                     let condition_levels = usize::from(built);
                     let condition = self.deeper(condition_levels, |t| match operand {
-                        // A simple CASE compares its operand with each WHEN value: the `=` call
-                        // holds them (or is an error node, which drops them).
+                        // A simple CASE compares its operand with each WHEN value. (Under the `=`
+                        // call, but not counted: it casts them first, unless they are DYNAMIC.)
                         Some(operand) => {
-                            let args = t.deeper(1, |t| {
-                                t.opaquely(|t| {
-                                    vec![
-                                        t.rex(operand, scopes, strategy),
-                                        t.rex(when, scopes, strategy),
-                                    ]
-                                })
+                            let args = t.opaquely(|t| {
+                                vec![
+                                    t.rex(operand, scopes, strategy),
+                                    t.rex(when, scopes, strategy),
+                                ]
                             });
                             let eq = t.call(&internal::Callee::Builtin("eq"), args);
                             t.charge(shapes::size(&eq.ty).saturating_add(1));
