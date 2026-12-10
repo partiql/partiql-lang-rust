@@ -154,7 +154,8 @@ impl Typer<'_> {
                 PartiqlShape::Dynamic,
             );
         }
-        // The node carries the target twice (its type and its target).
+        // The node carries the target twice (its type and its target). One node: past the limit,
+        // the next expression typed is an error node, so its result is not needed here.
         self.charge(shapes::size(target));
         Typed::of(IrRex::cast(target.clone(), operand.rex, target.clone()))
     }
@@ -204,14 +205,10 @@ impl Typer<'_> {
         }
     }
 
-    /// The type and MISSING flag of `t` when it is a WITH reference replaced for its depth: an
-    /// error node typed as its copy, a query (no other error node is typed other than DYNAMIC
-    /// or MISSING).
+    /// The type and MISSING flag of `t` when it is a WITH reference replaced for its depth.
     fn replaced_reference(&self, t: &Typed) -> Option<(PartiqlShape, bool)> {
-        let replaced = self.bound_references
-            && matches!(t.rex.op(), RexOp::Error { .. })
-            && !matches!(t.ty, PartiqlShape::Undefined | PartiqlShape::Dynamic);
-        replaced.then(|| (t.ty.clone(), t.missing))
+        self.is_replaced_reference(&t.rex, &t.ty)
+            .then(|| (t.ty.clone(), t.missing))
     }
 
     /// `COALESCE(args)`.
@@ -244,6 +241,7 @@ impl Typer<'_> {
             return self.exhausted_node();
         }
         let condition = self.call(&Callee::Builtin("is_struct"), vec![operand.clone()]);
+        // These charges build one node each: past the limit, the next expression typed stops.
         self.charge(shapes::size(&condition.ty).saturating_add(1));
         let name = format!("_{index}");
         let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from(name.as_str()));

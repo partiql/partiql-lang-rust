@@ -87,6 +87,15 @@ impl Typer<'_> {
         }
     }
 
+    /// Whether `rex`, seen by its parents as `ty`, is a WITH reference replaced for its depth
+    /// ([`Typer::with_reference`]): an error node typed as its copy, a query. Every other error
+    /// node is seen as DYNAMIC or MISSING (checked in [`Typer::error`]).
+    pub(super) fn is_replaced_reference(&self, rex: &IrRex, ty: &PartiqlShape) -> bool {
+        self.bound_references
+            && matches!(rex.op(), IrRexOp::Error { .. })
+            && !matches!(ty, PartiqlShape::Undefined | PartiqlShape::Dynamic)
+    }
+
     /// The index of the first visible WITH element named by `head` (the first part of `id`),
     /// charging the lookup to the plan size.
     pub(super) fn with_named(&mut self, head: &IdentPart, id: &Identifier) -> Option<u32> {
@@ -112,6 +121,16 @@ impl Typer<'_> {
     /// the plan size. The copy adds the depth of the place it is inlined: when bounding references
     /// ([`Typer::bounding_references`]), a copy deeper than the levels left there (past
     /// [`Typer::depth`]) is an error node, and the rest of the plan is kept.
+    ///
+    /// Such an error node is seen by its parents as the copy (its type and MISSING flag), so they
+    /// keep and drop what they did with the copy. The plan is then knowingly inconsistent under
+    /// it: the node is DYNAMIC, and its parents' casts and overloads were chosen for the copy's
+    /// type. The statement reports NESTING_TOO_DEEP, so such a plan is not to be evaluated.
+    ///
+    /// TODO(https://github.com/partiql/partiql-lang-rust/issues/801): the depth left is a lower
+    /// bound ([`Typer::depth`]), so a reference under an implicit cast, a star item's union or a
+    /// correlated join's filter can still lose the whole statement, and a copy deep because of its
+    /// type cannot be saved.
     pub(super) fn with_reference(&mut self, index: u32) -> Typed {
         let Some((size, recurring)) = self
             .withs

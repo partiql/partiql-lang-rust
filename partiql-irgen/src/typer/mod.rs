@@ -236,8 +236,14 @@ impl<'s> Typer<'s> {
         self.aborted = true;
     }
 
-    /// Reports `code` and returns an error node that its parents see as `ty`.
+    /// Reports `code` and returns an error node that its parents see as `ty`: DYNAMIC or MISSING,
+    /// as only a replaced WITH reference is seen as another type
+    /// ([`Typer::is_replaced_reference`]).
     fn error(&mut self, code: ProblemCode, message: impl Into<String>, ty: PartiqlShape) -> Typed {
+        debug_assert!(
+            matches!(ty, PartiqlShape::Dynamic | PartiqlShape::Undefined),
+            "an error node seen as {ty:?} would be taken for a replaced WITH reference"
+        );
         self.report(code, message);
         // An error node always evaluates to `MISSING`, as in the reference typing results.
         Typed {
@@ -433,6 +439,7 @@ impl<'s> Typer<'s> {
         let t = self.deeper(usize::from(own_level(rex)), |t| {
             t.rex_at(rex, scopes, strategy)
         });
+        // The node is built already; past the limit, the next expression typed is an error node.
         self.charge(
             shapes::size(t.rex.ty())
                 .saturating_add(literal_size(&t.rex))
@@ -555,6 +562,7 @@ impl<'s> Typer<'s> {
                                 ]
                             });
                             let eq = t.call(&internal::Callee::Builtin("eq"), args);
+                            // As for each expression: the next one typed stops past the limit.
                             t.charge(shapes::size(&eq.ty).saturating_add(1));
                             eq
                         }
@@ -1448,8 +1456,11 @@ fn deeper_than_by(max: usize, what: Deep<'_>) -> bool {
 /// Whether the typed plan of `rex` is always a node of its own above the plans of the parts it
 /// is made of, when it keeps them: not a variable (the plan of what it names), a `CASE` (which
 /// may be one of its branches; it counts for its conditions, and for its values once it is
-/// known to be kept), a
-/// star item's union (whose fields may be rebuilt) or a leaf.
+/// known to be kept), a star item's union (whose fields may be rebuilt) or a leaf.
+///
+/// TODO(https://github.com/partiql/partiql-lang-rust/issues/801): levels the typer adds without
+/// an expression of their own (an implicit cast around an argument, a correlated join's filter)
+/// are not counted, so a WITH reference under them can still lose the whole statement.
 fn own_level(rex: &Rex) -> bool {
     match rex {
         Rex::Select(_)

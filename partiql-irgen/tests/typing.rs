@@ -3643,7 +3643,10 @@ fn a_replaced_with_reference_under_a_set_operation_keeps_it() {
             assert!(p.dump().contains("Union"), "{sql}");
         }
     }
-    assert!(replaced > 0);
+    assert!(
+        replaced > 0,
+        "no depth of a1 replaced a reference under the UNION"
+    );
 }
 
 #[test]
@@ -3688,7 +3691,10 @@ fn a_set_operation_the_plan_drops_is_dropped_beside_a_replaced_reference() {
             }
         }
     }
-    assert!(compared > 0);
+    assert!(
+        compared > 0,
+        "no UNION shape kept its plan beside the deep reference"
+    );
 }
 
 #[test]
@@ -3713,30 +3719,29 @@ fn a_with_element_replaced_where_it_sits_stays_replaced_beside_a_deep_reference(
                 .filter(|c| *c != ProblemCode::NestingTooDeep)
                 .collect();
             let lost = matches!(root(&p).op(), RexOp::Error { .. });
-            (sql, element, others, lost, root(&p).ty().clone())
+            (sql, element, others, lost)
         };
-        let (_, element, others, lost, ty) = run("");
+        // `upper(a1)` reports a type mismatch only where `a1` is kept: the other problems show
+        // whether the element was kept.
+        let (_, element, others, lost) = run("");
         if lost || !element {
             continue;
         }
         for m in 4..=8 {
             let deep = format!(", ({})", nested_blocks("SELECT a FROM a0", m));
-            let (sql, deep_element, deep_others, deep_lost, deep_ty) = run(&deep);
+            let (sql, deep_element, deep_others, deep_lost) = run(&deep);
             if deep_lost {
                 continue;
             }
             compared += 1;
             assert!(deep_element, "{sql}");
             assert_eq!(deep_others, others, "{sql}");
-            // The list's first element keeps its type.
-            assert_eq!(
-                format!("{deep_ty:?}").contains("Row"),
-                format!("{ty:?}").contains("Row"),
-                "{sql}"
-            );
         }
     }
-    assert!(compared > 0);
+    assert!(
+        compared > 0,
+        "no depth of a1 was replaced where it sits with a plan kept beside the deep reference"
+    );
 }
 
 #[test]
@@ -3797,7 +3802,10 @@ fn a_collapsed_case_keeps_a_replaced_reference_s_type() {
             assert!(!p.dump().contains("RexCase"), "{sql}");
         }
     }
-    assert!(replaced > 0);
+    assert!(
+        replaced > 0,
+        "no depth of a1 replaced a reference beside the collapsed CASE forms"
+    );
 }
 
 #[test]

@@ -75,7 +75,11 @@ use partiql_parser::Parsed;
 /// How deeply a query may nest, in levels of the plan (an expression, a path step, a query
 /// block's operators), before the planner reports [`ProblemCode::NestingTooDeep`] and plans the
 /// deeper part as an error node; a typed plan that is still deeper (its shapes nest too) is
-/// replaced by an error node, with the same problem.
+/// replaced by an error node, with the same problem. A WITH element too deep only where it is
+/// inlined is replaced alone at that reference, with its own problem, and the rest of the
+/// statement is kept; under levels that depth check does not see (an implicit cast, a star
+/// item, a correlated join's filter), or for a copy deep because of its type, the statement can
+/// still be lost.
 ///
 /// Each join is a level, and a FROM list joins its sources left-deep, so a top-level query
 /// block plans at most 58 FROM sources (fewer when nested).

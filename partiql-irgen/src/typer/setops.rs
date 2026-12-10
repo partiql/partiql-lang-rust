@@ -325,11 +325,7 @@ impl Typer<'_> {
         if rex.ty() == target {
             return Some(rex);
         }
-        // An unresolved name's error node is typed `MISSING`, never a WITH copy's type.
-        if seen == Some(target)
-            && !matches!(target, PartiqlShape::Undefined)
-            && matches!(rex.op(), RexOp::Error { .. })
-        {
+        if seen.is_some_and(|s| s == target && self.is_replaced_reference(&rex, s)) {
             return Some(rex);
         }
         // An absent value (`NULL`, `MISSING`) holds no row, so its cast changes no names: it is
