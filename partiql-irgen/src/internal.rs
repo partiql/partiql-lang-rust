@@ -130,6 +130,16 @@ pub(crate) enum LitType {
     NullInteger,
     /// A `NULL` typed `DYNAMIC`: the implicit `ELSE NULL` of a `CASE`.
     DynamicNull,
+    /// `DATE '..'`.
+    Date,
+    /// `TIME(p) '..'`.
+    Time(usize),
+    /// `TIME(p) WITH TIME ZONE '..'`.
+    TimeTz(usize),
+    /// `TIMESTAMP(p) '..'`.
+    Timestamp(usize),
+    /// `TIMESTAMP(p) WITH TIME ZONE '..'`.
+    TimestampTz(usize),
 }
 
 /// An untyped relational operator and the names of the bindings it produces.

@@ -1,9 +1,3 @@
 # Typer suite cases the typed planner does not pass yet, with the reason (see src/ledger.rs).
 TestProvider/066: not implemented yet: window functions (the reference also reports FEATURE_NOT_SUPPORTED for IGNORE NULLS, and parser EXPERIMENTAL warnings with locations)
-dynamicCalls/003: typed literals are not planned yet
-exceptSchemaCases/003: typed literals are not planned yet
-intersectSchemaCases/003: typed literals are not planned yet
 mapCases/000: not implemented yet: MAP constructors (the reference also reports a parser EXPERIMENTAL warning with a location)
-unionSchemaCases/007: typed literals are not planned yet
-unionSchemaCases/008: typed literals are not planned yet
-unionSchemaCases/011: typed literals are not planned yet

@@ -25,7 +25,7 @@
 //! without them is one). Everything else (an
 //! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
 //! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
-//! GROUP AS, window functions, typed literals, `MAP` constructors, ...) is reported as
+//! GROUP AS, window functions, interval literals, `MAP` constructors, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! The types follow these rules: no unions and no nullability (several possible types are

@@ -1452,6 +1452,11 @@ fn lit_type(ty: LitType) -> PartiqlShape {
         LitType::Absent => PartiqlShape::Undefined,
         LitType::NullInteger => PartiqlShape::of(Static::Int32),
         LitType::DynamicNull => PartiqlShape::Dynamic,
+        LitType::Date => PartiqlShape::of(Static::Date),
+        LitType::Time(p) => PartiqlShape::of(Static::Time(p)),
+        LitType::TimeTz(p) => PartiqlShape::of(Static::TimeTz(p)),
+        LitType::Timestamp(p) => PartiqlShape::of(Static::Timestamp(p)),
+        LitType::TimestampTz(p) => PartiqlShape::of(Static::TimestampTz(p)),
     }
 }
 

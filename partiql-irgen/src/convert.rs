@@ -11,6 +11,7 @@
 //! nodes.
 
 mod calls;
+mod datetime;
 mod types;
 
 use partiql_ast::ast;
@@ -1220,7 +1221,25 @@ impl<'p> Converter<'p> {
                 self.not_implemented("bit and hex string literals")
             }
             ast::Lit::EmbeddedDocLit(..) => self.not_implemented("embedded document literals"),
-            ast::Lit::TypedLit(..) => self.not_implemented("typed literals"),
+            ast::Lit::TypedLit(text, ast::Type::CustomType(ty)) => {
+                match datetime::literal(&ty.parts, text) {
+                    Ok((value, ty)) => Rex::Lit(Value::from(value), ty),
+                    Err(datetime::LitError::NotImplemented(what)) => self.not_implemented(&what),
+                    Err(datetime::LitError::InvalidType(why)) => {
+                        self.report(Problem::new(ProblemCode::InvalidType, why));
+                        Rex::Error
+                    }
+                    Err(datetime::LitError::Rejected(why)) => {
+                        self.report(Problem::new(ProblemCode::InternalError, why));
+                        Rex::Error
+                    }
+                }
+            }
+            ast::Lit::TypedLit(_, ast::Type::IntervalType(_)) => {
+                // `partiql_value` holds no interval value.
+                self.not_implemented("interval literals")
+            }
+            ast::Lit::TypedLit(..) => self.not_implemented("typed literals of this type"),
             #[allow(unreachable_patterns)]
             _ => self.not_implemented("this literal"),
         }

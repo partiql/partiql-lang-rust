@@ -1,0 +1,472 @@
+//! Typed datetime literals: `DATE '..'`, `TIME [(p)] [WITH | WITHOUT TIME ZONE] '..'` and
+//! `TIMESTAMP [(p)] [WITH | WITHOUT TIME ZONE] '..'`, read as in the reference typing results
+//! (release 1.6.1, whose parser checks the text's form and whose planner reads its value):
+//! - `DATE 'YYYY-MM-DD'`: a `DATE`;
+//! - `TIME 'hh:mm:ss[.f]'`: a `TIME`, and with an offset `[+-]hh:mm` a `TIME WITH TIME ZONE`
+//!   even when no `WITH TIME ZONE` is written (`WITH TIME ZONE` needs an offset, `WITHOUT TIME
+//!   ZONE` takes none);
+//! - `TIMESTAMP 'YYYY-MM-DD hh:mm:ss[.f]'`, one whitespace character between the date and the
+//!   time, with an offset as for `TIME`;
+//! - the precision is the one written, from 0 to 9, else 6, whatever digits the text has; a
+//!   fraction's digits past the ninth are dropped.
+//!
+//! The reference rejects other text, an offset `-00:00` and an offset beyond 18 hours: its
+//! parser or its planner fails, and it reports an
+//! [`ProblemCode::InternalError`](crate::ProblemCode::InternalError) (`tpc_h/tpc-h-03`); so does
+//! this planner, for the literal. A precision out of range is an
+//! [`ProblemCode::InvalidType`](crate::ProblemCode::InvalidType), as in a `CAST` target. Type
+//! forms the reference does not parse (`DATE(3) '..'`, `ZONE '..'`) are not converted.
+
+use partiql_ast::ast;
+use partiql_value::DateTime;
+use std::num::NonZeroU8;
+
+use super::{int_lit, is_regular};
+use crate::internal::LitType;
+
+/// The largest precision of a datetime literal (nanoseconds).
+const MAX_PRECISION: i64 = 9;
+
+/// The precision of a `TIME` or `TIMESTAMP` literal written without one.
+const DEFAULT_PRECISION: usize = 6;
+
+/// Why a typed literal has no value.
+#[derive(Debug, PartialEq)]
+pub(crate) enum LitError {
+    /// A type form this planner does not convert; the text names it.
+    NotImplemented(String),
+    /// A precision out of range, which the reference rejects as it does in a `CAST` target;
+    /// the text says why.
+    InvalidType(String),
+    /// Text the reference rejects; the text says why.
+    Rejected(String),
+}
+
+/// What a typed literal's type form is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Form {
+    Date,
+    Time,
+    Timestamp,
+}
+
+/// Which time zone clause the type form has.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Zone {
+    Unwritten,
+    With,
+    Without,
+}
+
+/// The value and literal type of the datetime literal `text` of the written type `parts`.
+pub(crate) fn literal(
+    parts: &[ast::CustomTypePart],
+    text: &str,
+) -> Result<(DateTime, LitType), LitError> {
+    let (form, precision, zone) = form(parts)?;
+    let rejected = |what: &str| LitError::Rejected(format!("{what} {}", quoted(text)));
+    match form {
+        Form::Date => {
+            let (y, m, d) = date(text.as_bytes()).ok_or_else(|| rejected("not a DATE:"))?;
+            Ok((DateTime::from_ymd(y, m, d), LitType::Date))
+        }
+        Form::Time => {
+            let t = time(text.as_bytes()).ok_or_else(|| rejected("not a TIME:"))?;
+            let offset = zone_offset(t.offset, zone).ok_or_else(|| rejected(zone_reason(zone)))?;
+            let p = precision.unwrap_or(DEFAULT_PRECISION);
+            Ok(match offset {
+                None => (
+                    DateTime::from_hms_nano(t.hour, t.minute, t.second, t.nanos),
+                    LitType::Time(p),
+                ),
+                Some(minutes) => (
+                    DateTime::from_hms_nano_tz(
+                        t.hour,
+                        t.minute,
+                        t.second,
+                        t.nanos,
+                        Some(i8::try_from(minutes / 60).expect("|offset| <= 18 hours")),
+                        Some(i8::try_from(minutes % 60).expect("|minutes| < 60")),
+                    ),
+                    LitType::TimeTz(p),
+                ),
+            })
+        }
+        Form::Timestamp => {
+            let b = text.as_bytes();
+            // `YYYY-MM-DD`, one whitespace character, then the time.
+            let parsed = (b.len() > 11 && is_java_space(b[10]))
+                .then(|| Some((date(&b[..10])?, time(&b[11..])?)))
+                .flatten();
+            let ((y, mo, d), t) = parsed.ok_or_else(|| rejected("not a TIMESTAMP:"))?;
+            let offset = zone_offset(t.offset, zone).ok_or_else(|| rejected(zone_reason(zone)))?;
+            let p = precision.unwrap_or(DEFAULT_PRECISION);
+            let value = DateTime::from_ymdhms_nano_offset_minutes(
+                y, mo, d, t.hour, t.minute, t.second, t.nanos, offset,
+            );
+            let ty = if offset.is_some() {
+                LitType::TimestampTz(p)
+            } else {
+                LitType::Timestamp(p)
+            };
+            Ok((value, ty))
+        }
+    }
+}
+
+/// The reason a literal's offset and its time zone clause disagree.
+fn zone_reason(zone: Zone) -> &'static str {
+    match zone {
+        Zone::With => "WITH TIME ZONE needs an offset in the literal text:",
+        Zone::Without => "WITHOUT TIME ZONE takes no offset in the literal text:",
+        Zone::Unwritten => "not a valid offset:",
+    }
+}
+
+/// The literal's offset in minutes, if it has one, when the clause allows it; `None` outside.
+fn zone_offset(offset: Option<i32>, zone: Zone) -> Option<Option<i32>> {
+    match (offset, zone) {
+        (None, Zone::With) | (Some(_), Zone::Without) => None,
+        (offset, _) => Some(offset),
+    }
+}
+
+/// The type form: `DATE`, or `TIME` or `TIMESTAMP` with an optional precision and time zone
+/// clause.
+fn form(parts: &[ast::CustomTypePart]) -> Result<(Form, Option<usize>, Zone), LitError> {
+    let not_converted = || LitError::NotImplemented("a typed literal of this type".to_string());
+    let (head, params) = match parts.first() {
+        Some(ast::CustomTypePart::Name(n)) => (n, None),
+        Some(ast::CustomTypePart::Parameterized(n, ps)) => (n, Some(ps.as_slice())),
+        _ => return Err(not_converted()),
+    };
+    if !is_regular(head) {
+        return Err(not_converted());
+    }
+    let form = match head.value.to_ascii_uppercase().as_str() {
+        "DATE" => Form::Date,
+        "TIME" => Form::Time,
+        "TIMESTAMP" => Form::Timestamp,
+        _ => return Err(not_converted()),
+    };
+    let words: Option<Vec<String>> = parts[1..]
+        .iter()
+        .map(|p| match p {
+            ast::CustomTypePart::Name(n) if is_regular(n) => Some(n.value.to_ascii_uppercase()),
+            _ => None,
+        })
+        .collect();
+    let zone = match words.as_deref() {
+        Some([]) => Zone::Unwritten,
+        Some([w, t, z]) if t == "TIME" && z == "ZONE" && w == "WITH" => Zone::With,
+        Some([w, t, z]) if t == "TIME" && z == "ZONE" && w == "WITHOUT" => Zone::Without,
+        _ => return Err(not_converted()),
+    };
+    if form == Form::Date && (zone != Zone::Unwritten || params.is_some()) {
+        return Err(not_converted());
+    }
+    let precision = match params {
+        None => None,
+        Some([ast::CustomTypeParam::Lit(l)]) => match int_lit(l) {
+            Some(p) if (0..=MAX_PRECISION).contains(&p) => {
+                Some(usize::try_from(p).expect("0 to 9"))
+            }
+            Some(_) => {
+                return Err(LitError::InvalidType(format!(
+                    "the precision of a datetime literal must be from 0 to {MAX_PRECISION}"
+                )))
+            }
+            _ => return Err(not_converted()),
+        },
+        Some(_) => return Err(not_converted()),
+    };
+    Ok((form, precision, zone))
+}
+
+/// A time's fields and its offset in minutes.
+struct Time {
+    hour: u8,
+    minute: u8,
+    second: u8,
+    nanos: u32,
+    offset: Option<i32>,
+}
+
+/// `YYYY-MM-DD`, a valid date of the years 0 to 9999.
+fn date(b: &[u8]) -> Option<(i32, NonZeroU8, u8)> {
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y = i32::from(digits(&b[0..4])?);
+    let m = u8::try_from(digits(&b[5..7])?).ok()?;
+    let d = u8::try_from(digits(&b[8..10])?).ok()?;
+    let m = NonZeroU8::new(m).filter(|m| m.get() <= 12)?;
+    (d >= 1 && d <= days_in_month(y, m.get())).then_some((y, m, d))
+}
+
+/// `hh:mm:ss[.f][(+|-)hh:mm]`, a valid time of day and an offset within 18 hours other than
+/// `-00:00`.
+fn time(b: &[u8]) -> Option<Time> {
+    if b.len() < 8 || b[2] != b':' || b[5] != b':' {
+        return None;
+    }
+    let hour = u8::try_from(digits(&b[0..2])?).ok()?;
+    let minute = u8::try_from(digits(&b[3..5])?).ok()?;
+    let second = u8::try_from(digits(&b[6..8])?).ok()?;
+    let mut rest = &b[8..];
+    let mut nanos = 0u32;
+    if let Some(after) = rest.strip_prefix(b".") {
+        let n = after.iter().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 {
+            return None;
+        }
+        // The first nine digits, padded: later digits are dropped.
+        for i in 0..9 {
+            let d = after
+                .get(i)
+                .filter(|_| i < n)
+                .map_or(0, |c| u32::from(c - b'0'));
+            nanos = nanos * 10 + d;
+        }
+        rest = &after[n..];
+    }
+    let offset = match rest {
+        [] => None,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let h = i32::from(digits(&[*h1, *h2])?);
+            let m = i32::from(digits(&[*m1, *m2])?);
+            let total = h * 60 + m;
+            if m > 59 || total > 18 * 60 || (*sign == b'-' && total == 0) {
+                return None;
+            }
+            Some(if *sign == b'-' { -total } else { total })
+        }
+        _ => return None,
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some(Time {
+        hour,
+        minute,
+        second,
+        nanos,
+        offset,
+    })
+}
+
+/// ASCII digits as a number (at most 4 digits).
+fn digits(b: &[u8]) -> Option<u16> {
+    if b.is_empty() || b.len() > 4 || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(b.iter().fold(0u16, |n, c| n * 10 + u16::from(c - b'0')))
+}
+
+/// A whitespace character as the reference's patterns read `\s`: space, tab, line feed,
+/// vertical tab, form feed or carriage return.
+fn is_java_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
+}
+
+fn days_in_month(y: i32, m: u8) -> u8 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The literal text for a message, shortened.
+fn quoted(text: &str) -> String {
+    format!("'{}'", crate::typer::clip(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(s: &str) -> ast::CustomTypePart {
+        ast::CustomTypePart::Name(ast::SymbolPrimitive {
+            value: s.to_string(),
+            case: ast::CaseSensitivity::CaseInsensitive,
+        })
+    }
+
+    fn with_precision(s: &str, p: i32) -> ast::CustomTypePart {
+        ast::CustomTypePart::Parameterized(
+            ast::SymbolPrimitive {
+                value: s.to_string(),
+                case: ast::CaseSensitivity::CaseInsensitive,
+            },
+            vec![ast::CustomTypeParam::Lit(ast::Lit::Int32Lit(p))],
+        )
+    }
+
+    fn rejected(parts: &[ast::CustomTypePart], text: &str) -> bool {
+        matches!(literal(parts, text), Err(LitError::Rejected(_)))
+    }
+
+    fn invalid_type(parts: &[ast::CustomTypePart], text: &str) -> bool {
+        matches!(literal(parts, text), Err(LitError::InvalidType(_)))
+    }
+
+    #[test]
+    fn dates() {
+        let d = [name("DATE")];
+        let leap = literal(&d, "2024-02-29").unwrap();
+        assert_eq!(
+            leap,
+            (
+                DateTime::from_ymd(2024, NonZeroU8::new(2).unwrap(), 29),
+                LitType::Date
+            )
+        );
+        assert!(literal(&d, "0000-01-01").is_ok());
+        for bad in [
+            "2023-02-29",
+            "1900-02-29",
+            "2024-13-01",
+            "2024-00-01",
+            "2024-04-31",
+            "2024-1-01",
+            "24-01-01",
+            ":2",
+            "2024-01-01 ",
+            "",
+        ] {
+            assert!(rejected(&d, bad), "{bad}");
+        }
+        assert!(literal(&d, "2000-02-29").is_ok());
+    }
+
+    #[test]
+    fn times_and_offsets() {
+        let t = [name("TIME")];
+        assert_eq!(
+            literal(&t, "23:59:59.1234567891").unwrap(),
+            (
+                DateTime::from_hms_nano(23, 59, 59, 123_456_789),
+                LitType::Time(6)
+            )
+        );
+        // An offset makes it a TIME WITH TIME ZONE, as written or not.
+        assert_eq!(
+            literal(&t, "01:02:03-05:30").unwrap(),
+            (
+                DateTime::from_hms_nano_tz(1, 2, 3, 0, Some(-5), Some(-30)),
+                LitType::TimeTz(6)
+            )
+        );
+        let tz = [
+            with_precision("TIME", 3),
+            name("WITH"),
+            name("TIME"),
+            name("ZONE"),
+        ];
+        assert_eq!(
+            literal(&tz, "01:02:03+18:00").unwrap().1,
+            LitType::TimeTz(3)
+        );
+        assert!(rejected(&tz, "01:02:03"));
+        let no_tz = [name("TIME"), name("WITHOUT"), name("TIME"), name("ZONE")];
+        assert_eq!(literal(&no_tz, "01:02:03").unwrap().1, LitType::Time(6));
+        assert!(rejected(&no_tz, "01:02:03+01:00"));
+        for bad in [
+            "24:00:00",
+            "12:60:00",
+            "12:00:60",
+            "12:00:00.",
+            "12:00:00Z",
+            "12:00:00|01:00",
+            "12:00:00-00:00",
+            "12:00:00+18:01",
+            "12:00:00+01:60",
+            "12:00",
+            "1:00:00",
+        ] {
+            assert!(rejected(&t, bad), "{bad}");
+        }
+        assert!(literal(&t, "12:00:00+00:00").is_ok());
+    }
+
+    #[test]
+    fn timestamps() {
+        let ts = [name("TIMESTAMP")];
+        assert_eq!(
+            literal(&ts, "2024-01-01 00:00:00").unwrap(),
+            (
+                DateTime::from_ymdhms_nano_offset_minutes(
+                    2024,
+                    NonZeroU8::new(1).unwrap(),
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None
+                ),
+                LitType::Timestamp(6)
+            )
+        );
+        assert_eq!(
+            literal(&ts, "2024-01-01\t00:00:00.5+01:30").unwrap(),
+            (
+                DateTime::from_ymdhms_nano_offset_minutes(
+                    2024,
+                    NonZeroU8::new(1).unwrap(),
+                    1,
+                    0,
+                    0,
+                    0,
+                    500_000_000,
+                    Some(90)
+                ),
+                LitType::TimestampTz(6)
+            )
+        );
+        let p0 = [with_precision("TIMESTAMP", 0)];
+        assert_eq!(
+            literal(&p0, "2024-01-01 00:00:00.5").unwrap().1,
+            LitType::Timestamp(0)
+        );
+        for bad in [
+            "2024-01-01T00:00:00",
+            "2024-01-01  00:00:00",
+            "2024-01-01",
+            "2024-02-30 00:00:00",
+            "2024-01-01 25:00:00",
+        ] {
+            assert!(rejected(&ts, bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn type_forms() {
+        assert!(invalid_type(&[with_precision("TIME", 10)], "12:00:00"));
+        assert!(invalid_type(
+            &[with_precision("TIMESTAMP", -1)],
+            "2024-01-01 00:00:00"
+        ));
+        assert_eq!(
+            literal(&[with_precision("TIME", 9)], "12:00:00").unwrap().1,
+            LitType::Time(9)
+        );
+        for parts in [
+            vec![with_precision("DATE", 3)],
+            vec![name("DATE"), name("WITH"), name("TIME"), name("ZONE")],
+            vec![name("ZONE")],
+            vec![name("TIME"), name("ZONE")],
+            vec![name("TIME"), name("WITH"), name("ZONE"), name("TIME")],
+        ] {
+            assert!(
+                matches!(
+                    literal(&parts, "12:00:00"),
+                    Err(LitError::NotImplemented(_))
+                ),
+                "{parts:?}"
+            );
+        }
+    }
+}
