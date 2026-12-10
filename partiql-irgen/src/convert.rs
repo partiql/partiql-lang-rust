@@ -647,7 +647,7 @@ impl<'p> Converter<'p> {
                         other => match int_lit(other).and_then(|n| i32::try_from(n).ok()) {
                             Some(n) => ExcludeStep::Index(n),
                             None => {
-                                self.not_implemented("this EXCLUDE path step");
+                                self.not_implemented("an EXCLUDE path index that is not an INT");
                                 return None;
                             }
                         },

@@ -142,7 +142,7 @@ pub(crate) const TEXT_UNIT_BYTES: usize = 32;
 pub struct PlannerOptions {
     /// Whether a reference to a `WITH` element is planned as a copy of the element's typed
     /// query (`true`, the default, as in the reference typing results), or as a variable that
-    /// refers to the element (`false`): the `RelWith` opens a scope whose fields are its
+    /// refers to the element (`false`): the `RelWith` opens a scope whose bindings are its
     /// elements, seen by its input and by each later element, and a reference to the `i`-th
     /// element is a `RexVar` at offset `i` of that scope, typed as the element's query. With
     /// `false`, each element of the `RelWith` is typed as its own query, and a reference does

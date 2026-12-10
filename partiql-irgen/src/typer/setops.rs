@@ -502,8 +502,8 @@ fn column_supertypes(
 }
 
 /// Why the values at `path` of two types have no supertype without `DYNAMIC` in it, and the
-/// path of the nested field where that is so (rows are compared field by field); `None` when
-/// they have one.
+/// path of the nested field or element where that is so (rows are compared field by field,
+/// collections of one kind by their element types, at `[*]`); `None` when they have one.
 fn explain(path: String, left: &PartiqlShape, right: &PartiqlShape) -> Option<(String, String)> {
     let name = |t: &PartiqlShape| t.kind().map_or("DYNAMIC", |k| k.name());
     if let (Some(lf), Some(rf)) = (shapes::row_fields(left), shapes::row_fields(right)) {
@@ -521,6 +521,17 @@ fn explain(path: String, left: &PartiqlShape, right: &PartiqlShape) -> Option<(S
         });
         if nested.is_some() {
             return nested;
+        }
+    }
+    // Collections of one kind compare their element types, at the path's `[*]`.
+    let same_kind = left
+        .kind()
+        .is_some_and(|k| matches!(k, ShapeKind::Array | ShapeKind::Bag) && right.kind() == Some(k));
+    if same_kind {
+        if let (Some(le), Some(re)) = (left.element_type(), right.element_type()) {
+            if let Some(nested) = explain(format!("{path}[*]"), le, re) {
+                return Some(nested);
+            }
         }
     }
     match common_supertype(left, right) {
