@@ -66,7 +66,11 @@ impl Producer for Irgen {
             .map(|p| Problem {
                 code: p.code().name().to_string(),
                 severity: p.severity().name().to_string(),
-                // A located problem is one the reference parser reports: a SYNTAX problem.
+                // The kind cannot come from the code: EXPERIMENTAL is reported both by the
+                // reference parser (SYNTAX, located) and by its typer (SEMANTIC, not located).
+                // This assumes that only the problems the reference parser reports have a
+                // location (`partiql_irgen::Problem::location`); a located semantic problem
+                // would need its kind here.
                 kind: if p.location().is_some() {
                     "SYNTAX"
                 } else {

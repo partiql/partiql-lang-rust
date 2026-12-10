@@ -3836,3 +3836,86 @@ fn a_window_function_the_parser_does_not_name_is_not_implemented() {
         .message()
         .contains("this window function"));
 }
+
+#[test]
+fn a_window_past_the_plan_size_limit_is_not_planned() {
+    // The window's input exceeds the plan size limit: the window stops there, as the rest of
+    // the typer does, and is planned as an error relation, not a window.
+    let fields: Vec<String> = (0..1000).map(|i| format!("'a{i}': 1")).collect();
+    let refs = vec!["x"; 3000].join(", ");
+    let sql = format!(
+        "SELECT RANK() OVER (PARTITION BY y.nope) AS r \
+         FROM (SELECT VALUE [{refs}] FROM [{{{}}}] AS x) AS y",
+        fields.join(", ")
+    );
+    let (p, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+    assert!(!p.dump().contains("RelWindow"), "{}", p.dump());
+}
+
+#[test]
+fn a_window_binding_shadows_no_group_by_key_of_an_outer_block() {
+    // The window's binding is found by no name, so a nested block with a window call keeps
+    // substituting the outer block's GROUP BY key of that name.
+    let p = planned(
+        "SELECT g AS k, \
+         (SELECT VALUE [RANK() OVER (ORDER BY y.a), \"$window_func_0\".a] FROM t AS y) AS s \
+         FROM t AS \"$window_func_0\" GROUP BY \"$window_func_0\".a AS g",
+        &[ProblemCode::Experimental, ProblemCode::Experimental],
+    );
+    assert!(!p.dump().contains("RexError"), "{}", p.dump());
+}
+
+#[test]
+fn window_function_messages_name_the_call_and_the_operator() {
+    assert_eq!(
+        messages("SELECT percent_rank() OVER () AS r FROM t"),
+        [
+            "experimental: window function call",
+            "experimental: window operator",
+            "window function percent_rank is not supported (it has no signature)",
+        ]
+    );
+}
+
+#[test]
+fn a_window_function_offset_that_is_no_literal_is_not_implemented() {
+    // The parser makes LEAD and LAG calls with a literal offset only; a statement built
+    // otherwise may have any expression there.
+    let mut parsed = partiql_parser::Parser::default()
+        .parse("SELECT LAG(x.a, 1) OVER (ORDER BY x.a) AS l FROM t AS x")
+        .unwrap();
+    let partiql_ast::ast::Statement::Query(q) = &mut parsed.statements[0].node else {
+        unreachable!()
+    };
+    let partiql_ast::ast::QuerySet::Select(sel) = &mut q.query.node.set.node else {
+        unreachable!()
+    };
+    let partiql_ast::ast::ProjectionKind::ProjectList(items) = &mut sel.node.project.node.kind
+    else {
+        unreachable!()
+    };
+    let partiql_ast::ast::ProjectItem::ProjectExpr(item) = &mut items[0].node else {
+        unreachable!()
+    };
+    let partiql_ast::ast::Expr::WindowCall(w) = &mut *item.expr else {
+        unreachable!()
+    };
+    let value = w.node.call.node.args[0].clone();
+    w.node.call.node.args[1] = value;
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let codes: Vec<ProblemCode> = problems.problems.iter().map(|p| p.code()).collect();
+    assert_eq!(
+        codes,
+        [ProblemCode::Experimental, ProblemCode::NotImplemented]
+    );
+    assert!(problems.problems[1]
+        .message()
+        .contains("this offset of a window function call"));
+}

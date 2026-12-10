@@ -664,6 +664,7 @@ impl<'p> Converter<'p> {
                 let mut values = WindowValues {
                     base: rel.bindings.len(),
                     calls: windows.len(),
+                    nested: 0,
                 };
                 internal::rewrite_bottom_up(constructor, &mut values)
             } else {
@@ -941,10 +942,7 @@ impl<'p> Converter<'p> {
                 // ([`window_values`] resolves it).
                 let n = u32::try_from(windows.len()).unwrap_or(u32::MAX);
                 windows.push(window);
-                Rex::Local {
-                    depth: WINDOW_VALUE,
-                    offset: n,
-                }
+                Rex::WindowValue(n)
             }
             None => Rex::Error,
         };
@@ -1033,6 +1031,7 @@ impl<'p> Converter<'p> {
             .collect();
         let call = WindowCall {
             name,
+            written: w.call.node.func_name.value.clone(),
             args,
             ignore_nulls: w.null_treatment == Some(ast::NullTreatment::IgnoreNulls),
         };
@@ -1685,38 +1684,40 @@ const NESTED_IN_A_WINDOW: &str =
 /// The problem of a window function call in ORDER BY, written or copied by an alias.
 const IN_ORDER_BY: &str = "window function calls in ORDER BY";
 
-/// The depth of [`Rex::Local`] that stands for the value of a query block's n-th window function
-/// call (its offset), until [`WindowValues`] resolves it; never a scope's depth.
-const WINDOW_VALUE: u32 = u32::MAX;
-
-/// The rewrite of a projection's window function call values ([`WINDOW_VALUE`]) to the bindings
-/// of its block's windows: `base` bindings of the block's rows, then one per call, the last
-/// call's first.
+/// The rewrite of a projection's window function call values ([`Rex::WindowValue`]) to the
+/// bindings of its block's windows: `base` bindings of the block's rows, then one per call, the
+/// last call's first. Only the block's own values are rewritten, not those in nested blocks
+/// (each resolves its own first), and a value of no call of the block is an error node.
 struct WindowValues {
     base: usize,
     calls: usize,
+    nested: usize,
 }
 
 impl internal::Rewrite for WindowValues {
     fn node(&mut self, r: Rex) -> Rex {
         match r {
-            Rex::Local {
-                depth: WINDOW_VALUE,
-                offset,
-            } => {
-                let n = offset as usize;
-                let at = self.base + (self.calls - 1 - n);
-                Rex::Local {
-                    depth: 0,
-                    offset: u32::try_from(at).unwrap_or(u32::MAX),
+            Rex::WindowValue(n) if self.nested == 0 => {
+                let at = self
+                    .calls
+                    .checked_sub(1)
+                    .and_then(|last| last.checked_sub(n as usize))
+                    .and_then(|k| self.base.checked_add(k))
+                    .and_then(|at| u32::try_from(at).ok());
+                match at {
+                    Some(offset) => Rex::Local { depth: 0, offset },
+                    None => Rex::Error,
                 }
             }
             r => r,
         }
     }
-    // A nested query block's window values are its own, resolved already.
-    fn enter(&mut self, _: &Rel) {}
-    fn leave(&mut self) {}
+    fn enter(&mut self, _: &Rel) {
+        self.nested += 1;
+    }
+    fn leave(&mut self) {
+        self.nested -= 1;
+    }
 }
 
 /// The order and null order of a sort key: `ASC NULLS LAST` unless written, `DESC` with
@@ -1800,8 +1801,60 @@ fn decimal(d: Decimal) -> Rex {
 
 #[cfg(test)]
 mod tests {
-    use super::ignore_case_key;
+    use super::{ignore_case_key, WindowValues};
+    use crate::internal::{self, Rel, RelOp, Rex};
     use partiql_catalog::typed::equals_ignore_case;
+
+    #[test]
+    fn window_values_resolve_only_the_blocks_own_calls() {
+        let mut values = WindowValues {
+            base: 1,
+            calls: 2,
+            nested: 0,
+        };
+        // The n-th call's value is the (calls - 1 - n)-th binding after the block's.
+        let own = Rex::Collection(
+            internal::CollKind::Array,
+            vec![
+                Rex::WindowValue(0),
+                Rex::WindowValue(1),
+                Rex::WindowValue(2),
+            ],
+        );
+        let Rex::Collection(_, out) = internal::rewrite_bottom_up(own, &mut values) else {
+            unreachable!()
+        };
+        assert_eq!(
+            out,
+            [
+                Rex::Local {
+                    depth: 0,
+                    offset: 2
+                },
+                Rex::Local {
+                    depth: 0,
+                    offset: 1
+                },
+                // A value of no call of the block.
+                Rex::Error,
+            ]
+        );
+        // A value in a nested block is not the block's: it is left for the typer to report.
+        let nested = Rex::Select(Box::new(Rel {
+            op: RelOp::Project(
+                Box::new(Rel {
+                    op: RelOp::Error,
+                    bindings: vec![],
+                    qualifier: None,
+                }),
+                vec![Rex::WindowValue(0)],
+            ),
+            bindings: vec!["v".to_string()],
+            qualifier: None,
+        }));
+        let out = internal::rewrite_bottom_up(nested.clone(), &mut values);
+        assert_eq!(out, nested);
+    }
 
     #[test]
     fn the_ignore_case_key_agrees_with_equals_ignore_case() {

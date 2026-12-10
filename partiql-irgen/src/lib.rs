@@ -185,6 +185,9 @@ impl Planner {
     /// Plans one statement in `session`, reporting problems to `listener`. Without the parser's
     /// locations, no problem has a [`Problem::location`]; [`Planner::plan`] gives them.
     ///
+    /// The statement's node ids must be unique, as the parser makes them: planning tells nodes
+    /// apart by their ids (each window function call is reported once per id, for instance).
+    ///
     /// Returns `Err` only when the listener aborts.
     pub fn plan_statement(
         &self,

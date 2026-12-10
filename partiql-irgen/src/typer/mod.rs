@@ -449,6 +449,11 @@ impl<'s> Typer<'s> {
             }
             Rex::Table(name, schema) => Typed::of(IrRex::table(schema.clone(), name.clone())),
             Rex::With(index) => self.with_reference(*index),
+            Rex::WindowValue(_) => self.error(
+                ProblemCode::InternalError,
+                "a window function call's value outside its query block",
+                PartiqlShape::Dynamic,
+            ),
             Rex::PathKey(root, key) => {
                 let root = self.rex(root, scopes, strategy);
                 let key = self.rex(key, scopes, strategy);
@@ -809,7 +814,7 @@ impl<'s> Typer<'s> {
         keys: &[internal::SortKey],
         outer: &Scopes,
     ) -> TypedRel {
-        self.report(ProblemCode::Experimental, "experimental: window");
+        self.report(ProblemCode::Experimental, "experimental: window operator");
         let input = self.rel(input, outer);
         let scopes = outer.push(input.schema());
         let args: Vec<Typed> = call
@@ -832,10 +837,13 @@ impl<'s> Typer<'s> {
                 let (returns, _) = acc.result();
                 (args.iter().map(|a| a.ty.clone()).collect(), returns)
             }
-            (name, _) => {
+            _ => {
                 self.report(
                     ProblemCode::FunctionNotFound,
-                    format!("no window function {name} with {} arguments", args.len()),
+                    format!(
+                        "window function {} is not supported (it has no signature)",
+                        clip(&call.written)
+                    ),
                 );
                 (vec![], PartiqlShape::Dynamic)
             }
@@ -845,7 +853,9 @@ impl<'s> Typer<'s> {
             .chain([&returns])
             .map(shapes::size)
             .fold(1, usize::saturating_add);
-        self.charge(signature_size);
+        if !self.charge(signature_size) {
+            return self.error_rel(rel);
+        }
         let partitions = partitions
             .iter()
             .map(|p| self.rex(p, &scopes, Strategy::Local).rex)

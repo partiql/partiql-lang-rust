@@ -49,6 +49,10 @@ pub(crate) enum Rex {
     },
     /// A resolved table and its schema.
     Table(QualifiedName, PartiqlShape),
+    /// The value of the `n`-th window function call of the query block whose projection holds
+    /// it (made by conversion, which resolves it to a [`Rex::Local`] once the block's windows are
+    /// known; the typer reports one left unresolved as an internal error).
+    WindowValue(u32),
     /// A resolved WITH element: the `n`-th element visible to the typer (made by the typer's
     /// name resolution only, never by conversion).
     With(u32),
@@ -245,6 +249,8 @@ pub(crate) struct AggCall {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WindowCall {
     pub name: &'static str,
+    /// The name as written, for messages.
+    pub written: String,
     pub args: Vec<Rex>,
     /// `IGNORE NULLS`.
     pub ignore_nulls: bool,
@@ -337,6 +343,7 @@ fn for_each_child<'a>(rex: &'a Rex, f: &mut dyn FnMut(Child<'a>)) {
         | Rex::Local { .. }
         | Rex::Table(..)
         | Rex::With(_)
+        | Rex::WindowValue(_)
         | Rex::Error => {}
         Rex::PathKey(a, b) | Rex::PathIndex(a, b) | Rex::NullIf(a, b) => {
             x(a);
@@ -439,6 +446,7 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn Rewrite) -> Rex {
         | Rex::Local { .. }
         | Rex::Table(..)
         | Rex::With(_)
+        | Rex::WindowValue(_)
         | Rex::Error) => leaf,
         Rex::PathKey(a, k) => Rex::PathKey(b(a, f), b(k, f)),
         Rex::PathIndex(a, i) => Rex::PathIndex(b(a, f), b(i, f)),
@@ -567,12 +575,8 @@ pub(crate) fn block_names(rel: &Rel, f: &mut dyn FnMut(&str)) {
                 f(q);
             }
         }
-        // The input's names are its own; a window binds its call's value.
-        RelOp::Window(..) => {
-            if let Some(b) = rel.bindings.last() {
-                f(b);
-            }
-        }
+        // A window's binding is found by no name ([`crate::typer`] hides it), so it shadows
+        // none; its input's names are its own.
         _ => {}
     }
     for_each_rel_child(rel, &mut |c| {
