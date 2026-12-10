@@ -22,7 +22,7 @@
 //! by a qualified name. Each element in the `RelWith` keeps its own query's type, as a lowering
 //! reads it. With no copies, planning charges no more of [`crate::MAX_PLAN_SIZE`] than when
 //! inlined and the plan nests no deeper, so past [`crate::MAX_PLAN_SIZE`] or
-//! [`crate::MAX_NESTING`] a statement may plan as variables where it does not inlined.
+//! [`crate::MAX_NESTING`] a statement may plan as variables where it does not when inlined.
 
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, Rex as IrRex, RexOp as IrRexOp, WithElement};

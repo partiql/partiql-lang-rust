@@ -3703,14 +3703,15 @@ fn many_with_elements_cost_the_same_lookups_in_both_modes() {
 
 #[test]
 fn a_with_element_costs_the_same_in_both_modes() {
-    // The binding of an element takes its type: it is not charged again (near the plan size
-    // limit, an element of a wide type passes it in neither mode or in both).
+    // The binding of an element takes its type: it is not charged again. This element sits
+    // under the plan size limit when inlined, and charging its type once more would pass it.
     let fields: Vec<String> = (0..230_000).map(|i| format!("'f{i}': {i}")).collect();
     let sql = format!(
         "WITH e AS (SELECT VALUE {{{}}} FROM [1] AS v) SELECT VALUE 1 FROM [1] AS w",
         fields.join(", ")
     );
-    assert_eq!(problems_in_mode(&sql, false), problems_in_mode(&sql, true));
+    assert_eq!(problems_in_mode(&sql, true), []);
+    assert_eq!(problems_in_mode(&sql, false), []);
 }
 
 #[test]

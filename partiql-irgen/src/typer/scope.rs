@@ -198,8 +198,8 @@ impl Scopes {
     }
 
     /// The names of the bindings of the innermost scope that has any other than WITH elements,
-    /// comma-separated and cut
-    /// to about 200 characters (for messages; built without copying more than that).
+    /// comma-separated and cut to about 200 characters (for messages; built without copying more
+    /// than that).
     pub(crate) fn local_names_text(&self) -> String {
         let Some(schema) = self
             .0
