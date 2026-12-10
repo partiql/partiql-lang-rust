@@ -641,13 +641,22 @@ mod tests {
             assert_eq!(lex_on_small_stack(text), [expected]);
         }
         // Unterminated: one error spanning to the end of the input.
-        let toks = lex_on_small_stack(format!("'{a}"));
-        assert_eq!(toks.len(), 1);
-        assert!(
-            toks[0].starts_with("error Lexing error: invalid input"),
-            "{}",
-            toks[0].chars().take(60).collect::<String>()
-        );
+        for (text, len) in [
+            (format!("'{a}"), N + 1),
+            (format!("\"{a}"), N + 1),
+            (format!("@\"{a}"), N + 2),
+        ] {
+            let toks = lex_on_small_stack(text);
+            assert_eq!(toks.len(), 1);
+            let tok = &toks[0];
+            let shown = || format!("{}...{}", &tok[..60], &tok[tok.len() - 40..]);
+            assert!(
+                tok.starts_with("error Lexing error: invalid input"),
+                "{}",
+                shown()
+            );
+            assert!(tok.ends_with(&format!("at `(b0..b{len})`")), "{}", shown());
+        }
     }
 
     /// A 60,000-character string literal parses on a 2 MiB stack in a debug build.
