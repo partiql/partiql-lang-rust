@@ -2592,6 +2592,23 @@ fn an_exclude_variable_not_found_is_named_as_written() {
 }
 
 #[test]
+fn an_exclude_variable_not_found_reads_as_any_variable_not_found() {
+    // The same variable, not found as an EXCLUDE root and as an expression, gets one message.
+    let not_found = |sql: &str| -> Vec<String> {
+        messages(sql)
+            .into_iter()
+            .filter(|m| m.starts_with("variable "))
+            .collect()
+    };
+    for root in ["\"T\"", "s"] {
+        let excluded = not_found(&format!("SELECT * EXCLUDE {root}.a FROM t"));
+        let read = not_found(&format!("SELECT {root} FROM t"));
+        assert_eq!(excluded.len(), 1, "{root}: {excluded:?}");
+        assert_eq!(excluded, read, "{root}");
+    }
+}
+
+#[test]
 fn an_ambiguous_exclude_variable_is_reported_as_any_ambiguous_variable() {
     // As for any variable outside ORDER BY: VAR_REF_NOT_FOUND, and the path is left out.
     let (p, problems) = plan("SELECT 1 AS q EXCLUDE x.b FROM t AS x, t AS X");

@@ -22,7 +22,7 @@ use partiql_catalog::typed::equals_ignore_case;
 use partiql_ir::{Exclusion, ExclusionItem, Rel as IrRel, RelField, RelOp as IrRelOp, RelType};
 use partiql_types::{PartiqlShape, ShapeKind, StructField};
 
-use super::{clip, shapes, TypedRel, Typer};
+use super::{clip, shapes, var_not_found_message, TypedRel, Typer};
 use crate::internal::{ExcludePath, ExcludeStep, Rel};
 use crate::problems::ProblemCode;
 
@@ -71,16 +71,15 @@ impl Typer<'_> {
                 // exclusion for it.
                 self.report(
                     ProblemCode::VarRefNotFound,
-                    format!(
-                        "variable {} not found, or ambiguous (in scope: {})",
-                        clip(&path.root.to_string()),
-                        clip(
+                    var_not_found_message(
+                        &path.root.to_string(),
+                        &clip(
                             &fields
                                 .iter()
                                 .map(|f| f.name())
                                 .collect::<Vec<_>>()
-                                .join(", ")
-                        )
+                                .join(", "),
+                        ),
                     ),
                 );
                 continue;
