@@ -309,6 +309,11 @@ impl Typer<'_> {
         if rex.ty() == target {
             return Some(rex);
         }
+        // A WITH reference replaced for its depth is an error node already reported: kept as it
+        // is, so only that reference is lost (an error node is always DYNAMIC).
+        if self.bound_references && matches!(rex.op(), RexOp::Error { .. }) {
+            return Some(rex);
+        }
         // An absent value (`NULL`, `MISSING`) holds no row, so its cast changes no names: it is
         // cast to any target, a row too. A row inside a collection or map would be cast whole:
         // not rebuilt yet.

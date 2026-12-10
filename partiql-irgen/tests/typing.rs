@@ -3606,6 +3606,47 @@ fn a_replaced_with_reference_keeps_what_the_plan_drops() {
 }
 
 #[test]
+fn a_replaced_with_reference_under_a_set_operation_keeps_it() {
+    // Both sides of a UNION hold a too-deep reference in a column whose type the union retypes.
+    // A replaced reference is replaced alone: the union is kept, and the replacement needs no
+    // retyping of its own.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let deep =
+        "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
+    let mut replaced = 0;
+    for k in 2..=5 {
+        for inner in [
+            "SELECT a FROM a0",
+            "SELECT DISTINCT a FROM a0",
+            "SELECT DISTINCT a FROM a0 LIMIT 1",
+        ] {
+            let a1 = nested_blocks(inner, k);
+            let sql = format!(
+                "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT a1 AS c, 1 AS d, {deep} AS e FROM t AS x \
+                 UNION SELECT a1 AS c, 1.5e0 AS d, {deep} AS e FROM t AS x"
+            );
+            let (p, problems) = plan_messages(&sql);
+            if !problems
+                .iter()
+                .any(|(_, m)| m.contains("nested too deeply where it is referenced"))
+            {
+                continue;
+            }
+            replaced += 1;
+            assert!(
+                problems
+                    .iter()
+                    .all(|(c, _)| *c == ProblemCode::NestingTooDeep),
+                "{sql}: {problems:?}"
+            );
+            assert!(!matches!(root(&p).op(), RexOp::Error { .. }), "{sql}");
+            assert!(p.dump().contains("Union"), "{sql}");
+        }
+    }
+    assert!(replaced > 0);
+}
+
+#[test]
 fn the_whole_plan_problem_respects_the_problem_limit() {
     // The plan is lost for its depth; `n` other problems are reported first. Up to the limit the
     // whole-plan problem is reported too; past it, the limit's own problem is the last.
