@@ -135,9 +135,8 @@ impl<'input> Iterator for PartiqlLexer<'input, '_> {
     }
 }
 
-/// Scans the rest of a quoted token, of which the lexer has matched the opening `open` bytes
-/// (the opening `quote`, after an `@` for a quoted @identifier), and returns the raw text between
-/// the quotes. Inside, a doubled `quote` is an escaped quote and every other character stands for
+/// Scans the rest of a quoted token, of which the lexer has matched the opening (the opening
+/// quote, after an `@` for a quoted @identifier), and returns the raw text between the quotes. Inside, a doubled `quote` is an escaped quote and every other character stands for
 /// itself; the first `quote` not followed by another closes the token. So the token is
 /// `'([^']|'')*'` (or its `"` form), matched greedily as a logos regex would; an unterminated
 /// one is an error spanning to the end of the input.
@@ -146,11 +145,11 @@ impl<'input> Iterator for PartiqlLexer<'input, '_> {
 /// call each other once per byte, and without tail calls (a debug build) the stack then grows
 /// with the token's length (a string literal of some 40,000 characters overflowed a 2 MiB
 /// thread stack).
-fn quoted_rest<'input>(
-    lex: &mut logos::Lexer<'input, Token<'input>>,
-    quote: u8,
-    open: usize,
-) -> Option<&'input str> {
+fn quoted_rest<'input>(lex: &mut logos::Lexer<'input, Token<'input>>) -> Option<&'input str> {
+    // The callback runs right after the opening, so the slice is exactly it; its last byte is
+    // the quote.
+    let open = lex.slice().len();
+    let quote = lex.slice().as_bytes()[open - 1];
     let rest = lex.remainder().as_bytes();
     let mut i = 0;
     loop {
@@ -312,8 +311,8 @@ pub enum Token<'input> {
     // As in SQL, a `""` inside the quotes is an escaped `"` and every other character, a
     // backslash included, stands for itself. The
     // token keeps the raw text between the outer quotes; the parser unescapes it.
-    // (`"([^"]|"")*"`, scanned by `quoted_rest`.)
-    #[token("\"", |lex| quoted_rest(lex, b'"', 1))]
+    // see quoted_rest
+    #[token("\"", quoted_rest)]
     QuotedIdent(&'input str),
 
     // unquoted @identifiers
@@ -321,10 +320,14 @@ pub enum Token<'input> {
     UnquotedAtIdentifier(&'input str),
 
     // quoted @identifiers (quoted with double quotes)
-    // (`@"([^"]|"")*"`, scanned by `quoted_rest`.)
-    #[token("@\"", |lex| quoted_rest(lex, b'"', 2))]
+    // see quoted_rest
+    #[token("@\"", quoted_rest)]
     QuotedAtIdentifier(&'input str),
 
+    // TODO: the numeric literal regexes (`Int`, `ExpReal`, `Real`) share a prefix, so logos
+    // calls one function per digit and, in a debug build, stack use grows with the literal's
+    // length (some 10,000 digits overflow a 2 MiB thread). Expected: stack use does not grow
+    // with token length, as for quoted tokens (`quoted_rest`). Follow-up to the long-literal fix.
     #[regex("[0-9]+", |lex| lex.slice())]
     Int(&'input str),
 
@@ -339,8 +342,8 @@ pub enum Token<'input> {
 
     // strings are single-quoted in SQL/PartiQL; `''` is an escaped `'` and every other
     // character, a backslash included, stands for itself (as in SQL)
-    // (`'([^']|'')*'`, scanned by `quoted_rest`.)
-    #[token("'", |lex| quoted_rest(lex, b'\'', 1))]
+    // see quoted_rest
+    #[token("'", quoted_rest)]
     String(&'input str),
 
     // An embed open/close tag is a (greedily-captured) odd-number of backticks
