@@ -16,8 +16,8 @@
 //! (`NULL`, `MISSING`) is cast to its target, a row too: it holds no names, so the cast renames
 //! nothing.
 //!
-//! A side's EXCLUDE variables keep the types of their bindings: the side is no `SELECT` of its
-//! own (see [`super::exclude`]).
+//! A side's EXCLUDE variables are typed as the result of the `SELECT` over the set operation, as
+//! the variables of any query block are typed as their `SELECT`'s (see [`super::exclude`]).
 //!
 //! An `OUTER` set operation, as in the reference typing results, neither checks its sides
 //! against each other nor casts them: `OUTER INTERSECT` and `OUTER EXCEPT` have the left side's

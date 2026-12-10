@@ -12,11 +12,14 @@
 //!   type;
 //! - a path that matches nothing (a missing field; a struct step on a value that is not a
 //!   `ROW`, an open `STRUCT` included; a collection step on one that is not a collection)
-//!   reports [`ProblemCode::InvalidExcludePath`] and changes no type; a path whose variable is
-//!   no binding, or names several, also reports [`ProblemCode::VarRefNotFound`], and is left out;
+//!   reports [`ProblemCode::InvalidExcludePath`] and changes no type; a path that reaches a
+//!   `DYNAMIC` or `VARIANT` value matches, as in the reference typer (no record has one), and
+//!   changes no type either; a path whose variable is no binding, or names several, also
+//!   reports [`ProblemCode::VarRefNotFound`], and is left out;
 //! - each exclusion's variable is typed as the result of the enclosing `SELECT` (see
-//!   [`Typer::retype_exclusions`]); in a set operation's side, which is no `SELECT` of its
-//!   own, it keeps the type of its binding (no record has EXCLUDE there).
+//!   [`Typer::retype_exclusions`]); in a set operation's side, which is no `SELECT` of its own,
+//!   as the result of the `SELECT` over the set operation, as in the reference typer (no record
+//!   has EXCLUDE there).
 
 use partiql_catalog::typed::equals_ignore_case;
 use partiql_ir::{Exclusion, ExclusionItem, Rel as IrRel, RelField, RelOp as IrRelOp, RelType};
@@ -165,6 +168,9 @@ impl Typer<'_> {
                 }
                 _ => false,
             },
+            // A value of any type may hold what the path names: as in the reference typer, a
+            // path into a `DYNAMIC` or `VARIANT` value matches.
+            Some(ShapeKind::Dynamic | ShapeKind::Variant) => true,
             _ => false,
         }
     }
@@ -240,8 +246,10 @@ impl Typer<'_> {
 
     /// `rel`, the relation of a `SELECT` whose result is typed `ty`, with the variable of each
     /// exclusion of its query block typed `ty`, as in the reference typing results (e.g.
-    /// `excludeCases/008`, whose exclusion of `bar` is typed as the whole result). Each copy of
-    /// `ty` is charged its size; past the plan size limit a variable keeps its type.
+    /// `excludeCases/008`, whose exclusion of `bar` is typed as the whole result). Under a set
+    /// operation, the query blocks of its sides (nested ones too) are the `SELECT`'s, so their
+    /// exclusions are typed `ty` as well, as the reference typer types them. Each copy of `ty` is
+    /// charged its size; past the plan size limit a variable keeps its type.
     pub(super) fn retype_exclusions(&mut self, rel: IrRel, ty: &PartiqlShape) -> IrRel {
         let (rel_ty, op) = rel.into_parts();
         match op {
@@ -277,6 +285,51 @@ impl Typer<'_> {
                     other => IrRel::from_parts(input_ty, other),
                 };
                 IrRel::project(rel_ty, input, projections)
+            }
+            IrRelOp::Union {
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => {
+                let left = self.retype_exclusions(*left, ty);
+                let right = self.retype_exclusions(*right, ty);
+                if outer {
+                    IrRel::outer_union(rel_ty, left, right, all)
+                } else {
+                    IrRel::union(rel_ty, left, right, all)
+                }
+            }
+            IrRelOp::Intersect {
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => {
+                let left = self.retype_exclusions(*left, ty);
+                let right = self.retype_exclusions(*right, ty);
+                if outer {
+                    IrRel::outer_intersect(rel_ty, left, right, all)
+                } else {
+                    IrRel::intersect(rel_ty, left, right, all)
+                }
+            }
+            IrRelOp::Except {
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => {
+                let left = self.retype_exclusions(*left, ty);
+                let right = self.retype_exclusions(*right, ty);
+                if outer {
+                    IrRel::outer_except(rel_ty, left, right, all)
+                } else {
+                    IrRel::except(rel_ty, left, right, all)
+                }
             }
             other => IrRel::from_parts(rel_ty, other),
         }

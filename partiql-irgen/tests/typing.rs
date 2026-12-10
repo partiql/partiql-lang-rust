@@ -2735,6 +2735,102 @@ fn a_set_operation_without_common_column_types_says_why() {
 }
 
 #[test]
+fn exclude_paths_into_a_dynamic_or_variant_value_match() {
+    // As in the reference typer: the value may hold what the path names, so nothing is
+    // reported, and no type changes.
+    for (sql, without) in [
+        (
+            "SELECT x.b AS b EXCLUDE x.a FROM anything AS x",
+            "SELECT x.b AS b FROM anything AS x",
+        ),
+        (
+            "SELECT x.b AS b EXCLUDE x.a.b[*].c FROM anything AS x",
+            "SELECT x.b AS b FROM anything AS x",
+        ),
+        (
+            "SELECT * EXCLUDE x.v.a FROM variants AS x",
+            "SELECT * FROM variants AS x",
+        ),
+        (
+            "SELECT * EXCLUDE x.v[*] FROM variants AS x",
+            "SELECT * FROM variants AS x",
+        ),
+        // Through a row's field (`v` of `legacy` is a union, so DYNAMIC).
+        (
+            "SELECT * EXCLUDE l.v.e[*].f FROM legacy AS l",
+            "SELECT * FROM legacy AS l",
+        ),
+    ] {
+        let p = planned(sql, &[]);
+        let (ex, _) = exclusions(&p);
+        assert_eq!(ex.len(), 1, "{sql}");
+        assert_eq!(root(&p).ty(), &ty(without), "{sql}");
+    }
+    // An open struct is no row: a struct step into it still matches nothing.
+    planned(
+        "SELECT x.a EXCLUDE x.a FROM opens AS x",
+        &[ProblemCode::InvalidExcludePath],
+    );
+}
+
+/// The exclusions of every `RelExclude` in `plan`, in plan order.
+fn all_exclusions(plan: &Plan) -> Vec<&partiql_ir::Exclusion> {
+    struct Find<'a>(Vec<&'a partiql_ir::Exclusion>);
+    impl<'a> Find<'a> {
+        fn rel(&mut self, rel: &'a Rel) {
+            match rel.op() {
+                RelOp::Exclude {
+                    input, exclusions, ..
+                } => {
+                    self.0.extend(exclusions.iter());
+                    self.rel(input);
+                }
+                RelOp::Project { input, .. } | RelOp::Distinct { input, .. } => self.rel(input),
+                RelOp::Union { left, right, .. }
+                | RelOp::Intersect { left, right, .. }
+                | RelOp::Except { left, right, .. } => {
+                    self.rel(left);
+                    self.rel(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    let RexOp::Select { input, .. } = root(plan).op() else {
+        panic!("{}", plan.dump());
+    };
+    let mut f = Find(Vec::new());
+    f.rel(input);
+    f.0
+}
+
+#[test]
+fn an_exclude_variable_of_a_set_operation_side_is_typed_as_its_select() {
+    // As in the reference typer: a side is no SELECT of its own, so its exclusion variables are
+    // typed as the SELECT over the set operation, nested sides and OUTER ones too.
+    for (sql, count) in [
+        ("SELECT * EXCLUDE t.a FROM t UNION SELECT b FROM t", 1),
+        (
+            "SELECT b FROM t INTERSECT ALL SELECT DISTINCT * EXCLUDE t.a FROM t",
+            1,
+        ),
+        (
+            "(SELECT * EXCLUDE t.a FROM t EXCEPT SELECT b FROM t) UNION SELECT * EXCLUDE x.a FROM t AS x",
+            2,
+        ),
+        ("SELECT * EXCLUDE t.a FROM t OUTER UNION SELECT b FROM t", 1),
+    ] {
+        let p = planned(sql, &[]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("b", string())])), "{sql}");
+        let ex = all_exclusions(&p);
+        assert_eq!(ex.len(), count, "{sql}: {}", p.dump());
+        for e in ex {
+            assert_eq!(e.var().ty(), root(&p).ty(), "{sql}: {}", p.dump());
+        }
+    }
+}
+
+#[test]
 fn exclude_paths_merge_in_either_order() {
     // A shorter path after a longer one removes the longer one.
     let p = planned(
