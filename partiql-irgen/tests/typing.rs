@@ -3361,6 +3361,617 @@ fn a_with_element_too_deep_where_it_sits_is_replaced_alone() {
 }
 
 #[test]
+fn a_with_reference_too_deep_where_it_is_inlined_is_replaced_alone() {
+    // `a1` sits under the statement's SELECT and its RelWith, and is referenced two levels
+    // deeper (under a projection and its scan): a copy that fits where the element sits but not
+    // at the reference is replaced alone, and the rest of the plan is kept.
+    let nest = |inner: &str, k: usize| {
+        let mut q = inner.to_string();
+        for _ in 0..k {
+            q = format!("SELECT x.a FROM ({q}) AS x");
+        }
+        q
+    };
+    let a0 = nest("SELECT a FROM t", 12);
+    // What each depth of `a1` gives: 0, nothing replaced; 1, the reference to `a1` alone; 2, `a1`
+    // itself where it sits.
+    let mut seen = Vec::new();
+    for k in 0..=13 {
+        // One plan level apart each (a SELECT DISTINCT is a level deeper than a SELECT, a LIMIT
+        // one more), and a level of `k` is three: every depth is planned.
+        for inner in [
+            "SELECT a FROM a0",
+            "SELECT DISTINCT a FROM a0",
+            "SELECT DISTINCT a FROM a0 LIMIT 1",
+        ] {
+            let sql = format!(
+                "WITH a0 AS ({a0}), a1 AS ({}) SELECT x.a FROM a1 AS x",
+                nest(inner, k)
+            );
+            let parsed = partiql_parser::Parser::default().parse(&sql).expect(&sql);
+            let mut problems = Collector::default();
+            let p = Planner::default()
+                .plan(&session(), &parsed, &mut problems)
+                .unwrap()
+                .plan;
+            partiql_ir::validate(&p).unwrap_or_else(|v| panic!("{sql}: {v:?}"));
+            let problems: Vec<(ProblemCode, String)> = problems
+                .problems
+                .iter()
+                .map(|p| (p.code(), p.message().to_string()))
+                .collect();
+            assert!(
+                !matches!(root(&p).op(), RexOp::Error { .. }),
+                "the statement is lost: {sql}: {problems:?}"
+            );
+            let RelOp::With {
+                input, elements, ..
+            } = with_rel(&p).op()
+            else {
+                unreachable!()
+            };
+            let element_replaced = matches!(elements[1].representation().op(), RexOp::Error { .. });
+            let RelOp::Project { input: scan, .. } = input.op() else {
+                panic!("{}", p.dump());
+            };
+            let RelOp::Scan { rex, .. } = scan.op() else {
+                panic!("{}", p.dump());
+            };
+            let reference_replaced = matches!(rex.op(), RexOp::Error { .. });
+            let too_deep = |name: &str| {
+                vec![(
+                    ProblemCode::NestingTooDeep,
+                    format!(
+                        "the WITH element \"{name}\" is nested too deeply where it is referenced \
+                         (limit: {} plan levels)",
+                        partiql_irgen::MAX_NESTING
+                    ),
+                )]
+            };
+            let outcome = if problems.is_empty() {
+                assert!(!reference_replaced && !element_replaced, "{sql}");
+                0
+            } else if problems == too_deep("a1") {
+                assert!(reference_replaced && !element_replaced, "{sql}");
+                1
+            } else {
+                // Deeper still, `a1` is too deep where it sits: it is replaced there, and its
+                // reference then fits (a plan that fits keeps every reference).
+                assert_eq!(
+                    problems,
+                    [(
+                        ProblemCode::NestingTooDeep,
+                        format!(
+                            "the WITH element \"a1\" is nested too deeply (limit: {} plan levels)",
+                            partiql_irgen::MAX_NESTING
+                        )
+                    )],
+                    "{sql}"
+                );
+                // The reference is a copy of the element, an error node now.
+                assert!(element_replaced && reference_replaced, "{sql}");
+                2
+            };
+            seen.push(outcome);
+        }
+    }
+    // Deeper never does better, and the reference alone is replaced at exactly two depths: the
+    // two levels between the element's place and the reference's.
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+    assert_eq!(seen.iter().filter(|o| **o == 1).count(), 2, "{seen:?}");
+    assert!(seen.contains(&0) && seen.contains(&2), "{seen:?}");
+    // The first depth replaced: `a1` is then MAX_NESTING - 3 levels high, and four levels sit
+    // above its reference (the statement's SELECT, its RelWith, the projection and the scan).
+    assert_eq!(seen.iter().position(|o| *o == 1), Some(15), "{seen:?}");
+}
+
+/// The problems of `sql`, with their messages, and its plan (which holds the invariants).
+fn plan_messages(sql: &str) -> (Plan, Vec<(ProblemCode, String)>) {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    let p = Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap()
+        .plan;
+    partiql_ir::validate(&p).unwrap_or_else(|v| panic!("{sql}: {v:?}"));
+    let problems = problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.message().to_string()))
+        .collect();
+    (p, problems)
+}
+
+/// `inner` nested `k` query blocks deep.
+fn nested_blocks(inner: &str, k: usize) -> String {
+    let mut q = inner.to_string();
+    for _ in 0..k {
+        q = format!("SELECT x.a FROM ({q}) AS x");
+    }
+    q
+}
+
+#[test]
+fn a_with_reference_too_deep_under_a_case_is_replaced_alone() {
+    // A CASE's THEN and ELSE values sit under it (when it is not one of them), and so do its
+    // conditions: a copy too deep there is replaced alone, at every depth.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let reference = "(SELECT VALUE v FROM a1 AS v)";
+    let values = [
+        format!("CASE WHEN x.a = 1 THEN {reference} ELSE 0 END"),
+        format!("CASE WHEN x.a = 1 THEN 0 ELSE {reference} END"),
+        format!("CASE WHEN x.a = 1 THEN 0 WHEN x.a = 2 THEN {reference} END"),
+        // The first condition, a CASE that may be a BOOL: a condition that holds a kept copy is
+        // taken and no TRUE literal, so the CASE is kept above it.
+        format!("CASE WHEN CASE WHEN x.a = 2 THEN {reference} ELSE TRUE END THEN 1 ELSE 0 END"),
+        // A later TRUE branch is no collapse: the CASE is still kept.
+        format!("CASE WHEN x.a = 1 THEN 0 WHEN TRUE THEN {reference} END"),
+        format!(
+            "CASE WHEN x.a = 1 THEN CASE WHEN x.a = 2 THEN \
+             CASE WHEN x.a = 3 THEN {reference} END END END"
+        ),
+        // The second condition is a CASE that may be a BOOL, holding the copy in a value.
+        format!(
+            "CASE WHEN x.a = 1 THEN 0 WHEN CASE WHEN x.a = 2 THEN {reference} ELSE TRUE END \
+             THEN 1 END"
+        ),
+    ];
+    for value in &values {
+        let mut replaced = 0;
+        for k in 2..=5 {
+            for inner in [
+                "SELECT a FROM a0",
+                "SELECT DISTINCT a FROM a0",
+                "SELECT DISTINCT a FROM a0 LIMIT 1",
+            ] {
+                let a1 = nested_blocks(inner, k);
+                let sql =
+                    format!("WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE {value} FROM t AS x");
+                let (p, problems) = plan_messages(&sql);
+                assert!(
+                    !matches!(root(&p).op(), RexOp::Error { .. }),
+                    "the statement is lost: {sql}: {problems:?}"
+                );
+                // Deep enough, `a1` is replaced where it sits, as before.
+                let replaced_alone = problems.iter().all(|(c, m)| {
+                    *c == ProblemCode::NestingTooDeep && m.contains("where it is referenced")
+                });
+                assert!(
+                    replaced_alone || with_element_replaced(&sql),
+                    "{sql}: {problems:?}"
+                );
+                if replaced_alone && !problems.is_empty() {
+                    replaced += 1;
+                }
+            }
+        }
+        assert!(replaced > 0, "never replaced: {value}");
+    }
+    // A CASE that is its first branch (WHEN TRUE) or its default (no condition can hold) is
+    // no level: in a statement too deep for another reference, the deepest copy that fits without
+    // the CASE is kept with it, and only the other reference is replaced.
+    let deep =
+        "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
+    let problems_of = |a1: &str, first: &str| {
+        let sql =
+            format!("WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [{first}, {deep}] FROM t AS x");
+        plan_messages(&sql).1
+    };
+    let mut deepest = None;
+    for k in 2..=5 {
+        for inner in [
+            "SELECT a FROM a0",
+            "SELECT DISTINCT a FROM a0",
+            "SELECT DISTINCT a FROM a0 LIMIT 1",
+        ] {
+            let a1 = nested_blocks(inner, k);
+            // Only the deep reference replaced: the first one fits.
+            if let [(_, m)] = problems_of(&a1, reference).as_slice() {
+                if m.contains("where it is referenced") {
+                    deepest = Some(a1);
+                }
+            }
+        }
+    }
+    let deepest = deepest.expect("a copy that fits beside one that does not");
+    let one = problems_of(&deepest, reference);
+    for value in [
+        format!("CASE WHEN TRUE THEN {reference} ELSE 0 END"),
+        format!("CASE WHEN 1 THEN 0 ELSE {reference} END"),
+    ] {
+        assert_eq!(problems_of(&deepest, &value), one, "{value}");
+    }
+    // One level more, under a CASE that is kept, does not fit: the boundary is exact.
+    let kept = format!("CASE WHEN x.a = 1 THEN {reference} ELSE 0 END");
+    let problems = problems_of(&deepest, &kept);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+}
+
+/// Whether `sql` replaces the WITH element `a1` where it sits, and no reference alone.
+fn with_element_replaced(sql: &str) -> bool {
+    let (_, problems) = plan_messages(sql);
+    problems.iter().any(|(c, m)| {
+        *c == ProblemCode::NestingTooDeep
+            && m == "the WITH element \"a1\" is nested too deeply (limit: 64 plan levels)"
+    }) && !problems
+        .iter()
+        .any(|(_, m)| m.contains("where it is referenced"))
+}
+
+#[test]
+fn a_too_deep_with_copy_that_the_plan_drops_changes_nothing() {
+    // A copy that the plan drops (a branch that cannot be taken or that a TRUE branch hides, the
+    // argument of a call that does not resolve, the root of a path that never succeeds) is no
+    // part of the plan, so its depth changes nothing: the same problems as for a shallow `a1`.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let reference = "(SELECT VALUE v FROM a1 AS v)";
+    for value in [
+        format!("CASE WHEN 1 THEN {reference} ELSE 0 END"),
+        format!("CASE WHEN TRUE THEN 0 ELSE {reference} END"),
+        format!("CASE WHEN {reference} THEN 'x' ELSE 2 END"),
+        format!("CASE WHEN x.a = 1 THEN 0 WHEN {reference} THEN 1 END"),
+        format!("{reference}.a"),
+        format!("upper({reference})"),
+    ] {
+        let codes = |a1: &str| {
+            let sql = format!("WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE {value} FROM t AS x");
+            let (p, problems) = plan(&sql);
+            (sql, !matches!(root(&p).op(), RexOp::Error { .. }), problems)
+        };
+        let (_, kept, shallow) = codes("SELECT a FROM a0");
+        assert!(kept, "{value}");
+        for k in 2..=5 {
+            for inner in [
+                "SELECT a FROM a0",
+                "SELECT DISTINCT a FROM a0",
+                "SELECT DISTINCT a FROM a0 LIMIT 1",
+            ] {
+                let (sql, kept, problems) = codes(&nested_blocks(inner, k));
+                assert!(kept, "{sql}");
+                // Deep enough, `a1` is replaced where it sits, as before; else nothing changes.
+                assert!(
+                    problems == shallow || with_element_replaced(&sql),
+                    "{sql}: {problems:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_statement_lost_for_its_depth_says_so_after_a_replaced_reference() {
+    // One reference is replaced alone; another, under the cast that `IS NULL` adds to its argument
+    // (a level not counted: it is known only once the argument is typed), still makes the plan too
+    // deep. The problems then say the whole plan was replaced, not only that the reference was.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let mut lost = 0;
+    for inner in [
+        "SELECT a FROM a0",
+        "SELECT DISTINCT a FROM a0",
+        "SELECT DISTINCT a FROM a0 LIMIT 1",
+    ] {
+        let a1 = nested_blocks(inner, 3);
+        let sql = format!(
+            "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [CASE WHEN (SELECT VALUE v FROM a1 AS \
+             v) IS NULL THEN 0 END, (SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u \
+             FROM a1 AS u) AS v) AS w), nv] FROM t AS x"
+        );
+        let (p, problems) = plan_messages(&sql);
+        // Typed twice, the statement reports its problems once.
+        assert_eq!(
+            problems
+                .iter()
+                .filter(|(c, _)| *c == ProblemCode::VarRefNotFound)
+                .count(),
+            1,
+            "{sql}: {problems:?}"
+        );
+        if matches!(root(&p).op(), RexOp::Error { .. }) {
+            lost += 1;
+            assert!(
+                problems
+                    .iter()
+                    .any(|(_, m)| m.starts_with("the typed plan is nested too deeply")),
+                "{sql}: {problems:?}"
+            );
+            assert!(
+                problems
+                    .iter()
+                    .any(|(_, m)| m.ends_with("where it is referenced (limit: 64 plan levels)")),
+                "{sql}: {problems:?}"
+            );
+        }
+    }
+    assert!(lost > 0, "no depth reaches the whole-plan check");
+}
+
+#[test]
+fn a_replaced_with_reference_keeps_what_the_plan_drops() {
+    // In a statement too deep for another reference, a too-deep copy in a part the plan drops is
+    // replaced by a node of the copy's type: the plan drops the same parts, with the same type and
+    // the same other problems.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    // The element named in an expression is its copy itself, whose type its parent sees.
+    let reference = "a1";
+    let deep =
+        "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
+    for value in [
+        format!("upper({reference})"),
+        format!("CASE WHEN {reference} THEN 'x' ELSE 2 END"),
+        format!("{reference}.a"),
+    ] {
+        let others = |a1: &str| {
+            let sql = format!(
+                "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [{value}, {deep}] FROM t AS x"
+            );
+            let (p, problems) = plan(&sql);
+            let others: Vec<ProblemCode> = problems
+                .into_iter()
+                .filter(|c| *c != ProblemCode::NestingTooDeep)
+                .collect();
+            (sql, (root(&p).ty().clone(), others))
+        };
+        let (_, shallow) = others("SELECT a FROM a0");
+        for k in 2..=5 {
+            for inner in [
+                "SELECT a FROM a0",
+                "SELECT DISTINCT a FROM a0",
+                "SELECT DISTINCT a FROM a0 LIMIT 1",
+            ] {
+                let a1 = nested_blocks(inner, k);
+                let (sql, problems) = others(&a1);
+                if !with_element_replaced(&sql) {
+                    assert_eq!(problems, shallow, "{sql}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_replaced_with_reference_under_a_set_operation_keeps_it() {
+    // Both sides of a UNION hold a too-deep reference in a column whose type the union retypes.
+    // A replaced reference is replaced alone: the union is kept, and the replacement needs no
+    // retyping of its own.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let deep =
+        "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
+    let mut replaced = 0;
+    for k in 2..=5 {
+        for inner in [
+            "SELECT a FROM a0",
+            "SELECT DISTINCT a FROM a0",
+            "SELECT DISTINCT a FROM a0 LIMIT 1",
+        ] {
+            let a1 = nested_blocks(inner, k);
+            let sql = format!(
+                "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT a1 AS c, 1 AS d, {deep} AS e FROM t AS x \
+                 UNION SELECT a1 AS c, 1.5e0 AS d, {deep} AS e FROM t AS x"
+            );
+            let (p, problems) = plan_messages(&sql);
+            if !problems
+                .iter()
+                .any(|(_, m)| m.contains("nested too deeply where it is referenced"))
+            {
+                continue;
+            }
+            replaced += 1;
+            assert!(
+                problems
+                    .iter()
+                    .all(|(c, _)| *c == ProblemCode::NestingTooDeep),
+                "{sql}: {problems:?}"
+            );
+            assert!(!matches!(root(&p).op(), RexOp::Error { .. }), "{sql}");
+            assert!(p.dump().contains("Union"), "{sql}");
+        }
+    }
+    assert!(
+        replaced > 0,
+        "no depth of a1 replaced a reference under the UNION"
+    );
+}
+
+#[test]
+fn a_set_operation_the_plan_drops_is_dropped_beside_a_replaced_reference() {
+    // A UNION whose retyping fails is dropped the same way whether or not a reference elsewhere is
+    // replaced for its depth: the same problems, and no union kept.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let deep =
+        "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
+    let mut compared = 0;
+    for k in 0..=5 {
+        for inner in ["SELECT a FROM a0", "SELECT DISTINCT a FROM a0"] {
+            let a1 = nested_blocks(inner, k);
+            for other in ["nope", "<<{'a': 1.5e0}>>", "[{'a': 1}]"] {
+                let union = format!(
+                    "(SELECT VALUE z FROM (SELECT a1 AS c FROM t AS x UNION SELECT {other} AS c \
+                     FROM t AS x) AS z)"
+                );
+                let sql = |items: &str| {
+                    let sql = format!(
+                        "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [{items}] FROM t AS y"
+                    );
+                    let (p, problems) = plan_messages(&sql);
+                    let others: Vec<ProblemCode> = problems
+                        .iter()
+                        .map(|(c, _)| *c)
+                        .filter(|c| *c != ProblemCode::NestingTooDeep)
+                        .collect();
+                    let lost = matches!(root(&p).op(), RexOp::Error { .. });
+                    (sql, lost, others, p.dump().contains("Union"))
+                };
+                let (_, lost, others, union_kept) = sql(&union);
+                let (with_deep, deep_lost, deep_others, deep_union_kept) =
+                    sql(&format!("{union}, {deep}"));
+                // Only plans that are kept compare.
+                if lost || deep_lost {
+                    continue;
+                }
+                compared += 1;
+                assert_eq!(deep_others, others, "{with_deep}");
+                assert_eq!(deep_union_kept, union_kept, "{with_deep}");
+            }
+        }
+    }
+    assert!(
+        compared > 0,
+        "no UNION shape kept its plan beside the deep reference"
+    );
+}
+
+#[test]
+fn a_with_element_replaced_where_it_sits_stays_replaced_beside_a_deep_reference() {
+    // An element too deep where it sits is replaced as without bounding references, whatever a
+    // too-deep reference elsewhere: the element's own references are not bounded instead.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let mut compared = 0;
+    for k in 4..=8 {
+        let a1 = nested_blocks("SELECT a FROM a0", k);
+        let run = |extra: &str| {
+            let sql = format!(
+                "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [upper(a1){extra}] FROM t AS x"
+            );
+            let (p, problems) = plan_messages(&sql);
+            let element = problems
+                .iter()
+                .any(|(_, m)| m.starts_with("the WITH element \"a1\" is nested too deeply ("));
+            let others: Vec<ProblemCode> = problems
+                .iter()
+                .map(|(c, _)| *c)
+                .filter(|c| *c != ProblemCode::NestingTooDeep)
+                .collect();
+            let lost = matches!(root(&p).op(), RexOp::Error { .. });
+            (sql, element, others, lost)
+        };
+        // `upper(a1)` reports a type mismatch only where `a1` is kept: the other problems show
+        // whether the element was kept.
+        let (_, element, others, lost) = run("");
+        if lost || !element {
+            continue;
+        }
+        for m in 4..=8 {
+            let deep = format!(", ({})", nested_blocks("SELECT a FROM a0", m));
+            let (sql, deep_element, deep_others, deep_lost) = run(&deep);
+            if deep_lost {
+                continue;
+            }
+            compared += 1;
+            assert!(deep_element, "{sql}");
+            assert_eq!(deep_others, others, "{sql}");
+        }
+    }
+    assert!(
+        compared > 0,
+        "no depth of a1 was replaced where it sits with a plan kept beside the deep reference"
+    );
+}
+
+#[test]
+fn an_unresolved_name_in_a_set_operation_is_cast_beside_a_replaced_reference() {
+    // An unresolved name's error node is cast to its column's type as without bounding
+    // references: only a replaced WITH reference is kept as it is.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let a1 = nested_blocks("SELECT a FROM a0", 3);
+    let deep =
+        "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
+    let union = "(SELECT VALUE z FROM (SELECT nope AS c, 1 AS d FROM <<{'a': 1}>> AS y UNION \
+                 SELECT MISSING AS c, 1.5e0 AS d FROM <<{'a': 1}>> AS y) AS z)";
+    let casts = |items: &str| {
+        let sql = format!("WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [{items}] FROM t AS x");
+        // The union's own cast to `MISSING` is no valid plan, the same with or without the deep
+        // reference: the plan is not checked here.
+        let (p, problems) = plan_unchecked(&sql);
+        assert!(!matches!(root(&p).op(), RexOp::Error { .. }), "{sql}");
+        let replaced = problems.contains(&ProblemCode::NestingTooDeep);
+        (p.dump().matches("RexCast").count(), replaced)
+    };
+    let (alone, _) = casts(union);
+    let (deep_only, replaced) = casts(deep);
+    assert!(
+        replaced,
+        "the deep reference beside the UNION was not replaced"
+    );
+    let (both, _) = casts(&format!("{union}, {deep}"));
+    assert_eq!(both, alone + deep_only);
+}
+
+#[test]
+fn a_collapsed_case_keeps_a_replaced_reference_s_type() {
+    // A CASE that is its first TRUE branch, or its default, is that value: a replaced reference
+    // there keeps its copy's type, so an enclosing CASE drops the branch it cannot take, as when
+    // nothing is replaced.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let deep =
+        "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
+    let mut replaced = 0;
+    for k in 2..=5 {
+        let a1 = nested_blocks("SELECT a FROM a0", k);
+        for inner in [
+            "CASE WHEN TRUE THEN a1 END",
+            "CASE WHEN 1 THEN 0 ELSE a1 END",
+        ] {
+            let sql = format!(
+                "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [CASE WHEN ({inner}) THEN 1 ELSE 2 \
+                 END, {deep}] FROM t AS x"
+            );
+            let (p, problems) = plan_messages(&sql);
+            if matches!(root(&p).op(), RexOp::Error { .. }) {
+                continue;
+            }
+            if problems
+                .iter()
+                .any(|(_, m)| m.contains("nested too deeply where it is referenced"))
+            {
+                replaced += 1;
+            }
+            assert!(!p.dump().contains("RexCase"), "{sql}");
+        }
+    }
+    assert!(
+        replaced > 0,
+        "no depth of a1 replaced a reference beside the collapsed CASE forms"
+    );
+}
+
+#[test]
+fn the_whole_plan_problem_respects_the_problem_limit() {
+    // The plan is lost for its depth; `n` other problems are reported first. Up to the limit the
+    // whole-plan problem is reported too; past it, the limit's own problem is the last.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    let a1 = nested_blocks("SELECT a FROM a0", 3);
+    let deep =
+        "(SELECT VALUE w FROM (SELECT VALUE v FROM (SELECT VALUE u FROM a1 AS u) AS v) AS w)";
+    let first = "CASE WHEN (SELECT VALUE v FROM a1 AS v) IS NULL THEN 0 END";
+    let max = partiql_irgen::MAX_PROBLEMS;
+    // Each `nv` reports one problem, after the one the statement reports first.
+    for (unknown, whole_plan) in [(max - 2, true), (max - 1, false), (max, false)] {
+        let sql = format!(
+            "WITH a0 AS ({a0}), a1 AS ({a1}) SELECT VALUE [{first}, {deep}{}] FROM t AS x",
+            ", nv".repeat(unknown)
+        );
+        let (p, problems) = plan_messages(&sql);
+        assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{unknown}");
+        let reported = problems
+            .iter()
+            .any(|(_, m)| m.starts_with("the typed plan is nested too deeply"));
+        assert_eq!(
+            reported,
+            whole_plan,
+            "{unknown}: {} problems",
+            problems.len()
+        );
+        // Past the limit, its own problem is reported once instead.
+        let limit = problems
+            .iter()
+            .filter(|(c, _)| *c == ProblemCode::LimitExceeded)
+            .count();
+        assert_eq!(limit, usize::from(!whole_plan), "{unknown}");
+        assert!(problems.len() <= max + 1, "{unknown}: {}", problems.len());
+    }
+}
+
+#[test]
 fn with_elements_are_bounded() {
     // Each element references the previous one twice: the inlined copies double in size, and
     // the plan size limit stops them.
