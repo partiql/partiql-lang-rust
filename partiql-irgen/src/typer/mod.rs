@@ -470,11 +470,7 @@ impl<'s> Typer<'s> {
                     },
                     None => self.error(
                         ProblemCode::VarRefNotFound,
-                        format!(
-                            "variable {} not found, or ambiguous (in scope: {})",
-                            clip(&id.to_string()),
-                            scopes.local_names_text()
-                        ),
+                        var_not_found_message(&id.to_string(), &scopes.local_names_text()),
                         PartiqlShape::Undefined,
                     ),
                 }
@@ -1495,6 +1491,18 @@ pub(crate) fn clip(text: &str) -> String {
         None => text.to_string(),
         Some((at, _)) => format!("{}...", &text[..at]),
     }
+}
+
+/// The message of [`ProblemCode::VarRefNotFound`] for a variable that resolves to no binding, or
+/// to several: `name` is the variable as printed (a delimited part in double quotes) and
+/// `in_scope` the names in scope, already clipped. Every such variable is reported through this
+/// one function, so they share how the name is printed and the message format. Each caller still
+/// builds its own `in_scope` list, so for long or many names the lists can differ.
+pub(crate) fn var_not_found_message(name: &str, in_scope: &str) -> String {
+    format!(
+        "variable {} not found, or ambiguous (in scope: {in_scope})",
+        clip(name)
+    )
 }
 
 /// The size of the text a node holds (a literal's text or bytes, a symbol step's symbol, a
