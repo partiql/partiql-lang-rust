@@ -125,9 +125,9 @@ impl Typer<'_> {
         // An inlined element holds the earlier ones, so a chain of them could nest without
         // bound; past the limit where it sits in the plan (under the statement's `SELECT` and its
         // `RelWith`), the element is an error node, and the rest of the plan is kept. As
-        // variables, an element holds no other element, and the converter's own nesting check
-        // catches one this deep first; the check stays as a guard (so `with_scope` ignores the
-        // flag).
+        // variables, an element holds no other element's plan but does carry its type, so a
+        // chain of elements can still nest past the limit in its types: the check catches that
+        // too. (`with_scope` ignores the flag only because it reports no problems again.)
         if rex_deeper_than(&typed.rex, ELEMENT_NESTING) {
             let error = self.error(
                 ProblemCode::NestingTooDeep,

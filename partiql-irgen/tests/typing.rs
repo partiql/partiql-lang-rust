@@ -3800,9 +3800,9 @@ fn with_variables_under_exclude_and_past_the_nesting_limit() {
         vec![("q", &bag(row(&[("a", int()), ("b", string())])))]
     );
     assert_eq!(scan_vars(input), vec![(1, 0)], "{}", p.dump());
-    // An element nested past the limit where it would sit is caught before it is typed (the
-    // statement reports NESTING_TOO_DEEP), so as a variable it is never the error node the
-    // inlined mode can make of it, and the plan is kept.
+    // An element whose query text nests past the limit is caught by the converter, before it is
+    // typed (the statement reports NESTING_TOO_DEEP), so it is never an error node here and the
+    // plan is kept.
     let mut q = "SELECT a FROM t".to_string();
     let mut deep = 0;
     for k in 0..=16 {
@@ -3852,4 +3852,37 @@ fn a_lookup_charges_the_with_elements_only_where_it_reaches_them() {
         "{inlined:?}"
     );
     assert_eq!(problems_in_mode(&sql, false), inlined);
+}
+
+#[test]
+fn a_with_variable_chain_nested_too_deeply_in_its_types_replaces_the_element_alone() {
+    // As variables, each element carries the one before's type, one level deeper each time,
+    // while its query text stays flat: past the limit where it sits, only that element is an
+    // error node (typed dynamic, so the later ones see it as such), and the plan is kept.
+    let mut elements = vec!["a0 AS (SELECT VALUE v FROM [1] AS v)".to_string()];
+    for i in 1..80 {
+        elements.push(format!("a{i} AS (SELECT VALUE a{} FROM [1] AS v)", i - 1));
+    }
+    let sql = format!(
+        "WITH {} SELECT VALUE z FROM [a79] AS z",
+        elements.join(", ")
+    );
+    let (p, problems) = plan_with_problems(&sql, false);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].0, ProblemCode::NestingTooDeep);
+    assert!(!matches!(root(&p).op(), RexOp::Error { .. }));
+    let RelOp::With { elements, .. } = with_rel(&p).op() else {
+        unreachable!()
+    };
+    let errors: Vec<usize> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e.representation().op(), RexOp::Error { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        problems[0].1.contains(&format!("a{}", errors[0])),
+        "{problems:?}"
+    );
 }
