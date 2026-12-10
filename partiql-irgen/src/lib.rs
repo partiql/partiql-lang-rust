@@ -10,10 +10,12 @@
 //! their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
 //! `FROM ... AT`, `UNPIVOT` with `AT`, GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT,
 //! OFFSET, `SELECT DISTINCT`, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, EXCLUDE, `PIVOT`,
-//! `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists (`OUTER` too, except as below), `WITH` (each
-//! reference to an element inlined as its typed query; the plan's `RelWith` keeps the elements for
-//! information only, each typed as the statement's `SELECT VALUE`, as the reference typing results
-//! record it, so a consumer should not read an element's type as its value's), scalar subqueries,
+//! `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists (`OUTER` too, except as below), `WITH` (by
+//! default each reference to an element inlined as its typed query; the plan's `RelWith` keeps the
+//! elements for information only, each typed as the statement's `SELECT VALUE`, as the reference
+//! typing results record it, so a consumer should not read an element's type as its value's; with
+//! [`PlannerOptions::inline_with`] `false`, references are variables and each element keeps its
+//! own query's type), scalar subqueries,
 //! variables, paths (symbol, key and index steps), literals, struct, array and bag constructors,
 //! `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`,
 //! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
@@ -139,8 +141,9 @@ pub struct PlannerOptions {
     /// element is a `RexVar` at offset `i` of that scope, typed as the element's query. With
     /// `false`, each element of the `RelWith` is typed as its own query, and a reference does
     /// not report the element's `ALWAYS_MISSING` problems again. Name resolution is the same
-    /// either way. With no copies, the plan is smaller and less deeply nested, so a statement
-    /// past [`MAX_PLAN_SIZE`] or [`MAX_NESTING`] when inlined may plan as variables.
+    /// either way. With no copies, planning charges no more of [`MAX_PLAN_SIZE`] and the plan
+    /// nests no deeper, so a statement past [`MAX_PLAN_SIZE`] or [`MAX_NESTING`] when inlined
+    /// may plan as variables.
     pub inline_with: bool,
 }
 

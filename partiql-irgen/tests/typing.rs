@@ -3645,6 +3645,13 @@ fn with_names_resolve_and_report_alike_in_both_modes() {
         "WITH q AS (SELECT x.a FROM q AS x) SELECT y.a FROM q AS y",
         "WITH t AS (SELECT 1 AS z FROM [1]) SELECT x.a FROM t AS x",
         "WITH q AS (SELECT a FROM t) SELECT VALUE q FROM [1] AS q",
+        // A name under each clause, a set operation's side and a correlated right side.
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x WHERE nope > 1",
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x GROUP BY x.a, nope",
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x ORDER BY nope LIMIT 1 OFFSET 1",
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x UNION SELECT nope FROM q AS y",
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x, (SELECT VALUE nope FROM q AS z) AS y",
+        "WITH q AS (SELECT a FROM t) SELECT x.a FROM t AS y, q AS x WHERE x.a = y.a",
     ] {
         assert_eq!(
             problems_in_mode(sql, false),
@@ -3719,4 +3726,23 @@ fn a_with_element_costs_the_same_in_both_modes() {
         fields.join(", ")
     );
     assert_eq!(problems_in_mode(&sql, false), problems_in_mode(&sql, true));
+}
+
+#[test]
+fn a_with_chain_past_the_plan_size_limit_inlined_plans_as_variables() {
+    // Each element references the one before twice, so inlined copies double in size.
+    let mut elements = vec!["e0 AS (SELECT a FROM t)".to_string()];
+    for i in 1..40 {
+        elements.push(format!(
+            "e{i} AS (SELECT x.a FROM e{} AS x, e{} AS y)",
+            i - 1,
+            i - 1
+        ));
+    }
+    let sql = format!("WITH {} SELECT z.a FROM e39 AS z", elements.join(", "));
+    let (_, inlined) = plan_in_mode(&sql, true);
+    assert!(inlined.contains(&ProblemCode::LimitExceeded), "{inlined:?}");
+    let (p, codes) = plan_in_mode(&sql, false);
+    assert_eq!(codes, [], "{sql}");
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
 }
