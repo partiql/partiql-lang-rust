@@ -16,6 +16,10 @@ type CommentStringResult<'input> = SpannedResult<&'input str, ByteOffset, LexErr
 
 /// Tokens used to parse block comment
 #[derive(Logos, Debug, Clone, PartialEq, Eq)]
+// TODO: this skip regex makes logos call one function per byte, so in a debug build stack use
+// grows with the length of the comment (some 10,000 characters overflow a 2 MiB thread).
+// Expected: stack use does not grow with token length, as for quoted tokens (`quoted_rest` in
+// `partiql.rs`). Follow-up to the long-literal fix.
 #[logos(skip r"[^/*\r\n\u0085\u2028\u2029]+")]
 enum CommentToken {
     // Skip stuff that won't interfere with comment detection
