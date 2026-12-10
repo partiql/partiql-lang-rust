@@ -666,8 +666,8 @@ fn same_type(a: &PartiqlShape, b: &PartiqlShape) -> bool {
 #[derive(Default)]
 struct ShapeEq<'a> {
     /// Structural hashes of the shapes hashed so far, by address. Every shape compared or
-    /// hashed is borrowed for `'a`, the life of this `ShapeEq`, so no key can be freed and its
-    /// address reused while the map holds it.
+    /// hashed is borrowed for `'a`, and the map can only be read while `'a` lasts, so a cached
+    /// shape cannot be freed (and its address reused) before the last read.
     hashes: HashMap<*const PartiqlShape, u64>,
     shapes: PhantomData<&'a PartiqlShape>,
     /// Calls of `shape` and `shape_hash` so far: the work done, for the tests.
