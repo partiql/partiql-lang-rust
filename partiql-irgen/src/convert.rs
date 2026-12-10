@@ -186,16 +186,33 @@ impl<'p> Converter<'p> {
 
     /// `WITH name AS (query), .. body`: a `SELECT VALUE` over a `With` of the body's relation and
     /// the elements' queries, as the reference typing results plan it (the typer inlines each
-    /// reference to an element). `WITH RECURSIVE`, a column list, duplicate element names and a
-    /// body that is not a `SELECT` are not converted yet (the statement is an error node). An
-    /// element that is not a `SELECT` (not a query, a `PIVOT`, or a query not converted yet) is
-    /// an error node, and the rest of the plan is kept.
+    /// reference to an element). As recorded for reference release 1.6.1 (`TestProvider/000`),
+    /// `WITH RECURSIVE` reports [`ProblemCode::FeatureNotSupported`] once and is planned as a
+    /// `WITH` (an element does not see itself). Each element with a column list reports it too
+    /// and is planned without the list (no record has one; release 1.6.1 ignores it). A later
+    /// reference may plan both differently (see [`ProblemCode::FeatureNotSupported`]). Duplicate
+    /// element names and a body that is not a `SELECT` are not converted yet (the statement is
+    /// an error node). An element that is not a `SELECT` (not a query, a `PIVOT`, or a query not
+    /// converted yet) is an error node, and the rest of the plan is kept.
     fn with(&mut self, with: &ast::WithClause, body: &ast::Query) -> Rex {
         if with.recursive {
-            return self.not_implemented("WITH RECURSIVE");
+            self.report(Problem::new(
+                ProblemCode::FeatureNotSupported,
+                "not supported: WITH RECURSIVE (planned as a non-recursive WITH)",
+            ));
         }
-        if with.withs.iter().any(|w| w.node.columns.is_some()) {
-            return self.not_implemented("a WITH column list");
+        for w in &with.withs {
+            if w.node.columns.is_some() {
+                // The name is charged below; `quoted` bounds the message.
+                let name = &w.node.query_name.value;
+                self.report(Problem::new(
+                    ProblemCode::FeatureNotSupported,
+                    format!(
+                        "not supported: a WITH column list (element {}; the list is ignored)",
+                        quoted(name)
+                    ),
+                ));
+            }
         }
         // Element names that a regular reference cannot tell apart: no record pins what the
         // reference typing results do with them. Each name is charged once, by its length.

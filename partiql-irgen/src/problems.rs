@@ -75,6 +75,27 @@ pub enum ProblemCode {
     InternalError,
     /// The query uses a construct this planner does not type yet.
     NotImplemented,
+    /// The query uses a construct that the reference typing results reject as not supported, and
+    /// the planner plans it as they do: an error.
+    ///
+    /// Reported today for `WITH RECURSIVE` and a `WITH` column list. The `WITH` is then planned as
+    /// usual, as recorded for reference release 1.6.1, the release the typing results come from:
+    /// `WITH RECURSIVE` as a `WITH` whose elements do not see themselves (`TestProvider/000`), and
+    /// a column list ignored (no record has one; release 1.6.1 ignores it). A later reference may
+    /// plan both differently; regenerating the records would show it in the ledgers. The
+    /// statement is still an error node where a `WITH` without them would be one (duplicate
+    /// element names, a body that is not a `SELECT`, a size limit).
+    ///
+    /// The reference also reports this code for other constructs, such as `IGNORE NULLS` in a
+    /// window function call and a window that references another window; those report
+    /// [`ProblemCode::NotImplemented`] here.
+    FeatureNotSupported,
+    /// The query uses a construct that the reference typer marks as experimental: a warning.
+    /// Nothing reports it yet: the reference reports it for window functions and `MAP`
+    /// constructors, which report [`ProblemCode::NotImplemented`] here. (The reference parser
+    /// also reports it for them, with a source location; this planner reports no parser
+    /// problems.)
+    Experimental,
     /// The query nests deeper than the planner handles ([`crate::MAX_NESTING`]).
     NestingTooDeep,
     /// Planning the query would exceed a size limit ([`crate::MAX_PROBLEMS`],
@@ -103,6 +124,8 @@ impl ProblemCode {
             ProblemCode::InvalidType => "INVALID_TYPE",
             ProblemCode::InternalError => "INTERNAL_ERROR",
             ProblemCode::NotImplemented => "NOT_IMPLEMENTED",
+            ProblemCode::FeatureNotSupported => "FEATURE_NOT_SUPPORTED",
+            ProblemCode::Experimental => "EXPERIMENTAL",
             ProblemCode::NestingTooDeep => "NESTING_TOO_DEEP",
             ProblemCode::LimitExceeded => "LIMIT_EXCEEDED",
         }
@@ -119,7 +142,8 @@ impl ProblemCode {
             | ProblemCode::AlwaysMissing
             | ProblemCode::UndefinedCast
             | ProblemCode::TypeUnexpected
-            | ProblemCode::InvalidExcludePath => Severity::Warning,
+            | ProblemCode::InvalidExcludePath
+            | ProblemCode::Experimental => Severity::Warning,
             ProblemCode::VarRefAmbiguous
             | ProblemCode::DegreeViolationScalarSubquery
             | ProblemCode::SetOpSchemaIncompatible
@@ -128,6 +152,7 @@ impl ProblemCode {
             | ProblemCode::InvalidType
             | ProblemCode::InternalError
             | ProblemCode::NotImplemented
+            | ProblemCode::FeatureNotSupported
             | ProblemCode::NestingTooDeep
             | ProblemCode::LimitExceeded => Severity::Error,
         }
@@ -269,7 +294,7 @@ impl ProblemListener for AbortOnError {
 mod tests {
     use super::*;
 
-    const ALL: [ProblemCode; 19] = [
+    const ALL: [ProblemCode; 21] = [
         ProblemCode::VarRefNotFound,
         ProblemCode::VarRefAmbiguous,
         ProblemCode::PathKeyNeverSucceeds,
@@ -287,6 +312,8 @@ mod tests {
         ProblemCode::InvalidType,
         ProblemCode::InternalError,
         ProblemCode::NotImplemented,
+        ProblemCode::FeatureNotSupported,
+        ProblemCode::Experimental,
         ProblemCode::NestingTooDeep,
         ProblemCode::LimitExceeded,
     ];
@@ -310,6 +337,7 @@ mod tests {
                 ProblemCode::InvalidType,
                 ProblemCode::InternalError,
                 ProblemCode::NotImplemented,
+                ProblemCode::FeatureNotSupported,
                 ProblemCode::NestingTooDeep,
                 ProblemCode::LimitExceeded,
             ];
@@ -320,6 +348,11 @@ mod tests {
             };
             assert_eq!(c.severity(), want, "{c}");
         }
+        assert_eq!(
+            ProblemCode::FeatureNotSupported.name(),
+            "FEATURE_NOT_SUPPORTED"
+        );
+        assert_eq!(ProblemCode::Experimental.name(), "EXPERIMENTAL");
         assert_eq!(Severity::Warning.name(), "WARNING");
         assert_eq!(Severity::Error.name(), "ERROR");
     }

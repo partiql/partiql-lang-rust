@@ -14,7 +14,7 @@ tpc_ds/query36: the reference does not parse the text
 tpc_ds/query37: typed literals are not planned yet
 tpc_ds/query39: the reference does not parse the text
 tpc_ds/query40: typed literals are not planned yet
-tpc_ds/query44: not implemented yet: window functions
+tpc_ds/query44: not implemented yet: window functions (the reference also reports parser EXPERIMENTAL warnings with locations)
 tpc_ds/query47: the reference does not parse the text
 tpc_ds/query49: the reference does not parse the text
 tpc_ds/query50: the reference does not parse the text
