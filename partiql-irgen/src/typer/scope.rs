@@ -107,11 +107,11 @@ impl Scopes {
     /// that is ambiguous.
     pub(crate) fn match_struct(&self, name: &IdentPart) -> Option<(u32, u32)> {
         for (depth, schema) in self.innermost_first() {
-            let mut found: Option<(u32, u32)> = None;
-            let mut known = false;
             if is_with_scope(schema) {
                 continue;
             }
+            let mut found: Option<(u32, u32)> = None;
+            let mut known = false;
             for (i, b) in schema.iter().enumerate() {
                 match contains_key(&b.ty, name) {
                     Some(true) => {
@@ -147,7 +147,8 @@ impl Scopes {
     pub(crate) fn match_qualified(&self, parts: &[&IdentPart]) -> Option<(u32, u32)> {
         let (name, qualifier) = parts.split_last()?;
         for (depth, schema) in self.innermost_first() {
-            // A WITH element has no qualifier.
+            // A WITH element has no qualifier, so the loop below would skip each one; skipping
+            // the scope at once keeps a lookup from walking every element.
             if is_with_scope(schema) {
                 continue;
             }

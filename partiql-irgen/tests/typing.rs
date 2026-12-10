@@ -3326,22 +3326,43 @@ fn retyping_with_elements_for_the_statement_is_bounded() {
     );
 }
 
-/// The plan of `sql` with WITH references planned as variables (`inline_with` `false`), with the
-/// problems `expected`; every plan holds the typed plan's invariants.
-fn planned_with_vars(sql: &str, expected: &[ProblemCode]) -> Plan {
+/// The plan of `sql` and its problems (codes and messages) with WITH references inlined or not
+/// (`inline_with`); every plan holds the typed plan's invariants.
+fn plan_with_problems(sql: &str, inline_with: bool) -> (Plan, Vec<(ProblemCode, String)>) {
     let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
     let mut problems = Collector::default();
     let mut options = partiql_irgen::PlannerOptions::default();
-    options.inline_with = false;
+    options.inline_with = inline_with;
     let out = Planner::new(options)
         .plan(&session(), &parsed, &mut problems)
         .unwrap();
     if let Err(v) = partiql_ir::validate(&out.plan) {
         panic!("{sql}: {v:?}\n{}", out.plan.dump());
     }
-    let codes: Vec<ProblemCode> = problems.problems.iter().map(|p| p.code()).collect();
+    let problems = problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.message().to_string()))
+        .collect();
+    (out.plan, problems)
+}
+
+/// The plan of `sql` and its problem codes with WITH references inlined or not.
+fn plan_in_mode(sql: &str, inline_with: bool) -> (Plan, Vec<ProblemCode>) {
+    let (plan, problems) = plan_with_problems(sql, inline_with);
+    (plan, problems.into_iter().map(|(c, _)| c).collect())
+}
+
+/// The problems of `sql` (codes and messages) with WITH references inlined or not.
+fn problems_in_mode(sql: &str, inline_with: bool) -> Vec<(ProblemCode, String)> {
+    plan_with_problems(sql, inline_with).1
+}
+
+/// The plan of `sql` with WITH references planned as variables, with the problems `expected`.
+fn planned_with_vars(sql: &str, expected: &[ProblemCode]) -> Plan {
+    let (plan, codes) = plan_in_mode(sql, false);
     assert_eq!(codes, expected, "{sql}");
-    out.plan
+    plan
 }
 
 /// The `RelWith`'s elements' names and types, and its input.
@@ -3594,42 +3615,6 @@ fn a_with_element_that_is_not_planned_is_a_dynamic_variable() {
     assert_eq!(scan.ty(), &PartiqlShape::Dynamic);
 }
 
-/// The plan of `sql` and its problem codes with WITH references inlined or not; every plan
-/// holds the typed plan's invariants.
-fn plan_in_mode(sql: &str, inline_with: bool) -> (Plan, Vec<ProblemCode>) {
-    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
-    let mut problems = Collector::default();
-    let mut options = partiql_irgen::PlannerOptions::default();
-    options.inline_with = inline_with;
-    let out = Planner::new(options)
-        .plan(&session(), &parsed, &mut problems)
-        .unwrap();
-    if let Err(v) = partiql_ir::validate(&out.plan) {
-        panic!("{sql}: {v:?}\n{}", out.plan.dump());
-    }
-    let codes = problems.problems.iter().map(|p| p.code()).collect();
-    (out.plan, codes)
-}
-
-/// The problems of `sql` (codes and messages) with WITH references inlined or not.
-fn problems_in_mode(sql: &str, inline_with: bool) -> Vec<(ProblemCode, String)> {
-    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
-    let mut problems = Collector::default();
-    let mut options = partiql_irgen::PlannerOptions::default();
-    options.inline_with = inline_with;
-    let out = Planner::new(options)
-        .plan(&session(), &parsed, &mut problems)
-        .unwrap();
-    if let Err(v) = partiql_ir::validate(&out.plan) {
-        panic!("{sql}: {v:?}\n{}", out.plan.dump());
-    }
-    problems
-        .problems
-        .iter()
-        .map(|p| (p.code(), p.message().to_string()))
-        .collect()
-}
-
 #[test]
 fn with_names_resolve_and_report_alike_in_both_modes() {
     for sql in [
@@ -3745,4 +3730,125 @@ fn a_with_chain_past_the_plan_size_limit_inlined_plans_as_variables() {
     let (p, codes) = plan_in_mode(&sql, false);
     assert_eq!(codes, [], "{sql}");
     assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
+}
+
+/// The `(scope, offset)` of every FROM source (`RelScan`) under `rel` that is a variable, in plan
+/// order (nested queries and set operation sides included).
+fn scan_vars(rel: &Rel) -> Vec<(u32, u32)> {
+    struct Scans(Vec<(u32, u32)>);
+    impl partiql_ir::Visitor for Scans {
+        fn visit_rel(&mut self, rel: &Rel) {
+            if let RelOp::Scan { rex, .. } = rel.op() {
+                if let Some(v) = var_of(rex) {
+                    self.0.push(v);
+                }
+            }
+            partiql_ir::visit::walk_rel(self, rel);
+        }
+    }
+    let mut scans = Scans(Vec::new());
+    partiql_ir::Visitor::visit_rel(&mut scans, rel);
+    scans.0
+}
+
+#[test]
+fn with_variables_count_the_scopes_out_under_every_clause() {
+    for (sql, want) in [
+        // Each side of a set operation sees the RelWith past its scan's scope.
+        (
+            "WITH q AS (SELECT a FROM t) SELECT x.a FROM q AS x UNION SELECT y.a FROM q AS y",
+            vec![(1, 0), (1, 0)],
+        ),
+        // In a correlated FROM subquery: past its scan's scope, the subquery source's scan scope
+        // and the left side `y`.
+        (
+            "WITH q AS (SELECT a FROM t) \
+             SELECT y.a FROM t AS y, (SELECT VALUE z.a FROM q AS z WHERE z.a = y.a) AS w",
+            vec![(3, 0)],
+        ),
+        // In HAVING: past the subquery's scan scope and the aggregation's.
+        (
+            "WITH q AS (SELECT a FROM t) \
+             SELECT x.a FROM q AS x GROUP BY x.a HAVING EXISTS (SELECT VALUE z FROM q AS z)",
+            vec![(1, 0), (2, 0)],
+        ),
+        // In ORDER BY: past the subquery's scan scope and the sorted input's.
+        (
+            "WITH q AS (SELECT a FROM t) \
+             SELECT VALUE x.a FROM q AS x ORDER BY (SELECT VALUE z.a FROM q AS z)",
+            vec![(1, 0), (2, 0)],
+        ),
+    ] {
+        let p = planned_with_vars(sql, &[]);
+        let (_, input) = with_parts(&p);
+        assert_eq!(scan_vars(input), want, "{sql}\n{}", p.dump());
+    }
+}
+
+#[test]
+fn with_variables_under_exclude_and_past_the_nesting_limit() {
+    // EXCLUDE retypes its variable, not the element, which keeps its own query's type.
+    let p = planned_with_vars(
+        "WITH q AS (SELECT a, b FROM t) SELECT x.* EXCLUDE x.a FROM q AS x",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("b", string())])));
+    let (elements, input) = with_parts(&p);
+    assert_eq!(
+        elements,
+        vec![("q", &bag(row(&[("a", int()), ("b", string())])))]
+    );
+    assert_eq!(scan_vars(input), vec![(1, 0)], "{}", p.dump());
+    // An element nested past the limit where it would sit is caught before it is typed (the
+    // statement reports NESTING_TOO_DEEP), so as a variable it is never the error node the
+    // inlined mode can make of it, and the plan is kept.
+    let mut q = "SELECT a FROM t".to_string();
+    let mut deep = 0;
+    for k in 0..=16 {
+        if k > 0 {
+            q = format!("SELECT x.a FROM ({q}) AS x");
+        }
+        let sql = format!("WITH a0 AS ({q}) SELECT VALUE y FROM a0 AS y");
+        let (p, codes) = plan_in_mode(&sql, false);
+        assert!(
+            !matches!(p_element(&p, 0).op(), RexOp::Error { .. }),
+            "k = {k}"
+        );
+        let (_, input) = with_parts(&p);
+        assert_eq!(scan_vars(input), vec![(1, 0)], "k = {k}");
+        if codes == [ProblemCode::NestingTooDeep] {
+            deep += 1;
+        } else {
+            assert_eq!(codes, [], "k = {k}");
+        }
+    }
+    assert!(deep > 0);
+}
+
+#[test]
+fn a_lookup_charges_the_with_elements_only_where_it_reaches_them() {
+    let elements: Vec<String> = (0..3000)
+        .map(|i| format!("e{i} AS (SELECT VALUE v FROM [1] AS v)"))
+        .collect();
+    let with = elements.join(", ");
+    // A name bound twice in the query block is not looked up among the elements: here `x.a` is
+    // a field of `y`, found by field lookup, and the elements are charged for none of the 1,000.
+    let items = vec!["x.a"; 1000].join(", ");
+    let sql = format!(
+        "WITH {with} SELECT VALUE [{items}] FROM [{{'x': {{'a': 1}}}}] AS y, [1] AS x, [2] AS x"
+    );
+    assert_eq!(problems_in_mode(&sql, false), []);
+    assert_eq!(problems_in_mode(&sql, true), []);
+    // A name no scope binds is looked up among the elements before the tables, and each such
+    // lookup is charged for them in both modes alike: 1,000 of them pass the plan size limit.
+    let items = vec!["t"; 1000].join(", ");
+    let sql = format!("WITH {with} SELECT VALUE [{items}] FROM [1] AS w");
+    let inlined = problems_in_mode(&sql, true);
+    assert!(
+        inlined
+            .iter()
+            .any(|(c, _)| *c == ProblemCode::LimitExceeded),
+        "{inlined:?}"
+    );
+    assert_eq!(problems_in_mode(&sql, false), inlined);
 }
