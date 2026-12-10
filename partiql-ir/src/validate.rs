@@ -655,15 +655,29 @@ fn same_type(a: &PartiqlShape, b: &PartiqlShape) -> bool {
 /// `IndexSet` equality does (same size, and every element of one equal to one of the other),
 /// pairing elements by a structural hash computed once per shape, so that only pairs whose
 /// hashes agree are walked. Leaves (scalars, `DYNAMIC`, `Undefined`) are compared with `==`.
+///
+/// This is a second definition of shape equality and hashing beside the derived `PartialEq` and
+/// `Hash` of `partiql-types`, and must agree with them (`cast_check_agrees_with_shape_equality`
+/// tests that it does). `PartiqlShape::==` itself is still quadratic in nesting depth for any
+/// other caller.
+// TODO: once `partiql-types` compares and hashes shapes in linear time itself (for example by
+// caching a structural hash), replace `ShapeEq` with `==`.
 #[derive(Default)]
 struct ShapeEq {
     /// Structural hashes of the shapes hashed so far, by address (the shapes are borrowed for
     /// the whole comparison).
     hashes: HashMap<*const PartiqlShape, u64>,
+    /// Calls of `shape` and `shape_hash` so far: the work done, for the tests.
+    #[cfg(test)]
+    steps: usize,
 }
 
 impl ShapeEq {
     fn shape(&mut self, a: &PartiqlShape, b: &PartiqlShape) -> bool {
+        #[cfg(test)]
+        {
+            self.steps += 1;
+        }
         match (a, b) {
             (PartiqlShape::AnyOf(x), PartiqlShape::AnyOf(y)) => set_eq(
                 self,
@@ -726,6 +740,10 @@ impl ShapeEq {
     /// A hash of `shape` that agrees with [`ShapeEq::shape`]: equal shapes hash equally
     /// (sets hash independently of their order). Each shape is hashed once.
     fn shape_hash(&mut self, shape: &PartiqlShape) -> u64 {
+        #[cfg(test)]
+        {
+            self.steps += 1;
+        }
         let key: *const PartiqlShape = shape;
         if let Some(h) = self.hashes.get(&key) {
             return *h;
@@ -796,11 +814,12 @@ impl ShapeEq {
 
 /// An order-independent combination of element hashes (as `partiql-types` hashes a set).
 fn unordered(hashes: &[u64]) -> (usize, u64, u64) {
-    hashes
-        .iter()
-        .fold((hashes.len(), 0u64, 0u64), |(n, sum, xor), h| {
-            (n, sum.wrapping_add(*h), xor ^ h)
-        })
+    let (mut sum, mut xor) = (0u64, 0u64);
+    for h in hashes {
+        sum = sum.wrapping_add(*h);
+        xor ^= h;
+    }
+    (hashes.len(), sum, xor)
 }
 
 /// `IndexSet` equality of two sets (as slices of distinct elements) under `eq`: the same size,
@@ -951,5 +970,116 @@ fn check_shape(shape: &PartiqlShape, path: &mut String, out: &mut Vec<Violation>
         }
         check_shape(t, path, out);
         path.truncate(len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ShapeEq;
+    use partiql_types::{
+        PartiqlNoIdShapeBuilder, PartiqlShape, Static, StructConstraint, StructField, StructType,
+    };
+
+    fn b() -> PartiqlNoIdShapeBuilder {
+        PartiqlNoIdShapeBuilder::default()
+    }
+
+    fn int() -> PartiqlShape {
+        b().new_static(Static::Int32)
+    }
+
+    fn row(name: &str, ty: PartiqlShape) -> PartiqlShape {
+        b().new_row([StructField::new(name, ty)])
+    }
+
+    fn deep_row(depth: usize) -> PartiqlShape {
+        (0..depth).fold(int(), |t, _| row("a", t))
+    }
+
+    /// The work (`ShapeEq` steps) to find `x` equal to `y`.
+    fn steps(x: &PartiqlShape, y: &PartiqlShape) -> usize {
+        let mut eq = ShapeEq::default();
+        assert!(eq.shape(x, y));
+        eq.steps
+    }
+
+    /// Doubling the input at most doubles the work, plus a little: quadratic work would
+    /// quadruple it, and walking a subtree twice per level would triple it.
+    fn assert_linear(small: usize, large: usize) {
+        assert!(
+            large <= 2 * small + small / 4,
+            "work grew from {small} to {large} when the input doubled"
+        );
+    }
+
+    /// A deep row, the row in a struct that is not a row, and the row in a union.
+    #[test]
+    fn deep_shapes_compare_in_linear_work() {
+        let shapes = |d: usize| {
+            let deep = deep_row(d);
+            let in_struct = b().new_struct(StructType::new(
+                [
+                    StructConstraint::Open(false),
+                    StructConstraint::Fields([StructField::new("w", deep.clone())].into()),
+                ]
+                .into(),
+            ));
+            let in_union = b().any_of([int(), deep.clone()]);
+            [deep, in_struct, in_union]
+        };
+        for (x, y) in shapes(200).iter().zip(shapes(400).iter()) {
+            assert_linear(steps(x, &x.clone()), steps(y, &y.clone()));
+        }
+    }
+
+    /// A union and the field set of a struct that is not a row, against the same set reversed.
+    #[test]
+    fn wide_reordered_sets_compare_in_linear_work() {
+        let shapes = |n: usize, reversed: bool| {
+            let mut names: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
+            if reversed {
+                names.reverse();
+            }
+            let union = b().any_of(names.iter().map(|n| row(n, int())));
+            let fields = b().new_struct(StructType::new(
+                [
+                    StructConstraint::Open(false),
+                    StructConstraint::Fields(
+                        names.iter().map(|n| StructField::new(n, int())).collect(),
+                    ),
+                ]
+                .into(),
+            ));
+            [union, fields]
+        };
+        let small = shapes(1_000, false).into_iter().zip(shapes(1_000, true));
+        let large = shapes(2_000, false).into_iter().zip(shapes(2_000, true));
+        for ((a, b), (c, d)) in small.zip(large) {
+            assert_linear(steps(&a, &b), steps(&c, &d));
+        }
+    }
+
+    /// Unions nested in unions, with the two outer members swapped at every level on one side:
+    /// `X(0) = INT`, `X(d) = <<X(d-1) | INT>> | <<X(d-1) | STRING>>`, whose size doubles with
+    /// each level.
+    #[test]
+    fn nested_reordered_unions_compare_in_linear_work() {
+        fn x(d: usize, swapped: bool) -> PartiqlShape {
+            if d == 0 {
+                return int();
+            }
+            let inner = x(d - 1, swapped);
+            let a = b().new_bag_of(b().any_of([inner.clone(), int()]));
+            let c = b().new_bag_of(b().any_of([inner, b().new_static(Static::String)]));
+            if swapped {
+                b().any_of([c, a])
+            } else {
+                b().any_of([a, c])
+            }
+        }
+        assert_linear(
+            steps(&x(9, false), &x(9, true)),
+            steps(&x(10, false), &x(10, true)),
+        );
     }
 }

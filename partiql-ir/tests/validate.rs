@@ -1217,7 +1217,9 @@ fn deep_row(depth: usize) -> PartiqlShape {
 
 /// Validating is linear in the plan's size, also when its rows nest deeply: checking that each
 /// nested struct is a row used to compare the whole subtree below it, at every level (about 0.6 s
-/// for one 120-deep row in a debug build, so a minute for this plan).
+/// for one 120-deep row in a debug build, so a minute for this plan). The bound fails the old
+/// code by a wide margin; this validate takes some 20 ms. The shape comparison's linearity is
+/// pinned deterministically, by counting its steps, in `validate.rs`'s unit tests.
 #[test]
 fn deep_rows_validate_in_linear_time() {
     let deep = deep_row(120);
@@ -1232,9 +1234,10 @@ fn deep_rows_validate_in_linear_time() {
     );
 }
 
-/// Only a struct with exactly the constraints of `StructType::new_row` is a row: a closed,
-/// ordered field list without `DuplicateAttrs(true)`, or with another constraint added, is not,
-/// also when nested in a row.
+/// Only a struct with exactly the constraints of `StructType::new_row` is a row: a field list
+/// that is open, unordered, without `DuplicateAttrs(true)` or with another constraint added is
+/// not, nor are the row's flags with a field set instead of a field list, also when nested in a
+/// row.
 #[test]
 fn only_the_canonical_row_is_accepted() {
     use StructConstraint::*;
@@ -1255,6 +1258,24 @@ fn only_the_canonical_row_is_accepted() {
         FieldList(fields()),
         Fields([StructField::new("b", int())].into_iter().collect()),
     ]);
+    let open = with(vec![
+        Open(true),
+        Ordered(true),
+        DuplicateAttrs(true),
+        FieldList(fields()),
+    ]);
+    let unordered = with(vec![
+        Open(false),
+        Ordered(false),
+        DuplicateAttrs(true),
+        FieldList(fields()),
+    ]);
+    let field_set = with(vec![
+        Open(false),
+        Ordered(true),
+        DuplicateAttrs(true),
+        Fields(fields().into_iter().collect()),
+    ]);
     let nested = row(&[("x", no_dup.clone())]);
     let plan = Plan::query(Rex::array(
         array_of_dynamic(),
@@ -1262,6 +1283,9 @@ fn only_the_canonical_row_is_accepted() {
             Rex::var(no_dup, 0, 0),
             Rex::var(dup_false, 0, 0),
             Rex::var(extra, 0, 0),
+            Rex::var(open, 0, 0),
+            Rex::var(unordered, 0, 0),
+            Rex::var(field_set, 0, 0),
             Rex::var(nested, 0, 0),
             Rex::var(deep_row(3), 0, 0),
         ],
@@ -1272,8 +1296,11 @@ fn only_the_canonical_row_is_accepted() {
             ("action.rex.values[0].type", ViolationKind::NoCanonicalForm),
             ("action.rex.values[1].type", ViolationKind::NoCanonicalForm),
             ("action.rex.values[2].type", ViolationKind::NoCanonicalForm),
+            ("action.rex.values[3].type", ViolationKind::NoCanonicalForm),
+            ("action.rex.values[4].type", ViolationKind::NoCanonicalForm),
+            ("action.rex.values[5].type", ViolationKind::NoCanonicalForm),
             (
-                "action.rex.values[3].type.fields[0:x]",
+                "action.rex.values[6].type.fields[0:x]",
                 ViolationKind::NoCanonicalForm
             ),
         ]
@@ -1281,11 +1308,35 @@ fn only_the_canonical_row_is_accepted() {
     );
 }
 
+/// The validator and the printer recognise a row by the constraints `StructType::new_row` gives
+/// it (`is_canonical_struct` in `print.rs`). If `new_row` changes them, this fails: update
+/// `is_canonical_struct` with it.
+#[test]
+fn new_row_has_the_constraints_the_row_check_expects() {
+    use StructConstraint::*;
+    let fields = vec![
+        StructField::new("a", int()),
+        StructField::new("b", string()),
+    ];
+    let expected = StructType::new(
+        [
+            Open(false),
+            Ordered(true),
+            DuplicateAttrs(true),
+            FieldList(fields.clone()),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    assert_eq!(StructType::new_row(fields), expected);
+    assert!(StructType::new_any().constraints().is_empty());
+}
+
 /// The cast check compares a cast's type with its target in time linear in their size, also
 /// when a deep row sits in a union or in a struct that is not a row: `==` on shapes hashes the
 /// whole subtree below each nested struct, so comparing two deep rows with it took time
 /// quadratic in their depth (about 0.1 s per cast at 400 levels in a debug build, so tens of
-/// seconds for this plan).
+/// seconds for this plan; this validate takes some 2 s).
 #[test]
 fn deep_cast_types_compare_in_linear_time() {
     use StructConstraint::*;
@@ -1308,83 +1359,6 @@ fn deep_cast_types_compare_in_linear_time() {
     let violations = partiql_ir::validate_with_max_depth(&plan, 1_000).unwrap_err();
     let elapsed = start.elapsed();
     // The union and the non-row struct are reported, but no cast type differs from its target.
-    assert!(violations
-        .iter()
-        .all(|v| *v.kind() != ViolationKind::CastTypeNotTarget));
-    assert!(
-        elapsed < std::time::Duration::from_secs(10),
-        "validate took {elapsed:?}"
-    );
-}
-
-/// The cast check compares wide sets in time linear in their size also when their elements are
-/// in a different order on the two sides: a union, and the field set of a struct that is not a
-/// row, each with 12,000 elements, against the same set reversed. (A guard for the structural
-/// comparison: scanning the other set for each element would take some 40 s in a debug build.)
-#[test]
-fn wide_reordered_sets_compare_in_linear_time() {
-    use StructConstraint::*;
-    const N: usize = 12_000;
-    let names: Vec<String> = (0..N).map(|i| format!("f{i}")).collect();
-    let members: Vec<_> = names.iter().map(|n| row(&[(n.as_str(), int())])).collect();
-    let union = |m: &[PartiqlShape]| b().any_of(m.iter().cloned());
-    let fields: Vec<_> = names.iter().map(|n| StructField::new(n, int())).collect();
-    let field_set = |f: &[StructField]| {
-        b().new_struct(StructType::new(
-            [Open(false), Fields(f.iter().cloned().collect())]
-                .into_iter()
-                .collect(),
-        ))
-    };
-    let reversed_members: Vec<_> = members.iter().rev().cloned().collect();
-    let reversed_fields: Vec<_> = fields.iter().rev().cloned().collect();
-    let casts = vec![
-        Rex::cast(union(&members), str_lit("x"), union(&reversed_members)),
-        Rex::cast(
-            field_set(&fields),
-            str_lit("x"),
-            field_set(&reversed_fields),
-        ),
-    ];
-    let plan = Plan::query(Rex::array(array_of_dynamic(), casts));
-    let start = std::time::Instant::now();
-    let violations = validate(&plan).unwrap_err();
-    let elapsed = start.elapsed();
-    // The union and the non-row struct are reported, but the sets are equal.
-    assert!(violations
-        .iter()
-        .all(|v| *v.kind() != ViolationKind::CastTypeNotTarget));
-    assert!(
-        elapsed < std::time::Duration::from_secs(10),
-        "validate took {elapsed:?}"
-    );
-}
-
-/// Comparing unions nested in unions, reordered at every level, walks each pair of members at
-/// most once: `X(0) = INT`, `X(d) = <<X(d-1) | INT>> | <<X(d-1) | STRING>>`, against the same
-/// shape with the two outer members swapped at every level. (A guard for the structural
-/// comparison: walking a member against the one at its own position before looking it up by
-/// hash would walk the subtree twice per level, so time would grow exponentially with `d`,
-/// some 20 s at `d = 15` in a debug build.)
-#[test]
-fn nested_reordered_unions_compare_in_linear_time() {
-    fn x(d: usize, swapped: bool) -> PartiqlShape {
-        if d == 0 {
-            return int();
-        }
-        let inner = x(d - 1, swapped);
-        let a = bag(b().any_of([inner.clone(), int()]));
-        let c = bag(b().any_of([inner, string()]));
-        if swapped {
-            b().any_of([c, a])
-        } else {
-            b().any_of([a, c])
-        }
-    }
-    let plan = Plan::query(Rex::cast(x(15, false), str_lit("x"), x(15, true)));
-    let start = std::time::Instant::now();
-    let violations = partiql_ir::validate_with_max_depth(&plan, 1_000).unwrap_err();
-    let elapsed = start.elapsed();
     assert!(violations
         .iter()
         .all(|v| *v.kind() != ViolationKind::CastTypeNotTarget));
