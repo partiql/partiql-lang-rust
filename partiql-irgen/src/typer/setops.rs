@@ -24,21 +24,33 @@
 //! the variables of a query block are typed as their `SELECT`'s, except in a scalar subquery (see
 //! [`super::exclude`]).
 //!
-//! An `OUTER` set operation, as in the reference typing results, neither checks its sides
-//! against each other nor casts them: `OUTER INTERSECT` and `OUTER EXCEPT` have the left side's
-//! columns, and each column of an `OUTER UNION` has the type of both sides' columns when that is
-//! one type, else `DYNAMIC` (a row's fields compare in order).
-//! It reports no problem of its own. A failed side has no columns: an `OUTER INTERSECT` or
-//! `OUTER EXCEPT` whose left side failed, or an `OUTER UNION` of two failed sides, then fails
-//! too; an `OUTER UNION` of one failed side reports [`ProblemCode::NotImplemented`]. As a side of
-//! another set operation, an `OUTER` one keeps its flag and is retyped with its sides like any
-//! other; one whose own sides' types differ reports [`ProblemCode::NotImplemented`].
+//! An `OUTER` set operation, as the reference typer types it, neither checks its sides against
+//! each other nor casts them, and reports no problem of its own. A failed side has no columns.
+//! `OUTER INTERSECT` and `OUTER EXCEPT` have the left side's columns. An `OUTER UNION` has as
+//! many columns as its wider side: the `i`-th (from 0) is named as both sides name it, else
+//! `_i`, and has the type of both sides' columns when that is one type, else `DYNAMIC` (a row's
+//! fields compare in order); a column on one side only is `DYNAMIC`, named `_i`. One with no
+//! columns (over a failed left side, or of two failed sides) fails too.
+//!
+//! As a side of another set operation, an `OUTER` one keeps its flag and is retyped with its
+//! sides, also when they differ, as the reference typer retypes them: under an `OUTER`
+//! operation a value is cast only where a `CAST` from its type to the column's is allowed, and
+//! is kept as it is otherwise; a row is rebuilt with the column's names and fields (from a
+//! struct constructor's fields, or from another row value's fields read by key, as above), or
+//! kept as it is when it has another number of fields. A value kept as it is keeps its type, and
+//! so does a row rebuilt around one. A failed side under it (an error node) is kept, and reports
+//! [`ProblemCode::NotImplemented`] each time it is retyped, as the reference typer reports it;
+//! typing goes on. This retyping departs from RFC 0007, whose `OUTER` operators compare their
+//! sides' values as they are: a cast can change which rows of an `OUTER INTERSECT` or `OUTER
+//! EXCEPT` are equal, or fail at run time.
 
 use std::collections::HashSet;
 
-use partiql_ir::{Rel as IrRel, RelOp as IrRelOp, RelType, Rex as IrRex, RexOp, StructEntry};
-use partiql_types::lattice::common_supertype;
-use partiql_types::{PartiqlShape, ShapeKind, Static};
+use partiql_ir::{
+    Rel as IrRel, RelField, RelOp as IrRelOp, RelType, Rex as IrRex, RexOp, StructEntry,
+};
+use partiql_types::lattice::{can_cast, common_supertype};
+use partiql_types::{PartiqlShape, ShapeKind, Static, StructField};
 use partiql_value::Value;
 
 use super::clip;
@@ -97,24 +109,10 @@ impl Typer<'_> {
                 return self.error_rel(rel);
             }
         };
-        // The reference typer casts the sides of a nested set operation to the columns even
-        // when its own type has them; that differs only for an `OUTER` one whose sides differ.
-        if !nested_sides_share_types(&lhs.rel) || !nested_sides_share_types(&rhs.rel) {
-            // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): cast those sides too.
-            self.report(
-                ProblemCode::NotImplemented,
-                format!(
-                    "not implemented yet: a side of {} that is an OUTER set operation whose sides \
-                     differ in type",
-                    kind.keyword()
-                ),
-            );
-            return self.error_rel(rel);
-        }
         self.declined = None;
-        let coerced = match self.coerce_side(lhs.rel, &columns) {
+        let coerced = match self.coerce_side(lhs.rel, &columns, false) {
             Some(left) => self
-                .coerce_side(rhs.rel, &columns)
+                .coerce_side(rhs.rel, &columns, false)
                 .map(|right| (left, right)),
             None => None,
         };
@@ -171,68 +169,41 @@ impl Typer<'_> {
         (lhs, left_failed): (TypedRel, bool),
         (rhs, right_failed): (TypedRel, bool),
     ) -> TypedRel {
-        // A failed side has no columns: what has none then too.
-        let no_columns = match kind {
-            SetKind::Union if left_failed && right_failed => {
-                Some("an OUTER UNION of two failed set operations: it has no columns")
-            }
-            SetKind::Intersect if left_failed => {
-                Some("an OUTER INTERSECT over a failed set operation: it has no columns")
-            }
-            SetKind::Except if left_failed => {
-                Some("an OUTER EXCEPT over a failed set operation: it has no columns")
-            }
-            _ => None,
+        // A failed side has no columns.
+        let left_fields = if left_failed {
+            &[][..]
+        } else {
+            lhs.rel.ty().fields()
         };
-        if let Some(what) = no_columns {
+        let right_fields = if right_failed {
+            &[][..]
+        } else {
+            rhs.rel.ty().fields()
+        };
+        let fields = match kind {
+            SetKind::Union => outer_union_fields(left_fields, right_fields),
+            SetKind::Intersect | SetKind::Except => left_fields.to_vec(),
+        };
+        if fields.is_empty() {
             // As for a failed set operation: its `SELECT VALUE` has no columns to construct its
             // values from.
-            self.set_op_failed = Some(what);
+            self.set_op_failed = Some(match kind {
+                SetKind::Union => "an OUTER UNION of two failed set operations: it has no columns",
+                SetKind::Intersect => {
+                    "an OUTER INTERSECT over a failed set operation: it has no columns"
+                }
+                SetKind::Except => "an OUTER EXCEPT over a failed set operation: it has no columns",
+            });
             return self.error_rel(rel);
         }
-        let columns = match kind {
-            SetKind::Union if left_failed || right_failed => {
-                // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): the reference
-                // types this union's column as DYNAMIC, named `_0`.
-                self.report(
-                    ProblemCode::NotImplemented,
-                    "not implemented yet: an OUTER UNION with a side that is a failed set \
-                     operation",
-                );
-                return self.error_rel(rel);
-            }
-            SetKind::Union => match outer_union_columns(lhs.rel.ty(), rhs.rel.ty()) {
-                Some(columns) => columns,
-                None => {
-                    // Not reached: the sides of SELECT lists are one column of the same name
-                    // (see `Converter::set_operand`).
-                    // TODO(https://github.com/partiql/partiql-lang-rust/issues/800): the
-                    // reference types a column missing on one side as DYNAMIC, and names a
-                    // column whose names differ `_i` (0-based).
-                    self.report(
-                        ProblemCode::NotImplemented,
-                        "not implemented yet: an OUTER UNION of sides of other degrees or column \
-                         names",
-                    );
-                    return self.error_rel(rel);
-                }
-            },
-            SetKind::Intersect | SetKind::Except => lhs
-                .rel
-                .ty()
-                .fields()
-                .iter()
-                .map(|f| f.ty().clone())
-                .collect(),
-        };
-        let ty = super::relation(&rel.bindings, columns, false);
+        let n = fields.len();
+        let ty = RelType::new(fields, false);
         let (left, right) = (lhs.rel, rhs.rel);
         let rel_out = match kind {
             SetKind::Union => IrRel::outer_union(ty, left, right, all),
             SetKind::Intersect => IrRel::outer_intersect(ty, left, right, all),
             SetKind::Except => IrRel::outer_except(ty, left, right, all),
         };
-        let n = rel.bindings.len();
         TypedRel {
             rel: rel_out,
             missing: vec![false; n],
@@ -243,10 +214,30 @@ impl Typer<'_> {
 
     /// A side of a set operation retyped to `columns`: its projection's fields cast and renamed
     /// (through a `DISTINCT` and nested set operations); `None` for a side this cannot rebuild.
-    /// The side's nested `OUTER` set operations have sides of the same types (checked by the
-    /// caller with [`nested_sides_share_types`]).
-    fn coerce_side(&mut self, rel: IrRel, columns: &[PartiqlShape]) -> Option<IrRel> {
-        if rel.ty().fields().iter().map(|f| f.ty()).eq(columns.iter()) {
+    /// `under_outer`: the side is under an `OUTER` set operation, whose sides need not have the
+    /// columns' types, so a value is retyped by [`Typer::coerce_outer_value`].
+    fn coerce_side(
+        &mut self,
+        rel: IrRel,
+        columns: &[PartiqlShape],
+        under_outer: bool,
+    ) -> Option<IrRel> {
+        // The reference typer retypes every side; one of the columns' types is so already,
+        // unless an `OUTER` operation in it has sides of other types.
+        if rel.ty().fields().iter().map(|f| f.ty()).eq(columns.iter())
+            && nested_sides_share_types(&rel)
+            && !holds_error_side(&rel)
+        {
+            return Some(rel);
+        }
+        // A side of an `OUTER` operation that is an error node (a failed set operation, or one
+        // that could not be typed at all): the reference typer reports that it cannot retype it,
+        // keeps it, and goes on. The problem code is the reference's; no retyping is planned.
+        if under_outer && is_error_side(&rel) {
+            self.report(
+                ProblemCode::NotImplemented,
+                "a failed side of an OUTER set operation cannot be retyped",
+            );
             return Some(rel);
         }
         let (ty, op) = rel.into_parts();
@@ -261,13 +252,15 @@ impl Typer<'_> {
         let fields: Vec<_> = fields
             .into_iter()
             .zip(columns)
-            .map(|(f, t)| partiql_ir::RelField::new(f.name(), t.clone()))
+            .map(|(f, t)| RelField::new(f.name(), t.clone()))
             .collect();
         // The retyped schema is a new one in the plan.
         if !self.charge(schema_units(columns.iter().map(shapes::size))) {
             return None;
         }
         let ty = RelType::new(fields, ordered);
+        // A side's own sides: under an `OUTER` one, too, when it is one.
+        let below = |outer: bool| under_outer || outer;
         Some(match op {
             IrRelOp::Project {
                 input, projections, ..
@@ -276,18 +269,51 @@ impl Typer<'_> {
                     return None;
                 }
                 let mut out = Vec::with_capacity(projections.len());
+                let mut types = Vec::with_capacity(projections.len());
                 for (i, (p, t)) in projections.into_iter().zip(columns).enumerate() {
-                    out.push(self.coerce_value(p, t, seen.get(i))?);
+                    if under_outer {
+                        let (rex, ty) = self.coerce_outer_value(p, t, seen.get(i))?;
+                        out.push(rex);
+                        types.push(ty);
+                    } else {
+                        out.push(self.coerce_value(p, t, seen.get(i))?);
+                    }
                 }
+                // Under an `OUTER` operation a value kept as it is keeps its type.
+                let ty = if under_outer {
+                    let (fields, ordered) = ty.into_parts();
+                    let fields = fields
+                        .into_iter()
+                        .zip(types)
+                        .map(|(f, t)| RelField::new(f.name(), t))
+                        .collect();
+                    RelType::new(fields, ordered)
+                } else {
+                    ty
+                };
                 IrRel::project(ty, *input, out)
             }
             IrRelOp::Distinct { input, .. } => {
-                IrRel::distinct(ty, self.coerce_side(*input, columns)?)
+                let input = self.coerce_side(*input, columns, under_outer)?;
+                // The rows of its input, also those kept as they are: its input's schema, as the
+                // reference typer types it.
+                let ty = if under_outer { input.ty().clone() } else { ty };
+                IrRel::distinct(ty, input)
             }
             // An `OUTER` set operation keeps its flag; its sides are retyped as the reference
-            // typer retypes them, to the enclosing operation's columns.
+            // typer retypes them, to the enclosing operation's columns. This departs from the
+            // OUTER operators of RFC 0007, which compare their sides' values as they are: a cast
+            // in a side of an `OUTER INTERSECT` or `OUTER EXCEPT` changes which of its rows are
+            // equal (`1` and a `'1'` cast to `INT`), and a cast that fails at run time (`'abc'`
+            // to `INT`) raises an error where the RFC's operation would not.
             op @ (IrRelOp::Union { .. } | IrRelOp::Intersect { .. } | IrRelOp::Except { .. }) => {
-                map_set_op_sides(ty, op, |side| self.coerce_side(side, columns))?
+                let outer = matches!(
+                    op,
+                    IrRelOp::Union { outer: true, .. }
+                        | IrRelOp::Intersect { outer: true, .. }
+                        | IrRelOp::Except { outer: true, .. }
+                );
+                map_set_op_sides(ty, op, |side| self.coerce_side(side, columns, below(outer)))?
             }
             _ => return None,
         })
@@ -342,7 +368,9 @@ impl Typer<'_> {
             None
         };
         let RexOp::Struct { fields, .. } = op else {
-            return self.coerce_row_by_path(IrRex::from_parts(ty, op), target, &targets);
+            return self
+                .coerce_row_by_path(IrRex::from_parts(ty, op), target, &targets, false)
+                .map(|(rex, _)| rex);
         };
         if fields.len() != targets.len() {
             return None;
@@ -380,6 +408,115 @@ impl Typer<'_> {
         Some(IrRex::struct_(target.clone(), entries))
     }
 
+    /// A projected value of a side under an `OUTER` set operation retyped to `target`, as the
+    /// reference typer retypes it, and its type then. A value of another type is kept as it is
+    /// when no `CAST` from its kind to the target's is allowed ([`can_cast`]); a row to a row is
+    /// rebuilt field by field as by [`Typer::coerce_value`] (a struct constructor from its
+    /// fields, another row value by [`Typer::coerce_row_by_path`]), each field retyped the same
+    /// way, or kept as it is when it has another number of fields; any other value is cast, one
+    /// that holds a row in a collection or map only when the rows' names agree. A rebuilt row
+    /// with a field kept as it is is typed by its fields ([`Typer::rebuilt_row_type`]); the
+    /// reference types it as the target. `None` as for [`Typer::coerce_value`], and for a type
+    /// of no kind.
+    fn coerce_outer_value(
+        &mut self,
+        rex: IrRex,
+        target: &PartiqlShape,
+        seen: Option<&PartiqlShape>,
+    ) -> Option<(IrRex, PartiqlShape)> {
+        if rex.ty() == target
+            || seen.is_some_and(|s| s == target && self.is_replaced_reference(&rex, s))
+        {
+            return Some((rex, target.clone()));
+        }
+        // A replaced WITH reference is an error node of the type its copy has (`seen`): it is
+        // kept or cast as its copy is.
+        let source = match seen {
+            Some(s) if self.is_replaced_reference(&rex, s) => s.clone(),
+            _ => rex.ty().clone(),
+        };
+        let (from, to) = (source.kind()?, target.kind()?);
+        if !can_cast(from, to) {
+            return Some((rex, source));
+        }
+        if from != ShapeKind::Row || to != ShapeKind::Row {
+            // An absent value holds no row: cast to any target (see `coerce_value`).
+            // Nor do `DYNAMIC` and `VARIANT` values (no names of their own to rename).
+            let unnamed = matches!(
+                from,
+                ShapeKind::Unknown | ShapeKind::Dynamic | ShapeKind::Variant
+            );
+            // A value that holds a row in a collection or map is cast whole when the rows'
+            // names agree, as by `coerce_value`.
+            if !unnamed && to != ShapeKind::Row && has_row(target) && !same_names(&source, target) {
+                self.decline("renaming the fields of a row in a collection or map".into());
+                return None;
+            }
+            if !self.charge(shapes::cast_units(shapes::size(target))) {
+                return None;
+            }
+            return Some((
+                IrRex::cast(target.clone(), rex, target.clone()),
+                target.clone(),
+            ));
+        }
+        let (Some(sources), Some(targets)) =
+            (shapes::row_fields(&source), shapes::row_fields(target))
+        else {
+            return None;
+        };
+        if sources.len() != targets.len() {
+            return Some((rex, source));
+        }
+        let (ty, op) = rex.into_parts();
+        let seen_fields = if self.bound_references {
+            shapes::row_fields(&ty)
+        } else {
+            None
+        };
+        let RexOp::Struct { fields, .. } = op else {
+            return self.coerce_row_by_path(IrRex::from_parts(ty, op), target, &targets, true);
+        };
+        if fields.len() != targets.len() {
+            return None;
+        }
+        // The rebuilt row is a new type in the plan.
+        if !self.charge(shapes::size(target)) {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(fields.len());
+        let mut types = Vec::with_capacity(fields.len());
+        for (i, (entry, (name, ty))) in fields.into_iter().zip(targets.iter().copied()).enumerate()
+        {
+            let (key, value) = entry.into_parts();
+            let key = match key.op() {
+                RexOp::Lit {
+                    value: Value::String(s),
+                    ..
+                } if s.as_str() == name => key,
+                RexOp::Lit {
+                    value: Value::String(_),
+                    ..
+                } => {
+                    if !self.charge(shapes::key_units(name)) {
+                        return None;
+                    }
+                    IrRex::lit(PartiqlShape::of(Static::String), Value::from(name))
+                }
+                _ => return None,
+            };
+            let seen = seen_fields.as_ref().and_then(|f| f.get(i)).map(|(_, t)| *t);
+            let Some((value, ty)) = self.coerce_outer_value(value, ty, seen) else {
+                self.decline_in(name);
+                return None;
+            };
+            entries.push(StructEntry::new(key, value));
+            types.push(ty);
+        }
+        let ty = self.rebuilt_row_type(target, &targets, types)?;
+        Some((IrRex::struct_(ty.clone(), entries), ty))
+    }
+
     /// Records the first reason a side could not be retyped, for the set operation's message.
     fn decline(&mut self, cause: String) {
         self.declined.get_or_insert((cause, Vec::new()));
@@ -410,7 +547,8 @@ impl Typer<'_> {
         rex: IrRex,
         target: &PartiqlShape,
         targets: &[(&str, &PartiqlShape)],
-    ) -> Option<IrRex> {
+        under_outer: bool,
+    ) -> Option<(IrRex, PartiqlShape)> {
         let source = shapes::row_fields(rex.ty())?;
         if source.len() != targets.len() {
             return None;
@@ -473,16 +611,51 @@ impl Typer<'_> {
         }
         let field_types: Vec<PartiqlShape> = source.iter().map(|(_, t)| (*t).clone()).collect();
         let mut entries = Vec::with_capacity(n);
+        let mut types = Vec::with_capacity(n);
         for ((name, ty), field_ty) in targets.iter().zip(field_types) {
             let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from(*name));
             let value = IrRex::path_key(field_ty, rex.clone(), key.clone());
-            let Some(value) = self.coerce_value(value, ty, None) else {
+            let retyped = if under_outer {
+                self.coerce_outer_value(value, ty, None)
+            } else {
+                self.coerce_value(value, ty, None)
+                    .map(|v| (v, (*ty).clone()))
+            };
+            let Some((value, ty)) = retyped else {
                 self.decline_in(name);
                 return None;
             };
             entries.push(StructEntry::new(key, value));
+            types.push(ty);
         }
-        Some(IrRex::struct_(target.clone(), entries))
+        let ty = self.rebuilt_row_type(target, targets, types)?;
+        Some((IrRex::struct_(ty.clone(), entries), ty))
+    }
+
+    /// The type of a row rebuilt to `target` (of the fields `targets`) whose fields' values have
+    /// the types `types`: `target`, unless a value under an `OUTER` operation was kept as it is,
+    /// which keeps its type, so the row is typed by the target's names and its values' types (as
+    /// the reference typer types a kept projection by its value). `None` past the plan size
+    /// limit: such a row is a larger type than the target's, already charged.
+    fn rebuilt_row_type(
+        &mut self,
+        target: &PartiqlShape,
+        targets: &[(&str, &PartiqlShape)],
+        types: Vec<PartiqlShape>,
+    ) -> Option<PartiqlShape> {
+        if targets.iter().zip(&types).all(|((_, t), u)| *t == u) {
+            return Some(target.clone());
+        }
+        let row = shapes::builder().new_row(
+            targets
+                .iter()
+                .zip(types)
+                .map(|((name, _), ty)| StructField::new(name, ty)),
+        );
+        if !self.charge(shapes::size(&row).saturating_sub(shapes::size(target))) {
+            return None;
+        }
+        Some(row)
     }
 }
 
@@ -511,32 +684,69 @@ fn same_names(value: &PartiqlShape, target: &PartiqlShape) -> bool {
     }
 }
 
-/// The columns of `left OUTER UNION right`: the type of both sides' columns when that is one
-/// type, else `DYNAMIC`; `None` when the sides differ in degree or in their columns' names,
-/// which sides of SELECT lists do not (each is one column, of the same name).
-fn outer_union_columns(left: &RelType, right: &RelType) -> Option<Vec<PartiqlShape>> {
-    if left.degree() != right.degree() {
-        return None;
-    }
-    left.fields()
-        .iter()
-        .zip(right.fields())
-        .map(|(l, r)| {
-            (l.name() == r.name()).then(|| {
-                if l.ty() == r.ty() {
+/// The columns of `left OUTER UNION right`, of the sides' columns `left` and `right` (none for
+/// a failed side), as the reference typer types them: as many as the wider side has; the
+/// `i`-th (from 0) is named as both sides name it, else `_i`, and has the type of both sides'
+/// columns when that is one type, else `DYNAMIC`; one on one side only is `DYNAMIC`, named `_i`.
+/// Names can repeat, as in the reference: `_i` counts from 0 and a SELECT list's columns from
+/// `_1`, so a side's `_1` and a padded or renamed `_1` can both be there.
+fn outer_union_fields(left: &[RelField], right: &[RelField]) -> Vec<RelField> {
+    (0..left.len().max(right.len()))
+        .map(|i| match (left.get(i), right.get(i)) {
+            (Some(l), Some(r)) => {
+                let name = if l.name() == r.name() {
+                    l.name().to_string()
+                } else {
+                    format!("_{i}")
+                };
+                let ty = if l.ty() == r.ty() {
                     l.ty().clone()
                 } else {
                     PartiqlShape::Dynamic
-                }
-            })
+                };
+                RelField::new(name, ty)
+            }
+            // The missing column is `_i`, DYNAMIC: so are both names' and types' union.
+            _ => RelField::new(format!("_{i}"), PartiqlShape::Dynamic),
         })
         .collect()
 }
 
+/// Whether `rel` is an error node, as a failed side is.
+fn is_error_side(rel: &IrRel) -> bool {
+    matches!(rel.op(), IrRelOp::Scan { rex, .. } if matches!(rex.op(), RexOp::Error { .. }))
+}
+
+/// Whether `rel` (through a `DISTINCT` and nested set operations) has a side that is an error
+/// node: one of an `OUTER` set operation that failed, or could not be typed at all (any other
+/// set operation over such a side failed itself). Retyping it reports a problem, so a side that
+/// holds one is retyped also when its types are the columns', as the reference typer retypes it.
+///
+/// Cost: the walk does not stop at a set operation that is not `OUTER`, since one may hold an
+/// `OUTER` side's error side (`((x OUTER EXCEPT fail) UNION x) UNION x`). [`Typer::coerce_side`]
+/// calls it on both sides at each level it recurses through, so a side of `k` nested set
+/// operations costs on the order of `k * k` steps. The plan-size budget bounds `k`, and the
+/// check runs last, only when the side's types are the columns' already.
+fn holds_error_side(rel: &IrRel) -> bool {
+    match rel.op() {
+        IrRelOp::Union { left, right, .. }
+        | IrRelOp::Intersect { left, right, .. }
+        | IrRelOp::Except { left, right, .. } => {
+            is_error_side(left)
+                || is_error_side(right)
+                || holds_error_side(left)
+                || holds_error_side(right)
+        }
+        IrRelOp::Distinct { input, .. } => holds_error_side(input),
+        _ => false,
+    }
+}
+
 /// Whether the sides of every `OUTER` set operation in `rel` (through a `DISTINCT` and nested set
 /// operations) have the same column types. Only an `OUTER` one's sides can differ: those of any
-/// other were cast to its columns when it was typed, and its sides checked, so the walk stops
-/// there and costs one step per `OUTER` operation in a row.
+/// other were retyped to its columns when it was typed (a value kept under an `OUTER` one is
+/// kept again by a retyping to the same columns), so the walk stops there and costs one step
+/// per `OUTER` operation in a row.
 fn nested_sides_share_types(rel: &IrRel) -> bool {
     match rel.op() {
         IrRelOp::Union {
@@ -776,7 +986,7 @@ fn has_dynamic(shape: &PartiqlShape) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{outer_union_columns, same_names, schema_units, shapes, Typer};
+    use super::{outer_union_fields, same_names, schema_units, shapes, Typer};
     use crate::problems::{Problem, ProblemCode};
     use partiql_ir::{Rex as IrRex, RexOp, StructEntry};
     use partiql_types::{PartiqlShape, Static, StructField};
@@ -914,7 +1124,7 @@ mod tests {
                 let rel = build(schema(&int), side(), side(), all);
                 // Retyped to BIGINT: rebuilt through the set operation's arm, not returned as is.
                 let out = typer
-                    .coerce_side(rel, std::slice::from_ref(&bigint))
+                    .coerce_side(rel, std::slice::from_ref(&bigint), false)
                     .expect("rebuilt");
                 assert_eq!(out.ty().fields()[0].ty(), &bigint);
                 let flags = match out.op() {
@@ -929,27 +1139,73 @@ mod tests {
         }
     }
 
+    /// Under an `OUTER` operation a replaced WITH reference (an error node) is kept or cast as
+    /// its copy's type (`seen`) is, not as its own DYNAMIC.
     #[test]
-    fn outer_union_columns_need_the_same_degree_and_names() {
-        use partiql_ir::{RelField, RelType};
-        let rel = |fields: &[(&str, PartiqlShape)]| {
-            RelType::new(
-                fields
-                    .iter()
-                    .map(|(n, t)| RelField::new(n.to_string(), t.clone()))
-                    .collect(),
-                false,
-            )
+    fn a_replaced_reference_is_retyped_as_its_copy() {
+        let session = crate::typer::tests::session();
+        let mut problems: Vec<Problem> = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0).bounding_references();
+        let array = shapes::builder().new_array_of(PartiqlShape::of(Static::Int32));
+        let int = PartiqlShape::of(Static::Int32);
+        // An ARRAY casts to no INT: kept, of the copy's type.
+        let (rex, ty) = typer
+            .coerce_outer_value(IrRex::error(), &int, Some(&array))
+            .expect("kept");
+        assert!(matches!(rex.op(), RexOp::Error { .. }), "{rex:?}");
+        assert_eq!(ty, array);
+        // A row of another number of fields: kept too.
+        let two = shapes::builder().new_row([
+            StructField::new("x", int.clone()),
+            StructField::new("y", int.clone()),
+        ]);
+        let (rex, ty) = typer
+            .coerce_outer_value(IrRex::error(), &row("x"), Some(&two))
+            .expect("kept");
+        assert!(matches!(rex.op(), RexOp::Error { .. }), "{rex:?}");
+        assert_eq!(ty, two);
+        // A BIGINT casts to an INT (so would the node's own DYNAMIC: the cases above tell them
+        // apart).
+        let (rex, ty) = typer
+            .coerce_outer_value(IrRex::error(), &int, Some(&PartiqlShape::of(Static::Int64)))
+            .expect("cast");
+        assert!(matches!(rex.op(), RexOp::Cast { .. }), "{rex:?}");
+        assert_eq!(ty, int);
+        assert!(problems.is_empty());
+    }
+
+    #[test]
+    fn outer_union_columns_are_as_wide_as_the_wider_side() {
+        use partiql_ir::RelField;
+        let fields = |fields: &[(&str, PartiqlShape)]| -> Vec<RelField> {
+            fields
+                .iter()
+                .map(|(n, t)| RelField::new(n.to_string(), t.clone()))
+                .collect()
         };
-        let one = rel(&[("_1", row("x"))]);
-        assert_eq!(outer_union_columns(&one, &one), Some(vec![row("x")]));
+        let dynamic = PartiqlShape::Dynamic;
+        let one = fields(&[("_1", row("x"))]);
+        assert_eq!(outer_union_fields(&one, &one), one);
+        // Another type: DYNAMIC; another name: `_i`, from 0.
         assert_eq!(
-            outer_union_columns(&one, &rel(&[("_1", row("y"))])),
-            Some(vec![PartiqlShape::Dynamic])
+            outer_union_fields(&one, &fields(&[("_1", row("y"))])),
+            fields(&[("_1", dynamic.clone())])
         );
-        // Another degree, or another name.
-        let two = rel(&[("_1", row("x")), ("_2", row("x"))]);
-        assert_eq!(outer_union_columns(&one, &two), None);
-        assert_eq!(outer_union_columns(&one, &rel(&[("_2", row("x"))])), None);
+        assert_eq!(
+            outer_union_fields(&one, &fields(&[("_2", row("x"))])),
+            fields(&[("_0", row("x"))])
+        );
+        // A column on one side only, either side: DYNAMIC, named `_i`.
+        let two = fields(&[("_1", row("x")), ("b", row("x"))]);
+        let want = fields(&[("_1", row("x")), ("_1", dynamic.clone())]);
+        assert_eq!(outer_union_fields(&one, &two), want);
+        assert_eq!(outer_union_fields(&two, &one), want);
+        // A failed side has no columns.
+        assert_eq!(
+            outer_union_fields(&one, &[]),
+            fields(&[("_0", dynamic.clone())])
+        );
+        assert_eq!(outer_union_fields(&[], &one), fields(&[("_0", dynamic)]));
+        assert!(outer_union_fields(&[], &[]).is_empty());
     }
 }
