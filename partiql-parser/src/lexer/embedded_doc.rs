@@ -1,5 +1,5 @@
 use crate::error::LexError;
-use crate::lexer::SpannedResult;
+use crate::lexer::{bump_text_run, SpannedResult};
 use logos::{Logos, Span};
 use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
 use partiql_common::syntax::location::ByteOffset;
@@ -17,13 +17,21 @@ type EmbeddedDocStringResult<'input> = SpannedResult<&'input str, ByteOffset, Le
 ///
 /// Embedded values are prefixed and suffixed with a matching odd number of backticks (e.g.,
 /// `foo`, ```foo```, `````foo`````, etc.) in order to allow embedded backticks.
+///
+/// No token is a logos `skip` (a skipped token makes logos call its lexing function again from
+/// inside the current call), and no token is a regex loop over bytes: [`EmbeddedDocLexer`]
+/// passes over [`Text`](EmbeddedDocToken::Text) itself, and callbacks scan runs of text and of
+/// backticks.
 #[derive(Logos, Debug, Clone, PartialEq)]
-// TODO: this skip regex makes logos call one function per byte, so in a debug build stack use
-// grows with the length of the embedded document (some 10,000 characters overflow a 2 MiB thread).
-// Expected: stack use does not grow with token length, as for quoted tokens (`quoted_rest` in
-// `partiql.rs`). Follow-up to the long-literal fix.
-#[logos(skip r#"[^/*'"`\r\n\u0085\u2028\u2029]+"#)] // skip things that aren't newlines or backticks
 enum EmbeddedDocToken {
+    // Things that aren't newlines or backticks: a run of characters other than those and
+    // `/*'"` (`[^/*'"`\r\n\u0085\u2028\u2029]+`, scanned by `bump_text_run`). `/`, `*`, `'`
+    // and `"` mean nothing inside a doc and are not tokens here: each one is an error token that
+    // `next_internal` passes over. They end a run only so that the tokens, and so the spans,
+    // stay the same as with the skip regex this replaces.
+    #[regex(r#"[^/*'"`\r\n\u0085\u2028\u2029]"#, |lex| bump_text_run(lex, b"/*'\"`"))]
+    Text,
+
     // Skip newlines, but record their position.
     // For line break recommendations,
     //   see https://www.unicode.org/standard/reports/tr13/tr13-5.html
@@ -31,8 +39,23 @@ enum EmbeddedDocToken {
     Newline,
 
     // An embed open/close tag is a (greedily-captured) odd-number of backticks
-    #[regex(r"`(``)*")]
+    // (`` `(``)* ``, scanned by `odd_backticks_rest`)
+    #[token("`", odd_backticks_rest)]
     Embed,
+}
+
+/// Bumps `lex`, which has matched one backtick, over the rest of the longest odd-length run of
+/// backticks there, as the regex `` `(``)* `` would match it: for a run of even length, the last
+/// backtick is left for the next token. A loop, not a regex, for the reason given at
+/// [`bump_text_run`].
+fn odd_backticks_rest<'s>(lex: &mut logos::Lexer<'s, EmbeddedDocToken>) {
+    let more = backticks_rest(lex.remainder());
+    lex.bump(more - more % 2);
+}
+
+/// The number of backticks at the start of `rest`.
+pub(crate) fn backticks_rest(rest: &str) -> usize {
+    rest.bytes().take_while(|&b| b == b'`').count()
 }
 
 /// A Lexer for Doc literals embedded in backticks (\`) that returns the parsed [`EmbeddedDocStringResult`]
@@ -57,7 +80,15 @@ impl<'input, 'tracker> EmbeddedDocLexer<'input, 'tracker> {
 
     /// Parses a single embedded Doc value, quoted between backticks (`), and returns it
     fn next_internal(&mut self) -> Option<EmbeddedDocStringResult<'input>> {
-        let next_token = self.lexer.next();
+        // Text before the opening backticks is skipped. `PartiqlLexer` always passes input that
+        // starts at the opening backtick, so this loop runs only when `EmbeddedDocLexer` is
+        // called directly on other input.
+        let next_token = loop {
+            match self.lexer.next() {
+                Some(Ok(EmbeddedDocToken::Text)) => {}
+                next => break next,
+            }
+        };
         match next_token {
             Some(Ok(EmbeddedDocToken::Embed)) => {
                 let Span {
@@ -95,6 +126,9 @@ impl<'input, 'tracker> EmbeddedDocLexer<'input, 'tracker> {
                             // just consume all other tokens
                         }
                         None => {
+                            // TODO: lexing resumes right after the opening backticks, so a run of
+                            // unterminated docs lexes in quadratic time; it should take time
+                            // linear in the input's length.
                             let Span { end, .. } = self.lexer.span();
                             return Some(Err((
                                 b_start.into(),

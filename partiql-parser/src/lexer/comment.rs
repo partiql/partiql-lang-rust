@@ -15,15 +15,22 @@ use partiql_common::syntax::location::ByteOffset;
 type CommentStringResult<'input> = SpannedResult<&'input str, ByteOffset, LexError<'input>>;
 
 /// Tokens used to parse block comment
+///
+/// No token is a logos `skip`: a skipped token makes logos call its lexing function again from
+/// inside the current call, so a run of skipped tokens (the `*`s of a long comment of `*`s, say)
+/// grows the stack once per token in a debug build. [`CommentLexer`] passes over [`Text`] and
+/// [`Any`] itself instead.
+///
+/// [`Text`]: CommentToken::Text
+/// [`Any`]: CommentToken::Any
 #[derive(Logos, Debug, Clone, PartialEq, Eq)]
-// TODO: this skip regex makes logos call one function per byte, so in a debug build stack use
-// grows with the length of the comment (some 10,000 characters overflow a 2 MiB thread).
-// Expected: stack use does not grow with token length, as for quoted tokens (`quoted_rest` in
-// `partiql.rs`). Follow-up to the long-literal fix.
-#[logos(skip r"[^/*\r\n\u0085\u2028\u2029]+")]
 enum CommentToken {
-    // Skip stuff that won't interfere with comment detection
-    #[regex(r"[/*]", logos::skip)]
+    // Stuff that won't interfere with comment detection: a run of characters other than `/`,
+    // `*` and line breaks (`[^/*\r\n\u0085\u2028\u2029]+`, scanned by `bump_text_run`).
+    #[regex(r"[^/*\r\n\u0085\u2028\u2029]", |lex| bump_text_run(lex, b"/*"))]
+    Text,
+    // A `/` or `*` that does not start or end a comment
+    #[regex(r"[/*]")]
     Any,
     // Skip newlines, but record their position.
     // For line break recommendations,
@@ -92,7 +99,7 @@ impl<'input, 'tracker> CommentLexer<'input, 'tracker> {
         let nesting_inc = i32::from(self.comment_nesting);
         'comment: loop {
             match self.lexer.next() {
-                Some(Ok(CommentToken::Any)) => continue,
+                Some(Ok(CommentToken::Text | CommentToken::Any)) => continue,
                 Some(Ok(CommentToken::Newline)) => {
                     self.tracker.record(self.lexer.span().end.into());
                 }
@@ -133,4 +140,38 @@ impl<'input> Iterator for CommentLexer<'input, '_> {
     fn next(&mut self) -> Option<Self::Item> {
         self.next_internal()
     }
+}
+
+/// Bumps `lex` over the rest of a run of text, up to (not including) the next line break
+/// (`\r`, `\n`, U+0085, U+2028 or U+2029) or byte in `stops`, or to the end of the input.
+///
+/// A loop, not a regex: logos compiles a regex loop over a character class with multi-byte
+/// holes, such as `[^/*\r\n\u0085\u2028\u2029]+`, into functions that call each other once
+/// per byte, and without tail calls (a debug build) the stack then grows with the run's length
+/// (a block comment of some 10,000 characters overflowed a 2 MiB thread stack).
+///
+/// `stops` must be ASCII. Neither an ASCII byte nor the first byte of a multi-byte line break
+/// (`0xC2`, `0xE2`) occurs inside a multi-byte character, so the bump ends on a character
+/// boundary.
+pub(crate) fn bump_text_run<'s, T>(lex: &mut logos::Lexer<'s, T>, stops: &[u8])
+where
+    T: Logos<'s, Source = str>,
+{
+    let rest = lex.remainder().as_bytes();
+    let mut i = 0;
+    while let Some(&b) = rest.get(i) {
+        let stop = match b {
+            b'\r' | b'\n' => true,
+            // U+0085
+            0xC2 => rest.get(i + 1) == Some(&0x85),
+            // U+2028 and U+2029
+            0xE2 => rest.get(i + 1) == Some(&0x80) && matches!(rest.get(i + 2), Some(0xA8 | 0xA9)),
+            _ => stops.contains(&b),
+        };
+        if stop {
+            break;
+        }
+        i += 1;
+    }
+    lex.bump(i);
 }
