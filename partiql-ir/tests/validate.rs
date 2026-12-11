@@ -1026,9 +1026,9 @@ fn shape_paths_are_not_built_for_valid_shapes() {
 }
 
 /// Nodes whose operator fixes their type's kind are checked against it: EXISTS/IN/comparison
-/// subqueries are BOOL, struct/spread/pivot constructors are structs, array and bag
-/// constructors are ARRAY and BAG, SELECT is a BAG or ARRAY, and a present-value literal's type
-/// holds its value.
+/// subqueries are BOOL, struct/spread/pivot constructors are structs (a spread may be DYNAMIC
+/// when an argument is not a struct), array and bag constructors are ARRAY and BAG, SELECT is a
+/// BAG or ARRAY, and a present-value literal's type holds its value.
 #[test]
 fn rejects_types_of_the_wrong_kind() {
     use partiql_ir::{Comparison, ExpectedKind as K, Quantifier, SubqueryTest};
@@ -1065,6 +1065,31 @@ fn rejects_types_of_the_wrong_kind() {
         ),
         (Rex::struct_(bool_(), vec![]), K::Struct),
         (Rex::spread(bool_(), vec![]), K::Struct),
+        // Only a spread may be DYNAMIC, and only when an argument is not a struct: an open
+        // struct counts as a struct too.
+        (Rex::struct_(dynamic(), vec![]), K::Struct),
+        (Rex::spread(dynamic(), vec![]), K::Struct),
+        (
+            Rex::spread(
+                dynamic(),
+                vec![Rex::struct_(
+                    row(&[("a", int())]),
+                    vec![partiql_ir::StructEntry::new(str_lit("a"), int_lit(1))],
+                )],
+            ),
+            K::Struct,
+        ),
+        (
+            Rex::spread(
+                dynamic(),
+                vec![Rex::struct_(b().new_struct(StructType::new_any()), vec![])],
+            ),
+            K::Struct,
+        ),
+        (
+            Rex::pivot(dynamic(), scan(), str_lit("k"), int_lit(1)),
+            K::Struct,
+        ),
         (
             Rex::pivot(int(), scan(), str_lit("k"), int_lit(1)),
             K::Struct,
@@ -1141,6 +1166,20 @@ fn accepts_types_of_the_right_kind() {
             vec![partiql_ir::StructEntry::new(str_lit("a"), int_lit(1))],
         ),
         Rex::spread(open.clone(), vec![]),
+        // A spread with an argument that is not a struct (DYNAMIC, or a scalar) may be DYNAMIC,
+        // one beside a row too.
+        Rex::spread(dynamic(), vec![Rex::lit(dynamic(), Value::from("any"))]),
+        Rex::spread(dynamic(), vec![int_lit(1)]),
+        Rex::spread(
+            dynamic(),
+            vec![
+                Rex::struct_(
+                    row(&[("a", int())]),
+                    vec![partiql_ir::StructEntry::new(str_lit("a"), int_lit(1))],
+                ),
+                int_lit(1),
+            ],
+        ),
         Rex::select(b().new_array_of(int()), scan(), int_lit(1)),
         Rex::lit(s(Static::Int64), Value::from(1)),
         Rex::lit(s(Static::DecimalP(38, 0)), Value::from(1)),
