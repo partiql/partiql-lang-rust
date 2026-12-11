@@ -2821,6 +2821,9 @@ fn a_row_that_is_no_constructor_is_not_renamed() {
         "SELECT x AS s FROM t AS x UNION SELECT {'A': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x",
         "SELECT y.r AS s FROM (SELECT {'a': 1, 'a': 2} AS r FROM t) AS y UNION \
          SELECT {'a': CAST(1 AS BIGINT), 'a': CAST(2 AS BIGINT)} AS s FROM t",
+        // An array of rows against a bag of rows of other names: the bag's rows are named `_`.
+        "SELECT [{'x': a}] AS s FROM t UNION SELECT <<{'_': CAST(a AS BIGINT)}>> AS s FROM t",
+        "SELECT {'k': [{'x': a}]} AS s FROM t UNION SELECT {'k': <<{'_': CAST(a AS BIGINT)}>>} AS s FROM t",
     ] {
         let m = messages(sql);
         assert_eq!(

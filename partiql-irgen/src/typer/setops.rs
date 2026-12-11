@@ -412,27 +412,36 @@ impl Typer<'_> {
         if source.len() != targets.len() {
             return None;
         }
-        // The names compare pairwise: quadratic in the row's width, charged first.
+        // The names compare with the target's in order, then are checked distinct: a unit per
+        // field each, charged first.
         let n = source.len();
-        if !self.charge(n.saturating_mul(n)) {
+        if !self.charge(n.saturating_mul(2)) {
             return None;
         }
-        let unique = source
-            .iter()
-            .enumerate()
-            .all(|(i, (a, _))| source[..i].iter().all(|(b, _)| a != b));
-        if !unique || source.iter().zip(targets).any(|((s, _), (t, _))| s != t) {
+        if source.iter().zip(targets).any(|((s, _), (t, _))| s != t) {
             return None;
         }
-        // Each field reads its own copy of the value, under a key; and the row is a new type.
+        let mut names = std::collections::HashSet::with_capacity(n);
+        if !source.iter().all(|(s, _)| names.insert(s.as_str())) {
+            return None;
+        }
+        // Each field reads its own copy of the value, by a key of its own, in a path node of
+        // the field's type; the struct entry holds the key again; and the row is a new type.
         let copies = super::plan_size(&rex).saturating_mul(n);
-        let keys = targets
+        let fields = targets
             .iter()
-            .map(|(name, _)| shapes::text_units(name.len()).saturating_add(1))
+            .zip(&source)
+            .map(|((name, _), (_, field_ty))| {
+                shapes::text_units(name.len())
+                    .saturating_add(1)
+                    .saturating_mul(2)
+                    .saturating_add(shapes::size(field_ty))
+                    .saturating_add(1)
+            })
             .fold(0, usize::saturating_add);
         if !self.charge(
             copies
-                .saturating_add(keys)
+                .saturating_add(fields)
                 .saturating_add(shapes::size(target)),
         ) {
             return None;
@@ -461,9 +470,12 @@ fn same_names(value: &PartiqlShape, target: &PartiqlShape) -> bool {
     let (PartiqlShape::Static(v), PartiqlShape::Static(t)) = (value, target) else {
         return true;
     };
+    // A collection's element compares with the target's, an array's with a bag's too (the
+    // supertype of an array and a bag is a bag).
+    if let (Some(ve), Some(te)) = (collection_element(v.ty()), collection_element(t.ty())) {
+        return same_names(ve, te);
+    }
     match (v.ty(), t.ty()) {
-        (Static::Array(v), Static::Array(t)) => same_names(v.element_type(), t.element_type()),
-        (Static::Bag(v), Static::Bag(t)) => same_names(v.element_type(), t.element_type()),
         (Static::Map(v), Static::Map(t)) => same_names(v.value_type(), t.value_type()),
         // Another pairing of kinds holds no row on the value's side that a cast could rename.
         _ => true,
@@ -621,6 +633,15 @@ fn explain(path: String, left: &PartiqlShape, right: &PartiqlShape) -> Option<(S
         Some(PartiqlShape::Dynamic) => Some((path, "has type DYNAMIC".to_string())),
         Some(t) if has_dynamic(&t) => Some((path, "has DYNAMIC in its type".to_string())),
         Some(_) => None,
+    }
+}
+
+/// The element type of an `ARRAY` or `BAG`.
+fn collection_element(st: &Static) -> Option<&PartiqlShape> {
+    match st {
+        Static::Array(a) => Some(a.element_type()),
+        Static::Bag(b) => Some(b.element_type()),
+        _ => None,
     }
 }
 
