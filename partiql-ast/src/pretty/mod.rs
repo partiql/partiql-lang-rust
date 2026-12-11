@@ -916,10 +916,14 @@ impl PrettyDoc for Between {
     }
 }
 
-/// The text printed for a tree the parser produced parses back to that tree. A right side the
-/// parser cannot produce there, an operation that binds more loosely than `IN` (`a = b`,
-/// `a AND b`, `a IS NULL`, `a LIKE b`) built in code, prints in parentheses and so parses back
-/// as a list of that one value.
+/// On the right of `IN`, an operation that binds more tightly than `IN` prints without
+/// parentheses, and a graph match on its own prints in two pairs, so that the text parses back
+/// to the tree the parser produced. A right side the parser cannot produce there, an operation
+/// that binds more loosely than `IN` (`a = b`, `a AND b`, `a IS NULL`, `a LIKE b`) built in
+/// code, prints in parentheses and so parses back as a list of that one value. Not handled: an
+/// `IN`, `BETWEEN` or `LIKE` as an operand there, a graph match nested in an operation
+/// (`x IN ((g MATCH (n))) || y`) and `x IN (VALUES (1))` print as text that does not parse back
+/// to the tree.
 impl PrettyDoc for In {
     fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
     where

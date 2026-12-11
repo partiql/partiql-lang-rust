@@ -663,12 +663,12 @@ pub(crate) fn bare_map_var() -> ast::VarRef {
 /// ``x IN (`[1]`)`` is `x IN [`[1]`]`. Without the parentheses (`x IN e`), or with `e` in an
 /// operation (`x IN (a) || b`), the value is the collection itself.
 ///
-/// The grammar marks the value written alone in parentheses ([`Attrs::PAREN`]). Whether a
-/// list or a bag is written `[..]` or `<<..>>` is read from its own text, `text` at its
-/// location: the parentheses around it make it an expression of a query, which carries only
-/// [`Attrs::PAREN`], not how the collection was written. Every list and bag node has a location; one without would be a parser bug,
-/// and is then kept as it is (the old meaning of `x IN e`). The list made spans
-/// `text[lo..hi]`, the parentheses included.
+/// The grammar marks the value written alone in parentheses ([`Attrs::PAREN`]). Whether a list
+/// or a bag is written `[..]` or `<<..>>` is read from its own text, `text` at its location:
+/// the parentheses around it make it an expression of a query, which carries only
+/// [`Attrs::PAREN`], not how the collection was written. Every list and bag node has a
+/// location; one without would be a parser bug, and is then kept as it is (the old meaning of
+/// `x IN e`). The list made spans `text[lo..hi]`, the parentheses included.
 pub(crate) fn in_rhs<Id: NodeIdGenerator>(
     state: &mut ParserState<'_, Id>,
     text: &str,
