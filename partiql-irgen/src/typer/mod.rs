@@ -104,6 +104,10 @@ pub(crate) struct Typer<'s> {
     /// The `ALWAYS_MISSING` problems reported outside of any [`Typer::opaque`] context so far:
     /// those that retyping the expression again would report again (see [`with`]).
     recurring_missing: usize,
+    /// The exclusions (one per binding an EXCLUDE removes paths from) typed outside of any
+    /// [`Typer::opaque`] context so far: those whose paths retyping the expression again reports
+    /// as matching nothing (see [`with`]).
+    recurring_exclusions: usize,
     /// The WITH elements typed so far, visible to the rest of the statement (see [`with`]).
     withs: Vec<with::Element>,
     /// Whether a reference to a WITH element is inlined ([`crate::PlannerOptions::inline_with`]).
@@ -143,6 +147,7 @@ impl<'s> Typer<'s> {
             set_op_failed: None,
             opaque: 0,
             recurring_missing: 0,
+            recurring_exclusions: 0,
             withs: Vec::new(),
             inline_with: true,
             depth: 0,

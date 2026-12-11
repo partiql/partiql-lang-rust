@@ -5,6 +5,15 @@
 //!   (a FROM source, an expression, a nested query block); a name resolves to an element after
 //!   every scope's bindings and before a qualified name, so a FROM source, which looks tables
 //!   up first, takes a table of the same name over an element;
+//! - elements may share a name, which the reference typer (release 1.6.1) does not check: a
+//!   name resolves to the first element it matches (a regular name ignoring case, a delimited
+//!   one not), and a later element of that name is typed and kept, reporting its problems, but
+//!   is found only by a name that matches no earlier element (a delimited one);
+//! - a reference retypes the element where it is, which reports again each `ALWAYS_MISSING` of
+//!   a call (`tpc_ds/query75`) and, as the reference typer (release 1.6.1) does, which no typing
+//!   result records, `INVALID_EXCLUDE_PATH` once for each of the element's exclusions (the paths
+//!   of one binding), a valid one too; not for those under a call's argument, a cast's operand
+//!   or an aggregation call, which retyping does not reach ([`Typer::with_reference`]);
 //! - the plan keeps the elements in a `RelWith` over the statement's query, typed as that
 //!   query's relation; each element's own type there is the type of the statement's
 //!   `SELECT VALUE`, as the reference records it (its query's relation keeps its own type). So
@@ -19,7 +28,8 @@
 //! query, and does not report the element's `ALWAYS_MISSING` problems again. An element is
 //! found by its name only, after the bindings of every other scope, with a name lookup charged
 //! as among inlined elements, never as the binding that has a field of an unqualified name nor
-//! by a qualified name. Each element in the `RelWith` keeps its own query's type, as a lowering
+//! by a qualified name. A name that matches several elements binds twice in their scope, so it
+//! is ambiguous and not found, as in the reference typer without inlining. Each element in the `RelWith` keeps its own query's type, as a lowering
 //! reads it. With no copies, planning charges no more of [`crate::MAX_PLAN_SIZE`] than when
 //! inlined and the plan nests no deeper, so past [`crate::MAX_PLAN_SIZE`] or
 //! [`crate::MAX_NESTING`] a statement may plan as variables where it does not when inlined.
@@ -51,6 +61,9 @@ pub(super) struct Element {
     size: usize,
     /// The `ALWAYS_MISSING` problems each inlined copy reports again.
     recurring: usize,
+    /// The exclusions whose paths each inlined copy reports again as matching nothing
+    /// (`INVALID_EXCLUDE_PATH`).
+    exclusions: usize,
 }
 
 impl Typer<'_> {
@@ -66,13 +79,17 @@ impl Typer<'_> {
         }
         let visible = self.withs.len();
         for (name, rex) in elements {
-            let before = self.recurring_missing;
+            let before = (self.recurring_missing, self.recurring_exclusions);
             let (typed, too_deep) = self.with_element(name, rex, outer);
-            // An element too deep is an error node, which has no calls to report again.
-            let recurring = if too_deep {
-                0
+            // An element too deep is an error node, which has no calls or exclusions to report
+            // again.
+            let (recurring, exclusions) = if too_deep {
+                (0, 0)
             } else {
-                self.recurring_missing.saturating_sub(before)
+                (
+                    self.recurring_missing.saturating_sub(before.0),
+                    self.recurring_exclusions.saturating_sub(before.1),
+                )
             };
             let size = plan_size(&typed.rex);
             self.withs.push(Element {
@@ -80,6 +97,7 @@ impl Typer<'_> {
                 typed,
                 size,
                 recurring,
+                exclusions,
             });
         }
         let input = self.rel(input, outer);
@@ -202,10 +220,10 @@ impl Typer<'_> {
     /// cannot be taken, the arguments of a call that does not resolve) still reports
     /// NESTING_TOO_DEEP, although the plan does not hold it.
     pub(super) fn with_reference(&mut self, index: u32) -> Typed {
-        let Some((size, recurring)) = self
+        let Some((size, recurring, exclusions)) = self
             .withs
             .get(index as usize)
-            .map(|w| (w.size, w.recurring))
+            .map(|w| (w.size, w.recurring, w.exclusions))
         else {
             return self.error(
                 ProblemCode::InternalError,
@@ -263,7 +281,36 @@ impl Typer<'_> {
                 self.report_always_missing(&routine);
             }
         }
+        // Retyping also checks each of the element's exclusions again, as one path per binding,
+        // and the check, made for paths not yet resolved, matches nothing with a resolved one:
+        // each exclusion that retyping reaches reports `INVALID_EXCLUDE_PATH` once more, a valid
+        // one too, as the reference typer (release 1.6.1) does; no typing result records it.
+        if exclusions > 0 {
+            let name = super::clip(&self.withs[index as usize].name);
+            for _ in 0..exclusions {
+                if self.aborted || self.limited {
+                    break;
+                }
+                self.report_exclusion_again(&name);
+            }
+        }
         self.withs[index as usize].typed.clone()
+    }
+
+    /// Reports `INVALID_EXCLUDE_PATH` for an exclusion of the WITH element `name` that a reference
+    /// retypes, counting it among those retyping reports again when no call, cast or aggregation
+    /// call holds it.
+    fn report_exclusion_again(&mut self, name: &str) {
+        self.report(
+            ProblemCode::InvalidExcludePath,
+            format!(
+                "an EXCLUDE in the WITH element {name} matches nothing where the element is \
+                 referenced"
+            ),
+        );
+        if self.opaque == 0 {
+            self.recurring_exclusions = self.recurring_exclusions.saturating_add(1);
+        }
     }
 
     /// Reports `ALWAYS_MISSING` for a call of `routine`, counting it among the problems retyping

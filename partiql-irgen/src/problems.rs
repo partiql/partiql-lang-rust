@@ -89,8 +89,8 @@ pub enum ProblemCode {
     /// `WITH RECURSIVE` as a `WITH` whose elements do not see themselves (`TestProvider/000`), and
     /// a column list ignored (no record has one; release 1.6.1 ignores it). A later reference may
     /// plan both differently; regenerating the records would show it in the ledgers. The
-    /// statement is still an error node where a `WITH` without them would be one (duplicate
-    /// element names, a body that is not a `SELECT`, a size limit).
+    /// statement is still an error node where a `WITH` without them would be one (a body that is
+    /// not a `SELECT`, a size limit).
     ///
     /// Also reported, as the reference typing results do (`TestProvider/066`), for `IGNORE NULLS`
     /// in a `LEAD` or `LAG` window function call, which is then typed as usual. The reference
