@@ -30,6 +30,11 @@
 //! GROUP AS, window functions, interval literals, `MAP` constructors, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
+//! A `TIME` or `TIMESTAMP` literal has the precision written, else 6, and its value keeps the
+//! fraction as written, whatever the precision: `TIME(0) '12:00:00.5'` is typed `TIME(0)` and
+//! holds half a second. A datetime literal whose text is not a value of its type is an error
+//! node, reported as [`ProblemCode::InternalError`].
+//!
 //! The types follow these rules: no unions and no nullability (several possible types are
 //! `DYNAMIC`); `NULL` and `MISSING` are absent values, typed as the bottom type `Undefined`;
 //! every shape is built without node ids, so plan equality is structural. See [`partiql_ir`]

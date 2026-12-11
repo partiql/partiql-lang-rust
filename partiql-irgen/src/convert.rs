@@ -1224,7 +1224,7 @@ impl<'p> Converter<'p> {
             ast::Lit::TypedLit(text, ast::Type::CustomType(ty)) => {
                 match datetime::literal(&ty.parts, text) {
                     Ok((value, ty)) => Rex::Lit(Value::from(value), ty),
-                    Err(datetime::LitError::NotImplemented(what)) => self.not_implemented(&what),
+                    Err(datetime::LitError::NotImplemented(what)) => self.not_implemented(what),
                     Err(datetime::LitError::InvalidType(why)) => {
                         self.report(Problem::new(ProblemCode::InvalidType, why));
                         Rex::Error

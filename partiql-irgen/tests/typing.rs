@@ -309,6 +309,8 @@ fn datetime_literals_the_reference_rejects() {
             "TIMESTAMP '2024-01-01 00:00:00-00:00'",
             ProblemCode::InternalError,
         ),
+        // The reference's parser rejects this as it rejects malformed text; this planner reports
+        // the code of a CAST target's precision instead, on purpose (see `convert/datetime.rs`).
         ("TIME (10) '12:00:00'", ProblemCode::InvalidType),
         ("INTERVAL '1' DAY", ProblemCode::NotImplemented),
         ("DATE (3) '2024-01-01'", ProblemCode::NotImplemented),
