@@ -44,8 +44,8 @@
 //!
 //! A node whose operator fixes its type's kind has a type of that kind, and not `DYNAMIC` (but
 //! for a spread): `EXISTS`/`UNIQUE`, `IN` and quantified comparisons with a subquery are `BOOL`;
-//! struct, spread and pivot constructors are structs (or rows), and a spread may also be
-//! `DYNAMIC`, as the reference typing results type the spread of a `DYNAMIC` argument (e.g.
+//! struct, spread and pivot constructors are structs (or rows), and a spread one of whose
+//! arguments is no struct may also be `DYNAMIC`, as the reference typing results type it (e.g.
 //! `SELECT *` over a value that is not a row); array and bag constructors are an `ARRAY` and a
 //! `BAG`; `SELECT` and a non-scalar subquery are a `BAG` or `ARRAY`. A literal with a present
 //! value has a type that can hold it: `DYNAMIC` holds any value, an integer may be typed as any
@@ -110,7 +110,8 @@ impl Display for Violation {
 pub enum ExpectedKind {
     /// `BOOL` (subquery tests, IN and quantified comparisons).
     Bool,
-    /// A struct or row (struct, spread and pivot; a spread may also be `DYNAMIC`).
+    /// A struct or row (struct, spread and pivot; a spread of an argument that is no struct may
+    /// also be `DYNAMIC`).
     Struct,
     /// `ARRAY` (array constructors).
     Array,
@@ -539,6 +540,11 @@ fn check_node(node: &TreeNode<'_>, path: &str, out: &mut Vec<Violation>) {
     }
 }
 
+/// Whether `ty` is a struct (open or closed, a row too).
+fn is_struct(ty: &PartiqlShape) -> bool {
+    matches!(ty, PartiqlShape::Static(st) if matches!(st.ty(), Static::Struct(_)))
+}
+
 /// The kind `rex`'s operator fixes, if its type is not of that kind; `None` when the type fits,
 /// the operator fixes no kind, or the type is `Undefined` or a union (reported elsewhere).
 fn kind_mismatch(rex: &Rex) -> Option<ExpectedKind> {
@@ -558,10 +564,11 @@ fn kind_mismatch(rex: &Rex) -> Option<ExpectedKind> {
         RexOp::Struct { .. } | RexOp::Pivot { .. } => {
             (is(|s| matches!(s, Static::Struct(_))), ExpectedKind::Struct)
         }
-        // Any spread typed `DYNAMIC` passes, as the reference typing results type a spread of a
-        // `DYNAMIC` argument.
-        RexOp::Spread { .. } => (
-            is(|s| matches!(s, Static::Struct(_))) || matches!(ty, PartiqlShape::Dynamic),
+        // A spread may be `DYNAMIC` when an argument is no struct (`DYNAMIC`, a scalar), as the
+        // reference typing results type it; a spread of structs alone is a struct.
+        RexOp::Spread { args } => (
+            is(|s| matches!(s, Static::Struct(_)))
+                || (matches!(ty, PartiqlShape::Dynamic) && args.iter().any(|a| !is_struct(a.ty()))),
             ExpectedKind::Struct,
         ),
         RexOp::Array { .. } => (is(|s| matches!(s, Static::Array(_))), ExpectedKind::Array),
