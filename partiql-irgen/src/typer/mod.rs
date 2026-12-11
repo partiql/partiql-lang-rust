@@ -121,6 +121,9 @@ pub(crate) struct Typer<'s> {
     in_element: bool,
     /// Whether a WITH element was inlined at a reference.
     inlined: bool,
+    /// Why a set operation's side could not be retyped, and the names of the fields it sits in
+    /// (innermost first, the column last), for its message.
+    declined: Option<(String, Vec<String>)>,
 }
 
 impl<'s> Typer<'s> {
@@ -146,6 +149,7 @@ impl<'s> Typer<'s> {
             bound_references: false,
             in_element: false,
             inlined: false,
+            declined: None,
         }
     }
 
@@ -1039,6 +1043,9 @@ impl<'s> Typer<'s> {
     /// A scalar subquery: typed as a `SELECT VALUE` over its relation, of the type of the single
     /// column of its row (`DYNAMIC` for a dynamic row).
     fn subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
+        // TODO: retype the subquery's EXCLUDE variables (`Typer::retype_exclusions`) as the
+        // reference typer does, as the result of the subquery's `SELECT`; they keep their
+        // bindings' types for now.
         let rel = self.rel(rel, scopes).rel;
         self.stop_at_failed_set_op();
         let row = rel

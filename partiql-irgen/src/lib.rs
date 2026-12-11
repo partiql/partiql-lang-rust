@@ -15,7 +15,8 @@
 //! elements for information only, each typed as the statement's `SELECT VALUE`, as the reference
 //! typing results record it, so a consumer should not read an element's type as its value's; with
 //! [`PlannerOptions::inline_with`] `false`, references are variables and each element keeps its
-//! own query's type), scalar subqueries,
+//! own query's type), scalar subqueries (whose EXCLUDE variables keep their bindings' types,
+//! not yet retyped as the subquery's `SELECT` result),
 //! variables, paths (symbol, key and index steps), literals, struct, array and bag constructors,
 //! `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`,
 //! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
@@ -31,8 +32,15 @@
 //! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
 //! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
 //! GROUP AS, other window function calls, interval literals, `MAP` constructors, `UNPIVOT` of a
-//! `MAP` or of another value that is not a struct, ...) is reported as
+//! `MAP` or of another value that is not a struct, a set operation's side whose row is not
+//! written as a `{...}` constructor and has renamed or repeated field names, or whose row in a
+//! collection or map has renamed fields, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
+//!
+//! A set operation's side whose row is not written as a `{...}` constructor (a variable or a
+//! path) is rebuilt from each field read by key, as in the reference typing results' plan, with
+//! two run-time effects kept for parity with it: a row that is `NULL` or `MISSING` at run time
+//! becomes a struct of absent fields, and the row expression is evaluated once per field.
 //!
 //! A `TIME` or `TIMESTAMP` literal has the precision written, else 6, and its value keeps the
 //! fraction as written, whatever the precision: `TIME(0) '12:00:00.5'` is typed `TIME(0)` and
@@ -50,10 +58,10 @@
 //!
 //! Table schemas are normalized to that type set first (no ids, nullable, unions collapsed,
 //! structs as `ROW` or `STRUCT`, types without a counterpart `DYNAMIC`). A plan holds
-//! [`partiql_ir::validate`]'s invariants, with one known exception taken from the reference
-//! typing: `TUPLEUNION` of an argument typed `DYNAMIC` is a spread typed `DYNAMIC`, which
-//! `validate` rejects. Such an argument is also what `SELECT *` and `x.*` give over a value that
-//! is not a row (`SELECT * FROM <<1>> AS x`): the `CASE` that tests it is typed `DYNAMIC`.
+//! [`partiql_ir::validate`]'s invariants. As in the reference typing, `TUPLEUNION` of an argument
+//! typed `DYNAMIC` is a spread typed `DYNAMIC`; such an argument is also what `SELECT *` and `x.*`
+//! give over a value that is not a row (`SELECT * FROM <<1>> AS x`): the `CASE` that tests it is
+//! typed `DYNAMIC`.
 //!
 //! # Example
 //!

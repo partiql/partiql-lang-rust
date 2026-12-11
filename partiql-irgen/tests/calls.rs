@@ -711,13 +711,13 @@ fn coalesce_and_nullif() {
 #[test]
 fn a_star_over_a_value_that_is_not_a_row_tests_it() {
     // `x.*` over a DYNAMIC value: CASE WHEN x IS STRUCT THEN x ELSE {'_1': x} END.
-    let (p, problems) = plan_unchecked("SELECT r.x.* FROM t AS r");
+    let (p, problems) = plan("SELECT r.x.* FROM t AS r");
     assert!(problems.is_empty(), "{problems:?}");
     let dump = p.dump();
     assert!(dump.contains("is_struct"), "{dump}");
     assert!(dump.contains("\"_1\""), "{dump}");
     // The generated name counts the item's position in the list.
-    let (p, _) = plan_unchecked("SELECT r.a, r.x.* FROM t AS r");
+    let (p, _) = plan("SELECT r.a, r.x.* FROM t AS r");
     assert!(p.dump().contains("\"_2\""), "{}", p.dump());
 }
 
@@ -846,7 +846,7 @@ fn a_cast_to_a_bad_type_still_reports_its_operand() {
 #[test]
 fn a_star_over_a_scalar_is_a_dynamic_spread() {
     // As in the reference typing results: the CASE over `1` and `{'_1': 1}` has no supertype.
-    let (p, problems) = plan_unchecked("SELECT * FROM <<1>> AS x");
+    let (p, problems) = plan("SELECT * FROM <<1>> AS x");
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(root(&p).ty(), &bag(PartiqlShape::Dynamic), "{}", p.dump());
 }
