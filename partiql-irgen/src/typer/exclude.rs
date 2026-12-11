@@ -44,6 +44,8 @@ impl Typer<'_> {
     ) -> TypedRel {
         let input = self.rel(input, outer);
         let (fields, ordered) = input.rel.ty().clone().into_parts();
+        // A window function call's value is found by no name ([`super::scope::Binding::hidden`]).
+        let named = |i: usize| !input.hidden.get(i).copied().unwrap_or(false);
         // The paths of each binding, in the order of the bindings' first paths.
         let mut trees: Vec<(usize, Vec<Node>)> = Vec::new();
         for path in paths {
@@ -55,7 +57,7 @@ impl Typer<'_> {
             let found: Vec<usize> = fields
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| path.root.matches(f.name()))
+                .filter(|(i, f)| named(*i) && path.root.matches(f.name()))
                 .map(|(i, _)| i)
                 .collect();
             let [offset] = found.as_slice() else {
@@ -76,7 +78,9 @@ impl Typer<'_> {
                         &clip(
                             &fields
                                 .iter()
-                                .map(|f| f.name())
+                                .enumerate()
+                                .filter(|(i, _)| named(*i))
+                                .map(|(_, f)| f.name())
                                 .collect::<Vec<_>>()
                                 .join(", "),
                         ),

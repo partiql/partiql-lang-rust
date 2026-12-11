@@ -5092,6 +5092,24 @@ fn a_window_function_calls_value_is_not_found_by_a_binding_name() {
 }
 
 #[test]
+fn an_exclude_path_does_not_find_a_window_function_calls_value() {
+    use ProblemCode::Experimental;
+    let i64 = || PartiqlShape::of(Static::Int64);
+    // EXCLUDE sits above the block's windows: a path rooted at the FROM binding of the name a
+    // window binds finds that binding only, as every other lookup by name does.
+    let p = planned(
+        "SELECT \"$window_func_0\".a AS q, RANK() OVER (ORDER BY \"$window_func_0\".a) AS r \
+         EXCLUDE \"$window_func_0\".b FROM t AS \"$window_func_0\"",
+        &[Experimental, Experimental],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("q", int()), ("r", i64())])));
+    // A path rooted at no binding lists the bindings in scope, not the window's.
+    let m = messages("SELECT RANK() OVER () AS r EXCLUDE nope.b FROM t AS x");
+    assert!(m.iter().any(|m| m.contains("nope")), "{m:?}");
+    assert!(!m.iter().any(|m| m.contains("$window_func")), "{m:?}");
+}
+
+#[test]
 fn a_written_default_of_lead_and_lag_is_typed_as_written() {
     use ProblemCode::Experimental;
     // As the reference converts it: a written default is the expression as written, so a
