@@ -8,13 +8,14 @@ fn main() -> miette::Result<()> {
 
     Config::new().process_dir("partiql-tests/partiql-tests-data", "tests/partiql-tests")?;
 
-    Command::new("cargo")
-        .arg("fmt")
-        .arg("--")
+    // The generated tests are formatted here: `cargo fmt` skips them (`tests/mod.rs`), so that it
+    // runs on a checkout where they have not been generated yet.
+    Command::new("rustfmt")
+        .args(["--edition", "2021", "tests/partiql_tests/mod.rs"])
         .spawn()
-        .expect("cargo fmt of tests/ failed")
+        .expect("rustfmt of tests/partiql_tests failed")
         .wait()
-        .expect("cargo fmt of tests/ failed to exit");
+        .expect("rustfmt of tests/partiql_tests failed to exit");
 
     Ok(())
 }

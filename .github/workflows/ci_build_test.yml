@@ -85,8 +85,6 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Run Clippy
         run: cargo clippy --all-features --workspace -- -D warnings
-      # Must run after a cargo command has executed `partiql-conformance-tests/build.rs`, which generates test modules
-      # that rustfmt needs to resolve.
       - name: Rustfmt Check
         run: cargo fmt --verbose --all -- --check
       - name: Cargo Build
