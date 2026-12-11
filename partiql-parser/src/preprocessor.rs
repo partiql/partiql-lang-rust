@@ -376,6 +376,14 @@ where
     ///
     /// Only the [`Token`]s consumed from here on are flushed: those consumed before, by an
     /// enclosing function expression, stay buffered.
+    ///
+    /// Known misreading: a `POSITION` that no pattern matches is kept as a call with one
+    /// argument, and the grammar reads that argument as an `IN` test. `POSITION(x IN s)`
+    /// fails to match when `x` has a keyword in it, as `CASE WHEN x THEN 1 ELSE 0 END` does.
+    /// It also fails when a nested function expression in it matches no pattern either and
+    /// leaves the enclosing `(`/`)` count off, as do `POSITION('a' IN SUBSTRING(s, 2, 3))`,
+    /// `POSITION(COUNT(a) IN 'a')` and `POSITION(MAX(a) IN 'a')`.
+    /// The test `unmatched_position_is_read_as_an_in_test` pins these readings.
     fn rewrite_fn_expr(
         &mut self,
         fn_expr: &'input FnExpr<'input>,

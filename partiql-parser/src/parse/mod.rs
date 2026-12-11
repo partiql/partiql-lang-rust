@@ -3061,6 +3061,30 @@ mod tests {
             }
         }
 
+        // Known misreading, pinned so that a fix shows up here: a `POSITION` that no pattern
+        // of the preprocessor matches is a call with one argument, an `IN` test. Each input is
+        // compared with the same text under a name that is no special form, `POSITIOM`.
+        #[test]
+        fn unmatched_position_is_read_as_an_in_test() {
+            for q in [
+                "POSITION('a' IN SUBSTRING(s, 2, 3))",
+                "POSITION(COUNT(a) IN 'a')",
+                "POSITION(COUNT(*) IN 'a')",
+                "POSITION(MAX(a) IN 'a')",
+                "POSITION(SUM(x + 1) IN 'a')",
+                "POSITION(SUBSTRING(x, 2, 3) IN 'a')",
+                "POSITION(CASE WHEN x THEN 1 ELSE 0 END IN 'a')",
+            ] {
+                let plain = q.replacen("POSITION", "POSITIOM", 1);
+                assert_eq!(
+                    shape(q),
+                    shape(&plain).replacen("POSITIOM", "POSITION", 1),
+                    "{q}"
+                );
+                assert!(shape(q).contains("In"), "{q}: {}", shape(q));
+            }
+        }
+
         // An aggregation call as an aggregation call's argument is accepted by the parser,
         // as any expression is; the parser does not judge whether it is valid there.
         #[test]
