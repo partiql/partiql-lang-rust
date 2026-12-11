@@ -87,6 +87,11 @@ pub(crate) fn text_units(len: usize) -> usize {
     len / crate::TEXT_UNIT_BYTES
 }
 
+/// The plan-size units of a string key literal of `name`: its text and the node. It saturates.
+pub(super) fn key_units(name: &str) -> usize {
+    text_units(name.len()).saturating_add(1)
+}
+
 /// The plan-size units of a cast to a type of size `size`: the node, and its target held twice
 /// (its type and its target). It saturates.
 pub(super) fn cast_units(size: usize) -> usize {

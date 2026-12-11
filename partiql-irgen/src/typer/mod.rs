@@ -121,6 +121,8 @@ pub(crate) struct Typer<'s> {
     in_element: bool,
     /// Whether a WITH element was inlined at a reference.
     inlined: bool,
+    /// Why a set operation's side could not be retyped, and in which column, for its message.
+    declined: Option<(String, Option<String>)>,
 }
 
 impl<'s> Typer<'s> {
@@ -146,6 +148,7 @@ impl<'s> Typer<'s> {
             bound_references: false,
             in_element: false,
             inlined: false,
+            declined: None,
         }
     }
 

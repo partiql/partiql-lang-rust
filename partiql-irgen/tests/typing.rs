@@ -2901,10 +2901,6 @@ fn nested_rows_of_a_side_are_rebuilt_field_by_field() {
     assert_eq!(fields[0].value().ty(), &bigint);
     // A nested row that is no constructor is rebuilt from its fields read by key (see
     // `a_row_that_is_no_constructor_is_rebuilt_by_path`).
-    planned(
-        "SELECT x AS s FROM t AS x UNION SELECT {'a': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x",
-        &[],
-    );
 }
 
 /// The `(key, value)` entries of a struct constructor, else a panic.
@@ -2982,24 +2978,40 @@ fn a_row_that_is_no_constructor_is_rebuilt_by_path() {
 fn a_row_that_is_no_constructor_is_not_renamed() {
     // Its fields would be read by the column's names, which it does not have; or one key would
     // read two fields of one name.
-    for sql in [
-        "SELECT x AS s FROM t AS x UNION SELECT {'a': x.a, 'c': x.b} AS s FROM t AS x",
-        "SELECT x AS s FROM t AS x UNION SELECT {'A': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x",
-        "SELECT y.r AS s FROM (SELECT {'a': 1, 'a': 2} AS r FROM t) AS y UNION \
-         SELECT {'a': CAST(1 AS BIGINT), 'a': CAST(2 AS BIGINT)} AS s FROM t",
+    // Each cause has a message of its own, naming the field and the column.
+    for (sql, why) in [
+        (
+            "SELECT x AS s FROM t AS x UNION SELECT {'a': x.a, 'c': x.b} AS s FROM t AS x",
+            "renaming field `b` to `_` of a row that is not written as a `{...}` constructor, in column `s` of a set operation's side",
+        ),
+        (
+            "SELECT x AS s FROM t AS x UNION SELECT {'A': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x",
+            "renaming field `a` to `_` of a row that is not written as a `{...}` constructor, in column `s` of a set operation's side",
+        ),
+        // The names are the column's, but repeat.
+        (
+            "SELECT y.r AS s FROM (SELECT {'a': 1, 'a': 2} AS r FROM t) AS y UNION \
+             SELECT {'a': CAST(1 AS BIGINT), 'a': CAST(2 AS BIGINT)} AS s FROM t",
+            "the field name `a` more than once in a row that is not written as a `{...}` constructor, in column `s` of a set operation's side",
+        ),
+        // A rename in a row that is no constructor, nested in a constructor's field.
+        (
+            "SELECT y.r AS s FROM (SELECT {'k': x} AS r FROM t AS x) AS y UNION \
+             SELECT {'k': {'a': CAST(1 AS BIGINT), 'c': 'z'}} AS s FROM t",
+            "renaming field `b` to `_` of a row that is not written as a `{...}` constructor, in column `s` of a set operation's side",
+        ),
         // An array of rows against a bag of rows of other names: the bag's rows are named `_`.
-        "SELECT [{'x': a}] AS s FROM t UNION SELECT <<{'_': CAST(a AS BIGINT)}>> AS s FROM t",
-        "SELECT {'k': [{'x': a}]} AS s FROM t UNION SELECT {'k': <<{'_': CAST(a AS BIGINT)}>>} AS s FROM t",
+        (
+            "SELECT [{'x': a}] AS s FROM t UNION SELECT <<{'_': CAST(a AS BIGINT)}>> AS s FROM t",
+            "renaming the fields of a row in a collection or map, in column `s` of a set operation's side",
+        ),
+        (
+            "SELECT {'k': [{'x': a}]} AS s FROM t UNION SELECT {'k': <<{'_': CAST(a AS BIGINT)}>>} AS s FROM t",
+            "renaming the fields of a row in a collection or map, in column `s` of a set operation's side",
+        ),
     ] {
         let m = messages(sql);
-        assert_eq!(
-            m.first().map(String::as_str),
-            Some(
-                "not implemented yet: renaming the fields of a row in a set operation's side that \
-                 is no struct constructor, or of a row in a collection or map"
-            ),
-            "{sql}: {m:?}"
-        );
+        assert_eq!(m, [format!("not implemented yet: {why}")], "{sql}");
     }
 }
 
@@ -3011,6 +3023,11 @@ fn a_row_in_a_collection_of_the_same_names_is_cast_whole() {
         (
             "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': CAST(a AS BIGINT)}] AS s FROM t",
             array(row(&[("x", bigint.clone())])),
+        ),
+        // An array of rows against a bag of rows of the same names: the array is cast to the bag.
+        (
+            "SELECT [{'x': a}] AS s FROM t UNION SELECT <<{'x': CAST(a AS BIGINT)}>> AS s FROM t",
+            bag(row(&[("x", bigint.clone())])),
         ),
         (
             "SELECT <<{'x': a, 'y': [{'z': a}]}>> AS s FROM t UNION \

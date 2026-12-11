@@ -31,8 +31,15 @@
 //! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
 //! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
 //! GROUP AS, other window function calls, interval literals, `MAP` constructors, `UNPIVOT` of a
-//! `MAP` or of another value that is not a struct, ...) is reported as
+//! `MAP` or of another value that is not a struct, a set operation's side whose row is not
+//! written as a `{...}` constructor and has renamed or repeated field names, or whose row in a
+//! collection or map has renamed fields, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
+//!
+//! A set operation's side whose row is not written as a `{...}` constructor (a variable or a
+//! path) is rebuilt from each field read by key, as in the reference typing results' plan, with
+//! two run-time effects kept for parity with it: a row that is `NULL` or `MISSING` at run time
+//! becomes a struct of absent fields, and the row expression is evaluated once per field.
 //!
 //! A `TIME` or `TIMESTAMP` literal has the precision written, else 6, and its value keeps the
 //! fraction as written, whatever the precision: `TIME(0) '12:00:00.5'` is typed `TIME(0)` and
