@@ -5545,3 +5545,36 @@ fn a_window_function_call_in_a_nested_block_has_that_blocks_message() {
     );
     assert!(!m.iter().any(|m| m.contains("in ORDER BY")), "{m:?}");
 }
+
+#[test]
+fn a_replaced_with_reference_under_an_outer_side_is_kept_as_its_copy() {
+    // Under an OUTER side, a WITH reference is kept or cast as its copy is, also where the copy
+    // is replaced for its depth (k = 5 here): a BAG casts to no INT, so it is kept at every
+    // depth.
+    let a0 = nested_blocks("SELECT a FROM t", 12);
+    for k in 0..=5 {
+        let sql = format!(
+            "WITH a0 AS ({a0}), a1 AS ({}) \
+             (SELECT a FROM t OUTER INTERSECT SELECT a1 AS a FROM t) UNION SELECT a FROM t",
+            nested_blocks("SELECT a FROM a0", k)
+        );
+        let parsed = partiql_parser::Parser::default().parse(&sql).expect(&sql);
+        let mut problems = Collector::default();
+        let p = Planner::default()
+            .plan(&session(), &parsed, &mut problems)
+            .unwrap()
+            .plan;
+        partiql_ir::validate(&p).unwrap_or_else(|v| panic!("{k}: {v:?}"));
+        // Under the statement's `RelWith`.
+        let RexOp::Select { input, .. } = root(&p).op() else {
+            panic!("k = {k}: {}", p.dump());
+        };
+        let RelOp::With { input, .. } = input.op() else {
+            panic!("k = {k}: {}", p.dump());
+        };
+        let (intersect, _) = sides(input);
+        assert_eq!(kind_of(intersect), "Intersect", "k = {k}: {}", p.dump());
+        let (_, right) = sides(intersect);
+        assert!(!casts(right), "k = {k}: {}", p.dump());
+    }
+}

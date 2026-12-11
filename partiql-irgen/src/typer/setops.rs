@@ -534,8 +534,8 @@ fn outer_union_fields(left: &[RelField], right: &[RelField]) -> Vec<RelField> {
 }
 
 /// Whether an `OUTER` set operation in `rel` (through a `DISTINCT` and nested `OUTER` set
-/// operations) has a side that is an error node: a failed set operation, or a side that
-/// reported its own problem. Any other set operation
+/// operations) has a side that is an error node: a failed set operation, or a side that could
+/// not be planned or typed at all. Any other set operation
 /// over a failed side failed itself, so the walk stops there.
 fn over_failed_side(rel: &IrRel) -> bool {
     match rel.op() {
@@ -857,7 +857,8 @@ mod tests {
             .expect("kept");
         assert!(matches!(rex.op(), RexOp::Error { .. }), "{rex:?}");
         assert_eq!(ty, two);
-        // A BIGINT casts to an INT.
+        // A BIGINT casts to an INT (so would the node's own DYNAMIC: the cases above tell them
+        // apart).
         let (rex, ty) = typer
             .coerce_outer_value(IrRex::error(), &int, Some(&PartiqlShape::of(Static::Int64)))
             .expect("cast");
