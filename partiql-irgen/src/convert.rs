@@ -443,8 +443,8 @@ impl<'p> Converter<'p> {
     /// set operation, in parentheses or not.
     ///
     /// Invariant: each side is one column named `_1` (the row of a SELECT list; a nested set
-    /// operation is bound by its left side's names), so the two sides of an `OUTER UNION` have
-    /// the same degree and column names.
+    /// operation is bound by its left side's names). Typed, a side has that column too, except a
+    /// failed one (no columns) and an `OUTER UNION` over one, whose column the typer names `_0`.
     fn set_operand(&mut self, q: &ast::Query) -> Option<Rel> {
         match &q.set.node {
             ast::QuerySet::Expr(e) if q.order_by.is_none() && q.limit_offset.is_none() => {

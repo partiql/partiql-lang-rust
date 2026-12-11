@@ -2508,22 +2508,43 @@ fn an_outer_side_keeps_what_cannot_be_retyped() {
 }
 
 #[test]
-fn an_outer_side_over_a_failed_side_is_not_retyped() {
-    // The reference typer reports NOT_IMPLEMENTED for retyping a failed side too.
+fn an_outer_side_over_a_failed_side_is_retyped_around_it() {
+    // As the reference typer does: retyping a failed side under an OUTER one reports
+    // NOT_IMPLEMENTED, keeps it, and typing goes on, once for each failed side it retypes at
+    // each set operation that retypes it.
+    let x = "SELECT a FROM t";
     let fail = "(SELECT a FROM t UNION SELECT b FROM t)";
-    for sql in [
-        format!("(SELECT a FROM t OUTER EXCEPT {fail}) UNION SELECT a FROM t"),
-        format!("(SELECT a FROM t OUTER INTERSECT ALL {fail}) UNION ALL SELECT a FROM t"),
+    let (soi, ni) = (
+        ProblemCode::SetOpSchemaIncompatible,
+        ProblemCode::NotImplemented,
+    );
+    for (sql, want) in [
+        (
+            format!("({x} OUTER EXCEPT {fail}) UNION {x}"),
+            vec![soi, ni],
+        ),
+        (
+            format!("({x} OUTER INTERSECT ALL {fail}) UNION ALL {x}"),
+            vec![soi, ni],
+        ),
+        (
+            format!("({x} OUTER EXCEPT {fail}) UNION ({x} OUTER EXCEPT {fail})"),
+            vec![soi, soi, ni, ni],
+        ),
+        (
+            format!("(({x} OUTER EXCEPT {fail}) OUTER EXCEPT {fail}) UNION {x}"),
+            vec![soi, soi, ni, ni],
+        ),
+        // A set operation above retypes it again: no cascade of schema problems.
+        (
+            format!("(({x} OUTER EXCEPT {fail}) UNION {x}) UNION {x}"),
+            vec![soi, ni, ni],
+        ),
     ] {
-        planned(
-            &sql,
-            &[
-                ProblemCode::SetOpSchemaIncompatible,
-                ProblemCode::NotImplemented,
-            ],
-        );
-        let why = message_of(&sql, ProblemCode::NotImplemented);
-        assert!(why.contains("over a failed side"), "{sql}: {why}");
+        let p = planned(&sql, &want);
+        assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])), "{sql}");
+        let why = message_of(&sql, ni);
+        assert!(why.contains("a failed side of an OUTER"), "{sql}: {why}");
     }
 }
 
@@ -2578,6 +2599,24 @@ fn an_outer_side_is_retyped_through_its_parts() {
     assert_eq!(columns(inner), [("_1", big.clone())], "{}", p.dump());
     let (l, rr) = sides(inner);
     assert!(casts(l) && casts(rr) && casts(r), "{}", p.dump());
+}
+
+#[test]
+fn an_outer_side_casts_a_dynamic_value_to_a_collection_of_rows() {
+    // A DYNAMIC value holds no names of its own, so it is cast whole to a column that holds
+    // rows in a collection, as the reference typer casts it (and as NULL is).
+    let p = planned(
+        "(SELECT [{'q': 1}] AS a FROM t OUTER INTERSECT SELECT x.y AS a FROM anything AS x) \
+         UNION SELECT [{'q': 1}] AS a FROM t",
+        &[],
+    );
+    assert_eq!(
+        root(&p).ty(),
+        &bag(row(&[("a", array(row(&[("q", int())])))]))
+    );
+    let (rel, _, _) = set_op_of(&p);
+    let (_, r) = sides(sides(rel).0);
+    assert!(casts(r), "{}", p.dump());
 }
 
 #[test]

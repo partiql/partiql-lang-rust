@@ -31,9 +31,9 @@
 //! sides, also when they differ, as the reference typer retypes them: under an `OUTER`
 //! operation a value is cast only where a `CAST` from its type to the column's is allowed, and
 //! is kept as it is otherwise; a row is rebuilt with the column's names and fields, or kept as
-//! it is when it has another number of fields. One over a failed side (an error node) reports
-//! [`ProblemCode::NotImplemented`], as the reference typer does too, and is an error: the
-//! reference goes on typing past it.
+//! it is when it has another number of fields. A failed side under it (an error node) is kept,
+//! and reports [`ProblemCode::NotImplemented`] each time it is retyped, as the reference typer
+//! reports it; typing goes on.
 
 use partiql_ir::{
     Rel as IrRel, RelField, RelOp as IrRelOp, RelType, Rex as IrRex, RexOp, StructEntry,
@@ -97,21 +97,6 @@ impl Typer<'_> {
                 return self.error_rel(rel);
             }
         };
-        // The reference typer reports that it cannot retype a failed side, here one of an
-        // `OUTER` side (a set operation over a failed side that is not `OUTER` fails itself).
-        // It then goes on typing, reporting that again for each such side it retypes; here the
-        // operation is an error instead.
-        if over_failed_side(&lhs.rel) || over_failed_side(&rhs.rel) {
-            self.report(
-                ProblemCode::NotImplemented,
-                format!(
-                    "not implemented yet: retyping a side of {} that is an OUTER set operation \
-                     over a failed side",
-                    kind.keyword()
-                ),
-            );
-            return self.error_rel(rel);
-        }
         let coerced = match self.coerce_side(lhs.rel, &columns, false) {
             Some(left) => self
                 .coerce_side(rhs.rel, &columns, false)
@@ -211,7 +196,18 @@ impl Typer<'_> {
         // unless an `OUTER` operation in it has sides of other types.
         if rel.ty().fields().iter().map(|f| f.ty()).eq(columns.iter())
             && nested_sides_share_types(&rel)
+            && !holds_error_side(&rel)
         {
+            return Some(rel);
+        }
+        // A side of an `OUTER` operation that is an error node (a failed set operation, or one
+        // that could not be typed at all): the reference typer reports that it cannot retype it,
+        // keeps it, and goes on.
+        if under_outer && is_error_side(&rel) {
+            self.report(
+                ProblemCode::NotImplemented,
+                "not implemented yet: retyping a failed side of an OUTER set operation",
+            );
             return Some(rel);
         }
         let (ty, op) = rel.into_parts();
@@ -445,7 +441,12 @@ impl Typer<'_> {
         }
         if from != ShapeKind::Row || to != ShapeKind::Row {
             // An absent value holds no row: cast to any target (see `coerce_value`).
-            if from != ShapeKind::Unknown && to != ShapeKind::Row && has_row(target) {
+            // Nor do `DYNAMIC` and `VARIANT` values (no names of their own to rename).
+            let unnamed = matches!(
+                from,
+                ShapeKind::Unknown | ShapeKind::Dynamic | ShapeKind::Variant
+            );
+            if !unnamed && to != ShapeKind::Row && has_row(target) {
                 return None;
             }
             if !self.charge(shapes::cast_units(shapes::size(target))) {
@@ -533,34 +534,26 @@ fn outer_union_fields(left: &[RelField], right: &[RelField]) -> Vec<RelField> {
         .collect()
 }
 
-/// Whether an `OUTER` set operation in `rel` (through a `DISTINCT` and nested `OUTER` set
-/// operations) has a side that is an error node: a failed set operation, or a side that could
-/// not be planned or typed at all. Any other set operation
-/// over a failed side failed itself, so the walk stops there.
-fn over_failed_side(rel: &IrRel) -> bool {
+/// Whether `rel` is an error node, as a failed side is.
+fn is_error_side(rel: &IrRel) -> bool {
+    matches!(rel.op(), IrRelOp::Scan { rex, .. } if matches!(rex.op(), RexOp::Error { .. }))
+}
+
+/// Whether `rel` (through a `DISTINCT` and nested set operations) has a side that is an error
+/// node: one of an `OUTER` set operation that failed, or could not be typed at all (any other
+/// set operation over such a side failed itself). Retyping it reports a problem, so a side that
+/// holds one is retyped also when its types are the columns', as the reference typer retypes it.
+fn holds_error_side(rel: &IrRel) -> bool {
     match rel.op() {
-        IrRelOp::Union {
-            left,
-            right,
-            outer: true,
-            ..
+        IrRelOp::Union { left, right, .. }
+        | IrRelOp::Intersect { left, right, .. }
+        | IrRelOp::Except { left, right, .. } => {
+            is_error_side(left)
+                || is_error_side(right)
+                || holds_error_side(left)
+                || holds_error_side(right)
         }
-        | IrRelOp::Intersect {
-            left,
-            right,
-            outer: true,
-            ..
-        }
-        | IrRelOp::Except {
-            left,
-            right,
-            outer: true,
-            ..
-        } => {
-            let failed = |side: &IrRel| matches!(side.op(), IrRelOp::Scan { rex, .. } if matches!(rex.op(), RexOp::Error { .. }));
-            failed(left) || failed(right) || over_failed_side(left) || over_failed_side(right)
-        }
-        IrRelOp::Distinct { input, .. } => over_failed_side(input),
+        IrRelOp::Distinct { input, .. } => holds_error_side(input),
         _ => false,
     }
 }
