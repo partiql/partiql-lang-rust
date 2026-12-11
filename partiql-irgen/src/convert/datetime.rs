@@ -14,7 +14,7 @@
 //!   SQL precision 0 instead: the two defaults differ in the reference too.
 //!
 //! The reference rejects other text, an offset `-00:00` and an offset beyond 18 hours, and
-//! reports an [`ProblemCode::InternalError`](crate::ProblemCode::InternalError); so does this
+//! reports a [`ProblemCode::InternalError`](crate::ProblemCode::InternalError); so does this
 //! planner, for the literal. Its parser rejects text not of the form and a time zone clause the
 //! text does not agree with (the typing records have text not of the form); its planner rejects
 //! text of the form that is no value, such as `2023-02-29`, `24:00:00` or those offsets (no
@@ -170,8 +170,11 @@ fn form(parts: &[ast::CustomTypePart]) -> Result<(Form, Option<usize>, ZoneClaus
         None => None,
         Some([ast::CustomTypeParam::Lit(l)]) => match types::time_precision(l) {
             Ok(p) => Some(p),
-            Err(TypeError::Invalid(why) | TypeError::NotImplemented(why)) => {
-                return Err(LitError::InvalidType(why))
+            Err(TypeError::Invalid(why)) => return Err(LitError::InvalidType(why)),
+            // The shared check reports only invalid precisions today; anything it cannot
+            // convert is not converted here either, as for a CAST target.
+            Err(TypeError::NotImplemented(_)) => {
+                return Err(not_converted("a datetime literal with this precision"))
             }
         },
         // A type, not a literal (`TIME(INT)`), is no precision at all.
@@ -484,7 +487,7 @@ mod tests {
     /// Each rejection says why, in its own words.
     #[test]
     fn messages() {
-        let time = |parts: &[ast::CustomTypePart], text: &str| literal(parts, text).unwrap_err();
+        let err = |parts: &[ast::CustomTypePart], text: &str| literal(parts, text).unwrap_err();
         let starts = |e: LitError, prefix: &str| match e {
             LitError::Rejected(m) | LitError::InvalidType(m) => {
                 assert!(
@@ -500,12 +503,12 @@ mod tests {
             }
         };
         let tz = [name("TIME"), name("WITH"), name("TIME"), name("ZONE")];
-        starts(time(&tz, "12:00:00"), NEEDS_OFFSET);
+        starts(err(&tz, "12:00:00"), NEEDS_OFFSET);
         let no_tz = [name("TIME"), name("WITHOUT"), name("TIME"), name("ZONE")];
-        starts(time(&no_tz, "12:00:00+01:00"), TAKES_NO_OFFSET);
-        starts(time(&[name("TIME")], "12:00"), "not a TIME:");
+        starts(err(&no_tz, "12:00:00+01:00"), TAKES_NO_OFFSET);
+        starts(err(&[name("TIME")], "12:00"), "not a TIME:");
         starts(
-            time(&[with_precision("TIME", 10)], "12:00:00"),
+            err(&[with_precision("TIME", 10)], "12:00:00"),
             "the precision of a time or timestamp type must be from 0 to 9",
         );
         let two = ast::CustomTypePart::Parameterized(
@@ -518,7 +521,7 @@ mod tests {
                 ast::CustomTypeParam::Lit(ast::Lit::Int32Lit(4)),
             ],
         );
-        starts(time(&[two], "12:00:00"), ONE_PRECISION);
+        starts(err(&[two], "12:00:00"), ONE_PRECISION);
         let decimal = ast::CustomTypePart::Parameterized(
             ast::SymbolPrimitive {
                 value: "TIME".to_string(),
@@ -529,15 +532,15 @@ mod tests {
             ))],
         );
         starts(
-            time(&[decimal], "12:00:00"),
+            err(&[decimal], "12:00:00"),
             "a type parameter must be an integer",
         );
         starts(
-            time(&[with_precision("DATE", 3)], "2024-01-01"),
+            err(&[with_precision("DATE", 3)], "2024-01-01"),
             "a DATE literal with a precision",
         );
         starts(
-            time(
+            err(
                 &[name("DATE"), name("WITH"), name("TIME"), name("ZONE")],
                 "2024-01-01",
             ),

@@ -34,10 +34,10 @@ pub(crate) enum TypeError {
 }
 
 /// The largest precision of a `DECIMAL`.
-pub(super) const MAX_DECIMAL_PRECISION: u64 = 38;
+const MAX_DECIMAL_PRECISION: u64 = 38;
 
 /// The largest precision of a `TIME` or `TIMESTAMP` (nanoseconds).
-pub(super) const MAX_TIME_PRECISION: u64 = 9;
+const MAX_TIME_PRECISION: u64 = 9;
 
 /// The largest length of a character or binary string type.
 const MAX_LENGTH: u64 = i32::MAX as u64;
