@@ -291,8 +291,8 @@ impl Typer<'_> {
                 };
                 IrRel::project(rel_ty, input, projections)
             }
-            // A set operation's sides, which are no SELECTs of their own, keep their exclusions
-            // typed as the SELECT over it.
+            // A set operation's sides, which are no SELECTs of their own, have their exclusions
+            // retyped as the SELECT over it.
             op @ (IrRelOp::Union { .. } | IrRelOp::Intersect { .. } | IrRelOp::Except { .. }) => {
                 super::setops::map_set_op_sides(rel_ty, op, |side| {
                     Some(self.retype_exclusions(side, ty))

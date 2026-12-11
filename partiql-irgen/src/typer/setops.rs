@@ -17,7 +17,8 @@
 //! nothing.
 //!
 //! A side's EXCLUDE variables are typed as the result of the `SELECT` over the set operation, as
-//! the variables of any query block are typed as their `SELECT`'s (see [`super::exclude`]).
+//! the variables of a query block are typed as their `SELECT`'s, except in a scalar subquery (see
+//! [`super::exclude`]).
 //!
 //! An `OUTER` set operation, as in the reference typing results, neither checks its sides
 //! against each other nor casts them: `OUTER INTERSECT` and `OUTER EXCEPT` have the left side's
