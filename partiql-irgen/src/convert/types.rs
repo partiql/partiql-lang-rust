@@ -115,32 +115,50 @@ fn custom(parts: &[ast::CustomTypePart]) -> Result<PartiqlShape, TypeError> {
     if !is_regular(head) {
         return Err(not_implemented(&head.value));
     }
-    let rest: Vec<Option<&str>> = parts[1..]
+    match zone_clause(&parts[1..]) {
+        Some(ZoneClause::Unwritten) => named(&head.value, &params),
+        Some(ZoneClause::With) => zoned(&head.value, &params),
+        Some(ZoneClause::Without) => match head.value.to_ascii_uppercase().as_str() {
+            "TIME" | "TIMESTAMP" => named(&head.value, &params),
+            _ => Err(not_implemented(&head.value)),
+        },
+        None => Err(not_implemented(&head.value)),
+    }
+}
+
+/// The time zone clause written after a type's name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum ZoneClause {
+    Unwritten,
+    With,
+    Without,
+}
+
+/// The time zone clause of the words after a type's name: none, `WITH TIME ZONE` or
+/// `WITHOUT TIME ZONE`; `None` for other words.
+pub(super) fn zone_clause(rest: &[ast::CustomTypePart]) -> Option<ZoneClause> {
+    let words: Vec<&str> = rest
         .iter()
         .map(|p| match p {
             ast::CustomTypePart::Name(n) if is_regular(n) => Some(n.value.as_str()),
             _ => None,
         })
-        .collect();
-    let with_time_zone = ["WITH", "TIME", "ZONE"];
-    let words_match = |words: &[&str]| {
-        rest.len() == words.len()
-            && rest
+        .collect::<Option<_>>()?;
+    let is = |clause: &[&str]| {
+        words.len() == clause.len()
+            && words
                 .iter()
-                .zip(words)
-                .all(|(r, w)| r.is_some_and(|r| r.eq_ignore_ascii_case(w)))
+                .zip(clause)
+                .all(|(w, c)| w.eq_ignore_ascii_case(c))
     };
-    if rest.is_empty() {
-        named(&head.value, &params)
-    } else if words_match(&with_time_zone) {
-        zoned(&head.value, &params)
-    } else if words_match(&["WITHOUT", "TIME", "ZONE"]) {
-        match head.value.to_ascii_uppercase().as_str() {
-            "TIME" | "TIMESTAMP" => named(&head.value, &params),
-            _ => Err(not_implemented(&head.value)),
-        }
+    if words.is_empty() {
+        Some(ZoneClause::Unwritten)
+    } else if is(&["WITH", "TIME", "ZONE"]) {
+        Some(ZoneClause::With)
+    } else if is(&["WITHOUT", "TIME", "ZONE"]) {
+        Some(ZoneClause::Without)
     } else {
-        Err(not_implemented(&head.value))
+        None
     }
 }
 

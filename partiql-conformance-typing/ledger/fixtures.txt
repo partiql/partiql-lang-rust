@@ -352,6 +352,8 @@ tpc_ds/query93
 tpc_ds/query96
 tpc_ds/query97
 tpc_ds/tpc-ds-01
+tpc_h/tpc-h-07
+tpc_h/tpc-h-08
 tpc_h/tpc-h-09
 tpc_h/tpc-h-17
 tpc_h/tpc-h-21

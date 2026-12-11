@@ -252,6 +252,7 @@ unionSchemaCases/UNION_INT_and_DECIMAL:_SELECT_a_FROM_<<{'a':_1}>>_UNION_SELECT_
 unionSchemaCases/UNION_INT_and_DOUBLE:_SELECT_a_FROM_<<{'a':_1}>>_UNION_SELECT_a_FROM_<<{'a':_1.0e0}>>_is_bag<row(a_double)>
 unionSchemaCases/UNION_INT_and_INT:_SELECT_a_FROM_<<{'a':_1}>>_UNION_SELECT_a_FROM_<<{'a':_2}>>_is_bag<row(a_integer)>
 unionSchemaCases/UNION_STRING_and_STRING:_SELECT_a_FROM_<<{'a':_'x'}>>_UNION_SELECT_a_FROM_<<{'a':_'y'}>>_is_bag<row(a_string)>
+unionSchemaCases/UNION_TIMESTAMP_and_TIMESTAMPZ:_SELECT_a_FROM_<<{'a':_TIMESTAMP_'2024-01-01_00:00:00'}>>_UNION_SELECT_a_FROM_<<{'a':_TIMESTAMP_WITH_TIME_ZONE_'2024-01-01_00:00:00+00:00'}>>_is_bag<row(a_timestamp_tz(6))>
 unionSchemaCases/UNION_multi-column_same_types:_SELECT_a,_b_FROM_<<{'a':_1,_'b':_'x'}>>_UNION_SELECT_a,_b_FROM_<<{'a':_2,_'b':_'y'}>>_is_bag<row(a_integer,_b_string)>
 unionSchemaCases/UNION_multi-column_with_coercion:_SELECT_a,_b_FROM_<<{'a':_1,_'b':_1.0}>>_UNION_SELECT_a,_b_FROM_<<{'a':_CAST(1_AS_BIGINT),_'b':_2.0}>>_is_bag<row(a_bigint,_b_decimal(2,_1))>
 unpivotCases/UNPIVOT:_SELECT_VALUE_v_FROM_UNPIVOT_{_'a':_2_}_AS_v_AT_attr_WHERE_attr_=_'a'_is_bag<integer>

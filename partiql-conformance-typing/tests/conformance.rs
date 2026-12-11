@@ -195,9 +195,9 @@ fn checker_reads_problems() {
     assert_eq!(reading(ProblemCode::Experimental), Reading::Note);
     assert_eq!(reading(ProblemCode::FeatureNotSupported), Reading::NotTyped);
     let session = Session::empty();
-    match IrgenChecker.check("DATE '2020-01-01'", &session) {
+    match IrgenChecker.check("INTERVAL '1' DAY", &session) {
         Typed::Unsupported(why) => assert!(why.contains("NOT_IMPLEMENTED"), "{why}"),
-        other => panic!("a typed literal: {other:?}"),
+        other => panic!("an interval literal: {other:?}"),
     }
     // A call no overload takes is a type error.
     match IrgenChecker.check("1 & 'x'", &session) {
