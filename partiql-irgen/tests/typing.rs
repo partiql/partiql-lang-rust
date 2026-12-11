@@ -2669,26 +2669,21 @@ fn an_outer_side_casts_a_dynamic_value_to_a_collection_of_rows() {
 #[test]
 fn an_outer_side_casts_a_dynamic_row_whole() {
     // As the reference typer does (a CAST from DYNAMIC to a row is allowed): the `SELECT *` of
-    // a DYNAMIC table is cast whole to the column's row. Its spread is typed DYNAMIC, the
-    // known exception to the plan's invariants (see the crate docs), so the plan is not
-    // validated here.
-    let sql = "(SELECT a FROM t OUTER INTERSECT SELECT * FROM anything) UNION SELECT a FROM t";
-    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
-    let mut problems = Collector::default();
-    let out = Planner::default()
-        .plan(&session(), &parsed, &mut problems)
-        .unwrap();
-    assert!(problems.problems.is_empty(), "{:?}", problems.problems);
-    assert_eq!(root(&out.plan).ty(), &bag(row(&[("a", int())])));
-    let (rel, _, _) = set_op_of(&out.plan);
+    // a DYNAMIC table is cast whole to the column's row.
+    let p = planned(
+        "(SELECT a FROM t OUTER INTERSECT SELECT * FROM anything) UNION SELECT a FROM t",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
+    let (rel, _, _) = set_op_of(&p);
     let (_, r) = sides(sides(rel).0);
     let RelOp::Project { projections, .. } = r.op() else {
-        panic!("{}", out.plan.dump());
+        panic!("{}", p.dump());
     };
     assert!(
         matches!(projections[0].op(), RexOp::Cast { .. }),
         "{}",
-        out.plan.dump()
+        p.dump()
     );
 }
 
