@@ -2779,6 +2779,49 @@ fn exclude_paths_into_a_dynamic_or_variant_value_match() {
     );
 }
 
+/// The operator, ALL and OUTER flags of each set operation under the plan's root SELECT,
+/// outermost first, left side before right.
+fn set_op_flags(plan: &Plan) -> Vec<(&'static str, bool, bool)> {
+    fn walk(rel: &Rel, out: &mut Vec<(&'static str, bool, bool)>) {
+        let (op, all, outer, left, right) = match rel.op() {
+            RelOp::Union {
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => ("UNION", *all, *outer, left, right),
+            RelOp::Intersect {
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => ("INTERSECT", *all, *outer, left, right),
+            RelOp::Except {
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => ("EXCEPT", *all, *outer, left, right),
+            RelOp::Project { input, .. } | RelOp::Distinct { input, .. } => {
+                return walk(input, out);
+            }
+            _ => return,
+        };
+        out.push((op, all, outer));
+        walk(left, out);
+        walk(right, out);
+    }
+    let RexOp::Select { input, .. } = root(plan).op() else {
+        panic!("{}", plan.dump());
+    };
+    let mut out = Vec::new();
+    walk(input, &mut out);
+    out
+}
+
 /// The exclusions of every `RelExclude` in `plan`, in plan order.
 fn all_exclusions(plan: &Plan) -> Vec<&partiql_ir::Exclusion> {
     struct Find<'a>(Vec<&'a partiql_ir::Exclusion>);
@@ -2813,21 +2856,43 @@ fn all_exclusions(plan: &Plan) -> Vec<&partiql_ir::Exclusion> {
 #[test]
 fn an_exclude_variable_of_a_set_operation_side_is_typed_as_its_select() {
     // As in the reference typer: a side is no SELECT of its own, so its exclusion variables are
-    // typed as the SELECT over the set operation, nested sides and OUTER ones too.
-    for (sql, count) in [
-        ("SELECT * EXCLUDE t.a FROM t UNION SELECT b FROM t", 1),
+    // typed as the SELECT over the set operation, nested sides and OUTER ones too. Each set
+    // operation keeps its ALL and OUTER flags (operator, all, outer; outermost first).
+    for (sql, count, ops) in [
+        (
+            "SELECT * EXCLUDE t.a FROM t UNION SELECT b FROM t",
+            1,
+            vec![("UNION", false, false)],
+        ),
         (
             "SELECT b FROM t INTERSECT ALL SELECT DISTINCT * EXCLUDE t.a FROM t",
             1,
+            vec![("INTERSECT", true, false)],
         ),
         (
             "(SELECT * EXCLUDE t.a FROM t EXCEPT SELECT b FROM t) UNION SELECT * EXCLUDE x.a FROM t AS x",
             2,
+            vec![("UNION", false, false), ("EXCEPT", false, false)],
         ),
-        ("SELECT * EXCLUDE t.a FROM t OUTER UNION SELECT b FROM t", 1),
+        (
+            "SELECT * EXCLUDE t.a FROM t OUTER UNION SELECT b FROM t",
+            1,
+            vec![("UNION", false, true)],
+        ),
+        (
+            "SELECT * EXCLUDE t.a FROM t OUTER INTERSECT ALL SELECT b FROM t",
+            1,
+            vec![("INTERSECT", true, true)],
+        ),
+        (
+            "SELECT * EXCLUDE t.a FROM t OUTER EXCEPT SELECT b FROM t",
+            1,
+            vec![("EXCEPT", false, true)],
+        ),
     ] {
         let p = planned(sql, &[]);
         assert_eq!(root(&p).ty(), &bag(row(&[("b", string())])), "{sql}");
+        assert_eq!(set_op_flags(&p), ops, "{sql}: {}", p.dump());
         let ex = all_exclusions(&p);
         assert_eq!(ex.len(), count, "{sql}: {}", p.dump());
         for e in ex {

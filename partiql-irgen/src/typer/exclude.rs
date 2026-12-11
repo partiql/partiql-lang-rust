@@ -10,16 +10,17 @@
 //! - on an `ARRAY` or `BAG`, a collection wildcard (`[*]`) applies the rest of the path to the
 //!   element type, and removes nothing when it is the last step; an index (`[n]`) changes no
 //!   type;
-//! - a path that matches nothing (a missing field; a struct step on a value that is not a
-//!   `ROW`, an open `STRUCT` included; a collection step on one that is not a collection)
-//!   reports [`ProblemCode::InvalidExcludePath`] and changes no type; a path that reaches a
-//!   `DYNAMIC` or `VARIANT` value matches, as in the reference typer (no record has one), and
-//!   changes no type either; a path whose variable is no binding, or names several, also
+//! - a path that matches nothing (a missing field; a struct step on a value that is neither a
+//!   `ROW` nor `DYNAMIC` or `VARIANT`, an open `STRUCT` included; a collection step on one that
+//!   is neither a collection nor `DYNAMIC` or `VARIANT`) reports
+//!   [`ProblemCode::InvalidExcludePath`] and changes no type; a path that reaches a `DYNAMIC` or
+//!   `VARIANT` value matches, following the reference typer's rule (no reference result
+//!   exercises it), and changes no type either; a path whose variable is no binding, or names several, also
 //!   reports [`ProblemCode::VarRefNotFound`], and is left out;
 //! - each exclusion's variable is typed as the result of the enclosing `SELECT` (see
 //!   [`Typer::retype_exclusions`]); in a set operation's side, which is no `SELECT` of its own,
-//!   as the result of the `SELECT` over the set operation, as in the reference typer (no record
-//!   has EXCLUDE there).
+//!   as the result of the `SELECT` over the set operation, following the reference typer's rule
+//!   (no reference result has EXCLUDE there).
 
 use partiql_catalog::typed::equals_ignore_case;
 use partiql_ir::{Exclusion, ExclusionItem, Rel as IrRel, RelField, RelOp as IrRelOp, RelType};
