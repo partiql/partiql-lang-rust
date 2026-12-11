@@ -221,16 +221,19 @@ impl Converter<'_> {
                                 || n.value.eq_ignore_ascii_case("TIMESTAMP")) =>
                     {
                         match ps.as_slice() {
-                            [ast::CustomTypeParam::Lit(l)] => {
-                                if let Err(
-                                    types::TypeError::Invalid(why)
-                                    | types::TypeError::NotImplemented(why),
-                                ) = types::time_precision(l)
-                                {
+                            [ast::CustomTypeParam::Lit(l)] => match types::time_precision(l) {
+                                Ok(_) => {}
+                                Err(types::TypeError::Invalid(why)) => {
                                     self.report(Problem::new(ProblemCode::InvalidType, why));
                                     return Rex::Failed(Box::new(self.expr(&t.value)));
                                 }
-                            }
+                                // As for a `CAST` target; the shared check reports only invalid
+                                // precisions today.
+                                Err(types::TypeError::NotImplemented(why)) => {
+                                    self.not_implemented(&format!("IS {why}"));
+                                    return Rex::Failed(Box::new(self.expr(&t.value)));
+                                }
+                            },
                             // A type, not a literal (`TIME(INT)`), or more than one.
                             _ => {
                                 self.not_implemented("this IS predicate");

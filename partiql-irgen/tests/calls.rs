@@ -1035,52 +1035,67 @@ fn the_default_trim_characters_have_no_width() {
     assert_eq!(chars_span("TRIM(BOTH ' ' FROM x)"), (10, 13));
 }
 
-/// A precision the parser does not take (out of range, not an integer) is an invalid type in
-/// `IS TIME(p)`, with the message of a `CAST` target, and the operand is still planned; the
-/// text cannot write such a precision, so the test edits the parsed statement.
+/// A precision the parser does not take is reported and the operand is still planned; the text
+/// cannot write such a precision, so the test edits the parsed statement. One out of range or
+/// not an integer is an invalid type, with the message of a `CAST` target; a type for a
+/// precision (`TIME(INT)`) or two precisions are not implemented.
 #[test]
 fn a_datetime_type_test_with_a_bad_precision_is_an_invalid_type() {
     use partiql_ast::ast;
-    for (bad, message) in [
+    let lit = ast::CustomTypeParam::Lit;
+    let cases = [
         (
-            ast::Lit::Int32Lit(10),
+            vec![lit(ast::Lit::Int32Lit(10))],
+            ProblemCode::InvalidType,
             "the precision of a time or timestamp type must be from 0 to 9",
         ),
         (
-            ast::Lit::DecimalLit(rust_decimal::Decimal::new(15, 1)),
+            vec![lit(ast::Lit::DecimalLit(rust_decimal::Decimal::new(15, 1)))],
+            ProblemCode::InvalidType,
             "a type parameter must be an integer",
         ),
-    ] {
-        let mut parsed = partiql_parser::Parser::default()
-            .parse("nope IS TIME(3)")
-            .unwrap();
-        let ast::Statement::Query(q) = &mut parsed.statements[0].node else {
-            panic!("not a query")
-        };
-        let ast::QuerySet::Expr(e) = &mut q.query.node.set.node else {
-            panic!("not an expression")
-        };
-        let ast::Expr::IsType(is) = &mut **e else {
-            panic!("not IS: {e:?}")
-        };
-        let ast::Type::CustomType(ty) = &mut is.node.ty else {
-            panic!("not a custom type")
-        };
-        let Some(ast::CustomTypePart::Parameterized(_, params)) = ty.parts.first_mut() else {
-            panic!("no precision")
-        };
-        params[0] = ast::CustomTypeParam::Lit(bad.clone());
-        let mut problems = Collector::default();
-        Planner::default()
-            .plan_statement(&session(), &parsed.statements[0].node, &mut problems)
-            .unwrap();
-        let codes: Vec<_> = problems.problems.iter().map(|p| p.code()).collect();
-        assert_eq!(
-            codes,
-            [ProblemCode::InvalidType, ProblemCode::VarRefNotFound],
-            "{bad:?}"
-        );
-        assert_eq!(problems.problems[0].message(), message, "{bad:?}");
+        (
+            vec![ast::CustomTypeParam::Type(ast::Type::Integer4Type)],
+            ProblemCode::NotImplemented,
+            "not implemented yet: this IS predicate",
+        ),
+        (
+            vec![lit(ast::Lit::Int32Lit(3)), lit(ast::Lit::Int32Lit(4))],
+            ProblemCode::NotImplemented,
+            "not implemented yet: this IS predicate",
+        ),
+    ];
+    for sql in ["nope IS TIME(3)", "nope IS TIMESTAMP(3)"] {
+        for (bad, code, message) in &cases {
+            let mut parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+            let ast::Statement::Query(q) = &mut parsed.statements[0].node else {
+                panic!("not a query")
+            };
+            let ast::QuerySet::Expr(e) = &mut q.query.node.set.node else {
+                panic!("not an expression")
+            };
+            let ast::Expr::IsType(is) = &mut **e else {
+                panic!("not IS: {e:?}")
+            };
+            let ast::Type::CustomType(ty) = &mut is.node.ty else {
+                panic!("not a custom type")
+            };
+            let Some(ast::CustomTypePart::Parameterized(_, params)) = ty.parts.first_mut() else {
+                panic!("no precision")
+            };
+            *params = bad.clone();
+            let mut problems = Collector::default();
+            Planner::default()
+                .plan_statement(&session(), &parsed.statements[0].node, &mut problems)
+                .unwrap();
+            let codes: Vec<_> = problems.problems.iter().map(|p| p.code()).collect();
+            assert_eq!(
+                codes,
+                [*code, ProblemCode::VarRefNotFound],
+                "{sql}: {bad:?}"
+            );
+            assert_eq!(problems.problems[0].message(), *message, "{sql}: {bad:?}");
+        }
     }
 }
 
@@ -1118,7 +1133,7 @@ fn a_datetime_type_test_ignores_the_precision() {
 }
 
 /// `SUBSTRING(x FOR l)` starts at 1: the reference's planner plans `substring(x, 1, l)`, the
-/// start a literal typed `NUMERIC(38, 0)` (no typing record has this form yet).
+/// start a literal typed `DECIMAL(38, 0)` (no typing record has this form yet).
 #[test]
 fn substring_for_a_length_alone_starts_at_one() {
     let (p, problems) = plan("SUBSTRING('abc' FOR 2)");
