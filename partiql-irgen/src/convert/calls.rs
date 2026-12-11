@@ -13,8 +13,13 @@
 //!   precision or scale written in the type passed first;
 //! - `TRIM`, `POSITION`, `EXTRACT`, `DATE_ADD`, `DATE_DIFF` and `COLL_<agg>` are routines named
 //!   by their form (`trim_leading_chars`, `extract_year`, `date_add_day`, `coll_sum_distinct`,
-//!   ...); `SUBSTRING(x FROM s [FOR l])` is the routine `substring(x, s [, l])`;
+//!   ...); `SUBSTRING(x FROM s [FOR l])` is the routine `substring(x, s [, l])` and
+//!   `SUBSTRING(x FOR l)` is `substring(x, 1, l)`;
 //! - `CURRENT_USER` and `CURRENT_DATE` are `current_user()` and `current_date()`.
+//!
+//! `TRIM(<spec> FROM x)` without characters, `SUBSTRING(x FOR l)` and `IS TIME(p)` or
+//! `IS TIMESTAMP(p)` follow the reference's planner source: no typing record has these forms
+//! yet.
 //!
 //! `CAST`, `CASE`, `COALESCE` and `NULLIF` have their own plan nodes. Any other call is a call
 //! of the routine its name names.
@@ -203,8 +208,45 @@ impl Converter<'_> {
             T::ListType => ("LIST", vec![]),
             T::BagType => ("BAG", vec![]),
             T::CustomType(c) => {
-                let words: Option<Vec<&str>> = c
-                    .parts
+                // `TIME(p)` and `TIMESTAMP(p)`, with no time zone clause or `WITHOUT TIME ZONE`:
+                // the reference tests the type without its precision, whatever it is. A
+                // precision out of range or not an integer is rejected here as in a `CAST`
+                // target, which is this planner's own choice; only an AST built by hand has
+                // one, since the parser rejects them. The operand is still planned, so that its
+                // own problems are reported.
+                let parts = match c.parts.split_first() {
+                    Some((ast::CustomTypePart::Parameterized(n, ps), rest))
+                        if is_regular(n)
+                            && (n.value.eq_ignore_ascii_case("TIME")
+                                || n.value.eq_ignore_ascii_case("TIMESTAMP")) =>
+                    {
+                        match ps.as_slice() {
+                            [ast::CustomTypeParam::Lit(l)] => match types::time_precision(l) {
+                                Ok(_) => {}
+                                Err(types::TypeError::Invalid(why)) => {
+                                    self.report(Problem::new(ProblemCode::InvalidType, why));
+                                    return Rex::Failed(Box::new(self.expr(&t.value)));
+                                }
+                                // As for a `CAST` target; the shared check reports only invalid
+                                // precisions today.
+                                Err(types::TypeError::NotImplemented(why)) => {
+                                    self.not_implemented(&format!("IS {why}"));
+                                    return Rex::Failed(Box::new(self.expr(&t.value)));
+                                }
+                            },
+                            // A type, not a literal (`TIME(INT)`), or more than one.
+                            _ => {
+                                self.not_implemented("this IS predicate");
+                                return Rex::Failed(Box::new(self.expr(&t.value)));
+                            }
+                        }
+                        std::iter::once(ast::CustomTypePart::Name(n.clone()))
+                            .chain(rest.iter().cloned())
+                            .collect()
+                    }
+                    _ => c.parts.clone(),
+                };
+                let words: Option<Vec<&str>> = parts
                     .iter()
                     .map(|p| match p {
                         ast::CustomTypePart::Name(n) if is_regular(n) => Some(n.value.as_str()),
@@ -418,12 +460,26 @@ impl Converter<'_> {
                 };
                 let (routine, chars) = match &chars.node {
                     ast::CallArg::Positional(chars) => ("trim_chars", chars),
-                    ast::CallArg::Named(n) => match n.name.value.to_ascii_uppercase().as_str() {
-                        "LEADING" => ("trim_leading_chars", &n.value),
-                        "TRAILING" => ("trim_trailing_chars", &n.value),
-                        "BOTH" => ("trim_chars", &n.value),
-                        _ => return self.not_implemented("this TRIM form"),
-                    },
+                    ast::CallArg::Named(n) => {
+                        // `TRIM(<spec> FROM x)`: the parser writes the default characters, a
+                        // `' '` of no width; the reference plans the routine without them. This
+                        // relies on the preprocessor giving its synthesized tokens no width (see
+                        // `the_default_trim_characters_have_no_width`, which pins it).
+                        let unwritten = self.is_synthesized(&n.value);
+                        match (n.name.value.to_ascii_uppercase().as_str(), unwritten) {
+                            ("LEADING", true) => {
+                                return builtin("trim_leading", vec![self.expr(x)])
+                            }
+                            ("TRAILING", true) => {
+                                return builtin("trim_trailing", vec![self.expr(x)])
+                            }
+                            ("BOTH", true) => return builtin("trim", vec![self.expr(x)]),
+                            ("LEADING", false) => ("trim_leading_chars", &n.value),
+                            ("TRAILING", false) => ("trim_trailing_chars", &n.value),
+                            ("BOTH", false) => ("trim_chars", &n.value),
+                            _ => return self.not_implemented("this TRIM form"),
+                        }
+                    }
                     _ => return self.not_implemented("this TRIM form"),
                 };
                 let args = vec![self.expr(x), self.expr(chars)];
@@ -433,15 +489,33 @@ impl Converter<'_> {
         }
     }
 
-    /// `SUBSTRING(x FROM s [FOR l])`; other forms are calls of `substring` by name.
+    /// Whether `e` is the `' '` literal the parser writes into `TRIM(<spec> FROM x)`: a literal
+    /// of no width in the text. Without the parser's locations, it is taken as written.
+    fn is_synthesized(&self, e: &ast::Expr) -> bool {
+        let ast::Expr::Lit(l) = e else {
+            return false;
+        };
+        matches!(&l.node, ast::Lit::CharStringLit(s) if s == " ")
+            && self
+                .locations
+                .and_then(|m| m.get(&l.id))
+                .is_some_and(|loc| loc.start == loc.end)
+    }
+
+    /// `SUBSTRING(x FROM s [FOR l])` and `SUBSTRING(x FOR l)`, which starts at 1. The start
+    /// of `SUBSTRING(x FOR l)` is a literal 1 typed `DECIMAL(38, 0)`, the type the reference's
+    /// planner gives it (no typing record has this form yet); its value is a decimal, where
+    /// the reference holds an integer, so that the value is of its type. Other forms are calls
+    /// of `substring` by name.
     fn substring(&mut self, c: &ast::Call) -> Rex {
         let parts = match c.args.as_slice() {
-            [x, from] => match (&x.node, named_arg(from, "FROM")) {
-                (ast::CallArg::Positional(x), Some(s)) => Some((x, s, None)),
+            [x, arg] => match (&x.node, named_arg(arg, "FROM"), named_arg(arg, "FOR")) {
+                (ast::CallArg::Positional(x), Some(s), _) => Some((x, Some(s), None)),
+                (ast::CallArg::Positional(x), _, Some(l)) => Some((x, None, Some(l))),
                 _ => None,
             },
             [x, from, len] => match (&x.node, named_arg(from, "FROM"), named_arg(len, "FOR")) {
-                (ast::CallArg::Positional(x), Some(s), Some(l)) => Some((x, s, Some(l))),
+                (ast::CallArg::Positional(x), Some(s), Some(l)) => Some((x, Some(s), Some(l))),
                 _ => None,
             },
             _ => None,
@@ -449,7 +523,18 @@ impl Converter<'_> {
         let Some((x, s, l)) = parts else {
             return self.routine(c);
         };
-        let mut args = vec![self.expr(x), self.expr(s)];
+        let x = self.expr(x);
+        let start = match s {
+            Some(s) => self.expr(s),
+            None => Rex::Lit(
+                Value::from(rust_decimal::Decimal::ONE),
+                LitType::Decimal {
+                    precision: types::MAX_DECIMAL_PRECISION as usize,
+                    scale: 0,
+                },
+            ),
+        };
+        let mut args = vec![x, start];
         if let Some(l) = l {
             args.push(self.expr(l));
         }

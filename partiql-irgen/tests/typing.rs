@@ -207,6 +207,125 @@ fn literals() {
     assert_eq!(ty("MISSING"), PartiqlShape::Undefined);
 }
 
+/// Datetime literals are typed as in the reference typing results: the precision written, else
+/// 6, and an offset in the text makes the type one with a time zone.
+#[test]
+fn datetime_literals() {
+    use partiql_value::{DateTime, Value};
+    use std::num::NonZeroU8;
+    let lit = |sql: &str| {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let rex = root(&p).clone();
+        let RexOp::Lit { value, .. } = rex.op() else {
+            panic!("{sql}: not a literal: {}", p.dump());
+        };
+        (value.clone(), rex.ty().clone())
+    };
+    let jan = NonZeroU8::new(1).unwrap();
+    let of = |s| PartiqlShape::of(s);
+    assert_eq!(
+        lit("DATE '2024-01-01'"),
+        (
+            Value::from(DateTime::from_ymd(2024, jan, 1)),
+            of(Static::Date)
+        )
+    );
+    assert_eq!(
+        lit("TIME '12:30:00.25'"),
+        (
+            Value::from(DateTime::from_hms_nano(12, 30, 0, 250_000_000)),
+            of(Static::Time(6))
+        )
+    );
+    assert_eq!(lit("TIME (3) '12:30:00'").1, of(Static::Time(3)));
+    assert_eq!(
+        lit("TIME WITHOUT TIME ZONE '12:30:00'").1,
+        of(Static::Time(6))
+    );
+    assert_eq!(
+        lit("TIME WITH TIME ZONE '12:30:00+01:00'"),
+        (
+            Value::from(DateTime::from_hms_nano_tz(12, 30, 0, 0, Some(1), Some(0))),
+            of(Static::TimeTz(6))
+        )
+    );
+    assert_eq!(lit("TIME '12:30:00-01:00'").1, of(Static::TimeTz(6)));
+    assert_eq!(
+        lit("TIMESTAMP '2024-01-01 00:00:00'"),
+        (
+            Value::from(DateTime::from_ymdhms_nano_offset_minutes(
+                2024, jan, 1, 0, 0, 0, 0, None
+            )),
+            of(Static::Timestamp(6))
+        )
+    );
+    assert_eq!(
+        lit("TIMESTAMP(0) WITH TIME ZONE '2024-01-01 00:00:00+00:00'"),
+        (
+            Value::from(DateTime::from_ymdhms_nano_offset_minutes(
+                2024,
+                jan,
+                1,
+                0,
+                0,
+                0,
+                0,
+                Some(0)
+            )),
+            of(Static::TimestampTz(0))
+        )
+    );
+    assert_eq!(
+        lit("TIMESTAMP '2024-01-01 00:00:00+05:45'").1,
+        of(Static::TimestampTz(6))
+    );
+    // Inside a collection literal too.
+    assert_eq!(ty("[DATE '2024-01-01']"), array(of(Static::Date)));
+}
+
+/// A datetime literal the reference rejects is an error node: text that is not a value of its
+/// type is an internal error there, a precision out of range an invalid type; an interval or
+/// a type form the reference does not parse is not implemented.
+///
+/// Only text not of the literal's form (`DATE ':2'`) has a typing record (`tpc_h/tpc-h-03`).
+/// The other rows follow the reference's parser and planner source, not a record: a record
+/// that disagrees with one of them is new information, not a regression.
+#[test]
+fn datetime_literals_the_reference_rejects() {
+    for (sql, code) in [
+        ("DATE '2023-02-29'", ProblemCode::InternalError),
+        ("DATE ':2'", ProblemCode::InternalError),
+        ("TIME '24:00:00'", ProblemCode::InternalError),
+        ("TIME WITH TIME ZONE '12:00:00'", ProblemCode::InternalError),
+        (
+            "TIME WITHOUT TIME ZONE '12:00:00+01:00'",
+            ProblemCode::InternalError,
+        ),
+        (
+            "TIMESTAMP '2024-01-01T00:00:00'",
+            ProblemCode::InternalError,
+        ),
+        (
+            "TIMESTAMP '2024-01-01 00:00:00-00:00'",
+            ProblemCode::InternalError,
+        ),
+        // The reference's parser rejects this as it rejects malformed text; this planner reports
+        // the code of a CAST target's precision instead, on purpose (see `convert/datetime.rs`).
+        ("TIME (10) '12:00:00'", ProblemCode::InvalidType),
+        ("INTERVAL '1' DAY", ProblemCode::NotImplemented),
+        ("DATE (3) '2024-01-01'", ProblemCode::NotImplemented),
+    ] {
+        let (p, problems) = plan(sql);
+        assert_eq!(problems, vec![code], "{sql}");
+        assert!(
+            matches!(root(&p).op(), RexOp::Error { .. }),
+            "{sql}: {}",
+            p.dump()
+        );
+    }
+}
+
 #[test]
 fn collections_collapse_their_element_types() {
     assert_eq!(ty("[1, 2]"), array(int()));
@@ -458,8 +577,8 @@ fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
         "SELECT x FROM t AS x BY i",
         "SELECT v FROM UNPIVOT {'a': 1} AS v",
         "PIVOT x.a AT x.b FROM t AS x ORDER BY x.a",
-        "SELECT LAG(x.a) OVER (ORDER BY x.a) AS l FROM t AS x",
-        "DATE '2020-01-01'",
+        "SELECT LAG(x.a) OVER w AS l FROM t AS x",
+        "INTERVAL '1' DAY",
     ] {
         let (_, problems) = plan(sql);
         assert!(problems.contains(&ProblemCode::NotImplemented), "{sql}");
@@ -469,7 +588,7 @@ fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
 #[test]
 fn listeners_decide_whether_planning_stops() {
     let parse = |sql| partiql_parser::Parser::default().parse(sql).unwrap();
-    let both = parse("[nope, DATE '2020-01-01']");
+    let both = parse("[nope, INTERVAL '1' DAY]");
     let mut keep = Collector::default();
     assert!(Planner::default()
         .plan(&session(), &both, &mut keep)
@@ -4868,4 +4987,504 @@ fn a_with_variable_chain_nested_too_deeply_in_its_types_replaces_the_element_alo
         "{}",
         p.dump()
     );
+}
+
+/// The window of `sql`'s projection, which must be one.
+fn window_of(plan: &Plan) -> &Rel {
+    let (_, input) = projection(plan);
+    assert!(
+        matches!(input.op(), RelOp::Window { .. }),
+        "{}",
+        plan.dump()
+    );
+    input
+}
+
+#[test]
+fn window_functions_are_typed_as_the_reference_types_them() {
+    use ProblemCode::{Experimental, FeatureNotSupported, FunctionNotFound};
+    // Each call reports EXPERIMENTAL twice, as the reference parser and typer do; RANK,
+    // DENSE_RANK and ROW_NUMBER are BIGINT.
+    for f in ["RANK", "DENSE_RANK", "ROW_NUMBER"] {
+        let sql = format!("SELECT {f}() OVER (ORDER BY x.a) AS r FROM t AS x");
+        let p = planned(&sql, &[Experimental, Experimental]);
+        assert_eq!(
+            root(&p).ty(),
+            &bag(row(&[("r", PartiqlShape::of(Static::Int64))]))
+        );
+    }
+    // PERCENT_RANK and CUME_DIST have no signature: FUNCTION_NOT_FOUND, typed DYNAMIC.
+    for f in ["PERCENT_RANK", "CUME_DIST"] {
+        let sql = format!("SELECT {f}() OVER () AS r FROM t AS x");
+        let p = planned(&sql, &[Experimental, Experimental, FunctionNotFound]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("r", PartiqlShape::Dynamic)])));
+    }
+    // LAG without an offset or a default: a BIGINT 1 and a NULL typed DYNAMIC, so the call is
+    // typed by its value.
+    let p = planned(
+        "SELECT LAG(x.a) OVER (PARTITION BY x.b ORDER BY x.a DESC) AS l FROM t AS x",
+        &[Experimental, Experimental],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("l", int())])));
+    let RelOp::Window {
+        functions,
+        collations,
+        partitions,
+        ..
+    } = window_of(&p).op()
+    else {
+        unreachable!()
+    };
+    let sig = functions[0].signature();
+    assert_eq!(sig.name(), "lag");
+    assert_eq!(
+        sig.params(),
+        [
+            int(),
+            PartiqlShape::of(Static::Int64),
+            PartiqlShape::Dynamic
+        ]
+    );
+    assert!(!sig.is_ignore_nulls());
+    let args = functions[0].args();
+    assert!(matches!(args[1].op(), RexOp::Lit { .. }), "{}", p.dump());
+    assert_eq!(args[1].ty(), &PartiqlShape::of(Static::Int64));
+    assert_eq!(args[2].ty(), &PartiqlShape::Dynamic);
+    assert_eq!(collations[0].order(), partiql_ir::Order::Desc);
+    assert_eq!(collations[0].nulls(), partiql_ir::Nulls::First);
+    assert_eq!(partitions[0].ty(), &string());
+    // A value and a default of different types: DYNAMIC. IGNORE NULLS is not supported, and
+    // the call is still typed.
+    let p = planned(
+        "SELECT LEAD(x.a, 2, 'none') IGNORE NULLS OVER (ORDER BY x.a) AS l FROM t AS x",
+        &[Experimental, Experimental, FeatureNotSupported],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("l", PartiqlShape::Dynamic)])));
+    let RelOp::Window { functions, .. } = window_of(&p).op() else {
+        unreachable!()
+    };
+    assert!(functions[0].signature().is_ignore_nulls());
+    // A call inside an expression of the projection, and SELECT VALUE.
+    let p = planned(
+        "SELECT VALUE RANK() OVER (ORDER BY x.a) + 1 FROM t AS x",
+        &[Experimental, Experimental],
+    );
+    window_of(&p);
+}
+
+#[test]
+fn each_window_function_call_is_a_window_over_the_next_ones() {
+    use ProblemCode::Experimental;
+    let p = planned(
+        "SELECT RANK() OVER (ORDER BY x.a) AS r, ROW_NUMBER() OVER (ORDER BY x.b) AS n \
+         FROM t AS x ORDER BY x.a LIMIT 1",
+        &[Experimental; 4],
+    );
+    let i64 = PartiqlShape::of(Static::Int64);
+    assert_eq!(
+        root(&p).ty(),
+        &array(row(&[("r", i64.clone()), ("n", i64)]))
+    );
+    let (_, limit) = projection(&p);
+    let RelOp::Limit { input: sort, .. } = limit.op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Sort { input: outer, .. } = sort.op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Window {
+        input: inner,
+        functions,
+        ..
+    } = outer.op()
+    else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(functions[0].signature().name(), "rank");
+    let names: Vec<&str> = outer.ty().fields().iter().map(|f| f.name()).collect();
+    assert_eq!(names, ["x", "$window_func_1", "$window_func_0"]);
+    let RelOp::Window { functions, .. } = inner.op() else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(functions[0].signature().name(), "row_number");
+}
+
+#[test]
+fn window_functions_elsewhere_are_not_implemented_yet() {
+    for sql in [
+        "SELECT x.a FROM t AS x WHERE RANK() OVER (ORDER BY x.a) = 1",
+        "SELECT x.a FROM t AS x ORDER BY RANK() OVER (ORDER BY x.a)",
+        "SELECT x.a, RANK() OVER (ORDER BY x.a) AS r FROM t AS x GROUP BY x.a",
+        "SELECT COUNT(*) AS c, RANK() OVER (ORDER BY x.a) AS r FROM t AS x",
+        "SELECT LAG(RANK() OVER (ORDER BY x.a)) OVER (ORDER BY x.a) AS l FROM t AS x",
+        "SELECT RANK() OVER w AS r FROM t AS x",
+        "SELECT RANK() OVER (w ORDER BY x.a) AS r FROM t AS x",
+        "SELECT RANK() OVER (PARTITION BY x.a + 1) AS r FROM t AS x",
+        "SELECT RANK() OVER (PARTITION BY @x) AS r FROM t AS x",
+        "PIVOT RANK() OVER (ORDER BY x.a) AT x.b FROM t AS x",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(
+            problems.contains(&ProblemCode::NotImplemented),
+            "{sql}: {problems:?}"
+        );
+        // The reference parser reports every call, planned or not.
+        assert!(
+            problems.contains(&ProblemCode::Experimental),
+            "{sql}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn window_function_calls_are_located_as_the_reference_parser_locates_them() {
+    use partiql_common::syntax::location::{BytePosition, Location};
+    let sql = "SELECT y, LAG(x.a) OVER (ORDER BY x.a) AS l FROM t AS x";
+    let parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let located: Vec<_> = problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.location().cloned()))
+        .collect();
+    let start = sql.find("LAG").unwrap();
+    let end = sql.find(" AS l").unwrap();
+    let call = Location {
+        start: BytePosition::from(start),
+        end: BytePosition::from(end),
+    };
+    assert_eq!(
+        located,
+        [
+            (ProblemCode::Experimental, Some(call)),
+            (ProblemCode::Experimental, None),
+            (ProblemCode::VarRefNotFound, None),
+        ]
+    );
+    // Without the parser's locations, no problem has one.
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan_statement(&session(), &parsed.statements[0].node, &mut problems)
+        .unwrap();
+    assert_eq!(problems.problems.len(), 3);
+    assert!(problems.problems.iter().all(|p| p.location().is_none()));
+}
+
+#[test]
+fn many_window_function_calls_stop_at_the_nesting_limit() {
+    // Each call is a window over the next one's: past the nesting limit the rest are not
+    // planned, and planning neither recurses without bound nor overflows its stack.
+    let items: Vec<String> = (0..100)
+        .map(|i| format!("RANK() OVER () AS r{i}"))
+        .collect();
+    let sql = format!("SELECT {} FROM t", items.join(", "));
+    let (_, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::NestingTooDeep),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_window_function_call_is_reported_once_however_often_it_is_converted() {
+    // ORDER BY the alias of a window function call copies the call, which the reference does
+    // not plan in ORDER BY; the call in the text is reported once, as the reference parser does.
+    let sql = "SELECT RANK() OVER (ORDER BY x.a) AS r FROM t AS x ORDER BY r";
+    let (_, problems) = plan(sql);
+    assert_eq!(
+        problems,
+        [
+            ProblemCode::Experimental,
+            ProblemCode::NotImplemented,
+            ProblemCode::Experimental
+        ]
+    );
+    assert_eq!(
+        messages(sql)[1],
+        "not implemented yet: window function calls in ORDER BY"
+    );
+}
+
+/// Every problem of `sql` with the text it locates, the located ones only.
+fn located_texts(sql: &str) -> Vec<(ProblemCode, String)> {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    problems
+        .problems
+        .iter()
+        .filter_map(|p| {
+            let l = p.location()?;
+            let (start, end) = (l.start.0.to_usize(), l.end.0.to_usize());
+            Some((p.code(), sql[start..end].to_string()))
+        })
+        .collect()
+}
+
+#[test]
+fn window_function_calls_are_located_in_nested_queries_set_operations_and_with_elements() {
+    use ProblemCode::Experimental;
+    let rank = |n: &str| (Experimental, format!("RANK() OVER (ORDER BY {n}.a)"));
+    // In a FROM subquery, and in a subquery of the SELECT list after a multi-byte character
+    // (the FROM is converted first).
+    assert_eq!(
+        located_texts(
+            "SELECT 'é' AS e, (SELECT VALUE RANK() OVER (ORDER BY y.a) FROM t AS y) AS s \
+             FROM (SELECT RANK() OVER (ORDER BY z.a) AS r FROM t AS z) AS x"
+        ),
+        [rank("z"), rank("y")]
+    );
+    // On both sides of a set operation.
+    assert_eq!(
+        located_texts(
+            "SELECT RANK() OVER (ORDER BY y.a) AS r FROM t AS y \
+             UNION ALL SELECT RANK() OVER (ORDER BY z.a) AS r FROM t AS z"
+        ),
+        [rank("y"), rank("z")]
+    );
+    // In a WITH element, converted once however often it is referenced, and in one that is
+    // not referenced.
+    assert_eq!(
+        located_texts(
+            "WITH q AS (SELECT RANK() OVER (ORDER BY y.a) AS r FROM t AS y), \
+             u AS (SELECT RANK() OVER (ORDER BY z.a) AS r FROM t AS z) \
+             SELECT l.r FROM q AS l, q AS m"
+        ),
+        [rank("y"), rank("z")]
+    );
+}
+
+#[test]
+fn a_window_function_calls_value_is_not_found_by_a_binding_name() {
+    use ProblemCode::Experimental;
+    let i64 = || PartiqlShape::of(Static::Int64);
+    // A FROM binding of the name the call's window binds: each reference names the binding.
+    let p = planned(
+        "SELECT \"$window_func_0\".a AS q, RANK() OVER (ORDER BY \"$window_func_0\".a) AS r \
+         FROM t AS \"$window_func_0\"",
+        &[Experimental, Experimental],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("q", int()), ("r", i64())])));
+    // Nor is a binding of that name further out shadowed by it.
+    let p = planned(
+        "SELECT VALUE (SELECT VALUE [RANK() OVER (ORDER BY y.a), \"$window_func_0\".b] \
+         FROM t AS y) FROM t AS \"$window_func_0\"",
+        &[Experimental, Experimental],
+    );
+    // `"$window_func_0".b` is the outer row's STRING field, one scope out.
+    assert!(p.dump().contains("RexPathKey :: String"), "{}", p.dump());
+    // A window of a DYNAMIC value leaves the columns of the rows found by their names.
+    let p = planned(
+        "SELECT PERCENT_RANK() OVER () AS p, a FROM t",
+        &[Experimental, Experimental, ProblemCode::FunctionNotFound],
+    );
+    assert_eq!(
+        root(&p).ty(),
+        &bag(row(&[("p", PartiqlShape::Dynamic), ("a", int())]))
+    );
+}
+
+#[test]
+fn an_exclude_path_does_not_find_a_window_function_calls_value() {
+    use ProblemCode::Experimental;
+    let i64 = || PartiqlShape::of(Static::Int64);
+    // EXCLUDE sits above the block's windows: a path rooted at the FROM binding of the name a
+    // window binds finds that binding only, as every other lookup by name does.
+    let p = planned(
+        "SELECT \"$window_func_0\".a AS q, RANK() OVER (ORDER BY \"$window_func_0\".a) AS r \
+         EXCLUDE \"$window_func_0\".b FROM t AS \"$window_func_0\"",
+        &[Experimental, Experimental],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("q", int()), ("r", i64())])));
+    // A path rooted at no binding lists the bindings in scope, not the window's.
+    let m = messages("SELECT RANK() OVER () AS r EXCLUDE nope.b FROM t AS x");
+    assert!(m.iter().any(|m| m.contains("nope")), "{m:?}");
+    assert!(!m.iter().any(|m| m.contains("$window_func")), "{m:?}");
+}
+
+#[test]
+fn a_written_default_of_lead_and_lag_is_typed_as_written() {
+    use ProblemCode::Experimental;
+    // As the reference converts it: a written default is the expression as written, so a
+    // NULL or MISSING is typed as that literal, not as the unwritten default (a NULL typed
+    // DYNAMIC); the call is typed by its value.
+    let unwritten = {
+        let p = planned(
+            "SELECT LAG(x.a) OVER (ORDER BY x.a) AS l FROM t AS x",
+            &[Experimental, Experimental],
+        );
+        let RelOp::Window { functions, .. } = window_of(&p).op() else {
+            unreachable!()
+        };
+        functions[0].signature().params()[2].clone()
+    };
+    assert_eq!(unwritten, PartiqlShape::Dynamic);
+    for default in ["NULL", "MISSING"] {
+        let sql = format!("SELECT LAG(x.a, 1, {default}) OVER (ORDER BY x.a) AS l FROM t AS x");
+        let p = planned(&sql, &[Experimental, Experimental]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("l", int())])), "{sql}");
+        let RelOp::Window { functions, .. } = window_of(&p).op() else {
+            unreachable!()
+        };
+        let params = functions[0].signature().params();
+        assert_eq!(params[2], PartiqlShape::Undefined, "{sql}");
+        assert_ne!(params[2], unwritten, "{sql}");
+    }
+}
+
+#[test]
+fn window_function_calls_in_blocks_not_converted_are_not_reported() {
+    // A call in a block that reports NOT_IMPLEMENTED before converting its projection reports
+    // nothing else (the reference parser would report the call; such a statement does not
+    // plan as the reference's does in any case).
+    for sql in [
+        "SELECT RANK() OVER () AS r",
+        "SELECT RANK() OVER (ORDER BY x.a) AS r FROM t AS x GROUP BY x.a GROUP AS g",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
+    }
+    // A call nested in another's arguments is not planned, with its own message.
+    let sql = "SELECT LAG(RANK() OVER (ORDER BY x.a)) OVER (ORDER BY x.a) AS l FROM t AS x";
+    assert!(messages(sql).contains(
+        &"not implemented yet: a window function call in the arguments, partitions or \
+          ordering of another"
+            .to_string()
+    ));
+}
+
+/// The window function call that is the first select item of `parsed`'s query, to edit.
+fn first_window_call<'a>(
+    parsed: &'a mut partiql_parser::Parsed<'_>,
+) -> &'a mut partiql_ast::ast::AstNode<partiql_ast::ast::WindowCall> {
+    use partiql_ast::ast::{Expr, ProjectItem, ProjectionKind, QuerySet, Statement};
+    let Statement::Query(q) = &mut parsed.statements[0].node else {
+        panic!("not a query")
+    };
+    let QuerySet::Select(sel) = &mut q.query.node.set.node else {
+        panic!("not a SELECT")
+    };
+    let ProjectionKind::ProjectList(items) = &mut sel.node.project.node.kind else {
+        panic!("not a SELECT list")
+    };
+    let ProjectItem::ProjectExpr(item) = &mut items[0].node else {
+        panic!("not an expression item")
+    };
+    let Expr::WindowCall(w) = &mut *item.expr else {
+        panic!("not a window function call")
+    };
+    w
+}
+
+#[test]
+fn a_window_function_the_parser_does_not_name_is_not_implemented() {
+    // The parser makes window function calls of its names only; a statement built otherwise
+    // may name any function.
+    let mut parsed = partiql_parser::Parser::default()
+        .parse("SELECT RANK() OVER () AS r FROM t")
+        .unwrap();
+    let w = first_window_call(&mut parsed);
+    w.node.call.node.func_name.value = "NTILE".to_string();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let codes: Vec<ProblemCode> = problems.problems.iter().map(|p| p.code()).collect();
+    assert_eq!(
+        codes,
+        [ProblemCode::Experimental, ProblemCode::NotImplemented]
+    );
+    assert!(problems.problems[1]
+        .message()
+        .contains("this window function"));
+}
+
+#[test]
+fn a_window_past_the_plan_size_limit_is_not_planned() {
+    // The window's input exceeds the plan size limit: the window stops there, as the rest of
+    // the typer does, and is planned as an error relation, not a window.
+    let fields: Vec<String> = (0..1000).map(|i| format!("'a{i}': 1")).collect();
+    let refs = vec!["x"; 3000].join(", ");
+    let sql = format!(
+        "SELECT RANK() OVER (PARTITION BY y.nope) AS r \
+         FROM (SELECT VALUE [{refs}] FROM [{{{}}}] AS x) AS y",
+        fields.join(", ")
+    );
+    let (p, problems) = plan_unchecked(&sql);
+    assert!(
+        problems.contains(&ProblemCode::LimitExceeded),
+        "{problems:?}"
+    );
+    assert!(!p.dump().contains("RelWindow"), "{}", p.dump());
+}
+
+#[test]
+fn a_window_binding_shadows_no_group_by_key_of_an_outer_block() {
+    // The window's binding is found by no name, so a nested block with a window call keeps
+    // substituting the outer block's GROUP BY key of that name.
+    let p = planned(
+        "SELECT g AS k, \
+         (SELECT VALUE [RANK() OVER (ORDER BY y.a), \"$window_func_0\".a] FROM t AS y) AS s \
+         FROM t AS \"$window_func_0\" GROUP BY \"$window_func_0\".a AS g",
+        &[ProblemCode::Experimental, ProblemCode::Experimental],
+    );
+    assert!(!p.dump().contains("RexError"), "{}", p.dump());
+}
+
+#[test]
+fn window_function_messages_name_the_call_and_the_operator() {
+    assert_eq!(
+        messages("SELECT percent_rank() OVER () AS r FROM t"),
+        [
+            "experimental: window function call",
+            "experimental: window operator",
+            "window function percent_rank is not supported (it has no signature)",
+        ]
+    );
+}
+
+#[test]
+fn a_window_function_offset_that_is_no_literal_is_not_implemented() {
+    // The parser makes LEAD and LAG calls with a literal offset only; a statement built
+    // otherwise may have any expression there.
+    let mut parsed = partiql_parser::Parser::default()
+        .parse("SELECT LAG(x.a, 1) OVER (ORDER BY x.a) AS l FROM t AS x")
+        .unwrap();
+    let w = first_window_call(&mut parsed);
+    let value = w.node.call.node.args[0].clone();
+    w.node.call.node.args[1] = value;
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    let codes: Vec<ProblemCode> = problems.problems.iter().map(|p| p.code()).collect();
+    assert_eq!(
+        codes,
+        [ProblemCode::Experimental, ProblemCode::NotImplemented]
+    );
+    assert!(problems.problems[1]
+        .message()
+        .contains("this offset of a window function call"));
+}
+
+#[test]
+fn a_window_function_call_in_a_nested_block_has_that_blocks_message() {
+    // A nested block does not keep the reason of the clause around it: a call in the WHERE of
+    // a subquery in ORDER BY is outside a SELECT list, not in ORDER BY.
+    let sql = "SELECT x.a FROM t AS x \
+               ORDER BY (SELECT VALUE y.a FROM t AS y WHERE RANK() OVER () = 1)";
+    let m = messages(sql);
+    assert!(
+        m.contains(
+            &"not implemented yet: window function calls outside a SELECT list or SELECT VALUE"
+                .to_string()
+        ),
+        "{m:?}"
+    );
+    assert!(!m.iter().any(|m| m.contains("in ORDER BY")), "{m:?}");
 }

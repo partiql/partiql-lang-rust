@@ -1,5 +1,5 @@
 use crate::error::LexError;
-use crate::lexer::{CommentLexer, EmbeddedDocLexer, InternalLexResult, LexResult};
+use crate::lexer::{backticks_rest, CommentLexer, EmbeddedDocLexer, InternalLexResult, LexResult};
 use logos::{Logos, Span};
 use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
 use partiql_common::syntax::location::ByteOffset;
@@ -65,6 +65,8 @@ impl<'input, 'tracker> PartiqlLexer<'input, 'tracker> {
 
                     Token::CommentBlockStart => self.parse_block_comment(),
 
+                    Token::Int(n) | Token::Real(n) => Some(self.wrap(number_token(n))),
+
                     _ => Some(self.wrap(token)),
                 },
                 Some(Err(_)) => Some(self.err_here(LexError::InvalidInput)),
@@ -88,6 +90,8 @@ impl<'input, 'tracker> PartiqlLexer<'input, 'tracker> {
                 Ok((val_start, Token::CommentBlock(comment), val_end))
             }
             Err((s, err, e)) => {
+                // TODO: lexing resumes right after this `/*`, so a run of unterminated `/*`s lexes
+                // in quadratic time; it should take time linear in the input's length.
                 let offset: ByteOffset = embed.start.into();
                 Err((s + offset, err, e + offset))
             }
@@ -167,6 +171,69 @@ fn quoted_rest<'input>(lex: &mut logos::Lexer<'input, Token<'input>>) -> Option<
             let slice = lex.slice();
             return Some(&slice[open..slice.len() - 1]);
         }
+    }
+}
+
+/// Scans the rest of a number literal, of which the lexer has matched the first digit, or a `.`
+/// and the first digit after it, and returns the whole literal: the longest match of `[0-9]+`,
+/// `[0-9]+\.[0-9]*` or `\.[0-9]+`, with an exponent `[eE][-+]?[0-9]+` if one follows, as a
+/// logos regex would match them. [`number_token`] then tells which of the three it is.
+///
+/// A loop, not a regex, for the reason given at [`quoted_rest`]: `[0-9]+` can be followed by
+/// a `.` or an exponent, so logos compiles it into functions that call each other once per
+/// digit (a number of some 10,000 digits overflowed a 2 MiB thread stack in a debug build).
+///
+/// It returns the text, not the [`Token`]: logos lets a callback return the token itself only
+/// for a variant without a field (as [`backticks`] does), and `Int`, `Real` and `ExpReal` each
+/// carry their text.
+fn number_rest<'input>(lex: &mut logos::Lexer<'input, Token<'input>>) -> &'input str {
+    let rest = lex.remainder().as_bytes();
+    let digits = |from: usize| {
+        rest[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    let mut end = digits(0);
+    if !lex.slice().starts_with('.') && rest.get(end) == Some(&b'.') {
+        end += 1 + digits(end + 1);
+    }
+    if matches!(rest.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(rest.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(end + 1 + sign);
+        if exponent > 0 {
+            end += 1 + sign + exponent;
+        }
+    }
+    // Every byte scanned is ASCII, so the bump ends on a character boundary.
+    lex.bump(end);
+    lex.slice()
+}
+
+/// The [`Token`] for a number literal scanned by [`number_rest`]: an `ExpReal` if it has an
+/// exponent, else a `Real` if it has a `.`, else an `Int`.
+fn number_token(n: &str) -> Token<'_> {
+    if n.contains(['e', 'E']) {
+        Token::ExpReal(n)
+    } else if n.contains('.') {
+        Token::Real(n)
+    } else {
+        Token::Int(n)
+    }
+}
+
+/// Scans the rest of a run of backticks, of which the lexer has matched the first, and returns
+/// [`Token::EmbeddedDocQuote`] for a run of odd length and [`Token::EmptyEmbeddedDocQuote`] for
+/// one of even length, as the regexes `` `(``)* `` and `(``)+` would match the run. A loop, not
+/// a regex, for the reason given at [`quoted_rest`].
+fn backticks<'input>(lex: &mut logos::Lexer<'input, Token<'input>>) -> Token<'input> {
+    let more = backticks_rest(lex.remainder());
+    lex.bump(more);
+    let run = 1 + more;
+    if run % 2 == 1 {
+        Token::EmbeddedDocQuote
+    } else {
+        Token::EmptyEmbeddedDocQuote
     }
 }
 
@@ -324,20 +391,19 @@ pub enum Token<'input> {
     #[token("@\"", quoted_rest)]
     QuotedAtIdentifier(&'input str),
 
-    // TODO: the numeric literal regexes (`Int`, `ExpReal`, `Real`) share a prefix, so logos
-    // calls one function per digit and, in a debug build, stack use grows with the literal's
-    // length (some 10,000 digits overflow a 2 MiB thread). Expected: stack use does not grow
-    // with token length, as for quoted tokens (`quoted_rest`). Follow-up to the long-literal fix.
-    #[regex("[0-9]+", |lex| lex.slice())]
+    // Number literals: `Int` is `[0-9]+`, `Real` is `[0-9]+\.[0-9]*` or `\.[0-9]+`, and
+    // `ExpReal` is either form of `Real`, or an `Int`, followed by `[eE][-+]?[0-9]+`. The lexer
+    // matches only a number's first digit (or `.` and first digit), `number_rest` scans the
+    // rest, and `PartiqlLexer` then names the token by its text (`number_token`); a callback
+    // cannot pick the variant itself, because these variants carry a field. So the raw logos
+    // lexer (`Token::lexer`) yields `Int` or `Real` for every number, an exponent form included;
+    // use `PartiqlLexer`, not `Token::lexer`, to lex numbers.
+    #[regex("[0-9]", number_rest)]
     Int(&'input str),
 
-    #[regex("[0-9]+\\.[0-9]*([eE][-+]?[0-9]+)", |lex| lex.slice())]
-    #[regex("\\.[0-9]+([eE][-+]?[0-9]+)", |lex| lex.slice())]
-    #[regex("[0-9]+[eE][-+]?[0-9]+", |lex| lex.slice())]
     ExpReal(&'input str),
 
-    #[regex("[0-9]+\\.[0-9]*", |lex| lex.slice())]
-    #[regex("\\.[0-9]+", |lex| lex.slice())]
+    #[regex("\\.[0-9]", number_rest)]
     Real(&'input str),
 
     // strings are single-quoted in SQL/PartiQL; `''` is an escaped `'` and every other
@@ -347,10 +413,11 @@ pub enum Token<'input> {
     String(&'input str),
 
     // An embed open/close tag is a (greedily-captured) odd-number of backticks
-    #[regex(r"`(``)*")]
+    // (`` `(``)* ``, scanned by `backticks`)
+    #[token("`", backticks)]
     EmbeddedDocQuote,
     // An empty embedded doc is a (greedily-captured) even-number of backticks
-    #[regex(r"(``)+")]
+    // (`(``)+`, scanned by `backticks`)
     EmptyEmbeddedDocQuote,
     EmbeddedDoc(&'input str),
 

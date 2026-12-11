@@ -38,6 +38,9 @@ pub(crate) struct Binding {
     /// The binding's qualifier, by which a qualified name names it (see
     /// [`Scopes::match_qualified`]).
     pub qualifier: Option<Rc<Vec<String>>>,
+    /// Whether no name finds the binding (a window function call's value, which conversion
+    /// references by its position): it is skipped by every lookup by name or field.
+    pub hidden: bool,
     /// Whether the binding is a WITH element (see [`super::with`]): found by its name only,
     /// never by a field of it, nor listed among the names in scope, as an inlined element is not.
     pub with_element: bool,
@@ -87,7 +90,7 @@ impl Scopes {
         for (depth, schema) in self.innermost_first() {
             let mut found = None;
             for (i, b) in schema.iter().enumerate() {
-                if name.matches(&b.name) {
+                if !b.hidden && name.matches(&b.name) {
                     if found.is_some() {
                         return Root::Ambiguous;
                     }
@@ -112,7 +115,7 @@ impl Scopes {
             }
             let mut found: Option<(u32, u32)> = None;
             let mut known = false;
-            for (i, b) in schema.iter().enumerate() {
+            for (i, b) in schema.iter().enumerate().filter(|(_, b)| !b.hidden) {
                 match contains_key(&b.ty, name) {
                     Some(true) => {
                         if found.is_some() && known {
@@ -152,7 +155,7 @@ impl Scopes {
             if is_with_scope(schema) {
                 continue;
             }
-            for (i, b) in schema.iter().enumerate() {
+            for (i, b) in schema.iter().enumerate().filter(|(_, b)| !b.hidden) {
                 let Some(q) = &b.qualifier else {
                     continue;
                 };
@@ -210,7 +213,7 @@ impl Scopes {
             return String::new();
         };
         let mut out = String::new();
-        for (i, b) in schema.iter().enumerate() {
+        for (i, b) in schema.iter().filter(|b| !b.hidden).enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
@@ -257,6 +260,7 @@ mod tests {
                     name: n.to_string(),
                     ty: t.clone(),
                     missing: false,
+                    hidden: false,
                     with_element: false,
                 })
                 .collect(),

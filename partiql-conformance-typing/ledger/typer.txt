@@ -65,6 +65,7 @@ TestProvider/062
 TestProvider/063
 TestProvider/064
 TestProvider/065
+TestProvider/066
 aggregationCases/000
 aggregationCases/001
 aggregationCases/002
@@ -186,6 +187,7 @@ distinctClauseCases/005
 dynamicCalls/000
 dynamicCalls/001
 dynamicCalls/002
+dynamicCalls/003
 dynamicCalls/004
 dynamicCalls/005
 dynamicCalls/006
@@ -193,6 +195,7 @@ dynamicCalls/007
 exceptSchemaCases/000
 exceptSchemaCases/001
 exceptSchemaCases/002
+exceptSchemaCases/003
 exceptSchemaCases/004
 exceptSchemaCases/005
 exceptSchemaCases/006
@@ -238,6 +241,7 @@ excludeCases/036
 intersectSchemaCases/000
 intersectSchemaCases/001
 intersectSchemaCases/002
+intersectSchemaCases/003
 intersectSchemaCases/004
 intersectSchemaCases/005
 intersectSchemaCases/006
@@ -334,8 +338,11 @@ unionSchemaCases/003
 unionSchemaCases/004
 unionSchemaCases/005
 unionSchemaCases/006
+unionSchemaCases/007
+unionSchemaCases/008
 unionSchemaCases/009
 unionSchemaCases/010
+unionSchemaCases/011
 unionSchemaCases/012
 unionSchemaCases/013
 unionSchemaCases/014

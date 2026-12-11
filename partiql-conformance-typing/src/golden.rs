@@ -137,6 +137,151 @@ pub struct Location {
     pub length: u64,
 }
 
+impl Location {
+    /// The location the reference parser gives the text `text[start..end]` of a parse-tree node:
+    /// the line (from 1) and the character offset in it (from 1) of its first character, and its
+    /// length in tokens, the hidden ones (whitespace, comments) between its first and last token
+    /// included, as the reference counts it. `None` when the range is empty, out of bounds or
+    /// not on character boundaries.
+    ///
+    /// The tokens are counted by the reference's lexical rules for the tokens a located node can
+    /// hold: names, quoted names, numbers, strings, operators and punctuation (`<<` is two
+    /// tokens, `<=` one), whitespace runs and comments; an Ion literal in backquotes counts as
+    /// one token.
+    pub fn of_node(text: &str, start: usize, end: usize) -> Option<Location> {
+        let node = text.get(start..end).filter(|n| !n.is_empty())?;
+        let before = &text[..start];
+        let line = before.matches('\n').count() + 1;
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let offset = before[line_start..].chars().count() + 1;
+        Some(Location {
+            line: line as u64,
+            offset: offset as u64,
+            length: reference_tokens(node) as u64,
+        })
+    }
+}
+
+/// The number of tokens of `text` by the reference's lexical rules (see [`Location::of_node`]).
+fn reference_tokens(text: &str) -> usize {
+    const BASIC: &[char] = &['+', '*', '=', '-', '/'];
+    const SPECIAL: &[char] = &['~', '@', '#', '%', '^', '?', '|', '!', '&'];
+    let c: Vec<char> = text.chars().collect();
+    let at = |i: usize| c.get(i).copied();
+    // The end of a quoted run opened at `i` by `q`, a doubled `q` standing for itself.
+    let quoted = |mut i: usize, q: char| {
+        i += 1;
+        while i < c.len() {
+            if c[i] == q {
+                if at(i + 1) == Some(q) {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i += 1;
+        }
+        i
+    };
+    let digits = |mut i: usize| {
+        while at(i).is_some_and(|d| d.is_ascii_digit()) {
+            i += 1;
+        }
+        i
+    };
+    let (mut i, mut n) = (0, 0);
+    while i < c.len() {
+        let ch = c[i];
+        i = if matches!(ch, ' ' | '\r' | '\n' | '\t') {
+            let mut j = i;
+            while at(j).is_some_and(|w| matches!(w, ' ' | '\r' | '\n' | '\t')) {
+                j += 1;
+            }
+            j
+        } else if ch == '-' && at(i + 1) == Some('-') {
+            let mut j = i;
+            while at(j).is_some_and(|w| w != '\r' && w != '\n') {
+                j += 1;
+            }
+            if at(j) == Some('\r') {
+                j += 1;
+            }
+            if at(j) == Some('\n') {
+                j += 1;
+            }
+            j
+        } else if ch == '/' && at(i + 1) == Some('*') {
+            let mut j = i + 2;
+            while j < c.len() && !(c[j] == '*' && at(j + 1) == Some('/')) {
+                j += 1;
+            }
+            (j + 2).min(c.len())
+        } else if ch == '\'' || ch == '"' {
+            quoted(i, ch)
+        } else if ch == '`' {
+            // An Ion literal has no escaped backquote.
+            c[i + 1..]
+                .iter()
+                .position(|&b| b == '`')
+                .map_or(c.len(), |k| i + k + 2)
+        } else if ch.is_ascii_alphabetic() || ch == '$' || ch == '_' {
+            let mut j = i;
+            while at(j).is_some_and(|w| w.is_ascii_alphanumeric() || w == '$' || w == '_') {
+                j += 1;
+            }
+            j
+        } else if ch.is_ascii_digit()
+            || (ch == '.' && at(i + 1).is_some_and(|d| d.is_ascii_digit()))
+        {
+            let mut j = digits(i);
+            if at(j) == Some('.') {
+                j = digits(j + 1);
+            }
+            if at(j).is_some_and(|e| e == 'e' || e == 'E') {
+                let k = if at(j + 1).is_some_and(|s| s == '+' || s == '-') {
+                    j + 2
+                } else {
+                    j + 1
+                };
+                if at(k).is_some_and(|d| d.is_ascii_digit()) {
+                    j = digits(k);
+                }
+            }
+            j
+        } else if (ch == '<' || ch == '>') && at(i + 1) == Some('=') {
+            i + 2
+        } else if BASIC.contains(&ch) || SPECIAL.contains(&ch) {
+            // An operator: the longest run of operator characters (not starting a comment) that
+            // holds a special character, or of two or more basic ones ending in `*`, `/` or `=`.
+            let mut j = i;
+            let mut special = false;
+            while let Some(o) = at(j) {
+                let starts_comment =
+                    (o == '-' && at(j + 1) == Some('-')) || (o == '/' && at(j + 1) == Some('*'));
+                let breaks = (o == '|' && at(j + 1) == Some('!'))
+                    || ((o == '!' || o == '&') && at(j + 1) == Some('%'));
+                if starts_comment || breaks || !(BASIC.contains(&o) || SPECIAL.contains(&o)) {
+                    break;
+                }
+                special |= SPECIAL.contains(&o);
+                j += 1;
+            }
+            if special {
+                j
+            } else {
+                (i + 2..=j)
+                    .rev()
+                    .find(|&k| matches!(c[k - 1], '*' | '/' | '='))
+                    .unwrap_or(i + 1)
+            }
+        } else {
+            i + 1
+        };
+        n += 1;
+    }
+    n
+}
+
 /// A problem reported by the reference parser or planner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -554,4 +699,84 @@ pub fn load_from(root: &Path) -> Result<Golden, Error> {
         typer,
         fixtures,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The located problems of the records: each node's text, found in the record's statement
+    /// from `from` to the end of `to`, has the location the record gives its problem.
+    #[test]
+    fn node_locations_are_the_references() {
+        let g = load().expect("data loads");
+        let all: Vec<&Record> = g.typer.iter().chain(&g.fixtures).collect();
+        let record = |id: &str| *all.iter().find(|r| r.id == id).expect(id);
+        let sql = |id: &str| record(id).sql.clone();
+        // The record's located problems, in report order.
+        let located = |id: &str| -> Vec<Location> {
+            record(id)
+                .problems
+                .iter()
+                .filter_map(|p| p.location)
+                .collect()
+        };
+        let at = |text: &str, from: &str, skip: usize, to: &str| {
+            let start = text.match_indices(from).nth(skip).expect(from).0;
+            let end = start + text[start..].find(to).expect(to) + to.len();
+            Location::of_node(text, start, end)
+        };
+        let q066 = sql("TestProvider/066");
+        let q44 = sql("tpc_ds/query44");
+        let map = sql("mapCases/000");
+        let got = [
+            vec![at(&q066, "LAG", 0, "t.a\n    )")],
+            vec![
+                at(&q44, "Rank()", 0, "ASC)"),
+                at(&q44, "Rank()", 1, "DESC)"),
+            ],
+            vec![at(&map, "MAP", 0, "}")],
+        ];
+        let want = ["TestProvider/066", "tpc_ds/query44", "mapCases/000"].map(located);
+        for (got, want) in got.iter().zip(&want) {
+            let want: Vec<Option<Location>> = want.iter().copied().map(Some).collect();
+            assert_eq!(got, &want);
+        }
+        // As written when checked by hand against the records.
+        assert_eq!(
+            want[0],
+            [Location {
+                line: 2,
+                offset: 5,
+                length: 38
+            }]
+        );
+    }
+
+    #[test]
+    fn tokens_are_counted_by_the_references_rules() {
+        let n = reference_tokens;
+        assert_eq!(n("<<1>>"), 5);
+        assert_eq!(n("a <= b"), 5);
+        assert_eq!(n("a <> b"), 6);
+        assert_eq!(n("a || b != c"), 9);
+        assert_eq!(n("x -- note\ny"), 4);
+        assert_eq!(n("x /* a */ y"), 5);
+        assert_eq!(n("1.5e3 + .5"), 5);
+        assert_eq!(n("'it''s' \"a\"\"b\""), 3);
+        assert_eq!(n("a-b"), 3);
+        assert_eq!(n("a*=b"), 3);
+        assert_eq!(n("é"), 1);
+        assert_eq!(n("`1``2`"), 2);
+        assert_eq!(Location::of_node("ab", 1, 1), None);
+        assert_eq!(Location::of_node("ab", 1, 3), None);
+        assert_eq!(
+            Location::of_node("é\nxy z", 4, 7),
+            Some(Location {
+                line: 2,
+                offset: 2,
+                length: 3
+            })
+        );
+    }
 }

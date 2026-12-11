@@ -722,37 +722,62 @@ impl PrettyDoc for BinOp {
         D::Doc: Clone,
         A: Clone,
     {
-        let BinOp { kind, lhs, rhs } = self;
-        let (nest, sym) = match kind {
-            BinOpKind::Add => (0, "+"),
-            BinOpKind::Div => (0, "/"),
-            BinOpKind::Exp => (0, "^"),
-            BinOpKind::Mod => (0, "%"),
-            BinOpKind::Mul => (0, "*"),
-            BinOpKind::Sub => (0, "-"),
-            BinOpKind::And => (PRETTY_INDENT_MINOR_NEST, "AND"),
-            BinOpKind::Or => (PRETTY_INDENT_MINOR_NEST, "OR"),
-            BinOpKind::Concat => (0, "||"),
-            BinOpKind::Ampersand => (0, "&"),
-            BinOpKind::Eq => (0, "="),
-            BinOpKind::Gt => (0, ">"),
-            BinOpKind::Gte => (0, ">="),
-            BinOpKind::Lt => (0, "<"),
-            BinOpKind::Lte => (0, "<="),
-            BinOpKind::Ne => (0, "<>"),
-            BinOpKind::Is => (0, "IS"),
-        };
-        let op = arena.text(sym);
-        let lhs = lhs.pretty_doc(arena).nest(nest);
-        let rhs = rhs.pretty_doc(arena).nest(nest);
-        let sep = if nest == 0 {
-            arena.space()
-        } else {
-            arena.softline()
-        };
-        let expr = arena.intersperse([lhs, op, rhs], sep).group();
-        pretty_parenthesized_doc(expr, arena).group()
+        pretty_parenthesized_doc(bin_op_doc(self, arena), arena).group()
     }
+}
+
+/// Whether the operator binds more tightly than `IN`, so that it may stand unparenthesized on
+/// the right of `IN`.
+fn binds_tighter_than_in(kind: &BinOpKind) -> bool {
+    matches!(
+        kind,
+        BinOpKind::Concat
+            | BinOpKind::Ampersand
+            | BinOpKind::Add
+            | BinOpKind::Sub
+            | BinOpKind::Mul
+            | BinOpKind::Div
+            | BinOpKind::Mod
+            | BinOpKind::Exp
+    )
+}
+
+/// A binary operation, without the parentheses around it.
+fn bin_op_doc<'b, D, A>(op: &'b BinOp, arena: &'b D) -> DocBuilder<'b, D, A>
+where
+    D: DocAllocator<'b, A>,
+    D::Doc: Clone,
+    A: Clone,
+{
+    let BinOp { kind, lhs, rhs } = op;
+    let (nest, sym) = match kind {
+        BinOpKind::Add => (0, "+"),
+        BinOpKind::Div => (0, "/"),
+        BinOpKind::Exp => (0, "^"),
+        BinOpKind::Mod => (0, "%"),
+        BinOpKind::Mul => (0, "*"),
+        BinOpKind::Sub => (0, "-"),
+        BinOpKind::And => (PRETTY_INDENT_MINOR_NEST, "AND"),
+        BinOpKind::Or => (PRETTY_INDENT_MINOR_NEST, "OR"),
+        BinOpKind::Concat => (0, "||"),
+        BinOpKind::Ampersand => (0, "&"),
+        BinOpKind::Eq => (0, "="),
+        BinOpKind::Gt => (0, ">"),
+        BinOpKind::Gte => (0, ">="),
+        BinOpKind::Lt => (0, "<"),
+        BinOpKind::Lte => (0, "<="),
+        BinOpKind::Ne => (0, "<>"),
+        BinOpKind::Is => (0, "IS"),
+    };
+    let op = arena.text(sym);
+    let lhs = lhs.pretty_doc(arena).nest(nest);
+    let rhs = rhs.pretty_doc(arena).nest(nest);
+    let sep = if nest == 0 {
+        arena.space()
+    } else {
+        arena.softline()
+    };
+    arena.intersperse([lhs, op, rhs], sep).group()
 }
 
 impl PrettyDoc for UniOp {
@@ -891,6 +916,14 @@ impl PrettyDoc for Between {
     }
 }
 
+/// On the right of `IN`, an operation that binds more tightly than `IN` prints without
+/// parentheses, and a graph match on its own prints in two pairs, so that the text parses back
+/// to the tree the parser produced. A right side the parser cannot produce there, an operation
+/// that binds more loosely than `IN` (`a = b`, `a AND b`, `a IS NULL`, `a LIKE b`) built in
+/// code, prints in parentheses and so parses back as a list of that one value. Not handled: an
+/// `IN`, `BETWEEN` or `LIKE` as an operand there, a graph match nested in an operation
+/// (`x IN ((g MATCH (n))) || y`) and `x IN (VALUES (1))` print as text that does not parse back
+/// to the tree.
 impl PrettyDoc for In {
     fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
     where
@@ -902,7 +935,14 @@ impl PrettyDoc for In {
 
         let kw_in = arena.text("IN");
         let lhs = lhs.pretty_doc(arena);
-        let rhs = rhs.pretty_doc(arena);
+        // a value alone in parentheses on the right of `IN` is a list of that value: `x IN a || b`
+        // must not print as `x IN (a || b)`; a graph match, which prints in parentheses of its
+        // own, takes a second pair there, as the grammar asks
+        let rhs = match &**rhs {
+            Expr::BinOp(op) if binds_tighter_than_in(&op.kind) => bin_op_doc(op, arena).group(),
+            Expr::GraphMatch(_) => pretty_parenthesized_doc(rhs.pretty_doc(arena), arena),
+            rhs => rhs.pretty_doc(arena),
+        };
         let sep = arena.space();
         let expr = arena.intersperse([lhs, kw_in, rhs], sep).group();
         expr.group()
