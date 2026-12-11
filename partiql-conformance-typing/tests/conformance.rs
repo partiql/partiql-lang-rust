@@ -245,3 +245,23 @@ fn typer_suite() {
 fn fixtures() {
     run(Suite::Fixtures);
 }
+
+/// `tpc_ds/query80` stays pending on its interval literals, so the fixture run only checks that it
+/// fails. Its ALWAYS_MISSING warnings, read from always-MISSING row fields, already match the
+/// record: this keeps that count from slipping while the case is pending.
+#[test]
+fn a_pending_fixture_keeps_its_always_missing_count() {
+    use partiql_conformance_typing::{catalog, golden, runner};
+    let golden = golden::load().expect("golden");
+    let catalogs = runner::shared_catalogs(catalog::load().expect("catalogs"));
+    let record = golden
+        .records(Suite::Fixtures)
+        .iter()
+        .find(|r| r.id == "tpc_ds/query80")
+        .expect("tpc_ds/query80");
+    let session = catalog::session(record, &catalogs).expect("session");
+    let out = Irgen::new().produce(record, &session).expect("produced");
+    let count = |ps: &[Problem]| ps.iter().filter(|p| p.code == "ALWAYS_MISSING").count();
+    assert!(count(&record.problems) > 0);
+    assert_eq!(count(&out.problems), count(&record.problems));
+}

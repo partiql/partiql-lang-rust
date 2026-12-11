@@ -574,6 +574,15 @@ fn a_value_read_from_a_field_that_is_always_missing_is_reported() {
         let (_, problems) = plan(sql);
         assert_eq!(problems, am, "{sql}");
     }
+    // A scalar subquery of several columns is typed as its first column, which keeps its mark.
+    let (_, problems) = plan("(SELECT MISSING AS a, 1 AS b FROM <<1>>) IS BOOL");
+    assert_eq!(
+        problems,
+        [
+            ProblemCode::DegreeViolationScalarSubquery,
+            ProblemCode::AlwaysMissing
+        ]
+    );
     // A failed projection is always missing too.
     let (_, problems) = plan("SELECT VALUE q.a IS BOOL FROM (SELECT nope AS a FROM <<1>>) AS q");
     assert_eq!(
@@ -609,6 +618,12 @@ fn case_coalesce_nullif_and_unpivot_keep_the_marks_of_their_one_type() {
         "(CASE WHEN 1 = 1 THEN {'a': MISSING} ELSE {'a': MISSING} END).a IS BOOL",
         "NULLIF({'a': MISSING}, {'a': 1}).a IS BOOL",
         "SELECT VALUE COALESCE(q.a) IS BOOL FROM (SELECT MISSING AS a FROM <<1>>) AS q",
+        // Even when another value of that type may be taken instead: the reference typing
+        // results type the result as the first value, its flag included.
+        "SELECT VALUE COALESCE(q.a, q.b) IS BOOL \
+         FROM (SELECT MISSING AS a, NULL AS b FROM <<1>>) AS q",
+        "SELECT VALUE (CASE WHEN x = 1 THEN q.a ELSE q.b END) IS BOOL \
+         FROM <<1>> AS x, (SELECT MISSING AS a, NULL AS b FROM <<1>>) AS q",
         // A CASE that is its first branch is that value.
         "(CASE WHEN TRUE THEN {'a': MISSING} ELSE 1 END).a IS BOOL",
         // UNPIVOT's value, when the fields share one type.
