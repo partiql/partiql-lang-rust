@@ -199,6 +199,11 @@ impl Planner {
     /// A text without exactly one statement is planned as an error node, with a
     /// [`ProblemCode::NotImplemented`].
     ///
+    /// The parser's locations tell the default characters of `TRIM(<spec> FROM x)` (a `' '` of
+    /// no width) from written ones, so it is planned as `trim(x)`, `trim_leading(x)` or
+    /// `trim_trailing(x)`; [`Planner::plan_statement`], which has no locations, plans the
+    /// `_chars` routines instead.
+    ///
     /// Returns `Err` only when the listener aborts.
     pub fn plan(
         &self,
@@ -225,7 +230,10 @@ impl Planner {
     }
 
     /// Plans one statement in `session`, reporting problems to `listener`. Without the parser's
-    /// locations, no problem has a [`Problem::location`]; [`Planner::plan`] gives them.
+    /// locations, no problem has a [`Problem::location`], and `TRIM(BOTH FROM x)` and its
+    /// `LEADING` and `TRAILING` forms cannot be told from `TRIM(BOTH ' ' FROM x)` and are planned
+    /// as it is (`trim_chars(x, ' ')`, which trims the same); [`Planner::plan`] gives the
+    /// locations, and plans them as the routines without characters.
     ///
     /// The statement's node ids must be unique, as the parser makes them: planning tells nodes
     /// apart by their ids (each window function call is reported once per id, for instance).
@@ -240,8 +248,9 @@ impl Planner {
         self.plan_located(session, statement, None, listener)
     }
 
-    /// [`Planner::plan_statement`], locating the problems the reference parser locates by the
-    /// statement's `locations`, when given.
+    /// [`Planner::plan_statement`], locating the problems the reference parser locates, and
+    /// telling the default TRIM characters from written ones, by the statement's `locations`,
+    /// when given.
     fn plan_located(
         &self,
         session: &Session,

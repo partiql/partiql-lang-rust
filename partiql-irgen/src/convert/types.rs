@@ -34,7 +34,7 @@ pub(crate) enum TypeError {
 }
 
 /// The largest precision of a `DECIMAL`.
-const MAX_DECIMAL_PRECISION: u64 = 38;
+pub(super) const MAX_DECIMAL_PRECISION: u64 = 38;
 
 /// The largest precision of a `TIME` or `TIMESTAMP` (nanoseconds).
 const MAX_TIME_PRECISION: u64 = 9;
