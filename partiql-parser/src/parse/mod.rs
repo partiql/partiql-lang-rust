@@ -3085,17 +3085,27 @@ mod tests {
         // nests that deep).
         #[test]
         fn many_special_forms_in_one_argument() {
-            let casts = format!("[{}]", vec!["CAST(a AS INT)"; 20_000].join(", "));
-            for q in [
-                format!("CAST({casts} AS INT)"),
-                format!("SUM(CAST({casts} AS INT))"),
-                format!("TRIM(FROM {casts})"),
-            ] {
+            // Time against the same statement with plain calls of as many tokens, so that the
+            // bound holds in debug and release builds and on a slow host alike.
+            fn time(q: &str) -> std::time::Duration {
                 let start = std::time::Instant::now();
-                assert!(parse_partiql(&q).is_ok());
-                // about a second in a debug build; quadratic preprocessing took some 20
-                let elapsed = start.elapsed();
-                assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+                assert!(parse_partiql(q).is_ok(), "{q:.40}");
+                start.elapsed()
+            }
+            let list = |item: &str| format!("[{}]", vec![item; 20_000].join(", "));
+            let (casts, calls) = (list("CAST(a AS INT)"), list("f(a, b)"));
+            for (q, plain) in [
+                ("CAST({} AS INT)", "g({}, b)"),
+                ("SUM(CAST({} AS INT))", "SUM(g({}, b))"),
+                ("TRIM(FROM {})", "g({})"),
+            ] {
+                let elapsed = time(&q.replace("{}", &casts));
+                let baseline = time(&plain.replace("{}", &calls));
+                // Linear preprocessing takes 1.5 to 2.5 times the baseline; quadratic, 75 or more.
+                assert!(
+                    elapsed < baseline * 20,
+                    "{q}: {elapsed:?}, baseline {baseline:?}"
+                );
             }
         }
     }
