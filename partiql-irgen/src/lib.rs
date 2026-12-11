@@ -8,14 +8,15 @@
 //! EXPERIMENTAL: the planner types a part of the language and may change until the
 //! typed-plan RFC settles. Handled: FROM over sources (a table, a variable or any expression) and
 //! their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
-//! `FROM ... AT`, `UNPIVOT` with `AT`, GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT,
+//! `FROM ... AT`, `UNPIVOT` with `AT` of a struct, `DYNAMIC` or `VARIANT` value, GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT,
 //! OFFSET, `SELECT DISTINCT`, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, EXCLUDE, `PIVOT`,
 //! `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists (`OUTER` too, except as below), `WITH` (by
 //! default each reference to an element inlined as its typed query; the plan's `RelWith` keeps the
 //! elements for information only, each typed as the statement's `SELECT VALUE`, as the reference
 //! typing results record it, so a consumer should not read an element's type as its value's; with
 //! [`PlannerOptions::inline_with`] `false`, references are variables and each element keeps its
-//! own query's type), scalar subqueries,
+//! own query's type), scalar subqueries (whose EXCLUDE variables keep their bindings' types,
+//! not yet retyped as the subquery's `SELECT` result),
 //! variables, paths (symbol, key and index steps), literals, struct, array and bag constructors,
 //! `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`,
 //! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
@@ -30,8 +31,16 @@
 //! without them is one). Everything else (an
 //! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
 //! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
-//! GROUP AS, other window function calls, interval literals, `MAP` constructors, ...) is reported as
+//! GROUP AS, other window function calls, interval literals, `MAP` constructors, `UNPIVOT` of a
+//! `MAP` or of another value that is not a struct, a set operation's side whose row is not
+//! written as a `{...}` constructor and has renamed or repeated field names, or whose row in a
+//! collection or map has renamed fields, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
+//!
+//! A set operation's side whose row is not written as a `{...}` constructor (a variable or a
+//! path) is rebuilt from each field read by key, as in the reference typing results' plan, with
+//! two run-time effects kept for parity with it: a row that is `NULL` or `MISSING` at run time
+//! becomes a struct of absent fields, and the row expression is evaluated once per field.
 //!
 //! A `TIME` or `TIMESTAMP` literal has the precision written, else 6, and its value keeps the
 //! fraction as written, whatever the precision: `TIME(0) '12:00:00.5'` is typed `TIME(0)` and
@@ -49,10 +58,10 @@
 //!
 //! Table schemas are normalized to that type set first (no ids, nullable, unions collapsed,
 //! structs as `ROW` or `STRUCT`, types without a counterpart `DYNAMIC`). A plan holds
-//! [`partiql_ir::validate`]'s invariants, with one known exception taken from the reference
-//! typing: `TUPLEUNION` of an argument typed `DYNAMIC` is a spread typed `DYNAMIC`, which
-//! `validate` rejects. Such an argument is also what `SELECT *` and `x.*` give over a value that
-//! is not a row (`SELECT * FROM <<1>> AS x`): the `CASE` that tests it is typed `DYNAMIC`.
+//! [`partiql_ir::validate`]'s invariants. As in the reference typing, `TUPLEUNION` of an argument
+//! typed `DYNAMIC` is a spread typed `DYNAMIC`; such an argument is also what `SELECT *` and `x.*`
+//! give over a value that is not a row (`SELECT * FROM <<1>> AS x`): the `CASE` that tests it is
+//! typed `DYNAMIC`.
 //!
 //! # Example
 //!
@@ -151,7 +160,7 @@ pub(crate) const TEXT_UNIT_BYTES: usize = 32;
 pub struct PlannerOptions {
     /// Whether a reference to a `WITH` element is planned as a copy of the element's typed
     /// query (`true`, the default, as in the reference typing results), or as a variable that
-    /// refers to the element (`false`): the `RelWith` opens a scope whose fields are its
+    /// refers to the element (`false`): the `RelWith` opens a scope whose bindings are its
     /// elements, seen by its input and by each later element, and a reference to the `i`-th
     /// element is a `RexVar` at offset `i` of that scope, typed as the element's query. With
     /// `false`, each element of the `RelWith` is typed as its own query, and a reference does

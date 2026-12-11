@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use partiql_catalog::typed::{Identifier, Name, Session, Table, TypedCatalog};
-use partiql_ir::{Plan, Rel, RelOp, Rex, RexOp};
+use partiql_ir::{ExclusionItem, Plan, Rel, RelOp, Rex, RexOp};
 use partiql_irgen::{AbortOnError, Collector, Planner, ProblemCode};
 use partiql_types::{ArrayType, BagType, PartiqlShape, ShapeKind, Static, StructField, StructType};
 
@@ -95,6 +95,16 @@ fn session() -> Session {
             PartiqlShape::of(Static::Variant(partiql_types::VariantType::new("ion"))),
         )])),
     );
+    // A MAP column.
+    let maps = Table::new(
+        Name::of(["maps"]).unwrap(),
+        bag(row(&[(
+            "m",
+            PartiqlShape::of(Static::Map(
+                partiql_types::MapType::new(string(), int()).unwrap(),
+            )),
+        )])),
+    );
     // A schema as a logical-planner catalog builds it: node ids, an unbounded INT, a union.
     let mut ids = partiql_types::PartiqlShapeBuilder::default();
     let (i1, i2, s1) = (
@@ -131,8 +141,10 @@ fn session() -> Session {
             legacy,
             nums,
             variants,
+            maps,
             wide("w500", 500),
             wide("w1000", 1000),
+            wide("w1500", 1500),
         ])) as Arc<dyn TypedCatalog>])
         .build()
         .unwrap()
@@ -410,9 +422,9 @@ fn select_star_expands_rows_into_their_fields() {
     let (proj, _) = projection(&p);
     assert!(matches!(proj.op(), RexOp::Struct { .. }));
     // Over a value that is not a row, each source is `CASE WHEN x IS STRUCT THEN x ELSE
-    // {'_1': x} END`, and SELECT * the spread of those, typed DYNAMIC (the one plan shape
-    // `validate` rejects, as in the reference typing results).
-    let (p, problems) = plan_unchecked("SELECT * FROM anything");
+    // {'_1': x} END`, and SELECT * the spread of those, typed DYNAMIC, as in the reference
+    // typing results.
+    let (p, problems) = plan("SELECT * FROM anything");
     assert!(problems.is_empty(), "{problems:?}");
     let (proj, _) = projection(&p);
     assert_eq!(proj.ty(), &PartiqlShape::Dynamic);
@@ -420,6 +432,41 @@ fn select_star_expands_rows_into_their_fields() {
         panic!("{}", p.dump());
     };
     assert!(matches!(args[0].op(), RexOp::Case { .. }), "{}", p.dump());
+}
+
+#[test]
+fn a_star_over_a_value_that_is_not_a_row_is_a_valid_dynamic_spread() {
+    // DYNAMIC, an open struct, a scalar, a VARIANT, a path from an AT binding: each star item is
+    // tested by a CASE typed DYNAMIC, so the spread is DYNAMIC, as the reference typing results
+    // type it, and the plan validates.
+    for (sql, problems) in [
+        ("SELECT * FROM anything AS x", &[][..]),
+        ("SELECT x.* FROM anything AS x", &[]),
+        ("SELECT * FROM opens AS x", &[]),
+        ("SELECT x.* FROM opens AS x", &[]),
+        ("SELECT * FROM <<1>> AS x", &[]),
+        ("SELECT v.* FROM variants AS x, x.v AS v", &[]),
+        ("SELECT x.a, x.* FROM anything AS x", &[]),
+        (
+            "SELECT i.a.* FROM t AS x AT i",
+            &[
+                ProblemCode::PathSymbolNeverSucceeds,
+                ProblemCode::PathSymbolNeverSucceeds,
+                ProblemCode::PathSymbolNeverSucceeds,
+                ProblemCode::AlwaysMissing,
+            ],
+        ),
+    ] {
+        let p = planned(sql, problems);
+        assert_eq!(root(&p).ty(), &bag(PartiqlShape::Dynamic), "{sql}");
+        let (proj, _) = projection(&p);
+        assert!(
+            matches!(proj.op(), RexOp::Spread { .. }),
+            "{sql}: {}",
+            p.dump()
+        );
+        assert_eq!(proj.ty(), &PartiqlShape::Dynamic, "{sql}");
+    }
 }
 
 #[test]
@@ -1705,7 +1752,7 @@ fn a_scalar_subquery_over_rows_of_unknown_columns_is_dynamic() {
     // A star over a source of open structs is typed DYNAMIC (each row is `CASE WHEN x IS STRUCT
     // THEN x ELSE ..`), so the subquery is DYNAMIC: its degree is known only at run time.
     let sql = "SELECT a FROM t WHERE a = (SELECT * FROM opens)";
-    let (p, problems) = plan_unchecked(sql);
+    let (p, problems) = plan(sql);
     assert!(problems.is_empty(), "{sql}: {problems:?}");
     let dump = p.dump();
     assert!(dump.contains("RexSubquery :: Dynamic"), "{dump}");
@@ -2859,17 +2906,61 @@ fn select_star_over_positions_or_unpivot_is_reported() {
     );
 }
 
+/// A lower bound of what `plan` charges to `MAX_PLAN_SIZE`: a unit per node and per shape (each
+/// field, element, key and value of a type a node owns), without text or the work of planning.
+fn nodes_and_shapes(plan: &Plan) -> usize {
+    fn shapes(shape: &PartiqlShape) -> usize {
+        1 + match shape {
+            PartiqlShape::Static(st) => match st.ty() {
+                Static::Struct(s) => s.fields().map(|f| shapes(f.ty())).sum(),
+                Static::Array(a) => shapes(a.element_type()),
+                Static::Bag(b) => shapes(b.element_type()),
+                Static::Map(m) => shapes(m.key_type()) + shapes(m.value_type()),
+                _ => 0,
+            },
+            PartiqlShape::AnyOf(any) => any.types().map(shapes).sum(),
+            _ => 0,
+        }
+    }
+    struct Count(usize);
+    impl partiql_ir::Visitor for Count {
+        fn visit_rex(&mut self, rex: &Rex) {
+            self.0 += 1;
+            partiql_ir::visit::walk_rex(self, rex);
+        }
+        fn visit_rel(&mut self, rel: &Rel) {
+            self.0 += 1;
+            partiql_ir::visit::walk_rel(self, rel);
+        }
+        fn visit_shape(&mut self, shape: &PartiqlShape) {
+            self.0 += shapes(shape);
+        }
+    }
+    let mut c = Count(0);
+    partiql_ir::Visitor::visit_plan(&mut c, plan);
+    c.0
+}
+
 #[test]
-fn a_set_operation_past_the_plan_size_limit_is_not_a_schema_mismatch() {
+fn a_union_of_two_wide_star_sides_is_past_the_plan_size_limit_by_its_own_size() {
+    // Each `SELECT *` over 1,000 columns reads each field from a variable that owns the whole
+    // 1,000-field row type, so a side's size grows with the square of its columns: one side
+    // alone holds over half the limit, so two sides are past it. The limit counts what the plan
+    // holds; it is not a cost of the set operation (and the UNION is no schema mismatch).
+    let (side, problems) = plan("SELECT * FROM w1000");
+    assert!(problems.is_empty(), "{problems:?}");
+    let size = nodes_and_shapes(&side);
+    assert!(size > partiql_irgen::MAX_PLAN_SIZE / 2, "{size}");
     let (_, problems) = plan("SELECT * FROM w1000 UNION SELECT * FROM w1000");
-    assert!(
-        problems.contains(&ProblemCode::LimitExceeded),
-        "{problems:?}"
-    );
-    assert!(
-        !problems.contains(&ProblemCode::SetOpSchemaIncompatible),
-        "{problems:?}"
-    );
+    assert_eq!(problems, [ProblemCode::LimitExceeded]);
+    // Over 500 columns, a quarter of the size per side, the same UNION plans.
+    let (_, problems) = plan("SELECT * FROM w500 UNION SELECT * FROM w500");
+    assert!(problems.is_empty(), "{problems:?}");
+    // Over 1,500 columns, a single `SELECT *` is past the limit with no set operation. This
+    // records a known limitation (each path read owns the row type), not a contract: it should
+    // flip to planning once the reads share the row type.
+    let (_, problems) = plan("SELECT * FROM w1500");
+    assert_eq!(problems, [ProblemCode::LimitExceeded]);
 }
 
 #[test]
@@ -3044,6 +3135,47 @@ fn unpivot_of_a_dynamic_value_binds_dynamic_keys() {
         ty("SELECT VALUE k FROM opens AS o, UNPIVOT o AS v AT k"),
         bag(string())
     );
+    // A VARIANT value is typed as a DYNAMIC one, and so is a catalog type the typer reads as
+    // DYNAMIC (an unbounded INT): no value reaches the message without a kind.
+    for sql in [
+        "SELECT k, v FROM variants AS x, UNPIVOT x.v AS v AT k",
+        "SELECT k, v FROM legacy AS x, UNPIVOT x.n AS v AT k",
+    ] {
+        assert_eq!(
+            ty(sql),
+            bag(row(&[
+                ("k", PartiqlShape::Dynamic),
+                ("v", PartiqlShape::Dynamic)
+            ])),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn unpivot_of_a_value_that_is_not_a_struct_names_its_type() {
+    for (sql, kind) in [
+        ("SELECT VALUE v FROM UNPIVOT 1 AS v AT k", "INTEGER"),
+        ("SELECT VALUE v FROM UNPIVOT [1] AS v AT k", "ARRAY"),
+        (
+            "SELECT VALUE v FROM t AS x, UNPIVOT x.b AS v AT k",
+            "STRING",
+        ),
+        // Not implemented yet for a map either.
+        (
+            "SELECT VALUE v FROM maps AS x, UNPIVOT x.m AS v AT k",
+            "MAP",
+        ),
+    ] {
+        let m = messages(sql);
+        assert_eq!(
+            m,
+            [format!(
+                "not implemented yet: UNPIVOT of a value that is not a struct ({kind})"
+            )],
+            "{sql}"
+        );
+    }
 }
 
 /// The value of the first field of the left side's projection of a set operation.
@@ -3096,11 +3228,169 @@ fn nested_rows_of_a_side_are_rebuilt_field_by_field() {
         p.dump()
     );
     assert_eq!(fields[0].value().ty(), &bigint);
-    // A nested row that is no constructor is not rebuilt yet.
-    let (_, problems) = plan(
+    // A nested row that is no constructor is rebuilt from its fields read by key (see
+    // `a_row_that_is_no_constructor_is_rebuilt_by_path`).
+}
+
+/// The `(key, value)` entries of a struct constructor, else a panic.
+fn struct_entries(rex: &Rex) -> Vec<(&str, &Rex)> {
+    let RexOp::Struct { fields, .. } = rex.op() else {
+        panic!("not a struct: {rex:?}");
+    };
+    fields
+        .iter()
+        .map(|f| match f.key().op() {
+            RexOp::Lit {
+                value: partiql_value::Value::String(s),
+                ..
+            } => (s.as_str(), f.value()),
+            other => panic!("not a string key: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_row_that_is_no_constructor_is_rebuilt_by_path() {
+    // As the reference typer does: each field is read by key from the row and cast where its
+    // type differs; the struct has the column's type. The row is not guarded: a NULL or MISSING
+    // row is rebuilt as a struct of absent fields, as in the reference typing results' plan.
+    let bigint = PartiqlShape::of(Static::Int64);
+    let column = row(&[("a", bigint.clone()), ("b", string())]);
+    let p = planned(
         "SELECT x AS s FROM t AS x UNION SELECT {'a': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x",
+        &[],
     );
-    assert_eq!(problems, [ProblemCode::NotImplemented]);
+    assert_eq!(root(&p).ty(), &bag(row(&[("s", column.clone())])));
+    let s = left_field(&p);
+    assert_eq!(s.ty(), &column, "{}", p.dump());
+    let entries = struct_entries(s);
+    assert_eq!(
+        entries.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    // `a` is cast from `x.a`; `b`, of the column's type already, is `x.b` as it is.
+    let RexOp::Cast {
+        operand, target, ..
+    } = entries[0].1.op()
+    else {
+        panic!("a is not cast: {}", p.dump());
+    };
+    assert_eq!(target, &bigint);
+    assert!(
+        matches!(operand.op(), RexOp::PathKey { .. }),
+        "{}",
+        p.dump()
+    );
+    assert_eq!(operand.ty(), &int());
+    assert!(
+        matches!(entries[1].1.op(), RexOp::PathKey { .. }),
+        "{}",
+        p.dump()
+    );
+    assert_eq!(entries[1].1.ty(), &string());
+    // A row nested in a constructor, and a row nested in a row variable's field.
+    planned(
+        "SELECT {'k': x} AS s FROM t AS x UNION SELECT {'k': {'a': CAST(x.a AS BIGINT), 'b': x.b}} AS s FROM t AS x",
+        &[],
+    );
+    let p = planned(
+        "SELECT y.r AS s FROM (SELECT {'k': x} AS r FROM t AS x) AS y UNION \
+         SELECT {'k': {'a': CAST(1 AS BIGINT), 'b': 'z'}} AS s FROM t",
+        &[],
+    );
+    let entries = struct_entries(left_field(&p));
+    assert_eq!(entries[0].0, "k");
+    assert_eq!(struct_entries(entries[0].1).len(), 2, "{}", p.dump());
+}
+
+#[test]
+fn a_row_that_is_no_constructor_is_not_renamed() {
+    // Its fields would be read by the column's names, which it does not have; or one key would
+    // read two fields of one name.
+    // Each cause has a message of its own, naming the field and where it sits: the column, and
+    // the path to the field when it is nested. Names are quoted and cut as other messages do.
+    let long = "b".repeat(250);
+    let cut = format!("\"{}\"...", "b".repeat(200));
+    for (sql, why) in [
+        (
+            "SELECT x AS s FROM t AS x UNION SELECT {'a': x.a, 'c': x.b} AS s FROM t AS x".to_string(),
+            "renaming field \"b\" of a row that is not written as a `{...}` constructor, which the other side names differently, in column \"s\" of a set operation's side".to_string(),
+        ),
+        (
+            "SELECT x AS s FROM t AS x UNION SELECT {'A': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x".to_string(),
+            "renaming field \"a\" of a row that is not written as a `{...}` constructor, which the other side names differently, in column \"s\" of a set operation's side".to_string(),
+        ),
+        // The names are the column's, but repeat.
+        (
+            "SELECT y.r AS s FROM (SELECT {'a': 1, 'a': 2} AS r FROM t) AS y UNION \
+             SELECT {'a': CAST(1 AS BIGINT), 'a': CAST(2 AS BIGINT)} AS s FROM t".to_string(),
+            "the field name \"a\" more than once in a row that is not written as a `{...}` constructor, in column \"s\" of a set operation's side".to_string(),
+        ),
+        // A rename in a row that is no constructor, nested in a constructor's field.
+        (
+            "SELECT y.r AS s FROM (SELECT {'k': x} AS r FROM t AS x) AS y UNION \
+             SELECT {'k': {'a': CAST(1 AS BIGINT), 'c': 'z'}} AS s FROM t".to_string(),
+            "renaming field \"b\" of a row that is not written as a `{...}` constructor, which the other side names differently, in column \"s\" at \"s\".\"k\" of a set operation's side".to_string(),
+        ),
+        // A quote in a name is doubled; a long name is cut.
+        (
+            "SELECT y.r AS s FROM (SELECT {'a': 1, 'b\"c': 2} AS r FROM t) AS y UNION \
+             SELECT {'a': CAST(1 AS BIGINT), 'z': CAST(2 AS BIGINT)} AS s FROM t".to_string(),
+            "renaming field \"b\"\"c\" of a row that is not written as a `{...}` constructor, which the other side names differently, in column \"s\" of a set operation's side".to_string(),
+        ),
+        (
+            format!(
+                "SELECT y.r AS s FROM (SELECT {{'a': 1, '{long}': 2}} AS r FROM t) AS y UNION \
+                 SELECT {{'a': CAST(1 AS BIGINT), 'z': CAST(2 AS BIGINT)}} AS s FROM t"
+            ),
+            format!("renaming field {cut} of a row that is not written as a `{{...}}` constructor, which the other side names differently, in column \"s\" of a set operation's side"),
+        ),
+        // An array of rows against a bag of rows of other names: the bag's rows are named `_`.
+        (
+            "SELECT [{'x': a}] AS s FROM t UNION SELECT <<{'_': CAST(a AS BIGINT)}>> AS s FROM t".to_string(),
+            "renaming the fields of a row in a collection or map, in column \"s\" of a set operation's side".to_string(),
+        ),
+        (
+            "SELECT {'k': [{'x': a}]} AS s FROM t UNION SELECT {'k': <<{'_': CAST(a AS BIGINT)}>>} AS s FROM t".to_string(),
+            "renaming the fields of a row in a collection or map, in column \"s\" at \"s\".\"k\" of a set operation's side".to_string(),
+        ),
+    ] {
+        let m = messages(&sql);
+        assert_eq!(m, [format!("not implemented yet: {why}")], "{sql}");
+    }
+}
+
+#[test]
+fn a_row_in_a_collection_of_the_same_names_is_cast_whole() {
+    // As the reference typer does: the collection is cast to the column's type.
+    let bigint = PartiqlShape::of(Static::Int64);
+    for (sql, column) in [
+        (
+            "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': CAST(a AS BIGINT)}] AS s FROM t",
+            array(row(&[("x", bigint.clone())])),
+        ),
+        // An array of rows against a bag of rows of the same names: the array is cast to the bag.
+        (
+            "SELECT [{'x': a}] AS s FROM t UNION SELECT <<{'x': CAST(a AS BIGINT)}>> AS s FROM t",
+            bag(row(&[("x", bigint.clone())])),
+        ),
+        (
+            "SELECT <<{'x': a, 'y': [{'z': a}]}>> AS s FROM t UNION \
+             SELECT <<{'x': a, 'y': [{'z': CAST(a AS BIGINT)}]}>> AS s FROM t",
+            bag(row(&[
+                ("x", int()),
+                ("y", array(row(&[("z", bigint.clone())]))),
+            ])),
+        ),
+    ] {
+        let p = planned(sql, &[]);
+        let s = left_field(&p);
+        let RexOp::Cast { target, .. } = s.op() else {
+            panic!("not a cast: {}", p.dump());
+        };
+        assert_eq!(target, &column, "{sql}");
+        assert_eq!(s.ty(), &column, "{sql}");
+    }
 }
 
 #[test]
@@ -3144,6 +3434,175 @@ fn a_set_operation_without_common_column_types_says_why() {
     ] {
         let m = messages(sql);
         assert_eq!(m.first().map(String::as_str), Some(why), "{sql}: {m:?}");
+    }
+}
+
+#[test]
+fn exclude_paths_into_a_dynamic_or_variant_value_match() {
+    // As in the reference typer: the value may hold what the path names, so nothing is
+    // reported, and no type changes.
+    for (sql, without) in [
+        (
+            "SELECT x.b AS b EXCLUDE x.a FROM anything AS x",
+            "SELECT x.b AS b FROM anything AS x",
+        ),
+        (
+            "SELECT x.b AS b EXCLUDE x.a.b[*].c FROM anything AS x",
+            "SELECT x.b AS b FROM anything AS x",
+        ),
+        (
+            "SELECT * EXCLUDE x.v.a FROM variants AS x",
+            "SELECT * FROM variants AS x",
+        ),
+        (
+            "SELECT * EXCLUDE x.v[*] FROM variants AS x",
+            "SELECT * FROM variants AS x",
+        ),
+        // Through a row's field (`v` of `legacy` is a union, so DYNAMIC).
+        (
+            "SELECT * EXCLUDE l.v.e[*].f FROM legacy AS l",
+            "SELECT * FROM legacy AS l",
+        ),
+        // A catalog type with no typed counterpart (`n` of `legacy` is an unbounded INT) is
+        // DYNAMIC to the typer, here too. This diverges from the reference, which reports the
+        // path into an INT, and is a known limitation until such INTs are typed: pinned so a
+        // change to it is deliberate.
+        (
+            "SELECT * EXCLUDE l.n.x FROM legacy AS l",
+            "SELECT * FROM legacy AS l",
+        ),
+    ] {
+        let p = planned(sql, &[]);
+        let (ex, _) = exclusions(&p);
+        assert_eq!(ex.len(), 1, "{sql}");
+        assert_eq!(root(&p).ty(), &ty(without), "{sql}");
+    }
+    // An open struct is no row: a struct step into it still matches nothing.
+    planned(
+        "SELECT x.a EXCLUDE x.a FROM opens AS x",
+        &[ProblemCode::InvalidExcludePath],
+    );
+}
+
+/// The operator, ALL and OUTER flags of each set operation under the plan's root SELECT,
+/// outermost first, left side before right.
+fn set_op_flags(plan: &Plan) -> Vec<(&'static str, bool, bool)> {
+    fn walk(rel: &Rel, out: &mut Vec<(&'static str, bool, bool)>) {
+        let (op, all, outer, left, right) = match rel.op() {
+            RelOp::Union {
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => ("UNION", *all, *outer, left, right),
+            RelOp::Intersect {
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => ("INTERSECT", *all, *outer, left, right),
+            RelOp::Except {
+                left,
+                right,
+                all,
+                outer,
+                ..
+            } => ("EXCEPT", *all, *outer, left, right),
+            RelOp::Project { input, .. } | RelOp::Distinct { input, .. } => {
+                return walk(input, out);
+            }
+            _ => return,
+        };
+        out.push((op, all, outer));
+        walk(left, out);
+        walk(right, out);
+    }
+    let RexOp::Select { input, .. } = root(plan).op() else {
+        panic!("{}", plan.dump());
+    };
+    let mut out = Vec::new();
+    walk(input, &mut out);
+    out
+}
+
+/// The exclusions of every `RelExclude` in `plan`, in plan order.
+fn all_exclusions(plan: &Plan) -> Vec<&partiql_ir::Exclusion> {
+    struct Find<'a>(Vec<&'a partiql_ir::Exclusion>);
+    impl<'a> Find<'a> {
+        fn rel(&mut self, rel: &'a Rel) {
+            match rel.op() {
+                RelOp::Exclude {
+                    input, exclusions, ..
+                } => {
+                    self.0.extend(exclusions.iter());
+                    self.rel(input);
+                }
+                RelOp::Project { input, .. } | RelOp::Distinct { input, .. } => self.rel(input),
+                RelOp::Union { left, right, .. }
+                | RelOp::Intersect { left, right, .. }
+                | RelOp::Except { left, right, .. } => {
+                    self.rel(left);
+                    self.rel(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    let RexOp::Select { input, .. } = root(plan).op() else {
+        panic!("{}", plan.dump());
+    };
+    let mut f = Find(Vec::new());
+    f.rel(input);
+    f.0
+}
+
+#[test]
+fn an_exclude_variable_of_a_set_operation_side_is_typed_as_its_select() {
+    // As in the reference typer: a side is no SELECT of its own, so its exclusion variables are
+    // typed as the SELECT over the set operation, nested sides and OUTER ones too. Each set
+    // operation keeps its ALL and OUTER flags (operator, all, outer; outermost first).
+    for (sql, count, ops) in [
+        (
+            "SELECT * EXCLUDE t.a FROM t UNION SELECT b FROM t",
+            1,
+            vec![("UNION", false, false)],
+        ),
+        (
+            "SELECT b FROM t INTERSECT ALL SELECT DISTINCT * EXCLUDE t.a FROM t",
+            1,
+            vec![("INTERSECT", true, false)],
+        ),
+        (
+            "(SELECT * EXCLUDE t.a FROM t EXCEPT SELECT b FROM t) UNION SELECT * EXCLUDE x.a FROM t AS x",
+            2,
+            vec![("UNION", false, false), ("EXCEPT", false, false)],
+        ),
+        (
+            "SELECT * EXCLUDE t.a FROM t OUTER UNION SELECT b FROM t",
+            1,
+            vec![("UNION", false, true)],
+        ),
+        (
+            "SELECT * EXCLUDE t.a FROM t OUTER INTERSECT ALL SELECT b FROM t",
+            1,
+            vec![("INTERSECT", true, true)],
+        ),
+        (
+            "SELECT * EXCLUDE t.a FROM t OUTER EXCEPT SELECT b FROM t",
+            1,
+            vec![("EXCEPT", false, true)],
+        ),
+    ] {
+        let p = planned(sql, &[]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("b", string())])), "{sql}");
+        assert_eq!(set_op_flags(&p), ops, "{sql}: {}", p.dump());
+        let ex = all_exclusions(&p);
+        assert_eq!(ex.len(), count, "{sql}: {}", p.dump());
+        for e in ex {
+            assert_eq!(e.var().ty(), root(&p).ty(), "{sql}: {}", p.dump());
+        }
     }
 }
 
@@ -3200,14 +3659,73 @@ fn an_unresolved_exclude_variable_names_both_causes() {
 }
 
 #[test]
-fn a_row_in_a_collection_of_a_side_is_not_cast_whole() {
+fn a_renamed_row_in_a_collection_of_a_side_is_not_cast() {
     for sql in [
         "SELECT {'a': <<{'x': a}>>} AS s FROM t UNION SELECT {'a': <<{'y': a}>>} AS s FROM t",
         "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'y': CAST(a AS BIGINT)}] AS s FROM t",
+        // A rename in a row nested in a collection's row.
+        "SELECT <<{'x': a, 'y': [{'z': a}]}>> AS s FROM t \
+         UNION SELECT <<{'x': a, 'y': [{'w': CAST(a AS BIGINT)}]}>> AS s FROM t",
     ] {
         let (_, problems) = plan(sql);
         assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
     }
+    let m = messages(
+        "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'y': CAST(a AS BIGINT)}] AS s FROM t",
+    );
+    assert!(m[0].contains("a row in a collection or map"), "{m:?}");
+}
+
+#[test]
+fn a_right_nested_set_operation_keeps_its_all_flag() {
+    // The nested INTERSECT ALL is retyped to BIGINT and keeps its flag; the UNION has none.
+    let p = planned(
+        "SELECT CAST(a AS BIGINT) AS a FROM t UNION (SELECT a FROM t INTERSECT ALL SELECT a FROM t)",
+        &[],
+    );
+    let bigint = PartiqlShape::of(Static::Int64);
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", bigint.clone())])));
+    let RexOp::Select { input, .. } = root(&p).op() else {
+        panic!("{}", p.dump());
+    };
+    assert!(
+        matches!(input.op(), RelOp::Union { all: false, .. }),
+        "{}",
+        p.dump()
+    );
+    let (_, right) = sides(input);
+    assert!(
+        matches!(right.op(), RelOp::Intersect { all: true, .. }),
+        "{}",
+        p.dump()
+    );
+    assert_eq!(right.ty().fields()[0].ty(), &row(&[("a", bigint)]));
+    let (l, r) = sides(right);
+    assert!(casts(l) && casts(r), "{}", p.dump());
+}
+
+#[test]
+fn a_set_operation_over_a_distinct_side_keeps_its_all_flag() {
+    let p = planned(
+        "SELECT DISTINCT a FROM t UNION ALL SELECT CAST(a AS BIGINT) AS a FROM t",
+        &[],
+    );
+    let bigint = PartiqlShape::of(Static::Int64);
+    let RexOp::Select { input, .. } = root(&p).op() else {
+        panic!("{}", p.dump());
+    };
+    assert!(
+        matches!(input.op(), RelOp::Union { all: true, .. }),
+        "{}",
+        p.dump()
+    );
+    // The DISTINCT side is retyped under its DISTINCT, which stays.
+    let (left, _) = sides(input);
+    let RelOp::Distinct { input: project, .. } = left.op() else {
+        panic!("not a distinct: {}", p.dump());
+    };
+    assert_eq!(left.ty().fields()[0].ty(), &row(&[("a", bigint)]));
+    assert!(casts(project), "{}", p.dump());
 }
 
 #[test]
@@ -3221,6 +3739,33 @@ fn a_set_operation_names_the_nested_field_without_a_common_type() {
             "SELECT {'x': a} AS s FROM t UNION SELECT {'x': b} AS s FROM t",
             "column 1 (s.x) of the sides of UNION has no common type (INTEGER and STRING)",
         ),
+        // Nested collections name the element types that differ, by path.
+        (
+            "SELECT [a] AS s FROM t UNION SELECT [b] AS s FROM t",
+            "column 1 (s[*]) of the sides of UNION has no common type (INTEGER and STRING)",
+        ),
+        (
+            "SELECT <<[a]>> AS s FROM t UNION SELECT <<[b]>> AS s FROM t",
+            "column 1 (s[*][*]) of the sides of UNION has no common type (INTEGER and STRING)",
+        ),
+        (
+            "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': b}] AS s FROM t",
+            "column 1 (s[*].x) of the sides of UNION has no common type (INTEGER and STRING)",
+        ),
+        // An array and a bag merge into a bag: their elements are compared too.
+        (
+            "SELECT <<a>> AS s FROM t UNION SELECT [b] AS s FROM t",
+            "column 1 (s[*]) of the sides of UNION has no common type (INTEGER and STRING)",
+        ),
+        (
+            "SELECT {'x': <<a>>} AS s FROM t UNION SELECT {'x': [b]} AS s FROM t",
+            "column 1 (s.x[*]) of the sides of UNION has no common type (INTEGER and STRING)",
+        ),
+        // A collection against a value that is no collection names the kinds.
+        (
+            "SELECT [a] AS s FROM t UNION SELECT a AS s FROM t",
+            "column 1 (s) of the sides of UNION has no common type (ARRAY and INTEGER)",
+        ),
     ] {
         let m = messages(sql);
         assert_eq!(m.first().map(String::as_str), Some(why), "{sql}: {m:?}");
@@ -3228,7 +3773,7 @@ fn a_set_operation_names_the_nested_field_without_a_common_type() {
 }
 
 #[test]
-fn an_absent_side_against_a_row_in_a_collection_plans() {
+fn an_absent_side_against_a_row_plans() {
     for sql in [
         "SELECT [{'x': a}] AS s FROM t UNION SELECT NULL AS s FROM t",
         "SELECT [{'x': a}] AS s FROM t UNION SELECT MISSING AS s FROM t",
@@ -3239,16 +3784,95 @@ fn an_absent_side_against_a_row_in_a_collection_plans() {
         let (_, problems) = plan(sql);
         assert_eq!(problems, [], "{sql}");
     }
-    let m = messages(
-        "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': CAST(a AS BIGINT)}] AS s FROM t",
+}
+
+/// The value of the first field of the right side's projected row, under the root's set
+/// operation.
+fn right_field(p: &Plan) -> &Rex {
+    let RexOp::Select { input, .. } = root(p).op() else {
+        panic!("{}", p.dump());
+    };
+    let RelOp::Project { projections, .. } = sides(input).1.op() else {
+        panic!("{}", p.dump());
+    };
+    let RexOp::Struct { fields, .. } = projections[0].op() else {
+        panic!("{}", p.dump());
+    };
+    fields[0].value()
+}
+
+#[test]
+fn an_absent_side_is_cast_to_the_column_supertype() {
+    // `NULL` or `MISSING` against a row, or against an array of rows: the absent value is cast
+    // whole to the column's type, and typed as it.
+    let column = row(&[("x", int())]);
+    for (sql, column) in [
+        (
+            "SELECT {'x': a} AS s FROM t UNION SELECT NULL AS s FROM t",
+            column.clone(),
+        ),
+        (
+            "SELECT {'x': a} AS s FROM t UNION SELECT MISSING AS s FROM t",
+            column.clone(),
+        ),
+        (
+            "SELECT [{'x': a}] AS s FROM t UNION SELECT NULL AS s FROM t",
+            array(column.clone()),
+        ),
+    ] {
+        let p = planned(sql, &[]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("s", column.clone())])), "{sql}");
+        let s = right_field(&p);
+        let RexOp::Cast {
+            operand, target, ..
+        } = s.op()
+        else {
+            panic!("not a cast: {}", p.dump());
+        };
+        assert_eq!(target, &column, "{}", p.dump());
+        assert_eq!(s.ty(), &column, "{}", p.dump());
+        assert!(operand.ty().is_undefined(), "{}", p.dump());
+    }
+    // `{'k': NULL}` against `{'k': {'x': a}}`: the row is rebuilt and only `k`'s value is cast.
+    let p = planned(
+        "SELECT {'k': {'x': a}} AS s FROM t UNION SELECT {'k': NULL} AS s FROM t",
+        &[],
     );
-    assert!(m[0].contains("a row in a collection or map"), "{m:?}");
+    let s = right_field(&p);
+    let RexOp::Struct { fields, .. } = s.op() else {
+        panic!("the row is cast whole: {}", p.dump());
+    };
+    assert_eq!(s.ty(), &row(&[("k", column.clone())]));
+    let RexOp::Cast {
+        operand, target, ..
+    } = fields[0].value().op()
+    else {
+        panic!("k is not cast: {}", p.dump());
+    };
+    assert_eq!(target, &column, "{}", p.dump());
+    assert_eq!(fields[0].value().ty(), &column, "{}", p.dump());
+    assert!(operand.ty().is_undefined(), "{}", p.dump());
 }
 
 #[test]
 fn an_exclude_index_past_the_int_range_is_reported() {
-    let (_, problems) = plan("SELECT * EXCLUDE n.arr[2147483648] FROM nums AS n");
-    assert_eq!(problems, [ProblemCode::NotImplemented]);
+    for index in ["2147483648", "1.5"] {
+        let m = messages(&format!("SELECT * EXCLUDE n.arr[{index}] FROM nums AS n"));
+        assert_eq!(m, ["not implemented yet: an EXCLUDE path index that is not an integer literal in the INT range"], "{index}: {m:?}");
+    }
+    // The largest INT is an index, kept in the plan's path, which changes no type.
+    let p = planned("SELECT * EXCLUDE n.arr[2147483647] FROM nums AS n", &[]);
+    assert_eq!(root(&p).ty(), &ty("SELECT * FROM nums AS n"));
+    let (ex, _) = exclusions(&p);
+    let [ExclusionItem::StructSymbol { symbol, items, .. }] = ex[0].items() else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(symbol, "arr");
+    assert!(
+        matches!(items.as_slice(), [ExclusionItem::CollIndex { index: 2147483647, items, .. }] if items.is_empty()),
+        "{}",
+        p.dump()
+    );
 }
 
 #[test]
@@ -3540,8 +4164,8 @@ fn with_recursive_and_column_lists_are_reported_as_not_supported_and_planned() {
 
 #[test]
 fn not_supported_with_forms_plan_as_the_plain_with() {
-    // Also where the plain WITH itself gives a plan outside `validate`'s invariants: `SELECT *`
-    // over a value that is not a row, the documented exception (see the crate documentation).
+    // Also where the plain WITH gives `SELECT *` over a value that is not a row (a spread typed
+    // DYNAMIC).
     for (sql, plain) in [
         (
             "WITH q (x) AS (VALUES (1)) SELECT * FROM q",
@@ -3560,8 +4184,8 @@ fn not_supported_with_forms_plan_as_the_plain_with() {
             "WITH q AS (SELECT a FROM t) 1 + 1",
         ),
     ] {
-        let (p, problems) = plan_unchecked(sql);
-        let (want, want_problems) = plan_unchecked(plain);
+        let (p, problems) = plan(sql);
+        let (want, want_problems) = plan(plain);
         assert_eq!(p, want, "{sql}: {}", p.dump());
         assert_eq!(
             problems,
@@ -3569,10 +4193,6 @@ fn not_supported_with_forms_plan_as_the_plain_with() {
             "{sql}"
         );
     }
-    // The plain form fails `validate` with no WITH at all.
-    let (p, problems) = plan_unchecked("SELECT * FROM <<1>> AS x");
-    assert!(problems.is_empty());
-    assert!(partiql_ir::validate(&p).is_err());
 }
 
 #[test]
@@ -4585,6 +5205,14 @@ fn scans(rel: &Rel) -> Vec<&Rex> {
     out
 }
 
+/// The query of the `i`-th element of the root's `RelWith`.
+fn with_element_query(plan: &Plan, i: usize) -> &Rex {
+    let RelOp::With { elements, .. } = with_rel(plan).op() else {
+        unreachable!()
+    };
+    elements[i].representation()
+}
+
 /// The `(scope, offset)` of a variable, else `None`.
 fn var_of(rex: &Rex) -> Option<(u32, u32)> {
     match rex.op() {
@@ -4614,7 +5242,7 @@ fn a_with_reference_can_be_a_variable_of_the_rel_with_scope() {
     // The element is typed as its own query.
     assert_eq!(elements, vec![("q", &q)]);
     assert!(
-        matches!(p_element(&p, 0).op(), RexOp::Select { .. }),
+        matches!(with_element_query(&p, 0).op(), RexOp::Select { .. }),
         "{}",
         p.dump()
     );
@@ -4631,14 +5259,6 @@ fn a_with_reference_can_be_a_variable_of_the_rel_with_scope() {
     assert_eq!(with_parts(&p).0, vec![("q", &q)]);
 }
 
-/// The query of the `i`-th element of the root's `RelWith`.
-fn p_element(plan: &Plan, i: usize) -> &Rex {
-    let RelOp::With { elements, .. } = with_rel(plan).op() else {
-        unreachable!()
-    };
-    elements[i].representation()
-}
-
 #[test]
 fn a_with_element_can_reference_an_earlier_one_as_a_variable() {
     let p = planned_with_vars(
@@ -4651,7 +5271,7 @@ fn a_with_element_can_reference_an_earlier_one_as_a_variable() {
     let (elements, input) = with_parts(&p);
     assert_eq!(elements, vec![("q", &q), ("p", &pt)]);
     // `p`'s FROM source is field 0 (`q`) of the same scope.
-    let RexOp::Select { input: p_rel, .. } = p_element(&p, 1).op() else {
+    let RexOp::Select { input: p_rel, .. } = with_element_query(&p, 1).op() else {
         panic!("{}", p.dump());
     };
     let scan = scans(p_rel)[0];
@@ -4785,7 +5405,7 @@ fn a_with_element_that_is_not_planned_is_a_dynamic_variable() {
         let (elements, _) = with_parts(&p);
         assert_eq!(elements, vec![("q", &PartiqlShape::Dynamic)], "{sql}");
         assert!(
-            matches!(p_element(&p, 0).op(), RexOp::Error { .. }),
+            matches!(with_element_query(&p, 0).op(), RexOp::Error { .. }),
             "{sql}: {}",
             p.dump()
         );
@@ -4866,7 +5486,7 @@ fn a_with_reference_as_a_variable_does_not_nest_the_element_it_refers_to() {
         let (p, codes) = plan_in_mode(&sql, false);
         assert_eq!(codes, [], "k = {k}");
         assert!(
-            !matches!(p_element(&p, 1).op(), RexOp::Error { .. }),
+            !matches!(with_element_query(&p, 1).op(), RexOp::Error { .. }),
             "k = {k}: {}",
             p.dump()
         );
@@ -4997,7 +5617,7 @@ fn with_variables_under_exclude_and_past_the_nesting_limit() {
         let sql = format!("WITH a0 AS ({q}) SELECT VALUE y FROM a0 AS y");
         let (p, codes) = plan_in_mode(&sql, false);
         assert!(
-            !matches!(p_element(&p, 0).op(), RexOp::Error { .. }),
+            !matches!(with_element_query(&p, 0).op(), RexOp::Error { .. }),
             "k = {k}"
         );
         let (_, input) = with_parts(&p);

@@ -8,16 +8,21 @@
 //! the operation fail: it reports the problem and is typed as having no columns, so an
 //! enclosing set operation fails too, and the `SELECT VALUE` over them stops typing.
 //!
-//! A row value is never cast whole (only an absent one, below): a field whose value is itself a row
-//! of other names or types (`{'x': a}` against `{'y': a}`) is rebuilt field by field in the same
-//! way, when it is a struct constructor. A side whose projection, or a nested row in it, needs
-//! retyping and is no constructor (a variable or path of a row type), or that holds a row in a
-//! collection or map whose type differs, reports [`ProblemCode::NotImplemented`]. An absent value
-//! (`NULL`, `MISSING`) is cast to its target, a row too: it holds no names, so the cast renames
-//! nothing.
+//! A row value itself is never cast whole (only an absent one, below): a field whose value is
+//! itself a row of other names or types (`{'x': a}` against `{'y': a}`) is rebuilt field by field in the same
+//! way. A struct constructor is rebuilt from its fields; another row value (a variable or path of
+//! a row type), as the reference typer rebuilds it, from each field read by key (`x.a`) and
+//! retyped, which needs the fields' names to be the column's and distinct. A value that holds a
+//! row in a collection or map is cast whole, as the reference typer casts it, when the rows'
+//! names are the column's at every level. Otherwise (a renamed or repeated field name of a row
+//! that is not written as a `{...}` constructor, or a renamed field of a row in a collection or
+//! map) the side reports [`ProblemCode::NotImplemented`], naming the cause, the field and the
+//! column. An absent value (`NULL`, `MISSING`) is cast to its target, a
+//! row too: it holds no names, so the cast renames nothing.
 //!
-//! A side's EXCLUDE variables keep the types of their bindings: the side is no `SELECT` of its
-//! own (see [`super::exclude`]).
+//! A side's EXCLUDE variables are typed as the result of the `SELECT` over the set operation, as
+//! the variables of a query block are typed as their `SELECT`'s, except in a scalar subquery (see
+//! [`super::exclude`]).
 //!
 //! An `OUTER` set operation, as the reference typer types it, neither checks its sides against
 //! each other nor casts them, and reports no problem of its own. A failed side has no columns.
@@ -35,6 +40,8 @@
 //! and reports [`ProblemCode::NotImplemented`] each time it is retyped, as the reference typer
 //! reports it; typing goes on.
 
+use std::collections::HashSet;
+
 use partiql_ir::{
     Rel as IrRel, RelField, RelOp as IrRelOp, RelType, Rex as IrRex, RexOp, StructEntry,
 };
@@ -45,6 +52,7 @@ use partiql_value::Value;
 use super::clip;
 use super::scope::Scopes;
 use super::{shapes, TypedRel, Typer};
+use crate::convert::quoted;
 use crate::internal::{Rel, SetKind};
 use crate::problems::ProblemCode;
 
@@ -97,6 +105,7 @@ impl Typer<'_> {
                 return self.error_rel(rel);
             }
         };
+        self.declined = None;
         let coerced = match self.coerce_side(lhs.rel, &columns, false) {
             Some(left) => self
                 .coerce_side(rhs.rel, &columns, false)
@@ -106,11 +115,28 @@ impl Typer<'_> {
         let Some((left, right)) = coerced else {
             // Past the plan size limit that is reported already.
             if !self.exhausted() {
-                self.report(
-                    ProblemCode::NotImplemented,
-                    "not implemented yet: retyping a set operation's side whose projection, or a \
-                     row in it, is no struct constructor or holds a row in a collection or map",
-                );
+                let message = match self.declined.take() {
+                    Some((cause, path)) => match path.as_slice() {
+                        [] => format!("not implemented yet: {cause}, in a set operation's side"),
+                        [column] => format!(
+                            "not implemented yet: {cause}, in column {} of a set operation's side",
+                            quoted(column)
+                        ),
+                        // Innermost first: the column is the last name.
+                        [.., column] => format!(
+                            "not implemented yet: {cause}, in column {} at {} of a set \
+                             operation's side",
+                            quoted(column),
+                            path.iter()
+                                .rev()
+                                .map(|n| quoted(n))
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        ),
+                    },
+                    None => "not implemented yet: retyping a row of a set operation's side".into(),
+                };
+                self.report(ProblemCode::NotImplemented, message);
             }
             return self.error_rel(rel);
         };
@@ -281,50 +307,14 @@ impl Typer<'_> {
             }
             // An `OUTER` set operation keeps its flag; its sides are retyped as the reference
             // typer retypes them, to the enclosing operation's columns.
-            IrRelOp::Union {
-                left,
-                right,
-                all,
-                outer,
-                ..
-            } => {
-                let left = self.coerce_side(*left, columns, below(outer))?;
-                let right = self.coerce_side(*right, columns, below(outer))?;
-                if outer {
-                    IrRel::outer_union(ty, left, right, all)
-                } else {
-                    IrRel::union(ty, left, right, all)
-                }
-            }
-            IrRelOp::Intersect {
-                left,
-                right,
-                all,
-                outer,
-                ..
-            } => {
-                let left = self.coerce_side(*left, columns, below(outer))?;
-                let right = self.coerce_side(*right, columns, below(outer))?;
-                if outer {
-                    IrRel::outer_intersect(ty, left, right, all)
-                } else {
-                    IrRel::intersect(ty, left, right, all)
-                }
-            }
-            IrRelOp::Except {
-                left,
-                right,
-                all,
-                outer,
-                ..
-            } => {
-                let left = self.coerce_side(*left, columns, below(outer))?;
-                let right = self.coerce_side(*right, columns, below(outer))?;
-                if outer {
-                    IrRel::outer_except(ty, left, right, all)
-                } else {
-                    IrRel::except(ty, left, right, all)
-                }
+            op @ (IrRelOp::Union { .. } | IrRelOp::Intersect { .. } | IrRelOp::Except { .. }) => {
+                let outer = matches!(
+                    op,
+                    IrRelOp::Union { outer: true, .. }
+                        | IrRelOp::Intersect { outer: true, .. }
+                        | IrRelOp::Except { outer: true, .. }
+                );
+                map_set_op_sides(ty, op, |side| self.coerce_side(side, columns, below(outer)))?
             }
             _ => return None,
         })
@@ -332,9 +322,10 @@ impl Typer<'_> {
 
     /// A projected value retyped to `target`. An absent value (`NULL`, `MISSING`): cast to it,
     /// a row too. Another value, to a row: a struct constructor rebuilt field by field, each
-    /// field given the target's name and its value retyped the same way (`None` for a value that
-    /// is no constructor); to a type that holds a row in a collection or map: `None`; to any
-    /// other type: the value cast to it.
+    /// field given the target's name and its value retyped the same way; another row value
+    /// rebuilt from its fields read by key (see [`Typer::coerce_row_by_path`]); to a type that
+    /// holds a row in a collection or map: cast to it when the rows' names agree, else `None`;
+    /// to any other type: the value cast to it.
     ///
     /// `seen` is the type the value was typed with, when bounding WITH references: an error node
     /// of that type already the target's stands for a replaced copy the first typing kept as it
@@ -352,13 +343,16 @@ impl Typer<'_> {
             return Some(rex);
         }
         // An absent value (`NULL`, `MISSING`) holds no row, so its cast changes no names: it is
-        // cast to any target, a row too. A row inside a collection or map would be cast whole:
-        // not rebuilt yet.
+        // cast to any target, a row too. A row inside a collection or map is cast whole, with
+        // the value that holds it.
         let absent = matches!(rex.ty(), PartiqlShape::Undefined);
         let targets = match shapes::row_fields(target) {
             Some(targets) if !absent => targets,
             _ => {
-                if !absent && has_row(target) {
+                // As the reference typer does, a value that holds a row in a collection or map
+                // is cast whole; a cast renames nothing, so only when the names agree.
+                if !absent && has_row(target) && !same_names(rex.ty(), target) {
+                    self.decline("renaming the fields of a row in a collection or map".into());
                     return None;
                 }
                 // The cast carries its target twice (its type and its target).
@@ -375,7 +369,7 @@ impl Typer<'_> {
             None
         };
         let RexOp::Struct { fields, .. } = op else {
-            return None;
+            return self.coerce_row_by_path(IrRex::from_parts(ty, op), target, &targets);
         };
         if fields.len() != targets.len() {
             return None;
@@ -396,7 +390,7 @@ impl Typer<'_> {
                     value: Value::String(_),
                     ..
                 } => {
-                    if !self.charge(shapes::text_units(name.len()).saturating_add(1)) {
+                    if !self.charge(shapes::key_units(name)) {
                         return None;
                     }
                     IrRex::lit(PartiqlShape::of(Static::String), Value::from(name))
@@ -404,7 +398,10 @@ impl Typer<'_> {
                 _ => return None,
             };
             let seen = seen_fields.as_ref().and_then(|f| f.get(i)).map(|(_, t)| *t);
-            let value = self.coerce_value(value, ty, seen)?;
+            let Some(value) = self.coerce_value(value, ty, seen) else {
+                self.decline_in(name);
+                return None;
+            };
             entries.push(StructEntry::new(key, value));
         }
         Some(IrRex::struct_(target.clone(), entries))
@@ -505,6 +502,136 @@ impl Typer<'_> {
             entries.push(StructEntry::new(key, value));
         }
         Some((IrRex::struct_(target.clone(), entries), target.clone()))
+    }
+
+    /// Records the first reason a side could not be retyped, for the set operation's message.
+    fn decline(&mut self, cause: String) {
+        self.declined.get_or_insert((cause, Vec::new()));
+    }
+
+    /// Adds the field `name` of an enclosing row to the declined reason's path. Each enclosing
+    /// row adds its field, the outermost last: the SELECT list's row, whose field is the column.
+    fn decline_in(&mut self, name: &str) {
+        if let Some((_, path)) = &mut self.declined {
+            path.push(name.to_string());
+        }
+    }
+
+    /// A row value that is no struct constructor (a variable or path, say) retyped to the row
+    /// `targets`, as the reference typer retypes it: each field read by key and retyped as
+    /// [`Typer::coerce_value`] retypes it, into a struct of the target type. `None` when the
+    /// value is no row of as many fields, or when a field's name is not the target's or is
+    /// another field's too: a key reads the first field of its name (the reference reads the
+    /// target's name, which then reads another field or none). As in the reference typing
+    /// results' plan, the value is not guarded and is copied per field: a row value that is
+    /// `NULL` or `MISSING` at run time is rebuilt as a struct of absent fields, and the value is
+    /// evaluated once per field.
+    // TODO: bind the value once (a variable over it) and keep an absent value absent, `CASE WHEN
+    // v IS NULL OR v IS MISSING THEN v ELSE {...} END`, if the plan is to depart from the
+    // reference's.
+    fn coerce_row_by_path(
+        &mut self,
+        rex: IrRex,
+        target: &PartiqlShape,
+        targets: &[(&str, &PartiqlShape)],
+    ) -> Option<IrRex> {
+        let source = shapes::row_fields(rex.ty())?;
+        if source.len() != targets.len() {
+            return None;
+        }
+        // The names compare with the target's in order, then are checked distinct: a unit per
+        // field each, charged first.
+        let n = source.len();
+        if !self.charge(n.saturating_mul(2)) {
+            return None;
+        }
+        if let Some(((s, _), (t, _))) = source.iter().zip(targets).find(|((s, _), (t, _))| s != t) {
+            // The column's type names a field `_` where the sides' names differ: the other side's
+            // name is not kept, so the message says they differ rather than naming `_`.
+            let cause = if *t == "_" {
+                format!(
+                    "renaming field {} of a row that is not written as a `{{...}}` constructor, \
+                     which the other side names differently",
+                    quoted(s)
+                )
+            } else {
+                format!(
+                    "renaming field {} to {} of a row that is not written as a `{{...}}` \
+                     constructor",
+                    quoted(s),
+                    quoted(t)
+                )
+            };
+            self.decline(cause);
+            return None;
+        }
+        let mut names = HashSet::with_capacity(n);
+        if let Some((s, _)) = source.iter().find(|(s, _)| !names.insert(*s)) {
+            let cause = format!(
+                "the field name {} more than once in a row that is not written as a `{{...}}` \
+                 constructor",
+                quoted(s)
+            );
+            self.decline(cause);
+            return None;
+        }
+        // Each field reads its own copy of the value, by a key of its own, in a path node of
+        // the field's type; the struct entry holds the key again; and the row is a new type.
+        let copies = super::plan_size(&rex).saturating_mul(n);
+        let fields = targets
+            .iter()
+            .zip(&source)
+            .map(|((name, _), (_, field_ty))| {
+                shapes::key_units(name)
+                    .saturating_mul(2)
+                    .saturating_add(shapes::size(field_ty))
+                    .saturating_add(1)
+            })
+            .fold(0, usize::saturating_add);
+        if !self.charge(
+            copies
+                .saturating_add(fields)
+                .saturating_add(shapes::size(target)),
+        ) {
+            return None;
+        }
+        let field_types: Vec<PartiqlShape> = source.iter().map(|(_, t)| (*t).clone()).collect();
+        let mut entries = Vec::with_capacity(n);
+        for ((name, ty), field_ty) in targets.iter().zip(field_types) {
+            let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from(*name));
+            let value = IrRex::path_key(field_ty, rex.clone(), key.clone());
+            let Some(value) = self.coerce_value(value, ty, None) else {
+                self.decline_in(name);
+                return None;
+            };
+            entries.push(StructEntry::new(key, value));
+        }
+        Some(IrRex::struct_(target.clone(), entries))
+    }
+}
+
+/// Whether `value` and `target` name the fields of their rows alike, at every level (rows in
+/// fields, collections and map values compare too); the kinds around them are the target's, a
+/// supertype of the value's.
+fn same_names(value: &PartiqlShape, target: &PartiqlShape) -> bool {
+    if let (Some(v), Some(t)) = (shapes::row_fields(value), shapes::row_fields(target)) {
+        return v.len() == t.len()
+            && v.iter()
+                .zip(&t)
+                .all(|((vn, vt), (tn, tt))| vn == tn && same_names(vt, tt));
+    }
+    let (PartiqlShape::Static(v), PartiqlShape::Static(t)) = (value, target) else {
+        return true;
+    };
+    // A collection's element compares with the target's, an array's with a bag's too (the
+    // supertype of an array and a bag is a bag).
+    if let (Some(ve), Some(te)) = (collection_element(v.ty()), collection_element(t.ty())) {
+        return same_names(ve, te);
+    }
+    match (v.ty(), t.ty()) {
+        (Static::Map(v), Static::Map(t)) => same_names(v.value_type(), t.value_type()),
+        // Another pairing of kinds holds no row on the value's side that a cast could rename.
+        _ => true,
     }
 }
 
@@ -650,9 +777,77 @@ fn column_supertypes(
     Ok(out)
 }
 
+/// `op`, a set operation, with each side mapped by `f` and rebuilt as the same operator with
+/// the same `ALL` and `OUTER` flags and the type `ty`; `None` when `f` declines a side, or when
+/// `op` is not a set operation. The one place set operations are taken apart and rebuilt, so
+/// their flags are kept alike wherever a side is retyped.
+pub(super) fn map_set_op_sides(
+    ty: RelType,
+    op: IrRelOp,
+    mut f: impl FnMut(IrRel) -> Option<IrRel>,
+) -> Option<IrRel> {
+    type Build = fn(RelType, IrRel, IrRel, bool) -> IrRel;
+    let (left, right, all, build): (_, _, _, Build) = match op {
+        IrRelOp::Union {
+            left,
+            right,
+            all,
+            outer,
+            ..
+        } => (
+            left,
+            right,
+            all,
+            if outer {
+                IrRel::outer_union
+            } else {
+                IrRel::union
+            },
+        ),
+        IrRelOp::Intersect {
+            left,
+            right,
+            all,
+            outer,
+            ..
+        } => (
+            left,
+            right,
+            all,
+            if outer {
+                IrRel::outer_intersect
+            } else {
+                IrRel::intersect
+            },
+        ),
+        IrRelOp::Except {
+            left,
+            right,
+            all,
+            outer,
+            ..
+        } => (
+            left,
+            right,
+            all,
+            if outer {
+                IrRel::outer_except
+            } else {
+                IrRel::except
+            },
+        ),
+        _ => return None,
+    };
+    let left = f(*left)?;
+    let right = f(*right)?;
+    Some(build(ty, left, right, all))
+}
+
 /// Why the values at `path` of two types have no supertype without `DYNAMIC` in it, and the
-/// path of the nested field where that is so (rows are compared field by field); `None` when
-/// they have one.
+/// path of the nested field or element where that is so (rows are compared field by field,
+/// arrays and bags by their element types, at `[*]`); `None` when they have one. Maps are not
+/// looked into: a path has no step that names a map's key or value, so there is no path to
+/// print; nor are structs that are not rows, which normalization leaves without fields.
 fn explain(path: String, left: &PartiqlShape, right: &PartiqlShape) -> Option<(String, String)> {
     let name = |t: &PartiqlShape| t.kind().map_or("DYNAMIC", |k| k.name());
     if let (Some(lf), Some(rf)) = (shapes::row_fields(left), shapes::row_fields(right)) {
@@ -672,6 +867,13 @@ fn explain(path: String, left: &PartiqlShape, right: &PartiqlShape) -> Option<(S
             return nested;
         }
     }
+    // Collections compare their element types, at the path's `[*]`: an array's with a bag's
+    // too, as an array and a bag merge into a bag.
+    if let (Some(le), Some(re)) = (left.element_type(), right.element_type()) {
+        if let Some(nested) = explain(format!("{path}[*]"), le, re) {
+            return Some(nested);
+        }
+    }
     match common_supertype(left, right) {
         None => Some((
             path,
@@ -680,6 +882,15 @@ fn explain(path: String, left: &PartiqlShape, right: &PartiqlShape) -> Option<(S
         Some(PartiqlShape::Dynamic) => Some((path, "has type DYNAMIC".to_string())),
         Some(t) if has_dynamic(&t) => Some((path, "has DYNAMIC in its type".to_string())),
         Some(_) => None,
+    }
+}
+
+/// The element type of an `ARRAY` or `BAG`.
+fn collection_element(st: &Static) -> Option<&PartiqlShape> {
+    match st {
+        Static::Array(a) => Some(a.element_type()),
+        Static::Bag(b) => Some(b.element_type()),
+        _ => None,
     }
 }
 
@@ -718,7 +929,7 @@ fn has_dynamic(shape: &PartiqlShape) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{outer_union_fields, schema_units, shapes, Typer};
+    use super::{outer_union_fields, same_names, schema_units, shapes, Typer};
     use crate::problems::{Problem, ProblemCode};
     use partiql_ir::{Rex as IrRex, RexOp, StructEntry};
     use partiql_types::{PartiqlShape, Static, StructField};
@@ -764,11 +975,57 @@ mod tests {
         assert!(typer.coerce_value(constructor(), &target, None).is_none());
         assert!(typer.exhausted());
         // Exactly the row, then the key `y`.
-        assert_eq!(typer.size, crate::MAX_PLAN_SIZE + shapes::text_units(1) + 1);
+        assert_eq!(typer.size, crate::MAX_PLAN_SIZE + shapes::key_units("y"));
         assert_eq!(
             crate::typer::tests::codes(&problems),
             [ProblemCode::LimitExceeded]
         );
+    }
+
+    /// A row variable rebuilt by path charges the names' checks, a copy of the value and a path
+    /// node per field, the keys, the new row and each field's cast, before building any of it.
+    #[test]
+    fn a_row_rebuilt_by_path_is_charged() {
+        let session = crate::typer::tests::session();
+        let bigint = PartiqlShape::of(Static::Int64);
+        let target = shapes::builder().new_row([StructField::new("x", bigint.clone())]);
+        let var = || IrRex::var(row("x"), 0, 0);
+        let mut problems: Vec<Problem> = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        let rex = typer.coerce_value(var(), &target, None).expect("rebuilt");
+        assert!(matches!(rex.op(), RexOp::Struct { .. }), "{rex:?}");
+        let int = PartiqlShape::of(Static::Int32);
+        let want = 2
+            + crate::typer::plan_size(&var())
+            + shapes::key_units("x") * 2
+            + shapes::size(&int)
+            + 1
+            + shapes::size(&target)
+            + shapes::cast_units(shapes::size(&bigint));
+        assert_eq!(typer.size, want);
+        assert!(problems.is_empty());
+        // With room for the names' checks only, the copies' charge fails.
+        let mut problems: Vec<Problem> = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, crate::MAX_PLAN_SIZE - 2);
+        assert!(typer.coerce_value(var(), &target, None).is_none());
+        assert!(typer.exhausted());
+        assert_eq!(
+            crate::typer::tests::codes(&problems),
+            [ProblemCode::LimitExceeded]
+        );
+    }
+
+    /// Map values compare their rows' names, as fields and elements do.
+    #[test]
+    fn map_values_compare_their_rows_names() {
+        let string = PartiqlShape::of(Static::String);
+        let map = |name: &str| {
+            shapes::builder()
+                .new_map(string.clone(), row(name))
+                .unwrap()
+        };
+        assert!(same_names(&map("x"), &map("x")));
+        assert!(!same_names(&map("x"), &map("y")));
     }
 
     #[test]
