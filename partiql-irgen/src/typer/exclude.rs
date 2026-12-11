@@ -22,7 +22,9 @@
 //! - each exclusion's variable is typed as the result of the enclosing `SELECT` (see
 //!   [`Typer::retype_exclusions`]); in a set operation's side, which is no `SELECT` of its own,
 //!   as the result of the `SELECT` over the set operation, following the reference typer's plan
-//!   conversion (no reference typing result has EXCLUDE there).
+//!   conversion (no reference typing result has EXCLUDE there). Not yet in a scalar subquery:
+//!   its exclusions keep their bindings' types, where the reference types them as the result
+//!   of the subquery's `SELECT`.
 
 use partiql_catalog::typed::equals_ignore_case;
 use partiql_ir::{Exclusion, ExclusionItem, Rel as IrRel, RelField, RelOp as IrRelOp, RelType};

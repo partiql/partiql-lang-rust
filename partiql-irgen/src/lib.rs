@@ -15,7 +15,8 @@
 //! elements for information only, each typed as the statement's `SELECT VALUE`, as the reference
 //! typing results record it, so a consumer should not read an element's type as its value's; with
 //! [`PlannerOptions::inline_with`] `false`, references are variables and each element keeps its
-//! own query's type), scalar subqueries,
+//! own query's type), scalar subqueries (whose EXCLUDE variables keep their bindings' types,
+//! not yet retyped as the subquery's `SELECT` result),
 //! variables, paths (symbol, key and index steps), literals, struct, array and bag constructors,
 //! `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`,
 //! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
