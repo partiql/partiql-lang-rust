@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797011037025,
+  "lastUpdate": 1797011260608,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -61627,6 +61627,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15452,
             "range": "± 36",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d914ffaa06f98a8acfc1b3b23bf31398e02a1127",
+          "message": "feat(irgen): source locations on problems; plan and type window functions (#816)\n\n* feat(irgen): source locations on problems; plan and type window functions\n\nProblem gains an optional source location: the byte range of the query\ntext it is about, from the parser's location map (Problem::location,\nProblem::with_location). Planner::plan passes the map to conversion;\nPlanner::plan_statement has none, so its problems have no location. Only\nthe problems the reference parser locates get one.\n\nWindow function calls in the SELECT list or SELECT VALUE of a query block\nwithout GROUP BY, HAVING or aggregation calls, with in-line windows, are\nplanned and typed as the reference typing results (release 1.6.1) record\nthem: each call is a RelWindow over the next call's (the last over the\nblock's rows), binding $window_func_<n> after its input's bindings.\nRANK, DENSE_RANK and ROW_NUMBER are BIGINT; LEAD and LAG take a BIGINT\noffset (1 when not written) and a NULL typed DYNAMIC default when not\nwritten, and return the common type of value and default; PERCENT_RANK\nand CUME_DIST report FUNCTION_NOT_FOUND and are DYNAMIC. A partition is a\ncolumn reference resolved as a local variable. Each call reports\nEXPERIMENTAL at its location (as the reference parser does) and each\nwindow reports EXPERIMENTAL without one (as the reference typer does);\nIGNORE NULLS reports FEATURE_NOT_SUPPORTED and the call is still typed.\nOther window function calls (outside the projection, with aggregation,\nnamed windows, nested calls, partitions that are not column references)\nstay NOT_IMPLEMENTED.\n\npartiql-conformance-typing maps a problem's byte range to the records'\nline, offset and length; the length is the reference parser's token\ncount of the located node, hidden tokens included. TestProvider/066 and\ntpc_ds/query44 now pass: typer ledger 343 -> 344, fixtures 357 -> 358.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): address review of window functions and problem locations\n\n- A window function call's value is referenced by its position, not by\n  the name `$window_func_<n>`, and its binding is hidden from name\n  lookups: a FROM binding of that name, here or further out, is found\n  as written, and a DYNAMIC window value no longer takes part in the\n  lookup of a column by its name.\n- A window function call in ORDER BY (written, or copied by a select\n  item's alias) and one nested in another call report their own\n  NOT_IMPLEMENTED messages. The reference does not plan either: its\n  window rewrite covers the SELECT clause only.\n- Document that a call in a part of the statement reported\n  NOT_IMPLEMENTED first gets no EXPERIMENTAL, and pin it in a test.\n- CHANGELOG: the location takes part in Problem's equality and is not\n  shown by Display.\n- The harness labels a located problem SYNTAX, as the records do.\n- Tests: locations in nested queries, set operations and WITH\n  elements; a written NULL or MISSING default of LEAD/LAG; a window\n  function the parser does not name.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): stop a window at the plan size limit; address review\n\n- A window whose signature exceeds the plan size limit is planned as an\n  error relation and stops there, as the rest of the typer does, instead\n  of typing its partitions and sort keys and copying its input's fields.\n- A window function call's value is its own internal node until\n  conversion resolves it: only the block's own values are resolved, an\n  out-of-range one becomes an error node, and one left unresolved is an\n  INTERNAL_ERROR, not a panic.\n- A window binds no name for GROUP BY key substitution, so it shadows no\n  outer key (its binding is hidden from names).\n- Messages: `experimental: window operator` for the typer's warning, and\n  a window function without a signature is named as written.\n- plan_statement documents that node ids must be unique; the harness\n  documents why a located problem is SYNTAX; CHANGELOG entries folded.\n- Tests: the limit, the shadowing, the messages, a non-literal offset,\n  and the resolution of window values.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): a nested block has its own reason for an unplanned window call\n\nselect() saves and restores the reason a window function call is not\nplanned (as it does aggregations and window calls), so a call in a\nnested block, e.g. in the WHERE of a subquery in ORDER BY, reports\n\"outside a SELECT list or SELECT VALUE\", not \"in ORDER BY\". The two\nAST-edit tests share a first_window_call helper.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): an EXCLUDE path does not find a window function call value\n\nexclude() matched a path root against every input field and listed every\nfield in its not-found message, including the hidden $window_func_<n>\nbindings that every other lookup by name skips. It now skips hidden\nfields in both, so a FROM binding of that name is found once and the\nmessage lists only the bindings a name can find.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T09:33:16-08:00",
+          "tree_id": "4ec0fc07e19f057948dabed857d465e5b256c29d",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/d914ffaa06f98a8acfc1b3b23bf31398e02a1127"
+        },
+        "date": 1797011258270,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 541507,
+            "range": "± 7476",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 834089,
+            "range": "± 6252",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 801475,
+            "range": "± 5176",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 829998,
+            "range": "± 7198",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 802424,
+            "range": "± 5666",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 831020,
+            "range": "± 5834",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 810127,
+            "range": "± 5153",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 837612,
+            "range": "± 5048",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 803630,
+            "range": "± 7053",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 832478,
+            "range": "± 6301",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1052785,
+            "range": "± 8552",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1370839,
+            "range": "± 8240",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1902727,
+            "range": "± 18636",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1204144,
+            "range": "± 11291",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1530282,
+            "range": "± 15320",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2058279,
+            "range": "± 18681",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4280,
+            "range": "± 36",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 38154,
+            "range": "± 267",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 74964,
+            "range": "± 625",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1134,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15351,
+            "range": "± 117",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 31368,
+            "range": "± 241",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 49492,
+            "range": "± 360",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 775222,
+            "range": "± 7981",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1570158,
+            "range": "± 9583",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12822241,
+            "range": "± 78733",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 81311798,
+            "range": "± 833357",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 160436429,
+            "range": "± 938906",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 522038118,
+            "range": "± 5759943",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 405208183,
+            "range": "± 1587705",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7951,
+            "range": "± 74",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2357,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 246,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 570,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1781,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5307,
+            "range": "± 51",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13821,
+            "range": "± 116",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 20412,
+            "range": "± 227",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17176,
+            "range": "± 188",
             "unit": "ns/iter"
           }
         ]
