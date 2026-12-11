@@ -2021,6 +2021,8 @@ LiteralNumber: ast::Lit = {
 		            "invalid literal".to_string().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
 	         })
     },
+    // TODO: a `Real` with about 20,000 or more leading zeros overflows a debug-build stack inside
+    // `Decimal::from_str`; it should parse (or fail) without stack use growing with its length.
     <lo:@L> <r:"Real"> <hi:@R> =>? {
         rust_decimal::Decimal::from_str(r)
 	        .map(ast::Lit::DecimalLit)

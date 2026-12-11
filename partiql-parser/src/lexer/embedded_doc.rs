@@ -126,6 +126,9 @@ impl<'input, 'tracker> EmbeddedDocLexer<'input, 'tracker> {
                             // just consume all other tokens
                         }
                         None => {
+                            // TODO: lexing resumes right after the opening backticks, so a run of
+                            // unterminated docs lexes in quadratic time; it should take time
+                            // linear in the input's length.
                             let Span { end, .. } = self.lexer.span();
                             return Some(Err((
                                 b_start.into(),

@@ -90,6 +90,8 @@ impl<'input, 'tracker> PartiqlLexer<'input, 'tracker> {
                 Ok((val_start, Token::CommentBlock(comment), val_end))
             }
             Err((s, err, e)) => {
+                // TODO: lexing resumes right after this `/*`, so a run of unterminated `/*`s lexes
+                // in quadratic time; it should take time linear in the input's length.
                 let offset: ByteOffset = embed.start.into();
                 Err((s + offset, err, e + offset))
             }

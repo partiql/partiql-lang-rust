@@ -87,7 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Plans are not `Send`/`Sync`.
 
 ### Fixed
-- partiql-parser: a long string literal or quoted identifier no longer overflows the stack in debug builds (some 40,000 characters overflowed a 2 MiB thread stack).
+- partiql-parser: a long string literal, quoted identifier, number literal, block comment or embedded (backtick) doc no longer overflows the stack in debug builds (some 10,000 to 40,000 characters overflowed a 2 MiB thread stack).
 - partiql-types: `Display` for `Static::StringFixed` and `Static::StringVarying` no longer panics (`todo!()`); they print `Char(n)` and `Varchar(n)`.
 - partiql-extension-ddl: a shape with no DDL form (e.g. `Graph`) returns `ShapeEncodingError::UnsupportedEncoding` instead of panicking.
 - partiql-extension-ddl: a field name containing `"` or `\` is an `UnsupportedEncoding` error; a name such as `a" INT,"b` used to produce an extra column. Other characters, including control characters, are written as before.
