@@ -353,6 +353,9 @@ where
                     let mark = self.parser.consumed();
                     let replacement = match self.rewrite_fn_expr(fn_expr) {
                         Ok(rewrites) => rewrites,
+                        // Defensive only: `rewrite_fn_expr` fails only when the token after the
+                        // name is not `(`, which the `peek_n` above has ruled out. A function
+                        // expression that no pattern matches comes back as `Ok`.
                         Err(_err) => self
                             .parser
                             .flush_from(mark)

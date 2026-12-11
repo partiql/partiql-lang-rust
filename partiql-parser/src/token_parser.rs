@@ -69,7 +69,10 @@ impl<'input, 'tracker> TokenParser<'input, 'tracker> {
     /// buffered. Never buffers new tokens.
     #[inline]
     pub fn flush_from(&mut self, mark: usize) -> Vec<BufferedToken<'input>> {
-        let mark = mark.min(self.consumed_c);
+        debug_assert!(
+            mark <= self.consumed_c,
+            "mark {mark} past the consumed tokens"
+        );
         let len = std::mem::replace(&mut self.consumed_c, mark);
         self.buffered.drain(mark..len).collect()
     }

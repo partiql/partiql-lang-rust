@@ -91,7 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Plans are not `Send`/`Sync`.
 
 ### Fixed
-- partiql-parser: a special form (`CAST`, `TRIM`, `SUBSTRING`, `EXTRACT`, `POSITION`, `OVERLAY`) or aggregation call nested in the arguments of another is no longer dropped; `SUM(CAST(a AS INT))` read as `SUM(cast)` and `SUM(COUNT(a))` was a syntax error. Some `POSITION` inputs that were syntax errors, such as `POSITION(COUNT(a) IN 'a')`, now read as a one-argument `IN` test, as `POSITION(CASE .. END IN s)` already did (#826).
+- partiql-parser: a special form (`CAST`, `TRIM`, `SUBSTRING`, `EXTRACT`, `POSITION`, `OVERLAY`) or aggregation call nested in the arguments of another is no longer dropped; `SUM(CAST(a AS INT))` read as `SUM(cast)` and `SUM(COUNT(a))` was a syntax error. Some `POSITION` inputs that were syntax errors, such as `POSITION(COUNT(a) IN 'a')`, now read as a one-argument `IN` test, as `POSITION(CASE .. END IN s)` already did ([#826](https://github.com/partiql/partiql-lang-rust/issues/826)).
 - partiql-parser: many special forms in one argument are rewritten in linear time; `CAST([<20,000 casts>] AS INT)` took seconds.
 - partiql-parser: a long string literal, quoted identifier, number literal, block comment or embedded (backtick) doc no longer overflows the stack in debug builds (some 10,000 to 40,000 characters overflowed a 2 MiB thread stack).
 - partiql-types: `Display` for `Static::StringFixed` and `Static::StringVarying` no longer panics (`todo!()`); they print `Char(n)` and `Varchar(n)`.
