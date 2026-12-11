@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797024674702,
+  "lastUpdate": 1797025079880,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -63211,6 +63211,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 18179,
             "range": "± 72",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4a6635f285a7ec653c5abfee7da6f84858d1a4bf",
+          "message": "feat(irgen): retype set-operation rows by path and cast rows in collections whole (#823)\n\n* fix(irgen): name differing element types in set-operation messages; tighten set-operation tests\n\n- A set operation whose nested collections have no common type names the\n  element types that differ, at a `[*]` path (`column 1 (s[*]) ... has no\n  common type (INTEGER and STRING)`), where it named only `ARRAY and ARRAY`.\n- An EXCLUDE index past the INT range reports \"not implemented yet: an\n  EXCLUDE path index that is not an INT\".\n- Tests: an absent side's projection is a cast to the column supertype\n  (only `k` is cast in the `{'k': NULL}` case); the ALL flag of a\n  right-nested INTERSECT ALL and of a set operation over a DISTINCT side;\n  `[2147483647]` is an EXCLUDE index; a UNION of two `SELECT *` over\n  1,000 columns is past MAX_PLAN_SIZE because each side's plan alone holds\n  over half of it.\n- Follow-up to the last review round of #809: the `inline_with` doc says\n  the RelWith scope's bindings are its elements, and the WITH element test\n  helper is `with_element_query`, next to the other WITH helpers.\n\n* fix(irgen): name element types across array and bag sides; review nits\n\nAn array and a bag merge into a bag, so a column of an array on one side and\na bag on the other is now explained by its element types, at [*], as for two\ncollections of one kind. The rejected nested-row case moves to the test of\nrows in collections, and the plan-size helper's doc says it is a lower bound.\n\n* docs(irgen): say set-operation messages do not look into structs that are not rows\n\n* feat(irgen): retype set-operation rows that are no struct constructor by path\n\nAs the reference typer does (no record covers it):\n- A row in a set operation's side that is no struct constructor (a\n  variable or path of a row type) and whose type differs from the\n  column's is rebuilt as a struct of each field read by key and cast\n  where its type differs, typed as the column. It reported\n  NOT_IMPLEMENTED.\n- A value that holds a row in a collection or map is cast whole to the\n  column's type when its rows' names are the column's at every level.\n- Still NOT_IMPLEMENTED: renaming the fields of such a row (the reference\n  reads by the column's names, which the row does not have) or of a row in\n  a collection, and a row with two fields of one name.\n\n* fix(irgen): compare array and bag rows' names; charge set-operation path rebuilds fully\n\nReview round 1 of the set-operation path rebuild:\n- An array of rows against a bag of rows of other names (the supertype\n  is a bag of rows named `_`) was cast whole, renaming by cast; the names\n  of an array's and a bag's rows now compare, so it reports\n  NOT_IMPLEMENTED.\n- Each rebuilt field charges both of its key literals, its path node and\n  the node's type.\n- The field-name checks are linear (a positional compare, then a set),\n  not quadratic.\n\n* docs(irgen): a row in a collection of a set-operation side is cast whole; rename its test\n\n* test(irgen): review of set-operation tests\n\nWalk the plan for MISSING and array-of-rows absent sides and assert the cast\noperand in the nested case; pin a VALUE side's message path; fold the plan-size\nmismatch test into the wide-UNION test, which now says side size is quadratic\nand pins a single 1,500-column SELECT * past the limit; rename the DISTINCT\nside's ALL-flag test.\n\n* test(irgen): pin charging and names of set-operation rows rebuilt by path\n\nReview: a unit test pins what a row rebuilt by path charges and that the\ncopies' charge fails past the limit; map values' rows compare by name; a rename\nin a row nested in a collection's row is NOT_IMPLEMENTED; the doc and test say\nan unguarded NULL or MISSING row is rebuilt as a struct of absent fields, as in\nthe reference typing results' plan.\n\n* test(irgen): drop a VALUE-side message case; VALUE sides are not planned yet\n\n* fix(irgen): name each reason a set-operation side is not retyped; review of #823\n\nReview: a renamed field and a repeated field name of a row that is not\nwritten as a {...} constructor, and a renamed field of a row in a collection\nor map, now each have a message naming the field and the column; tests pin\neach text, an array of rows against a bag of rows of the same names, and a\nrename nested in a row that is no constructor. A key literal's cost is one\nhelper. The crate docs list the remaining gap and the two run-time effects\nkept for parity, with a TODO for a guarded single-evaluation rebuild; the\nmodule doc no longer contradicts itself; the rebuild borrows the row's fields\ninstead of copying them; a duplicate planned() is dropped.\n\n* fix(irgen): quote names and give the field path in set-operation row messages; review of #823\n\nField and column names go through the shared quoting (double quotes, an\nembedded quote doubled, cut at 200 characters). A nested field is located\nby its path from the column. Where the column's type has no shared name for\na field, the message says the other side names it differently instead of\nnaming the placeholder.",
+          "timestamp": "2026-12-11T13:23:34-08:00",
+          "tree_id": "7cd202e262c2b304692db6a352244b6d4177f292",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/4a6635f285a7ec653c5abfee7da6f84858d1a4bf"
+        },
+        "date": 1797025077600,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 542032,
+            "range": "± 8551",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 836986,
+            "range": "± 13008",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 806275,
+            "range": "± 13531",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 833231,
+            "range": "± 11728",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 808318,
+            "range": "± 10092",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 840728,
+            "range": "± 15235",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 816028,
+            "range": "± 11114",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 843676,
+            "range": "± 13575",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 806514,
+            "range": "± 8447",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 870825,
+            "range": "± 11932",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1056530,
+            "range": "± 10631",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1365299,
+            "range": "± 14622",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1897246,
+            "range": "± 16718",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1202613,
+            "range": "± 8732",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1528156,
+            "range": "± 10769",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2060549,
+            "range": "± 12239",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4459,
+            "range": "± 29",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 43937,
+            "range": "± 287",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 86532,
+            "range": "± 744",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1116,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15328,
+            "range": "± 128",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 31416,
+            "range": "± 320",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 46684,
+            "range": "± 599",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 776810,
+            "range": "± 6738",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1559425,
+            "range": "± 10543",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12827810,
+            "range": "± 73387",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 80541482,
+            "range": "± 533443",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 158658571,
+            "range": "± 954318",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 485762235,
+            "range": "± 9710003",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 405411271,
+            "range": "± 7386448",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7884,
+            "range": "± 61",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2371,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 276,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 607,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1844,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5398,
+            "range": "± 39",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13706,
+            "range": "± 66",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 20188,
+            "range": "± 95",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 16966,
+            "range": "± 203",
             "unit": "ns/iter"
           }
         ]
