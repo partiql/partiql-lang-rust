@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use partiql_catalog::typed::{Identifier, Name, Session, Table, TypedCatalog};
-use partiql_ir::{Plan, Rel, RelOp, Rex, RexOp};
+use partiql_ir::{ExclusionItem, Plan, Rel, RelOp, Rex, RexOp};
 use partiql_irgen::{AbortOnError, Collector, Planner, ProblemCode};
 use partiql_types::{ArrayType, BagType, PartiqlShape, ShapeKind, Static, StructField, StructType};
 
@@ -2616,8 +2616,9 @@ fn a_union_of_two_wide_star_sides_is_past_the_plan_size_limit_by_its_own_size() 
     // Over 500 columns, a quarter of the size per side, the same UNION plans.
     let (_, problems) = plan("SELECT * FROM w500 UNION SELECT * FROM w500");
     assert!(problems.is_empty(), "{problems:?}");
-    // Over 1,500 columns, a single `SELECT *` is past the limit with no set operation: a plan
-    // whose size grows linearly in the columns would change this.
+    // Over 1,500 columns, a single `SELECT *` is past the limit with no set operation. This
+    // records a known limitation (each path read owns the row type), not a contract: it should
+    // flip to planning once the reads share the row type.
     let (_, problems) = plan("SELECT * FROM w1500");
     assert_eq!(problems, [ProblemCode::LimitExceeded]);
 }
@@ -3144,15 +3145,23 @@ fn an_absent_side_is_cast_to_the_column_supertype() {
 
 #[test]
 fn an_exclude_index_past_the_int_range_is_reported() {
-    let m = messages("SELECT * EXCLUDE n.arr[2147483648] FROM nums AS n");
-    assert_eq!(
-        m,
-        ["not implemented yet: an EXCLUDE path index that is not an INT"],
-        "{m:?}"
-    );
-    // The largest INT is an index, which changes no type.
+    for index in ["2147483648", "1.5"] {
+        let m = messages(&format!("SELECT * EXCLUDE n.arr[{index}] FROM nums AS n"));
+        assert_eq!(m, ["not implemented yet: an EXCLUDE path index that is not an integer literal in the INT range"], "{index}: {m:?}");
+    }
+    // The largest INT is an index, kept in the plan's path, which changes no type.
     let p = planned("SELECT * EXCLUDE n.arr[2147483647] FROM nums AS n", &[]);
     assert_eq!(root(&p).ty(), &ty("SELECT * FROM nums AS n"));
+    let (ex, _) = exclusions(&p);
+    let [ExclusionItem::StructSymbol { symbol, items, .. }] = ex[0].items() else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(symbol, "arr");
+    assert!(
+        matches!(items.as_slice(), [ExclusionItem::CollIndex { index: 2147483647, items, .. }] if items.is_empty()),
+        "{}",
+        p.dump()
+    );
 }
 
 #[test]

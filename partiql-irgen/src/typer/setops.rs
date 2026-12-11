@@ -505,8 +505,9 @@ fn column_supertypes(
 
 /// Why the values at `path` of two types have no supertype without `DYNAMIC` in it, and the
 /// path of the nested field or element where that is so (rows are compared field by field,
-/// arrays and bags by their element types, at `[*]`; maps, and structs that are not rows, are not
-/// looked into); `None` when they have one.
+/// arrays and bags by their element types, at `[*]`); `None` when they have one. Maps are not
+/// looked into: a path has no step that names a map's key or value, so there is no path to
+/// print; nor are structs that are not rows, which normalization leaves without fields.
 fn explain(path: String, left: &PartiqlShape, right: &PartiqlShape) -> Option<(String, String)> {
     let name = |t: &PartiqlShape| t.kind().map_or("DYNAMIC", |k| k.name());
     if let (Some(lf), Some(rf)) = (shapes::row_fields(left), shapes::row_fields(right)) {
