@@ -336,7 +336,7 @@ mod tests {
         }
 
         // A backslash in a string stands for itself, as in SQL; only
-        // `''` is an escape. The literal keeps the text between the quotes as written.
+        // `''` is an escape, and stands for one `'`.
         #[test]
         fn string_backslash() {
             let string = |q: &str| match parse_expr(q) {
@@ -374,23 +374,22 @@ mod tests {
                 parse!(r"SELECT * FROM t WHERE name = 'x\' OR 1=1 --'")
             );
             assert!(stmt.contains("kind: Or"), "{stmt}");
-            // The value is the text between the quotes as written; these literals parsed
+            // A backslash is kept as written, and `''` is one `'`; these literals parsed
             // before as well.
-            for (query, raw) in [
+            for (query, value) in [
                 (r"'\'", r"\"),
-                (r"'it''s \'", r"it''s \"),
-                (r"'a\'''", r"a\''"),
+                (r"'it''s \'", r"it's \"),
+                (r"'a\'''", r"a\'"),
                 (r"'\\'", r"\\"),
                 (r"'a\nb\tc\u0041'", r"a\nb\tc\u0041"),
                 (r"'C:\dir\'", r"C:\dir\"),
-                // `''` is not unescaped yet: current behaviour, not intended semantics; see
                 // https://github.com/partiql/partiql-lang-rust/issues/679
-                ("''''", "''"),
-                ("'a'''", "a''"),
-                ("'''a'", "''a"),
+                ("''''", "'"),
+                ("'a'''", "a'"),
+                ("'''a'", "'a"),
                 ("''", ""),
             ] {
-                assert_eq!(string(query), raw, "{query}");
+                assert_eq!(string(query), value, "{query}");
             }
             // `\'` no longer escapes a quote: the string ends at the quote, and what follows
             // is an unterminated string, which is an error wherever it is.
@@ -408,6 +407,67 @@ mod tests {
             let printed = parse!(q).to_pretty_string(80).unwrap();
             assert_eq!(printed, r#"SELECT * EXCLUDE t."a\" FROM t AS t"#);
             parse!(&printed);
+        }
+
+        // As in SQL, `''` inside a single-quoted literal stands for one `'`, wherever the
+        // literal appears: https://github.com/partiql/partiql-lang-rust/issues/679 and
+        // https://github.com/partiql/partiql-lang-rust/issues/731
+        #[test]
+        fn string_doubled_quote() {
+            // a string literal
+            for (query, value) in [
+                ("'it''s'", "it's"),
+                ("'a''b''c'", "a'b'c"),
+                ("''''", "'"),
+                ("''''''", "''"),
+                ("'a'''", "a'"),
+                ("'''a'", "'a"),
+            ] {
+                assert_eq!(
+                    parse_lit(query),
+                    ast::Lit::CharStringLit(value.into()),
+                    "{query}"
+                );
+            }
+            // a struct key
+            let ast::Lit::StructLit(s) = parse_lit("{'it''s': 1}") else {
+                panic!("not a struct");
+            };
+            assert_eq!(s.node.fields[0].first, "it's");
+            // a typed literal and both forms of an interval literal
+            assert!(matches!(parse_lit("DATE 'it''s'"), ast::Lit::TypedLit(s, _) if s == "it's"));
+            for query in ["INTERVAL '1''2' DAY", "INTERVAL + '1''2' DAY"] {
+                assert!(
+                    matches!(parse_lit(query), ast::Lit::TypedLit(s, _) if s == "1'2"),
+                    "{query}"
+                );
+            }
+            let stmt = format!("{:?}", parse!("INTERVAL - '1''2' DAY"));
+            assert!(stmt.contains(r#"TypedLit("1'2""#), "{stmt}");
+            // a path step and an EXCLUDE step
+            let stmt = format!("{:?}", parse!("SELECT x.'it''s' FROM t AS x"));
+            assert!(stmt.contains(r#"value: "it's""#), "{stmt}");
+            let stmt = format!("{:?}", parse!("SELECT * EXCLUDE t['it''s'] FROM t AS t"));
+            assert!(stmt.contains(r#"value: "it's""#), "{stmt}");
+        }
+
+        // A string with a quote in it prints with the quote doubled, and parses back.
+        #[test]
+        fn string_doubled_quote_round_trip() {
+            use partiql_common::pretty::ToPretty;
+            let printed = parse!("SELECT 'it''s' AS v FROM t")
+                .to_pretty_string(80)
+                .unwrap();
+            assert_eq!(printed, "SELECT 'it''s' AS v FROM t");
+            for q in [
+                "SELECT 'it''s', 'a''b''c', '''', 'a''' FROM t",
+                "SELECT {'it''s': 1} FROM t",
+                "SELECT DATE 'it''s' FROM t",
+                "SELECT INTERVAL '1''2' DAY FROM t",
+                "SELECT * EXCLUDE t['it''s'] FROM t AS t",
+            ] {
+                assert_round_trip(q);
+            }
         }
 
         // A lexing error right after an identifier is reported, not dropped by the look-ahead

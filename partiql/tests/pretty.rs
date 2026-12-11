@@ -888,3 +888,13 @@ fn pretty_insert() {
         "INSERT INTO t << {'a': 1}, {'a': 2} >>",
     );
 }
+
+// A string value with a quote in it prints as a PartiQL string literal, with the quote
+// doubled, and that text parses back.
+#[test]
+fn pretty_val_string_doubled_quote() {
+    let value = Value::from(bag![Value::from("it's"), tuple![("a'b", "''")]]);
+    let printed = value.to_pretty_string(80).unwrap();
+    assert_eq!(printed, "<< 'it''s', { 'a''b': '''''' } >>");
+    pretty_print_value_roundtrip_test(&value);
+}

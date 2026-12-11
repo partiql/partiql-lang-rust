@@ -28,3 +28,25 @@ fn select_star_unpivot() {
     let res = res.unwrap().result;
     insta::assert_debug_snapshot!(res);
 }
+
+// As in SQL, `''` inside a string literal is one `'`:
+// https://github.com/partiql/partiql-lang-rust/issues/679 and
+// https://github.com/partiql/partiql-lang-rust/issues/731
+#[test]
+fn string_literal_doubled_quote() {
+    use partiql_value::{bag, tuple, Value};
+    for (query, expected) in [
+        ("SELECT VALUE 'it''s' FROM <<1>>", bag![Value::from("it's")]),
+        (
+            "SELECT VALUE 'a''b''c' FROM <<1>>",
+            bag![Value::from("a'b'c")],
+        ),
+        (
+            "SELECT VALUE {'it''s': 1} FROM <<1>>",
+            bag![tuple![("it's", 1)]],
+        ),
+    ] {
+        let res = eval(query, EvaluationMode::Strict).expect(query).result;
+        assert_eq!(res, Value::from(expected), "{query}");
+    }
+}

@@ -1304,3 +1304,26 @@ fn in_a_parenthesized_value() {
         assert_vm_eval(query, &data, expected);
     }
 }
+
+// As in SQL, `''` inside a string literal is one `'`:
+// https://github.com/partiql/partiql-lang-rust/issues/679
+#[test]
+fn string_literal_doubled_quote() {
+    for (query, expected) in [
+        (
+            "SELECT VALUE 'it''s' FROM << 1 >> AS x",
+            r#"$bag::["it's"]"#,
+        ),
+        (
+            "SELECT VALUE 'a''b''c' FROM << 1 >> AS x",
+            r#"$bag::["a'b'c"]"#,
+        ),
+        ("SELECT VALUE '''' FROM << 1 >> AS x", r#"$bag::["'"]"#),
+        (
+            "SELECT VALUE {'it''s': 1} FROM << 1 >> AS x",
+            r#"$bag::[{"it's": 1}]"#,
+        ),
+    ] {
+        assert_vm_eval(query, &[], expected);
+    }
+}

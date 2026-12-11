@@ -188,15 +188,16 @@ fn lit_to_str(ast: &ast::Lit) -> String {
         Lit::DoubleLit(l) => l.to_string(),
         Lit::BoolLit(l) => (if *l { "TRUE" } else { "FALSE" }).to_string(),
         Lit::EmbeddedDocLit(l, typ) => format!("`{}`::{}", l, type_to_str(typ)),
-        Lit::CharStringLit(l) => format!("'{l}'"),
-        Lit::NationalCharStringLit(l) => format!("'{l}'"),
+        // a `'` in a string is written `''`, as in the query text
+        Lit::CharStringLit(l) => format!("'{}'", l.replace('\'', "''")),
+        Lit::NationalCharStringLit(l) => format!("'{}'", l.replace('\'', "''")),
         Lit::BitStringLit(l) => format!("b'{l}'"),
         Lit::HexStringLit(l) => format!("x'{l}'"),
         Lit::BagLit(_b) => todo!("bag literals"),
         Lit::ListLit(_b) => todo!("list literals"),
         Lit::StructLit(_b) => todo!("struct literals"),
         Lit::TypedLit(val_str, ty) => {
-            format!("{} '{}'", type_to_str(ty), val_str)
+            format!("{} '{}'", type_to_str(ty), val_str.replace('\'', "''"))
         }
         _ => format!("{ast:?}"),
     }
