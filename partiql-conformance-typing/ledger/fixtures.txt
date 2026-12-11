@@ -88,6 +88,7 @@ basics/expr-24
 basics/expr-25
 basics/expr-26
 basics/expr-27
+basics/expr-30
 basics/expr-31
 basics/expr-32
 basics/expr-33
