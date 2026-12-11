@@ -17,6 +17,7 @@ use std::rc::Rc;
 use partiql_catalog::typed::IdentPart;
 use partiql_types::{PartiqlShape, ShapeKind};
 
+use super::missing::Missing;
 use super::shapes;
 
 /// The order in which a variable is looked up.
@@ -33,8 +34,8 @@ pub(crate) enum Strategy {
 pub(crate) struct Binding {
     pub name: String,
     pub ty: PartiqlShape,
-    /// Whether the bound value always evaluates to `MISSING` (see [`super::calls`]).
-    pub missing: bool,
+    /// Which parts of the bound value always evaluate to `MISSING` (see [`super::missing`]).
+    pub missing: Missing,
     /// The binding's qualifier, by which a qualified name names it (see
     /// [`Scopes::match_qualified`]).
     pub qualifier: Option<Rc<Vec<String>>>,
@@ -259,7 +260,7 @@ mod tests {
                     qualifier: None,
                     name: n.to_string(),
                     ty: t.clone(),
-                    missing: false,
+                    missing: Missing::No,
                     hidden: false,
                     with_element: false,
                 })

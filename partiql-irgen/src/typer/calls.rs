@@ -14,9 +14,9 @@
 //!   `COALESCE` over its arguments, and `NULLIF` over its first argument.
 //!
 //! An argument "always evaluates to `MISSING`" when it is the literal `MISSING`, an error node
-//! for a problem the typer reported, or a variable bound to such a value (a scan over a
-//! non-collection source, or a projection, keeps the flag; a value read from a collection does
-//! not).
+//! for a problem the typer reported, or a value read from such a value where the reference keeps
+//! its type: a variable bound to it, a row's field, a scalar subquery's column, an array's
+//! element (see [`super::missing`]; a collection constructor's element is not marked itself).
 
 use partiql_catalog::typed::{hidden_routine_name, IdentPart, HIDDEN_ROUTINE_PREFIX};
 use partiql_ir::{CaseBranch, Rex as IrRex, RexOp, RoutineRef};
@@ -25,7 +25,7 @@ use partiql_types::{PartiqlShape, ShapeKind, Static, StructField};
 use partiql_value::Value;
 
 use super::routines::{self, Resolution};
-use super::{clip, shapes, Typed, Typer};
+use super::{clip, shapes, Missing, Typed, Typer};
 use crate::internal::Callee;
 use crate::problems::ProblemCode;
 
@@ -77,7 +77,7 @@ impl Typer<'_> {
                 for (arg, coercion) in args.into_iter().zip(coercions) {
                     match coercion {
                         None => {
-                            always_missing |= arg.missing;
+                            always_missing |= arg.missing.is_always();
                             out.push(arg.rex);
                         }
                         Some(target) => {
@@ -198,7 +198,7 @@ impl Typer<'_> {
 
     /// A CASE that is one of its values: typed as that value, which keeps a replaced WITH
     /// reference's type and MISSING flag (`kept`) as its parents see it.
-    fn collapsed(rex: IrRex, kept: Option<(PartiqlShape, bool)>) -> Typed {
+    fn collapsed(rex: IrRex, kept: Option<(PartiqlShape, Missing)>) -> Typed {
         match kept {
             Some((ty, missing)) => Typed { rex, ty, missing },
             None => Typed::of(rex),
@@ -206,9 +206,9 @@ impl Typer<'_> {
     }
 
     /// The type and MISSING flag of `t` when it is a WITH reference replaced for its depth.
-    fn replaced_reference(&self, t: &Typed) -> Option<(PartiqlShape, bool)> {
+    fn replaced_reference(&self, t: &Typed) -> Option<(PartiqlShape, Missing)> {
         self.is_replaced_reference(&t.rex, &t.ty)
-            .then(|| (t.ty.clone(), t.missing))
+            .then(|| (t.ty.clone(), t.missing.clone()))
     }
 
     /// `COALESCE(args)`.
@@ -260,7 +260,7 @@ impl Typer<'_> {
         Typed {
             rex: IrRex::error(),
             ty: PartiqlShape::Dynamic,
-            missing: false,
+            missing: Missing::No,
         }
     }
 }
