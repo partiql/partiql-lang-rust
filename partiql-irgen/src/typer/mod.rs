@@ -1777,8 +1777,8 @@ pub(super) mod tests {
     fn converted(sql: &str) -> Rex {
         let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
         let mut problems = Vec::new();
-        let rex =
-            crate::convert::Converter::new(&mut problems).statement(&parsed.statements[0].node);
+        let rex = crate::convert::Converter::new(&mut problems, None)
+            .statement(&parsed.statements[0].node);
         assert!(problems.is_empty(), "{sql}: {problems:?}");
         rex
     }

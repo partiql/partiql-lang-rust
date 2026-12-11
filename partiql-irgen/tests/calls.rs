@@ -964,7 +964,7 @@ fn trim_from_alone_trims_spaces() {
 }
 
 /// `TRIM(LEADING | TRAILING | BOTH FROM x)` trims spaces as the routine without characters, as
-/// in the reference typing results; the parser writes the default `' '` into the call, a
+/// the reference's planner plans it; the parser writes the default `' '` into the call, a
 /// literal of no width. Written characters keep the routine that takes them.
 #[test]
 fn trim_without_characters_is_the_routine_without_them() {
@@ -1035,20 +1035,24 @@ fn the_default_trim_characters_have_no_width() {
     assert_eq!(chars_span("TRIM(BOTH ' ' FROM x)"), (10, 13));
 }
 
-/// `IS TIME(p)` and `IS TIMESTAMP(p)` test the type without its precision, as in the reference
-/// typing results. (The parser rejects a precision out of 0 to 9.)
 /// A precision the parser does not take (out of range, not an integer) is an invalid type in
-/// `IS TIME(p)`, as in a `TIME(p) '..'` literal; the text cannot write one, so the test edits
-/// the parsed statement.
+/// `IS TIME(p)`, with the message of a `CAST` target, and the operand is still planned; the
+/// text cannot write such a precision, so the test edits the parsed statement.
 #[test]
 fn a_datetime_type_test_with_a_bad_precision_is_an_invalid_type() {
     use partiql_ast::ast;
-    for bad in [
-        ast::Lit::Int32Lit(10),
-        ast::Lit::DecimalLit(rust_decimal::Decimal::new(15, 1)),
+    for (bad, message) in [
+        (
+            ast::Lit::Int32Lit(10),
+            "the precision of a time or timestamp type must be from 0 to 9",
+        ),
+        (
+            ast::Lit::DecimalLit(rust_decimal::Decimal::new(15, 1)),
+            "a type parameter must be an integer",
+        ),
     ] {
         let mut parsed = partiql_parser::Parser::default()
-            .parse("1 IS TIME(3)")
+            .parse("nope IS TIME(3)")
             .unwrap();
         let ast::Statement::Query(q) = &mut parsed.statements[0].node else {
             panic!("not a query")
@@ -1071,10 +1075,18 @@ fn a_datetime_type_test_with_a_bad_precision_is_an_invalid_type() {
             .plan_statement(&session(), &parsed.statements[0].node, &mut problems)
             .unwrap();
         let codes: Vec<_> = problems.problems.iter().map(|p| p.code()).collect();
-        assert_eq!(codes, [ProblemCode::InvalidType], "{bad:?}");
+        assert_eq!(
+            codes,
+            [ProblemCode::InvalidType, ProblemCode::VarRefNotFound],
+            "{bad:?}"
+        );
+        assert_eq!(problems.problems[0].message(), message, "{bad:?}");
     }
 }
 
+/// `IS TIME(p)` and `IS TIMESTAMP(p)`, with no time zone clause or `WITHOUT TIME ZONE`, test
+/// the type without its precision, as the reference's planner does. (The parser rejects a
+/// precision out of 0 to 9.)
 #[test]
 fn a_datetime_type_test_ignores_the_precision() {
     for (sql, routine) in [

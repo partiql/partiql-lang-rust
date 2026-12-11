@@ -34,10 +34,10 @@ pub(crate) enum TypeError {
 }
 
 /// The largest precision of a `DECIMAL`.
-const MAX_DECIMAL_PRECISION: u64 = 38;
+pub(super) const MAX_DECIMAL_PRECISION: u64 = 38;
 
 /// The largest precision of a `TIME` or `TIMESTAMP` (nanoseconds).
-const MAX_TIME_PRECISION: u64 = 9;
+pub(super) const MAX_TIME_PRECISION: u64 = 9;
 
 /// The largest length of a character or binary string type.
 const MAX_LENGTH: u64 = i32::MAX as u64;
@@ -271,10 +271,22 @@ fn time(
             TypeParams::default().with_unspecified_precision(true),
         )),
         [p] if *p <= MAX_TIME_PRECISION => Ok(PartiqlShape::of(ty(*p as usize))),
-        _ => Err(TypeError::Invalid(format!(
-            "the precision of a time or timestamp type must be from 0 to {MAX_TIME_PRECISION}"
-        ))),
+        _ => Err(time_precision_out_of_range()),
     }
+}
+
+/// The precision of a time or timestamp type written as the literal `l`, from 0 to 9.
+pub(super) fn time_precision(l: &ast::Lit) -> Result<usize, TypeError> {
+    match int_param(l)? {
+        p if p <= MAX_TIME_PRECISION => Ok(p as usize),
+        _ => Err(time_precision_out_of_range()),
+    }
+}
+
+fn time_precision_out_of_range() -> TypeError {
+    TypeError::Invalid(format!(
+        "the precision of a time or timestamp type must be from 0 to {MAX_TIME_PRECISION}"
+    ))
 }
 
 fn with_params(ty: Static, params: TypeParams) -> PartiqlShape {

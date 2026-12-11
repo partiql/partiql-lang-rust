@@ -208,8 +208,12 @@ impl Converter<'_> {
             T::ListType => ("LIST", vec![]),
             T::BagType => ("BAG", vec![]),
             T::CustomType(c) => {
-                // `TIME(p)` and `TIMESTAMP(p)`, with or without a time zone clause: the
-                // reference tests the type without its precision.
+                // `TIME(p)` and `TIMESTAMP(p)`, with no time zone clause or `WITHOUT TIME ZONE`:
+                // the reference tests the type without its precision, whatever it is. A
+                // precision out of range or not an integer is rejected here as in a `CAST`
+                // target, which is this planner's own choice; only an AST built by hand has
+                // one, since the parser rejects them. The operand is still planned, so that its
+                // own problems are reported.
                 let parts = match c.parts.split_first() {
                     Some((ast::CustomTypePart::Parameterized(n, ps), rest))
                         if is_regular(n)
@@ -217,28 +221,21 @@ impl Converter<'_> {
                                 || n.value.eq_ignore_ascii_case("TIMESTAMP")) =>
                     {
                         match ps.as_slice() {
-                            [ast::CustomTypeParam::Lit(l)] => match int_lit(l) {
-                                Some(p) if (0..=9).contains(&p) => {}
-                                Some(_) => {
-                                    self.report(Problem::new(
-                                        ProblemCode::InvalidType,
-                                        "the precision of a time or timestamp type must be from \
-                                         0 to 9",
-                                    ));
-                                    return Rex::Error;
+                            [ast::CustomTypeParam::Lit(l)] => {
+                                if let Err(
+                                    types::TypeError::Invalid(why)
+                                    | types::TypeError::NotImplemented(why),
+                                ) = types::time_precision(l)
+                                {
+                                    self.report(Problem::new(ProblemCode::InvalidType, why));
+                                    return Rex::Failed(Box::new(self.expr(&t.value)));
                                 }
-                                // As for the precision of a `TIME(1.5) '..'` literal.
-                                None => {
-                                    self.report(Problem::new(
-                                        ProblemCode::InvalidType,
-                                        "the precision of a time or timestamp type must be an \
-                                         integer",
-                                    ));
-                                    return Rex::Error;
-                                }
-                            },
+                            }
                             // A type, not a literal (`TIME(INT)`), or more than one.
-                            _ => return self.not_implemented("this IS predicate"),
+                            _ => {
+                                self.not_implemented("this IS predicate");
+                                return Rex::Failed(Box::new(self.expr(&t.value)));
+                            }
                         }
                         std::iter::once(ast::CustomTypePart::Name(n.clone()))
                             .chain(rest.iter().cloned())
@@ -462,7 +459,9 @@ impl Converter<'_> {
                     ast::CallArg::Positional(chars) => ("trim_chars", chars),
                     ast::CallArg::Named(n) => {
                         // `TRIM(<spec> FROM x)`: the parser writes the default characters, a
-                        // `' '` of no width; the reference plans the routine without them.
+                        // `' '` of no width; the reference plans the routine without them. This
+                        // relies on the preprocessor giving its synthesized tokens no width (see
+                        // `the_default_trim_characters_have_no_width`, which pins it).
                         let unwritten = self.is_synthesized(&n.value);
                         match (n.name.value.to_ascii_uppercase().as_str(), unwritten) {
                             ("LEADING", true) => {
@@ -500,34 +499,20 @@ impl Converter<'_> {
                 .is_some_and(|loc| loc.start == loc.end)
     }
 
-    /// `SUBSTRING(x FROM s [FOR l])` and `SUBSTRING(x FOR l)`, which starts at 1: as in the
-    /// reference's planner, the start is then a literal 1 typed `NUMERIC(38, 0)`, here a
-    /// decimal value of that type (no typing record has this form yet). Other
-    /// forms are calls of `substring` by name.
+    /// `SUBSTRING(x FROM s [FOR l])` and `SUBSTRING(x FOR l)`, which starts at 1. The start
+    /// of `SUBSTRING(x FOR l)` is a literal 1 typed `DECIMAL(38, 0)`, the type the reference's
+    /// planner gives it (no typing record has this form yet); its value is a decimal, where
+    /// the reference holds an integer, so that the value is of its type. Other forms are calls
+    /// of `substring` by name.
     fn substring(&mut self, c: &ast::Call) -> Rex {
-        if let [x, len] = c.args.as_slice() {
-            if let (ast::CallArg::Positional(x), Some(l)) = (&x.node, named_arg(len, "FOR")) {
-                let start = Rex::Lit(
-                    Value::from(rust_decimal::Decimal::ONE),
-                    LitType::Decimal {
-                        precision: 38,
-                        scale: 0,
-                    },
-                );
-                let args = vec![self.expr(x), start, self.expr(l)];
-                return Rex::Call(
-                    Callee::Named(partiql_catalog::typed::Identifier::regular("substring")),
-                    args,
-                );
-            }
-        }
         let parts = match c.args.as_slice() {
-            [x, from] => match (&x.node, named_arg(from, "FROM")) {
-                (ast::CallArg::Positional(x), Some(s)) => Some((x, s, None)),
+            [x, arg] => match (&x.node, named_arg(arg, "FROM"), named_arg(arg, "FOR")) {
+                (ast::CallArg::Positional(x), Some(s), _) => Some((x, Some(s), None)),
+                (ast::CallArg::Positional(x), _, Some(l)) => Some((x, None, Some(l))),
                 _ => None,
             },
             [x, from, len] => match (&x.node, named_arg(from, "FROM"), named_arg(len, "FOR")) {
-                (ast::CallArg::Positional(x), Some(s), Some(l)) => Some((x, s, Some(l))),
+                (ast::CallArg::Positional(x), Some(s), Some(l)) => Some((x, Some(s), Some(l))),
                 _ => None,
             },
             _ => None,
@@ -535,7 +520,18 @@ impl Converter<'_> {
         let Some((x, s, l)) = parts else {
             return self.routine(c);
         };
-        let mut args = vec![self.expr(x), self.expr(s)];
+        let x = self.expr(x);
+        let start = match s {
+            Some(s) => self.expr(s),
+            None => Rex::Lit(
+                Value::from(rust_decimal::Decimal::ONE),
+                LitType::Decimal {
+                    precision: types::MAX_DECIMAL_PRECISION as usize,
+                    scale: 0,
+                },
+            ),
+        };
+        let mut args = vec![x, start];
         if let Some(l) = l {
             args.push(self.expr(l));
         }

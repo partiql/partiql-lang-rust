@@ -191,6 +191,11 @@ impl Planner {
     /// A text without exactly one statement is planned as an error node, with a
     /// [`ProblemCode::NotImplemented`].
     ///
+    /// The parser's locations tell the default characters of `TRIM(<spec> FROM x)` (a `' '` of
+    /// no width) from written ones, so it is planned as `trim(x)`, `trim_leading(x)` or
+    /// `trim_trailing(x)`; [`Planner::plan_statement`], which has no locations, plans the
+    /// `_chars` routines instead.
+    ///
     /// Returns `Err` only when the listener aborts.
     pub fn plan(
         &self,
