@@ -121,8 +121,9 @@ pub(crate) struct Typer<'s> {
     in_element: bool,
     /// Whether a WITH element was inlined at a reference.
     inlined: bool,
-    /// Why a set operation's side could not be retyped, and in which column, for its message.
-    declined: Option<(String, Option<String>)>,
+    /// Why a set operation's side could not be retyped, and the names of the fields it sits in
+    /// (innermost first, the column last), for its message.
+    declined: Option<(String, Vec<String>)>,
 }
 
 impl<'s> Typer<'s> {

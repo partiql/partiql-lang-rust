@@ -43,6 +43,7 @@ use partiql_value::Value;
 use super::clip;
 use super::scope::Scopes;
 use super::{shapes, TypedRel, Typer};
+use crate::convert::quoted;
 use crate::internal::{Rel, SetKind};
 use crate::problems::ProblemCode;
 
@@ -120,13 +121,24 @@ impl Typer<'_> {
             // Past the plan size limit that is reported already.
             if !self.exhausted() {
                 let message = match self.declined.take() {
-                    Some((cause, Some(column))) => format!(
-                        "not implemented yet: {cause}, in column `{column}` of a set operation's \
-                         side"
-                    ),
-                    Some((cause, None)) => {
-                        format!("not implemented yet: {cause}, in a set operation's side")
-                    }
+                    Some((cause, path)) => match path.as_slice() {
+                        [] => format!("not implemented yet: {cause}, in a set operation's side"),
+                        [column] => format!(
+                            "not implemented yet: {cause}, in column {} of a set operation's side",
+                            quoted(column)
+                        ),
+                        // Innermost first: the column is the last name.
+                        [.., column] => format!(
+                            "not implemented yet: {cause}, in column {} at {} of a set \
+                             operation's side",
+                            quoted(column),
+                            path.iter()
+                                .rev()
+                                .map(|n| quoted(n))
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        ),
+                    },
                     None => "not implemented yet: retyping a row of a set operation's side".into(),
                 };
                 self.report(ProblemCode::NotImplemented, message);
@@ -401,11 +413,7 @@ impl Typer<'_> {
             };
             let seen = seen_fields.as_ref().and_then(|f| f.get(i)).map(|(_, t)| *t);
             let Some(value) = self.coerce_value(value, ty, seen) else {
-                // Each enclosing row names its field, the outermost last: the SELECT list's row,
-                // whose field is the column.
-                if let Some((_, column)) = &mut self.declined {
-                    *column = Some(name.to_string());
-                }
+                self.decline_in(name);
                 return None;
             };
             entries.push(StructEntry::new(key, value));
@@ -415,7 +423,15 @@ impl Typer<'_> {
 
     /// Records the first reason a side could not be retyped, for the set operation's message.
     fn decline(&mut self, cause: String) {
-        self.declined.get_or_insert((cause, None));
+        self.declined.get_or_insert((cause, Vec::new()));
+    }
+
+    /// Adds the field `name` of an enclosing row to the declined reason's path. Each enclosing
+    /// row adds its field, the outermost last: the SELECT list's row, whose field is the column.
+    fn decline_in(&mut self, name: &str) {
+        if let Some((_, path)) = &mut self.declined {
+            path.push(name.to_string());
+        }
     }
 
     /// A row value that is no struct constructor (a variable or path, say) retyped to the row
@@ -447,18 +463,31 @@ impl Typer<'_> {
             return None;
         }
         if let Some(((s, _), (t, _))) = source.iter().zip(targets).find(|((s, _), (t, _))| s != t) {
-            let cause = format!(
-                "renaming field `{s}` to `{t}` of a row that is not written as a `{{...}}` \
-                 constructor"
-            );
+            // The column's type names a field `_` where the sides' names differ: the other side's
+            // name is not kept, so the message says they differ rather than naming `_`.
+            let cause = if *t == "_" {
+                format!(
+                    "renaming field {} of a row that is not written as a `{{...}}` constructor, \
+                     which the other side names differently",
+                    quoted(s)
+                )
+            } else {
+                format!(
+                    "renaming field {} to {} of a row that is not written as a `{{...}}` \
+                     constructor",
+                    quoted(s),
+                    quoted(t)
+                )
+            };
             self.decline(cause);
             return None;
         }
         let mut names = HashSet::with_capacity(n);
         if let Some((s, _)) = source.iter().find(|(s, _)| !names.insert(*s)) {
             let cause = format!(
-                "the field name `{s}` more than once in a row that is not written as a `{{...}}` \
-                 constructor"
+                "the field name {} more than once in a row that is not written as a `{{...}}` \
+                 constructor",
+                quoted(s)
             );
             self.decline(cause);
             return None;
@@ -488,7 +517,10 @@ impl Typer<'_> {
         for ((name, ty), field_ty) in targets.iter().zip(field_types) {
             let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from(*name));
             let value = IrRex::path_key(field_ty, rex.clone(), key.clone());
-            let value = self.coerce_value(value, ty, None)?;
+            let Some(value) = self.coerce_value(value, ty, None) else {
+                self.decline_in(name);
+                return None;
+            };
             entries.push(StructEntry::new(key, value));
         }
         Some(IrRex::struct_(target.clone(), entries))
