@@ -41,6 +41,9 @@ pub(crate) struct Binding {
     /// Whether no name finds the binding (a window function call's value, which conversion
     /// references by its position): it is skipped by every lookup by name or field.
     pub hidden: bool,
+    /// Whether the binding is a WITH element (see [`super::with`]): found by its name only,
+    /// never by a field of it, nor listed among the names in scope, as an inlined element is not.
+    pub with_element: bool,
 }
 
 /// What a binding name resolves to among the scopes ([`Scopes::find_root`]).
@@ -101,11 +104,15 @@ impl Scopes {
         Root::Absent
     }
 
-    /// The binding whose value has a field `name`: in the innermost scope with a candidate, a
-    /// binding known to have the field (a `ROW` that has it), else the only binding that may
-    /// have it (`STRUCT`, `DYNAMIC`, `VARIANT`); `None` when that is ambiguous.
+    /// The binding whose value has a field `name` (a WITH element is never one): in the
+    /// innermost scope with a candidate, a binding known to have the field (a `ROW` that has
+    /// it), else the only binding that may have it (`STRUCT`, `DYNAMIC`, `VARIANT`); `None` when
+    /// that is ambiguous.
     pub(crate) fn match_struct(&self, name: &IdentPart) -> Option<(u32, u32)> {
         for (depth, schema) in self.innermost_first() {
+            if is_with_scope(schema) {
+                continue;
+            }
             let mut found: Option<(u32, u32)> = None;
             let mut known = false;
             for (i, b) in schema.iter().enumerate().filter(|(_, b)| !b.hidden) {
@@ -143,6 +150,11 @@ impl Scopes {
     pub(crate) fn match_qualified(&self, parts: &[&IdentPart]) -> Option<(u32, u32)> {
         let (name, qualifier) = parts.split_last()?;
         for (depth, schema) in self.innermost_first() {
+            // A WITH element has no qualifier, so the loop below would skip each one; skipping
+            // the scope at once keeps a lookup from walking every element.
+            if is_with_scope(schema) {
+                continue;
+            }
             for (i, b) in schema.iter().enumerate().filter(|(_, b)| !b.hidden) {
                 let Some(q) = &b.qualifier else {
                     continue;
@@ -158,28 +170,46 @@ impl Scopes {
         None
     }
 
-    /// The number of bindings in scope: what a name lookup scans.
+    /// The number of bindings in scope other than WITH elements: what a name lookup scans
+    /// before it reaches the elements (see [`Scopes::with_element_count`]).
     pub(crate) fn binding_count(&self) -> usize {
         self.0
             .iter()
+            .filter(|s| !is_with_scope(s))
             .map(|s| s.len())
             .fold(0, usize::saturating_add)
     }
 
-    /// The number of row fields of every binding in scope (at least 1 per binding): what a field
-    /// lookup scans.
+    /// The number of WITH element bindings in scope: what a name lookup that reaches them scans.
+    pub(crate) fn with_element_count(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|s| is_with_scope(s))
+            .map(|s| s.len())
+            .fold(0, usize::saturating_add)
+    }
+
+    /// The number of row fields of every binding in scope other than WITH elements (at least 1
+    /// per binding): what a field lookup scans.
     pub(crate) fn field_count(&self) -> usize {
         self.0
             .iter()
+            .filter(|s| !is_with_scope(s))
             .flat_map(|s| s.iter())
             .map(|b| shapes::row_fields(&b.ty).map_or(1, |f| f.len().max(1)))
             .fold(0, usize::saturating_add)
     }
 
-    /// The names of the bindings of the innermost scope that has any, comma-separated and cut
-    /// to about 200 characters (for messages; built without copying more than that).
+    /// The names of the bindings of the innermost scope that has any other than WITH elements,
+    /// comma-separated and cut to about 200 characters (for messages; built without copying more
+    /// than that).
     pub(crate) fn local_names_text(&self) -> String {
-        let Some(schema) = self.0.iter().rev().find(|s| !s.is_empty()) else {
+        let Some(schema) = self
+            .0
+            .iter()
+            .rev()
+            .find(|s| !s.is_empty() && !is_with_scope(s))
+        else {
             return String::new();
         };
         let mut out = String::new();
@@ -194,6 +224,12 @@ impl Scopes {
         }
         out
     }
+}
+
+/// Whether `schema` is the scope of a `RelWith`'s elements: its bindings are all WITH elements,
+/// and no other scope has one (see [`super::with`]).
+fn is_with_scope(schema: &Schema) -> bool {
+    schema.first().is_some_and(|b| b.with_element)
 }
 
 /// Whether a value of `ty` has a field `name`: known yes, known no, or unknown (`None`).
@@ -225,6 +261,7 @@ mod tests {
                     ty: t.clone(),
                     missing: false,
                     hidden: false,
+                    with_element: false,
                 })
                 .collect(),
         )

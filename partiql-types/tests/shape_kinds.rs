@@ -558,3 +558,23 @@ fn variant_encoding_is_case_insensitive() {
     );
     assert_ne!(ion, VariantType::new("json"));
 }
+
+/// `constraints()` returns the constraints a struct was built with.
+#[test]
+fn struct_constraints_are_readable() {
+    let mut bld = PartiqlNoIdShapeBuilder::default();
+    let fields = vec![StructField::new("a", type_int32!(bld))];
+    let row = StructType::new_row(fields.clone());
+    assert_eq!(
+        row.constraints(),
+        &IndexSet::from([
+            StructConstraint::Open(false),
+            StructConstraint::Ordered(true),
+            StructConstraint::DuplicateAttrs(true),
+            StructConstraint::FieldList(fields),
+        ])
+    );
+    assert!(StructType::new_any().constraints().is_empty());
+    let open = IndexSet::from([StructConstraint::Open(true)]);
+    assert_eq!(StructType::new(open.clone()).constraints(), &open);
+}

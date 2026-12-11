@@ -225,6 +225,13 @@ impl Typer<'_> {
         }
         let (ty, op) = rel.into_parts();
         let (fields, ordered) = ty.into_parts();
+        // The types the side's projection was typed with: a replaced WITH reference has its
+        // copy's type here, not in its node.
+        let seen: Vec<PartiqlShape> = if self.bound_references {
+            fields.iter().map(|f| f.ty().clone()).collect()
+        } else {
+            Vec::new()
+        };
         let fields: Vec<_> = fields
             .into_iter()
             .zip(columns)
@@ -243,8 +250,8 @@ impl Typer<'_> {
                     return None;
                 }
                 let mut out = Vec::with_capacity(projections.len());
-                for (p, t) in projections.into_iter().zip(columns) {
-                    out.push(self.coerce_value(p, t)?);
+                for (i, (p, t)) in projections.into_iter().zip(columns).enumerate() {
+                    out.push(self.coerce_value(p, t, seen.get(i))?);
                 }
                 IrRel::project(ty, *input, out)
             }
@@ -307,8 +314,20 @@ impl Typer<'_> {
     /// field given the target's name and its value retyped the same way (`None` for a value that
     /// is no constructor); to a type that holds a row in a collection or map: `None`; to any
     /// other type: the value cast to it.
-    fn coerce_value(&mut self, rex: IrRex, target: &PartiqlShape) -> Option<IrRex> {
+    ///
+    /// `seen` is the type the value was typed with, when bounding WITH references: an error node
+    /// of that type already the target's stands for a replaced copy the first typing kept as it
+    /// is, so it is kept too (an error node is always DYNAMIC in the plan).
+    fn coerce_value(
+        &mut self,
+        rex: IrRex,
+        target: &PartiqlShape,
+        seen: Option<&PartiqlShape>,
+    ) -> Option<IrRex> {
         if rex.ty() == target {
+            return Some(rex);
+        }
+        if seen.is_some_and(|s| s == target && self.is_replaced_reference(&rex, s)) {
             return Some(rex);
         }
         // An absent value (`NULL`, `MISSING`) holds no row, so its cast changes no names: it is
@@ -328,7 +347,12 @@ impl Typer<'_> {
                 return Some(IrRex::cast(target.clone(), rex, target.clone()));
             }
         };
-        let (_, op) = rex.into_parts();
+        let (ty, op) = rex.into_parts();
+        let seen_fields = if self.bound_references {
+            shapes::row_fields(&ty)
+        } else {
+            None
+        };
         let RexOp::Struct { fields, .. } = op else {
             return None;
         };
@@ -340,7 +364,7 @@ impl Typer<'_> {
             return None;
         }
         let mut entries = Vec::with_capacity(fields.len());
-        for (entry, (name, ty)) in fields.into_iter().zip(targets) {
+        for (i, (entry, (name, ty))) in fields.into_iter().zip(targets).enumerate() {
             let (key, value) = entry.into_parts();
             let key = match key.op() {
                 RexOp::Lit {
@@ -358,7 +382,8 @@ impl Typer<'_> {
                 }
                 _ => return None,
             };
-            let value = self.coerce_value(value, ty)?;
+            let seen = seen_fields.as_ref().and_then(|f| f.get(i)).map(|(_, t)| *t);
+            let value = self.coerce_value(value, ty, seen)?;
             entries.push(StructEntry::new(key, value));
         }
         Some(IrRex::struct_(target.clone(), entries))
@@ -570,7 +595,9 @@ mod tests {
         // With room for it, the key takes the target's name.
         let mut problems: Vec<Problem> = Vec::new();
         let mut typer = Typer::new(&session, &mut problems, 0);
-        let rex = typer.coerce_value(constructor(), &target).expect("rebuilt");
+        let rex = typer
+            .coerce_value(constructor(), &target, None)
+            .expect("rebuilt");
         let RexOp::Struct { fields, .. } = rex.op() else {
             panic!("not a struct");
         };
@@ -587,7 +614,7 @@ mod tests {
         let mut problems: Vec<Problem> = Vec::new();
         let at = crate::MAX_PLAN_SIZE - shapes::size(&target);
         let mut typer = Typer::new(&session, &mut problems, at);
-        assert!(typer.coerce_value(constructor(), &target).is_none());
+        assert!(typer.coerce_value(constructor(), &target, None).is_none());
         assert!(typer.exhausted());
         // Exactly the row, then the key `y`.
         assert_eq!(typer.size, crate::MAX_PLAN_SIZE + shapes::text_units(1) + 1);
