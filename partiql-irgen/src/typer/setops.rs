@@ -258,50 +258,8 @@ impl Typer<'_> {
             }
             // An `OUTER` set operation keeps its flag; its sides are retyped as the reference
             // typer retypes them, to the enclosing operation's columns.
-            IrRelOp::Union {
-                left,
-                right,
-                all,
-                outer,
-                ..
-            } => {
-                let left = self.coerce_side(*left, columns)?;
-                let right = self.coerce_side(*right, columns)?;
-                if outer {
-                    IrRel::outer_union(ty, left, right, all)
-                } else {
-                    IrRel::union(ty, left, right, all)
-                }
-            }
-            IrRelOp::Intersect {
-                left,
-                right,
-                all,
-                outer,
-                ..
-            } => {
-                let left = self.coerce_side(*left, columns)?;
-                let right = self.coerce_side(*right, columns)?;
-                if outer {
-                    IrRel::outer_intersect(ty, left, right, all)
-                } else {
-                    IrRel::intersect(ty, left, right, all)
-                }
-            }
-            IrRelOp::Except {
-                left,
-                right,
-                all,
-                outer,
-                ..
-            } => {
-                let left = self.coerce_side(*left, columns)?;
-                let right = self.coerce_side(*right, columns)?;
-                if outer {
-                    IrRel::outer_except(ty, left, right, all)
-                } else {
-                    IrRel::except(ty, left, right, all)
-                }
+            op @ (IrRelOp::Union { .. } | IrRelOp::Intersect { .. } | IrRelOp::Except { .. }) => {
+                map_set_op_sides(ty, op, |side| self.coerce_side(side, columns))?
             }
             _ => return None,
         })
@@ -499,6 +457,72 @@ fn column_supertypes(
         }
     }
     Ok(out)
+}
+
+/// `op`, a set operation, with each side mapped by `f` and rebuilt as the same operator with
+/// the same `ALL` and `OUTER` flags and the type `ty`; `None` when `f` declines a side, or when
+/// `op` is not a set operation. The one place set operations are taken apart and rebuilt, so
+/// their flags are kept alike wherever a side is retyped.
+pub(super) fn map_set_op_sides(
+    ty: RelType,
+    op: IrRelOp,
+    mut f: impl FnMut(IrRel) -> Option<IrRel>,
+) -> Option<IrRel> {
+    type Build = fn(RelType, IrRel, IrRel, bool) -> IrRel;
+    let (left, right, all, build): (_, _, _, Build) = match op {
+        IrRelOp::Union {
+            left,
+            right,
+            all,
+            outer,
+            ..
+        } => (
+            left,
+            right,
+            all,
+            if outer {
+                IrRel::outer_union
+            } else {
+                IrRel::union
+            },
+        ),
+        IrRelOp::Intersect {
+            left,
+            right,
+            all,
+            outer,
+            ..
+        } => (
+            left,
+            right,
+            all,
+            if outer {
+                IrRel::outer_intersect
+            } else {
+                IrRel::intersect
+            },
+        ),
+        IrRelOp::Except {
+            left,
+            right,
+            all,
+            outer,
+            ..
+        } => (
+            left,
+            right,
+            all,
+            if outer {
+                IrRel::outer_except
+            } else {
+                IrRel::except
+            },
+        ),
+        _ => return None,
+    };
+    let left = f(*left)?;
+    let right = f(*right)?;
+    Some(build(ty, left, right, all))
 }
 
 /// Why the values at `path` of two types have no supertype without `DYNAMIC` in it, and the

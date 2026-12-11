@@ -14,13 +14,15 @@
 //!   `ROW` nor `DYNAMIC` or `VARIANT`, an open `STRUCT` included; a collection step on one that
 //!   is neither a collection nor `DYNAMIC` or `VARIANT`) reports
 //!   [`ProblemCode::InvalidExcludePath`] and changes no type; a path that reaches a `DYNAMIC` or
-//!   `VARIANT` value matches, following the reference typer's rule (no reference result
-//!   exercises it), and changes no type either; a path whose variable is no binding, or names several, also
-//!   reports [`ProblemCode::VarRefNotFound`], and is left out;
+//!   `VARIANT` value matches, following the reference typer's EXCLUDE path check (no reference
+//!   typing result exercises it), and changes no type either (a catalog type the typer reads as
+//!   `DYNAMIC`, such as an unbounded `INT`, matches too, unlike in the reference, until such
+//!   types are typed); a path whose variable is no binding, or names several, also reports
+//!   [`ProblemCode::VarRefNotFound`], and is left out;
 //! - each exclusion's variable is typed as the result of the enclosing `SELECT` (see
 //!   [`Typer::retype_exclusions`]); in a set operation's side, which is no `SELECT` of its own,
-//!   as the result of the `SELECT` over the set operation, following the reference typer's rule
-//!   (no reference result has EXCLUDE there).
+//!   as the result of the `SELECT` over the set operation, following the reference typer's plan
+//!   conversion (no reference typing result has EXCLUDE there).
 
 use partiql_catalog::typed::equals_ignore_case;
 use partiql_ir::{Exclusion, ExclusionItem, Rel as IrRel, RelField, RelOp as IrRelOp, RelType};
@@ -287,50 +289,13 @@ impl Typer<'_> {
                 };
                 IrRel::project(rel_ty, input, projections)
             }
-            IrRelOp::Union {
-                left,
-                right,
-                all,
-                outer,
-                ..
-            } => {
-                let left = self.retype_exclusions(*left, ty);
-                let right = self.retype_exclusions(*right, ty);
-                if outer {
-                    IrRel::outer_union(rel_ty, left, right, all)
-                } else {
-                    IrRel::union(rel_ty, left, right, all)
-                }
-            }
-            IrRelOp::Intersect {
-                left,
-                right,
-                all,
-                outer,
-                ..
-            } => {
-                let left = self.retype_exclusions(*left, ty);
-                let right = self.retype_exclusions(*right, ty);
-                if outer {
-                    IrRel::outer_intersect(rel_ty, left, right, all)
-                } else {
-                    IrRel::intersect(rel_ty, left, right, all)
-                }
-            }
-            IrRelOp::Except {
-                left,
-                right,
-                all,
-                outer,
-                ..
-            } => {
-                let left = self.retype_exclusions(*left, ty);
-                let right = self.retype_exclusions(*right, ty);
-                if outer {
-                    IrRel::outer_except(rel_ty, left, right, all)
-                } else {
-                    IrRel::except(rel_ty, left, right, all)
-                }
+            // A set operation's sides, which are no SELECTs of their own, keep their exclusions
+            // typed as the SELECT over it.
+            op @ (IrRelOp::Union { .. } | IrRelOp::Intersect { .. } | IrRelOp::Except { .. }) => {
+                super::setops::map_set_op_sides(rel_ty, op, |side| {
+                    Some(self.retype_exclusions(side, ty))
+                })
+                .expect("a set operation, no side declined")
             }
             other => IrRel::from_parts(rel_ty, other),
         }

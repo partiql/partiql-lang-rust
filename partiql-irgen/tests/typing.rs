@@ -2761,7 +2761,9 @@ fn exclude_paths_into_a_dynamic_or_variant_value_match() {
             "SELECT * FROM legacy AS l",
         ),
         // A catalog type with no typed counterpart (`n` of `legacy` is an unbounded INT) is
-        // DYNAMIC to the typer, here too.
+        // DYNAMIC to the typer, here too. This diverges from the reference, which reports the
+        // path into an INT, and is a known limitation until such INTs are typed: pinned so a
+        // change to it is deliberate.
         (
             "SELECT * EXCLUDE l.n.x FROM legacy AS l",
             "SELECT * FROM legacy AS l",
