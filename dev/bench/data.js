@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797017313529,
+  "lastUpdate": 1797024674702,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -62947,6 +62947,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16375,
             "range": "± 162",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "53982982c936a6bdf2cd7b4bae8166972327c500",
+          "message": "fix(irgen): EXCLUDE into DYNAMIC values; type set-operation sides' EXCLUDE variables (#821)\n\n* fix(irgen): EXCLUDE into DYNAMIC values; type set-operation sides' EXCLUDE variables\n\nAs the reference typer does (no record covers either):\n- An EXCLUDE path that reaches a DYNAMIC or VARIANT value matches: it no\n  longer reports INVALID_EXCLUDE_PATH, and changes no type. A struct step\n  into an open STRUCT still matches nothing.\n- The EXCLUDE variables of a set operation's sides, nested and OUTER ones\n  too, are typed as the result of the SELECT over the set operation, as a\n  query block's variables are typed as its SELECT's. They kept the types\n  of their bindings.\n\n* test(irgen): pin EXCLUDE into a catalog type the typer reads as DYNAMIC\n\nAn unbounded INT in the catalog has no typed counterpart and is DYNAMIC to the\ntyper, so an EXCLUDE path into it matches like one into a DYNAMIC value.\n\n* test(irgen): pin set-operation flags under side EXCLUDE retyping; doc wording\n\nReview: the side-exclusion test now asserts each set operation's ALL and OUTER\nflags, with OUTER INTERSECT ALL and OUTER EXCEPT cases, and the module doc\nsays which paths match nothing and that no reference result exercises the\nDYNAMIC rule.\n\n* refactor(irgen): one helper rebuilds a set operation's sides; EXCLUDE doc wording\n\nReview: retyping a set operation's sides, for casts and for EXCLUDE variables,\ngoes through map_set_op_sides, so the ALL and OUTER flags are kept in one\nplace. The module doc wraps to width, names the reference typer's EXCLUDE path\ncheck and plan conversion, and says a catalog type read as DYNAMIC matches\nunlike in the reference; the pinned case says so too.\n\n* docs(irgen): record that a scalar subquery does not retype its EXCLUDE variables\n\nReview: a TODO at the scalar-subquery typing site, the exclude module doc and\nthe crate docs now name the limit: a scalar subquery's EXCLUDE variables keep\ntheir bindings' types, where the reference types them as the subquery's SELECT\nresult.\n\n* docs(irgen): EXCLUDE wording in the set-operation docs\n\nReview nits: the setops module doc names the scalar-subquery exception, and\nthe set-operation arm's comment says its sides' exclusions are retyped.",
+          "timestamp": "2026-12-11T13:15:43-08:00",
+          "tree_id": "0fa4eea1ec031684c2f2864d041d109f1eee3b5f",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/53982982c936a6bdf2cd7b4bae8166972327c500"
+        },
+        "date": 1797024673272,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 573846,
+            "range": "± 2792",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 889919,
+            "range": "± 2498",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 855270,
+            "range": "± 2427",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 885493,
+            "range": "± 2483",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 857573,
+            "range": "± 2881",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 886974,
+            "range": "± 3106",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 864872,
+            "range": "± 2326",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 895689,
+            "range": "± 2445",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 857929,
+            "range": "± 2458",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 888064,
+            "range": "± 2321",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1123015,
+            "range": "± 3883",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1457187,
+            "range": "± 4793",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 2016818,
+            "range": "± 6797",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1277114,
+            "range": "± 6300",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1622552,
+            "range": "± 4307",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2190268,
+            "range": "± 6593",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4052,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 38480,
+            "range": "± 132",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 76165,
+            "range": "± 287",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1191,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16259,
+            "range": "± 53",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 33261,
+            "range": "± 161",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 49195,
+            "range": "± 275",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 827206,
+            "range": "± 2181",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1661332,
+            "range": "± 4760",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13665361,
+            "range": "± 74149",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 86420617,
+            "range": "± 710152",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 169900718,
+            "range": "± 961415",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 524047430,
+            "range": "± 8940815",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 431203892,
+            "range": "± 586722",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8422,
+            "range": "± 47",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2516,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 302,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 622,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1957,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5864,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14712,
+            "range": "± 46",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21568,
+            "range": "± 68",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 18179,
+            "range": "± 72",
             "unit": "ns/iter"
           }
         ]
