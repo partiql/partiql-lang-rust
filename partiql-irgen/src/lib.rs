@@ -20,14 +20,17 @@
 //! `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`,
 //! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
 //! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
-//! `CURRENT_DATE`. `WITH RECURSIVE` and a `WITH` column list are reported as
+//! `CURRENT_DATE`, and window function calls in a SELECT list or `SELECT VALUE` of a query block
+//! without GROUP BY, HAVING or aggregation calls (in-line windows; each call a `RelWindow`,
+//! reported as [`ProblemCode::Experimental`], as the reference typing results do).
+//! `WITH RECURSIVE` and a `WITH` column list are reported as
 //! [`ProblemCode::FeatureNotSupported`], an error, and the `WITH` is then planned as recorded for
 //! reference release 1.6.1, which the typing results come from: its elements do not see
 //! themselves, and the column list is ignored (so it is still an error node where a `WITH`
 //! without them is one). Everything else (an
 //! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
 //! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
-//! GROUP AS, window functions, interval literals, `MAP` constructors, ...) is reported as
+//! GROUP AS, other window function calls, interval literals, `MAP` constructors, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! A `TIME` or `TIMESTAMP` literal has the precision written, else 6, and its value keeps the
@@ -80,6 +83,7 @@ pub use problems::{
 
 use partiql_ast::ast;
 use partiql_catalog::typed::Session;
+use partiql_common::syntax::metadata::LocationMap;
 use partiql_ir::Plan;
 use partiql_parser::Parsed;
 
@@ -203,7 +207,7 @@ impl Planner {
         listener: &mut dyn ProblemListener,
     ) -> Result<PlanOutput, Aborted> {
         match parsed.statements.as_slice() {
-            [stmt] => self.plan_statement(session, &stmt.node, listener),
+            [stmt] => self.plan_located(session, &stmt.node, Some(&parsed.locations), listener),
             other => {
                 let message = match other.len() {
                     0 => "no statement to plan".to_string(),
@@ -220,7 +224,11 @@ impl Planner {
         }
     }
 
-    /// Plans one statement in `session`, reporting problems to `listener`.
+    /// Plans one statement in `session`, reporting problems to `listener`. Without the parser's
+    /// locations, no problem has a [`Problem::location`]; [`Planner::plan`] gives them.
+    ///
+    /// The statement's node ids must be unique, as the parser makes them: planning tells nodes
+    /// apart by their ids (each window function call is reported once per id, for instance).
     ///
     /// Returns `Err` only when the listener aborts.
     pub fn plan_statement(
@@ -229,8 +237,20 @@ impl Planner {
         statement: &ast::Statement,
         listener: &mut dyn ProblemListener,
     ) -> Result<PlanOutput, Aborted> {
+        self.plan_located(session, statement, None, listener)
+    }
+
+    /// [`Planner::plan_statement`], locating the problems the reference parser locates by the
+    /// statement's `locations`, when given.
+    fn plan_located(
+        &self,
+        session: &Session,
+        statement: &ast::Statement,
+        locations: Option<&LocationMap>,
+        listener: &mut dyn ProblemListener,
+    ) -> Result<PlanOutput, Aborted> {
         let mut problems = Vec::new();
-        let mut converter = convert::Converter::new(&mut problems);
+        let mut converter = convert::Converter::new(&mut problems).located(locations);
         let root = converter.statement(statement);
         let work = converter.work();
         // A nesting reported while converting already says the query is too deep; one the typer

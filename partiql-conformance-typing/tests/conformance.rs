@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use partiql_catalog::typed::Session;
 use partiql_conformance_typing::compare::{self, Output};
-use partiql_conformance_typing::golden::{Problem, Record, Suite};
+use partiql_conformance_typing::golden::{Location, Problem, Record, Suite};
 use partiql_conformance_typing::ledger;
 use partiql_conformance_typing::runner::{check_suite, Producer, CASE_FILTER_VAR};
 use partiql_conformance_typing::typing::{check_cases, TypeChecker, Typed};
@@ -58,14 +58,30 @@ impl Producer for Irgen {
                 }
             }
         }
+        // A problem's location is the byte range of its node; the records give it as the
+        // reference parser does ([`Location::of_node`]).
         let problems = listener
             .problems
             .iter()
             .map(|p| Problem {
                 code: p.code().name().to_string(),
                 severity: p.severity().name().to_string(),
-                kind: "SEMANTIC".to_string(),
-                location: None,
+                // The kind cannot come from the code: EXPERIMENTAL is reported both by the
+                // reference parser (SYNTAX, located) and by its typer (SEMANTIC, not located).
+                // This assumes that only the problems the reference parser reports have a
+                // location (`partiql_irgen::Problem::location`); a located semantic problem
+                // would need its kind here.
+                kind: if p.location().is_some() {
+                    "SYNTAX"
+                } else {
+                    "SEMANTIC"
+                }
+                .to_string(),
+                location: p.location().map(|l| {
+                    let (start, end) = (l.start.0.to_usize(), l.end.0.to_usize());
+                    Location::of_node(&record.sql, start, end)
+                        .unwrap_or_else(|| panic!("{}: a problem outside the text", record.id))
+                }),
             })
             .collect();
         Some(Output {
