@@ -2173,15 +2173,6 @@ fn an_outer_set_operation_under_another_one_is_retyped_with_its_sides() {
             ProblemCode::InternalError,
         ],
     );
-    // An OUTER side whose own sides differ in type is not retyped yet.
-    let sql = "(SELECT a FROM t OUTER INTERSECT SELECT b AS a FROM t) UNION SELECT a FROM t";
-    let (_, problems) = plan(sql);
-    assert_eq!(problems, [ProblemCode::NotImplemented]);
-    let why = message_of(sql, ProblemCode::NotImplemented);
-    assert!(
-        why.contains("an OUTER set operation whose sides differ in type"),
-        "{why}"
-    );
     // Each OUTER kind keeps its OUTER and ALL flags when retyped.
     for (sql, want) in [
         (
@@ -2334,20 +2325,205 @@ fn outer_set_operations_over_a_failed_side() {
         why.contains("whose sides have no common column types"),
         "{why}"
     );
-    // One with one failed side is not typed yet.
-    for sql in [
-        format!("SELECT a FROM t OUTER UNION {fail}"),
-        format!("{fail} OUTER UNION SELECT a FROM t"),
+    // An OUTER UNION of one failed side has one column, as wide as the wider side: it is
+    // DYNAMIC (a column on one side only), named `_0` (the column's position, from 0), and
+    // the `SELECT VALUE` over it goes on typing.
+    for (sql, want) in [
+        (format!("SELECT a FROM t OUTER UNION {fail}"), false),
+        (format!("{fail} OUTER UNION SELECT a FROM t"), false),
+        (format!("SELECT a FROM t OUTER UNION ALL {fail}"), true),
+        (format!("{fail} OUTER UNION ALL SELECT a FROM t"), true),
     ] {
-        let (_, problems) = plan(&sql);
-        assert_eq!(
-            problems,
-            [
+        let p = planned(&sql, &[ProblemCode::SetOpSchemaIncompatible]);
+        assert_eq!(root(&p).ty(), &bag(PartiqlShape::Dynamic), "{sql}");
+        let (rel, outer, all) = set_op_of(&p);
+        assert_eq!((kind_of(rel), outer, all), ("Union", true, want), "{sql}");
+        assert_eq!(columns(rel), [("_0", PartiqlShape::Dynamic)], "{sql}");
+    }
+}
+
+/// The names and types of a relation's columns.
+fn columns(rel: &Rel) -> Vec<(&str, PartiqlShape)> {
+    rel.ty()
+        .fields()
+        .iter()
+        .map(|f| (f.name(), f.ty().clone()))
+        .collect()
+}
+
+#[test]
+fn outer_set_operations_name_their_columns_by_their_sides() {
+    // An OUTER UNION's column is named as both sides name it, else `_0`; OUTER INTERSECT and
+    // EXCEPT name theirs as the left side does. Sides of SELECT lists name their column `_1`:
+    // only an OUTER UNION over a failed side names it otherwise.
+    let fail = "(SELECT a FROM t UNION SELECT b FROM t)";
+    let renamed = format!("(SELECT a FROM t OUTER UNION {fail})");
+    for (sql, want) in [
+        (
+            format!("{renamed} OUTER UNION SELECT a FROM t"),
+            ("_0", PartiqlShape::Dynamic),
+        ),
+        (
+            format!("SELECT a FROM t OUTER UNION ALL {renamed}"),
+            ("_0", PartiqlShape::Dynamic),
+        ),
+        (
+            format!("{renamed} OUTER UNION {renamed}"),
+            ("_0", PartiqlShape::Dynamic),
+        ),
+        (
+            format!("{renamed} OUTER INTERSECT SELECT a FROM t"),
+            ("_0", PartiqlShape::Dynamic),
+        ),
+        (
+            format!("{renamed} OUTER EXCEPT ALL SELECT a FROM t"),
+            ("_0", PartiqlShape::Dynamic),
+        ),
+        (
+            format!("SELECT a FROM t OUTER INTERSECT ALL {renamed}"),
+            ("_1", row(&[("a", int())])),
+        ),
+        (
+            format!("SELECT a FROM t OUTER EXCEPT {renamed}"),
+            ("_1", row(&[("a", int())])),
+        ),
+    ] {
+        let failed = sql.matches(fail).count();
+        let p = planned(&sql, &vec![ProblemCode::SetOpSchemaIncompatible; failed]);
+        let (rel, _, _) = set_op_of(&p);
+        assert_eq!(columns(rel), [want], "{sql}: {}", p.dump());
+    }
+    // A column named `_0` is DYNAMIC, so an enclosing set operation that is not OUTER fails.
+    planned(
+        &format!("{renamed} UNION SELECT a FROM t"),
+        &[
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::SetOpSchemaIncompatible,
+            ProblemCode::InternalError,
+        ],
+    );
+}
+
+#[test]
+fn an_outer_side_whose_sides_differ_is_retyped_with_them() {
+    // As the reference typer does, an enclosing set operation retypes an OUTER side's sides
+    // to its columns even when they differ: a value is cast where a CAST from its type to the
+    // column's is allowed, and a row of as many fields is rebuilt with the column's names.
+    // `b` is a STRING; `a` an INT.
+    for (sql, all) in [
+        (
+            "(SELECT a FROM t OUTER INTERSECT SELECT b FROM t) UNION SELECT a FROM t",
+            false,
+        ),
+        (
+            "(SELECT a FROM t OUTER EXCEPT ALL SELECT b FROM t) UNION ALL SELECT a FROM t",
+            true,
+        ),
+        (
+            "SELECT a FROM t INTERSECT (SELECT a FROM t OUTER EXCEPT SELECT b FROM t)",
+            false,
+        ),
+    ] {
+        let p = planned(sql, &[]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])), "{sql}");
+        let (rel, outer, got_all) = set_op_of(&p);
+        assert_eq!((outer, got_all), (false, all), "{sql}");
+        let (left, right) = sides(rel);
+        let nested = if kind_of(rel) == "Intersect" {
+            right
+        } else {
+            left
+        };
+        let (l, r) = sides(nested);
+        assert!(!casts(l) && casts(r), "{sql}: {}", p.dump());
+        for side in [nested, l, r] {
+            assert_eq!(
+                columns(side),
+                [("_1", row(&[("a", int())]))],
+                "{sql}: {}",
+                p.dump()
+            );
+        }
+    }
+    // Widened: both of the OUTER side's sides are cast.
+    let p = planned(
+        "(SELECT a FROM t OUTER INTERSECT SELECT b FROM t) UNION SELECT CAST(a AS BIGINT) AS a FROM t",
+        &[],
+    );
+    let big = row(&[("a", PartiqlShape::of(Static::Int64))]);
+    assert_eq!(root(&p).ty(), &bag(big.clone()));
+    let (rel, _, _) = set_op_of(&p);
+    let (l, r) = sides(sides(rel).0);
+    assert!(casts(l) && casts(r), "{}", p.dump());
+    assert_eq!(columns(r), [("_1", big)], "{}", p.dump());
+    // Through an OUTER UNION of one type whose side is such an OUTER operation.
+    let p = planned(
+        "((SELECT a FROM t OUTER INTERSECT SELECT b FROM t) OUTER UNION SELECT a FROM t) \
+         UNION SELECT a FROM t",
+        &[],
+    );
+    let (rel, _, _) = set_op_of(&p);
+    let (union, _) = sides(rel);
+    let (intersect, _) = sides(union);
+    let (l, r) = sides(intersect);
+    assert!(!casts(l) && casts(r), "{}", p.dump());
+}
+
+#[test]
+fn an_outer_side_keeps_what_cannot_be_retyped() {
+    // A row of another number of fields is kept as it is, as is a value whose type no CAST
+    // reaches the column's: the reference typer leaves those sides so.
+    let p = planned(
+        "(SELECT a FROM t OUTER EXCEPT SELECT a, b FROM t) UNION SELECT a FROM t",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
+    let (rel, _, _) = set_op_of(&p);
+    let (_, r) = sides(sides(rel).0);
+    assert!(!casts(r), "{}", p.dump());
+    assert_eq!(
+        columns(r),
+        [("_1", row(&[("a", int()), ("b", string())]))],
+        "{}",
+        p.dump()
+    );
+    // An ARRAY casts to no INT: the field is renamed to the column's and its value kept, and
+    // the row has the column's type, as the reference typer types it.
+    let p = planned(
+        "(SELECT a FROM t OUTER INTERSECT ALL SELECT n.arr AS z FROM nums AS n) UNION ALL SELECT a FROM t",
+        &[],
+    );
+    assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])));
+    let (rel, _, _) = set_op_of(&p);
+    let (_, r) = sides(sides(rel).0);
+    assert!(!casts(r), "{}", p.dump());
+    assert_eq!(columns(r), [("_1", row(&[("a", int())]))], "{}", p.dump());
+    let RelOp::Project { projections, .. } = r.op() else {
+        panic!("{}", p.dump());
+    };
+    let RexOp::Struct { fields, .. } = projections[0].op() else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(fields[0].value().ty(), &array(int()), "{}", p.dump());
+}
+
+#[test]
+fn an_outer_side_over_a_failed_side_is_not_retyped() {
+    // The reference typer reports NOT_IMPLEMENTED for retyping a failed side too.
+    let fail = "(SELECT a FROM t UNION SELECT b FROM t)";
+    for sql in [
+        format!("(SELECT a FROM t OUTER EXCEPT {fail}) UNION SELECT a FROM t"),
+        format!("(SELECT a FROM t OUTER INTERSECT ALL {fail}) UNION ALL SELECT a FROM t"),
+    ] {
+        planned(
+            &sql,
+            &[
                 ProblemCode::SetOpSchemaIncompatible,
-                ProblemCode::NotImplemented
+                ProblemCode::NotImplemented,
             ],
-            "{sql}"
         );
+        let why = message_of(&sql, ProblemCode::NotImplemented);
+        assert!(why.contains("a failed set operation"), "{sql}: {why}");
     }
 }
 
