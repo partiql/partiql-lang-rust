@@ -688,6 +688,8 @@ fn same_names(value: &PartiqlShape, target: &PartiqlShape) -> bool {
 /// a failed side), as the reference typer types them: as many as the wider side has; the
 /// `i`-th (from 0) is named as both sides name it, else `_i`, and has the type of both sides'
 /// columns when that is one type, else `DYNAMIC`; one on one side only is `DYNAMIC`, named `_i`.
+/// Names can repeat, as in the reference: `_i` counts from 0 and a SELECT list's columns from
+/// `_1`, so a side's `_1` and a padded or renamed `_1` can both be there.
 fn outer_union_fields(left: &[RelField], right: &[RelField]) -> Vec<RelField> {
     (0..left.len().max(right.len()))
         .map(|i| match (left.get(i), right.get(i)) {
@@ -719,6 +721,12 @@ fn is_error_side(rel: &IrRel) -> bool {
 /// node: one of an `OUTER` set operation that failed, or could not be typed at all (any other
 /// set operation over such a side failed itself). Retyping it reports a problem, so a side that
 /// holds one is retyped also when its types are the columns', as the reference typer retypes it.
+///
+/// Cost: the walk does not stop at a set operation that is not `OUTER`, since one may hold an
+/// `OUTER` side's error side (`((x OUTER EXCEPT fail) UNION x) UNION x`). [`Typer::coerce_side`]
+/// calls it on both sides at each level it recurses through, so a side of `k` nested set
+/// operations costs on the order of `k * k` steps. The plan-size budget bounds `k`, and the
+/// check runs last, only when the side's types are the columns' already.
 fn holds_error_side(rel: &IrRel) -> bool {
     match rel.op() {
         IrRelOp::Union { left, right, .. }

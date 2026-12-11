@@ -10,7 +10,7 @@
 //! their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
 //! `FROM ... AT`, `UNPIVOT` with `AT` of a struct, `DYNAMIC` or `VARIANT` value, GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT,
 //! OFFSET, `SELECT DISTINCT`, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, EXCLUDE, `PIVOT`,
-//! `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists (`OUTER` too, except as below), `WITH` (by
+//! `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists (`OUTER` too), `WITH` (by
 //! default each reference to an element inlined as its typed query; the plan's `RelWith` keeps the
 //! elements for information only, each typed as the statement's `SELECT VALUE`, as the reference
 //! typing results record it, so a consumer should not read an element's type as its value's; with
@@ -28,9 +28,8 @@
 //! [`ProblemCode::FeatureNotSupported`], an error, and the `WITH` is then planned as recorded for
 //! reference release 1.6.1, which the typing results come from: its elements do not see
 //! themselves, and the column list is ignored (so it is still an error node where a `WITH`
-//! without them is one). Everything else (an
-//! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
-//! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
+//! without them is one). Everything else
+//! (`FROM ... BY`, duplicate `WITH` element names, LET,
 //! GROUP AS, other window function calls, interval literals, `MAP` constructors, `UNPIVOT` of a
 //! `MAP` or of another value that is not a struct, a set operation's side whose row is not
 //! written as a `{...}` constructor and has renamed or repeated field names, or whose row in a
@@ -41,6 +40,9 @@
 //! path) is rebuilt from each field read by key, as in the reference typing results' plan, with
 //! two run-time effects kept for parity with it: a row that is `NULL` or `MISSING` at run time
 //! becomes a struct of absent fields, and the row expression is evaluated once per field.
+//! Also for parity: an enclosing set operation casts the sides of an `OUTER` one, which departs
+//! from RFC 0007 (whose `OUTER` operators compare values as they are), and a failed side under
+//! an `OUTER` side reports [`ProblemCode::NotImplemented`] each time it is retyped.
 //!
 //! A `TIME` or `TIMESTAMP` literal has the precision written, else 6, and its value keeps the
 //! fraction as written, whatever the precision: `TIME(0) '12:00:00.5'` is typed `TIME(0)` and
