@@ -2535,7 +2535,7 @@ fn an_outer_side_keeps_what_cannot_be_retyped() {
         p.dump()
     );
     // An ARRAY casts to no INT: the field is renamed to the column's and its value kept, and
-    // the row has the column's type, as the reference typer types it.
+    // the row is typed by its fields (the reference types it as the column).
     let p = planned(
         "(SELECT a FROM t OUTER INTERSECT ALL SELECT n.arr AS z FROM nums AS n) UNION ALL SELECT a FROM t",
         &[],
@@ -2544,7 +2544,12 @@ fn an_outer_side_keeps_what_cannot_be_retyped() {
     let (rel, _, _) = set_op_of(&p);
     let (_, r) = sides(sides(rel).0);
     assert!(!casts(r), "{}", p.dump());
-    assert_eq!(columns(r), [("_1", row(&[("a", int())]))], "{}", p.dump());
+    assert_eq!(
+        columns(r),
+        [("_1", row(&[("a", array(int()))]))],
+        "{}",
+        p.dump()
+    );
     let RelOp::Project { projections, .. } = r.op() else {
         panic!("{}", p.dump());
     };
@@ -2552,6 +2557,67 @@ fn an_outer_side_keeps_what_cannot_be_retyped() {
         panic!("{}", p.dump());
     };
     assert_eq!(fields[0].value().ty(), &array(int()), "{}", p.dump());
+}
+
+#[test]
+fn an_outer_side_retypes_rows_as_other_sides_are_retyped() {
+    // A row in a collection of the column's names is cast whole, as a side of a set operation
+    // that is not OUTER is.
+    let p = planned(
+        "(SELECT [{'q': 1}] AS a FROM t OUTER INTERSECT SELECT [{'q': CAST(1 AS BIGINT)}] AS a FROM t) \
+         UNION SELECT [{'q': 1}] AS a FROM t",
+        &[],
+    );
+    let (rel, _, _) = set_op_of(&p);
+    let (l, r) = sides(sides(rel).0);
+    assert!(!casts(l) && casts(r), "{}", p.dump());
+    // A row that is no constructor is rebuilt from its fields read by key.
+    let p = planned(
+        "(SELECT x AS s FROM t AS x OUTER INTERSECT ALL SELECT a AS s FROM t) \
+         UNION ALL SELECT {'a': CAST(x.a AS BIGINT), 'b': x.b} AS s FROM t AS x",
+        &[],
+    );
+    let (rel, _, _) = set_op_of(&p);
+    let (l, _) = sides(sides(rel).0);
+    let RelOp::Project { projections, .. } = l.op() else {
+        panic!("{}", p.dump());
+    };
+    let RexOp::Struct { fields, .. } = projections[0].op() else {
+        panic!("{}", p.dump());
+    };
+    let RexOp::Struct { fields, .. } = fields[0].value().op() else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(fields.len(), 2, "{}", p.dump());
+    let RexOp::Cast { operand, .. } = fields[0].value().op() else {
+        panic!("{}", p.dump());
+    };
+    assert!(
+        matches!(operand.op(), RexOp::PathKey { .. }),
+        "{}",
+        p.dump()
+    );
+    assert!(
+        matches!(fields[1].value().op(), RexOp::PathKey { .. }),
+        "{}",
+        p.dump()
+    );
+    // What those cannot retype reports its cause, as there.
+    for (sql, why) in [
+        (
+            "(SELECT [{'x': a}] AS s FROM t OUTER EXCEPT SELECT a AS s FROM t) \
+             UNION SELECT <<{'_': CAST(a AS BIGINT)}>> AS s FROM t",
+            "renaming the fields of a row in a collection or map, in column \"s\" of a set operation's side",
+        ),
+        (
+            "(SELECT x AS s FROM t AS x OUTER EXCEPT ALL SELECT a AS s FROM t) \
+             UNION ALL SELECT {'a': x.a, 'c': x.b} AS s FROM t AS x",
+            "renaming field \"b\" of a row that is not written as a `{...}` constructor, which the other side names differently, in column \"s\" of a set operation's side",
+        ),
+    ] {
+        let m = messages(sql);
+        assert_eq!(m, [format!("not implemented yet: {why}")], "{sql}");
+    }
 }
 
 #[test]
@@ -2608,7 +2674,7 @@ fn an_outer_side_is_retyped_through_its_parts() {
     let two = row(&[("x", int()), ("y", int())]);
     assert_eq!(
         columns(r),
-        [("_1", row(&[("r", row(&[("x", int())]))]))],
+        [("_1", row(&[("r", two.clone())]))],
         "{}",
         p.dump()
     );

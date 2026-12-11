@@ -35,10 +35,14 @@
 //! As a side of another set operation, an `OUTER` one keeps its flag and is retyped with its
 //! sides, also when they differ, as the reference typer retypes them: under an `OUTER`
 //! operation a value is cast only where a `CAST` from its type to the column's is allowed, and
-//! is kept as it is otherwise; a row is rebuilt with the column's names and fields, or kept as
-//! it is when it has another number of fields. A failed side under it (an error node) is kept,
-//! and reports [`ProblemCode::NotImplemented`] each time it is retyped, as the reference typer
-//! reports it; typing goes on.
+//! is kept as it is otherwise; a row is rebuilt with the column's names and fields (from a
+//! struct constructor's fields, or from another row value's fields read by key, as above), or
+//! kept as it is when it has another number of fields. A value kept as it is keeps its type, and
+//! so does a row rebuilt around one. A failed side under it (an error node) is kept, and reports
+//! [`ProblemCode::NotImplemented`] each time it is retyped, as the reference typer reports it;
+//! typing goes on. This retyping departs from RFC 0007, whose `OUTER` operators compare their
+//! sides' values as they are: a cast can change which rows of an `OUTER INTERSECT` or `OUTER
+//! EXCEPT` are equal, or fail at run time.
 
 use std::collections::HashSet;
 
@@ -46,7 +50,7 @@ use partiql_ir::{
     Rel as IrRel, RelField, RelOp as IrRelOp, RelType, Rex as IrRex, RexOp, StructEntry,
 };
 use partiql_types::lattice::{can_cast, common_supertype};
-use partiql_types::{PartiqlShape, ShapeKind, Static};
+use partiql_types::{PartiqlShape, ShapeKind, Static, StructField};
 use partiql_value::Value;
 
 use super::clip;
@@ -228,11 +232,11 @@ impl Typer<'_> {
         }
         // A side of an `OUTER` operation that is an error node (a failed set operation, or one
         // that could not be typed at all): the reference typer reports that it cannot retype it,
-        // keeps it, and goes on.
+        // keeps it, and goes on. The problem code is the reference's; no retyping is planned.
         if under_outer && is_error_side(&rel) {
             self.report(
                 ProblemCode::NotImplemented,
-                "not implemented yet: retyping a failed side of an OUTER set operation",
+                "a failed side of an OUTER set operation cannot be retyped",
             );
             return Some(rel);
         }
@@ -248,7 +252,7 @@ impl Typer<'_> {
         let fields: Vec<_> = fields
             .into_iter()
             .zip(columns)
-            .map(|(f, t)| partiql_ir::RelField::new(f.name(), t.clone()))
+            .map(|(f, t)| RelField::new(f.name(), t.clone()))
             .collect();
         // The retyped schema is a new one in the plan.
         if !self.charge(schema_units(columns.iter().map(shapes::size))) {
@@ -281,7 +285,7 @@ impl Typer<'_> {
                     let fields = fields
                         .into_iter()
                         .zip(types)
-                        .map(|(f, t)| partiql_ir::RelField::new(f.name(), t))
+                        .map(|(f, t)| RelField::new(f.name(), t))
                         .collect();
                     RelType::new(fields, ordered)
                 } else {
@@ -291,22 +295,17 @@ impl Typer<'_> {
             }
             IrRelOp::Distinct { input, .. } => {
                 let input = self.coerce_side(*input, columns, under_outer)?;
-                // The rows of its input, also those kept as they are.
-                let ty = if under_outer {
-                    let (fields, ordered) = ty.into_parts();
-                    let fields = fields
-                        .into_iter()
-                        .zip(input.ty().fields())
-                        .map(|(f, g)| partiql_ir::RelField::new(f.name(), g.ty().clone()))
-                        .collect();
-                    RelType::new(fields, ordered)
-                } else {
-                    ty
-                };
+                // The rows of its input, also those kept as they are: its input's schema, as the
+                // reference typer types it.
+                let ty = if under_outer { input.ty().clone() } else { ty };
                 IrRel::distinct(ty, input)
             }
             // An `OUTER` set operation keeps its flag; its sides are retyped as the reference
-            // typer retypes them, to the enclosing operation's columns.
+            // typer retypes them, to the enclosing operation's columns. This departs from the
+            // OUTER operators of RFC 0007, which compare their sides' values as they are: a cast
+            // in a side of an `OUTER INTERSECT` or `OUTER EXCEPT` changes which of its rows are
+            // equal (`1` and a `'1'` cast to `INT`), and a cast that fails at run time (`'abc'`
+            // to `INT`) raises an error where the RFC's operation would not.
             op @ (IrRelOp::Union { .. } | IrRelOp::Intersect { .. } | IrRelOp::Except { .. }) => {
                 let outer = matches!(
                     op,
@@ -369,7 +368,9 @@ impl Typer<'_> {
             None
         };
         let RexOp::Struct { fields, .. } = op else {
-            return self.coerce_row_by_path(IrRex::from_parts(ty, op), target, &targets);
+            return self
+                .coerce_row_by_path(IrRex::from_parts(ty, op), target, &targets, false)
+                .map(|(rex, _)| rex);
         };
         if fields.len() != targets.len() {
             return None;
@@ -410,11 +411,13 @@ impl Typer<'_> {
     /// A projected value of a side under an `OUTER` set operation retyped to `target`, as the
     /// reference typer retypes it, and its type then. A value of another type is kept as it is
     /// when no `CAST` from its kind to the target's is allowed ([`can_cast`]); a row to a row is
-    /// rebuilt field by field as by [`Typer::coerce_value`], each field retyped the same way and
-    /// the row typed `target` (even when a field is kept), or kept as it is when it has another
-    /// number of fields; any other value is cast. `None` as for [`Typer::coerce_value`]: a row
-    /// that is no struct constructor, a type that holds a row in a collection or map, and a
-    /// type of no kind.
+    /// rebuilt field by field as by [`Typer::coerce_value`] (a struct constructor from its
+    /// fields, another row value by [`Typer::coerce_row_by_path`]), each field retyped the same
+    /// way, or kept as it is when it has another number of fields; any other value is cast, one
+    /// that holds a row in a collection or map only when the rows' names agree. A rebuilt row
+    /// with a field kept as it is is typed by its fields ([`Typer::rebuilt_row_type`]); the
+    /// reference types it as the target. `None` as for [`Typer::coerce_value`], and for a type
+    /// of no kind.
     fn coerce_outer_value(
         &mut self,
         rex: IrRex,
@@ -443,7 +446,10 @@ impl Typer<'_> {
                 from,
                 ShapeKind::Unknown | ShapeKind::Dynamic | ShapeKind::Variant
             );
-            if !unnamed && to != ShapeKind::Row && has_row(target) {
+            // A value that holds a row in a collection or map is cast whole when the rows'
+            // names agree, as by `coerce_value`.
+            if !unnamed && to != ShapeKind::Row && has_row(target) && !same_names(&source, target) {
+                self.decline("renaming the fields of a row in a collection or map".into());
                 return None;
             }
             if !self.charge(shapes::cast_units(shapes::size(target))) {
@@ -469,7 +475,7 @@ impl Typer<'_> {
             None
         };
         let RexOp::Struct { fields, .. } = op else {
-            return None;
+            return self.coerce_row_by_path(IrRex::from_parts(ty, op), target, &targets, true);
         };
         if fields.len() != targets.len() {
             return None;
@@ -479,7 +485,9 @@ impl Typer<'_> {
             return None;
         }
         let mut entries = Vec::with_capacity(fields.len());
-        for (i, (entry, (name, ty))) in fields.into_iter().zip(targets).enumerate() {
+        let mut types = Vec::with_capacity(fields.len());
+        for (i, (entry, (name, ty))) in fields.into_iter().zip(targets.iter().copied()).enumerate()
+        {
             let (key, value) = entry.into_parts();
             let key = match key.op() {
                 RexOp::Lit {
@@ -490,7 +498,7 @@ impl Typer<'_> {
                     value: Value::String(_),
                     ..
                 } => {
-                    if !self.charge(shapes::text_units(name.len()).saturating_add(1)) {
+                    if !self.charge(shapes::key_units(name)) {
                         return None;
                     }
                     IrRex::lit(PartiqlShape::of(Static::String), Value::from(name))
@@ -498,10 +506,15 @@ impl Typer<'_> {
                 _ => return None,
             };
             let seen = seen_fields.as_ref().and_then(|f| f.get(i)).map(|(_, t)| *t);
-            let (value, _) = self.coerce_outer_value(value, ty, seen)?;
+            let Some((value, ty)) = self.coerce_outer_value(value, ty, seen) else {
+                self.decline_in(name);
+                return None;
+            };
             entries.push(StructEntry::new(key, value));
+            types.push(ty);
         }
-        Some((IrRex::struct_(target.clone(), entries), target.clone()))
+        let ty = self.rebuilt_row_type(target, &targets, types)?;
+        Some((IrRex::struct_(ty.clone(), entries), ty))
     }
 
     /// Records the first reason a side could not be retyped, for the set operation's message.
@@ -534,7 +547,8 @@ impl Typer<'_> {
         rex: IrRex,
         target: &PartiqlShape,
         targets: &[(&str, &PartiqlShape)],
-    ) -> Option<IrRex> {
+        under_outer: bool,
+    ) -> Option<(IrRex, PartiqlShape)> {
         let source = shapes::row_fields(rex.ty())?;
         if source.len() != targets.len() {
             return None;
@@ -597,16 +611,51 @@ impl Typer<'_> {
         }
         let field_types: Vec<PartiqlShape> = source.iter().map(|(_, t)| (*t).clone()).collect();
         let mut entries = Vec::with_capacity(n);
+        let mut types = Vec::with_capacity(n);
         for ((name, ty), field_ty) in targets.iter().zip(field_types) {
             let key = IrRex::lit(PartiqlShape::of(Static::String), Value::from(*name));
             let value = IrRex::path_key(field_ty, rex.clone(), key.clone());
-            let Some(value) = self.coerce_value(value, ty, None) else {
+            let retyped = if under_outer {
+                self.coerce_outer_value(value, ty, None)
+            } else {
+                self.coerce_value(value, ty, None)
+                    .map(|v| (v, (*ty).clone()))
+            };
+            let Some((value, ty)) = retyped else {
                 self.decline_in(name);
                 return None;
             };
             entries.push(StructEntry::new(key, value));
+            types.push(ty);
         }
-        Some(IrRex::struct_(target.clone(), entries))
+        let ty = self.rebuilt_row_type(target, targets, types)?;
+        Some((IrRex::struct_(ty.clone(), entries), ty))
+    }
+
+    /// The type of a row rebuilt to `target` (of the fields `targets`) whose fields' values have
+    /// the types `types`: `target`, unless a value under an `OUTER` operation was kept as it is,
+    /// which keeps its type, so the row is typed by the target's names and its values' types (as
+    /// the reference typer types a kept projection by its value). `None` past the plan size
+    /// limit: such a row is a larger type than the target's, already charged.
+    fn rebuilt_row_type(
+        &mut self,
+        target: &PartiqlShape,
+        targets: &[(&str, &PartiqlShape)],
+        types: Vec<PartiqlShape>,
+    ) -> Option<PartiqlShape> {
+        if targets.iter().zip(&types).all(|((_, t), u)| *t == u) {
+            return Some(target.clone());
+        }
+        let row = shapes::builder().new_row(
+            targets
+                .iter()
+                .zip(types)
+                .map(|((name, _), ty)| StructField::new(name, ty)),
+        );
+        if !self.charge(shapes::size(&row).saturating_sub(shapes::size(target))) {
+            return None;
+        }
+        Some(row)
     }
 }
 
