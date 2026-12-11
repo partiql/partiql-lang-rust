@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797011508445,
+  "lastUpdate": 1797013132714,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -62155,6 +62155,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16987,
             "range": "± 90",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "301530c51bbf109d67cb370385c714027088be9b",
+          "message": "feat(irgen): plan TRIM without characters, IS TIME(p) and SUBSTRING(x FOR l) (#817)\n\n* fix(irgen): plan TRIM without characters, IS TIME(p) and SUBSTRING(x FOR l)\n\n- TRIM(BOTH|LEADING|TRAILING FROM x) plans trim(x), trim_leading(x) or\n  trim_trailing(x), as the reference typing results do. The parser writes\n  a ' ' literal of no width for the missing characters; Planner::plan now\n  hands the parser's locations to the converter, which tells that literal\n  from a written ' '. plan_statement has no locations and keeps planning\n  trim_chars(x, ' ').\n- x IS [NOT] TIME(p) and TIMESTAMP(p), with or without a time zone clause,\n  test the type without its precision.\n- SUBSTRING(x FOR l) plans substring(x, 1, l), the start typed\n  DECIMAL(38, 0) as the reference does.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): a decimal SUBSTRING start; one code for a bad IS TIME precision\n\n- SUBSTRING(x FOR l) plans its start as a decimal 1 of type\n  NUMERIC(38, 0), so the literal's value is of its type.\n- x IS TIME(p) with a precision that is not an integer is INVALID_TYPE,\n  as for a TIME(p) '..' literal; a test edits the parsed statement to\n  cover it and an out-of-range precision, which text cannot write.\n- The docs and CHANGELOG say that these forms follow the reference's\n  planner source, since no typing record has them yet.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(irgen): plan the operand of IS TIME(p) with a bad precision\n\n- x IS TIME(p) with a precision out of range or not an integer goes\n  through the CAST target's check (types::time_precision), so the bound\n  and the messages have one source, and still plans x, so that its own\n  problems are reported, as a CAST with a bad target does.\n- SUBSTRING builds its call in one place; the start of SUBSTRING(x FOR l)\n  is typed DECIMAL(MAX_DECIMAL_PRECISION, 0), and the doc says its\n  decimal value differs from the reference's integer on purpose.\n- The preprocessor and Planner::plan say that TRIM's default\n  characters are told by their zero width.\n- Tests assert the messages; test docs and the CHANGELOG are corrected\n  (WITH TIME ZONE is not covered).\n- Fix a typer test that the main merge left calling Converter::new\n  with one argument.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(irgen): cover IS TIME(p) with a type or two precisions\n\n- The bad-precision test also edits a type and two precisions in, expects\n  NOT_IMPLEMENTED with the operand planned, and runs over IS TIMESTAMP(p)\n  as well as IS TIME(p).\n- A precision the shared check cannot convert is reported as not\n  implemented, as for a CAST target; only an invalid one is INVALID_TYPE.\n- MAX_TIME_PRECISION is private again; the SUBSTRING test doc says\n  DECIMAL(38, 0).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(irgen): pin the case-insensitive IS TIME(p) and TIMESTAMP(p) match\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* chore: restore the partiql-tests pointer to main's a0a5ab3\n\nThe main merge in cebddd0 staged this worktree's older checkout of the\nsubmodule (5a68c86), which would have rolled back the partiql-tests\nupdate on main. The pointer is main's again, so this branch does not\nchange partiql-tests.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T10:04:19-08:00",
+          "tree_id": "371ad8f010576e920a40edb64267824613395729",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/301530c51bbf109d67cb370385c714027088be9b"
+        },
+        "date": 1797013130587,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 527019,
+            "range": "± 13854",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 875742,
+            "range": "± 13791",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 799972,
+            "range": "± 24214",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 820085,
+            "range": "± 13995",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 798340,
+            "range": "± 15444",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 823479,
+            "range": "± 14567",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 813743,
+            "range": "± 14089",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 834857,
+            "range": "± 17934",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 801934,
+            "range": "± 18650",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 833788,
+            "range": "± 15070",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1053712,
+            "range": "± 46813",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1358811,
+            "range": "± 58631",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1879063,
+            "range": "± 102236",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1184824,
+            "range": "± 12381",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1502145,
+            "range": "± 16059",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2014205,
+            "range": "± 21628",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3693,
+            "range": "± 51",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 35563,
+            "range": "± 805",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 70889,
+            "range": "± 1020",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1143,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15535,
+            "range": "± 109",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 31451,
+            "range": "± 300",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 49192,
+            "range": "± 178",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 768755,
+            "range": "± 5887",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1553087,
+            "range": "± 14948",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12800298,
+            "range": "± 171431",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 85517055,
+            "range": "± 1263788",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 166546779,
+            "range": "± 2180641",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 543864329,
+            "range": "± 6861640",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 393795735,
+            "range": "± 7129285",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7844,
+            "range": "± 133",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2356,
+            "range": "± 59",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 270,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 559,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1737,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5583,
+            "range": "± 133",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14040,
+            "range": "± 341",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21143,
+            "range": "± 452",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17333,
+            "range": "± 369",
             "unit": "ns/iter"
           }
         ]
