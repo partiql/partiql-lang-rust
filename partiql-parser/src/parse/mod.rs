@@ -465,7 +465,38 @@ mod tests {
                 "SELECT DATE 'it''s' FROM t",
                 "SELECT INTERVAL '1''2' DAY FROM t",
                 "SELECT * EXCLUDE t['it''s'] FROM t AS t",
+                "SELECT x.'it''s', 'z' FROM t AS x",
             ] {
+                assert_round_trip(q);
+            }
+        }
+
+        // A path step written as a string that is not an identifier prints as that string,
+        // so that its text stays one step; one that is an identifier still prints bare.
+        #[test]
+        fn string_path_step_round_trip() {
+            use partiql_common::pretty::ToPretty;
+            for (q, printed) in [
+                (
+                    "SELECT x.'it''s' FROM t AS x",
+                    "SELECT x.'it''s' FROM t AS x",
+                ),
+                ("SELECT x.'a b' FROM t AS x", "SELECT x.'a b' FROM t AS x"),
+                (
+                    "SELECT x.'b, ''c'' AS q' FROM t AS x",
+                    "SELECT x.'b, ''c'' AS q' FROM t AS x",
+                ),
+                (
+                    "SELECT x.'a FROM u --' FROM t AS x",
+                    "SELECT x.'a FROM u --' FROM t AS x",
+                ),
+                ("SELECT x.'a' FROM t AS x", "SELECT x.a FROM t AS x"),
+                (
+                    "SELECT x.a.\"B\" FROM t AS x",
+                    "SELECT x.a.\"B\" FROM t AS x",
+                ),
+            ] {
+                assert_eq!(parse!(q).to_pretty_string(80).unwrap(), printed, "{q}");
                 assert_round_trip(q);
             }
         }
