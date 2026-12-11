@@ -1,18 +1,18 @@
 # Fixture inputs the typed planner does not pass yet, with the reason (see src/ledger.rs).
-tpc_ds/query05: typed literals are not planned yet
+tpc_ds/query05: interval literals are not planned yet (partiql_value holds no interval value)
 tpc_ds/query12: the reference does not parse the text
 tpc_ds/query14: the reference does not parse the text
 tpc_ds/query16: the reference does not parse the text
 tpc_ds/query18: the parser reads CAST(..) in an aggregation's argument as the variable cast (#792)
 tpc_ds/query20: the reference does not parse the text
-tpc_ds/query21: typed literals are not planned yet
+tpc_ds/query21: interval literals are not planned yet (partiql_value holds no interval value)
 tpc_ds/query23: the reference does not parse the text
 tpc_ds/query24: the reference does not parse the text
 tpc_ds/query32: the reference does not parse the text
 tpc_ds/query36: the reference does not parse the text
-tpc_ds/query37: typed literals are not planned yet
+tpc_ds/query37: interval literals are not planned yet (partiql_value holds no interval value)
 tpc_ds/query39: the reference does not parse the text
-tpc_ds/query40: typed literals are not planned yet
+tpc_ds/query40: interval literals are not planned yet (partiql_value holds no interval value)
 tpc_ds/query44: not implemented yet: window functions (the reference also reports parser EXPERIMENTAL warnings with locations)
 tpc_ds/query47: the reference does not parse the text
 tpc_ds/query49: the reference does not parse the text
@@ -25,10 +25,10 @@ tpc_ds/query62: the reference does not parse the text
 tpc_ds/query63: the reference does not parse the text
 tpc_ds/query67: the reference does not parse the text
 tpc_ds/query70: the reference does not parse the text
-tpc_ds/query72: typed literals are not planned yet
-tpc_ds/query77: typed literals are not planned yet
-tpc_ds/query80: typed literals are not planned yet
-tpc_ds/query82: typed literals are not planned yet
+tpc_ds/query72: interval literals are not planned yet (partiql_value holds no interval value)
+tpc_ds/query77: interval literals are not planned yet (partiql_value holds no interval value)
+tpc_ds/query80: interval literals are not planned yet (partiql_value holds no interval value)
+tpc_ds/query82: interval literals are not planned yet (partiql_value holds no interval value)
 tpc_ds/query86: the reference does not parse the text
 tpc_ds/query89: the reference does not parse the text
 tpc_ds/query92: the reference does not parse the text
@@ -36,20 +36,18 @@ tpc_ds/query94: the reference does not parse the text
 tpc_ds/query95: the reference does not parse the text
 tpc_ds/query98: the reference does not parse the text
 tpc_ds/query99: the reference does not parse the text
-tpc_h/tpc-h-01: typed literals are not planned yet
+tpc_h/tpc-h-01: interval literals are not planned yet (partiql_value holds no interval value)
 tpc_h/tpc-h-02: the reference does not parse the text
-tpc_h/tpc-h-03: typed literals are not planned yet
-tpc_h/tpc-h-04: typed literals are not planned yet
-tpc_h/tpc-h-05: typed literals are not planned yet
-tpc_h/tpc-h-07: typed literals are not planned yet
-tpc_h/tpc-h-08: typed literals are not planned yet
-tpc_h/tpc-h-10: typed literals are not planned yet
-tpc_h/tpc-h-12: typed literals are not planned yet
+tpc_h/tpc-h-03: the reference rejects the text of a DATE literal (date ':2') and plans the whole statement as a NULL literal
+tpc_h/tpc-h-04: the reference rejects the text of a DATE literal (date ':1') and plans the whole statement as a NULL literal
+tpc_h/tpc-h-05: the reference rejects the text of a DATE literal (date ':2') and plans the whole statement as a NULL literal
+tpc_h/tpc-h-10: the reference rejects the text of a DATE literal (date ':1') and plans the whole statement as a NULL literal
+tpc_h/tpc-h-12: the reference rejects the text of a DATE literal (date ':3') and plans the whole statement as a NULL literal
 tpc_h/tpc-h-13: the reference does not parse the text
-tpc_h/tpc-h-14: typed literals are not planned yet
+tpc_h/tpc-h-14: the reference rejects the text of a DATE literal (date ':1') and plans the whole statement as a NULL literal
 tpc_h/tpc-h-16: the reference does not parse the text
 tpc_h/tpc-h-18: the reference does not parse the text
 tpc_h/tpc-h-19: the reference does not parse the text
-tpc_h/tpc-h-20: typed literals are not planned yet
+tpc_h/tpc-h-20: the reference rejects the text of a DATE literal (date ':2') and plans the whole statement as a NULL literal
 tpc_h/tpch-h-11: the reference does not parse the text
 tpc_h/tpch-h-15: the reference does not parse the text
