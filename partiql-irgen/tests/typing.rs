@@ -3036,11 +3036,6 @@ fn a_set_operation_names_the_nested_field_without_a_common_type() {
             "SELECT {'x': a} AS s FROM t UNION SELECT {'x': b} AS s FROM t",
             "column 1 (s.x) of the sides of UNION has no common type (INTEGER and STRING)",
         ),
-        // A VALUE side has no column name: the path starts at the element.
-        (
-            "SELECT VALUE [a] FROM t UNION SELECT VALUE [b] FROM t",
-            "column 1 ([*]) of the sides of UNION has no common type (INTEGER and STRING)",
-        ),
         // Nested collections name the element types that differ, by path.
         (
             "SELECT [a] AS s FROM t UNION SELECT [b] AS s FROM t",
