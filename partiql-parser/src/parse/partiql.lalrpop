@@ -22,6 +22,7 @@ use crate::parse::parse_util::{
     exp_literal,
     int_literal,
     is_i64_min_magnitude,
+    in_rhs,
     unescape_quoted_ident,
     is_window_function,
     is_datetime_type,
@@ -1350,10 +1351,14 @@ ExprPrecedence09: Synth<ast::Expr> = {
            }, lo..hi)
        ))
     },
-    <lo:@L> <l:ExprPrecedence09> "IN" <r:ExprPrecedence08> <hi:@R> =>
-       Synth::empty(ast::Expr::In( state.node(ast::In{ lhs: Box::new(l.data), rhs: Box::new(r.data) }, lo..hi) )),
-    <lo:@L> <l:ExprPrecedence09> "NOT" "IN" <r:ExprPrecedence08> <hi:@R> => {
-       let in_expr = ast::Expr::In( state.node(ast::In{ lhs: Box::new(l.data), rhs: Box::new(r.data) }, lo..hi) );
+    // `x IN (e)`: a lone parenthesized value is a list of it (see `in_rhs`)
+    <lo:@L> <l:ExprPrecedence09> "IN" <rlo:@L> <r:ExprPrecedence08> <hi:@R> => {
+       let rhs = in_rhs(state, input, r, rlo, hi);
+       Synth::empty(ast::Expr::In( state.node(ast::In{ lhs: Box::new(l.data), rhs: Box::new(rhs) }, lo..hi) ))
+    },
+    <lo:@L> <l:ExprPrecedence09> "NOT" "IN" <rlo:@L> <r:ExprPrecedence08> <hi:@R> => {
+       let rhs = in_rhs(state, input, r, rlo, hi);
+       let in_expr = ast::Expr::In( state.node(ast::In{ lhs: Box::new(l.data), rhs: Box::new(rhs) }, lo..hi) );
        Synth::empty(ast::Expr::UniOp(
            state.node(ast::UniOp {
                kind: ast::UniOpKind::Not,
@@ -1563,7 +1568,7 @@ WindowPartitionBy: Vec<Box<ast::Expr>> = {
 }
 
 ExprTerm: Synth<ast::Expr> = {
-    <s:SubQuery> => Synth::empty(s),
+    <s:SubQuery> => Synth::parenthesized(s),
     <lo:@L> <lit:Literal> <hi:@R> => Synth::lit(ast::Expr::Lit( state.node(lit, lo..hi) )),
     <v:VarRefExpr> => Synth::empty(v),
     <m:ExprTermMap> => Synth::empty(m),
@@ -2021,6 +2026,8 @@ LiteralNumber: ast::Lit = {
 		            "invalid literal".to_string().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
 	         })
     },
+    // TODO: a `Real` with about 20,000 or more leading zeros overflows a debug-build stack inside
+    // `Decimal::from_str`; it should parse (or fail) without stack use growing with its length.
     <lo:@L> <r:"Real"> <hi:@R> =>? {
         rust_decimal::Decimal::from_str(r)
 	        .map(ast::Lit::DecimalLit)

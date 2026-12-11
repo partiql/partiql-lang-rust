@@ -47,7 +47,7 @@ use std::rc::Rc;
 use partiql_catalog::typed::{resolve_table, Identifier, ResolveError, Session};
 use partiql_ir::{
     Collation, JoinType, Measure, QualifiedName, Rel as IrRel, RelField, RelType, Rex as IrRex,
-    RexOp, StructEntry,
+    RexOp, StructEntry, WindowFunction, WindowSignature,
 };
 use partiql_types::{PartiqlShape, ShapeKind, Static, StructField};
 use partiql_value::Value;
@@ -313,6 +313,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::scan(ty, t.rex),
                     missing: vec![t.missing && ranged_as_itself],
                     qualifiers: vec![None],
+                    hidden: Vec::new(),
                 }
             }
             RelOp::Iterate(rex) => {
@@ -334,6 +335,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::iterate(ty, t.rex),
                     missing: vec![t.missing && ranged_as_itself, false],
                     qualifiers: vec![None, None],
+                    hidden: Vec::new(),
                 }
             }
             RelOp::Unpivot(rex) => self.unpivot(rel, rex, outer),
@@ -345,6 +347,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::filter(input.rel.ty().clone(), input.rel, p.rex),
                     missing: input.missing,
                     qualifiers: input.qualifiers,
+                    hidden: input.hidden,
                 }
             }
             RelOp::Project(input, projections) => {
@@ -362,6 +365,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::project(ty, input.rel, typed.into_iter().map(|t| t.rex).collect()),
                     missing,
                     qualifiers: vec![None; rel.bindings.len()],
+                    hidden: Vec::new(),
                 }
             }
             RelOp::Join(left, right, condition, kind) => {
@@ -386,7 +390,11 @@ impl<'s> Typer<'s> {
                     rel: IrRel::sort(RelType::new(fields, true), input.rel, collations),
                     missing: input.missing,
                     qualifiers: input.qualifiers,
+                    hidden: input.hidden,
                 }
+            }
+            RelOp::Window(input, call, partitions, keys) => {
+                self.window(rel, input, call, partitions, keys, outer)
             }
             RelOp::Limit(input, limit) => {
                 let input = self.rel(input, outer);
@@ -395,6 +403,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::limit(input.rel.ty().clone(), input.rel, limit),
                     missing: input.missing,
                     qualifiers: input.qualifiers,
+                    hidden: input.hidden,
                 }
             }
             RelOp::Offset(input, offset) => {
@@ -412,6 +421,7 @@ impl<'s> Typer<'s> {
                     rel,
                     missing: input.missing,
                     qualifiers: input.qualifiers,
+                    hidden: input.hidden,
                 }
             }
             RelOp::Distinct(input) => {
@@ -420,6 +430,7 @@ impl<'s> Typer<'s> {
                     rel: IrRel::distinct(input.rel.ty().clone(), input.rel),
                     missing: input.missing,
                     qualifiers: input.qualifiers,
+                    hidden: input.hidden,
                 }
             }
             RelOp::SetOp {
@@ -496,6 +507,11 @@ impl<'s> Typer<'s> {
             }
             Rex::Table(name, schema) => Typed::of(IrRex::table(schema.clone(), name.clone())),
             Rex::With(index) => self.with_reference(*index),
+            Rex::WindowValue(_) => self.error(
+                ProblemCode::InternalError,
+                "a window function call's value outside its query block",
+                PartiqlShape::Dynamic,
+            ),
             Rex::PathKey(root, key) => {
                 let root = self.rex(root, scopes, strategy);
                 let key = self.rex(key, scopes, strategy);
@@ -657,11 +673,16 @@ impl<'s> Typer<'s> {
     /// `UNPIVOT x AS v AT k`, as in the reference typing results: over a `ROW` the key is a
     /// `STRING` and the value the type of its fields when they all have one, else `DYNAMIC` (an
     /// empty row too); over an open `STRUCT` the key is a `STRING` and the value `DYNAMIC`; over
-    /// a `DYNAMIC` value both are `DYNAMIC` (it may be a map, whose keys need not be strings).
+    /// a `DYNAMIC` value both are `DYNAMIC` (it may be a map, whose keys need not be strings),
+    /// and over a `VARIANT` value too, following the reference typer's rule (no reference
+    /// typing result covers `VARIANT`). Over another value (a `MAP` included) it reports
+    /// [`ProblemCode::NotImplemented`], naming the value's type (by its kind name, as the
+    /// typer's other messages do).
     fn unpivot(&mut self, rel: &Rel, rex: &Rex, outer: &Scopes) -> TypedRel {
         let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
         let string = || PartiqlShape::of(Static::String);
         let types = match t.ty.kind() {
+            _ if shapes::is_dynamic(&t.ty) => Some((PartiqlShape::Dynamic, PartiqlShape::Dynamic)),
             Some(ShapeKind::Row) => match shapes::row_fields(&t.ty) {
                 Some(fields) if !fields.is_empty() => {
                     Some((string(), shapes::any_of(fields.iter().map(|(_, ty)| *ty))))
@@ -670,13 +691,19 @@ impl<'s> Typer<'s> {
                 None => None,
             },
             Some(ShapeKind::Struct) => Some((string(), PartiqlShape::Dynamic)),
-            Some(ShapeKind::Dynamic) => Some((PartiqlShape::Dynamic, PartiqlShape::Dynamic)),
+            // TODO: the reference typer binds a `MAP`'s key and value types, and a `STRING` key
+            // and the value's own type for any other value.
             _ => None,
         };
         let Some((key, value)) = types else {
+            // A shape without a kind is normalized to `DYNAMIC` before it gets here; the
+            // parenthetical is left out rather than naming a type.
+            let kind =
+                t.ty.kind()
+                    .map_or(String::new(), |k| format!(" ({})", k.name()));
             self.report(
                 ProblemCode::NotImplemented,
-                "not implemented yet: UNPIVOT of a value that is not a struct",
+                format!("not implemented yet: UNPIVOT of a value that is not a struct{kind}"),
             );
             return self.error_rel(rel);
         };
@@ -685,6 +712,7 @@ impl<'s> Typer<'s> {
             rel: IrRel::unpivot(ty, t.rex),
             missing: vec![false, false],
             qualifiers: vec![None, None],
+            hidden: Vec::new(),
         }
     }
 
@@ -749,6 +777,7 @@ impl<'s> Typer<'s> {
             rel,
             missing,
             qualifiers,
+            hidden: Vec::new(),
         }
     }
 
@@ -853,6 +882,107 @@ impl<'s> Typer<'s> {
             rel: IrRel::aggregate(ty, input.rel, measures, groups),
             missing: vec![false; rel.bindings.len()],
             qualifiers: vec![qualifier; rel.bindings.len()],
+            hidden: Vec::new(),
+        }
+    }
+
+    /// A window function call over `input`, as the reference typing results (release 1.6.1)
+    /// type it: each window reports [`ProblemCode::Experimental`], and `IGNORE NULLS`
+    /// [`ProblemCode::FeatureNotSupported`] (the call is still typed). `RANK`, `DENSE_RANK` and
+    /// `ROW_NUMBER` are `BIGINT`; `LEAD` and `LAG` take the types of their arguments and return
+    /// the common type of the value and the default (as `COALESCE` of the two is typed);
+    /// `PERCENT_RANK` and `CUME_DIST` have no signature there: they report
+    /// [`ProblemCode::FunctionNotFound`] and are `DYNAMIC`. The window binds the input's bindings,
+    /// then the call's value; it is unordered.
+    fn window(
+        &mut self,
+        rel: &Rel,
+        input: &Rel,
+        call: &internal::WindowCall,
+        partitions: &[Rex],
+        keys: &[internal::SortKey],
+        outer: &Scopes,
+    ) -> TypedRel {
+        self.report(ProblemCode::Experimental, "experimental: window operator");
+        let input = self.rel(input, outer);
+        let scopes = outer.push(input.schema());
+        let args: Vec<Typed> = call
+            .args
+            .iter()
+            .map(|a| self.rex(a, &scopes, Strategy::Local))
+            .collect();
+        if call.ignore_nulls {
+            self.report(
+                ProblemCode::FeatureNotSupported,
+                "not supported: IGNORE NULLS",
+            );
+        }
+        let (params, returns) = match (call.name, args.as_slice()) {
+            ("rank" | "dense_rank" | "row_number", []) => (vec![], PartiqlShape::of(Static::Int64)),
+            ("lead" | "lag", [value, _, default]) => {
+                let mut acc = calls::Accumulator::default();
+                acc.add(value);
+                acc.add(default);
+                let (returns, _) = acc.result();
+                (args.iter().map(|a| a.ty.clone()).collect(), returns)
+            }
+            _ => {
+                self.report(
+                    ProblemCode::FunctionNotFound,
+                    format!(
+                        "window function {} is not supported (it has no signature)",
+                        clip(&call.written)
+                    ),
+                );
+                (vec![], PartiqlShape::Dynamic)
+            }
+        };
+        let signature_size = params
+            .iter()
+            .chain([&returns])
+            .map(shapes::size)
+            .fold(1, usize::saturating_add);
+        if !self.charge(signature_size) {
+            return self.error_rel(rel);
+        }
+        let partitions = partitions
+            .iter()
+            .map(|p| self.rex(p, &scopes, Strategy::Local).rex)
+            .collect();
+        let collations = keys
+            .iter()
+            .map(|k| {
+                let t = self.rex(&k.rex, &scopes, Strategy::Local);
+                Collation::new(t.rex, k.order, k.nulls)
+            })
+            .collect();
+        let (mut fields, _) = input.rel.ty().clone().into_parts();
+        let name = rel.bindings.last().cloned().unwrap_or_default();
+        fields.push(RelField::new(name, returns.clone()));
+        let signature = WindowSignature::new(call.name, params, returns, call.ignore_nulls);
+        let function = WindowFunction::new(signature, args.into_iter().map(|a| a.rex).collect());
+        let mut missing = input.missing;
+        missing.push(false);
+        let mut qualifiers = input.qualifiers;
+        qualifiers.push(None);
+        // The call's value is referenced by its position, not its name, which a binding of the
+        // input may have too.
+        let mut hidden = input.hidden;
+        hidden.resize(qualifiers.len() - 1, false);
+        hidden.push(true);
+        TypedRel {
+            rel: IrRel::window(
+                RelType::new(fields, false),
+                None,
+                input.rel,
+                vec![],
+                vec![function],
+                collations,
+                partitions,
+            ),
+            missing,
+            qualifiers,
+            hidden,
         }
     }
 
@@ -867,6 +997,7 @@ impl<'s> Typer<'s> {
             rel: IrRel::scan(ty, IrRex::error()),
             missing: vec![false; rel.bindings.len()],
             qualifiers: vec![rel.qualifier.clone().map(Rc::new); rel.bindings.len()],
+            hidden: Vec::new(),
         }
     }
 
@@ -1495,6 +1626,7 @@ fn own_level(rex: &Rex) -> bool {
         | Rex::Local { .. }
         | Rex::Table(..)
         | Rex::With(_)
+        | Rex::WindowValue(_)
         | Rex::TupleUnion(_)
         | Rex::Case(..)
         | Rex::Failed(_)
@@ -1586,6 +1718,11 @@ fn lit_type(ty: LitType) -> PartiqlShape {
         LitType::Absent => PartiqlShape::Undefined,
         LitType::NullInteger => PartiqlShape::of(Static::Int32),
         LitType::DynamicNull => PartiqlShape::Dynamic,
+        LitType::Date => PartiqlShape::of(Static::Date),
+        LitType::Time(p) => PartiqlShape::of(Static::Time(p)),
+        LitType::TimeTz(p) => PartiqlShape::of(Static::TimeTz(p)),
+        LitType::Timestamp(p) => PartiqlShape::of(Static::Timestamp(p)),
+        LitType::TimestampTz(p) => PartiqlShape::of(Static::TimestampTz(p)),
     }
 }
 
@@ -1638,18 +1775,27 @@ fn relation(
     RelType::new(fields, ordered)
 }
 
-/// A typed relation, with whether each of its bindings always evaluates to `MISSING`, and each
-/// binding's qualifier.
+/// A typed relation, with whether each of its bindings always evaluates to `MISSING`, each
+/// binding's qualifier, and whether each is hidden from names ([`Binding::hidden`]; none when
+/// `hidden` is shorter).
 struct TypedRel {
     rel: IrRel,
     missing: Vec<bool>,
     qualifiers: Vec<Option<Rc<Vec<String>>>>,
+    hidden: Vec<bool>,
 }
 
 impl TypedRel {
     /// The scope the relation's output forms.
     fn schema(&self) -> Schema {
-        schema_of(self.rel.ty(), &self.missing, &self.qualifiers)
+        let mut schema = schema_of(self.rel.ty(), &self.missing, &self.qualifiers);
+        if self.hidden.contains(&true) {
+            let bindings = Rc::make_mut(&mut schema);
+            for (b, hidden) in bindings.iter_mut().zip(&self.hidden) {
+                b.hidden = *hidden;
+            }
+        }
+        schema
     }
 }
 
@@ -1664,6 +1810,7 @@ fn schema_of(ty: &RelType, missing: &[bool], qualifiers: &[Option<Rc<Vec<String>
                 ty: f.ty().clone(),
                 missing: missing.get(i).copied().unwrap_or(false),
                 qualifier: qualifiers.get(i).cloned().flatten(),
+                hidden: false,
                 with_element: false,
             })
             .collect(),

@@ -8,7 +8,7 @@
 //! EXPERIMENTAL: the planner types a part of the language and may change until the
 //! typed-plan RFC settles. Handled: FROM over sources (a table, a variable or any expression) and
 //! their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
-//! `FROM ... AT`, `UNPIVOT` with `AT`, GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT,
+//! `FROM ... AT`, `UNPIVOT` with `AT` of a struct, `DYNAMIC` or `VARIANT` value, GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT,
 //! OFFSET, `SELECT DISTINCT`, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, EXCLUDE, `PIVOT`,
 //! `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists (`OUTER` too, except as below), `WITH` (by
 //! default each reference to an element inlined as its typed query; the plan's `RelWith` keeps the
@@ -20,15 +20,24 @@
 //! `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`,
 //! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
 //! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
-//! `CURRENT_DATE`. `WITH RECURSIVE` and a `WITH` column list are reported as
+//! `CURRENT_DATE`, and window function calls in a SELECT list or `SELECT VALUE` of a query block
+//! without GROUP BY, HAVING or aggregation calls (in-line windows; each call a `RelWindow`,
+//! reported as [`ProblemCode::Experimental`], as the reference typing results do).
+//! `WITH RECURSIVE` and a `WITH` column list are reported as
 //! [`ProblemCode::FeatureNotSupported`], an error, and the `WITH` is then planned as recorded for
 //! reference release 1.6.1, which the typing results come from: its elements do not see
 //! themselves, and the column list is ignored (so it is still an error node where a `WITH`
 //! without them is one). Everything else (an
 //! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
 //! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
-//! GROUP AS, window functions, typed literals, `MAP` constructors, ...) is reported as
+//! GROUP AS, other window function calls, interval literals, `MAP` constructors, `UNPIVOT` of a
+//! `MAP` or of another value that is not a struct, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
+//!
+//! A `TIME` or `TIMESTAMP` literal has the precision written, else 6, and its value keeps the
+//! fraction as written, whatever the precision: `TIME(0) '12:00:00.5'` is typed `TIME(0)` and
+//! holds half a second. A datetime literal whose text is not a value of its type is an error
+//! node, reported as [`ProblemCode::InternalError`].
 //!
 //! The types follow these rules: no unions and no nullability (several possible types are
 //! `DYNAMIC`); `NULL` and `MISSING` are absent values, typed as the bottom type `Undefined`;
@@ -75,6 +84,7 @@ pub use problems::{
 
 use partiql_ast::ast;
 use partiql_catalog::typed::Session;
+use partiql_common::syntax::metadata::LocationMap;
 use partiql_ir::Plan;
 use partiql_parser::Parsed;
 
@@ -190,6 +200,11 @@ impl Planner {
     /// A text without exactly one statement is planned as an error node, with a
     /// [`ProblemCode::NotImplemented`].
     ///
+    /// The parser's locations tell the default characters of `TRIM(<spec> FROM x)` (a `' '` of
+    /// no width) from written ones, so it is planned as `trim(x)`, `trim_leading(x)` or
+    /// `trim_trailing(x)`; [`Planner::plan_statement`], which has no locations, plans the
+    /// `_chars` routines instead.
+    ///
     /// Returns `Err` only when the listener aborts.
     pub fn plan(
         &self,
@@ -198,7 +213,7 @@ impl Planner {
         listener: &mut dyn ProblemListener,
     ) -> Result<PlanOutput, Aborted> {
         match parsed.statements.as_slice() {
-            [stmt] => self.plan_statement(session, &stmt.node, listener),
+            [stmt] => self.plan_located(session, &stmt.node, Some(&parsed.locations), listener),
             other => {
                 let message = match other.len() {
                     0 => "no statement to plan".to_string(),
@@ -215,7 +230,14 @@ impl Planner {
         }
     }
 
-    /// Plans one statement in `session`, reporting problems to `listener`.
+    /// Plans one statement in `session`, reporting problems to `listener`. Without the parser's
+    /// locations, no problem has a [`Problem::location`], and `TRIM(BOTH FROM x)` and its
+    /// `LEADING` and `TRAILING` forms cannot be told from `TRIM(BOTH ' ' FROM x)` and are planned
+    /// as it is (`trim_chars(x, ' ')`, which trims the same); [`Planner::plan`] gives the
+    /// locations, and plans them as the routines without characters.
+    ///
+    /// The statement's node ids must be unique, as the parser makes them: planning tells nodes
+    /// apart by their ids (each window function call is reported once per id, for instance).
     ///
     /// Returns `Err` only when the listener aborts.
     pub fn plan_statement(
@@ -224,8 +246,21 @@ impl Planner {
         statement: &ast::Statement,
         listener: &mut dyn ProblemListener,
     ) -> Result<PlanOutput, Aborted> {
+        self.plan_located(session, statement, None, listener)
+    }
+
+    /// [`Planner::plan_statement`], locating the problems the reference parser locates, and
+    /// telling the default TRIM characters from written ones, by the statement's `locations`,
+    /// when given.
+    fn plan_located(
+        &self,
+        session: &Session,
+        statement: &ast::Statement,
+        locations: Option<&LocationMap>,
+        listener: &mut dyn ProblemListener,
+    ) -> Result<PlanOutput, Aborted> {
         let mut problems = Vec::new();
-        let mut converter = convert::Converter::new(&mut problems);
+        let mut converter = convert::Converter::new(&mut problems).located(locations);
         let root = converter.statement(statement);
         let work = converter.work();
         // A nesting reported while converting already says the query is too deep; one the typer

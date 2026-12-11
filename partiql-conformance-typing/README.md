@@ -54,7 +54,9 @@ One JSON object per line: `id`, `suite` (`typer` or `fixtures`), `session` (curr
 `catalog` and namespace `path`), `sql`, `status` (`planned`, `plan_error`, `parse_error`,
 `exception`, `exporter_error`; the last two do not occur in this data),
 `problems` (`code`, `severity`, `kind`, `location` as `line`/`offset`/`length`,
-`properties`), `types` (an interned table: each entry a `code`, its parameters, the
+`properties`; the line and the offset in it count from 1, and the length counts the tokens of
+the located node, whitespace and comments between them included, as the reference parser does:
+`golden::Location::of_node`), `types` (an interned table: each entry a `code`, its parameters, the
 unspecified-parameter `metas`, and entries for element, field, key and value types that refer
 only to earlier entries), `rel_types` (relation field lists and `ordered`), and `plan`. A plan
 node is `{k: kind, t: type index, a: attributes, c: [[role, child], ..]}`; kinds and child

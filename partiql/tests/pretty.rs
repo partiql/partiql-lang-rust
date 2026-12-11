@@ -215,6 +215,61 @@ fn pretty_expr_in() {
     pretty_print_test("pretty_expr_in", "(a, b) IN ((1, 2), (3, 4))");
 }
 
+/// An operation on the right of `IN` prints without parentheses, which would make it a list of
+/// one value, and a graph match keeps the parentheses the grammar asks for there: the printed
+/// text parses back to the same kind of right side.
+#[test]
+fn pretty_expr_in_operation_roundtrip() {
+    use partiql_ast::ast::{Expr, Lit, QuerySet};
+    /// The kind of the right side of the `IN`: a list or a bag, whether a literal or built of
+    /// expressions, or else the variant.
+    fn rhs(statement: &AstNode<Statement>) -> String {
+        let Statement::Query(q) = &statement.node else {
+            panic!("not a query")
+        };
+        let QuerySet::Expr(e) = &q.query.node.set.node else {
+            panic!("not an expression")
+        };
+        let e = match &**e {
+            Expr::UniOp(u) => &*u.node.expr,
+            e => e,
+        };
+        let Expr::In(i) = e else {
+            panic!("not IN: {e:?}")
+        };
+        match &*i.node.rhs {
+            Expr::List(_) => "list".to_string(),
+            Expr::Bag(_) => "bag".to_string(),
+            Expr::Lit(l) if matches!(l.node, Lit::ListLit(_)) => "list".to_string(),
+            Expr::Lit(l) if matches!(l.node, Lit::BagLit(_)) => "bag".to_string(),
+            rhs => format!("{:?}", std::mem::discriminant(rhs)),
+        }
+    }
+    for q in [
+        "x IN a || b",
+        "x IN a & b",
+        "x IN a + b * c",
+        "x IN (a || b)",
+        "x IN (a || b) || c",
+        "x NOT IN a || b",
+        "x IN ((g MATCH (n)))",
+        "x NOT IN ((g MATCH (n)))",
+        "(a, b) IN ((1, 2))",
+        "x IN ([1, 2])",
+        "x IN (`[1, 2]`)",
+    ] {
+        let parsed = common::parse(q).unwrap();
+        pretty_print_roundtrip_test(&parsed.statements[0]);
+        let pretty = parsed.statements[0].to_pretty_string(40).unwrap();
+        let reparsed = common::parse(pretty.as_str()).unwrap();
+        assert_eq!(
+            rhs(&parsed.statements[0]),
+            rhs(&reparsed.statements[0]),
+            "{q} printed as {pretty}"
+        );
+    }
+}
+
 #[test]
 fn pretty_setop() {
     pretty_print_test(

@@ -49,6 +49,10 @@ pub(crate) enum Rex {
     },
     /// A resolved table and its schema.
     Table(QualifiedName, PartiqlShape),
+    /// The value of the `n`-th window function call of the query block whose projection holds
+    /// it (made by conversion, which resolves it to a [`Rex::Local`] once the block's windows are
+    /// known; the typer reports one left unresolved as an internal error).
+    WindowValue(u32),
     /// A resolved WITH element: the `n`-th element visible to the typer (made by the typer's
     /// name resolution only, never by conversion).
     With(u32),
@@ -130,6 +134,16 @@ pub(crate) enum LitType {
     NullInteger,
     /// A `NULL` typed `DYNAMIC`: the implicit `ELSE NULL` of a `CASE`.
     DynamicNull,
+    /// `DATE '..'`.
+    Date,
+    /// `TIME(p) '..'`.
+    Time(usize),
+    /// `TIME(p) WITH TIME ZONE '..'`.
+    TimeTz(usize),
+    /// `TIMESTAMP(p) '..'`.
+    Timestamp(usize),
+    /// `TIMESTAMP(p) WITH TIME ZONE '..'`.
+    TimestampTz(usize),
 }
 
 /// An untyped relational operator and the names of the bindings it produces.
@@ -158,6 +172,9 @@ pub(crate) enum RelOp {
     Aggregate(Box<Rel>, Vec<AggCall>, Vec<Rex>),
     /// `ORDER BY`.
     Sort(Box<Rel>, Vec<SortKey>),
+    /// A window function call over the input, in its window's partitions (column references)
+    /// and sort keys; it binds the input's bindings, then the call's value.
+    Window(Box<Rel>, WindowCall, Vec<Rex>, Vec<SortKey>),
     Limit(Box<Rel>, Rex),
     Offset(Box<Rel>, Rex),
     /// `SELECT DISTINCT`.
@@ -236,6 +253,17 @@ pub(crate) struct AggCall {
     pub name: IdentPart,
     pub distinct: bool,
     pub args: Vec<Rex>,
+}
+
+/// A window function call of [`RelOp::Window`]: its name (lowercase) and arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WindowCall {
+    pub name: &'static str,
+    /// The name as written, for messages.
+    pub written: String,
+    pub args: Vec<Rex>,
+    /// `IGNORE NULLS`.
+    pub ignore_nulls: bool,
 }
 
 /// A sort key of `ORDER BY`.
@@ -325,6 +353,7 @@ fn for_each_child<'a>(rex: &'a Rex, f: &mut dyn FnMut(Child<'a>)) {
         | Rex::Local { .. }
         | Rex::Table(..)
         | Rex::With(_)
+        | Rex::WindowValue(_)
         | Rex::Error => {}
         Rex::PathKey(a, b) | Rex::PathIndex(a, b) | Rex::NullIf(a, b) => {
             x(a);
@@ -382,6 +411,12 @@ fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
             f(Child::Rel(i));
             keys.iter().for_each(|k| f(Child::Rex(&k.rex)));
         }
+        RelOp::Window(i, call, partitions, keys) => {
+            f(Child::Rel(i));
+            call.args.iter().for_each(|r| f(Child::Rex(r)));
+            partitions.iter().for_each(|r| f(Child::Rex(r)));
+            keys.iter().for_each(|k| f(Child::Rex(&k.rex)));
+        }
         RelOp::Distinct(i) | RelOp::Exclude(i, _) => f(Child::Rel(i)),
         RelOp::SetOp { left, right, .. } => {
             f(Child::Rel(left));
@@ -421,6 +456,7 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn Rewrite) -> Rex {
         | Rex::Local { .. }
         | Rex::Table(..)
         | Rex::With(_)
+        | Rex::WindowValue(_)
         | Rex::Error) => leaf,
         Rex::PathKey(a, k) => Rex::PathKey(b(a, f), b(k, f)),
         Rex::PathIndex(a, i) => Rex::PathIndex(b(a, f), b(i, f)),
@@ -495,6 +531,20 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
                 })
                 .collect(),
         ),
+        RelOp::Window(i, call, partitions, keys) => RelOp::Window(
+            r(i, f),
+            WindowCall {
+                args: all(call.args, f),
+                ..call
+            },
+            all(partitions, f),
+            keys.into_iter()
+                .map(|k| SortKey {
+                    rex: rewrite_bottom_up(k.rex, f),
+                    ..k
+                })
+                .collect(),
+        ),
         RelOp::Distinct(i) => RelOp::Distinct(r(i, f)),
         RelOp::Exclude(i, paths) => RelOp::Exclude(r(i, f), paths),
         RelOp::SetOp {
@@ -535,6 +585,8 @@ pub(crate) fn block_names(rel: &Rel, f: &mut dyn FnMut(&str)) {
                 f(q);
             }
         }
+        // A window's binding is found by no name ([`crate::typer`] hides it), so it shadows
+        // none; its input's names are its own.
         _ => {}
     }
     for_each_rel_child(rel, &mut |c| {
