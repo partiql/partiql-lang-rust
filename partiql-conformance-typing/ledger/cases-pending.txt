@@ -1,2 +1,1 @@
 # Shared typing cases the typed planner does not pass yet, with the reason (see src/typing.rs).
-unionSchemaCases/UNION_TIMESTAMP_and_TIMESTAMPZ:_SELECT_a_FROM_<<{'a':_TIMESTAMP_'2024-01-01_00:00:00'}>>_UNION_SELECT_a_FROM_<<{'a':_TIMESTAMP_WITH_TIME_ZONE_'2024-01-01_00:00:00+00:00'}>>_is_bag<row(a_timestamp_tz(6))>: typed literals are not planned yet
