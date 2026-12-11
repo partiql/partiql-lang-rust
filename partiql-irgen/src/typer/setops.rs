@@ -398,7 +398,9 @@ impl Typer<'_> {
     /// [`Typer::coerce_value`] retypes it, into a struct of the target type. `None` when the
     /// value is no row of as many fields, or when a field's name is not the target's or is
     /// another field's too: a key reads the first field of its name (the reference reads the
-    /// target's name, which then reads another field or none).
+    /// target's name, which then reads another field or none). The value is not guarded: a row
+    /// value that is `NULL` or `MISSING` at run time is rebuilt as a struct of absent fields, as
+    /// in the reference typing results' plan.
     fn coerce_row_by_path(
         &mut self,
         rex: IrRex,
@@ -680,7 +682,7 @@ fn has_dynamic(shape: &PartiqlShape) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{outer_union_columns, schema_units, shapes, Typer};
+    use super::{outer_union_columns, same_names, schema_units, shapes, Typer};
     use crate::problems::{Problem, ProblemCode};
     use partiql_ir::{Rex as IrRex, RexOp, StructEntry};
     use partiql_types::{PartiqlShape, Static, StructField};
@@ -731,6 +733,52 @@ mod tests {
             crate::typer::tests::codes(&problems),
             [ProblemCode::LimitExceeded]
         );
+    }
+
+    /// A row variable rebuilt by path charges the names' checks, a copy of the value and a path
+    /// node per field, the keys, the new row and each field's cast, before building any of it.
+    #[test]
+    fn a_row_rebuilt_by_path_is_charged() {
+        let session = crate::typer::tests::session();
+        let bigint = PartiqlShape::of(Static::Int64);
+        let target = shapes::builder().new_row([StructField::new("x", bigint.clone())]);
+        let var = || IrRex::var(row("x"), 0, 0);
+        let mut problems: Vec<Problem> = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        let rex = typer.coerce_value(var(), &target, None).expect("rebuilt");
+        assert!(matches!(rex.op(), RexOp::Struct { .. }), "{rex:?}");
+        let int = PartiqlShape::of(Static::Int32);
+        let want = 2
+            + crate::typer::plan_size(&var())
+            + (shapes::text_units(1) + 1) * 2
+            + shapes::size(&int)
+            + 1
+            + shapes::size(&target)
+            + shapes::cast_units(shapes::size(&bigint));
+        assert_eq!(typer.size, want);
+        assert!(problems.is_empty());
+        // With room for the names' checks only, the copies' charge fails.
+        let mut problems: Vec<Problem> = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, crate::MAX_PLAN_SIZE - 2);
+        assert!(typer.coerce_value(var(), &target, None).is_none());
+        assert!(typer.exhausted());
+        assert_eq!(
+            crate::typer::tests::codes(&problems),
+            [ProblemCode::LimitExceeded]
+        );
+    }
+
+    /// Map values compare their rows' names, as fields and elements do.
+    #[test]
+    fn map_values_compare_their_rows_names() {
+        let string = PartiqlShape::of(Static::String);
+        let map = |name: &str| {
+            shapes::builder()
+                .new_map(string.clone(), row(name))
+                .unwrap()
+        };
+        assert!(same_names(&map("x"), &map("x")));
+        assert!(!same_names(&map("x"), &map("y")));
     }
 
     #[test]

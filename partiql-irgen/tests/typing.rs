@@ -2762,7 +2762,8 @@ fn struct_entries(rex: &Rex) -> Vec<(&str, &Rex)> {
 #[test]
 fn a_row_that_is_no_constructor_is_rebuilt_by_path() {
     // As the reference typer does: each field is read by key from the row and cast where its
-    // type differs; the struct has the column's type.
+    // type differs; the struct has the column's type. The row is not guarded: a NULL or MISSING
+    // row is rebuilt as a struct of absent fields, as in the reference typing results' plan.
     let bigint = PartiqlShape::of(Static::Int64);
     let column = row(&[("a", bigint.clone()), ("b", string())]);
     let p = planned(
@@ -2966,6 +2967,9 @@ fn a_renamed_row_in_a_collection_of_a_side_is_not_cast() {
     for sql in [
         "SELECT {'a': <<{'x': a}>>} AS s FROM t UNION SELECT {'a': <<{'y': a}>>} AS s FROM t",
         "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'y': CAST(a AS BIGINT)}] AS s FROM t",
+        // A rename in a row nested in a collection's row.
+        "SELECT <<{'x': a, 'y': [{'z': a}]}>> AS s FROM t \
+         UNION SELECT <<{'x': a, 'y': [{'w': CAST(a AS BIGINT)}]}>> AS s FROM t",
     ] {
         let (_, problems) = plan(sql);
         assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
