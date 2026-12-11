@@ -2523,8 +2523,87 @@ fn an_outer_side_over_a_failed_side_is_not_retyped() {
             ],
         );
         let why = message_of(&sql, ProblemCode::NotImplemented);
-        assert!(why.contains("a failed set operation"), "{sql}: {why}");
+        assert!(why.contains("over a failed side"), "{sql}: {why}");
     }
+}
+
+#[test]
+fn an_outer_side_is_retyped_through_its_parts() {
+    // A nested row of another number of fields is kept inside the rebuilt row.
+    let p = planned(
+        "(SELECT {'x': a} AS r FROM t OUTER INTERSECT SELECT {'x': a, 'y': a} AS r FROM t) \
+         UNION SELECT {'x': a} AS r FROM t",
+        &[],
+    );
+    let (rel, _, _) = set_op_of(&p);
+    let (_, r) = sides(sides(rel).0);
+    let two = row(&[("x", int()), ("y", int())]);
+    assert_eq!(
+        columns(r),
+        [("_1", row(&[("r", row(&[("x", int())]))]))],
+        "{}",
+        p.dump()
+    );
+    let RelOp::Project { projections, .. } = r.op() else {
+        panic!("{}", p.dump());
+    };
+    let RexOp::Struct { fields, .. } = projections[0].op() else {
+        panic!("{}", p.dump());
+    };
+    assert_eq!(fields[0].value().ty(), &two, "{}", p.dump());
+    // A DISTINCT side has its input's row.
+    let p = planned(
+        "(SELECT a FROM t OUTER EXCEPT SELECT DISTINCT a, b FROM t) UNION SELECT a FROM t",
+        &[],
+    );
+    let (rel, _, _) = set_op_of(&p);
+    let (_, r) = sides(sides(rel).0);
+    assert!(matches!(r.op(), RelOp::Distinct { .. }), "{}", p.dump());
+    assert_eq!(
+        columns(r),
+        [("_1", row(&[("a", int()), ("b", string())]))],
+        "{}",
+        p.dump()
+    );
+    // A set operation that is not OUTER, inside the OUTER side, is retyped with its sides.
+    let p = planned(
+        "((SELECT a FROM t UNION SELECT a FROM t) OUTER INTERSECT SELECT b FROM t) \
+         UNION SELECT CAST(a AS BIGINT) AS a FROM t",
+        &[],
+    );
+    let big = row(&[("a", PartiqlShape::of(Static::Int64))]);
+    let (rel, _, _) = set_op_of(&p);
+    let (inner, r) = sides(sides(rel).0);
+    assert_eq!(kind_of(inner), "Union");
+    assert_eq!(columns(inner), [("_1", big.clone())], "{}", p.dump());
+    let (l, rr) = sides(inner);
+    assert!(casts(l) && casts(rr) && casts(r), "{}", p.dump());
+}
+
+#[test]
+fn an_outer_side_casts_a_dynamic_row_whole() {
+    // As the reference typer does (a CAST from DYNAMIC to a row is allowed): the `SELECT *` of
+    // a DYNAMIC table is cast whole to the column's row. Its spread is typed DYNAMIC, the
+    // known exception to the plan's invariants (see the crate docs), so the plan is not
+    // validated here.
+    let sql = "(SELECT a FROM t OUTER INTERSECT SELECT * FROM anything) UNION SELECT a FROM t";
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    let out = Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    assert!(problems.problems.is_empty(), "{:?}", problems.problems);
+    assert_eq!(root(&out.plan).ty(), &bag(row(&[("a", int())])));
+    let (rel, _, _) = set_op_of(&out.plan);
+    let (_, r) = sides(sides(rel).0);
+    let RelOp::Project { projections, .. } = r.op() else {
+        panic!("{}", out.plan.dump());
+    };
+    assert!(
+        matches!(projections[0].op(), RexOp::Cast { .. }),
+        "{}",
+        out.plan.dump()
+    );
 }
 
 #[test]

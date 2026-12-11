@@ -31,8 +31,9 @@
 //! sides, also when they differ, as the reference typer retypes them: under an `OUTER`
 //! operation a value is cast only where a `CAST` from its type to the column's is allowed, and
 //! is kept as it is otherwise; a row is rebuilt with the column's names and fields, or kept as
-//! it is when it has another number of fields. One over a failed side reports
-//! [`ProblemCode::NotImplemented`], as the reference typer does.
+//! it is when it has another number of fields. One over a failed side (an error node) reports
+//! [`ProblemCode::NotImplemented`], as the reference typer does too, and is an error: the
+//! reference goes on typing past it.
 
 use partiql_ir::{
     Rel as IrRel, RelField, RelOp as IrRelOp, RelType, Rex as IrRex, RexOp, StructEntry,
@@ -98,12 +99,14 @@ impl Typer<'_> {
         };
         // The reference typer reports that it cannot retype a failed side, here one of an
         // `OUTER` side (a set operation over a failed side that is not `OUTER` fails itself).
+        // It then goes on typing, reporting that again for each such side it retypes; here the
+        // operation is an error instead.
         if over_failed_side(&lhs.rel) || over_failed_side(&rhs.rel) {
             self.report(
                 ProblemCode::NotImplemented,
                 format!(
                     "not implemented yet: retyping a side of {} that is an OUTER set operation \
-                     over a failed set operation",
+                     over a failed side",
                     kind.keyword()
                 ),
             );
@@ -430,10 +433,15 @@ impl Typer<'_> {
         {
             return Some((rex, target.clone()));
         }
-        let (from, to) = (rex.ty().kind()?, target.kind()?);
+        // A replaced WITH reference is an error node of the type its copy has (`seen`): it is
+        // kept or cast as its copy is.
+        let source = match seen {
+            Some(s) if self.is_replaced_reference(&rex, s) => s.clone(),
+            _ => rex.ty().clone(),
+        };
+        let (from, to) = (source.kind()?, target.kind()?);
         if !can_cast(from, to) {
-            let ty = rex.ty().clone();
-            return Some((rex, ty));
+            return Some((rex, source));
         }
         if from != ShapeKind::Row || to != ShapeKind::Row {
             // An absent value holds no row: cast to any target (see `coerce_value`).
@@ -449,13 +457,12 @@ impl Typer<'_> {
             ));
         }
         let (Some(sources), Some(targets)) =
-            (shapes::row_fields(rex.ty()), shapes::row_fields(target))
+            (shapes::row_fields(&source), shapes::row_fields(target))
         else {
             return None;
         };
         if sources.len() != targets.len() {
-            let ty = rex.ty().clone();
-            return Some((rex, ty));
+            return Some((rex, source));
         }
         let (ty, op) = rex.into_parts();
         let seen_fields = if self.bound_references {
@@ -527,7 +534,8 @@ fn outer_union_fields(left: &[RelField], right: &[RelField]) -> Vec<RelField> {
 }
 
 /// Whether an `OUTER` set operation in `rel` (through a `DISTINCT` and nested `OUTER` set
-/// operations) has a side that is an error node, as a failed side is. Any other set operation
+/// operations) has a side that is an error node: a failed set operation, or a side that
+/// reported its own problem. Any other set operation
 /// over a failed side failed itself, so the walk stops there.
 fn over_failed_side(rel: &IrRel) -> bool {
     match rel.op() {
@@ -822,6 +830,40 @@ mod tests {
                 assert!(problems.is_empty());
             }
         }
+    }
+
+    /// Under an `OUTER` operation a replaced WITH reference (an error node) is kept or cast as
+    /// its copy's type (`seen`) is, not as its own DYNAMIC.
+    #[test]
+    fn a_replaced_reference_is_retyped_as_its_copy() {
+        let session = crate::typer::tests::session();
+        let mut problems: Vec<Problem> = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0).bounding_references();
+        let array = shapes::builder().new_array_of(PartiqlShape::of(Static::Int32));
+        let int = PartiqlShape::of(Static::Int32);
+        // An ARRAY casts to no INT: kept, of the copy's type.
+        let (rex, ty) = typer
+            .coerce_outer_value(IrRex::error(), &int, Some(&array))
+            .expect("kept");
+        assert!(matches!(rex.op(), RexOp::Error { .. }), "{rex:?}");
+        assert_eq!(ty, array);
+        // A row of another number of fields: kept too.
+        let two = shapes::builder().new_row([
+            StructField::new("x", int.clone()),
+            StructField::new("y", int.clone()),
+        ]);
+        let (rex, ty) = typer
+            .coerce_outer_value(IrRex::error(), &row("x"), Some(&two))
+            .expect("kept");
+        assert!(matches!(rex.op(), RexOp::Error { .. }), "{rex:?}");
+        assert_eq!(ty, two);
+        // A BIGINT casts to an INT.
+        let (rex, ty) = typer
+            .coerce_outer_value(IrRex::error(), &int, Some(&PartiqlShape::of(Static::Int64)))
+            .expect("cast");
+        assert!(matches!(rex.op(), RexOp::Cast { .. }), "{rex:?}");
+        assert_eq!(ty, int);
+        assert!(problems.is_empty());
     }
 
     #[test]
