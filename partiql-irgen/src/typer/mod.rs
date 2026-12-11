@@ -664,6 +664,7 @@ impl<'s> Typer<'s> {
         let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
         let string = || PartiqlShape::of(Static::String);
         let types = match t.ty.kind() {
+            _ if shapes::is_dynamic(&t.ty) => Some((PartiqlShape::Dynamic, PartiqlShape::Dynamic)),
             Some(ShapeKind::Row) => match shapes::row_fields(&t.ty) {
                 Some(fields) if !fields.is_empty() => {
                     Some((string(), shapes::any_of(fields.iter().map(|(_, ty)| *ty))))
@@ -672,13 +673,10 @@ impl<'s> Typer<'s> {
                 None => None,
             },
             Some(ShapeKind::Struct) => Some((string(), PartiqlShape::Dynamic)),
-            Some(ShapeKind::Dynamic | ShapeKind::Variant) => {
-                Some((PartiqlShape::Dynamic, PartiqlShape::Dynamic))
-            }
             _ => None,
         };
         let Some((key, value)) = types else {
-            let kind = t.ty.kind().map_or("DYNAMIC", |k| k.name());
+            let kind = t.ty.kind().map_or("a value of unknown type", |k| k.name());
             self.report(
                 ProblemCode::NotImplemented,
                 format!("not implemented yet: UNPIVOT of a value that is not a struct ({kind})"),
