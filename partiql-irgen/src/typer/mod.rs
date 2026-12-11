@@ -673,11 +673,16 @@ impl<'s> Typer<'s> {
     /// `UNPIVOT x AS v AT k`, as in the reference typing results: over a `ROW` the key is a
     /// `STRING` and the value the type of its fields when they all have one, else `DYNAMIC` (an
     /// empty row too); over an open `STRUCT` the key is a `STRING` and the value `DYNAMIC`; over
-    /// a `DYNAMIC` value both are `DYNAMIC` (it may be a map, whose keys need not be strings).
+    /// a `DYNAMIC` value both are `DYNAMIC` (it may be a map, whose keys need not be strings),
+    /// and over a `VARIANT` value too, following the reference typer's rule (no reference
+    /// typing result covers `VARIANT`). Over another value (a `MAP` included) it reports
+    /// [`ProblemCode::NotImplemented`], naming the value's type (by its kind name, as the
+    /// typer's other messages do).
     fn unpivot(&mut self, rel: &Rel, rex: &Rex, outer: &Scopes) -> TypedRel {
         let t = self.rex(rex, &outer.push(Rc::new(vec![])), Strategy::Global);
         let string = || PartiqlShape::of(Static::String);
         let types = match t.ty.kind() {
+            _ if shapes::is_dynamic(&t.ty) => Some((PartiqlShape::Dynamic, PartiqlShape::Dynamic)),
             Some(ShapeKind::Row) => match shapes::row_fields(&t.ty) {
                 Some(fields) if !fields.is_empty() => {
                     Some((string(), shapes::any_of(fields.iter().map(|(_, ty)| *ty))))
@@ -686,13 +691,19 @@ impl<'s> Typer<'s> {
                 None => None,
             },
             Some(ShapeKind::Struct) => Some((string(), PartiqlShape::Dynamic)),
-            Some(ShapeKind::Dynamic) => Some((PartiqlShape::Dynamic, PartiqlShape::Dynamic)),
+            // TODO: the reference typer binds a `MAP`'s key and value types, and a `STRING` key
+            // and the value's own type for any other value.
             _ => None,
         };
         let Some((key, value)) = types else {
+            // A shape without a kind is normalized to `DYNAMIC` before it gets here; the
+            // parenthetical is left out rather than naming a type.
+            let kind =
+                t.ty.kind()
+                    .map_or(String::new(), |k| format!(" ({})", k.name()));
             self.report(
                 ProblemCode::NotImplemented,
-                "not implemented yet: UNPIVOT of a value that is not a struct",
+                format!("not implemented yet: UNPIVOT of a value that is not a struct{kind}"),
             );
             return self.error_rel(rel);
         };

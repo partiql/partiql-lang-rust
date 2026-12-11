@@ -8,7 +8,7 @@
 //! EXPERIMENTAL: the planner types a part of the language and may change until the
 //! typed-plan RFC settles. Handled: FROM over sources (a table, a variable or any expression) and
 //! their joins (comma, `CROSS`, `INNER`, `LEFT`, `RIGHT` and `FULL` with `ON`), WHERE,
-//! `FROM ... AT`, `UNPIVOT` with `AT`, GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT,
+//! `FROM ... AT`, `UNPIVOT` with `AT` of a struct, `DYNAMIC` or `VARIANT` value, GROUP BY and the aggregation calls, HAVING, ORDER BY, LIMIT,
 //! OFFSET, `SELECT DISTINCT`, `SELECT VALUE`, SELECT lists, `SELECT *` and `x.*`, EXCLUDE, `PIVOT`,
 //! `UNION`, `INTERSECT` and `EXCEPT` of SELECT lists (`OUTER` too, except as below), `WITH` (by
 //! default each reference to an element inlined as its typed query; the plan's `RelWith` keeps the
@@ -30,7 +30,8 @@
 //! without them is one). Everything else (an
 //! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
 //! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
-//! GROUP AS, other window function calls, interval literals, `MAP` constructors, ...) is reported as
+//! GROUP AS, other window function calls, interval literals, `MAP` constructors, `UNPIVOT` of a
+//! `MAP` or of another value that is not a struct, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! A `TIME` or `TIMESTAMP` literal has the precision written, else 6, and its value keeps the

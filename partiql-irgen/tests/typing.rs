@@ -95,6 +95,16 @@ fn session() -> Session {
             PartiqlShape::of(Static::Variant(partiql_types::VariantType::new("ion"))),
         )])),
     );
+    // A MAP column.
+    let maps = Table::new(
+        Name::of(["maps"]).unwrap(),
+        bag(row(&[(
+            "m",
+            PartiqlShape::of(Static::Map(
+                partiql_types::MapType::new(string(), int()).unwrap(),
+            )),
+        )])),
+    );
     // A schema as a logical-planner catalog builds it: node ids, an unbounded INT, a union.
     let mut ids = partiql_types::PartiqlShapeBuilder::default();
     let (i1, i2, s1) = (
@@ -131,6 +141,7 @@ fn session() -> Session {
             legacy,
             nums,
             variants,
+            maps,
             wide("w500", 500),
             wide("w1000", 1000),
             wide("w1500", 1500),
@@ -2795,6 +2806,47 @@ fn unpivot_of_a_dynamic_value_binds_dynamic_keys() {
         ty("SELECT VALUE k FROM opens AS o, UNPIVOT o AS v AT k"),
         bag(string())
     );
+    // A VARIANT value is typed as a DYNAMIC one, and so is a catalog type the typer reads as
+    // DYNAMIC (an unbounded INT): no value reaches the message without a kind.
+    for sql in [
+        "SELECT k, v FROM variants AS x, UNPIVOT x.v AS v AT k",
+        "SELECT k, v FROM legacy AS x, UNPIVOT x.n AS v AT k",
+    ] {
+        assert_eq!(
+            ty(sql),
+            bag(row(&[
+                ("k", PartiqlShape::Dynamic),
+                ("v", PartiqlShape::Dynamic)
+            ])),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn unpivot_of_a_value_that_is_not_a_struct_names_its_type() {
+    for (sql, kind) in [
+        ("SELECT VALUE v FROM UNPIVOT 1 AS v AT k", "INTEGER"),
+        ("SELECT VALUE v FROM UNPIVOT [1] AS v AT k", "ARRAY"),
+        (
+            "SELECT VALUE v FROM t AS x, UNPIVOT x.b AS v AT k",
+            "STRING",
+        ),
+        // Not implemented yet for a map either.
+        (
+            "SELECT VALUE v FROM maps AS x, UNPIVOT x.m AS v AT k",
+            "MAP",
+        ),
+    ] {
+        let m = messages(sql);
+        assert_eq!(
+            m,
+            [format!(
+                "not implemented yet: UNPIVOT of a value that is not a struct ({kind})"
+            )],
+            "{sql}"
+        );
+    }
 }
 
 /// The value of the first field of the left side's projection of a set operation.
