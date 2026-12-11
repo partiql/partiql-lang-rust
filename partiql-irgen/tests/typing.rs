@@ -2760,6 +2760,12 @@ fn exclude_paths_into_a_dynamic_or_variant_value_match() {
             "SELECT * EXCLUDE l.v.e[*].f FROM legacy AS l",
             "SELECT * FROM legacy AS l",
         ),
+        // A catalog type with no typed counterpart (`n` of `legacy` is an unbounded INT) is
+        // DYNAMIC to the typer, here too.
+        (
+            "SELECT * EXCLUDE l.n.x FROM legacy AS l",
+            "SELECT * FROM legacy AS l",
+        ),
     ] {
         let p = planned(sql, &[]);
         let (ex, _) = exclusions(&p);
