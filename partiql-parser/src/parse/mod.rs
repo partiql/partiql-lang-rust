@@ -2488,7 +2488,8 @@ mod tests {
                 let ast::Expr::List(l) = &*i.node.rhs else {
                     return false;
                 };
-                let paren = q.find("IN").unwrap() + q[q.find("IN").unwrap()..].find('(').unwrap();
+                let at = q.find("IN").unwrap();
+                let paren = at + q[at..].find('(').unwrap();
                 let loc = parsed.locations.get(&l.id).expect("located");
                 l.node.values.len() == 1
                     && loc.start.0.to_usize() == paren
@@ -2517,6 +2518,9 @@ mod tests {
                 "t1 IN ([t2])",
                 "t1 IN (<<1>>)",
                 "t1 IN (<<t2>>)",
+                // Inner parentheses only group: the value is still an array or a bag.
+                "t1 IN (([1, 2]))",
+                "t1 IN ((<<1>>))",
                 "t1 IN (1, 2)",
                 "t1 IN ((1, 2), (3, 4))",
                 "t1 IN (t2) || ')'",
