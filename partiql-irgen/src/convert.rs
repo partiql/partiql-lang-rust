@@ -15,23 +15,30 @@ mod datetime;
 mod types;
 
 use partiql_ast::ast;
+use std::collections::HashSet;
+
 use partiql_catalog::typed::{IdentPart, Identifier};
+use partiql_common::node::NodeId;
 use partiql_common::syntax::metadata::LocationMap;
 use partiql_value::Value;
 use rust_decimal::Decimal;
 
 use crate::internal::{
     self, AggCall, CollKind, ExcludePath, ExcludeStep, JoinKind, LitType, Rel, RelOp, Rex, SetKind,
-    SortKey, TupleUnionArg, VarScope,
+    SortKey, TupleUnionArg, VarScope, WindowCall,
 };
 use crate::normalize::{
     binder, is_session_attribute, select_item_counter, star_operand, StarOperand,
 };
 use crate::problems::{Problem, ProblemCode};
 
+/// A window function call of a query block, with its window's partitions and sort keys.
+type Window = (WindowCall, Vec<Rex>, Vec<SortKey>);
+
 pub(crate) struct Converter<'p> {
     problems: &'p mut Vec<Problem>,
-    /// The parser's locations of the statement's nodes, when planned with them.
+    /// The parser's locations of the statement's nodes, when planned with them: the location of
+    /// a problem the reference parser locates.
     locations: Option<&'p LocationMap>,
     /// The nesting of the node being converted, in levels of the plan it becomes.
     depth: usize,
@@ -42,6 +49,16 @@ pub(crate) struct Converter<'p> {
     /// The aggregation calls of the query block being converted, while converting the clauses
     /// whose aggregation calls the block computes (its projection, `HAVING` and `ORDER BY`).
     aggs: Option<Vec<AggCall>>,
+    /// The window function calls of the query block being converted, with their windows'
+    /// partitions and sort keys, while converting its projection (the only clause whose window
+    /// function calls it computes).
+    windows: Option<Vec<Window>>,
+    /// The window function calls reported as [`ProblemCode::Experimental`] so far: each call in
+    /// the text is reported once, also when a copy of a select item converts it again.
+    windows_reported: HashSet<NodeId>,
+    /// What a window function call is, where [`Converter::windows`] is `None`: the problem it
+    /// reports.
+    no_windows: &'static str,
     /// The names bound to positions (`AT`) and to unpivoted keys and values by the FROM
     /// sources converted so far in the enclosing query blocks: values that need not be rows.
     non_rows: Vec<String>,
@@ -59,19 +76,27 @@ pub(crate) struct Converter<'p> {
 }
 
 impl<'p> Converter<'p> {
-    pub(crate) fn new(problems: &'p mut Vec<Problem>, locations: Option<&'p LocationMap>) -> Self {
+    pub(crate) fn new(problems: &'p mut Vec<Problem>) -> Self {
         Converter {
             problems,
-            locations,
+            locations: None,
             depth: 0,
             too_deep: false,
             limited: false,
             aggs: None,
+            windows: None,
+            windows_reported: HashSet::new(),
+            no_windows: OUTSIDE_THE_PROJECTION,
             non_rows: Vec::new(),
             work: 0,
             copied: 0,
             overworked: false,
         }
+    }
+
+    /// The converter, locating problems by the parser's `locations` when given.
+    pub(crate) fn located(self, locations: Option<&'p LocationMap>) -> Self {
+        Converter { locations, ..self }
     }
 
     /// The work done so far and the nodes copied, in units of [`crate::MAX_PLAN_SIZE`]: where
@@ -164,6 +189,15 @@ impl<'p> Converter<'p> {
             return;
         }
         self.problems.push(problem);
+    }
+
+    /// Reports `problem` at the parser's location of the node `id`, when known.
+    fn report_at(&mut self, problem: Problem, id: NodeId) {
+        let location = self.locations.and_then(|l| l.get(&id)).cloned();
+        self.report(match location {
+            Some(location) => problem.with_location(location),
+            None => problem,
+        });
     }
 
     fn not_implemented(&mut self, what: &str) -> Rex {
@@ -356,11 +390,16 @@ impl<'p> Converter<'p> {
     fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
         // A nested block's aggregations are its own.
         let outer_aggs = self.aggs.take();
+        // So are its window function calls, and the reason one is not planned where it is.
+        let outer_windows = self.windows.take();
+        let outer_reason = std::mem::replace(&mut self.no_windows, OUTSIDE_THE_PROJECTION);
         // The names a block's FROM binds are visible in it and its nested blocks only.
         let outer_names = self.non_rows.len();
         let out = self.select_at(sel, block);
         self.non_rows.truncate(outer_names);
         self.aggs = outer_aggs;
+        self.windows = outer_windows;
+        self.no_windows = outer_reason;
         out
     }
 
@@ -538,16 +577,29 @@ impl<'p> Converter<'p> {
         // The clauses whose aggregation calls the block computes, in this order.
         self.aggs = Some(Vec::new());
         let grouped = sel.group_by.is_some().then_some(aliases.as_slice());
+        self.windows = Some(Vec::new());
         let projection = self.projection(sel, &rel, grouped);
+        let windows = self.windows.take().unwrap_or_default();
         let having = sel.having.as_ref().map(|h| self.expr(&h.node.expr));
+        // ORDER BY sees no window function call (the reference does not plan one there, nor one
+        // ORDER BY copies by its select item's alias).
+        let outer = std::mem::replace(&mut self.no_windows, IN_ORDER_BY);
         let sort_keys = block
             .order_by
             .map(|o| self.sort_keys(o, &sel.project.node.kind));
+        self.no_windows = outer;
         let aggs = self.aggs.take().unwrap_or_default();
 
         let Some((mut constructor, name)) = projection else {
             return Rex::Error;
         };
+        if !windows.is_empty()
+            && (sel.group_by.is_some() || sel.having.is_some() || !aggs.is_empty())
+        {
+            return self.not_implemented(
+                "window functions in a query block with GROUP BY, HAVING or aggregation calls",
+            );
+        }
         if sel.group_by.is_some() || !aggs.is_empty() {
             let mut bindings: Vec<String> = (0..aggs.len()).map(|i| format!("$agg_{i}")).collect();
             let mut groups = Vec::with_capacity(keys.len());
@@ -605,6 +657,32 @@ impl<'p> Converter<'p> {
         }
         if let Some(predicate) = having {
             rel = over(rel, |r| RelOp::Filter(r, predicate));
+        }
+        // Each call is a window over the next one's, the last call's over the block's rows; each
+        // binds its value as `$window_func_<n>`, after its input's bindings. The projection
+        // references the values by position: the n-th call's is the (calls - 1 - n)-th after the
+        // block's bindings.
+        if !windows.is_empty() {
+            constructor = if self.charge(internal::node_count(&constructor)) {
+                let mut values = WindowValues {
+                    base: rel.bindings.len(),
+                    calls: windows.len(),
+                    nested: 0,
+                };
+                internal::rewrite_bottom_up(constructor, &mut values)
+            } else {
+                Rex::Error
+            };
+        }
+        for (i, (call, partitions, keys)) in windows.into_iter().enumerate().rev() {
+            let mut bindings = rel.bindings.clone();
+            bindings.push(format!("$window_func_{i}"));
+            let qualifier = rel.qualifier.clone();
+            rel = Rel {
+                op: RelOp::Window(Box::new(rel), call, partitions, keys),
+                bindings,
+                qualifier,
+            };
         }
         if let Some(keys) = sort_keys {
             rel = over(rel, |r| RelOp::Sort(r, keys));
@@ -793,18 +871,7 @@ impl<'p> Converter<'p> {
                     }
                 }
             }
-            let (order, nulls) = match (&spec.ordering_spec, &spec.null_ordering_spec) {
-                (Some(ast::OrderingSpec::Desc), Some(ast::NullOrderingSpec::Last)) => {
-                    (partiql_ir::Order::Desc, partiql_ir::Nulls::Last)
-                }
-                (Some(ast::OrderingSpec::Desc), _) => {
-                    (partiql_ir::Order::Desc, partiql_ir::Nulls::First)
-                }
-                (_, Some(ast::NullOrderingSpec::First)) => {
-                    (partiql_ir::Order::Asc, partiql_ir::Nulls::First)
-                }
-                _ => (partiql_ir::Order::Asc, partiql_ir::Nulls::Last),
-            };
+            let (order, nulls) = ordering(spec);
             // An alias's item is converted again for each key that names it: each copy counts
             // toward the limit, with the aggregation calls it adds, and none is made past it.
             let rex = if !aliased {
@@ -844,6 +911,134 @@ impl<'p> Converter<'p> {
             keys.push(SortKey { rex, order, nulls });
         }
         keys
+    }
+
+    /// A window function call: in the projection of a query block, the variable its window
+    /// binds (`$window_func_<n>` for the block's n-th call, from 0); elsewhere not converted yet.
+    /// Each call converted reports [`ProblemCode::Experimental`] at its location (once, however
+    /// often it is converted), as the reference parser does for every window function call. A
+    /// call in a part of the statement that is not converted (one that reports
+    /// [`ProblemCode::NotImplemented`] before reaching it) is not reported.
+    fn window_call(&mut self, w: &ast::AstNode<ast::WindowCall>) -> Rex {
+        if self.windows_reported.insert(w.id) {
+            self.report_at(
+                Problem::new(
+                    ProblemCode::Experimental,
+                    "experimental: window function call",
+                ),
+                w.id,
+            );
+        }
+        // A window function call's own parts are not the projection.
+        let Some(mut windows) = self.windows.take() else {
+            return self.not_implemented(self.no_windows);
+        };
+        // Each call is a level of the plan: past the nesting limit, counted from where the call
+        // is written, it is not planned, so the chain of windows is bounded (operators above it
+        // are counted when planning ends, which then replaces a plan still too deep).
+        let outer = std::mem::replace(&mut self.no_windows, NESTED_IN_A_WINDOW);
+        let window = self.nested_or(1 + windows.len(), |c| c.window(&w.node), || None);
+        self.no_windows = outer;
+        let rex = match window {
+            Some(window) => {
+                // The n-th call's value, by its position among the window bindings
+                // ([`window_values`] resolves it).
+                let n = u32::try_from(windows.len()).unwrap_or(u32::MAX);
+                windows.push(window);
+                Rex::WindowValue(n)
+            }
+            None => Rex::Error,
+        };
+        self.windows = Some(windows);
+        rex
+    }
+
+    /// A window function call with its window's partitions and sort keys, as the reference
+    /// typing results (release 1.6.1) plan it: `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`
+    /// and `ROW_NUMBER` without arguments; `LEAD` and `LAG` with three, the offset a `BIGINT`
+    /// (1 when not written) and the default a `NULL` typed `DYNAMIC` when not written. A
+    /// partition is a column reference, resolved as a local variable. `None` when it is not
+    /// converted (its problem is reported): a named window, or a partition that is no column
+    /// reference.
+    fn window(&mut self, w: &ast::WindowCall) -> Option<Window> {
+        let spec = match &w.window {
+            ast::WindowNameOrSpec::Spec(s) if s.node.existing_name.is_none() => &s.node,
+            _ => {
+                self.not_implemented("named windows");
+                return None;
+            }
+        };
+        let mut args = Vec::with_capacity(w.call.node.args.len());
+        for a in &w.call.node.args {
+            match &a.node {
+                ast::CallArg::Positional(e) => args.push(&**e),
+                _ => {
+                    self.not_implemented("these arguments of a window function call");
+                    return None;
+                }
+            }
+        }
+        let name = w.call.node.func_name.value.to_ascii_lowercase();
+        let (name, args): (&'static str, Vec<Rex>) = match (name.as_str(), args.as_slice()) {
+            ("rank", []) => ("rank", vec![]),
+            ("dense_rank", []) => ("dense_rank", vec![]),
+            ("percent_rank", []) => ("percent_rank", vec![]),
+            ("cume_dist", []) => ("cume_dist", vec![]),
+            ("row_number", []) => ("row_number", vec![]),
+            (n @ ("lead" | "lag"), [extent, rest @ ..]) if rest.len() <= 2 => {
+                let offset = match rest.first() {
+                    None => Some(1),
+                    Some(ast::Expr::Lit(l)) => int_lit(&l.node),
+                    Some(_) => None,
+                };
+                let Some(offset) = offset else {
+                    self.not_implemented("this offset of a window function call");
+                    return None;
+                };
+                let extent = self.expr(extent);
+                let offset = Rex::Lit(Value::from(offset), LitType::BigInt);
+                let default = match rest.get(1) {
+                    Some(d) => self.expr(d),
+                    None => Rex::Lit(Value::Null, LitType::DynamicNull),
+                };
+                let n = if n == "lead" { "lead" } else { "lag" };
+                (n, vec![extent, offset, default])
+            }
+            _ => {
+                self.not_implemented("this window function");
+                return None;
+            }
+        };
+        let mut partitions = Vec::with_capacity(spec.partition_by.len());
+        for p in &spec.partition_by {
+            match column_reference(p) {
+                Some(id) => partitions.push(Rex::Var(id, VarScope::Local)),
+                None => {
+                    self.not_implemented("a window partition that is not a column reference");
+                    return None;
+                }
+            }
+        }
+        let keys = spec
+            .order_by
+            .iter()
+            .flat_map(|o| &o.node.sort_specs)
+            .map(|spec| {
+                let (order, nulls) = ordering(&spec.node);
+                SortKey {
+                    rex: self.expr(&spec.node.expr),
+                    order,
+                    nulls,
+                }
+            })
+            .collect();
+        let call = WindowCall {
+            name,
+            written: w.call.node.func_name.value.clone(),
+            args,
+            ignore_nulls: w.null_treatment == Some(ast::NullTreatment::IgnoreNulls),
+        };
+        Some((call, partitions, keys))
     }
 
     /// An aggregation call: in a clause whose aggregations the query block computes, the
@@ -1119,7 +1314,7 @@ impl<'p> Converter<'p> {
             ast::Expr::Overlaps(o) => self.overlaps(&o.node),
             ast::Expr::Case(c) => self.case(&c.node),
             ast::Expr::GraphMatch(_) => self.not_implemented("graph matching"),
-            ast::Expr::WindowCall(_) => self.not_implemented("window functions"),
+            ast::Expr::WindowCall(w) => self.window_call(w),
             ast::Expr::Map(_) => self.not_implemented("MAP constructors"),
             #[allow(unreachable_patterns)]
             _ => self.not_implemented("this expression"),
@@ -1503,6 +1698,95 @@ fn is_regular(s: &ast::SymbolPrimitive) -> bool {
     matches!(s.case, ast::CaseSensitivity::CaseInsensitive)
 }
 
+/// The problem of a window function call outside a SELECT list or `SELECT VALUE`.
+const OUTSIDE_THE_PROJECTION: &str = "window function calls outside a SELECT list or SELECT VALUE";
+/// The problem of a window function call in a part of another.
+const NESTED_IN_A_WINDOW: &str =
+    "a window function call in the arguments, partitions or ordering of another";
+/// The problem of a window function call in ORDER BY, written or copied by an alias.
+const IN_ORDER_BY: &str = "window function calls in ORDER BY";
+
+/// The rewrite of a projection's window function call values ([`Rex::WindowValue`]) to the
+/// bindings of its block's windows: `base` bindings of the block's rows, then one per call, the
+/// last call's first. Only the block's own values are rewritten, not those in nested blocks
+/// (each resolves its own first), and a value of no call of the block is an error node.
+struct WindowValues {
+    base: usize,
+    calls: usize,
+    nested: usize,
+}
+
+impl internal::Rewrite for WindowValues {
+    fn node(&mut self, r: Rex) -> Rex {
+        match r {
+            Rex::WindowValue(n) if self.nested == 0 => {
+                let at = self
+                    .calls
+                    .checked_sub(1)
+                    .and_then(|last| last.checked_sub(n as usize))
+                    .and_then(|k| self.base.checked_add(k))
+                    .and_then(|at| u32::try_from(at).ok());
+                match at {
+                    Some(offset) => Rex::Local { depth: 0, offset },
+                    None => Rex::Error,
+                }
+            }
+            r => r,
+        }
+    }
+    fn enter(&mut self, _: &Rel) {
+        self.nested += 1;
+    }
+    fn leave(&mut self) {
+        self.nested -= 1;
+    }
+}
+
+/// The order and null order of a sort key: `ASC NULLS LAST` unless written, `DESC` with
+/// `NULLS FIRST` unless written.
+fn ordering(spec: &ast::SortSpec) -> (partiql_ir::Order, partiql_ir::Nulls) {
+    match (&spec.ordering_spec, &spec.null_ordering_spec) {
+        (Some(ast::OrderingSpec::Desc), Some(ast::NullOrderingSpec::Last)) => {
+            (partiql_ir::Order::Desc, partiql_ir::Nulls::Last)
+        }
+        (Some(ast::OrderingSpec::Desc), _) => (partiql_ir::Order::Desc, partiql_ir::Nulls::First),
+        (_, Some(ast::NullOrderingSpec::First)) => {
+            (partiql_ir::Order::Asc, partiql_ir::Nulls::First)
+        }
+        _ => (partiql_ir::Order::Asc, partiql_ir::Nulls::Last),
+    }
+}
+
+/// The name a window partition references: a variable, or a variable with symbol steps
+/// (`t.b`), not `@`-qualified; `None` for any other expression.
+fn column_reference(e: &ast::Expr) -> Option<Identifier> {
+    let unqualified = |v: &ast::VarRef| {
+        (v.qualifier != ast::ScopeQualifier::Qualified && !is_session_attribute(v))
+            .then(|| part(&v.name))
+    };
+    let parts = match e {
+        ast::Expr::VarRef(v) => vec![unqualified(&v.node)?],
+        ast::Expr::Path(p) => {
+            let ast::Expr::VarRef(root) = &*p.node.root else {
+                return None;
+            };
+            let mut parts = vec![unqualified(&root.node)?];
+            for step in &p.node.steps {
+                let ast::PathStep::PathProject(s) = step else {
+                    return None;
+                };
+                let ast::Expr::VarRef(v) = &*s.index else {
+                    return None;
+                };
+                parts.push(unqualified(&v.node)?);
+            }
+            parts
+        }
+        _ => return None,
+    };
+    Identifier::of(parts)
+}
+
 /// The value of an integer literal, or `None` for any other literal.
 fn int_lit(l: &ast::Lit) -> Option<i64> {
     match l {
@@ -1539,8 +1823,60 @@ fn decimal(d: Decimal) -> Rex {
 
 #[cfg(test)]
 mod tests {
-    use super::ignore_case_key;
+    use super::{ignore_case_key, WindowValues};
+    use crate::internal::{self, Rel, RelOp, Rex};
     use partiql_catalog::typed::equals_ignore_case;
+
+    #[test]
+    fn window_values_resolve_only_the_blocks_own_calls() {
+        let mut values = WindowValues {
+            base: 1,
+            calls: 2,
+            nested: 0,
+        };
+        // The n-th call's value is the (calls - 1 - n)-th binding after the block's.
+        let own = Rex::Collection(
+            internal::CollKind::Array,
+            vec![
+                Rex::WindowValue(0),
+                Rex::WindowValue(1),
+                Rex::WindowValue(2),
+            ],
+        );
+        let Rex::Collection(_, out) = internal::rewrite_bottom_up(own, &mut values) else {
+            unreachable!()
+        };
+        assert_eq!(
+            out,
+            [
+                Rex::Local {
+                    depth: 0,
+                    offset: 2
+                },
+                Rex::Local {
+                    depth: 0,
+                    offset: 1
+                },
+                // A value of no call of the block.
+                Rex::Error,
+            ]
+        );
+        // A value in a nested block is not the block's: it is left for the typer to report.
+        let nested = Rex::Select(Box::new(Rel {
+            op: RelOp::Project(
+                Box::new(Rel {
+                    op: RelOp::Error,
+                    bindings: vec![],
+                    qualifier: None,
+                }),
+                vec![Rex::WindowValue(0)],
+            ),
+            bindings: vec!["v".to_string()],
+            qualifier: None,
+        }));
+        let out = internal::rewrite_bottom_up(nested.clone(), &mut values);
+        assert_eq!(out, nested);
+    }
 
     #[test]
     fn the_ignore_case_key_agrees_with_equals_ignore_case() {

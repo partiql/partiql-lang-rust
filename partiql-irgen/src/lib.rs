@@ -20,14 +20,17 @@
 //! `TUPLEUNION`, nested `SELECT VALUE` queries, function calls, operators and predicates (`IS`,
 //! `LIKE`, `BETWEEN`, `IN`, `OVERLAPS`) as calls of routines resolved along the session's routine
 //! path, `CAST`, `CASE`, `COALESCE`, `NULLIF` and the session attributes `CURRENT_USER` and
-//! `CURRENT_DATE`. `WITH RECURSIVE` and a `WITH` column list are reported as
+//! `CURRENT_DATE`, and window function calls in a SELECT list or `SELECT VALUE` of a query block
+//! without GROUP BY, HAVING or aggregation calls (in-line windows; each call a `RelWindow`,
+//! reported as [`ProblemCode::Experimental`], as the reference typing results do).
+//! `WITH RECURSIVE` and a `WITH` column list are reported as
 //! [`ProblemCode::FeatureNotSupported`], an error, and the `WITH` is then planned as recorded for
 //! reference release 1.6.1, which the typing results come from: its elements do not see
 //! themselves, and the column list is ignored (so it is still an error node where a `WITH`
 //! without them is one). Everything else (an
 //! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
 //! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
-//! GROUP AS, window functions, interval literals, `MAP` constructors, ...) is reported as
+//! GROUP AS, other window function calls, interval literals, `MAP` constructors, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
 //!
 //! A `TIME` or `TIMESTAMP` literal has the precision written, else 6, and its value keeps the
@@ -227,9 +230,13 @@ impl Planner {
     }
 
     /// Plans one statement in `session`, reporting problems to `listener`. Without the parser's
-    /// locations, `TRIM(BOTH FROM x)` and its `LEADING` and `TRAILING` forms cannot be told from
-    /// `TRIM(BOTH ' ' FROM x)` and are planned as it is (`trim_chars(x, ' ')`, which trims the
-    /// same); [`Planner::plan`] plans them as the routines without characters.
+    /// locations, no problem has a [`Problem::location`], and `TRIM(BOTH FROM x)` and its
+    /// `LEADING` and `TRAILING` forms cannot be told from `TRIM(BOTH ' ' FROM x)` and are planned
+    /// as it is (`trim_chars(x, ' ')`, which trims the same); [`Planner::plan`] gives the
+    /// locations, and plans them as the routines without characters.
+    ///
+    /// The statement's node ids must be unique, as the parser makes them: planning tells nodes
+    /// apart by their ids (each window function call is reported once per id, for instance).
     ///
     /// Returns `Err` only when the listener aborts.
     pub fn plan_statement(
@@ -241,8 +248,9 @@ impl Planner {
         self.plan_located(session, statement, None, listener)
     }
 
-    /// [`Planner::plan_statement`], with the parser's locations of the statement's nodes, when
-    /// given.
+    /// [`Planner::plan_statement`], locating the problems the reference parser locates, and
+    /// telling the default TRIM characters from written ones, by the statement's `locations`,
+    /// when given.
     fn plan_located(
         &self,
         session: &Session,
@@ -251,7 +259,7 @@ impl Planner {
         listener: &mut dyn ProblemListener,
     ) -> Result<PlanOutput, Aborted> {
         let mut problems = Vec::new();
-        let mut converter = convert::Converter::new(&mut problems, locations);
+        let mut converter = convert::Converter::new(&mut problems).located(locations);
         let root = converter.statement(statement);
         let work = converter.work();
         // A nesting reported while converting already says the query is too deep; one the typer

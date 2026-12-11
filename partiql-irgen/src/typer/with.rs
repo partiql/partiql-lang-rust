@@ -92,6 +92,7 @@ impl Typer<'_> {
             rel: IrRel::with(input.rel.ty().clone(), input.rel, typed_elements),
             missing: input.missing,
             qualifiers: input.qualifiers,
+            hidden: input.hidden,
         }
     }
 
@@ -111,6 +112,7 @@ impl Typer<'_> {
                 missing: typed.missing,
                 qualifier: None,
                 with_element: true,
+                hidden: false,
             });
             typed_elements.push(WithElement::new(name.clone(), typed.rex));
         }
@@ -119,6 +121,7 @@ impl Typer<'_> {
             rel: IrRel::with(input.rel.ty().clone(), input.rel, typed_elements),
             missing: input.missing,
             qualifiers: input.qualifiers,
+            hidden: input.hidden,
         }
     }
 

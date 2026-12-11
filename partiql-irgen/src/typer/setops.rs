@@ -131,6 +131,7 @@ impl Typer<'_> {
             rel: rel_out,
             missing: vec![false; n],
             qualifiers: vec![None; n],
+            hidden: Vec::new(),
         }
     }
 
@@ -210,6 +211,7 @@ impl Typer<'_> {
             rel: rel_out,
             missing: vec![false; n],
             qualifiers: vec![None; n],
+            hidden: Vec::new(),
         }
     }
 
