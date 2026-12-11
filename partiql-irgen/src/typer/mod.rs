@@ -1039,6 +1039,9 @@ impl<'s> Typer<'s> {
     /// A scalar subquery: typed as a `SELECT VALUE` over its relation, of the type of the single
     /// column of its row (`DYNAMIC` for a dynamic row).
     fn subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
+        // TODO: retype the subquery's EXCLUDE variables (`Typer::retype_exclusions`) as the
+        // reference typer does, as the result of the subquery's `SELECT`; they keep their
+        // bindings' types for now.
         let rel = self.rel(rel, scopes).rel;
         self.stop_at_failed_set_op();
         let row = rel

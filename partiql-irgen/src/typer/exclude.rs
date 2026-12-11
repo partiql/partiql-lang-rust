@@ -10,13 +10,21 @@
 //! - on an `ARRAY` or `BAG`, a collection wildcard (`[*]`) applies the rest of the path to the
 //!   element type, and removes nothing when it is the last step; an index (`[n]`) changes no
 //!   type;
-//! - a path that matches nothing (a missing field; a struct step on a value that is not a
-//!   `ROW`, an open `STRUCT` included; a collection step on one that is not a collection)
-//!   reports [`ProblemCode::InvalidExcludePath`] and changes no type; a path whose variable is
-//!   no binding, or names several, also reports [`ProblemCode::VarRefNotFound`], and is left out;
+//! - a path that matches nothing (a missing field; a struct step on a value that is neither a
+//!   `ROW` nor `DYNAMIC` or `VARIANT`, an open `STRUCT` included; a collection step on one that
+//!   is neither a collection nor `DYNAMIC` or `VARIANT`) reports
+//!   [`ProblemCode::InvalidExcludePath`] and changes no type; a path that reaches a `DYNAMIC` or
+//!   `VARIANT` value matches, following the reference typer's EXCLUDE path check (no reference
+//!   typing result exercises it), and changes no type either (a catalog type the typer reads as
+//!   `DYNAMIC`, such as an unbounded `INT`, matches too, unlike in the reference, until such
+//!   types are typed); a path whose variable is no binding, or names several, also reports
+//!   [`ProblemCode::VarRefNotFound`], and is left out;
 //! - each exclusion's variable is typed as the result of the enclosing `SELECT` (see
-//!   [`Typer::retype_exclusions`]); in a set operation's side, which is no `SELECT` of its
-//!   own, it keeps the type of its binding (no record has EXCLUDE there).
+//!   [`Typer::retype_exclusions`]); in a set operation's side, which is no `SELECT` of its own,
+//!   as the result of the `SELECT` over the set operation, following the reference typer's plan
+//!   conversion (no reference typing result has EXCLUDE there). Not yet in a scalar subquery:
+//!   its exclusions keep their bindings' types, where the reference types them as the result
+//!   of the subquery's `SELECT`.
 
 use partiql_catalog::typed::equals_ignore_case;
 use partiql_ir::{Exclusion, ExclusionItem, Rel as IrRel, RelField, RelOp as IrRelOp, RelType};
@@ -170,6 +178,9 @@ impl Typer<'_> {
                 }
                 _ => false,
             },
+            // A value of any type may hold what the path names: as in the reference typer, a
+            // path into a `DYNAMIC` or `VARIANT` value matches.
+            Some(ShapeKind::Dynamic | ShapeKind::Variant) => true,
             _ => false,
         }
     }
@@ -245,8 +256,10 @@ impl Typer<'_> {
 
     /// `rel`, the relation of a `SELECT` whose result is typed `ty`, with the variable of each
     /// exclusion of its query block typed `ty`, as in the reference typing results (e.g.
-    /// `excludeCases/008`, whose exclusion of `bar` is typed as the whole result). Each copy of
-    /// `ty` is charged its size; past the plan size limit a variable keeps its type.
+    /// `excludeCases/008`, whose exclusion of `bar` is typed as the whole result). Under a set
+    /// operation, the query blocks of its sides (nested ones too) are the `SELECT`'s, so their
+    /// exclusions are typed `ty` as well, as the reference typer types them. Each copy of `ty` is
+    /// charged its size; past the plan size limit a variable keeps its type.
     pub(super) fn retype_exclusions(&mut self, rel: IrRel, ty: &PartiqlShape) -> IrRel {
         let (rel_ty, op) = rel.into_parts();
         match op {
@@ -282,6 +295,14 @@ impl Typer<'_> {
                     other => IrRel::from_parts(input_ty, other),
                 };
                 IrRel::project(rel_ty, input, projections)
+            }
+            // A set operation's sides, which are no SELECTs of their own, have their exclusions
+            // retyped as the SELECT over it.
+            op @ (IrRelOp::Union { .. } | IrRelOp::Intersect { .. } | IrRelOp::Except { .. }) => {
+                super::setops::map_set_op_sides(rel_ty, op, |side| {
+                    Some(self.retype_exclusions(side, ty))
+                })
+                .expect("a set operation, no side declined")
             }
             other => IrRel::from_parts(rel_ty, other),
         }
