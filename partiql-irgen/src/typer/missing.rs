@@ -7,11 +7,12 @@
 //! it is a `ROW`), a `SELECT VALUE`'s element, the element of a FROM source (or the source itself
 //! when it is no collection), a field read by a symbol or key step, an array element read by an
 //! index step, the column of a scalar subquery, the fields `TUPLEUNION` concatenates, a WITH
-//! element, and a collection constructor's element when its values have one type (the element
-//! keeps the marks of its fields, but is not marked itself). Everywhere else (a call's, cast's,
-//! aggregation call's, `CASE`'s, `COALESCE`'s or `NULLIF`'s result, a set operation's bindings,
-//! `UNPIVOT`, `PIVOT`, a window function call) a value is unmarked, as the typer had it before
-//! fields were tracked.
+//! element, a collection constructor's element when its values have one type (the element
+//! keeps the marks of its fields, but is not marked itself), `UNPIVOT`'s value when the fields
+//! have one type, and the result of `CASE`, `COALESCE` and `NULLIF` when its values have one type
+//! other than `DECIMAL` or text (see [`super::calls::Accumulator`]). Everywhere else (a call's,
+//! cast's or aggregation call's result, a set operation's bindings, `PIVOT`, a window function
+//! call) a value is unmarked, as the typer had it before fields were tracked.
 
 use std::rc::Rc;
 

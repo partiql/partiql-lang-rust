@@ -600,6 +600,36 @@ fn a_value_read_from_a_field_that_is_always_missing_is_reported() {
 }
 
 #[test]
+fn case_coalesce_nullif_and_unpivot_keep_the_marks_of_their_one_type() {
+    let am = [ProblemCode::AlwaysMissing];
+    for sql in [
+        // A result of the one type of its values is the first of them.
+        "COALESCE({'a': MISSING}).a IS BOOL",
+        "COALESCE({'a': MISSING}, {'a': MISSING}).a IS BOOL",
+        "(CASE WHEN 1 = 1 THEN {'a': MISSING} ELSE {'a': MISSING} END).a IS BOOL",
+        "NULLIF({'a': MISSING}, {'a': 1}).a IS BOOL",
+        "SELECT VALUE COALESCE(q.a) IS BOOL FROM (SELECT MISSING AS a FROM <<1>>) AS q",
+        // A CASE that is its first branch is that value.
+        "(CASE WHEN TRUE THEN {'a': MISSING} ELSE 1 END).a IS BOOL",
+        // UNPIVOT's value, when the fields share one type.
+        "SELECT VALUE v IS BOOL FROM UNPIVOT {'a': MISSING} AS v AT k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, am, "{sql}");
+    }
+    for sql in [
+        // Values of different types.
+        "COALESCE({'a': MISSING}, {'a': 1}).a IS BOOL",
+        "SELECT VALUE v IS BOOL FROM UNPIVOT {'a': MISSING, 'b': 1} AS v AT k",
+        // An absent literal retyped to the result is of that type.
+        "(CASE WHEN TRUE THEN MISSING ELSE 1 END) IS BOOL",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+    }
+}
+
+#[test]
 fn casts_follow_the_cast_table() {
     assert_eq!(ty("CAST(1 AS STRING)"), string());
     assert_eq!(ty("CAST('1' AS INT)"), int());

@@ -726,10 +726,18 @@ impl<'s> Typer<'s> {
             );
             return self.error_rel(rel);
         };
+        // The value is the fields' one type when they share it, which keeps the first field's
+        // marks (as a path step does).
+        let value_missing = match shapes::row_fields(&t.ty) {
+            Some(fields) => t
+                .missing
+                .field(&t.ty, &(0..fields.len()).collect::<Vec<_>>()),
+            None => Missing::No,
+        };
         let ty = relation(&rel.bindings, [key, value], false);
         TypedRel {
             rel: IrRel::unpivot(ty, t.rex),
-            missing: vec![Missing::No, Missing::No],
+            missing: vec![Missing::No, value_missing],
             qualifiers: vec![None, None],
             hidden: Vec::new(),
         }
