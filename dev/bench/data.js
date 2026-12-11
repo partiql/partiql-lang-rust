@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797027183006,
+  "lastUpdate": 1797028844193,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -64003,6 +64003,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16891,
             "range": "± 106",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c60f19cbe0b8004db95cb575d5efbf23161a383b",
+          "message": "fix(parser): keep special forms nested in special-form and aggregation call arguments (#824)\n\n* fix(parser): keep special forms nested in aggregation call arguments\n\nThe token preprocessor rewrites SQL special forms (CAST, TRIM,\nSUBSTRING, EXTRACT, POSITION, OVERLAY and the ALL/DISTINCT forms of the\naggregation calls) into calls with named arguments. When the enclosing\nform matched none of its patterns, only the tokens still buffered were\npassed on, and those of a nested form, already taken out of the buffer,\nwere dropped. An aggregation call without ALL or DISTINCT never matches,\nso SUM(CAST(a AS INT)) read as SUM(cast), SUM(COUNT(DISTINCT a)) as\nSUM(count), and SUM(COUNT(a)) was a syntax error.\n\nNow a form that matches no pattern keeps the rewrites of the forms\nnested in it. Nothing else changes: the output differs from before only\nwhere tokens were dropped, so no statement that parsed to the tree of\nits text parses differently. The grammar, the AST and the lexer are\nunchanged.\n\nA nested form also flushes only its own tokens from the token buffer\n(from a mark), instead of taking out and putting back every token\nconsumed before it, so many nested forms in one call are rewritten in\nlinear time.\n\nWhether an aggregation call may be the argument of another one is left\nto planning: partiql-irgen reports FUNCTION_NOT_FOUND for the inner call.\n\ntpc_ds/query18 now passes in partiql-conformance-typing and moves to the\npass list. Eval conformance is unchanged (same outcome for every test).\n\nFixes #792\n\n* test(parser): time many nested special forms against a plain baseline\n\nmany_special_forms_in_one_argument bounded each parse at 10 s. That\ncatches quadratic preprocessing in a debug build (about 22 s), but not\nin a release build, where the quadratic version takes about 2 s.\n\nEach statement is now timed against the same statement with plain calls\nof as many tokens, and must take less than 20 times as long. Linear\npreprocessing takes 1.5 to 2.5 times the baseline and the quadratic\nversion 75 to 81 times, in debug and release builds alike.\n\n* docs(parser): document and pin the IN-test reading of an unmatched POSITION\n\nA POSITION that no preprocessor pattern matches is kept as a call with\none argument, which the grammar reads as an IN test. With nested\nrewrites now kept, some inputs that were syntax errors read that way,\nfor example POSITION('a' IN SUBSTRING(s, 2, 3)) and\nPOSITION(COUNT(a) IN 'a'), as POSITION(CASE .. END IN s) already did.\n\nDescribe this on rewrite_fn_expr and in the CHANGELOG, and pin the\nreadings in unmatched_position_is_read_as_an_in_test, so that a fix\nshows up as a deliberate test change. The fix is tracked in #826.\n\n* fix(parser): address review on nested special forms\n\n- A nested form's rewrite is copied once fewer per level: the pattern\n  matcher takes it by reference and copies it per live pattern only.\n- keep_tokens checks, in debug builds, that there is one kept entry per\n  token after the opening parenthesis.\n- unmatched_position_is_read_as_an_in_test matches the In node itself,\n  not any text containing \"In\" (Int64Lit matched too).\n- New test aggregation_call_before_more_operands_is_an_error pins that\n  CAST(COUNT(a) AS INT) and SUBSTRING(MAX(x) FROM 1) are still errors.\n- many_special_forms_in_one_argument takes the shortest of three runs\n  of each statement, so a stall while tests run in parallel does not\n  count.\n- TokenParser::flush_1 is renamed flush_first, to pair with flush_last;\n  a doc typo is fixed.\n- The CHANGELOG entries are shorter.\n\n* fix(parser): address second review round on nested special forms\n\n- TokenParser::flush_from asserts, in debug builds, that the mark is not\n  past the consumed tokens, instead of clamping it.\n- The Err arm after rewrite_fn_expr is marked as defensive only: a\n  function expression that no pattern matches comes back as Ok.\n- The CHANGELOG links issue 826 in full.",
+          "timestamp": "2026-12-11T14:26:21-08:00",
+          "tree_id": "482f8c4a8b2555055b0fba8b1975a347f5e620b8",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/c60f19cbe0b8004db95cb575d5efbf23161a383b"
+        },
+        "date": 1797028841678,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 486782,
+            "range": "± 3037",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 755888,
+            "range": "± 4846",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 727617,
+            "range": "± 1385",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 752351,
+            "range": "± 1831",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 729859,
+            "range": "± 1929",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 753738,
+            "range": "± 4009",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 736392,
+            "range": "± 5948",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 774152,
+            "range": "± 2304",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 744385,
+            "range": "± 2205",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 769120,
+            "range": "± 1103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 974450,
+            "range": "± 1338",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1264019,
+            "range": "± 2221",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1754427,
+            "range": "± 3705",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1107446,
+            "range": "± 1575",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1369003,
+            "range": "± 1972",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1849357,
+            "range": "± 5487",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3388,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 32772,
+            "range": "± 61",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 64716,
+            "range": "± 340",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1023,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14035,
+            "range": "± 169",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 29134,
+            "range": "± 65",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 48511,
+            "range": "± 73",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 739535,
+            "range": "± 1012",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1498975,
+            "range": "± 3653",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12526909,
+            "range": "± 230915",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 76018509,
+            "range": "± 685523",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 148450762,
+            "range": "± 280773",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 491169548,
+            "range": "± 3029047",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 367206748,
+            "range": "± 2987904",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7185,
+            "range": "± 45",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2148,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 253,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 535,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1674,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4935,
+            "range": "± 23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12765,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 19147,
+            "range": "± 39",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15767,
+            "range": "± 200",
             "unit": "ns/iter"
           }
         ]
