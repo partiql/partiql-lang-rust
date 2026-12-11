@@ -4163,6 +4163,43 @@ fn an_inlined_with_element_reports_its_exclusions_again() {
 }
 
 #[test]
+fn repeats_of_an_inlined_with_element_stop_at_the_problem_limit() {
+    // Each element reads the one before it twice, so the repeats double with each level. They
+    // are copies of warnings already reported: past the problem limit they stop, and do not
+    // make a valid statement fail.
+    let chain = |n: usize, first: &str| {
+        let mut sql = format!("WITH e0 AS ({first})");
+        for i in 1..=n {
+            sql.push_str(&format!(
+                ", e{i} AS (SELECT y.a FROM e{p} AS y, e{p} AS z)",
+                p = i - 1
+            ));
+        }
+        sql.push_str(&format!(" SELECT VALUE w FROM e{n} AS w"));
+        sql
+    };
+    for (first, code) in [
+        (
+            "SELECT * EXCLUDE x.b FROM t AS x",
+            ProblemCode::InvalidExcludePath,
+        ),
+        ("SELECT MISSING + 1 AS a FROM t", ProblemCode::AlwaysMissing),
+    ] {
+        for n in [12, 13] {
+            let sql = chain(n, first);
+            let (_, codes) = plan(&sql);
+            assert!(!codes.is_empty(), "{sql}");
+            assert!(
+                codes.iter().all(|c| *c == code),
+                "{sql}: {:?}",
+                codes.last()
+            );
+            assert_eq!(codes.len(), partiql_irgen::MAX_PROBLEMS, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn a_repeated_always_missing_names_its_with_element() {
     let sql = "WITH q AS (SELECT MISSING + 1 AS m FROM t) SELECT x.m FROM q AS x";
     let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
@@ -4446,6 +4483,18 @@ fn a_with_name_shared_by_elements_finds_the_first() {
         root(&p).ty(),
         &bag(row(&[("b", PartiqlShape::of(Static::String))]))
     );
+    // A regular name finds the first element it matches, a delimited one first too, even when
+    // a later element has exactly that name.
+    let first_delimited = "WITH \"Q\" AS (SELECT b FROM t), q AS (SELECT a FROM t)";
+    planned(
+        &format!("{first_delimited} SELECT y.a FROM q AS y"),
+        &[ProblemCode::VarRefNotFound],
+    );
+    let p = planned(&format!("{first_delimited} SELECT y.b FROM q AS y"), &[]);
+    assert_eq!(
+        root(&p).ty(),
+        &bag(row(&[("b", PartiqlShape::of(Static::String))]))
+    );
     // The later element sees the earlier one by their name, and reports its own problems.
     planned(
         "WITH q AS (SELECT a FROM t), q AS (SELECT y.b FROM q AS y) SELECT z.a FROM q AS z",
@@ -4474,6 +4523,14 @@ fn a_with_name_shared_by_elements_is_ambiguous_as_variables() {
             ],
         );
     }
+    // A delimited element first: the regular name matches both, so it is ambiguous too.
+    planned_with_vars(
+        "WITH \"Q\" AS (SELECT b FROM t), q AS (SELECT a FROM t) SELECT y.a FROM q AS y",
+        &[
+            ProblemCode::VarRefNotFound,
+            ProblemCode::PathSymbolNeverSucceeds,
+        ],
+    );
     let p = planned_with_vars(
         "WITH q AS (SELECT a FROM t), \"Q\" AS (SELECT b FROM t) SELECT y.b FROM \"Q\" AS y",
         &[],

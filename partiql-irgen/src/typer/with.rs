@@ -13,7 +13,9 @@
 //!   a call (`tpc_ds/query75`) and, as the reference typer (release 1.6.1) does, which no typing
 //!   result records, `INVALID_EXCLUDE_PATH` once for each of the element's exclusions (the paths
 //!   of one binding), a valid one too; not for those under a call's argument, a cast's operand
-//!   or an aggregation call, which retyping does not reach ([`Typer::with_reference`]);
+//!   or an aggregation call, which retyping does not reach ([`Typer::with_reference`]). These
+//!   repeats double with each level an element is inlined twice; past `MAX_PROBLEMS` they stop
+//!   quietly ([`Typer::can_repeat`]), so they never fail a statement;
 //! - the plan keeps the elements in a `RelWith` over the statement's query, typed as that
 //!   query's relation; each element's own type there is the type of the statement's
 //!   `SELECT VALUE`, as the reference records it (its query's relation keeps its own type). So
@@ -275,7 +277,7 @@ impl Typer<'_> {
                 super::clip(&self.withs[index as usize].name)
             );
             for _ in 0..recurring {
-                if self.aborted || self.limited {
+                if !self.can_repeat() {
                     break;
                 }
                 self.report_always_missing(&routine);
@@ -288,13 +290,21 @@ impl Typer<'_> {
         if exclusions > 0 {
             let name = self.withs[index as usize].name.clone();
             for _ in 0..exclusions {
-                if self.aborted || self.limited {
+                if !self.can_repeat() {
                     break;
                 }
                 self.report_exclusion_again(&name);
             }
         }
         self.withs[index as usize].typed.clone()
+    }
+
+    /// Whether a reference may report one more repeat of its element's problems. Each level of
+    /// inlining multiplies the repeats, and they are copies of warnings already reported: past
+    /// [`crate::MAX_PROBLEMS`] they stop, without the limit's error, so a statement that is
+    /// valid is not failed by its copies.
+    fn can_repeat(&self) -> bool {
+        !self.aborted && !self.limited && self.problems.len() < crate::MAX_PROBLEMS
     }
 
     /// Reports `INVALID_EXCLUDE_PATH` for an exclusion of the WITH element `name` that a reference
