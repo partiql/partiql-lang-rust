@@ -286,7 +286,7 @@ impl Typer<'_> {
         // each exclusion that retyping reaches reports `INVALID_EXCLUDE_PATH` once more, a valid
         // one too, as the reference typer (release 1.6.1) does; no typing result records it.
         if exclusions > 0 {
-            let name = super::clip(&self.withs[index as usize].name);
+            let name = self.withs[index as usize].name.clone();
             for _ in 0..exclusions {
                 if self.aborted || self.limited {
                     break;
