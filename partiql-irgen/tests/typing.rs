@@ -1621,7 +1621,7 @@ fn a_scalar_subquery_over_rows_of_unknown_columns_is_dynamic() {
     // A star over a source of open structs is typed DYNAMIC (each row is `CASE WHEN x IS STRUCT
     // THEN x ELSE ..`), so the subquery is DYNAMIC: its degree is known only at run time.
     let sql = "SELECT a FROM t WHERE a = (SELECT * FROM opens)";
-    let (p, problems) = plan_unchecked(sql);
+    let (p, problems) = plan(sql);
     assert!(problems.is_empty(), "{sql}: {problems:?}");
     let dump = p.dump();
     assert!(dump.contains("RexSubquery :: Dynamic"), "{dump}");

@@ -110,7 +110,7 @@ impl Display for Violation {
 pub enum ExpectedKind {
     /// `BOOL` (subquery tests, IN and quantified comparisons).
     Bool,
-    /// A struct or row (struct, spread and pivot).
+    /// A struct or row (struct, spread and pivot; a spread may also be `DYNAMIC`).
     Struct,
     /// `ARRAY` (array constructors).
     Array,
@@ -558,8 +558,8 @@ fn kind_mismatch(rex: &Rex) -> Option<ExpectedKind> {
         RexOp::Struct { .. } | RexOp::Pivot { .. } => {
             (is(|s| matches!(s, Static::Struct(_))), ExpectedKind::Struct)
         }
-        // A spread of a `DYNAMIC` argument may be typed `DYNAMIC`, as the reference typing
-        // results type it.
+        // Any spread typed `DYNAMIC` passes, as the reference typing results type a spread of a
+        // `DYNAMIC` argument.
         RexOp::Spread { .. } => (
             is(|s| matches!(s, Static::Struct(_))) || matches!(ty, PartiqlShape::Dynamic),
             ExpectedKind::Struct,

@@ -1026,9 +1026,9 @@ fn shape_paths_are_not_built_for_valid_shapes() {
 }
 
 /// Nodes whose operator fixes their type's kind are checked against it: EXISTS/IN/comparison
-/// subqueries are BOOL, struct/spread/pivot constructors are structs (a spread may be DYNAMIC), array and bag
-/// constructors are ARRAY and BAG, SELECT is a BAG or ARRAY, and a present-value literal's type
-/// holds its value.
+/// subqueries are BOOL, struct/spread/pivot constructors are structs (a spread may be DYNAMIC),
+/// array and bag constructors are ARRAY and BAG, SELECT is a BAG or ARRAY, and a present-value
+/// literal's type holds its value.
 #[test]
 fn rejects_types_of_the_wrong_kind() {
     use partiql_ir::{Comparison, ExpectedKind as K, Quantifier, SubqueryTest};
