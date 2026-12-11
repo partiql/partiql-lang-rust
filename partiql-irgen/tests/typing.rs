@@ -2446,8 +2446,8 @@ fn select_star_over_positions_or_unpivot_is_reported() {
     );
 }
 
-/// The size of `plan` in the units of `MAX_PLAN_SIZE` it holds without text: a unit per node and
-/// per shape (each field, element, key and value of a type a node owns).
+/// A lower bound of what `plan` charges to `MAX_PLAN_SIZE`: a unit per node and per shape (each
+/// field, element, key and value of a type a node owns), without text or the work of planning.
 fn nodes_and_shapes(plan: &Plan) -> usize {
     fn shapes(shape: &PartiqlShape) -> usize {
         1 + match shape {
@@ -2846,6 +2846,10 @@ fn a_row_in_a_collection_of_a_side_is_not_cast_whole() {
         let (_, problems) = plan(sql);
         assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
     }
+    let m = messages(
+        "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': CAST(a AS BIGINT)}] AS s FROM t",
+    );
+    assert!(m[0].contains("a row in a collection or map"), "{m:?}");
 }
 
 #[test]
@@ -2924,10 +2928,19 @@ fn a_set_operation_names_the_nested_field_without_a_common_type() {
             "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': b}] AS s FROM t",
             "column 1 (s[*].x) of the sides of UNION has no common type (INTEGER and STRING)",
         ),
-        // Collections of other kinds name those kinds.
+        // An array and a bag merge into a bag: their elements are compared too.
         (
             "SELECT <<a>> AS s FROM t UNION SELECT [b] AS s FROM t",
-            "column 1 (s) of the sides of UNION has no common type (BAG and ARRAY)",
+            "column 1 (s[*]) of the sides of UNION has no common type (INTEGER and STRING)",
+        ),
+        (
+            "SELECT {'x': <<a>>} AS s FROM t UNION SELECT {'x': [b]} AS s FROM t",
+            "column 1 (s.x[*]) of the sides of UNION has no common type (INTEGER and STRING)",
+        ),
+        // A collection against a value that is no collection names the kinds.
+        (
+            "SELECT [a] AS s FROM t UNION SELECT a AS s FROM t",
+            "column 1 (s) of the sides of UNION has no common type (ARRAY and INTEGER)",
         ),
     ] {
         let m = messages(sql);
@@ -2947,10 +2960,6 @@ fn an_absent_side_against_a_row_plans() {
         let (_, problems) = plan(sql);
         assert_eq!(problems, [], "{sql}");
     }
-    let m = messages(
-        "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'x': CAST(a AS BIGINT)}] AS s FROM t",
-    );
-    assert!(m[0].contains("a row in a collection or map"), "{m:?}");
 }
 
 /// The value of the first field of the right side's projected row, under the root's set
