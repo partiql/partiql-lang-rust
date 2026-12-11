@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797011260608,
+  "lastUpdate": 1797011508445,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -61891,6 +61891,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 17176,
             "range": "± 188",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7a222e411ed99585ca3cbc719c1aed6639c2a832",
+          "message": "fix(parser)!: read x IN (e) as a list of e (#818)\n\n* fix(parser)!: read x IN (e) as a list of e\n\nOn the right of IN, a value written alone in parentheses is now a list\nof that one value: x IN (e) parses as x IN [e], as the reference typing\nresults plan it. A query, a graph match, and a value that is already a\nlist or a bag are kept as they are; x IN e without parentheses is\nunchanged.\n\n- t2.d IN (4) now holds for a d of 4 (MYSQL_SELECT_BUG_01 passes in\n  both modes); x IN (t.arr) compares x with the array itself.\n- The AST pretty printer writes an operation that binds more tightly\n  than IN without its parentheses on the right of IN, and a graph match\n  with the second pair the grammar asks for, so that the printed text\n  parses back to the same right side.\n- conformance-typing: basics/expr-30 moves to the pass list.\n\nBREAKING CHANGE: x IN (e) for a lone non-query, non-collection e now\nparses as x IN [e]; write x IN e for the old meaning.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(parser): keep only an array or a bag written as one on the right of IN\n\n- x IN ((1, 2)) is x IN [(1, 2)]: a row is no array, so the reference\n  wraps it, and (a, b) IN ((1, 2)) now holds for that row. A list or\n  bag is kept only when its own text is [..] or <<..>>; an embedded\n  document or an operation such as [1, 2] || [3] is a value.\n- Eval tests for x IN (t.arr) against x IN t.arr, a row, a scalar, a\n  query, and NULL or MISSING in parentheses.\n- The CHANGELOG states the change to the tree (In.rhs is now a list of\n  one) and the embedded-document case; the pretty printer says which\n  trees print as text that parses back to them; the VM comment no\n  longer presents its = comparison as the meaning of x IN 1.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(parser): mark a parenthesized IN value in the grammar\n\n- The grammar marks a value written alone in parentheses with a PAREN\n  attribute, set where the parenthesized expression is reduced and\n  dropped by every rule that builds a node around it; in_rhs reads it\n  rather than comparing the text with the location table. Whether a\n  list or bag is written [..] or <<..>> is still read from its own\n  text, now with a debug assertion that it has a location.\n- Collections start their synthesized attributes from the intersectable\n  ones, not from all attributes, so PAREN never marks a collection.\n- Tests: look-alikes whose text opens and closes with parentheses\n  ((t2) || (t3), (t2) || f(t3)), and the VM evaluating x IN (e) on the\n  new tree.\n- The CHANGELOG entry is short, with its own partiql-ast line for the\n  printer; the in_rhs doc writes x IN [(1, 2)].\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(parser): keep an array or bag in extra grouping parentheses after IN\n\n- x IN (([1, 2])) and x IN ((<<1>>)) are kept, as the reference keeps\n  them: the inner parentheses only group.\n- The in_rhs doc says a query carries only PAREN, not how a collection\n  was written; the test finds IN once.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(parser, ast): limit the IN printer round-trip claim; reflow in_rhs doc\n\n- The PrettyDoc for In doc says what it handles (a tighter-binding\n  operation, a graph match on its own) and lists the forms that do not\n  print back to the same tree.\n- The in_rhs doc is wrapped to the width of the lines around it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs: narrow the partiql-ast CHANGELOG entry for the IN printer\n\nThe entry no longer says every parsed IN prints back to itself; it\nnames what the printer handles, as the PrettyDoc for In doc does.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T09:37:21-08:00",
+          "tree_id": "f95da93bdf0387b8f8527d1158e1b253b940021a",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/7a222e411ed99585ca3cbc719c1aed6639c2a832"
+        },
+        "date": 1797011506195,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 507082,
+            "range": "± 3191",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 790383,
+            "range": "± 4742",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 759102,
+            "range": "± 3445",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 785822,
+            "range": "± 4019",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 760800,
+            "range": "± 4537",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 785925,
+            "range": "± 4429",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 766751,
+            "range": "± 5995",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 793463,
+            "range": "± 3214",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 761517,
+            "range": "± 3699",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 787029,
+            "range": "± 3226",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 995393,
+            "range": "± 8984",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1291670,
+            "range": "± 5341",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1795354,
+            "range": "± 7402",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1137195,
+            "range": "± 6327",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1439089,
+            "range": "± 7938",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1945521,
+            "range": "± 9240",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3666,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 34732,
+            "range": "± 220",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 69703,
+            "range": "± 399",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1072,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14456,
+            "range": "± 89",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 29573,
+            "range": "± 175",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 44095,
+            "range": "± 442",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 735881,
+            "range": "± 2721",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1479763,
+            "range": "± 8496",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12209923,
+            "range": "± 43691",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 76577398,
+            "range": "± 362589",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 151203982,
+            "range": "± 497085",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 509946907,
+            "range": "± 5611222",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 380539178,
+            "range": "± 621979",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7547,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2216,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 231,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 580,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1780,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5434,
+            "range": "± 65",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13675,
+            "range": "± 77",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 20180,
+            "range": "± 131",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 16987,
+            "range": "± 90",
             "unit": "ns/iter"
           }
         ]
