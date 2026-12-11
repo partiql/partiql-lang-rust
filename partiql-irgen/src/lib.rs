@@ -30,8 +30,13 @@
 //! without them is one). Everything else (an
 //! `OUTER UNION` with exactly one failed side, an `OUTER` set operation whose sides differ in
 //! type as a side of another set operation, `FROM ... BY`, duplicate `WITH` element names, LET,
-//! GROUP AS, other window function calls, typed literals, `MAP` constructors, ...) is reported as
+//! GROUP AS, other window function calls, interval literals, `MAP` constructors, ...) is reported as
 //! [`ProblemCode::NotImplemented`] and planned as an error node.
+//!
+//! A `TIME` or `TIMESTAMP` literal has the precision written, else 6, and its value keeps the
+//! fraction as written, whatever the precision: `TIME(0) '12:00:00.5'` is typed `TIME(0)` and
+//! holds half a second. A datetime literal whose text is not a value of its type is an error
+//! node, reported as [`ProblemCode::InternalError`].
 //!
 //! The types follow these rules: no unions and no nullability (several possible types are
 //! `DYNAMIC`); `NULL` and `MISSING` are absent values, typed as the bottom type `Undefined`;

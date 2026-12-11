@@ -69,11 +69,15 @@ pub enum ProblemCode {
     /// or is ambiguous: that path is dropped from the plan, so it excludes nothing.
     InvalidExcludePath,
     /// A type written in the query has a parameter out of range (a zero length, a decimal scale
-    /// above its precision, ...).
+    /// above its precision, ...). Also reported for the precision of a datetime literal out of
+    /// range or not an integer (`TIME(10) '..'`), as for a `CAST` target; the reference rejects
+    /// that literal as it rejects malformed text, so this code differs from it on purpose.
     InvalidType,
     /// A broken invariant: the query holds a node the planner cannot handle (e.g. a parse-error
     /// placeholder), or the session or a catalog fails a lookup (e.g. its current catalog is
-    /// missing). Problems the query causes have their own codes.
+    /// missing). Problems the query causes have their own codes, except one: a datetime literal
+    /// whose text is not a value of its type (`DATE ':2'`, `DATE '2023-02-29'`) is reported with
+    /// this code, as in the reference typing results, and the literal is an error node.
     InternalError,
     /// The query uses a construct this planner does not type yet.
     NotImplemented,
