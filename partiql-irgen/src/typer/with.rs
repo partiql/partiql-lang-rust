@@ -298,14 +298,15 @@ impl Typer<'_> {
     }
 
     /// Reports `INVALID_EXCLUDE_PATH` for an exclusion of the WITH element `name` that a reference
-    /// retypes, counting it among those retyping reports again when no call, cast or aggregation
-    /// call holds it.
+    /// retypes, counting it among those retyping reports again when it is in no
+    /// [`Typer::opaque`] context.
     fn report_exclusion_again(&mut self, name: &str) {
         self.report(
             ProblemCode::InvalidExcludePath,
             format!(
-                "an EXCLUDE in the WITH element {name} matches nothing where the element is \
-                 referenced"
+                "an EXCLUDE in the WITH element {} matches nothing where the element is \
+                 referenced",
+                crate::convert::quoted(name)
             ),
         );
         if self.opaque == 0 {
@@ -314,7 +315,7 @@ impl Typer<'_> {
     }
 
     /// Reports `ALWAYS_MISSING` for a call of `routine`, counting it among the problems retyping
-    /// reports again when no call, cast or aggregation call holds it.
+    /// reports again when it is in no [`Typer::opaque`] context.
     pub(super) fn report_always_missing(&mut self, routine: &str) {
         self.report(
             ProblemCode::AlwaysMissing,
