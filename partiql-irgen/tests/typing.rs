@@ -133,6 +133,7 @@ fn session() -> Session {
             variants,
             wide("w500", 500),
             wide("w1000", 1000),
+            wide("w1500", 1500),
         ])) as Arc<dyn TypedCatalog>])
         .build()
         .unwrap()
@@ -2484,8 +2485,9 @@ fn nodes_and_shapes(plan: &Plan) -> usize {
 #[test]
 fn a_union_of_two_wide_star_sides_is_past_the_plan_size_limit_by_its_own_size() {
     // Each `SELECT *` over 1,000 columns reads each field from a variable that owns the whole
-    // 1,000-field row type: the plan of one side alone holds over half the limit, so two sides
-    // are past it. The limit counts what the plan holds; it is not a cost of the set operation.
+    // 1,000-field row type, so a side's size grows with the square of its columns: one side
+    // alone holds over half the limit, so two sides are past it. The limit counts what the plan
+    // holds; it is not a cost of the set operation (and the UNION is no schema mismatch).
     let (side, problems) = plan("SELECT * FROM w1000");
     assert!(problems.is_empty(), "{problems:?}");
     let size = nodes_and_shapes(&side);
@@ -2495,19 +2497,10 @@ fn a_union_of_two_wide_star_sides_is_past_the_plan_size_limit_by_its_own_size() 
     // Over 500 columns, a quarter of the size per side, the same UNION plans.
     let (_, problems) = plan("SELECT * FROM w500 UNION SELECT * FROM w500");
     assert!(problems.is_empty(), "{problems:?}");
-}
-
-#[test]
-fn a_set_operation_past_the_plan_size_limit_is_not_a_schema_mismatch() {
-    let (_, problems) = plan("SELECT * FROM w1000 UNION SELECT * FROM w1000");
-    assert!(
-        problems.contains(&ProblemCode::LimitExceeded),
-        "{problems:?}"
-    );
-    assert!(
-        !problems.contains(&ProblemCode::SetOpSchemaIncompatible),
-        "{problems:?}"
-    );
+    // Over 1,500 columns, a single `SELECT *` is past the limit with no set operation: a plan
+    // whose size grows linearly in the columns would change this.
+    let (_, problems) = plan("SELECT * FROM w1500");
+    assert_eq!(problems, [ProblemCode::LimitExceeded]);
 }
 
 #[test]
@@ -3009,7 +3002,7 @@ fn a_right_nested_set_operation_keeps_its_all_flag() {
 }
 
 #[test]
-fn a_distinct_side_keeps_the_all_flag_of_its_set_operation() {
+fn a_set_operation_over_a_distinct_side_keeps_its_all_flag() {
     let p = planned(
         "SELECT DISTINCT a FROM t UNION ALL SELECT CAST(a AS BIGINT) AS a FROM t",
         &[],
@@ -3042,6 +3035,11 @@ fn a_set_operation_names_the_nested_field_without_a_common_type() {
         (
             "SELECT {'x': a} AS s FROM t UNION SELECT {'x': b} AS s FROM t",
             "column 1 (s.x) of the sides of UNION has no common type (INTEGER and STRING)",
+        ),
+        // A VALUE side has no column name: the path starts at the element.
+        (
+            "SELECT VALUE [a] FROM t UNION SELECT VALUE [b] FROM t",
+            "column 1 ([*]) of the sides of UNION has no common type (INTEGER and STRING)",
         ),
         // Nested collections name the element types that differ, by path.
         (
@@ -3107,43 +3105,55 @@ fn right_field(p: &Plan) -> &Rex {
 
 #[test]
 fn an_absent_side_is_cast_to_the_column_supertype() {
-    // `NULL` against a row: the absent value is cast to the row, typed as the column's type.
-    let p = planned(
-        "SELECT {'x': a} AS s FROM t UNION SELECT NULL AS s FROM t",
-        &[],
-    );
+    // `NULL` or `MISSING` against a row, or against an array of rows: the absent value is cast
+    // whole to the column's type, and typed as it.
     let column = row(&[("x", int())]);
-    assert_eq!(root(&p).ty(), &bag(row(&[("s", column.clone())])));
-    let s = right_field(&p);
-    let RexOp::Cast {
-        operand, target, ..
-    } = s.op()
-    else {
-        panic!("not a cast: {}", p.dump());
-    };
-    assert_eq!(target, &column, "{}", p.dump());
-    assert_eq!(s.ty(), &column, "{}", p.dump());
-    assert!(operand.ty().is_undefined(), "{}", p.dump());
+    for (sql, column) in [
+        (
+            "SELECT {'x': a} AS s FROM t UNION SELECT NULL AS s FROM t",
+            column.clone(),
+        ),
+        (
+            "SELECT {'x': a} AS s FROM t UNION SELECT MISSING AS s FROM t",
+            column.clone(),
+        ),
+        (
+            "SELECT [{'x': a}] AS s FROM t UNION SELECT NULL AS s FROM t",
+            array(column.clone()),
+        ),
+    ] {
+        let p = planned(sql, &[]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("s", column.clone())])), "{sql}");
+        let s = right_field(&p);
+        let RexOp::Cast {
+            operand, target, ..
+        } = s.op()
+        else {
+            panic!("not a cast: {}", p.dump());
+        };
+        assert_eq!(target, &column, "{}", p.dump());
+        assert_eq!(s.ty(), &column, "{}", p.dump());
+        assert!(operand.ty().is_undefined(), "{}", p.dump());
+    }
     // `{'k': NULL}` against `{'k': {'x': a}}`: the row is rebuilt and only `k`'s value is cast.
     let p = planned(
         "SELECT {'k': {'x': a}} AS s FROM t UNION SELECT {'k': NULL} AS s FROM t",
         &[],
     );
     let s = right_field(&p);
-    assert!(
-        matches!(s.op(), RexOp::Struct { .. }),
-        "the row is cast whole: {}",
-        p.dump()
-    );
-    assert_eq!(s.ty(), &row(&[("k", column.clone())]));
     let RexOp::Struct { fields, .. } = s.op() else {
-        unreachable!()
+        panic!("the row is cast whole: {}", p.dump());
     };
-    let RexOp::Cast { target, .. } = fields[0].value().op() else {
+    assert_eq!(s.ty(), &row(&[("k", column.clone())]));
+    let RexOp::Cast {
+        operand, target, ..
+    } = fields[0].value().op()
+    else {
         panic!("k is not cast: {}", p.dump());
     };
     assert_eq!(target, &column, "{}", p.dump());
     assert_eq!(fields[0].value().ty(), &column, "{}", p.dump());
+    assert!(operand.ty().is_undefined(), "{}", p.dump());
 }
 
 #[test]
