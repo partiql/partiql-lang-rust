@@ -1109,6 +1109,9 @@ fn a_datetime_type_test_ignores_the_precision() {
         ("1 IS TIME(0) WITHOUT TIME ZONE", "is_time"),
         ("1 IS TIMESTAMP(9)", "is_timestamp"),
         ("1 IS TIMESTAMP(6) WITHOUT TIME ZONE", "is_timestamp"),
+        // The type's name and its zone clause match in any case.
+        ("1 is timestamp(3)", "is_timestamp"),
+        ("1 is time(3) without time zone", "is_time"),
     ] {
         let (p, problems) = plan(sql);
         assert!(problems.is_empty(), "{sql}: {problems:?}");
