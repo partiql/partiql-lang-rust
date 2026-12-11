@@ -206,6 +206,125 @@ fn literals() {
     assert_eq!(ty("MISSING"), PartiqlShape::Undefined);
 }
 
+/// Datetime literals are typed as in the reference typing results: the precision written, else
+/// 6, and an offset in the text makes the type one with a time zone.
+#[test]
+fn datetime_literals() {
+    use partiql_value::{DateTime, Value};
+    use std::num::NonZeroU8;
+    let lit = |sql: &str| {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let rex = root(&p).clone();
+        let RexOp::Lit { value, .. } = rex.op() else {
+            panic!("{sql}: not a literal: {}", p.dump());
+        };
+        (value.clone(), rex.ty().clone())
+    };
+    let jan = NonZeroU8::new(1).unwrap();
+    let of = |s| PartiqlShape::of(s);
+    assert_eq!(
+        lit("DATE '2024-01-01'"),
+        (
+            Value::from(DateTime::from_ymd(2024, jan, 1)),
+            of(Static::Date)
+        )
+    );
+    assert_eq!(
+        lit("TIME '12:30:00.25'"),
+        (
+            Value::from(DateTime::from_hms_nano(12, 30, 0, 250_000_000)),
+            of(Static::Time(6))
+        )
+    );
+    assert_eq!(lit("TIME (3) '12:30:00'").1, of(Static::Time(3)));
+    assert_eq!(
+        lit("TIME WITHOUT TIME ZONE '12:30:00'").1,
+        of(Static::Time(6))
+    );
+    assert_eq!(
+        lit("TIME WITH TIME ZONE '12:30:00+01:00'"),
+        (
+            Value::from(DateTime::from_hms_nano_tz(12, 30, 0, 0, Some(1), Some(0))),
+            of(Static::TimeTz(6))
+        )
+    );
+    assert_eq!(lit("TIME '12:30:00-01:00'").1, of(Static::TimeTz(6)));
+    assert_eq!(
+        lit("TIMESTAMP '2024-01-01 00:00:00'"),
+        (
+            Value::from(DateTime::from_ymdhms_nano_offset_minutes(
+                2024, jan, 1, 0, 0, 0, 0, None
+            )),
+            of(Static::Timestamp(6))
+        )
+    );
+    assert_eq!(
+        lit("TIMESTAMP(0) WITH TIME ZONE '2024-01-01 00:00:00+00:00'"),
+        (
+            Value::from(DateTime::from_ymdhms_nano_offset_minutes(
+                2024,
+                jan,
+                1,
+                0,
+                0,
+                0,
+                0,
+                Some(0)
+            )),
+            of(Static::TimestampTz(0))
+        )
+    );
+    assert_eq!(
+        lit("TIMESTAMP '2024-01-01 00:00:00+05:45'").1,
+        of(Static::TimestampTz(6))
+    );
+    // Inside a collection literal too.
+    assert_eq!(ty("[DATE '2024-01-01']"), array(of(Static::Date)));
+}
+
+/// A datetime literal the reference rejects is an error node: text that is not a value of its
+/// type is an internal error there, a precision out of range an invalid type; an interval or
+/// a type form the reference does not parse is not implemented.
+///
+/// Only text not of the literal's form (`DATE ':2'`) has a typing record (`tpc_h/tpc-h-03`).
+/// The other rows follow the reference's parser and planner source, not a record: a record
+/// that disagrees with one of them is new information, not a regression.
+#[test]
+fn datetime_literals_the_reference_rejects() {
+    for (sql, code) in [
+        ("DATE '2023-02-29'", ProblemCode::InternalError),
+        ("DATE ':2'", ProblemCode::InternalError),
+        ("TIME '24:00:00'", ProblemCode::InternalError),
+        ("TIME WITH TIME ZONE '12:00:00'", ProblemCode::InternalError),
+        (
+            "TIME WITHOUT TIME ZONE '12:00:00+01:00'",
+            ProblemCode::InternalError,
+        ),
+        (
+            "TIMESTAMP '2024-01-01T00:00:00'",
+            ProblemCode::InternalError,
+        ),
+        (
+            "TIMESTAMP '2024-01-01 00:00:00-00:00'",
+            ProblemCode::InternalError,
+        ),
+        // The reference's parser rejects this as it rejects malformed text; this planner reports
+        // the code of a CAST target's precision instead, on purpose (see `convert/datetime.rs`).
+        ("TIME (10) '12:00:00'", ProblemCode::InvalidType),
+        ("INTERVAL '1' DAY", ProblemCode::NotImplemented),
+        ("DATE (3) '2024-01-01'", ProblemCode::NotImplemented),
+    ] {
+        let (p, problems) = plan(sql);
+        assert_eq!(problems, vec![code], "{sql}");
+        assert!(
+            matches!(root(&p).op(), RexOp::Error { .. }),
+            "{sql}: {}",
+            p.dump()
+        );
+    }
+}
+
 #[test]
 fn collections_collapse_their_element_types() {
     assert_eq!(ty("[1, 2]"), array(int()));
@@ -458,7 +577,7 @@ fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
         "SELECT v FROM UNPIVOT {'a': 1} AS v",
         "PIVOT x.a AT x.b FROM t AS x ORDER BY x.a",
         "SELECT LAG(x.a) OVER (ORDER BY x.a) AS l FROM t AS x",
-        "DATE '2020-01-01'",
+        "INTERVAL '1' DAY",
     ] {
         let (_, problems) = plan(sql);
         assert!(problems.contains(&ProblemCode::NotImplemented), "{sql}");
@@ -468,7 +587,7 @@ fn constructs_of_later_slices_are_reported_and_planned_as_errors() {
 #[test]
 fn listeners_decide_whether_planning_stops() {
     let parse = |sql| partiql_parser::Parser::default().parse(sql).unwrap();
-    let both = parse("[nope, DATE '2020-01-01']");
+    let both = parse("[nope, INTERVAL '1' DAY]");
     let mut keep = Collector::default();
     assert!(Planner::default()
         .plan(&session(), &both, &mut keep)
