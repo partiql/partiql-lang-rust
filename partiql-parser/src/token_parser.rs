@@ -48,12 +48,12 @@ impl<'input, 'tracker> TokenParser<'input, 'tracker> {
 
     /// Unbuffer and return the least-recently consumed [`Token`]. Never buffers new tokens.
     #[inline]
-    pub fn flush_1(&mut self) -> Option<BufferedToken<'input>> {
+    pub fn flush_first(&mut self) -> Option<BufferedToken<'input>> {
         self.consumed_c = self.consumed_c.saturating_sub(1);
         self.buffered.pop_front()
     }
 
-    /// Unbuffer and return the all consumed [`Token`]s. Never buffers new tokens.
+    /// Unbuffer and return all consumed [`Token`]s. Never buffers new tokens.
     #[inline]
     pub fn flush(&mut self) -> Vec<BufferedToken<'input>> {
         self.flush_from(0)

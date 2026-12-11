@@ -313,7 +313,7 @@ where
             self.buff.pop_front()
         } else {
             match self.parser.consume() {
-                Some(Ok(())) => match self.parser.flush_1() {
+                Some(Ok(())) => match self.parser.flush_first() {
                     None => None,
                     Some(token) => {
                         let (tok, buffered) = self.parse_fn_expr(token, 0);
@@ -484,7 +484,7 @@ where
                                         &buffered,
                                         is_nested,
                                         patterns,
-                                        Some(replacement.clone()),
+                                        Some(&replacement),
                                     );
                                     kept.push(Some(replacement));
                                 }
@@ -517,6 +517,11 @@ where
 
         // Rewrite the consumed tokens as per the substitution list
         let toks = self.parser.flush_from(mark);
+        debug_assert_eq!(
+            kept.len() + 1,
+            toks.len(),
+            "one kept entry per token after `(`"
+        );
         Ok(match pattern {
             None => Self::keep_tokens(toks, kept),
             Some(subs) => Self::rewrite_tokens(toks, subs),
@@ -555,7 +560,7 @@ where
         buffered: &BufferedToken<'input>,
         is_nested: bool,
         patterns: Vec<(&'input [FnExprArgMatch<'input>], Substitutions<'input>)>,
-        token_replacement: Option<Vec<SpannedToken<'input>>>,
+        token_replacement: Option<&[SpannedToken<'input>]>,
     ) -> Vec<(&'input [FnExprArgMatch<'input>], Substitutions<'input>)> {
         // TODO replace with Vec#retain_mut when stable
         // See https://github.com/rust-lang/rust/issues/90829
@@ -565,7 +570,7 @@ where
                 match self.match_arg(buffered, is_nested, subs.is_empty(), args) {
                     ArgMatch::Failed => None,
                     ArgMatch::Consume(n) => {
-                        subs.push(token_replacement.clone());
+                        subs.push(token_replacement.map(<[_]>::to_vec));
                         args.get(n..).map(|a| (a, subs))
                     }
                     ArgMatch::Replace((n, r)) => {

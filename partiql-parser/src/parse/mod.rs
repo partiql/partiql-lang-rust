@@ -3167,7 +3167,27 @@ mod tests {
                     shape(&plain).replacen("POSITIOM", "POSITION", 1),
                     "{q}"
                 );
-                assert!(shape(q).contains("In"), "{q}: {}", shape(q));
+                assert!(
+                    shape(q).contains("node: Positional(In("),
+                    "{q}: {}",
+                    shape(q)
+                );
+            }
+        }
+
+        // Known gap, pinned so that a fix shows up here: an aggregation call without `ALL` or
+        // `DISTINCT` followed by more operands of a special form leaves the form's `(`/`)`
+        // count off, and the statement is a syntax error.
+        #[test]
+        fn aggregation_call_before_more_operands_is_an_error() {
+            for q in [
+                "CAST(COUNT(a) AS INT)",
+                "CAST(COUNT(*) AS INT)",
+                "CAST(SUM(x) AS DECIMAL(7, 2))",
+                "SUBSTRING(MAX(x) FROM 1)",
+                "SUBSTRING(MAX(x) FROM 1 FOR 2)",
+            ] {
+                assert!(parse_partiql(q).is_err(), "{q}: {}", shape(q));
             }
         }
 
@@ -3196,11 +3216,17 @@ mod tests {
         #[test]
         fn many_special_forms_in_one_argument() {
             // Time against the same statement with plain calls of as many tokens, so that the
-            // bound holds in debug and release builds and on a slow host alike.
+            // bound holds in debug and release builds and on a slow host alike; the shortest of
+            // three runs each, so that a stall while tests run in parallel does not count.
             fn time(q: &str) -> std::time::Duration {
-                let start = std::time::Instant::now();
-                assert!(parse_partiql(q).is_ok(), "{q:.40}");
-                start.elapsed()
+                (0..3)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        assert!(parse_partiql(q).is_ok(), "{q:.40}");
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap()
             }
             let list = |item: &str| format!("[{}]", vec![item; 20_000].join(", "));
             let (casts, calls) = (list("CAST(a AS INT)"), list("f(a, b)"));
