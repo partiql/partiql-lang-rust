@@ -2521,12 +2521,22 @@ mod tests {
                 "t1 IN ((1, 2), (3, 4))",
                 "t1 IN (t2) || ')'",
                 "t1 IN (t2).a",
+                // Text that opens and closes with parentheses, but is an operation.
+                "t1 IN (t2) || (t3)",
+                "t1 IN (t2) || f(t3)",
+                "t1 IN (t2) + (1)",
                 "t1 IN ((g MATCH (n)))",
             ] {
                 assert!(!wrapped(q), "{q}");
             }
             // Without parentheses, the value is the right side itself.
-            for q in ["t1 IN true", "t1 IN t2"] {
+            for q in [
+                "t1 IN true",
+                "t1 IN t2",
+                "t1 IN {}",
+                "t1 IN []",
+                "t1 IN <<>>",
+            ] {
                 match parse_expr(q) {
                     ast::Expr::In(i) => assert!(!matches!(*i.node.rhs, ast::Expr::List(_)), "{q}"),
                     other => panic!("{q}: {other:?}"),

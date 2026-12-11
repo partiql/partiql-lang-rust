@@ -1353,11 +1353,11 @@ ExprPrecedence09: Synth<ast::Expr> = {
     },
     // `x IN (e)`: a lone parenthesized value is a list of it (see `in_rhs`)
     <lo:@L> <l:ExprPrecedence09> "IN" <rlo:@L> <r:ExprPrecedence08> <hi:@R> => {
-       let rhs = in_rhs(state, input, r.data, rlo, hi);
+       let rhs = in_rhs(state, input, r, rlo, hi);
        Synth::empty(ast::Expr::In( state.node(ast::In{ lhs: Box::new(l.data), rhs: Box::new(rhs) }, lo..hi) ))
     },
     <lo:@L> <l:ExprPrecedence09> "NOT" "IN" <rlo:@L> <r:ExprPrecedence08> <hi:@R> => {
-       let rhs = in_rhs(state, input, r.data, rlo, hi);
+       let rhs = in_rhs(state, input, r, rlo, hi);
        let in_expr = ast::Expr::In( state.node(ast::In{ lhs: Box::new(l.data), rhs: Box::new(rhs) }, lo..hi) );
        Synth::empty(ast::Expr::UniOp(
            state.node(ast::UniOp {
@@ -1568,7 +1568,7 @@ WindowPartitionBy: Vec<Box<ast::Expr>> = {
 }
 
 ExprTerm: Synth<ast::Expr> = {
-    <s:SubQuery> => Synth::empty(s),
+    <s:SubQuery> => Synth::parenthesized(s),
     <lo:@L> <lit:Literal> <hi:@R> => Synth::lit(ast::Expr::Lit( state.node(lit, lo..hi) )),
     <v:VarRefExpr> => Synth::empty(v),
     <m:ExprTermMap> => Synth::empty(m),

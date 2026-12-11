@@ -12,6 +12,10 @@ bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub(crate) struct Attrs: u8 {
         const LIT = 0b0000_0001;
+        /// A parenthesized expression, `( e )`: set where it is reduced and dropped by every
+        /// rule that builds a node around it, so it holds only for a value written alone in
+        /// parentheses.
+        const PAREN = 0b0000_0010;
 
         const INTERSECTABLE = Self::LIT.bits();
         const UNIONABLE = 0;
@@ -49,6 +53,11 @@ impl<T> Synth<T> {
         Self::new(data, Attrs::LIT)
     }
 
+    #[inline]
+    pub fn parenthesized(data: T) -> Self {
+        Self::new(data, Attrs::PAREN)
+    }
+
     pub fn map_data<U>(self, f: impl FnOnce(T) -> U) -> Synth<U> {
         let Self { data, attrs } = self;
         let data = f(data);
@@ -59,7 +68,9 @@ impl<T> Synth<T> {
 impl<T> FromIterator<Synth<T>> for Synth<Vec<T>> {
     #[inline]
     fn from_iter<I: IntoIterator<Item = Synth<T>>>(iter: I) -> Synth<Vec<T>> {
-        let mut attrs = Attrs::all();
+        // The identity of `synthesize`: every intersectable attribute, no unionable one (not
+        // `Attrs::all()`, which would mark an empty collection as parenthesized).
+        let mut attrs = Attrs::INTERSECTABLE;
         let iterator = iter.into_iter().map(|Synth { data, attrs: a }| {
             attrs = attrs.synthesize(a);
             data
@@ -648,28 +659,35 @@ pub(crate) fn bare_map_var() -> ast::VarRef {
 /// list of that one value spanning the parentheses (`x IN (1)` is `x IN [1]`), as the reference
 /// reads it, unless the value is a query, an array written `[..]` or a bag written `<<..>>`.
 /// A graph match, a bag of bindings, is kept as a query is. A row written `(a, b)` is no array,
-/// so `x IN ((1, 2))` is `x IN [[1, 2]]`, and an embedded document is a literal, so
-/// ``x IN (`[1]`)`` is `x IN [`[1]`]`. Without the parentheses (`x IN e`) the value is the
-/// collection itself. `rhs` was parsed from `text[lo..hi]`; the parentheses of a lone value
-/// make no node, so its node is narrower than that text.
+/// so `x IN ((1, 2))` is `x IN [(1, 2)]`, and an embedded document is a literal, so
+/// ``x IN (`[1]`)`` is `x IN [`[1]`]`. Without the parentheses (`x IN e`), or with `e` in an
+/// operation (`x IN (a) || b`), the value is the collection itself.
+///
+/// The grammar marks the value written alone in parentheses ([`Attrs::PAREN`]). Whether a
+/// list or a bag is written `[..]` or `<<..>>` is read from its own text, `text` at its
+/// location: the parentheses around it make it an expression of a query, which carries no
+/// attributes. Every list and bag node has a location; one without would be a parser bug,
+/// and is then kept as it is (the old meaning of `x IN e`). The list made spans
+/// `text[lo..hi]`, the parentheses included.
 pub(crate) fn in_rhs<Id: NodeIdGenerator>(
     state: &mut ParserState<'_, Id>,
     text: &str,
-    rhs: Expr,
+    rhs: Synth<Expr>,
     lo: ByteOffset,
     hi: ByteOffset,
 ) -> Expr {
-    let located = |e: &Expr| {
-        state
-            .locations
-            .get(&e.id())
-            .map(|l| (l.start.0.to_usize(), l.end.0.to_usize()))
-    };
+    let Synth { data: rhs, attrs } = rhs;
+    if !attrs.contains(Attrs::PAREN) {
+        return rhs;
+    }
     // A list or a bag is kept when written as an array or a bag, not as a row `(a, b)`.
     let constructor = |e: &Expr| {
-        located(e)
-            .and_then(|(start, end)| text.get(start..end))
-            .is_some_and(|t| t.starts_with('[') || t.starts_with("<<"))
+        let located = state.locations.get(&e.id());
+        debug_assert!(located.is_some(), "a list or bag without a location: {e:?}");
+        located.is_none_or(|l| {
+            text.get(l.start.0.to_usize()..l.end.0.to_usize())
+                .is_some_and(|t| t.starts_with('[') || t.starts_with("<<"))
+        })
     };
     let kept = match &rhs {
         Expr::Error | Expr::Query(_) | Expr::GraphMatch(_) => true,
@@ -678,24 +696,13 @@ pub(crate) fn in_rhs<Id: NodeIdGenerator>(
         _ => false,
     };
     if kept {
-        return rhs;
-    }
-    let (start, end) = (lo.to_usize(), hi.to_usize());
-    let parenthesized = text
-        .get(start..end)
-        .is_some_and(|t| t.starts_with('(') && t.ends_with(')'))
-        && state
-            .locations
-            .get(&rhs.id())
-            .is_some_and(|l| l.start.0.to_usize() > start || l.end.0.to_usize() < end);
-    if parenthesized {
+        rhs
+    } else {
         Expr::List(state.node(
             ast::List {
                 values: vec![Box::new(rhs)],
             },
             lo..hi,
         ))
-    } else {
-        rhs
     }
 }
