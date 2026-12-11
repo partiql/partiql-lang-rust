@@ -2466,6 +2466,92 @@ mod tests {
             parse!(r"a in [1,2,3,4]");
         }
 
+        /// The right side of `IN`, parenthesized and alone, is a list of it (spanning the
+        /// parentheses), unless it is a query or already a collection; without the parentheses
+        /// it is the collection itself.
+        #[test]
+        fn expr_in_parenthesized_value_is_a_list() {
+            /// Whether the right side of the `IN` (or `NOT IN`) of `q` is a list made of the
+            /// parenthesized value: a list of one, spanning from the `(` after `IN`.
+            fn wrapped(q: &str) -> bool {
+                let parsed = parse_partiql(q).unwrap();
+                let ast::Statement::Query(top) = &parsed.statements[0].node else {
+                    panic!("{q}")
+                };
+                let ast::QuerySet::Expr(e) = &top.query.node.set.node else {
+                    panic!("{q}")
+                };
+                let i = match &**e {
+                    ast::Expr::In(i) => i,
+                    ast::Expr::UniOp(u) => match &*u.node.expr {
+                        ast::Expr::In(i) => i,
+                        other => panic!("{q}: {other:?}"),
+                    },
+                    other => panic!("{q}: {other:?}"),
+                };
+                let ast::Expr::List(l) = &*i.node.rhs else {
+                    return false;
+                };
+                let at = q.find("IN").unwrap();
+                let paren = at + q[at..].find('(').unwrap();
+                let loc = parsed.locations.get(&l.id).expect("located");
+                l.node.values.len() == 1
+                    && loc.start.0.to_usize() == paren
+                    && loc.end.0.to_usize() == q.rfind(')').unwrap() + 1
+            }
+            for q in [
+                "t1 IN ( true )",
+                "t1 IN (t2)",
+                "t1 IN ((t2))",
+                "t1 IN (t2.a)",
+                "t1 IN ({'a': 1})",
+                "t1 IN (1 + 2)",
+                "t1 IN (-1)",
+                "t1 NOT IN (t2)",
+                // A row is no array; an embedded document and an operation are values.
+                "t1 IN ((1, 2))",
+                "t1 IN ((t2, 3))",
+                "t1 IN (`[1, 2]`)",
+                "t1 IN ([1, 2] || [3])",
+            ] {
+                assert!(wrapped(q), "{q}");
+            }
+            for q in [
+                "t1 IN (SELECT a FROM t)",
+                "t1 IN ([1, 2])",
+                "t1 IN ([t2])",
+                "t1 IN (<<1>>)",
+                "t1 IN (<<t2>>)",
+                // Inner parentheses only group: the value is still an array or a bag.
+                "t1 IN (([1, 2]))",
+                "t1 IN ((<<1>>))",
+                "t1 IN (1, 2)",
+                "t1 IN ((1, 2), (3, 4))",
+                "t1 IN (t2) || ')'",
+                "t1 IN (t2).a",
+                // Text that opens and closes with parentheses, but is an operation.
+                "t1 IN (t2) || (t3)",
+                "t1 IN (t2) || f(t3)",
+                "t1 IN (t2) + (1)",
+                "t1 IN ((g MATCH (n)))",
+            ] {
+                assert!(!wrapped(q), "{q}");
+            }
+            // Without parentheses, the value is the right side itself.
+            for q in [
+                "t1 IN true",
+                "t1 IN t2",
+                "t1 IN {}",
+                "t1 IN []",
+                "t1 IN <<>>",
+            ] {
+                match parse_expr(q) {
+                    ast::Expr::In(i) => assert!(!matches!(*i.node.rhs, ast::Expr::List(_)), "{q}"),
+                    other => panic!("{q}: {other:?}"),
+                }
+            }
+        }
+
         #[test]
         fn expr_between() {
             parse!(r"a between 2 and 3");

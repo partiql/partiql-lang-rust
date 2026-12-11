@@ -644,6 +644,8 @@ where
                 let args = if is_init_arg { &args[1..] } else { &args }.to_owned();
                 ArgMatch::Replace((1, args))
             }
+            // A synthesized token has no width (`s..s`): the typed planner (partiql-irgen) tells
+            // the default characters of `TRIM(<spec> FROM x)` from written ones by this.
             (Synthesize(syn), ((s, _, _), _)) => match &matchers.get(1) {
                 Some(_m) => match self.match_arg(tok, false, false, &matchers[1..]) {
                     ArgMatch::Failed => ArgMatch::Failed,

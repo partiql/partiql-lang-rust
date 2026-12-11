@@ -88,6 +88,7 @@ basics/expr-24
 basics/expr-25
 basics/expr-26
 basics/expr-27
+basics/expr-30
 basics/expr-31
 basics/expr-32
 basics/expr-33
@@ -319,6 +320,7 @@ tpc_ds/query38
 tpc_ds/query41
 tpc_ds/query42
 tpc_ds/query43
+tpc_ds/query44
 tpc_ds/query45
 tpc_ds/query46
 tpc_ds/query48
@@ -353,6 +355,8 @@ tpc_ds/query93
 tpc_ds/query96
 tpc_ds/query97
 tpc_ds/tpc-ds-01
+tpc_h/tpc-h-07
+tpc_h/tpc-h-08
 tpc_h/tpc-h-09
 tpc_h/tpc-h-17
 tpc_h/tpc-h-21
