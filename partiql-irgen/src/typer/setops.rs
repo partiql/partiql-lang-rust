@@ -333,8 +333,8 @@ impl Typer<'_> {
             return Some(rex);
         }
         // An absent value (`NULL`, `MISSING`) holds no row, so its cast changes no names: it is
-        // cast to any target, a row too. A row inside a collection or map would be cast whole:
-        // not rebuilt yet.
+        // cast to any target, a row too. A row inside a collection or map is cast whole, with
+        // the value that holds it.
         let absent = matches!(rex.ty(), PartiqlShape::Undefined);
         let targets = match shapes::row_fields(target) {
             Some(targets) if !absent => targets,

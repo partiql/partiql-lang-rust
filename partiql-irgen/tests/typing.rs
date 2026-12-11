@@ -2962,7 +2962,7 @@ fn an_unresolved_exclude_variable_names_both_causes() {
 }
 
 #[test]
-fn a_row_in_a_collection_of_a_side_is_not_cast_whole() {
+fn a_renamed_row_in_a_collection_of_a_side_is_not_cast() {
     for sql in [
         "SELECT {'a': <<{'x': a}>>} AS s FROM t UNION SELECT {'a': <<{'y': a}>>} AS s FROM t",
         "SELECT [{'x': a}] AS s FROM t UNION SELECT [{'y': CAST(a AS BIGINT)}] AS s FROM t",
