@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797025159088,
+  "lastUpdate": 1797027183006,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -63739,6 +63739,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16793,
             "range": "± 131",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "200497e3d8796c3f6d1c913e30da17f7a2e0c744",
+          "message": "feat(irgen): type the remaining OUTER set-operation shapes (#828)\n\n* feat(irgen): type the remaining OUTER set-operation shapes\n\nAs the reference typer types them:\n\n- An OUTER UNION has as many columns as its wider side, a failed side\n  having none. The i-th (from 0) is named as both sides name it, else\n  `_i`, and has the type of both sides' columns when that is one type,\n  else DYNAMIC; a column on one side only is DYNAMIC, named `_i`. So an\n  OUTER UNION of one failed side is typed (one DYNAMIC column `_0`) and\n  typing goes on past it. OUTER INTERSECT and EXCEPT are named by their\n  left side.\n- An OUTER side of another set operation is retyped with its sides also\n  when they differ: under an OUTER operation a value is cast only where a\n  CAST from its kind to the column's is allowed and kept as it is\n  otherwise, and a row is rebuilt with the column's names, or kept when it\n  has another number of fields.\n- Retyping an OUTER side over a failed side still reports NOT_IMPLEMENTED,\n  as the reference typer reports it there too.\n\nRefs #800\n\n* fix(irgen): retype a replaced WITH reference under OUTER as its copy\n\n- Under an OUTER set operation, a WITH reference replaced for its depth\n  (an error node) is kept or cast as its copy's type is, so both typings\n  keep and drop the same parts.\n- The problem for an OUTER side over a failed side says \"a failed side\":\n  any error side triggers it. The docs say the reference goes on typing\n  past it.\n- Tests: a nested row of another number of fields kept in a rebuilt row,\n  a DISTINCT side, a set operation nested in the OUTER side, and a\n  DYNAMIC row cast whole.\n- CHANGELOG: nested OUTER sides are retyped.\n\nRefs #800\n\n* test(irgen): pin a replaced WITH reference under an OUTER side end to end\n\nA planner-level test: the reference is kept as its copy (a BAG casts to no\nINT) at every depth, the replaced one too. Doc wording for the failed-side\ncheck and the unit test's cast case.\n\nRefs #800\n\n* fix(irgen): keep typing past a failed side under an OUTER side\n\nAddresses the review of #828:\n\n- Retyping a failed side under an OUTER side reports NOT_IMPLEMENTED,\n  keeps the side and goes on, once for each failed side retyped at each\n  set operation that retypes it, as the reference typer does. An enclosing\n  set operation no longer reports a schema problem and an internal error.\n- Under an OUTER side, a DYNAMIC or VARIANT value is cast whole to a\n  column that holds rows in a collection or map, as NULL already was.\n- The `set_operand` doc no longer says typed OUTER UNION sides always\n  share their names.\n\nRefs #800\n\n* test(irgen): validate the plan of a DYNAMIC row cast whole under an OUTER side\n\nA spread typed DYNAMIC now validates (#822), so the test checks the plan.\n\nRefs #800\n\n* fix(irgen): retype rows under an OUTER side as other sides are retyped\n\nUnder an OUTER side, a value that holds a row in a collection or map is\nnow cast whole when the rows' names agree, and a row that is not written\nas a constructor is rebuilt from its fields read by key, as for a side of\na set operation that is not OUTER. What cannot be retyped names its cause.\n\nA rebuilt row with a field kept as it is is typed by its fields, so the\nplan's type matches its value. A DISTINCT under an OUTER side takes its\ninput's schema. The failed-side message no longer says \"not implemented\nyet\", and a comment notes where retyping OUTER sides departs from\nRFC 0007. Changelog wording and two small cleanups.\n\n* docs(irgen): list the OUTER shapes now typed, and note costs and names\n\nThe crate docs no longer list an OUTER UNION with one failed side, or an\nOUTER side whose sides differ, as NOT_IMPLEMENTED. They now say that an\nenclosing set operation casts an OUTER side's sides, which departs from\nRFC 0007, and that a failed side under an OUTER side still reports\nNOT_IMPLEMENTED. Doc notes say that OUTER UNION column names can repeat,\nand what the error-side walk costs.",
+          "timestamp": "2026-12-11T13:58:25-08:00",
+          "tree_id": "883206701975aa2c222939126cdb7dceaff43ec9",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/200497e3d8796c3f6d1c913e30da17f7a2e0c744"
+        },
+        "date": 1797027181653,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 536211,
+            "range": "± 4857",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 835473,
+            "range": "± 5603",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 802511,
+            "range": "± 3756",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 830723,
+            "range": "± 5319",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 804446,
+            "range": "± 5570",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 830938,
+            "range": "± 4043",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 811250,
+            "range": "± 4925",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 877236,
+            "range": "± 16022",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 814161,
+            "range": "± 17646",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 871578,
+            "range": "± 16436",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1055870,
+            "range": "± 10722",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1368604,
+            "range": "± 11402",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1897212,
+            "range": "± 27391",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1205549,
+            "range": "± 11218",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1530820,
+            "range": "± 15758",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2058483,
+            "range": "± 11751",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3770,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 36474,
+            "range": "± 266",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 71066,
+            "range": "± 332",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1119,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15219,
+            "range": "± 98",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 31275,
+            "range": "± 156",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 49190,
+            "range": "± 341",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 764314,
+            "range": "± 3734",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1550087,
+            "range": "± 8068",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12880721,
+            "range": "± 64387",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 80476082,
+            "range": "± 615189",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 158276134,
+            "range": "± 546270",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 493494481,
+            "range": "± 9575737",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 402957819,
+            "range": "± 833120",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7910,
+            "range": "± 42",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2377,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 274,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 585,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1832,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5466,
+            "range": "± 27",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13787,
+            "range": "± 71",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 20032,
+            "range": "± 91",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 16891,
+            "range": "± 106",
             "unit": "ns/iter"
           }
         ]
