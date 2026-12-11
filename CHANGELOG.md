@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-parser: on the right of `IN`, a lone parenthesized value is now a one-element list, as in the reference: `x IN (e)` parses as `x IN [e]` (`In.rhs` is an `Expr::List`). Queries, arrays and bags written as such, and `x IN (a, b)`, are unchanged; a row is a value (`x IN ((1, 2))` is `x IN [(1, 2)]`). Write `x IN e` for the old meaning.
+- partiql-ast: the pretty printer writes an operation that binds more tightly than `IN` on its right without parentheses, and a graph match on its own there in two pairs.
 - *BREAKING* partiql-parser: `Parsed`'s `ast` field replaced by `statements: Vec<AstNode<Statement>>`. The `Item` enum is renamed to `Statement` with bare variants (`Statement::Query(TopLevelQuery)`, `Statement::Ddl(DdlOp)`, `Statement::Dml(Dml)`). The single-field `Ddl` wrapper struct is removed; `DdlOp` is held directly. Code that accessed `parsed.ast` must now use `parsed.statements[0]` and match on `Statement` variants.
 - *BREAKING* partiql-parser: `INSERT` and `INTO` are now reserved keywords (per SQL:2003), so they can no longer be used as bare identifiers. A query such as `SELECT x AS into FROM t` must now quote the identifier (`"into"`).
 - *BREAKING* partiql-catalog: `ReadOnlyCatalog` gains a required `fn name(&self) -> &str`. External implementors must add it.

@@ -1,5 +1,4 @@
 # Fixture inputs the typed planner does not pass yet, with the reason (see src/ledger.rs).
-basics/expr-30: the parser does not keep the parentheses of IN (x), which make x a list
 tpc_ds/query05: interval literals are not planned yet (partiql_value holds no interval value)
 tpc_ds/query12: the reference does not parse the text
 tpc_ds/query14: the reference does not parse the text

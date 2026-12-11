@@ -1279,3 +1279,28 @@ fn global_across_runs() {
         assert_eq!(parse_ion(expected), run);
     }
 }
+
+/// `x IN (e)`: a value written alone in parentheses is a list of that value, so `1 IN (d.arr)`
+/// tests 1 against the array itself and `1 IN d.arr` against its elements.
+#[test]
+fn in_a_parenthesized_value() {
+    let data = [("data", "[{n: 1, arr: [1, 2]}]")];
+    for (query, expected) in [
+        ("SELECT VALUE d.n IN (1) FROM data AS d", "$bag::[true]"),
+        (
+            "SELECT VALUE d.n NOT IN (1) FROM data AS d",
+            "$bag::[false]",
+        ),
+        ("SELECT VALUE d.n IN (2) FROM data AS d", "$bag::[false]"),
+        ("SELECT VALUE 1 IN (d.arr) FROM data AS d", "$bag::[false]"),
+        ("SELECT VALUE 1 IN d.arr FROM data AS d", "$bag::[true]"),
+        (
+            "SELECT VALUE [1, 2] IN (d.arr) FROM data AS d",
+            "$bag::[true]",
+        ),
+        ("SELECT VALUE 1 IN (NULL) FROM data AS d", "$bag::[null]"),
+        ("SELECT VALUE 1 IN (MISSING) FROM data AS d", "$bag::[null]"),
+    ] {
+        assert_vm_eval(query, &data, expected);
+    }
+}
