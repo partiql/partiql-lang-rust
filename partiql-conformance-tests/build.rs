@@ -10,8 +10,12 @@ fn main() -> miette::Result<()> {
 
     // The generated tests are formatted here: `cargo fmt` skips them (`tests/mod.rs`), so that it
     // runs on a checkout where they have not been generated yet. Formatting is for reading only:
-    // without `rustfmt`, or when it fails, the build goes on with a warning.
-    match Command::new("rustfmt")
+    // without `rustfmt`, or when it fails, the build goes on with a warning. As `cargo fmt` does,
+    // `RUSTFMT` names the binary. Cargo gives a build script no edition, so this is the
+    // workspace's (`edition` in the root `Cargo.toml`).
+    let rustfmt = std::env::var_os("RUSTFMT").unwrap_or_else(|| "rustfmt".into());
+    println!("cargo:rerun-if-env-changed=RUSTFMT");
+    match Command::new(rustfmt)
         .args(["--edition", "2021", "tests/partiql_tests/mod.rs"])
         .status()
     {
