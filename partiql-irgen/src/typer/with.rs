@@ -5,17 +5,23 @@
 //!   (a FROM source, an expression, a nested query block); a name resolves to an element after
 //!   every scope's bindings and before a qualified name, so a FROM source, which looks tables
 //!   up first, takes a table of the same name over an element;
-//! - elements may share a name, which the reference typer (release 1.6.1) does not check: a
-//!   name resolves to the first element it matches (a regular name ignoring case, a delimited
-//!   one not), and a later element of that name is typed and kept, reporting its problems, but
-//!   is found only by a name that matches no earlier element (a delimited one);
+//! - elements may share a name. SQL does not allow that, and neither the reference typer
+//!   (release 1.6.1) nor its parser checks it, `WITH RECURSIVE` included, so this is a deliberate
+//!   extension: a name resolves to the first element it matches (a regular name ignoring case,
+//!   a delimited one not). A later element of that name is typed and kept, reporting its own
+//!   problems, but is found only by a name that matches no earlier element (a delimited one);
+//!   nothing is reported for an element a name never reaches;
 //! - a reference retypes the element where it is, which reports again each `ALWAYS_MISSING` of
-//!   a call (`tpc_ds/query75`) and, as the reference typer (release 1.6.1) does, which no typing
-//!   result records, `INVALID_EXCLUDE_PATH` once for each of the element's exclusions (the paths
-//!   of one binding), a valid one too; not for those under a call's argument, a cast's operand
-//!   or an aggregation call, which retyping does not reach ([`Typer::with_reference`]). These
-//!   repeats double with each level an element is inlined twice; past `MAX_PROBLEMS` they stop
-//!   quietly ([`Typer::can_repeat`]), so they never fail a statement;
+//!   a call (`tpc_ds/query75`). It also checks each of the element's exclusions (the paths of
+//!   one binding) again. That check expects a root not yet resolved, and a retyped root is
+//!   resolved, so a valid path is reported too: `INVALID_EXCLUDE_PATH` once per exclusion per
+//!   reference. This is a quirk of the reference typer (release 1.6.1), kept for parity, which
+//!   no typing result records. Retyping does not reach what is in a [`Typer::opaque`] context
+//!   ([`Typer::with_reference`]). An EXCLUDE root that does not resolve is dropped from the plan
+//!   where the element is typed, so it is not checked again: here this typer deliberately
+//!   differs from the reference typer, which fails there with an internal error. The repeats
+//!   double with each level an element is inlined twice; past `MAX_PROBLEMS` they stop quietly
+//!   ([`Typer::can_repeat`]), so they never fail a statement;
 //! - the plan keeps the elements in a `RelWith` over the statement's query, typed as that
 //!   query's relation; each element's own type there is the type of the statement's
 //!   `SELECT VALUE`, as the reference records it (its query's relation keeps its own type). So
@@ -31,8 +37,8 @@
 //! found by its name only, after the bindings of every other scope, with a name lookup charged
 //! as among inlined elements, never as the binding that has a field of an unqualified name nor
 //! by a qualified name. A name that matches several elements binds twice in their scope, so it
-//! is ambiguous and not found, as in the reference typer without inlining. Each element in the `RelWith` keeps its own query's type, as a lowering
-//! reads it. With no copies, planning charges no more of [`crate::MAX_PLAN_SIZE`] than when
+//! is ambiguous and not found, as in the reference typer without inlining. Each element in the
+//! `RelWith` keeps its own query's type, as a lowering reads it. With no copies, planning charges no more of [`crate::MAX_PLAN_SIZE`] than when
 //! inlined and the plan nests no deeper, so past [`crate::MAX_PLAN_SIZE`] or
 //! [`crate::MAX_NESTING`] a statement may plan as variables where it does not when inlined.
 //! But each element carries the earlier element's type one level deeper, so a chain of
@@ -314,7 +320,7 @@ impl Typer<'_> {
         self.report(
             ProblemCode::InvalidExcludePath,
             format!(
-                "an EXCLUDE in the WITH element {} matches nothing where the element is \
+                "an EXCLUDE in the WITH element {} is checked again where the element is \
                  referenced",
                 crate::convert::quoted(name)
             ),

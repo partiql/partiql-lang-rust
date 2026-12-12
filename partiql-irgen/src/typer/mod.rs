@@ -98,8 +98,9 @@ pub(crate) struct Typer<'s> {
     set_op_failed: Option<&'static str>,
     /// How many calls, casts, simple CASE comparisons and aggregation calls the expression being
     /// typed is an argument or operand of (see [`with`]: what retyping an inlined WITH element
-    /// does not reach). The set of such contexts is the one `tpc_ds/query75` records, kept for parity; others (a searched
-    /// CASE branch, a constructor, a path root) have no record and are not opaque.
+    /// does not reach). The set of such contexts is the one `tpc_ds/query75` records, kept for
+    /// parity; others (a searched CASE branch, a constructor, a path root) have no record and
+    /// are not opaque.
     opaque: usize,
     /// The `ALWAYS_MISSING` problems reported outside of any [`Typer::opaque`] context so far:
     /// those that retyping the expression again would report again (see [`with`]).

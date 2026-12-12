@@ -67,8 +67,9 @@ pub enum ProblemCode {
     /// reference typing results (`excludeCases/024`); the path is kept in the plan. Also
     /// reported, with [`ProblemCode::VarRefNotFound`], for a path whose variable is no binding
     /// or is ambiguous: that path is dropped from the plan, so it excludes nothing. An `EXCLUDE`
-    /// in an inlined WITH element is reported once more for each reference to the element (see
-    /// the typer's WITH documentation).
+    /// in an inlined WITH element is reported once more for each reference to the element, a
+    /// valid one too, as the reference typer checks it again there (see the typer's WITH
+    /// documentation).
     InvalidExcludePath,
     /// A type written in the query has a parameter out of range (a zero length, a decimal scale
     /// above its precision, ...). Also reported for the precision of a datetime literal out of

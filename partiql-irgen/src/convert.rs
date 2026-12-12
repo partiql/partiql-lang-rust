@@ -230,8 +230,9 @@ impl<'p> Converter<'p> {
     /// `WITH` (an element does not see itself). Each element with a column list reports it too
     /// and is planned without the list (no record has one; release 1.6.1 ignores it). A later
     /// reference may plan both differently (see [`ProblemCode::FeatureNotSupported`]). Elements
-    /// may share a name, as in the reference typer (release 1.6.1), which checks none: the typer
-    /// resolves a name among them (see `typer::with`). A body that is not a `SELECT`
+    /// may share a name, which SQL does not allow but the reference typer (release 1.6.1) does
+    /// not check, under `WITH RECURSIVE` either: a deliberate extension, and the typer resolves
+    /// a name among them (see `typer::with`). A body that is not a `SELECT`
     /// is not converted yet (the statement is an error node). An element that is not a `SELECT`
     /// (not a query, a `PIVOT`, or a query not converted yet) is an error node, and the rest of
     /// the plan is kept.

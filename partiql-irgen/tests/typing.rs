@@ -4111,8 +4111,9 @@ fn an_inlined_with_element_reports_its_always_missing_calls_again() {
 /// As the reference typer (release 1.6.1) does, which no typing result records: a reference
 /// retypes the element, which checks each of its exclusions (the paths of one binding) again and
 /// finds that it matches nothing, a valid one too. So each reference reports
-/// `INVALID_EXCLUDE_PATH` once per exclusion, as far as retyping reaches (not into a call's
-/// argument or a cast's operand).
+/// `INVALID_EXCLUDE_PATH` once per exclusion, as far as retyping reaches (not into the contexts
+/// `Typer::opaque` lists: a call's argument, a cast's operand, a simple CASE comparison or an
+/// aggregation call).
 #[test]
 fn an_inlined_with_element_reports_its_exclusions_again() {
     let iep = ProblemCode::InvalidExcludePath;
@@ -4150,6 +4151,8 @@ fn an_inlined_with_element_reports_its_exclusions_again() {
         &[iep],
     );
     // A path whose variable is no binding is left out of the plan, so it is not checked again.
+    // A deliberate difference: the reference typer fails here with an internal error, which is
+    // no typing rule to follow.
     planned(
         "WITH q AS (SELECT * EXCLUDE nope.a FROM t AS x) SELECT VALUE y FROM q AS y",
         &[iep, ProblemCode::VarRefNotFound],
@@ -4196,6 +4199,30 @@ fn repeats_of_an_inlined_with_element_stop_at_the_problem_limit() {
             );
             assert_eq!(codes.len(), partiql_irgen::MAX_PROBLEMS, "{sql}");
         }
+    }
+}
+
+#[test]
+fn a_repeated_exclusion_names_its_with_element_quoted() {
+    let long = "n".repeat(250);
+    for (name, shown) in [
+        ("q", "\"q\"".to_string()),
+        ("\"a\"\"b\"", "\"a\"\"b\"".to_string()),
+        (long.as_str(), format!("\"{}\"...", "n".repeat(200))),
+    ] {
+        let sql = format!(
+            "WITH {name} AS (SELECT * EXCLUDE x.b FROM t AS x) SELECT VALUE y FROM {name} AS y"
+        );
+        let problems = problems_in_mode(&sql, true);
+        let messages: Vec<&str> = problems.iter().map(|(_, m)| m.as_str()).collect();
+        assert_eq!(
+            messages,
+            [format!(
+                "an EXCLUDE in the WITH element {shown} is checked again where the element is \
+                 referenced"
+            )],
+            "{sql}"
+        );
     }
 }
 
