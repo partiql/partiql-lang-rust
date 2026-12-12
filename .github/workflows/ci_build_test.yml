@@ -57,6 +57,10 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
+      # Before any build, so it checks a checkout where the build script has not generated the
+      # conformance tests yet.
+      - name: Rustfmt Check
+        run: cargo fmt --verbose --all -- --check
       # Run cargo-deny check and report.
       # Fails if any of the following are found used in the crate or its dependencies.
       #  - any banned crates
@@ -85,10 +89,6 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Run Clippy
         run: cargo clippy --all-features --workspace -- -D warnings
-      # Must run after a cargo command has executed `partiql-conformance-tests/build.rs`, which generates test modules
-      # that rustfmt needs to resolve.
-      - name: Rustfmt Check
-        run: cargo fmt --verbose --all -- --check
       - name: Cargo Build
         run: cargo build --verbose --workspace
       - name: Cargo Test excluding conformance tests
