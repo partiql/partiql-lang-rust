@@ -85,6 +85,8 @@ where
     }
 }
 
+/// A string prints as a single-quoted PartiQL string literal: as in SQL, a `'` in it is written
+/// `''`, so that the text parses back to the same string.
 impl PrettyDoc for str {
     #[inline]
     fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
@@ -93,7 +95,11 @@ impl PrettyDoc for str {
         D::Doc: Clone,
         A: Clone,
     {
-        arena.concat(["'", self, "'"])
+        if self.contains('\'') {
+            arena.text(format!("'{}'", self.replace('\'', "''")))
+        } else {
+            arena.concat(["'", self, "'"])
+        }
     }
 }
 
@@ -105,7 +111,7 @@ impl PrettyDoc for String {
         D::Doc: Clone,
         A: Clone,
     {
-        arena.concat(["'", self, "'"])
+        self.as_str().pretty_doc(arena)
     }
 }
 

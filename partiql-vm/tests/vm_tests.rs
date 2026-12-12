@@ -1304,3 +1304,37 @@ fn in_a_parenthesized_value() {
         assert_vm_eval(query, &data, expected);
     }
 }
+
+// As in SQL, `''` inside a string literal is one `'`:
+// https://github.com/partiql/partiql-lang-rust/issues/679
+#[test]
+fn string_literal_doubled_quote() {
+    for (query, expected) in [
+        (
+            "SELECT VALUE 'it''s' FROM << 1 >> AS x",
+            r#"$bag::["it's"]"#,
+        ),
+        (
+            "SELECT VALUE 'a''b''c' FROM << 1 >> AS x",
+            r#"$bag::["a'b'c"]"#,
+        ),
+        ("SELECT VALUE '''' FROM << 1 >> AS x", r#"$bag::["'"]"#),
+        (
+            "SELECT VALUE {'it''s': 1} FROM << 1 >> AS x",
+            r#"$bag::[{"it's": 1}]"#,
+        ),
+    ] {
+        assert_vm_eval(query, &[], expected);
+    }
+}
+
+// A path step written with `''` names the key with one `'`. (EXCLUDE is not lowered for the
+// VM yet; the typed planner's tests cover an EXCLUDE step.)
+#[test]
+fn string_step_doubled_quote() {
+    assert_vm_eval(
+        "SELECT VALUE x.'it''s' FROM data AS x",
+        &[("data", r#"[{"it's": 1}]"#)],
+        "$bag::[1]",
+    );
+}

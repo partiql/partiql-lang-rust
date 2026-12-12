@@ -387,6 +387,13 @@ pub(crate) fn interval_qualifier(
     }
 }
 
+/// Unescapes the text between the quotes of a string literal: as in SQL, `''` stands for `'`.
+/// Every other character, a backslash included, stands for itself.
+#[inline]
+pub(crate) fn unescape_string(raw: &str) -> String {
+    raw.replace("''", "'")
+}
+
 /// Unescapes the text between the quotes of a quoted identifier: `""` stands for `"`.
 #[inline]
 pub(crate) fn unescape_quoted_ident(raw: &str) -> String {

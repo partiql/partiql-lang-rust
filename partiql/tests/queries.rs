@@ -28,3 +28,53 @@ fn select_star_unpivot() {
     let res = res.unwrap().result;
     insta::assert_debug_snapshot!(res);
 }
+
+// As in SQL, `''` inside a string literal is one `'`:
+// https://github.com/partiql/partiql-lang-rust/issues/679 and
+// https://github.com/partiql/partiql-lang-rust/issues/731
+#[test]
+fn string_literal_doubled_quote() {
+    use partiql_value::{bag, tuple, Value};
+    for (query, expected) in [
+        ("SELECT VALUE 'it''s' FROM <<1>>", bag![Value::from("it's")]),
+        (
+            "SELECT VALUE 'a''b''c' FROM <<1>>",
+            bag![Value::from("a'b'c")],
+        ),
+        (
+            "SELECT VALUE {'it''s': 1} FROM <<1>>",
+            bag![tuple![("it's", 1)]],
+        ),
+    ] {
+        let res = eval(query, EvaluationMode::Strict).expect(query).result;
+        assert_eq!(res, Value::from(expected), "{query}");
+    }
+}
+
+// A path step and a LIKE escape written with `''` name the key or character with one `'`.
+// (This evaluator does not implement EXCLUDE; the VM tests cover an EXCLUDE step.)
+#[test]
+fn string_step_and_escape_doubled_quote() {
+    use partiql_value::{bag, Value};
+    for (query, expected) in [
+        (
+            "SELECT VALUE x.'it''s' FROM <<{'it''s': 1}>> AS x",
+            Value::from(bag![1]),
+        ),
+        (
+            "SELECT VALUE x.\"it's\" FROM <<{'it''s': 1}>> AS x",
+            Value::from(bag![1]),
+        ),
+        (
+            "SELECT VALUE 'a%' LIKE 'a''%' ESCAPE '''' FROM <<1>>",
+            Value::from(bag![true]),
+        ),
+        (
+            "SELECT VALUE 'ab' LIKE 'a''%' ESCAPE '''' FROM <<1>>",
+            Value::from(bag![false]),
+        ),
+    ] {
+        let res = eval(query, EvaluationMode::Strict).expect(query).result;
+        assert_eq!(res, expected, "{query}");
+    }
+}

@@ -493,7 +493,22 @@ impl PrettyDoc for Path {
         };
         for step in steps {
             path = path.append(match step {
-                PathStep::PathProject(e) => arena.text(".").append(e.index.pretty_doc(arena)),
+                PathStep::PathProject(e) => arena.text(".").append(match &*e.index {
+                    // a step written as a string (`x.'a b'`) holds a case-insensitive name
+                    // that need not be an identifier: print it as the string, with any `'`
+                    // doubled, so that a quote or space in it cannot run on into the rest of
+                    // the query. A name of identifier form prints bare, a reserved word
+                    // included: `x.'select'` prints as `x.select`, which does not parse back
+                    // (this crate has no list of the parser's reserved words).
+                    Expr::VarRef(v)
+                        if v.node.name.case == CaseSensitivity::CaseInsensitive
+                            && v.node.qualifier == ScopeQualifier::Unqualified
+                            && !is_unquoted_ident(&v.node.name.value) =>
+                    {
+                        v.node.name.value.pretty_doc(arena)
+                    }
+                    index => index.pretty_doc(arena),
+                }),
                 PathStep::PathIndex(e) => arena
                     .text("[")
                     .append(e.index.pretty_doc(arena))
@@ -807,6 +822,15 @@ impl PrettyDoc for UniOp {
             arena.concat([op, expr]).group()
         }
     }
+}
+
+/// Whether `name` has the form of an unquoted identifier, `[a-zA-Z_$][a-zA-Z0-9_$]*`.
+fn is_unquoted_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
 /// Whether `lit` is a numeric literal.
