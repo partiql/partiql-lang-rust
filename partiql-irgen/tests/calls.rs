@@ -539,6 +539,111 @@ fn an_argument_that_is_always_missing_is_reported() {
     assert!(problems.is_empty());
 }
 
+/// A value read from a row field typed as always MISSING is always MISSING too, as the reference
+/// typing results record (`tpc_ds/query59` and `query80`): the field of a FROM source, a
+/// subquery's column, a WITH element's field.
+#[test]
+fn a_value_read_from_a_field_that_is_always_missing_is_reported() {
+    let am = [ProblemCode::AlwaysMissing];
+    for sql in [
+        // A field of a subquery's row, by its binding or unqualified.
+        "SELECT VALUE q.a IS BOOL FROM (SELECT MISSING AS a FROM <<1>>) AS q",
+        "SELECT VALUE a IS BOOL FROM (SELECT MISSING AS a FROM <<1>>) AS q",
+        // Through a join, a filter, an order and a limit.
+        "SELECT VALUE q.a IS BOOL FROM <<1>> AS x, (SELECT MISSING AS a FROM <<1>>) AS q \
+         WHERE TRUE ORDER BY 1 LIMIT 1",
+        // A WITH element's field.
+        "WITH w AS (SELECT MISSING AS a FROM <<1>>) SELECT VALUE v.a IS BOOL FROM w AS v",
+        // A SELECT VALUE of a row.
+        "SELECT VALUE q.a IS BOOL FROM (SELECT VALUE {'a': MISSING} FROM <<1>>) AS q",
+        // A struct constructor's field, and a nested one.
+        "{'a': MISSING}.a IS BOOL",
+        "{'a': {'b': MISSING}}.a.b IS BOOL",
+        "{'a': MISSING}['a'] IS BOOL",
+        // The column of a scalar subquery.
+        "(SELECT MISSING AS a FROM <<1>>) IS BOOL",
+        // The element of an array read by its index.
+        "(SELECT VALUE MISSING FROM <<1>> AS x ORDER BY x)[0] IS BOOL",
+        // A field of a collection constructor's element (the element itself is not marked).
+        "SELECT VALUE v.a IS BOOL FROM <<{'a': MISSING}>> AS v",
+        // A `SELECT *` over such a field.
+        "SELECT VALUE q.a IS BOOL FROM (SELECT * FROM (SELECT MISSING AS a FROM <<1>>) AS r) AS q",
+        // A GROUP BY key keeps its marks.
+        "SELECT VALUE q.k IS BOOL FROM (SELECT k FROM <<1>> AS x GROUP BY MISSING AS k) AS q",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, am, "{sql}");
+    }
+    // A scalar subquery of several columns is typed as its first column, which keeps its mark.
+    let (_, problems) = plan("(SELECT MISSING AS a, 1 AS b FROM <<1>>) IS BOOL");
+    assert_eq!(
+        problems,
+        [
+            ProblemCode::DegreeViolationScalarSubquery,
+            ProblemCode::AlwaysMissing
+        ]
+    );
+    // A failed projection is always missing too.
+    let (_, problems) = plan("SELECT VALUE q.a IS BOOL FROM (SELECT nope AS a FROM <<1>>) AS q");
+    assert_eq!(
+        problems,
+        [ProblemCode::VarRefNotFound, ProblemCode::AlwaysMissing]
+    );
+    for sql in [
+        // A field of another type, or of a row whose matching fields differ in type.
+        "SELECT VALUE q.b IS BOOL FROM (SELECT MISSING AS a, 1 AS b FROM <<1>>) AS q",
+        "SELECT VALUE q.a IS BOOL FROM (SELECT MISSING AS a, 1 AS \"A\" FROM <<1>>) AS q",
+        // A value read from a collection's element, or a cast one.
+        "SELECT VALUE v IS BOOL FROM <<MISSING>> AS v",
+        "SELECT VALUE CAST(q.a AS INT) IS BOOL FROM (SELECT MISSING AS a FROM <<1>>) AS q",
+        // A struct whose keys are not all literals is not a row.
+        "SELECT VALUE {'a': MISSING, x: 1}.a IS BOOL FROM <<'k'>> AS x",
+        // An aggregation call's result, and a field of a collection collapsed from rows of
+        // several types.
+        "SELECT VALUE q.c IS BOOL FROM (SELECT COUNT(MISSING) AS c FROM <<1>>) AS q",
+        "SELECT VALUE v.a IS BOOL FROM <<{'a': MISSING}, {'a': 1}>> AS v",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+    }
+}
+
+#[test]
+fn case_coalesce_nullif_and_unpivot_keep_the_marks_of_their_one_type() {
+    let am = [ProblemCode::AlwaysMissing];
+    for sql in [
+        // A result of the one type of its values is the first of them.
+        "COALESCE({'a': MISSING}).a IS BOOL",
+        "COALESCE({'a': MISSING}, {'a': MISSING}).a IS BOOL",
+        "(CASE WHEN 1 = 1 THEN {'a': MISSING} ELSE {'a': MISSING} END).a IS BOOL",
+        "NULLIF({'a': MISSING}, {'a': 1}).a IS BOOL",
+        "SELECT VALUE COALESCE(q.a) IS BOOL FROM (SELECT MISSING AS a FROM <<1>>) AS q",
+        // Even when another value of that type may be taken instead: the reference typing
+        // results type the result as the first value, its flag included.
+        "SELECT VALUE COALESCE(q.a, q.b) IS BOOL \
+         FROM (SELECT MISSING AS a, NULL AS b FROM <<1>>) AS q",
+        "SELECT VALUE (CASE WHEN x = 1 THEN q.a ELSE q.b END) IS BOOL \
+         FROM <<1>> AS x, (SELECT MISSING AS a, NULL AS b FROM <<1>>) AS q",
+        // A CASE that is its first branch is that value.
+        "(CASE WHEN TRUE THEN {'a': MISSING} ELSE 1 END).a IS BOOL",
+        // UNPIVOT's value, when the fields share one type.
+        "SELECT VALUE v IS BOOL FROM UNPIVOT {'a': MISSING} AS v AT k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, am, "{sql}");
+    }
+    for sql in [
+        // Values of different types.
+        "COALESCE({'a': MISSING}, {'a': 1}).a IS BOOL",
+        "SELECT VALUE v IS BOOL FROM UNPIVOT {'a': MISSING, 'b': 1} AS v AT k",
+        // An absent literal retyped to the result is of that type.
+        "(CASE WHEN TRUE THEN MISSING ELSE 1 END) IS BOOL",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+    }
+}
+
 #[test]
 fn casts_follow_the_cast_table() {
     assert_eq!(ty("CAST(1 AS STRING)"), string());

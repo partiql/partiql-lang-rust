@@ -14,9 +14,9 @@
 //!   `COALESCE` over its arguments, and `NULLIF` over its first argument.
 //!
 //! An argument "always evaluates to `MISSING`" when it is the literal `MISSING`, an error node
-//! for a problem the typer reported, or a variable bound to such a value (a scan over a
-//! non-collection source, or a projection, keeps the flag; a value read from a collection does
-//! not).
+//! for a problem the typer reported, or a value read from such a value where the reference keeps
+//! its type: a variable bound to it, a row's field, a scalar subquery's column, an array's
+//! element (see [`super::missing`]; a collection constructor's element is not marked itself).
 
 use partiql_catalog::typed::{hidden_routine_name, IdentPart, HIDDEN_ROUTINE_PREFIX};
 use partiql_ir::{CaseBranch, Rex as IrRex, RexOp, RoutineRef};
@@ -25,7 +25,7 @@ use partiql_types::{PartiqlShape, ShapeKind, Static, StructField};
 use partiql_value::Value;
 
 use super::routines::{self, Resolution};
-use super::{clip, shapes, Typed, Typer};
+use super::{clip, shapes, Missing, Typed, Typer};
 use crate::internal::Callee;
 use crate::problems::ProblemCode;
 
@@ -77,7 +77,7 @@ impl Typer<'_> {
                 for (arg, coercion) in args.into_iter().zip(coercions) {
                     match coercion {
                         None => {
-                            always_missing |= arg.missing;
+                            always_missing |= arg.missing.is_always();
                             out.push(arg.rex);
                         }
                         Some(target) => {
@@ -172,7 +172,17 @@ impl Typer<'_> {
         }
         acc.add(&default);
         let (ty, retype) = acc.result();
-        let fit = |t: Typed| -> IrRex { retype_absent(t.rex, &ty, retype) };
+        let missing = acc.missing();
+        // A value is the CASE as it is, unless it is an absent literal retyped to the result,
+        // which then is the result's.
+        let fit = |t: Typed| -> (IrRex, Missing) {
+            let m = if retype && is_absent_literal(&t.rex) {
+                missing.clone()
+            } else {
+                t.missing
+            };
+            (retype_absent(t.rex, &ty, retype), m)
+        };
         let mut kept = kept.into_iter();
         let mut out: Vec<CaseBranch> = Vec::with_capacity(kept.len());
         if let Some((c, r)) = kept.next() {
@@ -182,10 +192,10 @@ impl Typer<'_> {
                 let kept = self.replaced_reference(&r);
                 return Self::collapsed(fit(r), kept);
             }
-            out.push(CaseBranch::new(c.rex, fit(r)));
+            out.push(CaseBranch::new(c.rex, fit(r).0));
         }
         for (c, r) in kept {
-            out.push(CaseBranch::new(c.rex, fit(r)));
+            out.push(CaseBranch::new(c.rex, fit(r).0));
         }
         let kept = self.replaced_reference(&default);
         let default = fit(default);
@@ -193,22 +203,28 @@ impl Typer<'_> {
             // No branch can be taken: the CASE is its default.
             return Self::collapsed(default, kept);
         }
-        Typed::of(IrRex::case(ty, None, out, Some(default)))
-    }
-
-    /// A CASE that is one of its values: typed as that value, which keeps a replaced WITH
-    /// reference's type and MISSING flag (`kept`) as its parents see it.
-    fn collapsed(rex: IrRex, kept: Option<(PartiqlShape, bool)>) -> Typed {
-        match kept {
-            Some((ty, missing)) => Typed { rex, ty, missing },
-            None => Typed::of(rex),
+        Typed {
+            missing,
+            ..Typed::of(IrRex::case(ty, None, out, Some(default.0)))
         }
     }
 
-    /// The type and MISSING flag of `t` when it is a WITH reference replaced for its depth.
-    fn replaced_reference(&self, t: &Typed) -> Option<(PartiqlShape, bool)> {
+    /// A CASE that is one of its values: typed as that value, which keeps a replaced WITH
+    /// reference's type (`kept`) as its parents see it.
+    fn collapsed((rex, missing): (IrRex, Missing), kept: Option<PartiqlShape>) -> Typed {
+        match kept {
+            Some(ty) => Typed { rex, ty, missing },
+            None => Typed {
+                missing,
+                ..Typed::of(rex)
+            },
+        }
+    }
+
+    /// The type of `t` when it is a WITH reference replaced for its depth.
+    fn replaced_reference(&self, t: &Typed) -> Option<PartiqlShape> {
         self.is_replaced_reference(&t.rex, &t.ty)
-            .then(|| (t.ty.clone(), t.missing))
+            .then(|| t.ty.clone())
     }
 
     /// `COALESCE(args)`.
@@ -218,11 +234,15 @@ impl Typer<'_> {
             acc.add(a);
         }
         let (ty, retype) = acc.result();
+        let missing = acc.missing();
         let args = args
             .into_iter()
             .map(|a| retype_absent(a.rex, &ty, retype))
             .collect();
-        Typed::of(IrRex::coalesce(ty, args))
+        Typed {
+            missing,
+            ..Typed::of(IrRex::coalesce(ty, args))
+        }
     }
 
     /// `NULLIF(value, nullifier)`: typed by `value` alone.
@@ -230,7 +250,10 @@ impl Typer<'_> {
         let mut acc = Accumulator::default();
         acc.add(&value);
         let (ty, _) = acc.result();
-        Typed::of(IrRex::null_if(ty, value.rex, nullifier.rex))
+        Typed {
+            missing: acc.missing(),
+            ..Typed::of(IrRex::null_if(ty, value.rex, nullifier.rex))
+        }
     }
 
     /// The struct of a star item over a value that is not a row:
@@ -260,7 +283,7 @@ impl Typer<'_> {
         Typed {
             rex: IrRex::error(),
             ty: PartiqlShape::Dynamic,
-            missing: false,
+            missing: Missing::No,
         }
     }
 }
@@ -399,10 +422,17 @@ fn retype_absent(rex: IrRex, ty: &PartiqlShape, retype: bool) -> IrRex {
 ///
 /// In the last three cases the `NULL` and `MISSING` literals among the values are retyped to
 /// the result ([`Accumulator::result`]'s flag).
+///
+/// The result keeps the first value's MISSING marks ([`Accumulator::missing`]) when all the
+/// values have one type that is not recomputed (`DECIMAL` and text are): the reference types
+/// the result as that value.
 #[derive(Default)]
 pub(super) struct Accumulator {
     supertype: Option<PartiqlShape>,
     types: Vec<PartiqlShape>,
+    /// The first value's marks, while all the values have its type.
+    first: Option<Missing>,
+    same: bool,
 }
 
 impl Accumulator {
@@ -411,6 +441,12 @@ impl Accumulator {
             return;
         }
         let ty = &t.ty;
+        if self.types.is_empty() {
+            self.first = Some(t.missing.clone());
+            self.same = true;
+        } else if self.same && self.types[0] != *ty {
+            self.same = false;
+        }
         self.types.push(ty.clone());
         self.supertype = Some(match self.supertype.take() {
             None => ty.clone(),
@@ -442,6 +478,19 @@ impl Accumulator {
             _ => s.clone(),
         };
         (ty, true)
+    }
+
+    /// The MISSING marks of the result: the first value's when all the values have its type
+    /// and the result is that type (not a recomputed `DECIMAL` or text type).
+    pub(super) fn missing(&self) -> Missing {
+        match (&self.first, self.types.first().and_then(PartiqlShape::kind)) {
+            (
+                _,
+                Some(ShapeKind::Decimal | ShapeKind::Char | ShapeKind::Varchar | ShapeKind::String),
+            ) => Missing::No,
+            (Some(first), _) if self.same => first.clone(),
+            _ => Missing::No,
+        }
     }
 
     fn decimal(&self) -> Option<PartiqlShape> {

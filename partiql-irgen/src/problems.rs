@@ -42,8 +42,9 @@ pub enum ProblemCode {
     /// A call names several routines it cannot choose between: two in one catalog, or a scalar
     /// routine and an aggregation.
     FunctionAmbiguous,
-    /// A call's argument always evaluates to `MISSING` (it is `MISSING`, or failed to plan) and
-    /// the routine returns `MISSING` for a `MISSING` argument. A warning; the call is planned.
+    /// A call's argument always evaluates to `MISSING` (it is `MISSING`, failed to plan, or is
+    /// read from such a value: a variable, a row's field, a scalar subquery's column) and the
+    /// routine returns `MISSING` for a `MISSING` argument. A warning; the call is planned.
     AlwaysMissing,
     /// No `CAST` from the operand's type to the target type exists. A warning; the cast is an
     /// error node.

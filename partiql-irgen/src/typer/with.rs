@@ -35,7 +35,7 @@ use partiql_types::PartiqlShape;
 use std::rc::Rc;
 
 use super::scope::{Binding, Scopes, Strategy};
-use super::{plan_size, rex_deeper_than, shapes, Typed, TypedRel, Typer};
+use super::{plan_size, rex_deeper_than, shapes, Missing, Typed, TypedRel, Typer};
 use crate::internal::{Rel, Rex};
 use crate::problems::ProblemCode;
 
@@ -217,7 +217,7 @@ impl Typer<'_> {
             return Typed {
                 rex: IrRex::error(),
                 ty: PartiqlShape::Dynamic,
-                missing: false,
+                missing: Missing::No,
             };
         }
         self.inlined = true;
@@ -232,7 +232,7 @@ impl Typer<'_> {
             // Its parents see the copy's type, so they keep and drop the same parts as when the
             // statement was typed without bounding references. An error node has no calls to
             // report again.
-            let (ty, missing) = (element.typed.ty.clone(), element.typed.missing);
+            let (ty, missing) = (element.typed.ty.clone(), element.typed.missing.clone());
             self.report(
                 ProblemCode::NestingTooDeep,
                 format!(
