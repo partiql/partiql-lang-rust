@@ -383,7 +383,6 @@ mod tests {
                 (r"'\\'", r"\\"),
                 (r"'a\nb\tc\u0041'", r"a\nb\tc\u0041"),
                 (r"'C:\dir\'", r"C:\dir\"),
-                // https://github.com/partiql/partiql-lang-rust/issues/679
                 ("''''", "'"),
                 ("'a'''", "a'"),
                 ("'''a'", "'a"),
@@ -495,6 +494,15 @@ mod tests {
                     "SELECT x.a.\"B\" FROM t AS x",
                     "SELECT x.a.\"B\" FROM t AS x",
                 ),
+                // the edges of the identifier form
+                ("SELECT x.'$' FROM t AS x", "SELECT x.$ FROM t AS x"),
+                ("SELECT x.'_a1' FROM t AS x", "SELECT x._a1 FROM t AS x"),
+                ("SELECT x.'1a' FROM t AS x", "SELECT x.'1a' FROM t AS x"),
+                (
+                    "SELECT x.'\u{e9}' FROM t AS x",
+                    "SELECT x.'\u{e9}' FROM t AS x",
+                ),
+                ("SELECT x.'' FROM t AS x", "SELECT x.'' FROM t AS x"),
             ] {
                 assert_eq!(parse!(q).to_pretty_string(80).unwrap(), printed, "{q}");
                 assert_round_trip(q);

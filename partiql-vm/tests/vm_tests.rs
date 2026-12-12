@@ -1327,3 +1327,14 @@ fn string_literal_doubled_quote() {
         assert_vm_eval(query, &[], expected);
     }
 }
+
+// A path step written with `''` names the key with one `'`. (EXCLUDE is not lowered for the
+// VM yet; the typed planner's tests cover an EXCLUDE step.)
+#[test]
+fn string_step_doubled_quote() {
+    assert_vm_eval(
+        "SELECT VALUE x.'it''s' FROM data AS x",
+        &[("data", r#"[{"it's": 1}]"#)],
+        "$bag::[1]",
+    );
+}

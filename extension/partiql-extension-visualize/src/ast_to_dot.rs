@@ -476,7 +476,7 @@ impl ToDot<ast::ProjectItem> for AstToDot {
 fn symbol_primitive_to_label(sym: &ast::SymbolPrimitive) -> String {
     use ast::CaseSensitivity;
     match &sym.case {
-        CaseSensitivity::CaseSensitive => format!("'{}'", sym.value),
+        CaseSensitivity::CaseSensitive => format!("'{}'", sym.value.replace('\'', "''")),
         CaseSensitivity::CaseInsensitive => sym.value.to_string(),
         _ => format!("{sym:?}"),
     }
@@ -688,5 +688,34 @@ impl ToDot<ast::PathExpr> for AstToDot {
 impl ToDot<ast::Let> for AstToDot {
     fn to_dot(&mut self, _out: &mut Scope<'_, '_>, _ast: &ast::Let) -> Targets {
         todo!("Let");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A `'` in a labelled string or quoted name is written `''`, as in the query text.
+    #[test]
+    fn labels_double_quote() {
+        let it_s = || "it's".to_string();
+        assert_eq!(lit_to_str(&ast::Lit::CharStringLit(it_s())), "'it''s'");
+        assert_eq!(
+            lit_to_str(&ast::Lit::NationalCharStringLit(it_s())),
+            "'it''s'"
+        );
+        let sym = |case| ast::SymbolPrimitive {
+            value: it_s(),
+            case,
+        };
+        assert_eq!(
+            symbol_primitive_to_label(&sym(ast::CaseSensitivity::CaseSensitive)),
+            "'it''s'"
+        );
+        assert_eq!(
+            symbol_primitive_to_label(&sym(ast::CaseSensitivity::CaseInsensitive)),
+            "it's"
+        );
+        assert_eq!(lit_to_str(&ast::Lit::CharStringLit("ab".into())), "'ab'");
     }
 }

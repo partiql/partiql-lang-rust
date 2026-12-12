@@ -50,3 +50,31 @@ fn string_literal_doubled_quote() {
         assert_eq!(res, Value::from(expected), "{query}");
     }
 }
+
+// A path step and a LIKE escape written with `''` name the key or character with one `'`.
+// (This evaluator does not implement EXCLUDE; the VM tests cover an EXCLUDE step.)
+#[test]
+fn string_step_and_escape_doubled_quote() {
+    use partiql_value::{bag, Value};
+    for (query, expected) in [
+        (
+            "SELECT VALUE x.'it''s' FROM <<{'it''s': 1}>> AS x",
+            Value::from(bag![1]),
+        ),
+        (
+            "SELECT VALUE x.\"it's\" FROM <<{'it''s': 1}>> AS x",
+            Value::from(bag![1]),
+        ),
+        (
+            "SELECT VALUE 'a%' LIKE 'a''%' ESCAPE '''' FROM <<1>>",
+            Value::from(bag![true]),
+        ),
+        (
+            "SELECT VALUE 'ab' LIKE 'a''%' ESCAPE '''' FROM <<1>>",
+            Value::from(bag![false]),
+        ),
+    ] {
+        let res = eval(query, EvaluationMode::Strict).expect(query).result;
+        assert_eq!(res, expected, "{query}");
+    }
+}

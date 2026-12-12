@@ -496,7 +496,10 @@ impl PrettyDoc for Path {
                 PathStep::PathProject(e) => arena.text(".").append(match &*e.index {
                     // a step written as a string (`x.'a b'`) holds a case-insensitive name
                     // that need not be an identifier: print it as the string, with any `'`
-                    // doubled, so that the text cannot run on into the rest of the query
+                    // doubled, so that a quote or space in it cannot run on into the rest of
+                    // the query. A name of identifier form prints bare, a reserved word
+                    // included: `x.'select'` prints as `x.select`, which does not parse back
+                    // (this crate has no list of the parser's reserved words).
                     Expr::VarRef(v)
                         if v.node.name.case == CaseSensitivity::CaseInsensitive
                             && v.node.qualifier == ScopeQualifier::Unqualified
