@@ -229,10 +229,13 @@ impl<'p> Converter<'p> {
     /// `WITH RECURSIVE` reports [`ProblemCode::FeatureNotSupported`] once and is planned as a
     /// `WITH` (an element does not see itself). Each element with a column list reports it too
     /// and is planned without the list (no record has one; release 1.6.1 ignores it). A later
-    /// reference may plan both differently (see [`ProblemCode::FeatureNotSupported`]). Duplicate
-    /// element names and a body that is not a `SELECT` are not converted yet (the statement is
-    /// an error node). An element that is not a `SELECT` (not a query, a `PIVOT`, or a query not
-    /// converted yet) is an error node, and the rest of the plan is kept.
+    /// reference may plan both differently (see [`ProblemCode::FeatureNotSupported`]). Elements
+    /// may share a name, which SQL does not allow but the reference typer (release 1.6.1) does
+    /// not check, under `WITH RECURSIVE` either: a deliberate extension, and the typer resolves
+    /// a name among them (see `typer::with`). A body that is not a `SELECT`
+    /// is not converted yet (the statement is an error node). An element that is not a `SELECT`
+    /// (not a query, a `PIVOT`, or a query not converted yet) is an error node, and the rest of
+    /// the plan is kept.
     fn with(&mut self, with: &ast::WithClause, body: &ast::Query) -> Rex {
         if with.recursive {
             self.report(Problem::new(
@@ -253,25 +256,10 @@ impl<'p> Converter<'p> {
                 ));
             }
         }
-        // Element names that a regular reference cannot tell apart: no record pins what the
-        // reference typing results do with them. Each name is charged once, by its length.
-        let mut seen = std::collections::HashMap::with_capacity(with.withs.len());
+        // Each name is charged once, by its length.
         for w in &with.withs {
             let name = &w.node.query_name.value;
             if !self.charge(crate::typer::shapes::text_units(name.len()).saturating_add(1)) {
-                return Rex::Error;
-            }
-            if let Some(earlier) = seen.insert(ignore_case_key(name), name) {
-                // The same code as the forms not converted yet (no record pins one of its own),
-                // with a message that names the clash.
-                self.report(Problem::new(
-                    ProblemCode::NotImplemented,
-                    format!(
-                        "duplicate WITH element names are not supported yet: {} and {}",
-                        quoted(earlier),
-                        quoted(name)
-                    ),
-                ));
                 return Rex::Error;
             }
         }
@@ -1623,28 +1611,6 @@ pub(crate) fn quoted(name: &str) -> String {
     format!("\"{}\"{more}", cut.replace('"', "\"\""))
 }
 
-/// A key equal for two names exactly when [`IdentPart::matches`] matches them as a regular name
-/// ([`partiql_catalog::typed::equals_ignore_case`]): each character's simple lowercase mapping of
-/// its simple uppercase mapping.
-fn ignore_case_key(name: &str) -> String {
-    fn single(mut m: impl Iterator<Item = char>, c: char) -> char {
-        match (m.next(), m.next()) {
-            (Some(x), None) => x,
-            _ => c,
-        }
-    }
-    name.chars()
-        .map(|c| {
-            let up = single(c.to_uppercase(), c);
-            if up == '\u{130}' {
-                'i'
-            } else {
-                single(up.to_lowercase(), up)
-            }
-        })
-        .collect()
-}
-
 fn part(s: &ast::SymbolPrimitive) -> IdentPart {
     match s.case {
         ast::CaseSensitivity::CaseInsensitive => IdentPart::regular(s.value.clone()),
@@ -1825,9 +1791,8 @@ fn decimal(d: Decimal) -> Rex {
 
 #[cfg(test)]
 mod tests {
-    use super::{ignore_case_key, WindowValues};
+    use super::WindowValues;
     use crate::internal::{self, Rel, RelOp, Rex};
-    use partiql_catalog::typed::equals_ignore_case;
 
     #[test]
     fn window_values_resolve_only_the_blocks_own_calls() {
@@ -1878,40 +1843,5 @@ mod tests {
         }));
         let out = internal::rewrite_bottom_up(nested.clone(), &mut values);
         assert_eq!(out, nested);
-    }
-
-    #[test]
-    fn the_ignore_case_key_agrees_with_equals_ignore_case() {
-        // ASCII, simple and multi-character case mappings, and the characters that map to
-        // ASCII (the Kelvin sign, the long s, capital and dotless I).
-        let chars = [
-            'a', 'A', 'k', 'K', 's', 'S', 'i', 'I', 'z', '0', '_', '\u{212A}', '\u{17F}',
-            '\u{130}', '\u{131}', '\u{DF}', '\u{1E9E}', '\u{C4}', '\u{E4}', '\u{3A3}', '\u{3C3}',
-            '\u{3C2}', '\u{1F80}', '\u{1F88}', '\u{149}', '\u{1C5}', '\u{1C4}', '\u{1C6}',
-            '\u{3F4}', '\u{3B8}', '\u{3D1}',
-        ];
-        for a in chars {
-            for b in chars {
-                let (a, b) = (a.to_string(), b.to_string());
-                assert_eq!(
-                    ignore_case_key(&a) == ignore_case_key(&b),
-                    equals_ignore_case(&a, &b),
-                    "{a:?} {b:?}"
-                );
-            }
-        }
-        // Every character that has a case mapping against its mappings (for any other, both
-        // sides compare the character itself).
-        let cased = |c: &char| !c.to_uppercase().eq([*c]) || !c.to_lowercase().eq([*c]);
-        for c in (0..=0x10_FFFFu32).filter_map(char::from_u32).filter(cased) {
-            for d in c.to_uppercase().chain(c.to_lowercase()) {
-                let (a, b) = (c.to_string(), d.to_string());
-                assert_eq!(
-                    ignore_case_key(&a) == ignore_case_key(&b),
-                    equals_ignore_case(&a, &b),
-                    "{a:?} {b:?}"
-                );
-            }
-        }
     }
 }

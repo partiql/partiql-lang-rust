@@ -28,8 +28,7 @@
 //! [`ProblemCode::FeatureNotSupported`], an error, and the `WITH` is then planned as recorded for
 //! reference release 1.6.1, which the typing results come from: its elements do not see
 //! themselves, and the column list is ignored (so it is still an error node where a `WITH`
-//! without them is one). Everything else
-//! (`FROM ... BY`, duplicate `WITH` element names, LET,
+//! without them is one). Everything else (`FROM ... BY`, LET,
 //! GROUP AS, other window function calls, interval literals, `MAP` constructors, `UNPIVOT` of a
 //! `MAP` or of another value that is not a struct, a set operation's side whose row is not
 //! written as a `{...}` constructor and has renamed or repeated field names, or whose row in a

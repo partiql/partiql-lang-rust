@@ -4108,6 +4108,130 @@ fn an_inlined_with_element_reports_its_always_missing_calls_again() {
     );
 }
 
+/// As the reference typer (release 1.6.1) does, which no typing result records: a reference
+/// retypes the element, which checks each of its exclusions (the paths of one binding) again and
+/// finds that it matches nothing, a valid one too. So each reference reports
+/// `INVALID_EXCLUDE_PATH` once per exclusion, as far as retyping reaches (not into the contexts
+/// `Typer::opaque` lists: a call's argument, a cast's operand, a simple CASE comparison or an
+/// aggregation call).
+#[test]
+fn an_inlined_with_element_reports_its_exclusions_again() {
+    let iep = ProblemCode::InvalidExcludePath;
+    // A valid path: once per reference, none where the element is typed.
+    let valid = "WITH q AS (SELECT * EXCLUDE x.b FROM t AS x)";
+    planned(&format!("{valid} SELECT VALUE y FROM t AS y"), &[]);
+    planned(&format!("{valid} SELECT VALUE y FROM q AS y"), &[iep]);
+    planned(
+        &format!("{valid} SELECT VALUE y FROM q AS y, q AS z"),
+        &[iep, iep],
+    );
+    // An invalid one: once where the element is typed, then once per reference.
+    planned(
+        "WITH q AS (SELECT * EXCLUDE x.nope FROM t AS x) SELECT VALUE y FROM q AS y",
+        &[iep, iep],
+    );
+    // The paths of one binding are one exclusion; each binding's are one.
+    planned(
+        "WITH q AS (SELECT * EXCLUDE x.b, x.b FROM t AS x) SELECT VALUE y FROM q AS y",
+        &[iep],
+    );
+    planned(
+        "WITH q AS (SELECT x.a, z.b EXCLUDE x.b, z.a FROM t AS x, t AS z) \
+         SELECT VALUE y FROM q AS y",
+        &[iep, iep],
+    );
+    // An element inlined in a later element is reached again with it.
+    planned(
+        &format!("{valid}, p AS (SELECT y.a FROM q AS y) SELECT VALUE z FROM p AS z"),
+        &[iep, iep],
+    );
+    // Not under a cast's operand.
+    planned(
+        &format!("{valid}, p AS (SELECT VALUE CAST(q AS BAG) FROM t) SELECT VALUE z FROM p AS z"),
+        &[iep],
+    );
+    // A path whose variable is no binding is left out of the plan, so it is not checked again.
+    // A deliberate difference: the reference typer fails here with an internal error, which is
+    // no typing rule to follow.
+    planned(
+        "WITH q AS (SELECT * EXCLUDE nope.a FROM t AS x) SELECT VALUE y FROM q AS y",
+        &[iep, ProblemCode::VarRefNotFound],
+    );
+    // References as variables do not retype the element.
+    let (_, codes) = plan_in_mode(
+        &format!("{valid} SELECT VALUE y FROM q AS y, q AS z"),
+        false,
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn repeats_of_an_inlined_with_element_stop_at_the_problem_limit() {
+    // Each element reads the one before it twice, so the repeats double with each level. They
+    // are copies of warnings already reported: they stop at half the problem limit, so they do
+    // not make a valid statement fail, and later problems are still reported.
+    let chain = |n: usize, first: &str, body: &str| {
+        let mut sql = format!("WITH e0 AS ({first})");
+        for i in 1..=n {
+            sql.push_str(&format!(
+                ", e{i} AS (SELECT y.a FROM e{p} AS y, e{p} AS z)",
+                p = i - 1
+            ));
+        }
+        sql.push_str(&format!(" SELECT VALUE {body} FROM e{n} AS w"));
+        sql
+    };
+    let cap = partiql_irgen::MAX_PROBLEMS / 2;
+    for (first, code) in [
+        (
+            "SELECT * EXCLUDE x.b FROM t AS x",
+            ProblemCode::InvalidExcludePath,
+        ),
+        ("SELECT MISSING + 1 AS a FROM t", ProblemCode::AlwaysMissing),
+    ] {
+        for n in [12, 13] {
+            // A problem of the statement's own after the repeats is reported as it is.
+            let sql = chain(n, first, "MISSING + 1");
+            let (_, codes) = plan(&sql);
+            assert!(!codes.contains(&ProblemCode::LimitExceeded), "{sql}");
+            assert_eq!(codes.last(), Some(&ProblemCode::AlwaysMissing), "{sql}");
+            assert_eq!(codes.len(), cap + 1, "{sql}");
+            let sql = chain(n, first, "w");
+            let (_, codes) = plan(&sql);
+            assert!(
+                codes.iter().all(|c| *c == code),
+                "{sql}: {:?}",
+                codes.last()
+            );
+            assert_eq!(codes.len(), cap, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_repeated_exclusion_names_its_with_element_quoted() {
+    let long = "n".repeat(250);
+    for (name, shown) in [
+        ("q", "\"q\"".to_string()),
+        ("\"a\"\"b\"", "\"a\"\"b\"".to_string()),
+        (long.as_str(), format!("\"{}\"...", "n".repeat(200))),
+    ] {
+        let sql = format!(
+            "WITH {name} AS (SELECT * EXCLUDE x.b FROM t AS x) SELECT VALUE y FROM {name} AS y"
+        );
+        let problems = problems_in_mode(&sql, true);
+        let messages: Vec<&str> = problems.iter().map(|(_, m)| m.as_str()).collect();
+        assert_eq!(
+            messages,
+            [format!(
+                "an EXCLUDE in the WITH element {shown} is checked again where the element is \
+                 referenced"
+            )],
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn a_repeated_always_missing_names_its_with_element() {
     let sql = "WITH q AS (SELECT MISSING + 1 AS m FROM t) SELECT x.m FROM q AS x";
@@ -4362,77 +4486,108 @@ fn a_with_name_is_looked_up_before_an_implicit_column() {
     );
 }
 
+/// Elements may share a name, as in the reference typer (release 1.6.1; no typing result has
+/// such a statement). Inlined, a name finds the first element it matches: a regular name ignores
+/// case, a delimited one does not. A later element of the same name is typed (seeing the earlier
+/// one by that name) and kept in the `RelWith`, and reports its problems.
 #[test]
-fn duplicate_with_element_names_are_not_planned() {
-    // Element names that a regular reference cannot tell apart (ignoring case): no record pins
-    // them, so they are not planned.
+fn a_with_name_shared_by_elements_finds_the_first() {
     for sql in [
-        "WITH q AS (SELECT a FROM t), q AS (SELECT b FROM t) SELECT y.b FROM q AS y",
-        "WITH q AS (SELECT a FROM t), Q AS (SELECT b FROM t) SELECT y.b FROM q AS y",
-        "WITH q AS (SELECT a FROM t), r AS (SELECT a FROM t), \"Q\" AS (SELECT b FROM t) SELECT y.a FROM r AS y",
+        "WITH q AS (SELECT a FROM t), q AS (SELECT b FROM t) SELECT y.a FROM q AS y",
+        "WITH q AS (SELECT a FROM t), Q AS (SELECT b FROM t) SELECT y.a FROM q AS y",
+        "WITH q AS (SELECT a FROM t), \"q\" AS (SELECT b FROM t) SELECT y.a FROM Q AS y",
     ] {
-        let (p, problems) = plan(sql);
-        assert_eq!(problems, [ProblemCode::NotImplemented], "{sql}");
-        assert!(matches!(root(&p).op(), RexOp::Error { .. }), "{}", p.dump());
+        let p = planned(sql, &[]);
+        assert_eq!(root(&p).ty(), &bag(row(&[("a", int())])), "{sql}");
+        let (elements, _) = with_parts(&p);
+        assert_eq!(elements.len(), 2, "{sql}");
     }
+    // The second element's field is not the first's.
+    planned(
+        "WITH q AS (SELECT a FROM t), q AS (SELECT b FROM t) SELECT y.b FROM q AS y",
+        &[ProblemCode::VarRefNotFound],
+    );
+    // A delimited name finds only the element of exactly that name.
+    let p = planned(
+        "WITH q AS (SELECT a FROM t), \"Q\" AS (SELECT b FROM t) SELECT y.b FROM \"Q\" AS y",
+        &[],
+    );
+    assert_eq!(
+        root(&p).ty(),
+        &bag(row(&[("b", PartiqlShape::of(Static::String))]))
+    );
+    // A regular name finds the first element it matches, a delimited one first too, even when
+    // a later element has exactly that name.
+    let first_delimited = "WITH \"Q\" AS (SELECT b FROM t), q AS (SELECT a FROM t)";
+    planned(
+        &format!("{first_delimited} SELECT y.a FROM q AS y"),
+        &[ProblemCode::VarRefNotFound],
+    );
+    let p = planned(&format!("{first_delimited} SELECT y.b FROM q AS y"), &[]);
+    assert_eq!(
+        root(&p).ty(),
+        &bag(row(&[("b", PartiqlShape::of(Static::String))]))
+    );
+    // The later element sees the earlier one by their name, and reports its own problems.
+    planned(
+        "WITH q AS (SELECT a FROM t), q AS (SELECT y.b FROM q AS y) SELECT z.a FROM q AS z",
+        &[ProblemCode::VarRefNotFound],
+    );
+    planned(
+        "WITH q AS (SELECT a FROM t), q AS (SELECT nope FROM t) SELECT y.a FROM q AS y",
+        &[ProblemCode::VarRefNotFound],
+    );
 }
 
+/// With references as variables, a name shared by elements binds twice in their scope, which is
+/// ambiguous, as in the reference typer (release 1.6.1) without inlining: it is not found (and
+/// a field of the failed source never is). A delimited name that matches one of them finds it.
 #[test]
-fn duplicate_with_element_names_read_as_a_clash() {
-    // Two delimited names differing only in case are rejected too, on purpose, until a record
-    // pins the rule: a regular reference cannot tell them apart.
-    // The message names both elements as written, quoted (an embedded quote doubled).
-    for (sql, names) in [
-        (
-            "WITH q AS (SELECT a FROM t), Q AS (SELECT b FROM t) SELECT a FROM t",
-            r#""q" and "Q""#,
-        ),
-        (
-            "WITH \"a\" AS (SELECT a FROM t), \"A\" AS (SELECT b FROM t) SELECT a FROM t",
-            r#""a" and "A""#,
-        ),
-        (
-            "WITH \"x\"\"y\" AS (SELECT a FROM t), r AS (SELECT a FROM t), \
-             \"X\"\"Y\" AS (SELECT b FROM t) SELECT a FROM t",
-            r#""x""y" and "X""Y""#,
-        ),
-        // A long name is cut, with the mark after the closing quote.
-        (
-            &format!(
-                "WITH \"{n}\" AS (SELECT a FROM t), \"{n}\" AS (SELECT a FROM t) SELECT a FROM t",
-                n = "n".repeat(300)
-            ),
-            &format!("\"{n}\"... and \"{n}\"...", n = "n".repeat(200)),
-        ),
+fn a_with_name_shared_by_elements_is_ambiguous_as_variables() {
+    for sql in [
+        "WITH q AS (SELECT a FROM t), q AS (SELECT b FROM t) SELECT y.a FROM q AS y",
+        "WITH q AS (SELECT a FROM t), Q AS (SELECT b FROM t) SELECT y.a FROM q AS y",
     ] {
-        let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
-        let mut problems = Collector::default();
-        Planner::default()
-            .plan(&session(), &parsed, &mut problems)
-            .unwrap();
-        let got: Vec<(ProblemCode, String)> = problems
-            .problems
-            .iter()
-            .map(|p| (p.code(), p.message().to_string()))
-            .collect();
-        assert_eq!(
-            got,
-            [(
-                ProblemCode::NotImplemented,
-                format!("duplicate WITH element names are not supported yet: {names}")
-            )],
-            "{sql}"
+        planned_with_vars(
+            sql,
+            &[
+                ProblemCode::VarRefNotFound,
+                ProblemCode::PathSymbolNeverSucceeds,
+            ],
         );
     }
+    // A delimited element first: the regular name matches both, so it is ambiguous too.
+    planned_with_vars(
+        "WITH \"Q\" AS (SELECT b FROM t), q AS (SELECT a FROM t) SELECT y.a FROM q AS y",
+        &[
+            ProblemCode::VarRefNotFound,
+            ProblemCode::PathSymbolNeverSucceeds,
+        ],
+    );
+    let p = planned_with_vars(
+        "WITH q AS (SELECT a FROM t), \"Q\" AS (SELECT b FROM t) SELECT y.b FROM \"Q\" AS y",
+        &[],
+    );
+    assert_eq!(
+        root(&p).ty(),
+        &bag(row(&[("b", PartiqlShape::of(Static::String))]))
+    );
 }
 
 #[test]
-fn many_with_elements_are_checked_for_duplicates_in_linear_work() {
+fn many_with_elements_plan_in_linear_work() {
     let mut sql = String::from("WITH e0 AS (SELECT a FROM t)");
     for i in 1..1500 {
         sql.push_str(&format!(", e{i} AS (SELECT a FROM t)"));
     }
     sql.push_str(" SELECT a FROM t");
+    planned(&sql, &[]);
+    // Elements of one name too.
+    let mut sql = String::from("WITH e AS (SELECT a FROM t)");
+    for _ in 1..1500 {
+        sql.push_str(", e AS (SELECT a FROM t)");
+    }
+    sql.push_str(" SELECT y.a FROM e AS y");
     planned(&sql, &[]);
 }
 

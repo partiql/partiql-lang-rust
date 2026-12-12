@@ -5,6 +5,24 @@
 //!   (a FROM source, an expression, a nested query block); a name resolves to an element after
 //!   every scope's bindings and before a qualified name, so a FROM source, which looks tables
 //!   up first, takes a table of the same name over an element;
+//! - elements may share a name. SQL does not allow that, and neither the reference typer
+//!   (release 1.6.1) nor its parser checks it, `WITH RECURSIVE` included, so this is a deliberate
+//!   extension: a name resolves to the first element it matches (a regular name ignoring case,
+//!   a delimited one not). A later element of that name is typed and kept, reporting its own
+//!   problems, but is found only by a name that matches no earlier element (a delimited one);
+//!   nothing is reported for an element a name never reaches;
+//! - a reference retypes the element where it is, which reports again each `ALWAYS_MISSING` of
+//!   a call (`tpc_ds/query75`). It also checks each of the element's exclusions (the paths of
+//!   one binding) again. That check expects a root not yet resolved, and a retyped root is
+//!   resolved, so a valid path is reported too: `INVALID_EXCLUDE_PATH` once per exclusion per
+//!   reference. This is a quirk of the reference typer (release 1.6.1), kept for parity, which
+//!   no typing result records. Retyping does not reach what is in a [`Typer::opaque`] context
+//!   ([`Typer::with_reference`]). An EXCLUDE root that does not resolve is dropped from the plan
+//!   where the element is typed, so it is not checked again: here this typer deliberately
+//!   differs from the reference typer, which fails there with an internal error. The repeats
+//!   of both kinds double with each level an element is inlined twice; once the problems reach
+//!   half of `MAX_PROBLEMS` they stop quietly ([`Typer::can_repeat`]), so the copies never fail
+//!   a statement and leave room for the problems after them;
 //! - the plan keeps the elements in a `RelWith` over the statement's query, typed as that
 //!   query's relation; each element's own type there is the type of the statement's
 //!   `SELECT VALUE`, as the reference records it (its query's relation keeps its own type). So
@@ -19,10 +37,12 @@
 //! query, and does not report the element's `ALWAYS_MISSING` problems again. An element is
 //! found by its name only, after the bindings of every other scope, with a name lookup charged
 //! as among inlined elements, never as the binding that has a field of an unqualified name nor
-//! by a qualified name. Each element in the `RelWith` keeps its own query's type, as a lowering
-//! reads it. With no copies, planning charges no more of [`crate::MAX_PLAN_SIZE`] than when
-//! inlined and the plan nests no deeper, so past [`crate::MAX_PLAN_SIZE`] or
-//! [`crate::MAX_NESTING`] a statement may plan as variables where it does not when inlined.
+//! by a qualified name. A name that matches several elements binds twice in their scope, so it
+//! is ambiguous and not found, as in the reference typer without inlining. Each element in the
+//! `RelWith` keeps its own query's type, as a lowering reads it. With no copies, planning
+//! charges no more of [`crate::MAX_PLAN_SIZE`] than when inlined and the plan nests no deeper,
+//! so past [`crate::MAX_PLAN_SIZE`] or [`crate::MAX_NESTING`] a statement may plan as variables
+//! where it does not when inlined.
 //! But each element carries the earlier element's type one level deeper, so a chain of
 //! elements can nest past `ELEMENT_NESTING` through its types alone, with its query text
 //! flat: that element becomes an error node typed `DYNAMIC`, with `NESTING_TOO_DEEP`, and later
@@ -51,6 +71,9 @@ pub(super) struct Element {
     size: usize,
     /// The `ALWAYS_MISSING` problems each inlined copy reports again.
     recurring: usize,
+    /// The exclusions whose paths each inlined copy reports again as matching nothing
+    /// (`INVALID_EXCLUDE_PATH`).
+    exclusions: usize,
 }
 
 impl Typer<'_> {
@@ -66,13 +89,17 @@ impl Typer<'_> {
         }
         let visible = self.withs.len();
         for (name, rex) in elements {
-            let before = self.recurring_missing;
+            let before = (self.recurring_missing, self.recurring_exclusions);
             let (typed, too_deep) = self.with_element(name, rex, outer);
-            // An element too deep is an error node, which has no calls to report again.
-            let recurring = if too_deep {
-                0
+            // An element too deep is an error node, which has no calls or exclusions to report
+            // again.
+            let (recurring, exclusions) = if too_deep {
+                (0, 0)
             } else {
-                self.recurring_missing.saturating_sub(before)
+                (
+                    self.recurring_missing.saturating_sub(before.0),
+                    self.recurring_exclusions.saturating_sub(before.1),
+                )
             };
             let size = plan_size(&typed.rex);
             self.withs.push(Element {
@@ -80,6 +107,7 @@ impl Typer<'_> {
                 typed,
                 size,
                 recurring,
+                exclusions,
             });
         }
         let input = self.rel(input, outer);
@@ -202,10 +230,10 @@ impl Typer<'_> {
     /// cannot be taken, the arguments of a call that does not resolve) still reports
     /// NESTING_TOO_DEEP, although the plan does not hold it.
     pub(super) fn with_reference(&mut self, index: u32) -> Typed {
-        let Some((size, recurring)) = self
+        let Some((size, recurring, exclusions)) = self
             .withs
             .get(index as usize)
-            .map(|w| (w.size, w.recurring))
+            .map(|w| (w.size, w.recurring, w.exclusions))
         else {
             return self.error(
                 ProblemCode::InternalError,
@@ -257,17 +285,56 @@ impl Typer<'_> {
                 super::clip(&self.withs[index as usize].name)
             );
             for _ in 0..recurring {
-                if self.aborted || self.limited {
+                if !self.can_repeat() {
                     break;
                 }
                 self.report_always_missing(&routine);
             }
         }
+        // Retyping also checks each of the element's exclusions again, as one path per binding,
+        // and the check, made for paths not yet resolved, matches nothing with a resolved one:
+        // each exclusion that retyping reaches reports `INVALID_EXCLUDE_PATH` once more, a valid
+        // one too, as the reference typer (release 1.6.1) does; no typing result records it.
+        if exclusions > 0 {
+            let name = self.withs[index as usize].name.clone();
+            for _ in 0..exclusions {
+                if !self.can_repeat() {
+                    break;
+                }
+                self.report_exclusion_again(&name);
+            }
+        }
         self.withs[index as usize].typed.clone()
     }
 
+    /// Whether a reference may report one more repeat of its element's problems. Each level of
+    /// inlining multiplies the repeats, and they are copies of warnings already reported: once
+    /// the problems reach half of [`crate::MAX_PROBLEMS`] they stop, without the limit's error,
+    /// so a statement is not failed by its copies, and the other half is left for the problems
+    /// that follow.
+    fn can_repeat(&self) -> bool {
+        !self.aborted && !self.limited && self.problems.len() < crate::MAX_PROBLEMS / 2
+    }
+
+    /// Reports `INVALID_EXCLUDE_PATH` for an exclusion of the WITH element `name` that a reference
+    /// retypes, counting it among those retyping reports again when it is in no
+    /// [`Typer::opaque`] context.
+    fn report_exclusion_again(&mut self, name: &str) {
+        self.report(
+            ProblemCode::InvalidExcludePath,
+            format!(
+                "an EXCLUDE in the WITH element {} is checked again where the element is \
+                 referenced",
+                crate::convert::quoted(name)
+            ),
+        );
+        if self.opaque == 0 {
+            self.recurring_exclusions = self.recurring_exclusions.saturating_add(1);
+        }
+    }
+
     /// Reports `ALWAYS_MISSING` for a call of `routine`, counting it among the problems retyping
-    /// reports again when no call, cast or aggregation call holds it.
+    /// reports again when it is in no [`Typer::opaque`] context.
     pub(super) fn report_always_missing(&mut self, routine: &str) {
         self.report(
             ProblemCode::AlwaysMissing,
