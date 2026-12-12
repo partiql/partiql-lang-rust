@@ -4168,9 +4168,9 @@ fn an_inlined_with_element_reports_its_exclusions_again() {
 #[test]
 fn repeats_of_an_inlined_with_element_stop_at_the_problem_limit() {
     // Each element reads the one before it twice, so the repeats double with each level. They
-    // are copies of warnings already reported: past the problem limit they stop, and do not
-    // make a valid statement fail.
-    let chain = |n: usize, first: &str| {
+    // are copies of warnings already reported: they stop at half the problem limit, so they do
+    // not make a valid statement fail, and later problems are still reported.
+    let chain = |n: usize, first: &str, body: &str| {
         let mut sql = format!("WITH e0 AS ({first})");
         for i in 1..=n {
             sql.push_str(&format!(
@@ -4178,9 +4178,10 @@ fn repeats_of_an_inlined_with_element_stop_at_the_problem_limit() {
                 p = i - 1
             ));
         }
-        sql.push_str(&format!(" SELECT VALUE w FROM e{n} AS w"));
+        sql.push_str(&format!(" SELECT VALUE {body} FROM e{n} AS w"));
         sql
     };
+    let cap = partiql_irgen::MAX_PROBLEMS / 2;
     for (first, code) in [
         (
             "SELECT * EXCLUDE x.b FROM t AS x",
@@ -4189,15 +4190,20 @@ fn repeats_of_an_inlined_with_element_stop_at_the_problem_limit() {
         ("SELECT MISSING + 1 AS a FROM t", ProblemCode::AlwaysMissing),
     ] {
         for n in [12, 13] {
-            let sql = chain(n, first);
+            // A problem of the statement's own after the repeats is reported as it is.
+            let sql = chain(n, first, "MISSING + 1");
             let (_, codes) = plan(&sql);
-            assert!(!codes.is_empty(), "{sql}");
+            assert!(!codes.contains(&ProblemCode::LimitExceeded), "{sql}");
+            assert_eq!(codes.last(), Some(&ProblemCode::AlwaysMissing), "{sql}");
+            assert_eq!(codes.len(), cap + 1, "{sql}");
+            let sql = chain(n, first, "w");
+            let (_, codes) = plan(&sql);
             assert!(
                 codes.iter().all(|c| *c == code),
                 "{sql}: {:?}",
                 codes.last()
             );
-            assert_eq!(codes.len(), partiql_irgen::MAX_PROBLEMS, "{sql}");
+            assert_eq!(codes.len(), cap, "{sql}");
         }
     }
 }

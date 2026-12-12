@@ -20,8 +20,9 @@
 //!   ([`Typer::with_reference`]). An EXCLUDE root that does not resolve is dropped from the plan
 //!   where the element is typed, so it is not checked again: here this typer deliberately
 //!   differs from the reference typer, which fails there with an internal error. The repeats
-//!   double with each level an element is inlined twice; past `MAX_PROBLEMS` they stop quietly
-//!   ([`Typer::can_repeat`]), so they never fail a statement;
+//!   of both kinds double with each level an element is inlined twice; once the problems reach
+//!   half of `MAX_PROBLEMS` they stop quietly ([`Typer::can_repeat`]), so the copies never fail
+//!   a statement and leave room for the problems after them;
 //! - the plan keeps the elements in a `RelWith` over the statement's query, typed as that
 //!   query's relation; each element's own type there is the type of the statement's
 //!   `SELECT VALUE`, as the reference records it (its query's relation keeps its own type). So
@@ -38,9 +39,10 @@
 //! as among inlined elements, never as the binding that has a field of an unqualified name nor
 //! by a qualified name. A name that matches several elements binds twice in their scope, so it
 //! is ambiguous and not found, as in the reference typer without inlining. Each element in the
-//! `RelWith` keeps its own query's type, as a lowering reads it. With no copies, planning charges no more of [`crate::MAX_PLAN_SIZE`] than when
-//! inlined and the plan nests no deeper, so past [`crate::MAX_PLAN_SIZE`] or
-//! [`crate::MAX_NESTING`] a statement may plan as variables where it does not when inlined.
+//! `RelWith` keeps its own query's type, as a lowering reads it. With no copies, planning
+//! charges no more of [`crate::MAX_PLAN_SIZE`] than when inlined and the plan nests no deeper,
+//! so past [`crate::MAX_PLAN_SIZE`] or [`crate::MAX_NESTING`] a statement may plan as variables
+//! where it does not when inlined.
 //! But each element carries the earlier element's type one level deeper, so a chain of
 //! elements can nest past `ELEMENT_NESTING` through its types alone, with its query text
 //! flat: that element becomes an error node typed `DYNAMIC`, with `NESTING_TOO_DEEP`, and later
@@ -306,11 +308,12 @@ impl Typer<'_> {
     }
 
     /// Whether a reference may report one more repeat of its element's problems. Each level of
-    /// inlining multiplies the repeats, and they are copies of warnings already reported: past
-    /// [`crate::MAX_PROBLEMS`] they stop, without the limit's error, so a statement that is
-    /// valid is not failed by its copies.
+    /// inlining multiplies the repeats, and they are copies of warnings already reported: once
+    /// the problems reach half of [`crate::MAX_PROBLEMS`] they stop, without the limit's error,
+    /// so a statement is not failed by its copies, and the other half is left for the problems
+    /// that follow.
     fn can_repeat(&self) -> bool {
-        !self.aborted && !self.limited && self.problems.len() < crate::MAX_PROBLEMS
+        !self.aborted && !self.limited && self.problems.len() < crate::MAX_PROBLEMS / 2
     }
 
     /// Reports `INVALID_EXCLUDE_PATH` for an exclusion of the WITH element `name` that a reference
