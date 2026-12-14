@@ -1599,14 +1599,73 @@ fn an_order_by_alias_of_a_grouped_item_is_the_item_as_written() {
 
 #[test]
 fn a_nested_block_does_not_capture_a_substituted_key() {
-    // A substituted key is a variable of the key's alias: a nested block that binds the alias
-    // itself keeps the key as written.
+    // A substituted key reads the grouped block's binding: a nested block that binds the alias
+    // itself does not capture it, and one that binds the key's own name keeps it as written.
     let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS a) FROM t AS x GROUP BY x.a";
     assert_eq!(ty(sql), bag(bag(int())), "{sql}");
     let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS k) FROM t AS x GROUP BY x.a AS k";
-    // The key stays as written there, and `x` is hidden by the aggregation.
-    let (_, problems) = plan(sql);
-    assert_eq!(problems, [ProblemCode::VarRefNotFound], "{sql}");
+    // A nested binding of the key's alias does not capture the key: it is read by position.
+    assert_eq!(ty(sql), bag(bag(int())), "{sql}");
+}
+
+#[test]
+fn group_keys_are_read_in_nested_blocks_that_bind_their_alias_or_have_sources() {
+    // Each key is the grouped block's own, wherever the nested block reads it: in its
+    // projection, its WHERE, its FROM sources, its own GROUP BY, or a block nested in it. The
+    // nested `k` is its own source, and binds no name of the key `x.a`.
+    for (sql, expected) in [
+        (
+            "SELECT VALUE (SELECT VALUE x.a FROM t AS k) FROM t AS x GROUP BY x.a AS k",
+            bag(bag(int())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE x.a + 1 FROM t AS k) FROM t AS x GROUP BY x.a + 1 AS k",
+            bag(bag(int())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE k.b FROM t AS k WHERE k.a = x.a) FROM t AS x \
+             GROUP BY x.a AS k",
+            bag(bag(string())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE v FROM <<x.a>> AS k, <<1>> AS v) FROM t AS x \
+             GROUP BY x.a AS k",
+            bag(bag(int())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE (SELECT VALUE x.a FROM <<1>> AS z) FROM t AS k) \
+             FROM t AS x GROUP BY x.a AS k",
+            bag(bag(bag(int()))),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE COUNT(*) FROM <<1>> AS y GROUP BY x.a) FROM t AS x \
+             GROUP BY x.a AS k",
+            bag(bag(PartiqlShape::of(Static::Int64))),
+        ),
+        // A key read as an implicit attribute, `a`, in a nested block whose sources have no
+        // field `a`, or in a nested FROM source, which sees no binding of its own block.
+        (
+            "SELECT VALUE (SELECT VALUE a FROM <<1>> AS y) FROM t AS x GROUP BY a AS k",
+            bag(bag(int())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE a + 1 FROM <<1>> AS y) FROM t AS x GROUP BY a + 1 AS k",
+            bag(bag(int())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE y FROM <<a>> AS y) FROM t AS x GROUP BY a AS k",
+            bag(bag(int())),
+        ),
+    ] {
+        assert_eq!(ty(sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_key_read_as_an_implicit_attribute_stays_a_field_of_a_nested_source_that_may_have_it() {
+    // A nested source whose rows may have a field `a` (rows of unknown type) reads its own.
+    let sql = "SELECT VALUE (SELECT VALUE a FROM anything AS y) FROM t AS x GROUP BY a AS k";
+    assert_eq!(ty(sql), bag(bag(PartiqlShape::Dynamic)), "{sql}");
 }
 
 #[test]
@@ -6497,6 +6556,20 @@ fn a_select_list_compared_with_an_array_constructor_is_a_row_value() {
 }
 
 #[test]
+fn a_key_that_holds_an_aggregating_query_is_substituted() {
+    // The projection's copy of the query and the key's are the same as written.
+    for sql in [
+        "SELECT (SELECT VALUE COUNT(*) FROM x.b AS i) AS c FROM t AS x \
+         GROUP BY (SELECT VALUE COUNT(*) FROM x.b AS i) AS k",
+        "SELECT (SELECT VALUE COUNT(*) FROM x.arr AS i) AS c FROM nums AS x \
+         GROUP BY (SELECT VALUE COUNT(*) FROM x.arr AS i) AS k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+    }
+}
+
+#[test]
 fn a_select_list_compared_with_a_row_value_is_a_scalar() {
     // As in `basics/subquery-01`: the row `(a, b)` is not an array constructor.
     let sql = "(1, 'x') = (SELECT a, b FROM t)";
@@ -6543,5 +6616,166 @@ fn a_select_list_ordered_against_an_array_constructor_is_a_row_value() {
     assert!(
         problems.contains(&ProblemCode::DegreeViolationScalarSubquery),
         "{sql}: {problems:?}"
+    );
+}
+
+#[test]
+fn a_nested_aggregation_qualifier_is_the_nested_blocks_own() {
+    // `x` is the nested block's source, hidden by its own aggregation, whose bindings `x`
+    // qualifies: the outer key `x.a` does not capture `x.a` there, which is unresolved.
+    for sql in [
+        "SELECT VALUE (SELECT VALUE x.a FROM t AS x GROUP BY x.b) FROM t AS x GROUP BY x.a AS k",
+        "SELECT VALUE (SELECT VALUE COUNT(*) FROM t AS x GROUP BY x.b HAVING x.a > 0) \
+         FROM t AS x GROUP BY x.a AS k",
+        "SELECT VALUE (SELECT VALUE COUNT(*) FROM t AS x GROUP BY x.b ORDER BY x.a) \
+         FROM t AS x GROUP BY x.a AS k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(
+            problems.first(),
+            Some(&ProblemCode::VarRefNotFound),
+            "{sql}"
+        );
+    }
+    // A nested source its own aggregation hides is still the nested block's own name.
+    for sql in [
+        "SELECT VALUE (SELECT VALUE x.a FROM t AS z, t AS x GROUP BY z.b) FROM t AS x \
+         GROUP BY x.a AS k",
+        // An implicit attribute may be a field of a hidden nested source.
+        "SELECT VALUE (SELECT VALUE a FROM t AS y GROUP BY y.b) FROM t AS x GROUP BY a AS k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(
+            problems.first(),
+            Some(&ProblemCode::VarRefNotFound),
+            "{sql}"
+        );
+    }
+    // Where the nested aggregation binds it, the name is the nested key.
+    let sql = "SELECT VALUE (SELECT VALUE COUNT(*) FROM t AS x GROUP BY x.b \
+               HAVING CHAR_LENGTH(x.b) > 0) FROM t AS x GROUP BY x.b AS k";
+    let (_, problems) = plan(sql);
+    assert!(problems.is_empty(), "{sql}: {problems:?}");
+}
+
+#[test]
+fn a_key_read_where_no_nested_aggregation_hides_its_name_is_substituted() {
+    // A nested aggregation hides its sources only from the expressions over it: a key read in
+    // its FROM or WHERE, in the other side of a set operation, or naming no field a hidden
+    // source may have, reads the outer key (`INT`, where the nested names would be another
+    // type or not found).
+    for sql in [
+        // The nested `x` is bound after the FROM item that reads the key.
+        "SELECT VALUE (SELECT VALUE w FROM x.a AS w, t AS x GROUP BY w) FROM t AS x \
+         GROUP BY x.a AS k",
+        // The hidden `y` has no field `a`.
+        "SELECT VALUE (SELECT VALUE a FROM <<{'c': 'str'}>> AS y GROUP BY y.c) FROM t AS x \
+         GROUP BY a AS k",
+        // The hidden source is named unlike the key's variable.
+        "SELECT VALUE (SELECT VALUE x.a FROM t AS q GROUP BY q.b) FROM t AS x GROUP BY x.a AS k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        assert_eq!(ty(sql), bag(bag(int())), "{sql}");
+    }
+    // The key's type is not seen in the result here: a key read that is not found would be.
+    for sql in [
+        "SELECT VALUE (SELECT VALUE COUNT(*) FROM <<{'c': 1}>> AS y WHERE a > 0 GROUP BY y.c) \
+         FROM t AS x GROUP BY a AS k",
+        "SELECT VALUE (SELECT VALUE s FROM (SELECT x.a AS v FROM t AS y UNION ALL \
+         SELECT COUNT(*) AS v FROM t AS x GROUP BY x.b) AS s) FROM t AS x GROUP BY x.a AS k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+    }
+    // Hidden two blocks in, by an aggregation that does not qualify its bindings by `x`: the
+    // source of the block around the read is still its own.
+    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE x.a FROM t AS q) FROM t AS z, t AS x \
+               GROUP BY z.b) FROM t AS x GROUP BY x.a AS k";
+    let (_, problems) = plan(sql);
+    assert_eq!(
+        problems.first(),
+        Some(&ProblemCode::VarRefNotFound),
+        "{sql}"
+    );
+}
+
+#[test]
+fn a_name_the_keys_own_query_binds_is_not_a_name_of_the_key() {
+    // `i` is bound by the query in the key, so a nested block that binds `i` too does not make
+    // the key its own: the key is read, as where the nested block binds another name.
+    let captured = [
+        "SELECT VALUE (SELECT VALUE (SELECT VALUE i FROM <<x.a>> AS i) FROM <<1>> AS i) \
+         FROM t AS x GROUP BY (SELECT VALUE i FROM <<x.a>> AS i) AS k",
+        "SELECT VALUE (SELECT VALUE (SELECT VALUE i.a FROM t AS i WHERE i.a = x.a) \
+         FROM <<1>> AS i) FROM t AS x GROUP BY (SELECT VALUE i.a FROM t AS i WHERE i.a = x.a) AS k",
+    ]
+    .into_iter()
+    .filter_map(|sql| {
+        let (_, problems) = plan(sql);
+        (!problems.is_empty()).then_some((sql, problems))
+    })
+    .collect::<Vec<_>>();
+    assert!(captured.is_empty(), "{captured:#?}");
+    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE i FROM <<x.a>> AS i) FROM <<1>> AS i) \
+               FROM t AS x GROUP BY (SELECT VALUE i FROM <<x.a>> AS i) AS k";
+    assert_eq!(ty(sql), bag(bag(bag(int()))), "{sql}");
+    // A name the key reads from outside its query is still the nested block's own.
+    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE i FROM <<x.a>> AS i) FROM <<1>> AS x) \
+               FROM t AS x GROUP BY (SELECT VALUE i FROM <<x.a>> AS i) AS k";
+    // There `x` is the nested `1`, which has no field `a`.
+    let (_, problems) = plan(sql);
+    assert_eq!(
+        problems,
+        [ProblemCode::PathSymbolNeverSucceeds],
+        "{sql}: {problems:?}"
+    );
+}
+
+#[test]
+fn a_nested_read_of_an_alias_bound_twice_is_not_found() {
+    // The aggregation binds `k` twice: the nested read is not resolved, and not left as
+    // written either, where a nested binding could capture it.
+    let sql = "SELECT VALUE (SELECT VALUE x.a FROM <<1>> AS y) FROM t AS x \
+               GROUP BY x.a AS k, x.b AS k";
+    let (_, problems) = plan(sql);
+    assert_eq!(
+        problems.first(),
+        Some(&ProblemCode::VarRefNotFound),
+        "{sql}"
+    );
+    let message = &messages(sql)[0];
+    assert!(message.contains("variable k not found"), "{sql}: {message}");
+}
+
+#[test]
+fn a_nested_name_of_a_key_matches_as_names_do() {
+    // A regular name matches any case: a nested `X` is the key's `x`, so `x.a` is its own.
+    let sql = "SELECT VALUE (SELECT VALUE x.a FROM <<{'a': 'str'}>> AS X) FROM t AS x \
+               GROUP BY x.a AS k";
+    assert_eq!(ty(sql), bag(bag(string())), "{sql}");
+    // A delimited name matches exactly: a nested source with a field `A` and no `a` has no
+    // field "a", so the key is read.
+    let sql = "SELECT VALUE (SELECT VALUE \"a\" FROM <<{'A': 'str'}>> AS y) FROM t AS x \
+               GROUP BY \"a\" AS k";
+    assert_eq!(ty(sql), bag(bag(int())), "{sql}");
+    // The regular `a` may be that field `A`: the read is the nested source's.
+    let sql = "SELECT VALUE (SELECT VALUE a FROM <<{'A': 'str'}>> AS y) FROM t AS x \
+               GROUP BY a AS k";
+    assert_eq!(ty(sql), bag(bag(string())), "{sql}");
+}
+
+#[test]
+fn a_group_key_read_in_a_row_value_subquery_is_the_key() {
+    // A subquery coerced to a row value is a query block nested in the grouped projection, as
+    // a scalar subquery is: the key read in it is the key.
+    let sql = "SELECT VALUE [1, 2] = (SELECT y.c, x.a FROM <<{'c': 1}>> AS y) FROM t AS x \
+               GROUP BY x.a AS k";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{sql}: {problems:?}");
+    assert_eq!(
+        subqueries(&p),
+        [(array(PartiqlShape::Dynamic), false)],
+        "{sql}"
     );
 }

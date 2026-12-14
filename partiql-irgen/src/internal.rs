@@ -56,6 +56,21 @@ pub(crate) enum Rex {
     /// A resolved WITH element: the `n`-th element visible to the typer (made by the typer's
     /// name resolution only, never by conversion).
     With(u32),
+    /// A GROUP BY key read in a query block nested in the grouped block's projection (made by
+    /// conversion), `depth` query blocks (`SELECT`, subquery, row value, `PIVOT`) below it:
+    /// the binding `alias` of the aggregation, looked up from the projection's scope out, so no
+    /// nested binding captures it. It is `written` instead where a scope nested in that
+    /// projection binds or qualifies one of `names` (the first names of the key's free
+    /// variables), or, for one of `fields` (those names that are no FROM source of the grouped
+    /// block: implicit attributes), has a binding that may have that field; a FROM source a
+    /// nested aggregation hides from the read counts as a binding.
+    GroupKey {
+        depth: u32,
+        alias: IdentPart,
+        written: Box<Rex>,
+        names: Vec<IdentPart>,
+        fields: Vec<IdentPart>,
+    },
     PathKey(Box<Rex>, Box<Rex>),
     PathSymbol(Box<Rex>, String),
     PathIndex(Box<Rex>, Box<Rex>),
@@ -363,6 +378,7 @@ fn for_each_child<'a>(rex: &'a Rex, f: &mut dyn FnMut(Child<'a>)) {
             x(b);
         }
         Rex::PathSymbol(a, _) | Rex::Cast(a, _) | Rex::Failed(a) => x(a),
+        Rex::GroupKey { written, .. } => x(written),
         Rex::Collection(_, v) | Rex::Call(_, v) | Rex::Coalesce(v) => v.iter().for_each(x),
         Rex::Struct(fields) => fields.iter().for_each(|(k, v)| {
             x(k);
@@ -469,6 +485,19 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn Rewrite) -> Rex {
         Rex::PathSymbol(a, s) => Rex::PathSymbol(b(a, f), s),
         Rex::Cast(a, t) => Rex::Cast(b(a, f), t),
         Rex::Failed(a) => Rex::Failed(b(a, f)),
+        Rex::GroupKey {
+            depth,
+            alias,
+            written,
+            names,
+            fields,
+        } => Rex::GroupKey {
+            depth,
+            alias,
+            written: b(written, f),
+            names,
+            fields,
+        },
         Rex::Collection(k, v) => Rex::Collection(k, all(v, f)),
         Rex::Call(c, v) => Rex::Call(c, all(v, f)),
         Rex::Coalesce(v) => Rex::Coalesce(all(v, f)),
@@ -578,47 +607,74 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
     Rel { op, ..rel }
 }
 
-/// The names a query block's relation binds for the expressions in it: those of its sources
-/// and aggregations (and an aggregation's qualifier), not those of nested blocks.
-pub(crate) fn block_names(rel: &Rel, f: &mut dyn FnMut(&str)) {
-    match &rel.op {
-        RelOp::Scan(_) | RelOp::Iterate(_) | RelOp::Unpivot(_) | RelOp::Error => {
-            rel.bindings.iter().for_each(|b| f(b))
+/// The first part of each variable in `rex`, in nested query blocks too, but those of a query
+/// block that name a binding of an input of the operator they are read in (`i` in
+/// `SELECT VALUE i FROM <<x.a>> AS i`), which no name outside `rex` can be. Other names a query
+/// in `rex` binds (as qualifiers of its aggregation, or across a join) are still listed. Returns
+/// the work done (a unit per variable and per name it is compared with), or `None`, the walk
+/// stopped, once that is more than `limit`.
+pub(crate) fn free_var_roots<'a>(
+    rex: &'a Rex,
+    limit: usize,
+    f: &mut dyn FnMut(&'a IdentPart),
+) -> Option<usize> {
+    /// The walk: the names bound around it, the work so far and the limit on it.
+    struct Walk<'a> {
+        bound: Vec<&'a [String]>,
+        cost: usize,
+        limit: usize,
+    }
+    fn rex_roots<'a>(rex: &'a Rex, w: &mut Walk<'a>, f: &mut dyn FnMut(&'a IdentPart)) {
+        if w.cost > w.limit {
+            return;
         }
-        RelOp::Aggregate(..) => {
-            rel.bindings.iter().for_each(|b| f(b));
-            if let Some(q) = rel.qualifier.as_ref().and_then(|q| q.first()) {
-                f(q);
+        if let Rex::Var(id, _) = rex {
+            if let Some(p) = id.parts().next() {
+                // The bindings of the inputs around the variable, one slice per input, so that
+                // entering an operator copies no names.
+                w.cost = w
+                    .bound
+                    .iter()
+                    .map(|b| b.len())
+                    .fold(w.cost.saturating_add(1), usize::saturating_add);
+                if !w.bound.iter().flat_map(|b| b.iter()).any(|b| p.matches(b)) {
+                    f(p);
+                }
             }
         }
-        // A window's binding is found by no name ([`crate::typer`] hides it), so it shadows
-        // none; its input's names are its own.
-        _ => {}
-    }
-    for_each_rel_child(rel, &mut |c| {
-        if let Child::Rel(r) = c {
-            block_names(r, f);
-        }
-    });
-}
-
-/// The first part of each variable in `rex`, in nested query blocks too.
-pub(crate) fn var_roots<'a>(rex: &'a Rex, f: &mut dyn FnMut(&'a IdentPart)) {
-    fn rel_roots<'a>(rel: &'a Rel, f: &mut dyn FnMut(&'a IdentPart)) {
-        for_each_rel_child(rel, &mut |c| match c {
-            Child::Rex(r) => var_roots(r, f),
-            Child::Rel(r) => rel_roots(r, f),
+        for_each_child(rex, &mut |c| match c {
+            Child::Rex(r) => rex_roots(r, w, f),
+            Child::Rel(r) => rel_roots(r, w, f),
         });
     }
-    if let Rex::Var(id, _) = rex {
-        if let Some(p) = id.parts().next() {
-            f(p);
+    fn rel_roots<'a>(rel: &'a Rel, w: &mut Walk<'a>, f: &mut dyn FnMut(&'a IdentPart)) {
+        if w.cost > w.limit {
+            return;
         }
+        // The inputs see the names around the operator; its own expressions also its inputs'.
+        let outer = w.bound.len();
+        let mut inputs = Vec::new();
+        for_each_rel_child(rel, &mut |c| {
+            if let Child::Rel(r) = c {
+                rel_roots(r, w, f);
+                inputs.push(r.bindings.as_slice());
+            }
+        });
+        w.bound.extend(inputs);
+        for_each_rel_child(rel, &mut |c| {
+            if let Child::Rex(r) = c {
+                rex_roots(r, w, f);
+            }
+        });
+        w.bound.truncate(outer);
     }
-    for_each_child(rex, &mut |c| match c {
-        Child::Rex(r) => var_roots(r, f),
-        Child::Rel(r) => rel_roots(r, f),
-    });
+    let mut w = Walk {
+        bound: Vec::new(),
+        cost: 0,
+        limit,
+    };
+    rex_roots(rex, &mut w, f);
+    (w.cost <= w.limit).then_some(w.cost)
 }
 
 /// Whether `rex` holds a nested query block.
