@@ -7,7 +7,7 @@ statements, and the tools to hold a typer to both. Not published.
 Two levels are checked:
 - **Result types**, from the `partiql-tests` submodule
   (`partiql-conformance-tests/partiql-tests/partiql-tests-typing`, its format described in its
-  README): the cases under `cases/` and the 8 catalogs of 57 tables under `catalogs/`, read by
+  README): the cases under `cases/` and the 8 catalogs of 56 tables under `catalogs/`, read by
   `typing`. A case passes when the typer's result type is the asserted one (comparing the
   parameters the format compares), or, for a `TypeCheckFail` case, when the typer reports an
   error.
@@ -25,9 +25,13 @@ Two levels are checked:
 - The tables the records are planned against are the shared catalogs, loaded by `catalog`
   without the `examples` catalog, and with the source names of the 13 columns the shared
   catalogs name after their resolved type (`catalog::SOURCE_COLUMN_NAMES`). Loaded so, every
-  table a reference plan scans has the type that plan gives it (`tests/data.rs`), and all 55
-  tables equal what the removed source schemas resolved to (checked once, when they were
-  removed).
+  table a reference plan scans has the type that plan gives it (`tests/data.rs`), and each of
+  their 54 tables equals what its removed source schema resolved to (checked once, when the
+  schemas were removed). The one other source schema in the manifest,
+  `pql` `main.closed_ordered_duplicates_struct`, is not in the shared catalogs: the format does
+  not distinguish ordered from unordered closed rows, so it would be written with the same type
+  as `main.closed_duplicates_struct` (a known gap, not an equivalence; see the format's
+  README), and no record scans it.
 - `ledger/cases.txt`, `ledger/cases-pending.txt`: the shared cases the typed planner passes,
   and every other one with the reason. A case's ledger id is its name with each run of
   whitespace written `_`.

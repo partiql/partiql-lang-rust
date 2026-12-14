@@ -1,6 +1,15 @@
 # Shared typing cases (partiql-tests-typing) the typed planner passes, by ledger id (the case name,
 # each run of whitespace written `_`); see src/typing.rs.
 aggregationCases/AGGREGATE_over_nullable_integers:_SELECT_T1.a_FROM_T1_LEFT_JOIN_T2_AS_T2_1_ON_T2_1.d_=_(_SELECT_CASE_WHEN_COUNT(f)_=_1_THEN_MAX(f)_ELSE_0_END_AS_e_FROM_T3_AS_T3_mapping_)_LEFT_JOIN_T2_AS_T2_2_ON_T2_2.d_=_(_SELECT_CASE_WHEN_COUNT(f)_=_1_THEN_MAX(f)_ELSE_0_END_AS_e_FROM_T3_AS_T3_mapping_)_is_bag<row(a_bool)>
+ambiguity/Quoted_name_into_a_table_typed_dynamic:_closed_union_duplicates_struct."definition"_is_dynamic
+ambiguity/Quoted_name_matching_one_column:_closed_duplicates_struct."DEFINITION"_is_decimal(38,_0)
+ambiguity/Quoted_name_matching_two_columns:_closed_duplicates_struct."definition"_is_dynamic
+ambiguity/Quoted_name_matching_two_columns_e:_d."e"_is_dynamic
+ambiguity/Unquoted_name_into_a_table_typed_dynamic:_closed_union_duplicates_struct.definition_is_dynamic
+ambiguity/Unquoted_name_matching_three_columns:_closed_duplicates_struct.definition_is_dynamic
+ambiguity/Unquoted_name_matching_two_columns_e:_d.e_is_dynamic
+ambiguity/Unquoted_upper-case_name_matching_three_columns:_closed_duplicates_struct.DEFINITION_is_dynamic
+ambiguity/Unquoted_upper-case_name_matching_two_columns_e:_d.E_is_dynamic
 basics/expr-67:_CURRENT_DATE_is_date
 basics/old-case-when-01:_CASE_WHEN_1_=_2_THEN_0_WHEN_2_=_3_THEN_1_ELSE_3_END_is_integer
 basics/old-case-when-02:_CASE_1_WHEN_1_THEN_'MATCH!'_ELSE_'NO_MATCH!'_END_is_string
@@ -21,12 +30,12 @@ bitwiseAnd/BITWISE_AND_6:_CAST(1_AS_INT2)_&_CAST(2_AS_INT8)_is_bigint
 bitwiseAnd/BITWISE_AND_8:_1_&_CAST(2_AS_INT8)_is_bigint
 caseWhens/Boolean_case_when:_CASE_'Hello_World'_WHEN_'Hello_World'_THEN_TRUE_ELSE_FALSE_END_is_bool
 caseWhens/Easy_case_when:_CASE_WHEN_FALSE_THEN_0_WHEN_TRUE_THEN_1_ELSE_2_END_is_integer
-caseWhens/Folded_case_when_to_grab_the_true:_CASE_WHEN_FALSE_THEN_0_WHEN_TRUE_THEN_'hello'_END_is_dynamic
-caseWhens/Folded_out_false_without_default:_CASE_WHEN_FALSE_THEN_'IMPOSSIBLE_TO_GET'_END_is_string
-caseWhens/Not_folded_gives_us_a_nullable_without_default:_CASE_1_WHEN_1_THEN_TRUE_WHEN_2_THEN_FALSE_END_is_bool
-caseWhens/Not_folded_gives_us_a_nullable_without_default_for_query:_SELECT_CASE_breed_WHEN_'golden_retriever'_THEN_'fluffy_dog'_WHEN_'pitbull'_THEN_'short-haired_dog'_END_AS_breed_descriptor_FROM_dogs_is_bag<row(breed_descriptor_string)>
 caseWhens/Query:_SELECT_CASE_breed_WHEN_'golden_retriever'_THEN_'fluffy_dog'_WHEN_'pitbull'_THEN_'short-haired_dog'_ELSE_'something_else'_END_AS_breed_descriptor_FROM_dogs_is_bag<row(breed_descriptor_string)>
 caseWhens/Query_with_heterogeneous_data:_SELECT_CASE_breed_WHEN_'golden_retriever'_THEN_'fluffy_dog'_WHEN_'pitbull'_THEN_2_ELSE_2.0_END_AS_breed_descriptor_FROM_dogs_is_bag<row(breed_descriptor_dynamic)>
+caseWhens/Searched_CASE_with_a_FALSE_condition_and_no_default:_CASE_WHEN_FALSE_THEN_'IMPOSSIBLE_TO_GET'_END_is_string
+caseWhens/Searched_CASE_with_constant_conditions,_integer_and_string_branches:_CASE_WHEN_FALSE_THEN_0_WHEN_TRUE_THEN_'hello'_END_is_dynamic
+caseWhens/Simple_CASE_without_default,_bool_branches:_CASE_1_WHEN_1_THEN_TRUE_WHEN_2_THEN_FALSE_END_is_bool
+caseWhens/Simple_CASE_without_default,_string_branches,_in_a_query:_SELECT_CASE_breed_WHEN_'golden_retriever'_THEN_'fluffy_dog'_WHEN_'pitbull'_THEN_'short-haired_dog'_END_AS_breed_descriptor_FROM_dogs_is_bag<row(breed_descriptor_string)>
 caseWhens/Typing_even_with_false_condition:_CASE_WHEN_FALSE_THEN_'IMPOSSIBLE_TO_GET'_ELSE_TRUE_END_is_dynamic
 caseWhens/case-when-00:_CASE_t_item.t_bool_WHEN_true_THEN_0_WHEN_false_THEN_1_ELSE_2_END_is_integer
 caseWhens/case-when-02:_CASE_t_item.t_string_WHEN_'a'_THEN_t_item.t_int16_ELSE_t_item.t_int32_END_is_integer
@@ -108,8 +117,8 @@ decimalCastCases/cast_decimal(38,38):_CAST(1_AS_DECIMAL(38,38))_is_decimal(38,_3
 decimalCastCases/cast_decimal(38,38)_string:_CAST('1'_AS_DECIMAL(38,38))_is_decimal(38,_38)
 decimalCastCases/cast_decimal:_CAST(1_AS_DECIMAL)_is_decimal(38,_0)_with_unspecified_precision_and_scale
 decimalCastCases/cast_decimal_string:_CAST('1'_AS_DECIMAL)_is_decimal(38,_0)_with_unspecified_precision_and_scale
-distinctClauseCases/Distinct_PartiQL_Select_Value_*:_SELECT_DISTINCT_VALUE_a_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_is_bag<integer>
-distinctClauseCases/Distinct_PartiQL_Select_Value_*_with_Ordering:_SELECT_DISTINCT_VALUE_a_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_ORDER_BY_a_is_array<integer>
+distinctClauseCases/Distinct_PartiQL_Select_Value:_SELECT_DISTINCT_VALUE_a_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_is_bag<integer>
+distinctClauseCases/Distinct_PartiQL_Select_Value_with_Ordering:_SELECT_DISTINCT_VALUE_a_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_ORDER_BY_a_is_array<integer>
 distinctClauseCases/Distinct_SQL_Select:_SELECT_DISTINCT_a,_b_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_is_bag<row(a_integer,_b_string)>
 distinctClauseCases/Distinct_SQL_Select_*:_SELECT_DISTINCT_*_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_is_bag<row(a_integer,_b_string)>
 distinctClauseCases/Distinct_SQL_Select_*_with_Ordering:_SELECT_DISTINCT_*_FROM_<<_{_'a':_1,_'b':_'Hello,_world!'_}_>>_ORDER_BY_a_is_array<row(a_integer,_b_string)>
@@ -155,7 +164,7 @@ general/Case_Insensitive_success:_order_info.CUSTOMER_ID_=_1_is_bool
 general/Case_Sensitive_success:_order_info."customer_id"_=_1_is_bool
 general/Current_User:_CURRENT_USER_is_string
 general/Current_User_Concat:_CURRENT_USER_||_'hello'_is_string
-general/Current_User_Concat_in_WHERE:_SELECT_VALUE_a_FROM_[_0_]_AS_a_WHERE_CURRENT_USER_=_'hello'_is_bag<integer>
+general/Current_User_in_WHERE:_SELECT_VALUE_a_FROM_[_0_]_AS_a_WHERE_CURRENT_USER_=_'hello'_is_bag<integer>
 general/Duplicate_fields_in_struct:_SELECT_a_AS_a_FROM_<<_{_'a':_1,_'a':_'hello'_}_>>_AS_t_is_bag<row(a_dynamic)>
 general/Duplicate_fields_in_struct:_SELECT_t.a_AS_a_FROM_<<_{_'a':_1,_'a':_'hello'_}_>>_AS_t_is_bag<row(a_dynamic)>
 general/EQ:_order_info.customer_id_=_1_is_bool
@@ -171,15 +180,15 @@ general/NEQ:_order_info.customer_id_<>_1_is_bool
 general/Non-tuples:_SELECT_a_FROM_<<_[_1,_1.0_]_>>_AS_a_is_bag<row(a_array<dynamic>)>
 general/Non-tuples_in_SELECT_VALUE:_SELECT_VALUE_a_FROM_<<_[_1,_1.0_]_>>_AS_a_is_bag<array<dynamic>>
 general/OFFSET_INT:_SELECT_*_FROM_pets_LIMIT_1_OFFSET_5_is_bag<row(id_integer,_breed_string)>
-general/Project_all_explicitly:_SELECT_*_FROM_pets_is_bag<row(id_integer,_breed_string)>
-general/Project_all_implicitly:_SELECT_id,_breed_FROM_pets_is_bag<row(id_integer,_breed_string)>
+general/Project_all_columns_by_listing_them:_SELECT_id,_breed_FROM_pets_is_bag<row(id_integer,_breed_string)>
+general/Project_all_columns_with_SELECT_*:_SELECT_*_FROM_pets_is_bag<row(id_integer,_breed_string)>
 general/SELECT_VALUE:_SELECT_VALUE_[1,_1.0]_FROM_<<>>_is_bag<array<dynamic>>
 general/TRIM_1:_trim('_Hello,_World!_')_is_string
 general/TRIM_2:_trim('_'_FROM_'_Hello,_World!_')_is_string
 general/TRIM_3:_trim(LEADING_'_'_FROM_'_Hello,_World!_')_is_string
-general/Test_#13:_SELECT_*_FROM_ddb.b_is_bag<row(identifier_string)>
-general/Test_#14:_SELECT_*_FROM_aws.ddb.pets_is_bag<row(id_integer,_breed_string)>
-general/Test_#5:_SELECT_*_FROM_b_is_bag<row(identifier_string)>
+general/Table_named_like_a_catalog,_in_the_current_namespace:_SELECT_*_FROM_b_is_bag<row(identifier_string)>
+general/Table_named_like_a_catalog,_qualified_by_its_namespace:_SELECT_*_FROM_ddb.b_is_bag<row(identifier_string)>
+general/Table_qualified_by_its_catalog_and_namespace:_SELECT_*_FROM_aws.ddb.pets_is_bag<row(id_integer,_breed_string)>
 general/Trim:_trim('_')_is_string
 general/UPPER:_SELECT_UPPER(breed)_AS_upper_breed_FROM_pets_is_bag<row(upper_breed_string)>
 intersectSchemaCases/INTERSECT_DECIMAL_and_DECIMAL_with_different_precision:_SELECT_a_FROM_<<{'a':_12.234}>>_INTERSECT_SELECT_a_FROM_<<{'a':_1.23}>>_is_bag<row(a_decimal(5,_3))>
@@ -231,7 +240,7 @@ scalarFunctions/UPPER_on_global_struct:_UPPER(person.ssn)_is_string
 scalarFunctions/UPPER_on_global_table:_SELECT_UPPER(breed)_AS_upper_breed_FROM_dogs_is_bag<row(upper_breed_string)>
 scalarFunctions/UPPER_on_literal_string:_UPPER('hello_world')_is_string
 schema_inferencer/join-06:_SELECT_*_FROM_<<{_'a':_1_}>>_AS_t1_LEFT_JOIN_<<{_'a':_2.0_}>>_AS_t2_ON_t1.a_=_t2.a_LEFT_JOIN_<<{_'a':_'hello,_world'_}>>_AS_t3_ON_t3.a_=_'hello'_is_bag<row(a_integer,_a_decimal(2,_1),_a_string)>
-selectStar/Test_#8:_SELECT_*_FROM_ddb.pets_is_bag<row(id_integer,_breed_string)>
+selectStar/SELECT_*_over_a_table_qualified_by_its_namespace:_SELECT_*_FROM_ddb.pets_is_bag<row(id_integer,_breed_string)>
 sessionVariables/Current_User_in_WHERE:_SELECT_VALUE_a_FROM_[_0_]_AS_a_WHERE_CURRENT_USER_=_5_is_bag<integer>
 tpc_ds/query09_is_bag<row(bucket1_dynamic,_bucket2_dynamic,_bucket3_dynamic,_bucket4_dynamic,_bucket5_dynamic)>
 tpc_ds/query28_is_bag<row(B1_LP_dynamic,_B1_CNT_bigint,_B1_CNTD_bigint,_B2_LP_dynamic,_B2_CNT_bigint,_B2_CNTD_bigint,_B3_LP_dynamic,_B3_CNT_bigint,_B3_CNTD_bigint,_B4_LP_dynamic,_B4_CNT_bigint,_B4_CNTD_bigint,_B5_LP_dynamic,_B5_CNT_bigint,_B5_CNTD_bigint,_B6_LP_dynamic,_B6_CNT_bigint,_B6_CNTD_bigint)>

@@ -67,12 +67,12 @@ fn loads_every_catalog() {
             ("aws", 4),
             ("b", 5),
             ("db", 2),
-            ("pql", 13),
+            ("pql", 12),
             ("subqueries", 2),
             ("tpc_ds", 25)
         ]
     );
-    assert_eq!(names.iter().map(|(_, n)| n).sum::<usize>(), 55);
+    assert_eq!(names.iter().map(|(_, n)| n).sum::<usize>(), 54);
 }
 
 fn tables(n: &J, out: &mut Vec<(Vec<String>, usize)>) {
