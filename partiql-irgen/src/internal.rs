@@ -56,6 +56,18 @@ pub(crate) enum Rex {
     /// A resolved WITH element: the `n`-th element visible to the typer (made by the typer's
     /// name resolution only, never by conversion).
     With(u32),
+    /// A GROUP BY key read in a query block nested in the grouped block's projection (made by
+    /// conversion): the binding `alias` of the aggregation numbered `group`, looked up from
+    /// the scope of that projection out, so no nested binding captures it. It is `written`
+    /// instead where a scope nested in that projection binds a name one of the key's variables
+    /// starts with, or, for each of `fields` (those names that are no FROM source of the grouped
+    /// block: implicit attributes), has a binding that may have that field.
+    GroupKey {
+        group: u32,
+        alias: IdentPart,
+        written: Box<Rex>,
+        fields: Vec<IdentPart>,
+    },
     PathKey(Box<Rex>, Box<Rex>),
     PathSymbol(Box<Rex>, String),
     PathIndex(Box<Rex>, Box<Rex>),
@@ -168,8 +180,9 @@ pub(crate) enum RelOp {
     /// `left JOIN right ON condition` (a comma or `CROSS JOIN` is an inner join on `TRUE`).
     Join(Box<Rel>, Box<Rel>, Rex, JoinKind),
     /// The aggregations of a query block (bound as `$agg_0`, `$agg_1`, ...), then its `GROUP BY`
-    /// keys.
-    Aggregate(Box<Rel>, Vec<AggCall>, Vec<Rex>),
+    /// keys; the last is the aggregation's number, unique in the statement, by which a
+    /// [`Rex::GroupKey`] names it.
+    Aggregate(Box<Rel>, Vec<AggCall>, Vec<Rex>, u32),
     /// `ORDER BY`.
     Sort(Box<Rel>, Vec<SortKey>),
     /// A window function call over the input, in its window's partitions (column references)
@@ -329,7 +342,7 @@ fn visit_names(rex: &Rex, f: &mut dyn FnMut(&IdentPart)) {
 }
 
 fn visit_rel_names(rel: &Rel, f: &mut dyn FnMut(&IdentPart)) {
-    if let RelOp::Aggregate(_, calls, _) = &rel.op {
+    if let RelOp::Aggregate(_, calls, _, _) = &rel.op {
         calls.iter().for_each(|c| f(&c.name));
     }
     for_each_rel_child(rel, &mut |c| match c {
@@ -360,6 +373,7 @@ fn for_each_child<'a>(rex: &'a Rex, f: &mut dyn FnMut(Child<'a>)) {
             x(b);
         }
         Rex::PathSymbol(a, _) | Rex::Cast(a, _) | Rex::Failed(a) => x(a),
+        Rex::GroupKey { written, .. } => x(written),
         Rex::Collection(_, v) | Rex::Call(_, v) | Rex::Coalesce(v) => v.iter().for_each(x),
         Rex::Struct(fields) => fields.iter().for_each(|(k, v)| {
             x(k);
@@ -399,7 +413,7 @@ fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
             f(Child::Rel(r));
             f(Child::Rex(c));
         }
-        RelOp::Aggregate(i, calls, groups) => {
+        RelOp::Aggregate(i, calls, groups, _) => {
             f(Child::Rel(i));
             calls
                 .iter()
@@ -464,6 +478,17 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn Rewrite) -> Rex {
         Rex::PathSymbol(a, s) => Rex::PathSymbol(b(a, f), s),
         Rex::Cast(a, t) => Rex::Cast(b(a, f), t),
         Rex::Failed(a) => Rex::Failed(b(a, f)),
+        Rex::GroupKey {
+            group,
+            alias,
+            written,
+            fields,
+        } => Rex::GroupKey {
+            group,
+            alias,
+            written: b(written, f),
+            fields,
+        },
         Rex::Collection(k, v) => Rex::Collection(k, all(v, f)),
         Rex::Call(c, v) => Rex::Call(c, all(v, f)),
         Rex::Coalesce(v) => Rex::Coalesce(all(v, f)),
@@ -511,7 +536,7 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
         RelOp::Offset(i, x) => RelOp::Offset(r(i, f), rewrite_bottom_up(x, f)),
         RelOp::Project(i, v) => RelOp::Project(r(i, f), all(v, f)),
         RelOp::Join(l, rr, c, k) => RelOp::Join(r(l, f), r(rr, f), rewrite_bottom_up(c, f), k),
-        RelOp::Aggregate(i, calls, groups) => RelOp::Aggregate(
+        RelOp::Aggregate(i, calls, groups, group) => RelOp::Aggregate(
             r(i, f),
             calls
                 .into_iter()
@@ -521,6 +546,7 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
                 })
                 .collect(),
             all(groups, f),
+            group,
         ),
         RelOp::Sort(i, keys) => RelOp::Sort(
             r(i, f),
@@ -570,30 +596,6 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
         RelOp::Error => RelOp::Error,
     };
     Rel { op, ..rel }
-}
-
-/// The names a query block's relation binds for the expressions in it: those of its sources
-/// and aggregations (and an aggregation's qualifier), not those of nested blocks.
-pub(crate) fn block_names(rel: &Rel, f: &mut dyn FnMut(&str)) {
-    match &rel.op {
-        RelOp::Scan(_) | RelOp::Iterate(_) | RelOp::Unpivot(_) | RelOp::Error => {
-            rel.bindings.iter().for_each(|b| f(b))
-        }
-        RelOp::Aggregate(..) => {
-            rel.bindings.iter().for_each(|b| f(b));
-            if let Some(q) = rel.qualifier.as_ref().and_then(|q| q.first()) {
-                f(q);
-            }
-        }
-        // A window's binding is found by no name ([`crate::typer`] hides it), so it shadows
-        // none; its input's names are its own.
-        _ => {}
-    }
-    for_each_rel_child(rel, &mut |c| {
-        if let Child::Rel(r) = c {
-            block_names(r, f);
-        }
-    });
 }
 
 /// The first part of each variable in `rex`, in nested query blocks too.

@@ -43,9 +43,10 @@ mod setops;
 pub(crate) mod shapes;
 mod with;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use partiql_catalog::typed::{resolve_table, Identifier, ResolveError, Session};
+use partiql_catalog::typed::{resolve_table, IdentPart, Identifier, ResolveError, Session};
 use partiql_ir::{
     Collation, JoinType, Measure, QualifiedName, Rel as IrRel, RelField, RelType, Rex as IrRex,
     RexOp, StructEntry, WindowFunction, WindowSignature,
@@ -131,6 +132,10 @@ pub(crate) struct Typer<'s> {
     /// Why a set operation's side could not be retyped, and the names of the fields it sits in
     /// (innermost first, the column last), for its message.
     declined: Option<(String, Vec<String>)>,
+    /// For each aggregation typed so far, by its number, the index among the scopes of the scope
+    /// its query block's projection sees (the aggregation's bindings), which a
+    /// [`Rex::GroupKey`] reads.
+    grouped: HashMap<u32, usize>,
 }
 
 impl<'s> Typer<'s> {
@@ -158,6 +163,7 @@ impl<'s> Typer<'s> {
             in_element: false,
             inlined: false,
             declined: None,
+            grouped: HashMap::new(),
         }
     }
 
@@ -376,7 +382,11 @@ impl<'s> Typer<'s> {
             RelOp::Join(left, right, condition, kind) => {
                 self.join(left, right, condition, *kind, outer)
             }
-            RelOp::Aggregate(input, calls, groups) => {
+            RelOp::Aggregate(input, calls, groups, group) => {
+                // The projection over the aggregation sees the scopes `outer` with its bindings
+                // as the next (a HAVING, ORDER BY, LIMIT, OFFSET or EXCLUDE between them passes
+                // the same scopes down), so at the index of `outer`'s length.
+                self.grouped.insert(*group, outer.len());
                 self.aggregate(rel, input, calls, groups, outer)
             }
             RelOp::Sort(input, keys) => {
@@ -512,6 +522,12 @@ impl<'s> Typer<'s> {
             }
             Rex::Table(name, schema) => Typed::of(IrRex::table(schema.clone(), name.clone())),
             Rex::With(index) => self.with_reference(*index),
+            Rex::GroupKey {
+                group,
+                alias,
+                written,
+                fields,
+            } => self.group_key(*group, alias, written, fields, scopes, strategy),
             Rex::WindowValue(_) => self.error(
                 ProblemCode::InternalError,
                 "a window function call's value outside its query block",
@@ -1076,6 +1092,77 @@ impl<'s> Typer<'s> {
 
     /// A scalar subquery: typed as a `SELECT VALUE` over its relation, of the type of the single
     /// column of its row (`DYNAMIC` for a dynamic row).
+    /// A GROUP BY key read in a query block nested in the grouped block's projection
+    /// ([`Rex::GroupKey`]): `written`, where a scope nested in that projection binds a first
+    /// name of the key's variables or may have one of `fields` as a field of a binding; else the
+    /// binding `alias` as the grouped projection sees it, which no nested scope can capture.
+    /// The lookups are charged as name and field lookups are.
+    fn group_key(
+        &mut self,
+        group: u32,
+        alias: &IdentPart,
+        written: &Rex,
+        fields: &[IdentPart],
+        scopes: &Scopes,
+        strategy: Strategy,
+    ) -> Typed {
+        let Some(at) = self
+            .grouped
+            .get(&group)
+            .copied()
+            .filter(|at| *at < scopes.len())
+        else {
+            return self.error(
+                ProblemCode::InternalError,
+                "a GROUP BY key is read outside its query block",
+                PartiqlShape::Dynamic,
+            );
+        };
+        let (projection, nested) = scopes.split(at.saturating_add(1));
+        let mut names = Vec::new();
+        internal::var_roots(written, &mut |p| names.push(p));
+        let text = |p: &IdentPart| shapes::text_units(p.text().len()).saturating_add(1);
+        let lookups = names
+            .iter()
+            .map(|p| nested.binding_count().saturating_mul(text(p)))
+            .chain(fields.iter().map(|_| nested.field_count()))
+            .chain([projection.binding_count().saturating_mul(text(alias))])
+            .fold(0, usize::saturating_add);
+        if !self.charge(lookups) {
+            return Typed {
+                rex: IrRex::error(),
+                ty: PartiqlShape::Dynamic,
+                missing: false,
+            };
+        }
+        let rebound = names.iter().any(|p| nested.find_root(p) != Root::Absent)
+            || fields.iter().any(|p| nested.may_have_field(p));
+        if rebound {
+            return self.rex(written, scopes, strategy);
+        }
+        match projection.find_root(alias) {
+            Root::Found(depth, offset) => {
+                let depth = u32::try_from(nested.len())
+                    .ok()
+                    .and_then(|n| depth.checked_add(n));
+                match depth {
+                    Some(depth) => self.rex(&Rex::Local { depth, offset }, scopes, strategy),
+                    None => self.error(
+                        ProblemCode::InternalError,
+                        "a GROUP BY key is nested too deep",
+                        PartiqlShape::Dynamic,
+                    ),
+                }
+            }
+            // A name the aggregation binds twice, as where the projection reads it.
+            Root::Ambiguous | Root::Absent => self.error(
+                ProblemCode::VarRefNotFound,
+                var_not_found_message(&alias.to_string(), &scopes.local_names_text()),
+                PartiqlShape::Undefined,
+            ),
+        }
+    }
+
     fn subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
         // TODO: retype the subquery's EXCLUDE variables (`Typer::retype_exclusions`) as the
         // reference typer does, as the result of the subquery's `SELECT`; they keep their
@@ -1702,6 +1789,7 @@ fn own_level(rex: &Rex) -> bool {
         | Rex::Table(..)
         | Rex::With(_)
         | Rex::WindowValue(_)
+        | Rex::GroupKey { .. }
         | Rex::TupleUnion(_)
         | Rex::Case(..)
         | Rex::Failed(_)
@@ -2064,7 +2152,7 @@ pub(super) mod tests {
         let mut rel: &Rel = rel;
         for _ in 0..levels {
             rel = match &rel.op {
-                RelOp::Project(input, _) | RelOp::Aggregate(input, _, _) => input,
+                RelOp::Project(input, _) | RelOp::Aggregate(input, _, _, _) => input,
                 other => panic!("no input: {other:?}"),
             };
         }
@@ -2107,7 +2195,7 @@ pub(super) mod tests {
         // A NULL argument is cast to the type of ANY's parameter.
         let root = converted("SELECT ANY(x.a) AS m FROM <<{'a': NULL}>> AS x");
         let agg = rel_of(&root, 1);
-        let RelOp::Aggregate(input, calls, groups) = &agg.op else {
+        let RelOp::Aggregate(input, calls, groups, _) = &agg.op else {
             unreachable!()
         };
         let outer = Scopes::default().push(Rc::new(vec![]));

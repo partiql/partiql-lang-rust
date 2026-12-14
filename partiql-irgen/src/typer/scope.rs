@@ -73,6 +73,27 @@ impl Scopes {
         Scopes(v)
     }
 
+    /// The number of scopes.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The `n` outermost scopes, and the others.
+    pub(crate) fn split(&self, n: usize) -> (Scopes, Scopes) {
+        let n = n.min(self.0.len());
+        (Scopes(self.0[..n].to_vec()), Scopes(self.0[n..].to_vec()))
+    }
+
+    /// Whether a binding may have a field `name`: one known to have it, or whose value may be a
+    /// struct of unknown fields (a WITH element never is one), as [`Scopes::match_struct`]
+    /// considers.
+    pub(crate) fn may_have_field(&self, name: &IdentPart) -> bool {
+        self.0.iter().filter(|s| !is_with_scope(s)).any(|s| {
+            s.iter()
+                .any(|b| !b.hidden && contains_key(&b.ty, name) != Some(false))
+        })
+    }
+
     /// The binding at `(depth, offset)`.
     pub(crate) fn get(&self, depth: u32, offset: u32) -> Option<&Binding> {
         let i = self.0.len().checked_sub(1 + depth as usize)?;

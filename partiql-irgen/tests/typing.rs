@@ -1604,9 +1604,68 @@ fn a_nested_block_does_not_capture_a_substituted_key() {
     let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS a) FROM t AS x GROUP BY x.a";
     assert_eq!(ty(sql), bag(bag(int())), "{sql}");
     let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS k) FROM t AS x GROUP BY x.a AS k";
-    // The key stays as written there, and `x` is hidden by the aggregation.
-    let (_, problems) = plan(sql);
-    assert_eq!(problems, [ProblemCode::VarRefNotFound], "{sql}");
+    // A nested binding of the key's alias does not capture the key: it is read by position.
+    assert_eq!(ty(sql), bag(bag(int())), "{sql}");
+}
+
+#[test]
+fn group_keys_are_read_in_nested_blocks_that_bind_their_alias_or_have_sources() {
+    // Each key is the grouped block's own, wherever the nested block reads it: in its
+    // projection, its WHERE, its FROM sources, its own GROUP BY, or a block nested in it. The
+    // nested `k` is its own source, and binds no name of the key `x.a`.
+    for (sql, expected) in [
+        (
+            "SELECT VALUE (SELECT VALUE x.a FROM t AS k) FROM t AS x GROUP BY x.a AS k",
+            bag(bag(int())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE x.a + 1 FROM t AS k) FROM t AS x GROUP BY x.a + 1 AS k",
+            bag(bag(int())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE k.b FROM t AS k WHERE k.a = x.a) FROM t AS x \
+             GROUP BY x.a AS k",
+            bag(bag(string())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE v FROM <<x.a>> AS k, <<1>> AS v) FROM t AS x \
+             GROUP BY x.a AS k",
+            bag(bag(int())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE (SELECT VALUE x.a FROM <<1>> AS z) FROM t AS k) \
+             FROM t AS x GROUP BY x.a AS k",
+            bag(bag(bag(int()))),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE COUNT(*) FROM <<1>> AS y GROUP BY x.a) FROM t AS x \
+             GROUP BY x.a AS k",
+            bag(bag(PartiqlShape::of(Static::Int64))),
+        ),
+        // A key read as an implicit attribute, `a`, in a nested block whose sources have no
+        // field `a`, or in a nested FROM source, which sees no binding of its own block.
+        (
+            "SELECT VALUE (SELECT VALUE a FROM <<1>> AS y) FROM t AS x GROUP BY a AS k",
+            bag(bag(int())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE a + 1 FROM <<1>> AS y) FROM t AS x GROUP BY a + 1 AS k",
+            bag(bag(int())),
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE y FROM <<a>> AS y) FROM t AS x GROUP BY a AS k",
+            bag(bag(int())),
+        ),
+    ] {
+        assert_eq!(ty(sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_key_read_as_an_implicit_attribute_stays_a_field_of_a_nested_source_that_may_have_it() {
+    // A nested source whose rows may have a field `a` (rows of unknown type) reads its own.
+    let sql = "SELECT VALUE (SELECT VALUE a FROM anything AS y) FROM t AS x GROUP BY a AS k";
+    assert_eq!(ty(sql), bag(bag(PartiqlShape::Dynamic)), "{sql}");
 }
 
 #[test]

@@ -73,6 +73,9 @@ pub(crate) struct Converter<'p> {
     copied: usize,
     /// Whether the work limit was reported (it is reported once).
     overworked: bool,
+    /// The number of aggregations converted so far: the next one's number
+    /// ([`RelOp::Aggregate`]).
+    groups: u32,
 }
 
 impl<'p> Converter<'p> {
@@ -91,6 +94,7 @@ impl<'p> Converter<'p> {
             work: 0,
             copied: 0,
             overworked: false,
+            groups: 0,
         }
     }
 
@@ -368,8 +372,9 @@ impl<'p> Converter<'p> {
     /// nested query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation
     /// binds; it also binds each GROUP BY key by its alias (else its binder, else `_n` for the
     /// n-th key). In the projection only, each part equal to a key becomes a variable of the
-    /// key's alias, also in nested query blocks, except a key whose variable starts with a name
-    /// the nested block binds itself. HAVING and ORDER BY are not substituted. An
+    /// key's alias; in nested query blocks, a reference to the key that no nested binding
+    /// captures, unless a nested binding is the key's own name ([`substitute_keys`]). HAVING
+    /// and ORDER BY are not substituted. An
     /// ORDER BY key that is a variable named like one select item's alias is that item's
     /// expression as written, also not substituted, as the reference typing results type it:
     /// `tpc_ds/query03` and `/query52` order by the alias of the key `item.i_brand_id`, whose
@@ -609,8 +614,9 @@ impl<'p> Converter<'p> {
             } else {
                 internal::node_count(&constructor)
             };
-            // Each nested block compares the names it binds with the keys' aliases and the first
-            // names of their variables, one unit per comparison of up to a name's length.
+            // A key read in a nested block holds the first names of the key's variables, which
+            // the typer compares with the nested block's bindings: one unit per name of up to a
+            // name's length.
             let nested = !star && internal::has_query(&constructor);
             let key_parts: usize = groups
                 .iter()
@@ -629,15 +635,18 @@ impl<'p> Converter<'p> {
             constructor = if star {
                 constructor
             } else if self.charge(parts.saturating_mul(key_parts)) {
-                substitute_keys(constructor, &groups, &rel.bindings)
+                substitute_keys(constructor, &groups, &rel.bindings, self.groups)
             } else {
                 Rex::Error
             };
+            let group = self.groups;
+            self.groups = self.groups.saturating_add(1);
             rel = Rel {
                 op: RelOp::Aggregate(
                     Box::new(rel),
                     aggs,
                     groups.into_iter().map(|(g, _)| g).collect(),
+                    group,
                 ),
                 bindings,
                 qualifier,
@@ -1505,85 +1514,74 @@ fn qualifier_of(expr: &ast::Expr) -> Option<Vec<String>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-/// `rex` with each part equal to a GROUP BY key (the last of equal keys) replaced by a local
-/// variable of the key's alias, children first. Inside a nested query block that binds the
-/// key's alias or a name one of the key's variables starts with (a FROM source, an aggregation
-/// binding or qualifier; variables in queries in the key count too), that key is not
-/// substituted: there the name is the block's own. Nor is a key with a variable that starts
-/// with a name none of `sources` (the grouped block's FROM sources) binds, which is an implicit
-/// attribute (variables in queries in the key count too), inside any nested block that binds a
-/// name. Each holds for the whole block, its FROM sources too, which do not see its bindings: a
-/// key read there stays as written. A key left as written may then be unresolved (#795); none
-/// is captured.
-fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String]) -> Rex {
+/// `rex` with each part equal to a GROUP BY key (the last of equal keys) replaced, children
+/// first: in the grouped block's own projection by a local variable of the key's alias, in a
+/// query block nested in it by a [`Rex::GroupKey`] of aggregation `group`, which the typer
+/// reads from the grouped projection's scope, so that no nested binding captures it (#795).
+/// The typer keeps a nested reference as written where a nested binding is named like a first
+/// name of one of the key's variables (variables in queries in the key count too), or, for a
+/// first name that is none of `sources` (the grouped block's FROM sources, so an implicit
+/// attribute, a field of one), where a nested binding may have that field: there the name is
+/// the nested block's own.
+fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: u32) -> Rex {
     struct Keys<'k> {
         keys: &'k [(Rex, String)],
-        roots: Vec<Vec<IdentPart>>,
-        /// Whether a key's variable starts with a name that is no FROM source of the grouped
-        /// block (an implicit attribute, a field of a source).
-        implicit: Vec<bool>,
-        active: Vec<bool>,
-        saved: Vec<Vec<bool>>,
+        /// For each key, the first names of its variables that name no FROM source of the
+        /// grouped block (implicit attributes).
+        fields: Vec<Vec<IdentPart>>,
+        group: u32,
+        /// The depth in nested query blocks of the part being rewritten.
+        nested: usize,
     }
     impl internal::Rewrite for Keys<'_> {
         fn node(&mut self, r: Rex) -> Rex {
             let key = self
                 .keys
                 .iter()
-                .zip(&self.active)
+                .zip(&self.fields)
                 .rev()
-                .find(|((k, _), on)| **on && internal::same(k, &r));
-            match key {
-                Some(((_, alias), _)) => Rex::Var(
-                    Identifier::new(vec![], IdentPart::regular(alias.clone())),
-                    VarScope::Local,
-                ),
-                None => r,
+                .find(|((k, _), _)| internal::same(k, &r));
+            let Some(((_, alias), fields)) = key else {
+                return r;
+            };
+            let alias = IdentPart::regular(alias.clone());
+            if self.nested == 0 {
+                return Rex::Var(Identifier::new(vec![], alias), VarScope::Local);
+            }
+            Rex::GroupKey {
+                group: self.group,
+                alias,
+                written: Box::new(r),
+                fields: fields.clone(),
             }
         }
-        fn enter(&mut self, rel: &Rel) {
-            self.saved.push(self.active.clone());
-            let mut names = Vec::new();
-            internal::block_names(rel, &mut |n| names.push(n.to_string()));
-            for ((on, roots), implicit) in
-                self.active.iter_mut().zip(&self.roots).zip(&self.implicit)
-            {
-                let sourced = *implicit && !names.is_empty();
-                if sourced || roots.iter().any(|p| names.iter().any(|n| p.matches(n))) {
-                    *on = false;
-                }
-            }
+        fn enter(&mut self, _: &Rel) {
+            self.nested += 1;
         }
         fn leave(&mut self) {
-            if let Some(active) = self.saved.pop() {
-                self.active = active;
-            }
+            self.nested -= 1;
         }
     }
-    let roots = keys
-        .iter()
-        .map(|(k, alias)| {
-            let mut roots = vec![IdentPart::regular(alias.clone())];
-            internal::var_roots(k, &mut |p| roots.push(p.clone()));
-            roots
-        })
-        .collect();
-    let implicit = keys
+    let fields = keys
         .iter()
         .map(|(k, _)| {
-            let mut implicit = false;
+            let mut fields: Vec<IdentPart> = Vec::new();
             internal::var_roots(k, &mut |p| {
-                implicit = implicit || !sources.iter().any(|s| p.matches(s));
+                let known = fields
+                    .iter()
+                    .any(|f| f == p && f.is_regular() == p.is_regular());
+                if !known && !sources.iter().any(|s| p.matches(s)) {
+                    fields.push(p.clone());
+                }
             });
-            implicit
+            fields
         })
         .collect();
     let mut f = Keys {
         keys,
-        roots,
-        implicit,
-        active: vec![true; keys.len()],
-        saved: Vec::new(),
+        fields,
+        group,
+        nested: 0,
     };
     internal::rewrite_bottom_up(rex, &mut f)
 }
