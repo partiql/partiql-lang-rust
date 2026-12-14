@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797028844193,
+  "lastUpdate": 1797271112495,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -64267,6 +64267,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15767,
             "range": "± 200",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6237eb7e5c6fd4aaecf1f24c53484f841cddea29",
+          "message": "feat(irgen): type WITH elements that share a name; repeat exclusions per reference (#830)\n\n* feat(irgen): type WITH elements that share a name; report their exclusions per reference\n\nDuplicate WITH element names were reported as NOT_IMPLEMENTED and the\nstatement planned as an error node. No typing result records such a\nstatement, so the typer now follows the reference typer (release 1.6.1),\nwhich checks no names: inlined, a name finds the first element it matches\n(a regular name ignoring case, a delimited one not); a later element of\nthe same name is typed, seeing the earlier one by that name, kept in the\nRelWith, and reports its problems. With references as variables, the\nname binds twice in the elements' scope, so it is ambiguous and not\nfound, as in the reference typer without inlining.\n\nAn inlined reference retypes its element, as the reference typer does.\nIts EXCLUDE check, written for paths not yet resolved, then matches\nnothing, so each reference now reports INVALID_EXCLUDE_PATH once per\nexclusion of the element (the paths of one binding), valid ones too,\nexcept where retyping does not reach (a call's argument, a cast's\noperand, an aggregation call), counted as the repeated ALWAYS_MISSING\nproblems are.\n\n* docs(irgen): quote the WITH name in a repeated exclusion and document the repeat\n\n* fix(irgen): quote the whole WITH name in a repeated exclusion, cut once\n\n* fix(irgen): stop repeating an inlined WITH element's warnings at the problem limit\n\nEach level an element is inlined twice doubles its repeated ALWAYS_MISSING\nand INVALID_EXCLUDE_PATH warnings, so a valid statement could reach\nMAX_PROBLEMS and fail with LIMIT_EXCEEDED. The repeats are copies of\nwarnings already reported: past the limit they now stop without an error.\n\nAlso pins name lookup when a delimited element comes first.\n\n* docs(irgen): describe the WITH exclusion repeats as a reference quirk, reword the warning\n\nThe repeated INVALID_EXCLUDE_PATH now says the EXCLUDE is checked again\nwhere the element is referenced, not that it matches nothing. The docs\ncall the repeat a quirk of the reference typer kept for parity, say that\ndropping an unresolved root is a deliberate difference, and describe\nshared names as an extension beyond SQL. Adds a CHANGELOG entry and a\ntest of the message for quoted and long names.\n\n* fix(irgen): stop WITH repeats at half the problem limit, so later problems keep their own\n\nRepeats stopped at MAX_PROBLEMS, so the next real problem became\nLIMIT_EXCEEDED. They now stop at half the limit, which leaves room for\nthe problems after them. Shortens the CHANGELOG entry, which now covers\nrepeats of both kinds, and rewraps a doc line.",
+          "timestamp": "2026-12-14T09:43:27-08:00",
+          "tree_id": "f46be8e586102bc3df4be23390db7804d438a1dd",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/6237eb7e5c6fd4aaecf1f24c53484f841cddea29"
+        },
+        "date": 1797271109776,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 566029,
+            "range": "± 4329",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 876657,
+            "range": "± 2784",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 845703,
+            "range": "± 5365",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 872279,
+            "range": "± 3260",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 847135,
+            "range": "± 3087",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 874026,
+            "range": "± 2273",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 852591,
+            "range": "± 2985",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 883296,
+            "range": "± 2075",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 844653,
+            "range": "± 2862",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 874744,
+            "range": "± 3938",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1110369,
+            "range": "± 5463",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1436008,
+            "range": "± 12108",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1992579,
+            "range": "± 5560",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1262727,
+            "range": "± 4192",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1606169,
+            "range": "± 5164",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2166490,
+            "range": "± 4992",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4015,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 38413,
+            "range": "± 136",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 76013,
+            "range": "± 306",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1181,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16192,
+            "range": "± 74",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 32986,
+            "range": "± 141",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 51750,
+            "range": "± 245",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 811153,
+            "range": "± 2888",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1640666,
+            "range": "± 4724",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13497502,
+            "range": "± 35567",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 84124398,
+            "range": "± 321047",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 165881596,
+            "range": "± 600867",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 548798881,
+            "range": "± 5978130",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 440434478,
+            "range": "± 657772",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8405,
+            "range": "± 85",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2554,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 259,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 728,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 2357,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5991,
+            "range": "± 29",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 15519,
+            "range": "± 50",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 22365,
+            "range": "± 105",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 19116,
+            "range": "± 64",
             "unit": "ns/iter"
           }
         ]
