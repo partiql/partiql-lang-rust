@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797277657930,
+  "lastUpdate": 1797284414622,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -65323,6 +65323,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15855,
             "range": "± 121",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "85fca8ac784d00558b8415903f70a812bd6da7b9",
+          "message": "test(conformance): update partiql-tests to ae4c0c6 (partiql-tests#182) (#833)\n\n* test(conformance): update partiql-tests to ae4c0c6 (partiql-tests#182)\n\nMoves the partiql-tests submodule from a0a5ab3 to ae4c0c6, the commit\nthat merged partiql/partiql-tests#182 and the current partiql-tests\nmain. It is the only commit in the range, and it touches only\npartiql-tests-typing:\n\n- 9 hand-written cases over the ambiguous tables\n  (cases/examples/ambiguity.ion);\n- pql main.closed_ordered_duplicates_struct is no longer written;\n- 13 case names are replaced; statements and expected types are unchanged.\n\npartiql-conformance-typing follows it:\n- ledger/cases.txt: the 13 old ledger ids are replaced by their new ones\n  and the 9 new cases are added (265 ids, all passing; none pending);\n- tests/cases.rs: 265 cases, pql 12 tables, 56 catalog tables;\n- tests/data.rs: pql 12 tables, 54 tables without the examples catalog;\n- README: the counts, and why the 55th source schema is not loaded.\n\n* test(conformance-typing): pin the one manifest schema the shared catalogs omit\n\nReview follow-up:\n- tests/data.rs: a new test checks that the shared catalogs hold every\n  source schema the manifest lists except pql\n  main.closed_ordered_duplicates_struct, so the README's statement is\n  checked rather than only implied by two counts.\n- src/catalog.rs: the module doc names that table as a third difference\n  from the planned-against tables, one that load does not undo.\n- README: \"each of the 54 tables so loaded\" for a clearer referent.\n\n* test(conformance-typing): word the omitted schema as the README does\n\nThe doc comment now says partiql-tests leaves the ordered table out\nbecause the format does not distinguish ordered from unordered closed\nrows. The distinct-path check compares against the manifest's own\ncount, so it also catches two paths that collide once default/ is\nstripped.",
+          "timestamp": "2026-12-14T13:24:14-08:00",
+          "tree_id": "361c873c756ca294aed2f74b0408cb051700e167",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/85fca8ac784d00558b8415903f70a812bd6da7b9"
+        },
+        "date": 1797284412934,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 578413,
+            "range": "± 3404",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 894649,
+            "range": "± 1992",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 861048,
+            "range": "± 2509",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 888952,
+            "range": "± 1202",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 862544,
+            "range": "± 5148",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 891561,
+            "range": "± 2513",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 869784,
+            "range": "± 6673",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 898562,
+            "range": "± 1322",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 862308,
+            "range": "± 4383",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 873922,
+            "range": "± 7835",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1127880,
+            "range": "± 1202",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1461024,
+            "range": "± 4088",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 2037460,
+            "range": "± 3876",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1260512,
+            "range": "± 7737",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1626719,
+            "range": "± 15946",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2192477,
+            "range": "± 12953",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4115,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 40464,
+            "range": "± 398",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 79688,
+            "range": "± 509",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1185,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16238,
+            "range": "± 88",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 33285,
+            "range": "± 228",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 55585,
+            "range": "± 353",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 844700,
+            "range": "± 3824",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1707129,
+            "range": "± 6774",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 14681580,
+            "range": "± 377943",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 86763889,
+            "range": "± 962023",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 170414940,
+            "range": "± 1457147",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 590875938,
+            "range": "± 18281868",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 431734138,
+            "range": "± 2963161",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8351,
+            "range": "± 75",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2493,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 261,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 732,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 2183,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5924,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 15050,
+            "range": "± 81",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 22349,
+            "range": "± 68",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 18605,
+            "range": "± 34",
             "unit": "ns/iter"
           }
         ]
