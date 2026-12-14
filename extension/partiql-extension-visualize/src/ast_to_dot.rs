@@ -695,7 +695,8 @@ impl ToDot<ast::Let> for AstToDot {
 mod tests {
     use super::*;
 
-    // A `'` in a labelled string or quoted name is written `''`, as in the query text.
+    // A label puts a string, or a case-sensitive name, in single quotes, so a `'` in it is
+    // written `''`.
     #[test]
     fn labels_double_quote() {
         let it_s = || "it's".to_string();
@@ -717,5 +718,7 @@ mod tests {
             "it's"
         );
         assert_eq!(lit_to_str(&ast::Lit::CharStringLit("ab".into())), "'ab'");
+        let typed = lit_to_str(&ast::Lit::TypedLit(it_s(), ast::Type::DateType));
+        assert!(typed.ends_with(" 'it''s'"), "{typed}");
     }
 }
