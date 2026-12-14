@@ -6596,9 +6596,10 @@ fn a_key_read_where_no_nested_aggregation_hides_its_name_is_substituted() {
     .filter(|sql| plan(sql).1.contains(&ProblemCode::VarRefNotFound))
     .collect::<Vec<_>>();
     assert!(captured.is_empty(), "{captured:#?}");
-    // Hidden two blocks in: the source of the block around the read is still its own.
-    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE x.a FROM t AS q) FROM t AS x \
-               GROUP BY x.b) FROM t AS x GROUP BY x.a AS k";
+    // Hidden two blocks in, by an aggregation that does not qualify its bindings by `x`: the
+    // source of the block around the read is still its own.
+    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE x.a FROM t AS q) FROM t AS z, t AS x \
+               GROUP BY z.b) FROM t AS x GROUP BY x.a AS k";
     let (_, problems) = plan(sql);
     assert_eq!(
         problems.first(),

@@ -2031,9 +2031,10 @@ struct TypedRel {
     missing: Vec<Missing>,
     qualifiers: Vec<Option<Rc<Vec<String>>>>,
     hidden: Vec<bool>,
-    /// For a relation over an aggregation (a projection, HAVING, ORDER BY, ... over it), the
-    /// scope of the FROM sources it hides: no name finds them over it, but a GROUP BY key of an
-    /// enclosing block read there is still their own ([`Typer::group_key`]).
+    /// For an aggregation and the relations that pass its bindings on (HAVING, ORDER BY, LIMIT,
+    /// OFFSET, EXCLUDE, ...; not a projection, which binds its own), the scope of the FROM
+    /// sources it hides: no name finds them over it, but a GROUP BY key of an enclosing block
+    /// read there is still their own ([`Typer::group_key`]).
     hides: Option<Schema>,
 }
 

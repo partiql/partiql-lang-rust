@@ -60,7 +60,7 @@ pub(crate) enum Rex {
     /// conversion): the binding `alias` of the aggregation numbered `group`, looked up from
     /// the scope of that projection out, so no nested binding captures it. It is `written`
     /// instead where a scope nested in that projection binds or qualifies a name one of the
-    /// key's variables starts with, or, for each of `fields` (those names that are no FROM source
+    /// key's variables starts with, or, for one of `fields` (those names that are no FROM source
     /// of the grouped block: implicit attributes), has a binding that may have that field; a FROM
     /// source a nested aggregation hides from the read counts as a binding.
     GroupKey {
