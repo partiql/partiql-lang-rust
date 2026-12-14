@@ -527,7 +527,8 @@ impl<'s> Typer<'s> {
                 alias,
                 written,
                 fields,
-            } => self.group_key(group.0, alias, written, fields, scopes, strategy),
+                hidden,
+            } => self.group_key(group.0, alias, written, (fields, hidden), scopes, strategy),
             Rex::WindowValue(_) => self.error(
                 ProblemCode::InternalError,
                 "a window function call's value outside its query block",
@@ -1093,7 +1094,9 @@ impl<'s> Typer<'s> {
     /// A GROUP BY key read in a query block nested in the grouped block's projection
     /// ([`Rex::GroupKey`]): `written`, where a scope nested in that projection binds a first
     /// name of the key's variables, or qualifies a binding by it (a nested aggregation's, whose
-    /// qualified names are its own), or may have one of `fields` as a field of a binding; else
+    /// qualified names are its own), or may have one of `fields` as a field of a binding; or
+    /// where such a name is one of `hidden`, a nested source its own aggregation hides (for an
+    /// implicit attribute, where any source is hidden, as it may have the field); else
     /// the binding `alias` as the grouped projection sees it, which no nested scope can capture.
     /// The lookups are charged as name and field lookups are.
     fn group_key(
@@ -1101,7 +1104,7 @@ impl<'s> Typer<'s> {
         group: u32,
         alias: &IdentPart,
         written: &Rex,
-        fields: &[IdentPart],
+        (fields, hidden): (&[IdentPart], &[String]),
         scopes: &Scopes,
         strategy: Strategy,
     ) -> Typed {
@@ -1125,6 +1128,7 @@ impl<'s> Typer<'s> {
             .iter()
             .map(|p| nested.binding_count().saturating_mul(text(p)))
             .chain(fields.iter().map(|_| nested.field_count()))
+            .chain(names.iter().map(|p| hidden.len().saturating_mul(text(p))))
             .chain([projection.binding_count().saturating_mul(text(alias))])
             .fold(0, usize::saturating_add);
         if !self.charge(lookups) {
@@ -1134,9 +1138,11 @@ impl<'s> Typer<'s> {
                 missing: Missing::No,
             };
         }
-        let rebound = names
-            .iter()
-            .any(|p| nested.find_root(p) != Root::Absent || nested.qualifies(p))
+        let rebound = names.iter().any(|p| {
+            nested.find_root(p) != Root::Absent
+                || nested.qualifies(p)
+                || hidden.iter().any(|h| p.matches(h))
+        }) || (!fields.is_empty() && !hidden.is_empty())
             || fields.iter().any(|p| nested.may_have_field(p));
         if rebound {
             return self.rex(written, scopes, strategy);

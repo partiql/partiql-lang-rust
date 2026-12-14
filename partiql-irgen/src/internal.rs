@@ -59,14 +59,18 @@ pub(crate) enum Rex {
     /// A GROUP BY key read in a query block nested in the grouped block's projection (made by
     /// conversion): the binding `alias` of the aggregation numbered `group`, looked up from
     /// the scope of that projection out, so no nested binding captures it. It is `written`
-    /// instead where a scope nested in that projection binds a name one of the key's variables
-    /// starts with, or, for each of `fields` (those names that are no FROM source of the grouped
-    /// block: implicit attributes), has a binding that may have that field.
+    /// instead where a scope nested in that projection binds or qualifies a name one of the
+    /// key's variables starts with, or, for each of `fields` (those names that are no FROM source
+    /// of the grouped block: implicit attributes), has a binding that may have that field; also
+    /// where such a name is one of `hidden` (the FROM sources of nested blocks around the read
+    /// that their own aggregation hides from every scope), or, for an implicit attribute, where
+    /// any source is hidden so.
     GroupKey {
         group: GroupId,
         alias: IdentPart,
         written: Box<Rex>,
         fields: Vec<IdentPart>,
+        hidden: Rc<Vec<String>>,
     },
     PathKey(Box<Rex>, Box<Rex>),
     PathSymbol(Box<Rex>, String),
@@ -496,11 +500,13 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn Rewrite) -> Rex {
             alias,
             written,
             fields,
+            hidden,
         } => Rex::GroupKey {
             group,
             alias,
             written: b(written, f),
             fields,
+            hidden,
         },
         Rex::Collection(k, v) => Rex::Collection(k, all(v, f)),
         Rex::Call(c, v) => Rex::Call(c, all(v, f)),
@@ -609,6 +615,29 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
         RelOp::Error => RelOp::Error,
     };
     Rel { op, ..rel }
+}
+
+/// The names of the FROM sources an aggregation of the query block `rel` hides from the
+/// expressions over it (none without one), not those of nested blocks.
+pub(crate) fn aggregated_sources(rel: &Rel, f: &mut dyn FnMut(&str)) {
+    fn sources(rel: &Rel, f: &mut dyn FnMut(&str)) {
+        if let RelOp::Scan(_) | RelOp::Iterate(_) | RelOp::Unpivot(_) = &rel.op {
+            rel.bindings.iter().for_each(|b| f(b));
+        }
+        for_each_rel_child(rel, &mut |c| {
+            if let Child::Rel(r) = c {
+                sources(r, f);
+            }
+        });
+    }
+    if let RelOp::Aggregate(input, ..) = &rel.op {
+        return sources(input, f);
+    }
+    for_each_rel_child(rel, &mut |c| {
+        if let Child::Rel(r) = c {
+            aggregated_sources(r, f);
+        }
+    });
 }
 
 /// The first part of each variable in `rex`, in nested query blocks too.

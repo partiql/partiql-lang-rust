@@ -1599,8 +1599,8 @@ fn an_order_by_alias_of_a_grouped_item_is_the_item_as_written() {
 
 #[test]
 fn a_nested_block_does_not_capture_a_substituted_key() {
-    // A substituted key is a variable of the key's alias: a nested block that binds the alias
-    // itself keeps the key as written.
+    // A substituted key reads the grouped block's binding: a nested block that binds the alias
+    // itself does not capture it, and one that binds the key's own name keeps it as written.
     let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS a) FROM t AS x GROUP BY x.a";
     assert_eq!(ty(sql), bag(bag(int())), "{sql}");
     let sql = "SELECT VALUE (SELECT VALUE x.a FROM t AS k) FROM t AS x GROUP BY x.a AS k";
@@ -6544,6 +6544,20 @@ fn a_nested_aggregation_qualifier_is_the_nested_blocks_own() {
          FROM t AS x GROUP BY x.a AS k",
         "SELECT VALUE (SELECT VALUE COUNT(*) FROM t AS x GROUP BY x.b ORDER BY x.a) \
          FROM t AS x GROUP BY x.a AS k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(
+            problems.first(),
+            Some(&ProblemCode::VarRefNotFound),
+            "{sql}"
+        );
+    }
+    // A nested source its own aggregation hides is still the nested block's own name.
+    for sql in [
+        "SELECT VALUE (SELECT VALUE x.a FROM t AS z, t AS x GROUP BY z.b) FROM t AS x \
+         GROUP BY x.a AS k",
+        // An implicit attribute may be a field of a hidden nested source.
+        "SELECT VALUE (SELECT VALUE a FROM t AS y GROUP BY y.b) FROM t AS x GROUP BY a AS k",
     ] {
         let (_, problems) = plan(sql);
         assert_eq!(
