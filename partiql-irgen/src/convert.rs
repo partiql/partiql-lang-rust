@@ -49,6 +49,10 @@ pub(crate) struct Converter<'p> {
     /// The aggregation calls of the query block being converted, while converting the clauses
     /// whose aggregation calls the block computes (its projection, `HAVING` and `ORDER BY`).
     aggs: Option<Vec<AggCall>>,
+    /// While converting a query block: the aggregation calls of the enclosing block, when the
+    /// block is in a clause whose calls the enclosing block computes. The enclosing block then
+    /// computes the calls of this block's `ORDER BY`, `LIMIT` and `OFFSET` too.
+    enclosing_aggs: Option<Vec<AggCall>>,
     /// The window function calls of the query block being converted, with their windows'
     /// partitions and sort keys, while converting its projection (the only clause whose window
     /// function calls it computes).
@@ -84,6 +88,7 @@ impl<'p> Converter<'p> {
             too_deep: false,
             limited: false,
             aggs: None,
+            enclosing_aggs: None,
             windows: None,
             windows_reported: HashSet::new(),
             no_windows: OUTSIDE_THE_PROJECTION,
@@ -366,7 +371,12 @@ impl<'p> Converter<'p> {
     ///
     /// The aggregation calls in the projection, HAVING and ORDER BY (in that order, not in
     /// nested query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation
-    /// binds; it also binds each GROUP BY key by its alias (else its binder, else `_n` for the
+    /// binds. So do the calls in the ORDER BY, LIMIT and OFFSET (in that order) of a query nested
+    /// in those three clauses, or in such a nested query's ORDER BY, LIMIT or OFFSET, as the
+    /// reference typer (release 1.6.1) plans them (no reference typing result records one): the
+    /// nested block reads them by name, as variables of the enclosing block (or of its own
+    /// aggregation, which binds the same names), and is not an aggregation for them. The
+    /// aggregation also binds each GROUP BY key by its alias (else its binder, else `_n` for the
     /// n-th key). In the projection only, each part equal to a key becomes a variable of the
     /// key's alias, also in nested query blocks, except a key whose variable starts with a name
     /// the nested block binds itself. HAVING and ORDER BY are not substituted. An
@@ -376,8 +386,9 @@ impl<'p> Converter<'p> {
     /// copy is an error node there (the aggregation's bindings are qualified by `dt`, and `item`
     /// then names a table).
     fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
-        // A nested block's aggregations are its own.
-        let outer_aggs = self.aggs.take();
+        // A nested block's aggregations are its own, except those of its ORDER BY, LIMIT and
+        // OFFSET where the enclosing block computes the calls of the clause it is in.
+        let outer_aggs = std::mem::replace(&mut self.enclosing_aggs, self.aggs.take());
         // So are its window function calls, and the reason one is not planned where it is.
         let outer_windows = self.windows.take();
         let outer_reason = std::mem::replace(&mut self.no_windows, OUTSIDE_THE_PROJECTION);
@@ -385,9 +396,21 @@ impl<'p> Converter<'p> {
         let outer_names = self.non_rows.len();
         let out = self.select_at(sel, block);
         self.non_rows.truncate(outer_names);
-        self.aggs = outer_aggs;
+        self.aggs = std::mem::replace(&mut self.enclosing_aggs, outer_aggs);
         self.windows = outer_windows;
         self.no_windows = outer_reason;
+        out
+    }
+
+    /// Runs `f` with the enclosing block's aggregation calls as the block's, when there are
+    /// any ([`Converter::enclosing_aggs`]), so that it computes the calls `f` converts.
+    fn enclosing<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.enclosing_aggs.is_none() {
+            return f(self);
+        }
+        let own = std::mem::replace(&mut self.aggs, self.enclosing_aggs.take());
+        let out = f(self);
+        self.enclosing_aggs = std::mem::replace(&mut self.aggs, own);
         out
     }
 
@@ -574,8 +597,17 @@ impl<'p> Converter<'p> {
         let outer = std::mem::replace(&mut self.no_windows, IN_ORDER_BY);
         let sort_keys = block
             .order_by
-            .map(|o| self.sort_keys(o, &sel.project.node.kind));
+            .map(|o| self.enclosing(|c| c.sort_keys(o, &sel.project.node.kind)));
         self.no_windows = outer;
+        // Where the enclosing block computes their calls, LIMIT and OFFSET are converted with the
+        // ORDER BY, LIMIT first, as the enclosing block numbers their calls, and so also when
+        // this block is not converted.
+        let moved = self.enclosing_aggs.is_some().then(|| {
+            self.enclosing(|c| {
+                let limit = block.limit.map(|e| c.expr(e));
+                (block.offset.map(|e| c.expr(e)), limit)
+            })
+        });
         let aggs = self.aggs.take().unwrap_or_default();
 
         let Some((mut constructor, name)) = projection else {
@@ -675,13 +707,17 @@ impl<'p> Converter<'p> {
         if let Some(keys) = sort_keys {
             rel = over(rel, |r| RelOp::Sort(r, keys));
         }
+        let (offset, limit) = moved.unwrap_or_else(|| {
+            (
+                block.offset.map(|e| self.expr(e)),
+                block.limit.map(|e| self.expr(e)),
+            )
+        });
         // OFFSET precedes LIMIT.
-        if let Some(offset) = block.offset {
-            let offset = self.expr(offset);
+        if let Some(offset) = offset {
             rel = over(rel, |r| RelOp::Offset(r, offset));
         }
-        if let Some(limit) = block.limit {
-            let limit = self.expr(limit);
+        if let Some(limit) = limit {
             rel = over(rel, |r| RelOp::Limit(r, limit));
         }
         // EXCLUDE applies to the rows the projection reads.

@@ -1796,6 +1796,150 @@ fn an_aggregation_binds_the_calls_of_the_projection_having_and_order_by_in_order
     );
 }
 
+/// The names of the aggregation routines called in `dump`, in order.
+fn agg_calls(dump: &str) -> Vec<&str> {
+    dump.lines()
+        .filter(|l| l.contains("agg: RoutineRef"))
+        .filter_map(|l| l.split("RoutineRef {name: \"$system\".\"").nth(1))
+        .filter_map(|l| l.split('"').next())
+        .collect()
+}
+
+/// The lines of `dump` that are a relation of `kind`, trimmed.
+fn rels<'d>(dump: &'d str, kind: &str) -> Vec<&'d str> {
+    dump.lines()
+        .map(str::trim)
+        .filter(|l| l.split(" :: ").next().is_some_and(|k| k.ends_with(kind)))
+        .collect()
+}
+
+#[test]
+fn aggregation_calls_in_a_nested_order_by_limit_or_offset_are_the_enclosing_blocks() {
+    // The enclosing block computes the calls of a nested query's ORDER BY, LIMIT and OFFSET (in
+    // that order) when the nested query is in its projection, HAVING or ORDER BY; the nested
+    // block reads them as `$agg_<n>`, and is not an aggregation itself.
+    let sql = "SELECT VALUE (SELECT VALUE x FROM <<1, 2>> AS x \
+               ORDER BY MAX(o.a) LIMIT COUNT(*) OFFSET SUM(o.a)) FROM t AS o";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    assert_eq!(agg_calls(&dump), ["max", "count", "sum"], "{dump}");
+    assert_eq!(
+        rels(&dump, "RelAggregate"),
+        ["input: RelAggregate :: Rel[$agg_0: Int32, $agg_1: Int64, $agg_2: Int64]"],
+        "{dump}"
+    );
+    // The outer block is one group; the nested block reads its calls one scope out.
+    assert_eq!(root(&p).ty(), &bag(array(int())), "{dump}");
+    let sort = dump.split("collations[0]").nth(1).expect("a sort key");
+    assert!(
+        sort.lines()
+            .nth(1)
+            .is_some_and(|l| l.contains("RexVar :: Int32 {scope: 1, offset: 0}")),
+        "{dump}"
+    );
+    for (clause, offset) in [("limit", 1), ("offset", 2)] {
+        let value = format!("{clause}: RexVar :: Int64 {{scope: 1, offset: {offset}}}");
+        assert!(dump.lines().any(|l| l.trim() == value), "{value} {dump}");
+    }
+
+    // In HAVING and ORDER BY too, after the projection's own calls.
+    let sql = "SELECT o.b AS b, SUM(o.a) AS s FROM t AS o GROUP BY o.b \
+               HAVING (SELECT VALUE x FROM <<1>> AS x LIMIT COUNT(*)) IS NOT NULL \
+               ORDER BY (SELECT VALUE x FROM <<1>> AS x ORDER BY MIN(o.a))";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    assert_eq!(agg_calls(&dump), ["sum", "count", "min"], "{dump}");
+    assert_eq!(rels(&dump, "RelAggregate").len(), 1, "{dump}");
+}
+
+#[test]
+fn a_nested_query_reached_through_another_nested_order_by_gives_its_calls_outward() {
+    // The nested query's ORDER BY holds another query, whose ORDER BY call the outermost block
+    // computes as well; a query in the nested projection gives its calls to the nested block.
+    let sql = "SELECT VALUE (SELECT VALUE x FROM <<1>> AS x ORDER BY \
+               (SELECT VALUE y FROM <<2>> AS y ORDER BY SUM(o.a))) FROM t AS o";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    assert_eq!(
+        rels(&dump, "RelAggregate"),
+        ["input: RelAggregate :: Rel[$agg_0: Int64]"],
+        "{dump}"
+    );
+    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE y FROM <<2>> AS y ORDER BY COUNT(*)) \
+               FROM <<1>> AS x) FROM t AS o";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    let aggs = rels(&dump, "RelAggregate");
+    assert_eq!(
+        aggs,
+        ["input: RelAggregate :: Rel[$agg_0: Int64]"],
+        "{dump}"
+    );
+    // The block that computes it is the middle one, over `x`.
+    let middle = dump.split("RelAggregate").nth(1).expect("an aggregation");
+    assert!(
+        middle
+            .lines()
+            .nth(1)
+            .is_some_and(|l| l.contains("RelScan :: Rel[x: Int32]")),
+        "{dump}"
+    );
+}
+
+#[test]
+fn a_moved_call_is_typed_in_the_enclosing_block_and_read_by_name() {
+    // Its arguments see the enclosing block's bindings only, so a nested binding is unresolved.
+    assert_eq!(
+        problems_of("SELECT VALUE (SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x)) FROM t AS o"),
+        [ProblemCode::VarRefNotFound]
+    );
+    // A nested block that is an aggregation binds `$agg_0` too, and its ORDER BY reads its own.
+    let sql = "SELECT VALUE (SELECT VALUE COUNT(*) FROM <<1>> AS x ORDER BY SUM(o.a)) FROM t AS o";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    assert_eq!(agg_calls(&dump), ["sum", "count"], "{dump}");
+    let sort = dump.split("collations[0]").nth(1).expect("a sort key");
+    assert!(
+        sort.lines()
+            .nth(1)
+            .is_some_and(|l| l.contains("RexVar :: Int64 {scope: 0, offset: 0}")),
+        "{dump}"
+    );
+}
+
+#[test]
+fn a_nested_block_keeps_its_own_calls_where_the_enclosing_block_computes_none() {
+    // In WHERE the enclosing block computes no aggregation calls, so the nested query's ORDER
+    // BY calls are its own; its LIMIT and OFFSET have none (`COUNT` is no scalar function).
+    let sql = "SELECT VALUE o.a FROM t AS o \
+               WHERE (SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x)) IS NOT NULL";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    let aggs = rels(&dump, "RelAggregate");
+    assert_eq!(aggs.len(), 1, "{dump}");
+    let block = dump.split("RelAggregate").nth(1).expect("an aggregation");
+    assert!(
+        block
+            .lines()
+            .nth(1)
+            .is_some_and(|l| l.contains("RelScan :: Rel[x: Int32]")),
+        "{dump}"
+    );
+    assert_eq!(
+        problems_of(
+            "SELECT VALUE o.a FROM t AS o WHERE (SELECT VALUE x FROM <<1>> AS x \
+             LIMIT COUNT(*)) IS NOT NULL"
+        ),
+        [ProblemCode::FunctionNotFound, ProblemCode::TypeUnexpected]
+    );
+}
+
 #[test]
 fn an_aggregation_without_group_by_and_its_flags() {
     // Without GROUP BY the block is one group; DISTINCT is the measure's flag. An UNKNOWN
