@@ -388,7 +388,7 @@ impl<'p> Converter<'p> {
     /// records one): the nested block reads them by name, as variables of the enclosing block (or
     /// of its own aggregation, which binds the same names), and is not an aggregation for them.
     /// (The reference does not take the block's own calls from a function call's arguments either,
-    /// as in `ABS(SUM(a))`; here it does, and no reference typing result records either.) The
+    /// as in `ABS(SUM(a))`; here it does, and no reference typing result records either: #838.) The
     /// aggregation also binds each GROUP BY key by its alias (else its binder, else `_n` for the
     /// n-th key). In the projection only, each part equal to a key becomes a variable of the key's
     /// alias, also in nested query blocks, except a key whose variable starts with a name the
@@ -429,7 +429,7 @@ impl<'p> Converter<'p> {
             return f(self);
         }
         let own = std::mem::replace(&mut self.aggs, self.enclosing_aggs.take());
-        let outer_own = std::mem::replace(&mut self.own_aggs, Some(own));
+        let outer_own = self.own_aggs.replace(own);
         let out = f(self);
         let own = std::mem::replace(&mut self.own_aggs, outer_own).unwrap_or_default();
         self.enclosing_aggs = std::mem::replace(&mut self.aggs, own);
