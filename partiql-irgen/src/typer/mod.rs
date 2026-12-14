@@ -1172,7 +1172,7 @@ impl<'s> Typer<'s> {
                 .iter()
                 .any(|s| s.find_root(p) != Root::Absent || s.qualifies(p))
         };
-        let rebound = names.iter().any(|p| own(p))
+        let rebound = names.iter().any(own)
             || fields
                 .iter()
                 .any(|p| nested.may_have_field(p) || aggregated.may_have_field(p));
