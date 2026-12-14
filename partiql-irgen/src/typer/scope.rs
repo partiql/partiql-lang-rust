@@ -61,27 +61,84 @@ pub(crate) enum Root {
 /// The bindings of one scope.
 pub(crate) type Schema = Rc<Vec<Binding>>;
 
-/// The scopes visible to an expression, innermost last.
+/// The scopes visible to an expression, innermost last; with each, for one over an
+/// aggregation, the scope of the FROM sources the aggregation hides from it.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Scopes(Vec<Schema>);
+pub(crate) struct Scopes(Vec<(Schema, Option<Schema>)>);
 
 impl Scopes {
     /// These scopes with `inner` as the new innermost one.
     pub(crate) fn push(&self, inner: Schema) -> Scopes {
+        self.push_hiding(inner, None)
+    }
+
+    /// These scopes with `inner` as the new innermost one, over an aggregation that hides the
+    /// FROM sources `hides` from it.
+    pub(crate) fn push_hiding(&self, inner: Schema, hides: Option<Schema>) -> Scopes {
         let mut v = self.0.clone();
-        v.push(inner);
+        v.push((inner, hides));
         Scopes(v)
+    }
+
+    /// The scopes' bindings, outermost first.
+    fn schemas(&self) -> impl DoubleEndedIterator<Item = &Schema> {
+        self.0.iter().map(|(s, _)| s)
+    }
+
+    /// The number of scopes.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The `n` outermost scopes, and the others.
+    pub(crate) fn split(&self, n: usize) -> (Scopes, Scopes) {
+        let n = n.min(self.0.len());
+        (Scopes(self.0[..n].to_vec()), Scopes(self.0[n..].to_vec()))
+    }
+
+    /// The scopes of the FROM sources aggregations hide from these scopes.
+    pub(crate) fn hidden_by_aggregations(&self) -> Scopes {
+        Scopes(
+            self.0
+                .iter()
+                .filter_map(|(_, h)| h.clone().map(|h| (h, None)))
+                .collect(),
+        )
+    }
+
+    /// Whether a binding may have a field `name`: one known to have it, or whose value may be a
+    /// struct of unknown fields (a WITH element never is one), as [`Scopes::match_struct`]
+    /// considers.
+    pub(crate) fn may_have_field(&self, name: &IdentPart) -> bool {
+        self.schemas().filter(|s| !is_with_scope(s)).any(|s| {
+            s.iter()
+                .any(|b| !b.hidden && contains_key(&b.ty, name) != Some(false))
+        })
+    }
+
+    /// Whether a binding is qualified by `name` (the first part of its qualifier), so that a
+    /// qualified name starting with `name` may name it ([`Scopes::match_qualified`]).
+    pub(crate) fn qualifies(&self, name: &IdentPart) -> bool {
+        self.schemas().any(|s| {
+            s.iter().any(|b| {
+                !b.hidden
+                    && b.qualifier
+                        .as_ref()
+                        .and_then(|q| q.first())
+                        .is_some_and(|q| name.matches(q))
+            })
+        })
     }
 
     /// The binding at `(depth, offset)`.
     pub(crate) fn get(&self, depth: u32, offset: u32) -> Option<&Binding> {
         let i = self.0.len().checked_sub(1 + depth as usize)?;
-        self.0.get(i)?.get(offset as usize)
+        self.0.get(i)?.0.get(offset as usize)
     }
 
     /// Scopes from the innermost out, with their depth.
     fn innermost_first(&self) -> impl Iterator<Item = (u32, &Schema)> {
-        self.0.iter().rev().enumerate().map(|(d, s)| (d as u32, s))
+        self.schemas().rev().enumerate().map(|(d, s)| (d as u32, s))
     }
 
     /// The binding named `name`, in the innermost scope that binds it; [`Root::Ambiguous`] when
@@ -174,8 +231,7 @@ impl Scopes {
     /// The number of bindings in scope other than WITH elements: what a name lookup scans
     /// before it reaches the elements (see [`Scopes::with_element_count`]).
     pub(crate) fn binding_count(&self) -> usize {
-        self.0
-            .iter()
+        self.schemas()
             .filter(|s| !is_with_scope(s))
             .map(|s| s.len())
             .fold(0, usize::saturating_add)
@@ -183,8 +239,7 @@ impl Scopes {
 
     /// The number of WITH element bindings in scope: what a name lookup that reaches them scans.
     pub(crate) fn with_element_count(&self) -> usize {
-        self.0
-            .iter()
+        self.schemas()
             .filter(|s| is_with_scope(s))
             .map(|s| s.len())
             .fold(0, usize::saturating_add)
@@ -193,8 +248,7 @@ impl Scopes {
     /// The number of row fields of every binding in scope other than WITH elements (at least 1
     /// per binding): what a field lookup scans.
     pub(crate) fn field_count(&self) -> usize {
-        self.0
-            .iter()
+        self.schemas()
             .filter(|s| !is_with_scope(s))
             .flat_map(|s| s.iter())
             .map(|b| shapes::row_fields(&b.ty).map_or(1, |f| f.len().max(1)))
@@ -206,8 +260,7 @@ impl Scopes {
     /// than that).
     pub(crate) fn local_names_text(&self) -> String {
         let Some(schema) = self
-            .0
-            .iter()
+            .schemas()
             .rev()
             .find(|s| !s.is_empty() && !is_with_scope(s))
         else {

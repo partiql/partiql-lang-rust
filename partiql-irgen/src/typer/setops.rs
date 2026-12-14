@@ -159,6 +159,7 @@ impl Typer<'_> {
             missing: vec![Missing::No; n],
             qualifiers: vec![None; n],
             hidden: Vec::new(),
+            hides: None,
         }
     }
 
@@ -215,6 +216,7 @@ impl Typer<'_> {
             missing: vec![Missing::No; n],
             qualifiers: vec![None; n],
             hidden: Vec::new(),
+            hides: None,
         }
     }
 
