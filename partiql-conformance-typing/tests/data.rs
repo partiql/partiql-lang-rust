@@ -75,8 +75,10 @@ fn loads_every_catalog() {
     assert_eq!(names.iter().map(|(_, n)| n).sum::<usize>(), 54);
 }
 
-/// The shared catalogs hold every source schema the manifest lists but one, the ordered variant
-/// of `main.closed_duplicates_struct`, which the format writes with the same type (see README).
+/// The shared catalogs hold every source schema the manifest lists but one, `pql`
+/// `main.closed_ordered_duplicates_struct`: partiql-tests leaves it out because the format does
+/// not distinguish ordered from unordered closed rows (a known gap, not an equivalence; see
+/// README).
 #[test]
 fn shared_tables_are_the_manifest_schemas_but_one() {
     let g = golden();
@@ -102,7 +104,8 @@ fn shared_tables_are_the_manifest_schemas_but_one() {
             p.strip_suffix(".ion").expect(".ion path").to_string()
         })
         .collect();
-    assert_eq!(listed.len(), 55);
+    // No two manifest paths name the same table once `default/` is stripped.
+    assert_eq!(listed.len(), g.manifest.catalogs.len());
     let extra: Vec<&String> = loaded.difference(&listed).collect();
     assert!(extra.is_empty(), "{extra:?}");
     let missing: Vec<&String> = listed.difference(&loaded).collect();
