@@ -3,7 +3,6 @@ tpc_ds/query05: interval literals are not planned yet (partiql_value holds no in
 tpc_ds/query12: the reference does not parse the text
 tpc_ds/query14: the reference does not parse the text
 tpc_ds/query16: the reference does not parse the text
-tpc_ds/query18: the parser reads CAST(..) in an aggregation's argument as the variable cast (#792)
 tpc_ds/query20: the reference does not parse the text
 tpc_ds/query21: interval literals are not planned yet (partiql_value holds no interval value)
 tpc_ds/query23: the reference does not parse the text
@@ -19,7 +18,6 @@ tpc_ds/query50: the reference does not parse the text
 tpc_ds/query51: the reference does not parse the text
 tpc_ds/query53: the reference does not parse the text
 tpc_ds/query57: the reference does not parse the text
-tpc_ds/query59: a value read from a row field is not tracked as always MISSING (ALWAYS_MISSING)
 tpc_ds/query62: the reference does not parse the text
 tpc_ds/query63: the reference does not parse the text
 tpc_ds/query67: the reference does not parse the text

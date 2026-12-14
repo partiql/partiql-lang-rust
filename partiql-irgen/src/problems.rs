@@ -42,8 +42,11 @@ pub enum ProblemCode {
     /// A call names several routines it cannot choose between: two in one catalog, or a scalar
     /// routine and an aggregation.
     FunctionAmbiguous,
-    /// A call's argument always evaluates to `MISSING` (it is `MISSING`, or failed to plan) and
-    /// the routine returns `MISSING` for a `MISSING` argument. A warning; the call is planned.
+    /// A call's argument always evaluates to `MISSING` (it is `MISSING`, failed to plan, or is
+    /// read from such a value: a variable, a row's field, a scalar subquery's column) and the
+    /// routine returns `MISSING` for a `MISSING` argument. A warning; the call is planned. Not
+    /// yet reported for a value read through `UNION`, `INTERSECT` or `EXCEPT`, a window call or
+    /// a collection of rows of several types.
     AlwaysMissing,
     /// No `CAST` from the operand's type to the target type exists. A warning; the cast is an
     /// error node.
@@ -66,7 +69,10 @@ pub enum ProblemCode {
     /// An `EXCLUDE` path names nothing in the type of its variable. A warning, as in the
     /// reference typing results (`excludeCases/024`); the path is kept in the plan. Also
     /// reported, with [`ProblemCode::VarRefNotFound`], for a path whose variable is no binding
-    /// or is ambiguous: that path is dropped from the plan, so it excludes nothing.
+    /// or is ambiguous: that path is dropped from the plan, so it excludes nothing. An `EXCLUDE`
+    /// in an inlined WITH element is reported once more for each reference to the element, a
+    /// valid one too, as the reference typer checks it again there (see the typer's WITH
+    /// documentation).
     InvalidExcludePath,
     /// A type written in the query has a parameter out of range (a zero length, a decimal scale
     /// above its precision, ...). Also reported for the precision of a datetime literal out of
@@ -89,8 +95,8 @@ pub enum ProblemCode {
     /// `WITH RECURSIVE` as a `WITH` whose elements do not see themselves (`TestProvider/000`), and
     /// a column list ignored (no record has one; release 1.6.1 ignores it). A later reference may
     /// plan both differently; regenerating the records would show it in the ledgers. The
-    /// statement is still an error node where a `WITH` without them would be one (duplicate
-    /// element names, a body that is not a `SELECT`, a size limit).
+    /// statement is still an error node where a `WITH` without them would be one (a body that is
+    /// not a `SELECT`, a size limit).
     ///
     /// Also reported, as the reference typing results do (`TestProvider/066`), for `IGNORE NULLS`
     /// in a `LEAD` or `LAG` window function call, which is then typed as usual. The reference
