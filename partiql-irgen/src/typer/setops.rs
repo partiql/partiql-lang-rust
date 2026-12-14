@@ -55,7 +55,7 @@ use partiql_value::Value;
 
 use super::clip;
 use super::scope::Scopes;
-use super::{shapes, TypedRel, Typer};
+use super::{shapes, Missing, TypedRel, Typer};
 use crate::convert::quoted;
 use crate::internal::{Rel, SetKind};
 use crate::problems::ProblemCode;
@@ -153,7 +153,10 @@ impl Typer<'_> {
         let n = rel.bindings.len();
         TypedRel {
             rel: rel_out,
-            missing: vec![false; n],
+            // TODO: set operation columns are unmarked here. The reference typer keeps the left
+            // side's columns, marks included, for OUTER INTERSECT and OUTER EXCEPT; what it keeps
+            // for the other set operations is not checked yet.
+            missing: vec![Missing::No; n],
             qualifiers: vec![None; n],
             hidden: Vec::new(),
         }
@@ -206,7 +209,10 @@ impl Typer<'_> {
         };
         TypedRel {
             rel: rel_out,
-            missing: vec![false; n],
+            // TODO: set operation columns are unmarked here. The reference typer keeps the left
+            // side's columns, marks included, for OUTER INTERSECT and OUTER EXCEPT; what it keeps
+            // for the other set operations is not checked yet.
+            missing: vec![Missing::No; n],
             qualifiers: vec![None; n],
             hidden: Vec::new(),
         }

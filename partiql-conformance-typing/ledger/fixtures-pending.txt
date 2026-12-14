@@ -18,7 +18,6 @@ tpc_ds/query50: the reference does not parse the text
 tpc_ds/query51: the reference does not parse the text
 tpc_ds/query53: the reference does not parse the text
 tpc_ds/query57: the reference does not parse the text
-tpc_ds/query59: a value read from a row field is not tracked as always MISSING (ALWAYS_MISSING)
 tpc_ds/query62: the reference does not parse the text
 tpc_ds/query63: the reference does not parse the text
 tpc_ds/query67: the reference does not parse the text
