@@ -1131,7 +1131,7 @@ impl<'s> Typer<'s> {
             return Typed {
                 rex: IrRex::error(),
                 ty: PartiqlShape::Dynamic,
-                missing: false,
+                missing: Missing::No,
             };
         }
         let rebound = names
