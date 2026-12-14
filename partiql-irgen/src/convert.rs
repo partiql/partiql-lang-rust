@@ -105,6 +105,11 @@ impl<'p> Converter<'p> {
         self.work.saturating_add(self.copied)
     }
 
+    /// The units of [`crate::MAX_PLAN_SIZE`] the work and the copies have left.
+    fn remaining(&self) -> usize {
+        crate::MAX_PLAN_SIZE.saturating_sub(self.work.saturating_add(self.copied))
+    }
+
     /// Adds `units` to the conversion's work; past [`crate::MAX_PLAN_SIZE`] reports the limit
     /// (once) and returns `false`, and the work is not done.
     fn charge(&mut self, units: usize) -> bool {
@@ -614,18 +619,27 @@ impl<'p> Converter<'p> {
             // variables, which the typer compares with the nested block's bindings: one unit per
             // name of up to a name's length. Finding those names, once per key, is work too.
             let nested = !star && internal::has_query(&constructor);
+            // The walk stops once it would exceed the budget left.
             let mut found = 0usize;
-            let names: Vec<KeyNames> = groups
-                .iter()
-                .map(|(g, _)| {
-                    if !nested {
-                        return KeyNames::default();
+            let mut names: Vec<KeyNames> = Vec::with_capacity(groups.len());
+            for (g, _) in &groups {
+                if !nested {
+                    names.push(KeyNames::default());
+                    continue;
+                }
+                let limit = self.remaining().saturating_sub(found);
+                match key_names(g, &rel.bindings, limit) {
+                    Some((n, cost)) => {
+                        found = found.saturating_add(cost);
+                        names.push(n);
                     }
-                    let (names, cost) = key_names(g, &rel.bindings);
-                    found = found.saturating_add(cost);
-                    names
-                })
-                .collect();
+                    None => {
+                        found = usize::MAX;
+                        break;
+                    }
+                }
+            }
+            names.resize_with(groups.len(), KeyNames::default);
             let key_parts: usize = groups
                 .iter()
                 .zip(&names)
@@ -1530,27 +1544,32 @@ struct KeyNames {
 }
 
 /// The [`KeyNames`] of the key `key` of a block whose FROM sources are `sources`, and the work
-/// finding them took.
-fn key_names(key: &Rex, sources: &[String]) -> (KeyNames, usize) {
+/// finding them took; `None`, the work stopped, once that is more than `limit`.
+fn key_names(key: &Rex, sources: &[String], limit: usize) -> Option<(KeyNames, usize)> {
     let mut out = KeyNames::default();
-    let mut cost = internal::free_var_roots(key, &mut |p| {
-        let known = out
-            .names
-            .iter()
-            .any(|n| n == p && n.is_regular() == p.is_regular());
-        if !known {
+    // A name is kept once by its text and whether it is regular, as names compare.
+    let mut seen = HashSet::new();
+    let walked = internal::free_var_roots(key, limit, &mut |p| {
+        if seen.insert((p.text().to_string(), p.is_regular())) {
             out.names.push(p.clone());
         }
-    });
-    let n = out.names.len();
-    cost = cost.saturating_add(n.saturating_mul(n.saturating_add(sources.len())));
+    })?;
+    // Each name is compared with each source.
+    let cost = out
+        .names
+        .len()
+        .saturating_mul(sources.len().saturating_add(1))
+        .saturating_add(walked);
+    if cost > limit {
+        return None;
+    }
     out.fields = out
         .names
         .iter()
         .filter(|p| !sources.iter().any(|s| p.matches(s)))
         .cloned()
         .collect();
-    (out, cost)
+    Some((out, cost))
 }
 
 /// `rex` with each part equal to a GROUP BY key (the last of equal keys) replaced, children

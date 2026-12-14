@@ -605,60 +605,70 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
 /// block that name a binding of an input of the operator they are read in (`i` in
 /// `SELECT VALUE i FROM <<x.a>> AS i`), which no name outside `rex` can be. Other names a query
 /// in `rex` binds (as qualifiers of its aggregation, or across a join) are still listed. Returns
-/// the work done: a unit per variable and per name it is compared with.
-pub(crate) fn free_var_roots<'a>(rex: &'a Rex, f: &mut dyn FnMut(&'a IdentPart)) -> usize {
-    /// The names bound for the expression being walked: the bindings of the inputs of each
-    /// operator around it, one slice per input, so that entering an operator copies no names.
-    type Bound<'a> = Vec<&'a [String]>;
-    fn rex_roots<'a>(
-        rex: &'a Rex,
-        bound: &mut Bound<'a>,
-        f: &mut dyn FnMut(&'a IdentPart),
-        cost: &mut usize,
-    ) {
+/// the work done (a unit per variable and per name it is compared with), or `None`, the walk
+/// stopped, once that is more than `limit`.
+pub(crate) fn free_var_roots<'a>(
+    rex: &'a Rex,
+    limit: usize,
+    f: &mut dyn FnMut(&'a IdentPart),
+) -> Option<usize> {
+    /// The walk: the names bound around it, the work so far and the limit on it.
+    struct Walk<'a> {
+        bound: Vec<&'a [String]>,
+        cost: usize,
+        limit: usize,
+    }
+    fn rex_roots<'a>(rex: &'a Rex, w: &mut Walk<'a>, f: &mut dyn FnMut(&'a IdentPart)) {
+        if w.cost > w.limit {
+            return;
+        }
         if let Rex::Var(id, _) = rex {
             if let Some(p) = id.parts().next() {
-                let names = bound.iter().flat_map(|b| b.iter());
-                *cost = bound
+                // The bindings of the inputs around the variable, one slice per input, so that
+                // entering an operator copies no names.
+                w.cost = w
+                    .bound
                     .iter()
                     .map(|b| b.len())
-                    .fold(cost.saturating_add(1), usize::saturating_add);
-                if !names.into_iter().any(|b| p.matches(b)) {
+                    .fold(w.cost.saturating_add(1), usize::saturating_add);
+                if !w.bound.iter().flat_map(|b| b.iter()).any(|b| p.matches(b)) {
                     f(p);
                 }
             }
         }
         for_each_child(rex, &mut |c| match c {
-            Child::Rex(r) => rex_roots(r, bound, f, cost),
-            Child::Rel(r) => rel_roots(r, bound, f, cost),
+            Child::Rex(r) => rex_roots(r, w, f),
+            Child::Rel(r) => rel_roots(r, w, f),
         });
     }
-    fn rel_roots<'a>(
-        rel: &'a Rel,
-        bound: &mut Bound<'a>,
-        f: &mut dyn FnMut(&'a IdentPart),
-        cost: &mut usize,
-    ) {
+    fn rel_roots<'a>(rel: &'a Rel, w: &mut Walk<'a>, f: &mut dyn FnMut(&'a IdentPart)) {
+        if w.cost > w.limit {
+            return;
+        }
         // The inputs see the names around the operator; its own expressions also its inputs'.
-        let outer = bound.len();
+        let outer = w.bound.len();
         let mut inputs = Vec::new();
         for_each_rel_child(rel, &mut |c| {
             if let Child::Rel(r) = c {
-                rel_roots(r, bound, f, cost);
+                rel_roots(r, w, f);
                 inputs.push(r.bindings.as_slice());
             }
         });
-        bound.extend(inputs);
+        w.bound.extend(inputs);
         for_each_rel_child(rel, &mut |c| {
             if let Child::Rex(r) = c {
-                rex_roots(r, bound, f, cost);
+                rex_roots(r, w, f);
             }
         });
-        bound.truncate(outer);
+        w.bound.truncate(outer);
     }
-    let mut cost = 0;
-    rex_roots(rex, &mut Vec::new(), f, &mut cost);
-    cost
+    let mut w = Walk {
+        bound: Vec::new(),
+        cost: 0,
+        limit,
+    };
+    rex_roots(rex, &mut w, f);
+    (w.cost <= w.limit).then_some(w.cost)
 }
 
 /// Whether `rex` holds a nested query block.
