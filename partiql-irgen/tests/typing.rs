@@ -2808,6 +2808,13 @@ fn exclude_removes_fields_from_the_bindings() {
         ty("SELECT * EXCLUDE x.r[*].c FROM [{'r': [{'c': 1, 'd': 2}]}] AS x"),
         bag(row(&[("r", array(row(&[("d", int())])))]))
     );
+    // `''` in a struct key and in an EXCLUDE step is one `'`
+    for q in [
+        "SELECT * EXCLUDE x.\"it's\" FROM [{'it''s': 1, 'b': 2}] AS x",
+        "SELECT * EXCLUDE x['it''s'] FROM [{'it''s': 1, 'b': 2}] AS x",
+    ] {
+        assert_eq!(ty(q), bag(row(&[("b", int())])), "{q}");
+    }
 }
 
 #[test]
