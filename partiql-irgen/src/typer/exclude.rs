@@ -145,6 +145,7 @@ impl Typer<'_> {
             missing: input.missing,
             qualifiers: input.qualifiers,
             hidden: input.hidden,
+            hides: input.hides,
         }
     }
 
@@ -317,9 +318,7 @@ impl Typer<'_> {
 /// The cost of resolving an EXCLUDE path's variable among `bindings` bindings: a comparison
 /// with each, up to the name's length, and a unit per step.
 fn lookup_units(bindings: usize, name_len: usize, steps: usize) -> usize {
-    bindings
-        .saturating_mul(1 + shapes::text_units(name_len))
-        .saturating_add(steps)
+    shapes::lookup_units(bindings, name_len).saturating_add(steps)
 }
 
 /// Whether a struct step matches the field `name`.

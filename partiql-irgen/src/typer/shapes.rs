@@ -87,6 +87,12 @@ pub(crate) fn text_units(len: usize) -> usize {
     len / crate::TEXT_UNIT_BYTES
 }
 
+/// The plan-size units of looking a name of `name_len` bytes up among `bindings` bindings: a
+/// comparison with each, up to the name's length. It saturates.
+pub(crate) fn lookup_units(bindings: usize, name_len: usize) -> usize {
+    bindings.saturating_mul(text_units(name_len).saturating_add(1))
+}
+
 /// The plan-size units of a string key literal of `name`: its text and the node. It saturates.
 pub(super) fn key_units(name: &str) -> usize {
     text_units(name.len()).saturating_add(1)
