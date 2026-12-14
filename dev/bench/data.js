@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797288900514,
+  "lastUpdate": 1797290971024,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -66115,6 +66115,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16853,
             "range": "± 155",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6ddee7762a8a59eb5da28ffa396fc589dd2bcb97",
+          "message": "feat(ast,parser,irgen)!: keep whether a list is written [a, b] or (a, b) (#834)\n\n* feat(ast,irgen): keep whether a list is written [a, b] or (a, b)\n\nast::List and ast::ListLit gain a kind: ListKind field, Array for an\narray constructor [a, b] and Row for a row value (a, b). The parser\nsets it for both the expression and the folded literal; the list made\nof `x IN (e)` is the array [e]. The pretty printer writes a row as\n(a, b), and a row of one value as (a,), so a printed statement parses\nback to the same tree. A serialized AST without the field reads as an\narray.\n\nThe typed planner uses it as the reference typing results do: a SELECT\nlist or SELECT * compared with an array constructor (=, <>, <, <=, >,\n>=, either way round) is coerced to a row value, a non-scalar subquery\ntyped ARRAY with no degree check; compared with the row value (a, b)\nit is still coerced to a scalar.\n\nFixes #794.\n\n* docs(ast,irgen): place the subquery docs on their functions; say a row is never empty\n\n* test(irgen): cover the ordering comparisons of a row-coerced subquery\n\nAddress review: tests for <, <=, > and >= with the array constructor on\neither side (only FUNCTION_TYPE_MISMATCH, no degree violation) and for\nan operator that compares nothing (the query is still a scalar). The\nrow and scalar subqueries share one helper for their row type, the row\none builds its constructor after the kind check and points at the\nEXCLUDE retyping TODO. ListKind says why a row shares the list nodes.\nThe CHANGELOG entries are trimmed and the irgen one moved after the\nlast part of the typed planner.",
+          "timestamp": "2026-12-14T15:15:43-08:00",
+          "tree_id": "fb29f1a57cebf9b83a6ad30a4cc6240653605c24",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/6ddee7762a8a59eb5da28ffa396fc589dd2bcb97"
+        },
+        "date": 1797290968931,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 495884,
+            "range": "± 2977",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 771850,
+            "range": "± 3427",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 742475,
+            "range": "± 8135",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 765277,
+            "range": "± 3236",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 742588,
+            "range": "± 1955",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 767347,
+            "range": "± 3006",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 748866,
+            "range": "± 3076",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 773924,
+            "range": "± 3894",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 742144,
+            "range": "± 2504",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 767637,
+            "range": "± 4242",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 971845,
+            "range": "± 4305",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1259496,
+            "range": "± 3258",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1741738,
+            "range": "± 8825",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1106670,
+            "range": "± 5633",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1402207,
+            "range": "± 4564",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1893121,
+            "range": "± 94731",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3530,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 34993,
+            "range": "± 187",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 67423,
+            "range": "± 334",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1044,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14265,
+            "range": "± 101",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 28971,
+            "range": "± 191",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 44475,
+            "range": "± 179",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 740276,
+            "range": "± 2631",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1488376,
+            "range": "± 6006",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11847688,
+            "range": "± 29848",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 73813469,
+            "range": "± 770284",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 144637928,
+            "range": "± 552121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 469149223,
+            "range": "± 5166158",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 373457737,
+            "range": "± 1066430",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7181,
+            "range": "± 49",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2346,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 253,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 19,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 547,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1668,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4930,
+            "range": "± 32",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12782,
+            "range": "± 151",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18752,
+            "range": "± 144",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15787,
+            "range": "± 109",
             "unit": "ns/iter"
           }
         ]
