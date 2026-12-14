@@ -46,7 +46,7 @@ pub enum ProblemCode {
     /// read from such a value: a variable, a row's field, a scalar subquery's column) and the
     /// routine returns `MISSING` for a `MISSING` argument. A warning; the call is planned. Not
     /// yet reported for a value read through `UNION`, `INTERSECT` or `EXCEPT`, a window call or
-    /// a collection of rows of several types (see `typer::missing`).
+    /// a collection of rows of several types.
     AlwaysMissing,
     /// No `CAST` from the operand's type to the target type exists. A warning; the cast is an
     /// error node.

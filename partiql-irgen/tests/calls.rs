@@ -597,16 +597,15 @@ fn a_value_read_from_a_field_that_is_always_missing_is_reported() {
     );
     for sql in [
         // A field of another type, or of a row whose matching fields differ in type.
-        "SELECT VALUE q.b IS BOOL FROM (SELECT MISSING AS a, 1 AS b FROM <<1>>) AS q",
+        "SELECT VALUE q.b + 1 FROM (SELECT MISSING AS a, 1 AS b FROM <<1>>) AS q",
         "SELECT VALUE q.a IS BOOL FROM (SELECT MISSING AS a, 1 AS \"A\" FROM <<1>>) AS q",
         // A value read from a collection's element, or a cast one.
         "SELECT VALUE v IS BOOL FROM <<MISSING>> AS v",
-        "SELECT VALUE CAST(q.a AS INT) IS BOOL FROM (SELECT MISSING AS a FROM <<1>>) AS q",
+        "SELECT VALUE CAST(q.a AS INT) + 1 FROM (SELECT MISSING AS a FROM <<1>>) AS q",
         // A struct whose keys are not all literals is not a row.
         "SELECT VALUE {'a': MISSING, x: 1}.a IS BOOL FROM <<'k'>> AS x",
-        // An aggregation call's result, and a field of a collection collapsed from rows of
-        // several types.
-        "SELECT VALUE q.c IS BOOL FROM (SELECT COUNT(MISSING) AS c FROM <<1>>) AS q",
+        // An aggregation call's result, alone or next to an always-MISSING group key.
+        "SELECT VALUE q.c + 1 FROM (SELECT COUNT(MISSING) AS c FROM <<1>>) AS q",
         "SELECT VALUE q.c + 1 \
          FROM (SELECT COUNT(*) AS c, k FROM <<1>> AS x GROUP BY MISSING AS k) AS q",
         // The field after an excluded always-MISSING one (a call that would report it).
@@ -614,6 +613,7 @@ fn a_value_read_from_a_field_that_is_always_missing_is_reported() {
          FROM (SELECT * EXCLUDE r.a FROM (SELECT MISSING AS a, 1 AS b FROM <<1>>) AS r) AS q",
         "SELECT VALUE q.b + 1 \
          FROM (SELECT VALUE r EXCLUDE r.a FROM (SELECT MISSING AS a, 1 AS b FROM <<1>>) AS r) AS q",
+        // A field of a collection collapsed from rows of several types.
         "SELECT VALUE v.a IS BOOL FROM <<{'a': MISSING}, {'a': 1}>> AS v",
     ] {
         let (_, problems) = plan(sql);
