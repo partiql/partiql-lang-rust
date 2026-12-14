@@ -557,6 +557,10 @@ pub struct ListLit {
 /// How a list ([`List`], [`ListLit`]) is written: as an array constructor `[a, b]` or as a row
 /// value `(a, b)`. Both are lists; a SELECT list compared with an array constructor is coerced
 /// to a row value, and one compared with a row value to a scalar.
+///
+/// A row shares the list nodes on purpose: lowering and evaluation treat both the same, so a
+/// consumer that matches [`Expr::List`] keeps working, and only one that must tell them apart
+/// (typing a comparison, printing) reads the kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]

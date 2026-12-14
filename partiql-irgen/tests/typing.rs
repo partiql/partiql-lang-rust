@@ -6522,3 +6522,26 @@ fn a_select_list_compared_with_a_row_value_is_a_scalar() {
     let (p, _) = plan_unchecked("[1, 2] = (SELECT VALUE a FROM t)");
     assert!(subqueries(&p).is_empty());
 }
+
+#[test]
+fn a_select_list_ordered_against_an_array_constructor_is_a_row_value() {
+    // The ordering comparisons coerce it too, either way round: no routine orders arrays, so
+    // the comparison is a type mismatch (planned as an error node, without its operands), and
+    // only that; a query of two columns coerced to a scalar would report a degree violation.
+    for sql in [
+        "[1, 'x'] < (SELECT a, b FROM t)",
+        "[1, 'x'] <= (SELECT a, b FROM t)",
+        "(SELECT a, b FROM t) > [1, 'x']",
+        "(SELECT a, b FROM t) >= [1, 'x']",
+    ] {
+        let (_, problems) = plan_unchecked(sql);
+        assert_eq!(problems, [ProblemCode::FunctionTypeMismatch], "{sql}");
+    }
+    // An operator that compares nothing coerces the query to a scalar.
+    let sql = "[1] || (SELECT a, b FROM t)";
+    let (_, problems) = plan_unchecked(sql);
+    assert!(
+        problems.contains(&ProblemCode::DegreeViolationScalarSubquery),
+        "{sql}: {problems:?}"
+    );
+}

@@ -1081,15 +1081,11 @@ impl<'s> Typer<'s> {
     /// is typed the same: the reference does not plan one, and the type does not depend on the
     /// row.
     fn row_subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
+        // TODO: retype the subquery's EXCLUDE variables, as for a scalar subquery (see the
+        // TODO in [`Typer::subquery`]).
         let rel = self.rel(rel, scopes).rel;
         self.stop_at_failed_set_op();
-        let row = rel
-            .ty()
-            .fields()
-            .first()
-            .map(|f| f.ty().clone())
-            .unwrap_or(PartiqlShape::Dynamic);
-        let constructor = IrRex::var(row.clone(), 0, 0);
+        let row = subquery_row(&rel);
         match row.kind() {
             Some(ShapeKind::Row | ShapeKind::Dynamic | ShapeKind::Variant) => {}
             _ => {
@@ -1100,6 +1096,7 @@ impl<'s> Typer<'s> {
                 );
             }
         }
+        let constructor = IrRex::var(row, 0, 0);
         let ty = shapes::builder().new_array_of_dyn();
         Typed::of(IrRex::subquery(ty, rel, constructor, false))
     }
@@ -1109,19 +1106,14 @@ impl<'s> Typer<'s> {
     fn subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
         // TODO: retype the subquery's EXCLUDE variables (`Typer::retype_exclusions`) as the
         // reference typer does, as the result of the subquery's `SELECT`; they keep their
-        // bindings' types for now.
+        // bindings' types for now. [`Typer::row_subquery`] has the same gap.
         let typed = self.rel(rel, scopes);
         let (rel, marks) = (
             typed.rel,
             typed.missing.into_iter().next().unwrap_or_default(),
         );
         self.stop_at_failed_set_op();
-        let row = rel
-            .ty()
-            .fields()
-            .first()
-            .map(|f| f.ty().clone())
-            .unwrap_or(PartiqlShape::Dynamic);
+        let row = subquery_row(&rel);
         let constructor = IrRex::var(row.clone(), 0, 0);
         // The single column keeps its marks.
         let mut missing = Missing::No;
@@ -1930,6 +1922,16 @@ fn relation(
         .map(|(n, t)| RelField::new(n.clone(), t))
         .collect();
     RelType::new(fields, ordered)
+}
+
+/// The type of the rows of a subquery's relation `rel` (its first binding; `DYNAMIC` without
+/// one).
+fn subquery_row(rel: &IrRel) -> PartiqlShape {
+    rel.ty()
+        .fields()
+        .first()
+        .map(|f| f.ty().clone())
+        .unwrap_or(PartiqlShape::Dynamic)
 }
 
 /// A typed relation, with which parts of each of its bindings always evaluate to `MISSING`
