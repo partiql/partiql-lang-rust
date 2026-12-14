@@ -53,6 +53,10 @@ pub(crate) struct Converter<'p> {
     /// block is in a clause whose calls the enclosing block computes. The enclosing block then
     /// computes the calls of this block's `ORDER BY`, `LIMIT` and `OFFSET` too.
     enclosing_aggs: Option<Vec<AggCall>>,
+    /// Whether the node being converted is in an argument of a function call (other than an
+    /// aggregation call and the special forms): a query block there does not give the calls of
+    /// its `ORDER BY`, `LIMIT` and `OFFSET` to the enclosing block.
+    in_call_args: bool,
     /// The window function calls of the query block being converted, with their windows'
     /// partitions and sort keys, while converting its projection (the only clause whose window
     /// function calls it computes).
@@ -89,6 +93,7 @@ impl<'p> Converter<'p> {
             limited: false,
             aggs: None,
             enclosing_aggs: None,
+            in_call_args: false,
             windows: None,
             windows_reported: HashSet::new(),
             no_windows: OUTSIDE_THE_PROJECTION,
@@ -372,7 +377,8 @@ impl<'p> Converter<'p> {
     /// The aggregation calls in the projection, HAVING and ORDER BY (in that order, not in
     /// nested query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation
     /// binds. So do the calls in the ORDER BY, LIMIT and OFFSET (in that order) of a query nested
-    /// in those three clauses, or in such a nested query's ORDER BY, LIMIT or OFFSET, as the
+    /// in those three clauses, or in such a nested query's ORDER BY, LIMIT or OFFSET, but not in
+    /// an argument of a function call (other than the special forms, such as `CAST`), as the
     /// reference typer (release 1.6.1) plans them (no reference typing result records one): the
     /// nested block reads them by name, as variables of the enclosing block (or of its own
     /// aggregation, which binds the same names), and is not an aggregation for them. The
@@ -387,7 +393,9 @@ impl<'p> Converter<'p> {
     /// then names a table).
     fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
         // A nested block's aggregations are its own, except those of its ORDER BY, LIMIT and
-        // OFFSET where the enclosing block computes the calls of the clause it is in.
+        // OFFSET where the enclosing block computes the calls of the clause it is in, and the
+        // block is not in a function call's argument.
+        let held = std::mem::take(&mut self.in_call_args).then(|| self.aggs.take());
         let outer_aggs = std::mem::replace(&mut self.enclosing_aggs, self.aggs.take());
         // So are its window function calls, and the reason one is not planned where it is.
         let outer_windows = self.windows.take();
@@ -397,6 +405,10 @@ impl<'p> Converter<'p> {
         let out = self.select_at(sel, block);
         self.non_rows.truncate(outer_names);
         self.aggs = std::mem::replace(&mut self.enclosing_aggs, outer_aggs);
+        if let Some(held) = held {
+            self.aggs = held;
+            self.in_call_args = true;
+        }
         self.windows = outer_windows;
         self.no_windows = outer_reason;
         out
@@ -411,6 +423,16 @@ impl<'p> Converter<'p> {
         let own = std::mem::replace(&mut self.aggs, self.enclosing_aggs.take());
         let out = f(self);
         self.enclosing_aggs = std::mem::replace(&mut self.aggs, own);
+        out
+    }
+
+    /// Runs `f` on the arguments of a function call (other than an aggregation call and the
+    /// special forms), where a query block keeps the calls of its `ORDER BY`, `LIMIT` and
+    /// `OFFSET` (see [`Converter::in_call_args`]).
+    pub(super) fn in_call_args<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.in_call_args, true);
+        let out = f(self);
+        self.in_call_args = outer;
         out
     }
 

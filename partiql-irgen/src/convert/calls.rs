@@ -349,18 +349,18 @@ impl Converter<'_> {
                         let args = vec![self.expr(x), self.expr(&n.value)];
                         builtin("position", args)
                     }
-                    _ => self.routine(c),
+                    _ => self.in_call_args(|cv| cv.routine(c)),
                 },
-                _ => self.routine(c),
+                _ => self.in_call_args(|cv| cv.routine(c)),
             },
             "SUBSTRING" => self.substring(c),
             "EXTRACT" => self.extract(args),
-            "DATE_ADD" | "DATE_DIFF" => self.date_fn(&special, c),
+            "DATE_ADD" | "DATE_DIFF" => self.in_call_args(|cv| cv.date_fn(&special, c)),
             "OVERLAY" => self.not_implemented("OVERLAY"),
             s if s.starts_with("COLL_") && COLL_AGGS.contains(&&s[5..]) => {
-                self.coll_agg(&s[5..].to_ascii_lowercase(), args)
+                self.in_call_args(|cv| cv.coll_agg(&s[5..].to_ascii_lowercase(), args))
             }
-            _ => self.routine(c),
+            _ => self.in_call_args(|cv| cv.routine(c)),
         }
     }
 

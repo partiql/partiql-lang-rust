@@ -1941,6 +1941,67 @@ fn a_nested_block_keeps_its_own_calls_where_the_enclosing_block_computes_none() 
 }
 
 #[test]
+fn a_nested_block_in_a_function_argument_keeps_its_own_calls() {
+    // The enclosing block does not look into a function call's arguments (an aggregation call's
+    // or another function's), so the nested block computes its ORDER BY call over `x`.
+    for sql in [
+        "SELECT VALUE SIZE((SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))) FROM t AS o",
+        "SELECT VALUE COUNT((SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))) FROM t AS o",
+    ] {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let dump = p.dump();
+        let nested = dump
+            .split("RelAggregate ::")
+            .last()
+            .expect("an aggregation");
+        assert!(
+            nested
+                .lines()
+                .nth(1)
+                .is_some_and(|l| l.contains("RelScan :: Rel[x: Int32]")),
+            "{dump}"
+        );
+        assert_eq!(agg_calls(&dump).last(), Some(&"sum"), "{dump}");
+    }
+    // A special form is not a function call: the enclosing block computes the call.
+    let sql = "SELECT VALUE COALESCE((SELECT VALUE x FROM <<1>> AS x LIMIT COUNT(*)), 0) \
+               FROM t AS o";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    assert_eq!(
+        rels(&dump, "RelAggregate"),
+        ["input: RelAggregate :: Rel[$agg_0: Int64]"],
+        "{dump}"
+    );
+    assert!(
+        dump.lines()
+            .any(|l| l.trim() == "limit: RexVar :: Int64 {scope: 1, offset: 0}"),
+        "{dump}"
+    );
+}
+
+#[test]
+fn an_order_by_copy_of_a_nested_select_item_gives_its_calls_outward() {
+    // The copy of `s` in the nested ORDER BY is the item as written, so the enclosing block
+    // computes its `SUM(o.a)` too; the nested projection's own call stays the nested block's,
+    // and no longer sees `o`, which the enclosing aggregation does not bind.
+    let sql = "SELECT VALUE (SELECT SUM(o.a) AS s FROM <<1>> AS x ORDER BY s) FROM t AS o";
+    let (p, problems) = plan_unchecked(sql);
+    assert_eq!(problems, [ProblemCode::VarRefNotFound]);
+    let dump = p.dump();
+    assert_eq!(
+        rels(&dump, "RelAggregate"),
+        [
+            "input: RelAggregate :: Rel[$agg_0: Int64]",
+            "input: RelAggregate :: Rel[$agg_0: Dynamic]"
+        ],
+        "{dump}"
+    );
+}
+
+#[test]
 fn an_aggregation_without_group_by_and_its_flags() {
     // Without GROUP BY the block is one group; DISTINCT is the measure's flag. An UNKNOWN
     // argument takes the DYNAMIC overload and is passed as it is, with no cast, as the reference
