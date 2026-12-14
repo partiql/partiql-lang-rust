@@ -1170,6 +1170,82 @@ fn an_ambiguous_catalog_qualifier_is_an_unresolved_name() {
     );
 }
 
+/// A catalog whose name is `default` until `renamed` is set, and `renamed` after: a session
+/// built while it is `default` then has no current catalog, so every table lookup fails.
+#[derive(Debug, Default)]
+struct Renamed {
+    renamed: std::sync::atomic::AtomicBool,
+}
+
+impl TypedCatalog for Renamed {
+    fn name(&self) -> &str {
+        if self.renamed.load(std::sync::atomic::Ordering::Relaxed) {
+            "renamed"
+        } else {
+            "default"
+        }
+    }
+
+    fn get_table(&self, _session: &Session, _name: &Name) -> Option<Table> {
+        None
+    }
+
+    fn resolve_table(&self, _session: &Session, _id: &Identifier) -> Option<Name> {
+        None
+    }
+
+    fn has_namespaces(&self) -> bool {
+        false
+    }
+}
+
+/// The problem codes of `sql` in a session whose table lookups all fail.
+fn problems_with_failing_lookups(sql: &str) -> Vec<ProblemCode> {
+    let catalog = Arc::new(Renamed::default());
+    let session = Session::builder()
+        .catalog("default")
+        .catalogs([catalog.clone() as Arc<dyn TypedCatalog>])
+        .build()
+        .unwrap();
+    catalog
+        .renamed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+    let mut problems = Collector::default();
+    Planner::default()
+        .plan(&session, &parsed, &mut problems)
+        .unwrap();
+    problems.problems.iter().map(|p| p.code()).collect()
+}
+
+#[test]
+fn a_failed_table_lookup_is_an_internal_error() {
+    assert_eq!(
+        problems_with_failing_lookups("q"),
+        [ProblemCode::InternalError, ProblemCode::VarRefNotFound]
+    );
+}
+
+#[test]
+fn failed_table_lookups_are_bounded_by_the_problem_limit() {
+    // Each name reports a failed lookup and an unresolved name: past the limit, the limit's
+    // own problem once instead.
+    let sql = format!(
+        "SELECT VALUE [{}] FROM [1] AS x",
+        vec!["q"; 6_000].join(", ")
+    );
+    let problems = problems_with_failing_lookups(&sql);
+    assert_eq!(problems.len(), partiql_irgen::MAX_PROBLEMS + 1);
+    assert_eq!(problems.last(), Some(&ProblemCode::LimitExceeded));
+    assert_eq!(
+        problems
+            .iter()
+            .filter(|&&c| c == ProblemCode::LimitExceeded)
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn problem_messages_count_toward_the_plan_size() {
     // Many unresolved names, each reported with the (clipped) names in scope.

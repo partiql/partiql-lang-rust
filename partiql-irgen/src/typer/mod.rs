@@ -1238,10 +1238,7 @@ impl<'s> Typer<'s> {
             // reported as unresolved (`not found, or ambiguous`) only if none of them resolves it.
             Err(ResolveError::CatalogNameAmbiguous(_)) => None,
             Err(e) => {
-                self.problems.push(Problem::new(
-                    ProblemCode::InternalError,
-                    clip(&e.to_string()),
-                ));
+                self.report(ProblemCode::InternalError, clip(&e.to_string()));
                 None
             }
         }
