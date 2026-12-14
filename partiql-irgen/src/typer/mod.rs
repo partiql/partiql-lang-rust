@@ -286,8 +286,11 @@ impl<'s> Typer<'s> {
             return;
         }
         let problem = Problem::new(code, message);
-        // A problem's message is kept until planning ends, so it counts toward the plan size.
-        self.charge(shapes::text_units(problem.message().len()).saturating_add(1));
+        // A problem's message is kept until planning ends, so it counts toward the plan size;
+        // one that would take the plan past it is not reported (the limit is, instead).
+        if !self.charge(shapes::text_units(problem.message().len()).saturating_add(1)) {
+            return;
+        }
         self.problems.push(problem);
     }
 
@@ -2041,6 +2044,26 @@ pub(super) mod tests {
         assert!(!typer.charge(usize::MAX));
         assert!(typer.exhausted());
         assert_eq!(codes(&problems), [ProblemCode::LimitExceeded]);
+    }
+
+    #[test]
+    fn a_problem_counts_toward_the_plan_size() {
+        let session = session();
+        let message = "m".repeat(10 * crate::TEXT_UNIT_BYTES);
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, 0);
+        typer.report(ProblemCode::InternalError, message.clone());
+        assert_eq!(typer.size, 11);
+        // A problem whose message would take the plan past the limit is not reported: the
+        // limit's own problem is the last one.
+        let mut problems = Vec::new();
+        let mut typer = Typer::new(&session, &mut problems, crate::MAX_PLAN_SIZE - 11);
+        typer.report(ProblemCode::InternalError, message.clone());
+        typer.report(ProblemCode::InternalError, message);
+        assert_eq!(
+            codes(&problems),
+            [ProblemCode::InternalError, ProblemCode::LimitExceeded]
+        );
     }
 
     /// The internal form of the single statement `sql`.

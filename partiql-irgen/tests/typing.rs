@@ -1147,12 +1147,24 @@ fn problems_with_case_twins(sql: &str) -> Vec<ProblemCode> {
         ])
         .build()
         .unwrap();
+    problems_in(&session, sql)
+        .iter()
+        .map(|(code, _)| *code)
+        .collect()
+}
+
+/// The problems (code and message) of planning `sql` in `session`.
+fn problems_in(session: &Session, sql: &str) -> Vec<(ProblemCode, String)> {
     let parsed = partiql_parser::Parser::default().parse(sql).unwrap();
     let mut problems = Collector::default();
     Planner::default()
-        .plan(&session, &parsed, &mut problems)
+        .plan(session, &parsed, &mut problems)
         .unwrap();
-    problems.problems.iter().map(|p| p.code()).collect()
+    problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.message().to_string()))
+        .collect()
 }
 
 #[test]
@@ -1199,8 +1211,8 @@ impl TypedCatalog for Renamed {
     }
 }
 
-/// The problem codes of `sql` in a session whose table lookups all fail.
-fn problems_with_failing_lookups(sql: &str) -> Vec<ProblemCode> {
+/// The problems of `sql` in a session whose table lookups all fail.
+fn problems_with_failing_lookups(sql: &str) -> Vec<(ProblemCode, String)> {
     let catalog = Arc::new(Renamed::default());
     let session = Session::builder()
         .catalog("default")
@@ -1210,20 +1222,19 @@ fn problems_with_failing_lookups(sql: &str) -> Vec<ProblemCode> {
     catalog
         .renamed
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let parsed = partiql_parser::Parser::default().parse(sql).unwrap();
-    let mut problems = Collector::default();
-    Planner::default()
-        .plan(&session, &parsed, &mut problems)
-        .unwrap();
-    problems.problems.iter().map(|p| p.code()).collect()
+    problems_in(&session, sql)
 }
 
 #[test]
 fn a_failed_table_lookup_is_an_internal_error() {
+    let problems = problems_with_failing_lookups("q");
+    let codes: Vec<_> = problems.iter().map(|(code, _)| *code).collect();
     assert_eq!(
-        problems_with_failing_lookups("q"),
+        codes,
         [ProblemCode::InternalError, ProblemCode::VarRefNotFound]
     );
+    // The message says why the lookup failed.
+    assert_eq!(problems[0].1, "Current catalog does not exist: \"default\"");
 }
 
 #[test]
@@ -1234,7 +1245,10 @@ fn failed_table_lookups_are_bounded_by_the_problem_limit() {
         "SELECT VALUE [{}] FROM [1] AS x",
         vec!["q"; 6_000].join(", ")
     );
-    let problems = problems_with_failing_lookups(&sql);
+    let problems: Vec<_> = problems_with_failing_lookups(&sql)
+        .into_iter()
+        .map(|(code, _)| code)
+        .collect();
     assert_eq!(problems.len(), partiql_irgen::MAX_PROBLEMS + 1);
     assert_eq!(problems.last(), Some(&ProblemCode::LimitExceeded));
     assert_eq!(
