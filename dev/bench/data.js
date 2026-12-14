@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797290971024,
+  "lastUpdate": 1797291382456,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -66379,6 +66379,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15787,
             "range": "± 109",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0bc915c1ed12468cf8eafcaaa0db4dcd3b00bcba",
+          "message": "fix(irgen): aggregation calls of a nested ORDER BY, LIMIT or OFFSET (#837)\n\n* fix(irgen): aggregation calls of a nested ORDER BY, LIMIT or OFFSET\n\nAn aggregation call in the ORDER BY, LIMIT or OFFSET of a query nested in\na block's projection, HAVING or ORDER BY is now computed by that\nenclosing block, as the reference typer (release 1.6.1) plans it: the\nenclosing block's aggregation binds it as the next `$agg_<n>` (ORDER BY,\nthen LIMIT, then OFFSET), and the nested block reads it by name. Before,\nthe nested block became an aggregation for an ORDER BY call, and a LIMIT\nor OFFSET call reported FUNCTION_NOT_FOUND.\n\nQueries nested elsewhere (FROM, WHERE) keep their own ORDER BY calls. No\nrecorded typing result covers these queries.\n\n* fix(irgen): a nested block in a function argument keeps its calls\n\nThe enclosing block does not look into the arguments of a function call\n(other than the special forms such as CAST and COALESCE), as the\nreference typer (release 1.6.1) plans them, so a query nested there\ncomputes the aggregation calls of its own ORDER BY. Tests also pin a\nquery in an aggregation call's argument, a special form, and an ORDER BY\ncopy of a nested select item.\n\n* fix(irgen): match the reference's function-call forms for nested calls\n\nThe comma form of SUBSTRING and TUPLEUNION are function calls in the\nreference, so a query block in their arguments keeps its ORDER BY,\nLIMIT and OFFSET calls; MOD(a, b) is the operator a % b there, so one in\nits arguments gives them to the enclosing block. The select doc also\nnotes that a block's own calls in a function's arguments (ABS(SUM(a)))\nare planned here, unlike the reference, with no record of either.\n\n* docs(irgen): rewrap the select doc\n\n* fix(irgen): a call in a function argument of a nested clause stays nested\n\nAn aggregation call directly in a function call's argument inside a\nnested query's ORDER BY, LIMIT or OFFSET (ORDER BY ABS(SUM(x))) went to\nthe enclosing block, which made it one group. The enclosing block does\nnot look into a function call's arguments, so the call stays the nested\nblock's: a call of its own aggregation in ORDER BY, and a call by name\nin LIMIT and OFFSET, whose calls the block never computes. Tests also\ncover the NULLIF, TRIM and EXTRACT special forms.\n\n* fix(irgen): satisfy clippy; link #838 from the select doc\n\n* test(irgen): pin each call-argument wrapper and the numbering of moved calls\n\nAdds DATE_ADD, COLL_<agg>, POSITION without IN, POSITION ... IN and\nSUBSTRING ... FROM cases, asserts the exact problems of the remaining\ncases, and pins that a moved call is numbered in text order within its\nclause. Documents the three states of own_aggs, that a nested\naggregation reads its own call by the moved call's name, and the order\nof LIMIT and OFFSET problems. Renames the method in_call_args to\nwith_call_args.",
+          "timestamp": "2026-12-14T15:21:58-08:00",
+          "tree_id": "d337fd9d3d225babc6e7ece6a2e224f0c68b4167",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/0bc915c1ed12468cf8eafcaaa0db4dcd3b00bcba"
+        },
+        "date": 1797291379495,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 488137,
+            "range": "± 3430",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 749917,
+            "range": "± 1435",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 721669,
+            "range": "± 2284",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 745887,
+            "range": "± 1267",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 722523,
+            "range": "± 983",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 748176,
+            "range": "± 1299",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 729823,
+            "range": "± 879",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 753533,
+            "range": "± 3553",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 723304,
+            "range": "± 912",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 747874,
+            "range": "± 2333",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 946689,
+            "range": "± 5756",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1227904,
+            "range": "± 2519",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1706210,
+            "range": "± 7875",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1091824,
+            "range": "± 1403",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1375178,
+            "range": "± 5472",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1851476,
+            "range": "± 7955",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4087,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 38587,
+            "range": "± 58",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 75346,
+            "range": "± 128",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1014,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 13979,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 28490,
+            "range": "± 53",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 46228,
+            "range": "± 91",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 723446,
+            "range": "± 1019",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1465904,
+            "range": "± 2380",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11893652,
+            "range": "± 49260",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 72059237,
+            "range": "± 175202",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 141411281,
+            "range": "± 307891",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 431616959,
+            "range": "± 2086985",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 366221877,
+            "range": "± 496607",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7019,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2166,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 249,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 528,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1687,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4803,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12649,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18791,
+            "range": "± 52",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15519,
+            "range": "± 22",
             "unit": "ns/iter"
           }
         ]
