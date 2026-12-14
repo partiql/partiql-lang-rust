@@ -1147,12 +1147,24 @@ fn problems_with_case_twins(sql: &str) -> Vec<ProblemCode> {
         ])
         .build()
         .unwrap();
+    problems_in(&session, sql)
+        .iter()
+        .map(|(code, _)| *code)
+        .collect()
+}
+
+/// The problems (code and message) of planning `sql` in `session`.
+fn problems_in(session: &Session, sql: &str) -> Vec<(ProblemCode, String)> {
     let parsed = partiql_parser::Parser::default().parse(sql).unwrap();
     let mut problems = Collector::default();
     Planner::default()
-        .plan(&session, &parsed, &mut problems)
+        .plan(session, &parsed, &mut problems)
         .unwrap();
-    problems.problems.iter().map(|p| p.code()).collect()
+    problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.message().to_string()))
+        .collect()
 }
 
 #[test]
@@ -1167,6 +1179,84 @@ fn an_ambiguous_catalog_qualifier_is_an_unresolved_name() {
     // When a later lookup resolves the name, nothing is reported.
     assert!(
         problems_with_case_twins("SELECT VALUE Foo.t FROM [{'Foo': {'t': 1}}] AS x").is_empty()
+    );
+}
+
+/// A catalog whose name is `default` until `renamed` is set, and `renamed` after: a session
+/// built while it is `default` then has no current catalog, so every table lookup fails.
+#[derive(Debug, Default)]
+struct Renamed {
+    renamed: std::sync::atomic::AtomicBool,
+}
+
+impl TypedCatalog for Renamed {
+    fn name(&self) -> &str {
+        if self.renamed.load(std::sync::atomic::Ordering::Relaxed) {
+            "renamed"
+        } else {
+            "default"
+        }
+    }
+
+    fn get_table(&self, _session: &Session, _name: &Name) -> Option<Table> {
+        None
+    }
+
+    fn resolve_table(&self, _session: &Session, _id: &Identifier) -> Option<Name> {
+        None
+    }
+
+    fn has_namespaces(&self) -> bool {
+        false
+    }
+}
+
+/// The problems of `sql` in a session whose table lookups all fail.
+fn problems_with_failing_lookups(sql: &str) -> Vec<(ProblemCode, String)> {
+    let catalog = Arc::new(Renamed::default());
+    let session = Session::builder()
+        .catalog("default")
+        .catalogs([catalog.clone() as Arc<dyn TypedCatalog>])
+        .build()
+        .unwrap();
+    catalog
+        .renamed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    problems_in(&session, sql)
+}
+
+#[test]
+fn a_failed_table_lookup_is_an_internal_error() {
+    let problems = problems_with_failing_lookups("q");
+    let codes: Vec<_> = problems.iter().map(|(code, _)| *code).collect();
+    assert_eq!(
+        codes,
+        [ProblemCode::InternalError, ProblemCode::VarRefNotFound]
+    );
+    // The message says why the lookup failed.
+    assert_eq!(problems[0].1, "Current catalog does not exist: \"default\"");
+}
+
+#[test]
+fn failed_table_lookups_are_bounded_by_the_problem_limit() {
+    // Each name reports a failed lookup and an unresolved name: past the limit, the limit's
+    // own problem once instead.
+    let sql = format!(
+        "SELECT VALUE [{}] FROM [1] AS x",
+        vec!["q"; 6_000].join(", ")
+    );
+    let problems: Vec<_> = problems_with_failing_lookups(&sql)
+        .into_iter()
+        .map(|(code, _)| code)
+        .collect();
+    assert_eq!(problems.len(), partiql_irgen::MAX_PROBLEMS + 1);
+    assert_eq!(problems.last(), Some(&ProblemCode::LimitExceeded));
+    assert_eq!(
+        problems
+            .iter()
+            .filter(|&&c| c == ProblemCode::LimitExceeded)
+            .count(),
+        1
     );
 }
 
