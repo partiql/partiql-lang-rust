@@ -1047,8 +1047,6 @@ impl<'s> Typer<'s> {
         (IrRex::error(), true)
     }
 
-    /// A scalar subquery: typed as a `SELECT VALUE` over its relation, of the type of the single
-    /// column of its row (`DYNAMIC` for a dynamic row).
     /// A subquery coerced to a row value ([`Rex::RowSubquery`]): typed `ARRAY` of an unspecified
     /// element, with no degree check, as in the reference typing results (release 1.6.1; no
     /// typing record has one). Where its rows are of unknown columns (`DYNAMIC`, `VARIANT`) it
@@ -1078,6 +1076,8 @@ impl<'s> Typer<'s> {
         Typed::of(IrRex::subquery(ty, rel, constructor, false))
     }
 
+    /// A scalar subquery: typed as a `SELECT VALUE` over its relation, of the type of the single
+    /// column of its row (`DYNAMIC` for a dynamic row).
     fn subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
         // TODO: retype the subquery's EXCLUDE variables (`Typer::retype_exclusions`) as the
         // reference typer does, as the result of the subquery's `SELECT`; they keep their

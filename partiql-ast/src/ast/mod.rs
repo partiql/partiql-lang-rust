@@ -564,7 +564,8 @@ pub enum ListKind {
     /// `[a, b]`, and a list not written in the query.
     #[default]
     Array,
-    /// `(a, b)` (`(a,)` for one value).
+    /// `(a, b)` (`(a,)` for one value). A row has at least one value: the parser makes none
+    /// empty, and the pretty printer prints an empty one as the array `[]`.
     Row,
 }
 
