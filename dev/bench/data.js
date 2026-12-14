@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797276100852,
+  "lastUpdate": 1797276494362,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -64795,6 +64795,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 17714,
             "range": "± 233",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "87a2ed43bca43b1fa8fffc8e645321fedf978e8a",
+          "message": "fix(irgen): track always-MISSING values through row fields (#829)\n\n* fix(irgen): track always-MISSING values through row fields\n\nA value read from a row field typed as always MISSING was not itself\nalways MISSING, so a call over it did not report ALWAYS_MISSING where the\nreference typing results do. The typer now carries, with each value, which\nof its parts always evaluate to MISSING: the value itself, a row's fields\nand a collection's element, at any depth. The marks travel wherever the\nreference typer keeps a type as it is: projections, joins, aggregation\nkeys, filters, sorts, limits, offsets, DISTINCT and EXCLUDE over them,\nvariables, ROW struct constructors, SELECT VALUE elements, FROM sources,\nsymbol, key and index steps, scalar subquery columns, TUPLEUNION fields,\nWITH elements, and a collection constructor's element when its values\nhave one type. Calls, casts, CASE, COALESCE, NULLIF, aggregation calls,\nset operations, UNPIVOT, PIVOT and window calls stay unmarked, as before.\n\ntpc_ds/query59 now passes and moves to the passing ledger. query80's\nALWAYS_MISSING problems now match too; it stays pending on interval\nliterals.\n\nCloses #803\n\n* fix(irgen): keep always-MISSING marks through CASE, COALESCE, NULLIF and UNPIVOT\n\nA result of the one type of its values is typed as the first of them in\nthe reference typing results, so it keeps that value's marks (unless the\ntype is DECIMAL or text, which are recomputed). A CASE that collapses to\na branch is that branch as it is. UNPIVOT's value keeps the first field's\nmarks when the fields share one type.\n\n* test(irgen): pin query80's ALWAYS_MISSING count and first-value marks\n\nquery80 stays pending on interval literals, so the fixture run only\nchecks that it fails; a test now keeps its ALWAYS_MISSING count at the\nrecorded 9. Also pins that a COALESCE or CASE over values of one type,\nand a scalar subquery of several columns, are typed as their first\nvalue, mark included, as the reference typing results type them.\n\n* docs: CHANGELOG entry for always-MISSING row fields\n\n* test(irgen): pin marks next to aggregation calls and after EXCLUDE; document deferred sites\n\n- Tests a GROUP BY key next to an aggregation call, and a field kept or\n  read after an EXCLUDE removed another one (checked against a wrong\n  offset and a positional alignment).\n- Accumulator::missing says the first value's marks are kept for parity\n  and the run-time value can differ.\n- TODOs at the set operation, window call and collapsed collection\n  sites; the ALWAYS_MISSING doc lists where it is not yet reported.\n- Folds the CHANGELOG line into the entry that introduced ALWAYS_MISSING,\n  and adds messages to the query80 assertions.\n\n* test(irgen): read negative mark cases through a reporting call; fix comments\n\nThe other-typed field, cast and aggregation negative cases read an INT\nthrough IS BOOL, which reports nothing even for a marked value, so they\ncould not fail. Read them through + 1 instead. Move the collapsed\ncollection comment to its case, and drop a private module pointer from\nthe public AlwaysMissing doc.",
+          "timestamp": "2026-12-14T11:13:24-08:00",
+          "tree_id": "7cfecc4be5a25a90f3a472cde16dee7a22aab6a0",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/87a2ed43bca43b1fa8fffc8e645321fedf978e8a"
+        },
+        "date": 1797276492292,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 529143,
+            "range": "± 8490",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 808366,
+            "range": "± 5840",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 773664,
+            "range": "± 7089",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 801580,
+            "range": "± 12708",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 793888,
+            "range": "± 8818",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 819657,
+            "range": "± 9524",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 796708,
+            "range": "± 7597",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 823640,
+            "range": "± 6525",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 779368,
+            "range": "± 7893",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 799445,
+            "range": "± 6467",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1011372,
+            "range": "± 28318",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1336177,
+            "range": "± 14703",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1848708,
+            "range": "± 23752",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1168346,
+            "range": "± 11130",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1458450,
+            "range": "± 20001",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1988111,
+            "range": "± 30136",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3777,
+            "range": "± 41",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 36279,
+            "range": "± 384",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 70236,
+            "range": "± 2362",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1093,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15052,
+            "range": "± 212",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 30042,
+            "range": "± 602",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 47667,
+            "range": "± 420",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 786701,
+            "range": "± 9037",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1593370,
+            "range": "± 18099",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12341858,
+            "range": "± 120904",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 77963608,
+            "range": "± 919388",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 152518674,
+            "range": "± 1264554",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 528771276,
+            "range": "± 3943612",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 391363093,
+            "range": "± 1565247",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7426,
+            "range": "± 77",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2259,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 266,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 19,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 547,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1792,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5271,
+            "range": "± 47",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13402,
+            "range": "± 79",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 19913,
+            "range": "± 114",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 16485,
+            "range": "± 193",
             "unit": "ns/iter"
           }
         ]
