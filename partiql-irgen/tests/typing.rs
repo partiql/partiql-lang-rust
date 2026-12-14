@@ -6610,6 +6610,41 @@ fn a_replaced_with_reference_under_an_outer_side_is_kept_as_its_copy() {
     }
 }
 
+/// The subqueries of `plan`, each its type and whether it is coerced to a scalar.
+fn subqueries(plan: &Plan) -> Vec<(PartiqlShape, bool)> {
+    struct V(Vec<(PartiqlShape, bool)>);
+    impl partiql_ir::Visitor for V {
+        fn visit_rex(&mut self, rex: &Rex) {
+            if let RexOp::Subquery { scalar, .. } = rex.op() {
+                self.0.push((rex.ty().clone(), *scalar));
+            }
+            partiql_ir::visit::walk_rex(self, rex);
+        }
+    }
+    let mut v = V(Vec::new());
+    partiql_ir::Visitor::visit_rex(&mut v, root(plan));
+    v.0
+}
+
+#[test]
+fn a_select_list_compared_with_an_array_constructor_is_a_row_value() {
+    let array_of_dyn = array(PartiqlShape::Dynamic);
+    for sql in [
+        "[1, 'x'] = (SELECT a, b FROM t)",
+        "(SELECT a, b FROM t) = [1, 'x']",
+        "[1, 'x'] <> (SELECT a, b FROM t)",
+        "(SELECT * FROM t) = [1, 'x']",
+        // Not only a literal: any array constructor.
+        "SELECT VALUE [x.a, x.b] = (SELECT a, b FROM t) FROM t AS x",
+        // No degree check: a row of one column is a row value too.
+        "[1] = (SELECT a FROM t)",
+    ] {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        assert_eq!(subqueries(&p), [(array_of_dyn.clone(), false)], "{sql}");
+    }
+}
+
 #[test]
 fn a_key_that_holds_an_aggregating_query_is_substituted() {
     // The projection's copy of the query and the key's are the same as written.
@@ -6622,6 +6657,56 @@ fn a_key_that_holds_an_aggregating_query_is_substituted() {
         let (_, problems) = plan(sql);
         assert!(problems.is_empty(), "{sql}: {problems:?}");
     }
+}
+
+#[test]
+fn a_select_list_compared_with_a_row_value_is_a_scalar() {
+    // As in `basics/subquery-01`: the row `(a, b)` is not an array constructor.
+    let sql = "(1, 'x') = (SELECT a, b FROM t)";
+    let (p, problems) = plan(sql);
+    assert_eq!(
+        problems,
+        [ProblemCode::DegreeViolationScalarSubquery],
+        "{sql}"
+    );
+    assert!(subqueries(&p).iter().all(|(_, scalar)| *scalar), "{sql}");
+    for sql in [
+        // The query is an operand of an operand of the comparison.
+        "[1] = (SELECT a FROM t) + 1",
+        // Neither side an array constructor.
+        "<<1>> = (SELECT a FROM t)",
+        "(1,) = (SELECT a FROM t)",
+    ] {
+        let (p, _) = plan_unchecked(sql);
+        let found = subqueries(&p);
+        assert!(!found.is_empty() && found.iter().all(|(_, s)| *s), "{sql}");
+    }
+    // A SELECT VALUE is no subquery to coerce.
+    let (p, _) = plan_unchecked("[1, 2] = (SELECT VALUE a FROM t)");
+    assert!(subqueries(&p).is_empty());
+}
+
+#[test]
+fn a_select_list_ordered_against_an_array_constructor_is_a_row_value() {
+    // The ordering comparisons coerce it too, either way round: no routine orders arrays, so
+    // the comparison is a type mismatch (planned as an error node, without its operands), and
+    // only that; a query of two columns coerced to a scalar would report a degree violation.
+    for sql in [
+        "[1, 'x'] < (SELECT a, b FROM t)",
+        "[1, 'x'] <= (SELECT a, b FROM t)",
+        "(SELECT a, b FROM t) > [1, 'x']",
+        "(SELECT a, b FROM t) >= [1, 'x']",
+    ] {
+        let (_, problems) = plan_unchecked(sql);
+        assert_eq!(problems, [ProblemCode::FunctionTypeMismatch], "{sql}");
+    }
+    // An operator that compares nothing coerces the query to a scalar.
+    let sql = "[1] || (SELECT a, b FROM t)";
+    let (_, problems) = plan_unchecked(sql);
+    assert!(
+        problems.contains(&ProblemCode::DegreeViolationScalarSubquery),
+        "{sql}: {problems:?}"
+    );
 }
 
 #[test]
@@ -6768,4 +6853,19 @@ fn a_nested_name_of_a_key_matches_as_names_do() {
     let sql = "SELECT VALUE (SELECT VALUE a FROM <<{'A': 'str'}>> AS y) FROM t AS x \
                GROUP BY a AS k";
     assert_eq!(ty(sql), bag(bag(string())), "{sql}");
+}
+
+#[test]
+fn a_group_key_read_in_a_row_value_subquery_is_the_key() {
+    // A subquery coerced to a row value is a query block nested in the grouped projection, as
+    // a scalar subquery is: the key read in it is the key.
+    let sql = "SELECT VALUE [1, 2] = (SELECT y.c, x.a FROM <<{'c': 1}>> AS y) FROM t AS x \
+               GROUP BY x.a AS k";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{sql}: {problems:?}");
+    assert_eq!(
+        subqueries(&p),
+        [(array(PartiqlShape::Dynamic), false)],
+        "{sql}"
+    );
 }

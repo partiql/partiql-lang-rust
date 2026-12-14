@@ -549,6 +549,28 @@ pub struct BagLit {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ListLit {
     pub values: Vec<Lit>,
+    /// How the list is written: `[a, b]` or `(a, b)`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kind: ListKind,
+}
+
+/// How a list ([`List`], [`ListLit`]) is written: as an array constructor `[a, b]` or as a row
+/// value `(a, b)`. Both are lists; a SELECT list compared with an array constructor is coerced
+/// to a row value, and one compared with a row value to a scalar.
+///
+/// A row shares the list nodes on purpose: lowering and evaluation treat both the same, so a
+/// consumer that matches [`Expr::List`] keeps working, and only one that must tell them apart
+/// (typing a comparison, printing) reads the kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ListKind {
+    /// `[a, b]`, and a list not written in the query.
+    #[default]
+    Array,
+    /// `(a, b)` (`(a,)` for one value). A row has at least one value: the parser makes none
+    /// empty, and the pretty printer prints an empty one as the array `[]`.
+    Row,
 }
 
 #[derive(Visit, Clone, Debug, PartialEq, Eq)]
@@ -732,6 +754,10 @@ pub struct Bag {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct List {
     pub values: Vec<Box<Expr>>,
+    /// How the list is written: `[a, b]` or `(a, b)`.
+    #[visit(skip)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kind: ListKind,
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]

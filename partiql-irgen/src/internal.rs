@@ -57,7 +57,7 @@ pub(crate) enum Rex {
     /// name resolution only, never by conversion).
     With(u32),
     /// A GROUP BY key read in a query block nested in the grouped block's projection (made by
-    /// conversion), `depth` query blocks (`SELECT`, subquery, `PIVOT`) below that projection:
+    /// conversion), `depth` query blocks (`SELECT`, subquery, row value, `PIVOT`) below it:
     /// the binding `alias` of the aggregation, looked up from the projection's scope out, so no
     /// nested binding captures it. It is `written` instead where a scope nested in that
     /// projection binds or qualifies one of `names` (the first names of the key's free
@@ -80,10 +80,13 @@ pub(crate) enum Rex {
     /// `SELECT VALUE` over `rel`; the constructor is the single binding of `rel`.
     Select(Box<Rel>),
     /// A SELECT list or `SELECT *` (a `SELECT VALUE` of a struct over `rel`) used as an
-    /// expression, coerced to the value of its single column. (The reference typing results
-    /// coerce one compared with an array constructor `[..]` to a row value instead; the AST
-    /// does not tell `[a, b]` from the row value `(a, b)`, which is coerced to a scalar: #794.)
+    /// expression, coerced to the value of its single column; one compared with the row value
+    /// `(a, b)` too.
     Subquery(Box<Rel>),
+    /// A SELECT list or `SELECT *` compared with an array constructor `[a, b]`
+    /// (`<`, `<=`, `>`, `>=`, `=`, `<>`): coerced to a row value, as in the reference typing
+    /// results.
+    RowSubquery(Box<Rel>),
     /// `PIVOT value AT key` over the rows of a query block: `rel` is the projection of the key
     /// then the value over them.
     Pivot(Box<Rel>),
@@ -384,7 +387,9 @@ fn for_each_child<'a>(rex: &'a Rex, f: &mut dyn FnMut(Child<'a>)) {
         Rex::TupleUnion(args) => args.iter().for_each(|a| match a {
             TupleUnionArg::Expr(e) | TupleUnionArg::Star(e, _) => x(e),
         }),
-        Rex::Select(rel) | Rex::Subquery(rel) | Rex::Pivot(rel) => f(Child::Rel(rel)),
+        Rex::Select(rel) | Rex::Subquery(rel) | Rex::RowSubquery(rel) | Rex::Pivot(rel) => {
+            f(Child::Rel(rel))
+        }
         Rex::Case(operand, branches, default) => {
             if let Some(o) = operand {
                 x(o);
@@ -512,6 +517,7 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn Rewrite) -> Rex {
         ),
         Rex::Select(rel) => Rex::Select(block(rel, f)),
         Rex::Subquery(rel) => Rex::Subquery(block(rel, f)),
+        Rex::RowSubquery(rel) => Rex::RowSubquery(block(rel, f)),
         Rex::Pivot(rel) => Rex::Pivot(block(rel, f)),
         Rex::Case(operand, branches, default) => Rex::Case(
             operand.map(|o| Rc::new(rewrite_bottom_up(Rc::unwrap_or_clone(o), f))),
@@ -673,7 +679,10 @@ pub(crate) fn free_var_roots<'a>(
 
 /// Whether `rex` holds a nested query block.
 pub(crate) fn has_query(rex: &Rex) -> bool {
-    if matches!(rex, Rex::Select(_) | Rex::Subquery(_) | Rex::Pivot(_)) {
+    if matches!(
+        rex,
+        Rex::Select(_) | Rex::Subquery(_) | Rex::RowSubquery(_) | Rex::Pivot(_)
+    ) {
         return true;
     }
     let mut found = false;

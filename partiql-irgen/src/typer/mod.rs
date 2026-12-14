@@ -131,7 +131,7 @@ pub(crate) struct Typer<'s> {
     /// Why a set operation's side could not be retyped, and the names of the fields it sits in
     /// (innermost first, the column last), for its message.
     declined: Option<(String, Vec<String>)>,
-    /// For each nested query block (`SELECT`, subquery, `PIVOT`) being typed, innermost last,
+    /// For each nested query block (`SELECT`, subquery, row-value subquery, `PIVOT`) being typed, innermost last,
     /// the number of scopes around it. A [`Rex::GroupKey`] `depth` blocks below a grouped
     /// projection reads the scopes around the `depth`-th block out: the projection's, as
     /// conversion counts the same blocks between the two.
@@ -479,7 +479,10 @@ impl<'s> Typer<'s> {
                 missing: Missing::No,
             };
         }
-        let block = matches!(rex, Rex::Select(_) | Rex::Subquery(_) | Rex::Pivot(_));
+        let block = matches!(
+            rex,
+            Rex::Select(_) | Rex::Subquery(_) | Rex::RowSubquery(_) | Rex::Pivot(_)
+        );
         if block {
             self.blocks.push(scopes.len());
         }
@@ -688,6 +691,7 @@ impl<'s> Typer<'s> {
                 }
             }
             Rex::Subquery(rel) => self.subquery(rel, scopes),
+            Rex::RowSubquery(rel) => self.row_subquery(rel, scopes),
             Rex::Pivot(rel) => {
                 // Not reachable otherwise: the converter builds a projection of the two.
                 let (input, key, value) = match &rel.op {
@@ -1112,6 +1116,32 @@ impl<'s> Typer<'s> {
         (IrRex::error(), true)
     }
 
+    /// A subquery coerced to a row value ([`Rex::RowSubquery`]): typed `ARRAY` of an unspecified
+    /// element, with no degree check, as in the reference typing results (release 1.6.1; no
+    /// typing record has one). Where its rows are of unknown columns (`DYNAMIC`, `VARIANT`) it
+    /// is typed the same: the reference does not plan one, and the type does not depend on the
+    /// row.
+    fn row_subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
+        // TODO: retype the subquery's EXCLUDE variables, as for a scalar subquery (see the
+        // TODO in [`Typer::subquery`]).
+        let rel = self.rel(rel, scopes).rel;
+        self.stop_at_failed_set_op();
+        let row = subquery_row(&rel);
+        match row.kind() {
+            Some(ShapeKind::Row | ShapeKind::Dynamic | ShapeKind::Variant) => {}
+            _ => {
+                return self.error(
+                    ProblemCode::InternalError,
+                    "a subquery whose rows are not rows cannot be coerced to a row value",
+                    PartiqlShape::Dynamic,
+                );
+            }
+        }
+        let constructor = IrRex::var(row, 0, 0);
+        let ty = shapes::builder().new_array_of_dyn();
+        Typed::of(IrRex::subquery(ty, rel, constructor, false))
+    }
+
     /// A GROUP BY key read in a query block nested in the grouped block's projection
     /// ([`Rex::GroupKey`]): `written`, where a scope nested in that projection binds a first
     /// name of the key's variables, or qualifies a binding by it (a nested aggregation's, whose
@@ -1213,19 +1243,14 @@ impl<'s> Typer<'s> {
     fn subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
         // TODO: retype the subquery's EXCLUDE variables (`Typer::retype_exclusions`) as the
         // reference typer does, as the result of the subquery's `SELECT`; they keep their
-        // bindings' types for now.
+        // bindings' types for now. [`Typer::row_subquery`] has the same gap.
         let typed = self.rel(rel, scopes);
         let (rel, marks) = (
             typed.rel,
             typed.missing.into_iter().next().unwrap_or_default(),
         );
         self.stop_at_failed_set_op();
-        let row = rel
-            .ty()
-            .fields()
-            .first()
-            .map(|f| f.ty().clone())
-            .unwrap_or(PartiqlShape::Dynamic);
+        let row = subquery_row(&rel);
         let constructor = IrRex::var(row.clone(), 0, 0);
         // The single column keeps its marks.
         let mut missing = Missing::No;
@@ -1816,6 +1841,7 @@ fn own_level(rex: &Rex) -> bool {
     match rex {
         Rex::Select(_)
         | Rex::Subquery(_)
+        | Rex::RowSubquery(_)
         | Rex::Pivot(_)
         | Rex::Call(..)
         | Rex::Cast(..)
@@ -2030,6 +2056,16 @@ fn relation(
         .map(|(n, t)| RelField::new(n.clone(), t))
         .collect();
     RelType::new(fields, ordered)
+}
+
+/// The type of the rows of a subquery's relation `rel` (its first binding; `DYNAMIC` without
+/// one).
+fn subquery_row(rel: &IrRel) -> PartiqlShape {
+    rel.ty()
+        .fields()
+        .first()
+        .map(|f| f.ty().clone())
+        .unwrap_or(PartiqlShape::Dynamic)
 }
 
 /// A typed relation, with which parts of each of its bindings always evaluate to `MISSING`

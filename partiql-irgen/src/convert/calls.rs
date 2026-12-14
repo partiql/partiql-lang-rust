@@ -59,7 +59,7 @@ impl Converter<'_> {
             K::Ne => {
                 // `NOT (a = b)`: the operands are a level deeper.
                 let eq = self.nested(1, |c| {
-                    let args = vec![c.expr(&b.lhs), c.expr(&b.rhs)];
+                    let args = c.operands(b);
                     builtin("eq", args)
                 });
                 return negate(eq);
@@ -69,8 +69,32 @@ impl Converter<'_> {
             #[allow(unreachable_patterns)]
             _ => return self.not_implemented("this operator"),
         };
-        let args = vec![self.expr(&b.lhs), self.expr(&b.rhs)];
+        let args = self.operands(b);
         builtin(name, args)
+    }
+
+    /// The operands of a binary operator. Of a comparison of an array constructor `[..]` with a
+    /// SELECT list or `SELECT *` (either way round), the query is coerced to a row value
+    /// ([`Rex::RowSubquery`]), as in the reference typing results; every other query used as an
+    /// operand is coerced to a scalar.
+    fn operands(&mut self, b: &ast::BinOp) -> Vec<Rex> {
+        use ast::BinOpKind as K;
+        let compares = matches!(b.kind, K::Eq | K::Ne | K::Lt | K::Lte | K::Gt | K::Gte);
+        let (lhs, rhs) = (self.expr(&b.lhs), self.expr(&b.rhs));
+        if !compares {
+            return vec![lhs, rhs];
+        }
+        let row = |e: &ast::Expr, r: Rex| match r {
+            Rex::Subquery(rel) if is_sql_select_expr(e) => Rex::RowSubquery(rel),
+            r => r,
+        };
+        if is_array_constructor(&b.lhs) {
+            vec![lhs, row(&b.rhs, rhs)]
+        } else if is_array_constructor(&b.rhs) {
+            vec![row(&b.lhs, lhs), rhs]
+        } else {
+            vec![lhs, rhs]
+        }
     }
 
     /// A unary operator. A minus sign before a numeric literal is part of the literal, as the
@@ -715,3 +739,20 @@ const EXTRACT_FIELDS: [&str; 8] = [
 
 /// The fields of `DATE_ADD` and `DATE_DIFF`.
 const DATE_FIELDS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
+
+/// Whether `e` is an array constructor written `[..]` (not the row value `(..)`), its values
+/// literals or not.
+fn is_array_constructor(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::List(l) => l.node.kind == ast::ListKind::Array,
+        ast::Expr::Lit(l) => {
+            matches!(&l.node, ast::Lit::ListLit(l) if l.node.kind == ast::ListKind::Array)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` is a query that is a SELECT list or `SELECT *`.
+fn is_sql_select_expr(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Query(q) if is_sql_select(&q.node))
+}
