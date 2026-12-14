@@ -16,7 +16,6 @@ mod types;
 
 use partiql_ast::ast;
 use std::collections::HashSet;
-use std::rc::Rc;
 
 use partiql_catalog::typed::{IdentPart, Identifier};
 use partiql_common::node::NodeId;
@@ -1533,9 +1532,6 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: 
         group: GroupId,
         /// The depth in nested query blocks of the part being rewritten.
         nested: usize,
-        /// For each nested block entered, the FROM sources hidden by the aggregations of the
-        /// nested blocks around the part being rewritten.
-        hidden: Vec<Rc<Vec<String>>>,
     }
     impl internal::Rewrite for Keys<'_> {
         fn node(&mut self, r: Rex) -> Rex {
@@ -1557,26 +1553,13 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: 
                 alias,
                 written: Box::new(r),
                 fields: fields.clone(),
-                hidden: self.hidden.last().cloned().unwrap_or_default(),
             }
         }
-        fn enter(&mut self, rel: &Rel) {
+        fn enter(&mut self, _: &Rel) {
             self.nested += 1;
-            let mut own = Vec::new();
-            internal::aggregated_sources(rel, &mut |n| own.push(n.to_string()));
-            let hidden = match self.hidden.last() {
-                Some(outer) if own.is_empty() => Rc::clone(outer),
-                outer => {
-                    let mut all: Vec<String> = outer.map(|o| o.to_vec()).unwrap_or_default();
-                    all.extend(own);
-                    Rc::new(all)
-                }
-            };
-            self.hidden.push(hidden);
         }
         fn leave(&mut self) {
             self.nested -= 1;
-            self.hidden.pop();
         }
     }
     let fields = keys
@@ -1599,7 +1582,6 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: 
         fields,
         group,
         nested: 0,
-        hidden: Vec::new(),
     };
     internal::rewrite_bottom_up(rex, &mut f)
 }

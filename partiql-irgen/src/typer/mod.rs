@@ -328,6 +328,7 @@ impl<'s> Typer<'s> {
                     missing: vec![missing],
                     qualifiers: vec![None],
                     hidden: Vec::new(),
+                    hides: None,
                 }
             }
             RelOp::Iterate(rex) => {
@@ -347,23 +348,25 @@ impl<'s> Typer<'s> {
                     missing: vec![missing, Missing::No],
                     qualifiers: vec![None, None],
                     hidden: Vec::new(),
+                    hides: None,
                 }
             }
             RelOp::Unpivot(rex) => self.unpivot(rel, rex, outer),
             RelOp::Filter(input, predicate) => {
                 // The predicate's type is not checked, as in the reference typing results.
                 let input = self.rel(input, outer);
-                let p = self.rex(predicate, &outer.push(input.schema()), Strategy::Local);
+                let p = self.rex(predicate, &input.scope(outer), Strategy::Local);
                 TypedRel {
                     rel: IrRel::filter(input.rel.ty().clone(), input.rel, p.rex),
                     missing: input.missing,
                     qualifiers: input.qualifiers,
                     hidden: input.hidden,
+                    hides: input.hides,
                 }
             }
             RelOp::Project(input, projections) => {
                 let input = self.rel(input, outer);
-                let scopes = outer.push(input.schema());
+                let scopes = input.scope(outer);
                 let typed: Vec<Typed> = projections
                     .iter()
                     .map(|p| self.rex(p, &scopes, Strategy::Local))
@@ -377,6 +380,7 @@ impl<'s> Typer<'s> {
                     missing,
                     qualifiers: vec![None; rel.bindings.len()],
                     hidden: Vec::new(),
+                    hides: None,
                 }
             }
             RelOp::Join(left, right, condition, kind) => {
@@ -391,7 +395,7 @@ impl<'s> Typer<'s> {
             }
             RelOp::Sort(input, keys) => {
                 let input = self.rel(input, outer);
-                let scopes = outer.push(input.schema());
+                let scopes = input.scope(outer);
                 let collations = keys
                     .iter()
                     .map(|k| {
@@ -406,6 +410,7 @@ impl<'s> Typer<'s> {
                     missing: input.missing,
                     qualifiers: input.qualifiers,
                     hidden: input.hidden,
+                    hides: input.hides,
                 }
             }
             RelOp::Window(input, call, partitions, keys) => {
@@ -419,6 +424,7 @@ impl<'s> Typer<'s> {
                     missing: input.missing,
                     qualifiers: input.qualifiers,
                     hidden: input.hidden,
+                    hides: input.hides,
                 }
             }
             RelOp::Offset(input, offset) => {
@@ -437,6 +443,7 @@ impl<'s> Typer<'s> {
                     missing: input.missing,
                     qualifiers: input.qualifiers,
                     hidden: input.hidden,
+                    hides: input.hides,
                 }
             }
             RelOp::Distinct(input) => {
@@ -446,6 +453,7 @@ impl<'s> Typer<'s> {
                     missing: input.missing,
                     qualifiers: input.qualifiers,
                     hidden: input.hidden,
+                    hides: input.hides,
                 }
             }
             RelOp::SetOp {
@@ -527,8 +535,7 @@ impl<'s> Typer<'s> {
                 alias,
                 written,
                 fields,
-                hidden,
-            } => self.group_key(group.0, alias, written, (fields, hidden), scopes, strategy),
+            } => self.group_key(group.0, alias, written, fields, scopes, strategy),
             Rex::WindowValue(_) => self.error(
                 ProblemCode::InternalError,
                 "a window function call's value outside its query block",
@@ -688,7 +695,7 @@ impl<'s> Typer<'s> {
                     }
                 };
                 let input = self.rel(input, scopes);
-                let inner = scopes.push(input.schema());
+                let inner = input.scope(scopes);
                 let key = self.rex(key, &inner, Strategy::Local);
                 let value = self.rex(value, &inner, Strategy::Local);
                 // The fields are known only when the query runs.
@@ -763,6 +770,7 @@ impl<'s> Typer<'s> {
             missing: vec![Missing::No, value_missing],
             qualifiers: vec![None, None],
             hidden: Vec::new(),
+            hides: None,
         }
     }
 
@@ -828,6 +836,7 @@ impl<'s> Typer<'s> {
             missing,
             qualifiers,
             hidden: Vec::new(),
+            hides: None,
         }
     }
 
@@ -845,7 +854,8 @@ impl<'s> Typer<'s> {
         outer: &Scopes,
     ) -> TypedRel {
         let input = self.rel(input, outer);
-        let scopes = outer.push(input.schema());
+        let from = input.schema();
+        let scopes = outer.push(from.clone());
         let mut measures = Vec::with_capacity(calls.len());
         let mut types = Vec::with_capacity(calls.len() + groups.len());
         let mut failures = Vec::new();
@@ -936,6 +946,7 @@ impl<'s> Typer<'s> {
             missing,
             qualifiers: vec![qualifier; rel.bindings.len()],
             hidden: Vec::new(),
+            hides: Some(from),
         }
     }
 
@@ -958,7 +969,7 @@ impl<'s> Typer<'s> {
     ) -> TypedRel {
         self.report(ProblemCode::Experimental, "experimental: window operator");
         let input = self.rel(input, outer);
-        let scopes = outer.push(input.schema());
+        let scopes = input.scope(outer);
         let args: Vec<Typed> = call
             .args
             .iter()
@@ -1038,6 +1049,7 @@ impl<'s> Typer<'s> {
             missing,
             qualifiers,
             hidden,
+            hides: input.hides,
         }
     }
 
@@ -1053,6 +1065,7 @@ impl<'s> Typer<'s> {
             missing: vec![Missing::No; rel.bindings.len()],
             qualifiers: vec![rel.qualifier.clone().map(Rc::new); rel.bindings.len()],
             hidden: Vec::new(),
+            hides: None,
         }
     }
 
@@ -1066,7 +1079,7 @@ impl<'s> Typer<'s> {
         input: &TypedRel,
         outer: &Scopes,
     ) -> (IrRex, bool) {
-        let t = self.rex(rex, &outer.push(input.schema()), Strategy::Global);
+        let t = self.rex(rex, &input.scope(outer), Strategy::Global);
         let numeric = matches!(
             t.ty.kind(),
             Some(
@@ -1094,9 +1107,8 @@ impl<'s> Typer<'s> {
     /// A GROUP BY key read in a query block nested in the grouped block's projection
     /// ([`Rex::GroupKey`]): `written`, where a scope nested in that projection binds a first
     /// name of the key's variables, or qualifies a binding by it (a nested aggregation's, whose
-    /// qualified names are its own), or may have one of `fields` as a field of a binding; or
-    /// where such a name is one of `hidden`, a nested source its own aggregation hides (for an
-    /// implicit attribute, where any source is hidden, as it may have the field); else
+    /// qualified names are its own), or may have one of `fields` as a field of a binding, a
+    /// FROM source a nested aggregation hides from the read counting as a binding; else
     /// the binding `alias` as the grouped projection sees it, which no nested scope can capture.
     /// The lookups are charged as name and field lookups are.
     fn group_key(
@@ -1104,7 +1116,7 @@ impl<'s> Typer<'s> {
         group: u32,
         alias: &IdentPart,
         written: &Rex,
-        (fields, hidden): (&[IdentPart], &[String]),
+        fields: &[IdentPart],
         scopes: &Scopes,
         strategy: Strategy,
     ) -> Typed {
@@ -1121,14 +1133,23 @@ impl<'s> Typer<'s> {
             );
         };
         let (projection, nested) = scopes.split(at.saturating_add(1));
+        let aggregated = nested.hidden_by_aggregations();
         let mut names = Vec::new();
         internal::var_roots(written, &mut |p| names.push(p));
         let text = |p: &IdentPart| shapes::text_units(p.text().len()).saturating_add(1);
         let lookups = names
             .iter()
-            .map(|p| nested.binding_count().saturating_mul(text(p)))
-            .chain(fields.iter().map(|_| nested.field_count()))
-            .chain(names.iter().map(|p| hidden.len().saturating_mul(text(p))))
+            .map(|p| {
+                (nested
+                    .binding_count()
+                    .saturating_add(aggregated.binding_count()))
+                .saturating_mul(text(p))
+            })
+            .chain(fields.iter().map(|_| {
+                nested
+                    .field_count()
+                    .saturating_add(aggregated.field_count())
+            }))
             .chain([projection.binding_count().saturating_mul(text(alias))])
             .fold(0, usize::saturating_add);
         if !self.charge(lookups) {
@@ -1138,12 +1159,15 @@ impl<'s> Typer<'s> {
                 missing: Missing::No,
             };
         }
-        let rebound = names.iter().any(|p| {
-            nested.find_root(p) != Root::Absent
-                || nested.qualifies(p)
-                || hidden.iter().any(|h| p.matches(h))
-        }) || (!fields.is_empty() && !hidden.is_empty())
-            || fields.iter().any(|p| nested.may_have_field(p));
+        let own = |p: &IdentPart| {
+            [&nested, &aggregated]
+                .iter()
+                .any(|s| s.find_root(p) != Root::Absent || s.qualifies(p))
+        };
+        let rebound = names.iter().any(|p| own(p))
+            || fields
+                .iter()
+                .any(|p| nested.may_have_field(p) || aggregated.may_have_field(p));
         if rebound {
             return self.rex(written, scopes, strategy);
         }
@@ -2007,9 +2031,18 @@ struct TypedRel {
     missing: Vec<Missing>,
     qualifiers: Vec<Option<Rc<Vec<String>>>>,
     hidden: Vec<bool>,
+    /// For a relation over an aggregation (a projection, HAVING, ORDER BY, ... over it), the
+    /// scope of the FROM sources it hides: no name finds them over it, but a GROUP BY key of an
+    /// enclosing block read there is still their own ([`Typer::group_key`]).
+    hides: Option<Schema>,
 }
 
 impl TypedRel {
+    /// `outer` with the relation's output as the new innermost scope.
+    fn scope(&self, outer: &Scopes) -> Scopes {
+        outer.push_hiding(self.schema(), self.hides.clone())
+    }
+
     /// The scope the relation's output forms.
     fn schema(&self) -> Schema {
         let mut schema = schema_of(self.rel.ty(), &self.missing, &self.qualifiers);

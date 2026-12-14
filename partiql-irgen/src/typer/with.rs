@@ -121,6 +121,7 @@ impl Typer<'_> {
             missing: input.missing,
             qualifiers: input.qualifiers,
             hidden: input.hidden,
+            hides: input.hides,
         }
     }
 
@@ -150,6 +151,7 @@ impl Typer<'_> {
             missing: input.missing,
             qualifiers: input.qualifiers,
             hidden: input.hidden,
+            hides: input.hides,
         }
     }
 

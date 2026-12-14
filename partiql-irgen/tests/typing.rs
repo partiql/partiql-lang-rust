@@ -6572,3 +6572,37 @@ fn a_nested_aggregation_qualifier_is_the_nested_blocks_own() {
     let (_, problems) = plan(sql);
     assert!(problems.is_empty(), "{sql}: {problems:?}");
 }
+
+#[test]
+fn a_key_read_where_no_nested_aggregation_hides_its_name_is_substituted() {
+    // A nested aggregation hides its sources only from the expressions over it: a key read in
+    // its FROM or WHERE, in the other side of a set operation, or naming no field a hidden
+    // source may have, reads the outer key.
+    let captured = [
+        // The nested `x` is bound after the FROM item that reads the key.
+        "SELECT VALUE (SELECT VALUE COUNT(*) FROM x.a AS w, t AS x GROUP BY w) FROM t AS x \
+         GROUP BY x.a AS k",
+        "SELECT VALUE (SELECT VALUE COUNT(*) FROM <<{'c': 1}>> AS y WHERE a > 0 GROUP BY y.c) \
+         FROM t AS x GROUP BY a AS k",
+        "SELECT VALUE (SELECT VALUE s FROM (SELECT x.a AS v FROM t AS y UNION ALL \
+         SELECT COUNT(*) AS v FROM t AS x GROUP BY x.b) AS s) FROM t AS x GROUP BY x.a AS k",
+        // The hidden `y` has no field `a`.
+        "SELECT VALUE (SELECT VALUE a FROM <<{'c': 1}>> AS y GROUP BY y.c) FROM t AS x \
+         GROUP BY a AS k",
+        // The hidden source is named unlike the key's variable.
+        "SELECT VALUE (SELECT VALUE x.a FROM t AS q GROUP BY q.b) FROM t AS x GROUP BY x.a AS k",
+    ]
+    .into_iter()
+    .filter(|sql| plan(sql).1.contains(&ProblemCode::VarRefNotFound))
+    .collect::<Vec<_>>();
+    assert!(captured.is_empty(), "{captured:#?}");
+    // Hidden two blocks in: the source of the block around the read is still its own.
+    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE x.a FROM t AS q) FROM t AS x \
+               GROUP BY x.b) FROM t AS x GROUP BY x.a AS k";
+    let (_, problems) = plan(sql);
+    assert_eq!(
+        problems.first(),
+        Some(&ProblemCode::VarRefNotFound),
+        "{sql}"
+    );
+}

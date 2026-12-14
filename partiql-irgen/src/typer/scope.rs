@@ -61,16 +61,24 @@ pub(crate) enum Root {
 /// The bindings of one scope.
 pub(crate) type Schema = Rc<Vec<Binding>>;
 
-/// The scopes visible to an expression, innermost last.
+/// The scopes visible to an expression, innermost last; with each, for one over an
+/// aggregation, the scope of the FROM sources the aggregation hides from it.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Scopes(Vec<Schema>);
+pub(crate) struct Scopes(Vec<Schema>, Vec<Option<Schema>>);
 
 impl Scopes {
     /// These scopes with `inner` as the new innermost one.
     pub(crate) fn push(&self, inner: Schema) -> Scopes {
-        let mut v = self.0.clone();
+        self.push_hiding(inner, None)
+    }
+
+    /// These scopes with `inner` as the new innermost one, over an aggregation that hides the
+    /// FROM sources `hides` from it.
+    pub(crate) fn push_hiding(&self, inner: Schema, hides: Option<Schema>) -> Scopes {
+        let (mut v, mut h) = (self.0.clone(), self.1.clone());
         v.push(inner);
-        Scopes(v)
+        h.push(hides);
+        Scopes(v, h)
     }
 
     /// The number of scopes.
@@ -81,7 +89,17 @@ impl Scopes {
     /// The `n` outermost scopes, and the others.
     pub(crate) fn split(&self, n: usize) -> (Scopes, Scopes) {
         let n = n.min(self.0.len());
-        (Scopes(self.0[..n].to_vec()), Scopes(self.0[n..].to_vec()))
+        (
+            Scopes(self.0[..n].to_vec(), self.1[..n].to_vec()),
+            Scopes(self.0[n..].to_vec(), self.1[n..].to_vec()),
+        )
+    }
+
+    /// The scopes of the FROM sources aggregations hide from these scopes.
+    pub(crate) fn hidden_by_aggregations(&self) -> Scopes {
+        let hidden: Vec<Schema> = self.1.iter().flatten().cloned().collect();
+        let n = hidden.len();
+        Scopes(hidden, vec![None; n])
     }
 
     /// Whether a binding may have a field `name`: one known to have it, or whose value may be a
