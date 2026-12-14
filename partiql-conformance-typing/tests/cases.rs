@@ -23,7 +23,7 @@ fn loads_every_case_and_catalog() {
     let root = typing_root();
     check_version(&root).expect("format version");
     let cases = load_cases(&root).expect("cases load");
-    assert_eq!(cases.len(), 256);
+    assert_eq!(cases.len(), 265);
     let fails = cases
         .iter()
         .filter(|c| c.assertion == Assertion::Fail)
@@ -39,7 +39,7 @@ fn loads_every_case_and_catalog() {
             ("b", 5),
             ("db", 2),
             ("examples", 2),
-            ("pql", 13),
+            ("pql", 12),
             ("subqueries", 2),
             ("tpc_ds", 25)
         ]
@@ -80,7 +80,7 @@ fn catalog_shapes_are_the_types_as_written() {
             }
         }
     }
-    assert_eq!(n, 57);
+    assert_eq!(n, 56);
 }
 
 #[test]
