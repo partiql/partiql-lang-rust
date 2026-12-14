@@ -274,7 +274,8 @@ impl<'s> Typer<'s> {
         }
     }
 
-    /// Reports `code`; past [`crate::MAX_PROBLEMS`] problems, reports the limit (once) instead.
+    /// Reports `code`; past [`crate::MAX_PROBLEMS`] problems, or when its message would take the
+    /// plan past [`crate::MAX_PLAN_SIZE`], reports the limit (once) instead.
     /// (A simple `CASE` types its operand once per `WHEN`, repeating its problems, so nested
     /// ones would multiply them.)
     fn report(&mut self, code: ProblemCode, message: impl Into<String>) {
