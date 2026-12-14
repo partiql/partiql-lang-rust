@@ -46,13 +46,19 @@ fn string_literal_doubled_quote() {
             bag![tuple![("it's", 1)]],
         ),
     ] {
-        let res = eval(query, EvaluationMode::Strict).expect(query).result;
-        assert_eq!(res, Value::from(expected), "{query}");
+        // the parser gives the value, so both modes agree
+        for mode in [EvaluationMode::Strict, EvaluationMode::Permissive] {
+            let label = format!("{query} ({mode:?})");
+            let res = eval(query, mode).expect(&label).result;
+            assert_eq!(res, Value::from(expected.clone()), "{label}");
+        }
     }
 }
 
 // A path step and a LIKE escape written with `''` name the key or character with one `'`.
-// (This evaluator does not implement EXCLUDE; the VM tests cover an EXCLUDE step.)
+// (No evaluator lowers EXCLUDE yet; an EXCLUDE step is covered by the typed planner's
+// `exclude_removes_fields_from_the_bindings` in partiql-irgen/tests/typing.rs and by the
+// parser's `string_doubled_quote`.)
 #[test]
 fn string_step_and_escape_doubled_quote() {
     use partiql_value::{bag, Value};
@@ -74,7 +80,10 @@ fn string_step_and_escape_doubled_quote() {
             Value::from(bag![false]),
         ),
     ] {
-        let res = eval(query, EvaluationMode::Strict).expect(query).result;
-        assert_eq!(res, expected, "{query}");
+        for mode in [EvaluationMode::Strict, EvaluationMode::Permissive] {
+            let label = format!("{query} ({mode:?})");
+            let res = eval(query, mode).expect(&label).result;
+            assert_eq!(res, expected, "{label}");
+        }
     }
 }
