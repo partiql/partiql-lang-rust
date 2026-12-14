@@ -24,8 +24,8 @@ use partiql_value::Value;
 use rust_decimal::Decimal;
 
 use crate::internal::{
-    self, AggCall, CollKind, ExcludePath, ExcludeStep, JoinKind, LitType, Rel, RelOp, Rex, SetKind,
-    SortKey, TupleUnionArg, VarScope, WindowCall,
+    self, AggCall, CollKind, ExcludePath, ExcludeStep, GroupId, JoinKind, LitType, Rel, RelOp, Rex,
+    SetKind, SortKey, TupleUnionArg, VarScope, WindowCall,
 };
 use crate::normalize::{
     binder, is_session_attribute, select_item_counter, star_operand, StarOperand,
@@ -635,11 +635,11 @@ impl<'p> Converter<'p> {
             constructor = if star {
                 constructor
             } else if self.charge(parts.saturating_mul(key_parts)) {
-                substitute_keys(constructor, &groups, &rel.bindings, self.groups)
+                substitute_keys(constructor, &groups, &rel.bindings, GroupId(self.groups))
             } else {
                 Rex::Error
             };
-            let group = self.groups;
+            let group = GroupId(self.groups);
             self.groups = self.groups.saturating_add(1);
             rel = Rel {
                 op: RelOp::Aggregate(
@@ -1523,13 +1523,13 @@ fn qualifier_of(expr: &ast::Expr) -> Option<Vec<String>> {
 /// first name that is none of `sources` (the grouped block's FROM sources, so an implicit
 /// attribute, a field of one), where a nested binding may have that field: there the name is
 /// the nested block's own.
-fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: u32) -> Rex {
+fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: GroupId) -> Rex {
     struct Keys<'k> {
         keys: &'k [(Rex, String)],
         /// For each key, the first names of its variables that name no FROM source of the
         /// grouped block (implicit attributes).
         fields: Vec<Vec<IdentPart>>,
-        group: u32,
+        group: GroupId,
         /// The depth in nested query blocks of the part being rewritten.
         nested: usize,
     }

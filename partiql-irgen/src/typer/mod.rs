@@ -386,7 +386,7 @@ impl<'s> Typer<'s> {
                 // The projection over the aggregation sees the scopes `outer` with its bindings
                 // as the next (a HAVING, ORDER BY, LIMIT, OFFSET or EXCLUDE between them passes
                 // the same scopes down), so at the index of `outer`'s length.
-                self.grouped.insert(*group, outer.len());
+                self.grouped.insert(group.0, outer.len());
                 self.aggregate(rel, input, calls, groups, outer)
             }
             RelOp::Sort(input, keys) => {
@@ -527,7 +527,7 @@ impl<'s> Typer<'s> {
                 alias,
                 written,
                 fields,
-            } => self.group_key(*group, alias, written, fields, scopes, strategy),
+            } => self.group_key(group.0, alias, written, fields, scopes, strategy),
             Rex::WindowValue(_) => self.error(
                 ProblemCode::InternalError,
                 "a window function call's value outside its query block",
@@ -1090,12 +1090,11 @@ impl<'s> Typer<'s> {
         (IrRex::error(), true)
     }
 
-    /// A scalar subquery: typed as a `SELECT VALUE` over its relation, of the type of the single
-    /// column of its row (`DYNAMIC` for a dynamic row).
     /// A GROUP BY key read in a query block nested in the grouped block's projection
     /// ([`Rex::GroupKey`]): `written`, where a scope nested in that projection binds a first
-    /// name of the key's variables or may have one of `fields` as a field of a binding; else the
-    /// binding `alias` as the grouped projection sees it, which no nested scope can capture.
+    /// name of the key's variables, or qualifies a binding by it (a nested aggregation's, whose
+    /// qualified names are its own), or may have one of `fields` as a field of a binding; else
+    /// the binding `alias` as the grouped projection sees it, which no nested scope can capture.
     /// The lookups are charged as name and field lookups are.
     fn group_key(
         &mut self,
@@ -1135,7 +1134,9 @@ impl<'s> Typer<'s> {
                 missing: false,
             };
         }
-        let rebound = names.iter().any(|p| nested.find_root(p) != Root::Absent)
+        let rebound = names
+            .iter()
+            .any(|p| nested.find_root(p) != Root::Absent || nested.qualifies(p))
             || fields.iter().any(|p| nested.may_have_field(p));
         if rebound {
             return self.rex(written, scopes, strategy);
@@ -1154,15 +1155,18 @@ impl<'s> Typer<'s> {
                     ),
                 }
             }
-            // A name the aggregation binds twice, as where the projection reads it.
+            // A name the aggregation binds twice (the projection itself would look it up
+            // further, among tables and fields, which nested scopes may capture).
             Root::Ambiguous | Root::Absent => self.error(
                 ProblemCode::VarRefNotFound,
-                var_not_found_message(&alias.to_string(), &scopes.local_names_text()),
+                var_not_found_message(&alias.to_string(), &projection.local_names_text()),
                 PartiqlShape::Undefined,
             ),
         }
     }
 
+    /// A scalar subquery: typed as a `SELECT VALUE` over its relation, of the type of the single
+    /// column of its row (`DYNAMIC` for a dynamic row).
     fn subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
         // TODO: retype the subquery's EXCLUDE variables (`Typer::retype_exclusions`) as the
         // reference typer does, as the result of the subquery's `SELECT`; they keep their

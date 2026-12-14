@@ -6519,3 +6519,42 @@ fn a_replaced_with_reference_under_an_outer_side_is_kept_as_its_copy() {
         assert!(!casts(right), "k = {k}: {}", p.dump());
     }
 }
+
+#[test]
+fn a_key_that_holds_an_aggregating_query_is_substituted() {
+    // The projection's copy of the query and the key's are the same as written.
+    for sql in [
+        "SELECT (SELECT VALUE COUNT(*) FROM x.b AS i) AS c FROM t AS x \
+         GROUP BY (SELECT VALUE COUNT(*) FROM x.b AS i) AS k",
+        "SELECT (SELECT VALUE COUNT(*) FROM x.arr AS i) AS c FROM nums AS x \
+         GROUP BY (SELECT VALUE COUNT(*) FROM x.arr AS i) AS k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+    }
+}
+
+#[test]
+fn a_nested_aggregation_qualifier_is_the_nested_blocks_own() {
+    // `x` is the nested block's source, hidden by its own aggregation, whose bindings `x`
+    // qualifies: the outer key `x.a` does not capture `x.a` there, which is unresolved.
+    for sql in [
+        "SELECT VALUE (SELECT VALUE x.a FROM t AS x GROUP BY x.b) FROM t AS x GROUP BY x.a AS k",
+        "SELECT VALUE (SELECT VALUE COUNT(*) FROM t AS x GROUP BY x.b HAVING x.a > 0) \
+         FROM t AS x GROUP BY x.a AS k",
+        "SELECT VALUE (SELECT VALUE COUNT(*) FROM t AS x GROUP BY x.b ORDER BY x.a) \
+         FROM t AS x GROUP BY x.a AS k",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(
+            problems.first(),
+            Some(&ProblemCode::VarRefNotFound),
+            "{sql}"
+        );
+    }
+    // Where the nested aggregation binds it, the name is the nested key.
+    let sql = "SELECT VALUE (SELECT VALUE COUNT(*) FROM t AS x GROUP BY x.b \
+               HAVING CHAR_LENGTH(x.b) > 0) FROM t AS x GROUP BY x.b AS k";
+    let (_, problems) = plan(sql);
+    assert!(problems.is_empty(), "{sql}: {problems:?}");
+}

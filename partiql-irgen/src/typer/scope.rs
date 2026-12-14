@@ -94,6 +94,20 @@ impl Scopes {
         })
     }
 
+    /// Whether a binding is qualified by `name` (the first part of its qualifier), so that a
+    /// qualified name starting with `name` may name it ([`Scopes::match_qualified`]).
+    pub(crate) fn qualifies(&self, name: &IdentPart) -> bool {
+        self.0.iter().any(|s| {
+            s.iter().any(|b| {
+                !b.hidden
+                    && b.qualifier
+                        .as_ref()
+                        .and_then(|q| q.first())
+                        .is_some_and(|q| name.matches(q))
+            })
+        })
+    }
+
     /// The binding at `(depth, offset)`.
     pub(crate) fn get(&self, depth: u32, offset: u32) -> Option<&Binding> {
         let i = self.0.len().checked_sub(1 + depth as usize)?;

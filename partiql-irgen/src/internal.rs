@@ -63,7 +63,7 @@ pub(crate) enum Rex {
     /// starts with, or, for each of `fields` (those names that are no FROM source of the grouped
     /// block: implicit attributes), has a binding that may have that field.
     GroupKey {
-        group: u32,
+        group: GroupId,
         alias: IdentPart,
         written: Box<Rex>,
         fields: Vec<IdentPart>,
@@ -103,6 +103,19 @@ pub(crate) enum Rex {
     /// A node that could not be converted (its problem is already reported) over an operand
     /// that is still typed, for the operand's own problems: an error node.
     Failed(Box<Rex>),
+}
+
+/// The number of an aggregation ([`RelOp::Aggregate`]), unique in the statement, by which a
+/// [`Rex::GroupKey`] names it. It is not part of what a query is as written: any two numbers are
+/// equal, so that two conversions of the same text (a GROUP BY key and the projection's copy of
+/// it, which number their aggregations apart) compare equal ([`same`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GroupId(pub u32);
+
+impl PartialEq for GroupId {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The routine a call names.
@@ -182,7 +195,7 @@ pub(crate) enum RelOp {
     /// The aggregations of a query block (bound as `$agg_0`, `$agg_1`, ...), then its `GROUP BY`
     /// keys; the last is the aggregation's number, unique in the statement, by which a
     /// [`Rex::GroupKey`] names it.
-    Aggregate(Box<Rel>, Vec<AggCall>, Vec<Rex>, u32),
+    Aggregate(Box<Rel>, Vec<AggCall>, Vec<Rex>, GroupId),
     /// `ORDER BY`.
     Sort(Box<Rel>, Vec<SortKey>),
     /// A window function call over the input, in its window's partitions (column references)
