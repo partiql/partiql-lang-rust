@@ -245,6 +245,56 @@ mod tests {
             other => panic!("{q}: not a literal: {other:?}"),
         }
     }
+    mod list_kinds {
+        use super::*;
+
+        fn kind(q: &str) -> ast::ListKind {
+            match parse_expr(q) {
+                ast::Expr::List(l) => l.node.kind,
+                ast::Expr::Lit(l) => match l.node {
+                    ast::Lit::ListLit(l) => l.node.kind,
+                    other => panic!("{q}: not a list: {other:?}"),
+                },
+                other => panic!("{q}: not a list: {other:?}"),
+            }
+        }
+
+        // A list keeps whether it is written as an array or a row, literal or not.
+        #[test]
+        fn arrays_and_rows() {
+            for q in ["[x, 1]", "[1, 'x']", "[]", "[x]", "[(1, 2)]"] {
+                assert_eq!(kind(q), ast::ListKind::Array, "{q}");
+                assert_round_trip(q);
+            }
+            for q in ["(x, 1)", "(1, 'x')", "(x,)", "(1,)", "([1], 2)"] {
+                assert_eq!(kind(q), ast::ListKind::Row, "{q}");
+                assert_round_trip(q);
+            }
+            // A value in parentheses is no list.
+            assert!(matches!(parse_expr("(x)"), ast::Expr::VarRef(_)));
+        }
+
+        // The one-element list made of `x IN (e)` is the array `[e]`; a list written on the
+        // right of IN keeps its form.
+        #[test]
+        fn in_rhs() {
+            for (q, expected) in [
+                ("x IN (y)", ast::ListKind::Array),
+                ("x IN (y, z)", ast::ListKind::Row),
+                ("x IN [y, z]", ast::ListKind::Array),
+            ] {
+                let ast::Expr::In(i) = parse_expr(q) else {
+                    panic!("{q}");
+                };
+                let ast::Expr::List(l) = &*i.node.rhs else {
+                    panic!("{q}");
+                };
+                assert_eq!(l.node.kind, expected, "{q}");
+                assert_round_trip(q);
+            }
+        }
+    }
+
     mod literals {
         use super::*;
 

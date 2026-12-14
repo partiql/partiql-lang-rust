@@ -56,6 +56,7 @@ mod tests {
         let v2 = i64_to_expr(13);
         let list = bld.node(ast::List {
             values: vec![v1, v2],
+            kind: ast::ListKind::Row,
         });
         let rhs = Box::new(ast::Expr::List(list));
         let op = bld.node(ast::In { lhs, rhs });

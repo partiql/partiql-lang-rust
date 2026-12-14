@@ -641,6 +641,7 @@ impl<'s> Typer<'s> {
                 Typed::of(IrRex::select(ty, rel, constructor))
             }
             Rex::Subquery(rel) => self.subquery(rel, scopes),
+            Rex::RowSubquery(rel) => self.row_subquery(rel, scopes),
             Rex::Pivot(rel) => {
                 // Not reachable otherwise: the converter builds a projection of the two.
                 let (input, key, value) = match &rel.op {
@@ -1048,6 +1049,35 @@ impl<'s> Typer<'s> {
 
     /// A scalar subquery: typed as a `SELECT VALUE` over its relation, of the type of the single
     /// column of its row (`DYNAMIC` for a dynamic row).
+    /// A subquery coerced to a row value ([`Rex::RowSubquery`]): typed `ARRAY` of an unspecified
+    /// element, with no degree check, as in the reference typing results (release 1.6.1; no
+    /// typing record has one). Where its rows are of unknown columns (`DYNAMIC`, `VARIANT`) it
+    /// is typed the same: the reference does not plan one, and the type does not depend on the
+    /// row.
+    fn row_subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
+        let rel = self.rel(rel, scopes).rel;
+        self.stop_at_failed_set_op();
+        let row = rel
+            .ty()
+            .fields()
+            .first()
+            .map(|f| f.ty().clone())
+            .unwrap_or(PartiqlShape::Dynamic);
+        let constructor = IrRex::var(row.clone(), 0, 0);
+        match row.kind() {
+            Some(ShapeKind::Row | ShapeKind::Dynamic | ShapeKind::Variant) => {}
+            _ => {
+                return self.error(
+                    ProblemCode::InternalError,
+                    "a subquery whose rows are not rows cannot be coerced to a row value",
+                    PartiqlShape::Dynamic,
+                );
+            }
+        }
+        let ty = shapes::builder().new_array_of_dyn();
+        Typed::of(IrRex::subquery(ty, rel, constructor, false))
+    }
+
     fn subquery(&mut self, rel: &Rel, scopes: &Scopes) -> Typed {
         // TODO: retype the subquery's EXCLUDE variables (`Typer::retype_exclusions`) as the
         // reference typer does, as the result of the subquery's `SELECT`; they keep their
@@ -1624,6 +1654,7 @@ fn own_level(rex: &Rex) -> bool {
     match rex {
         Rex::Select(_)
         | Rex::Subquery(_)
+        | Rex::RowSubquery(_)
         | Rex::Pivot(_)
         | Rex::Call(..)
         | Rex::Cast(..)

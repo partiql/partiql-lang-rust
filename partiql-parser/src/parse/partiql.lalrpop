@@ -1727,7 +1727,7 @@ ExprTermArrayBrackets: Synth<ast::Expr> = {
             Some(v) => values.into_iter().chain( std::iter::once(v) ).collect(),
         };
         let Synth{data, attrs} = values;
-        let data = ast::Expr::List( state.node(ast::List{values:data}, lo..hi) );
+        let data = ast::Expr::List( state.node(ast::List{values:data, kind: ast::ListKind::Array}, lo..hi) );
         Synth{data, attrs}
     }
 }
@@ -1740,7 +1740,7 @@ ExprTermArrayParens: Synth<ast::Expr> = {
             Some(v) => values.into_iter().chain( std::iter::once(v) ).collect(),
         };
         let Synth{data, attrs} = values;
-        let data = ast::Expr::List( state.node(ast::List{values:data}, lo..hi) );
+        let data = ast::Expr::List( state.node(ast::List{values:data, kind: ast::ListKind::Row}, lo..hi) );
         Synth{data, attrs}
     }
 }

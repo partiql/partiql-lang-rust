@@ -1129,7 +1129,26 @@ impl PrettyDoc for List {
         D::Doc: Clone,
         A: Clone,
     {
-        pretty_seq(&self.values, "[", "]", ",", PRETTY_INDENT_MINOR_NEST, arena)
+        let (start, end) = list_delimiters(self.kind, self.values.len());
+        pretty_seq(
+            &self.values,
+            start,
+            end,
+            ",",
+            PRETTY_INDENT_MINOR_NEST,
+            arena,
+        )
+    }
+}
+
+/// The delimiters a list is printed in: `[..]` for an array; `(..)` for a row, `(a,)` for a
+/// row of one value (`(a)` is the value itself). A row of no values cannot be written, so it
+/// prints as an empty array.
+fn list_delimiters(kind: ListKind, len: usize) -> (&'static str, &'static str) {
+    match (kind, len) {
+        (ListKind::Row, 1) => ("(", ",)"),
+        (ListKind::Row, n) if n > 1 => ("(", ")"),
+        _ => ("[", "]"),
     }
 }
 
@@ -1158,7 +1177,15 @@ impl PrettyDoc for ListLit {
         D::Doc: Clone,
         A: Clone,
     {
-        pretty_seq(&self.values, "[", "]", ",", PRETTY_INDENT_MINOR_NEST, arena)
+        let (start, end) = list_delimiters(self.kind, self.values.len());
+        pretty_seq(
+            &self.values,
+            start,
+            end,
+            ",",
+            PRETTY_INDENT_MINOR_NEST,
+            arena,
+        )
     }
 }
 

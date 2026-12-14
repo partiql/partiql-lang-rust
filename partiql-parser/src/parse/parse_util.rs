@@ -223,11 +223,12 @@ pub(crate) fn bag_to_lit<'a>(bag: ast::Bag) -> LitFlattenResult<'a, ast::BagLit>
 
 #[inline]
 pub(crate) fn list_to_lit<'a>(list: ast::List) -> LitFlattenResult<'a, ast::ListLit> {
+    let kind = list.kind;
     list.values
         .into_iter()
         .map(|v| expr_to_lit(*v).map(|n| n.node))
         .collect::<LitFlattenResult<'_, Vec<_>>>()
-        .map(|values| ast::ListLit { values })
+        .map(|values| ast::ListLit { values, kind })
 }
 
 #[inline]
@@ -701,6 +702,8 @@ pub(crate) fn in_rhs<Id: NodeIdGenerator>(
         Expr::List(state.node(
             ast::List {
                 values: vec![Box::new(rhs)],
+                // `x IN (e)` is `x IN [e]`.
+                kind: ast::ListKind::Array,
             },
             lo..hi,
         ))

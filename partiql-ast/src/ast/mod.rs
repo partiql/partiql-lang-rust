@@ -549,6 +549,23 @@ pub struct BagLit {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ListLit {
     pub values: Vec<Lit>,
+    /// How the list is written: `[a, b]` or `(a, b)`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kind: ListKind,
+}
+
+/// How a list ([`List`], [`ListLit`]) is written: as an array constructor `[a, b]` or as a row
+/// value `(a, b)`. Both are lists; a SELECT list compared with an array constructor is coerced
+/// to a row value, and one compared with a row value to a scalar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ListKind {
+    /// `[a, b]`, and a list not written in the query.
+    #[default]
+    Array,
+    /// `(a, b)` (`(a,)` for one value).
+    Row,
 }
 
 #[derive(Visit, Clone, Debug, PartialEq, Eq)]
@@ -732,6 +749,10 @@ pub struct Bag {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct List {
     pub values: Vec<Box<Expr>>,
+    /// How the list is written: `[a, b]` or `(a, b)`.
+    #[visit(skip)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kind: ListKind,
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]

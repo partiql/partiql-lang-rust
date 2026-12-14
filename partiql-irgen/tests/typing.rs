@@ -6453,3 +6453,65 @@ fn a_replaced_with_reference_under_an_outer_side_is_kept_as_its_copy() {
         assert!(!casts(right), "k = {k}: {}", p.dump());
     }
 }
+
+/// The subqueries of `plan`, each its type and whether it is coerced to a scalar.
+fn subqueries(plan: &Plan) -> Vec<(PartiqlShape, bool)> {
+    struct V(Vec<(PartiqlShape, bool)>);
+    impl partiql_ir::Visitor for V {
+        fn visit_rex(&mut self, rex: &Rex) {
+            if let RexOp::Subquery { scalar, .. } = rex.op() {
+                self.0.push((rex.ty().clone(), *scalar));
+            }
+            partiql_ir::visit::walk_rex(self, rex);
+        }
+    }
+    let mut v = V(Vec::new());
+    partiql_ir::Visitor::visit_rex(&mut v, root(plan));
+    v.0
+}
+
+#[test]
+fn a_select_list_compared_with_an_array_constructor_is_a_row_value() {
+    let array_of_dyn = array(PartiqlShape::Dynamic);
+    for sql in [
+        "[1, 'x'] = (SELECT a, b FROM t)",
+        "(SELECT a, b FROM t) = [1, 'x']",
+        "[1, 'x'] <> (SELECT a, b FROM t)",
+        "(SELECT * FROM t) = [1, 'x']",
+        // Not only a literal: any array constructor.
+        "SELECT VALUE [x.a, x.b] = (SELECT a, b FROM t) FROM t AS x",
+        // No degree check: a row of one column is a row value too.
+        "[1] = (SELECT a FROM t)",
+    ] {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        assert_eq!(subqueries(&p), [(array_of_dyn.clone(), false)], "{sql}");
+    }
+}
+
+#[test]
+fn a_select_list_compared_with_a_row_value_is_a_scalar() {
+    // As in `basics/subquery-01`: the row `(a, b)` is not an array constructor.
+    let sql = "(1, 'x') = (SELECT a, b FROM t)";
+    let (p, problems) = plan(sql);
+    assert_eq!(
+        problems,
+        [ProblemCode::DegreeViolationScalarSubquery],
+        "{sql}"
+    );
+    assert!(subqueries(&p).iter().all(|(_, scalar)| *scalar), "{sql}");
+    for sql in [
+        // The query is an operand of an operand of the comparison.
+        "[1] = (SELECT a FROM t) + 1",
+        // Neither side an array constructor.
+        "<<1>> = (SELECT a FROM t)",
+        "(1,) = (SELECT a FROM t)",
+    ] {
+        let (p, _) = plan_unchecked(sql);
+        let found = subqueries(&p);
+        assert!(!found.is_empty() && found.iter().all(|(_, s)| *s), "{sql}");
+    }
+    // A SELECT VALUE is no subquery to coerce.
+    let (p, _) = plan_unchecked("[1, 2] = (SELECT VALUE a FROM t)");
+    assert!(subqueries(&p).is_empty());
+}
