@@ -374,25 +374,24 @@ impl<'p> Converter<'p> {
     /// A query block: FROM, WHERE, the aggregation and HAVING, ORDER BY, OFFSET, LIMIT and the
     /// projection (then DISTINCT), under a `SELECT VALUE`.
     ///
-    /// The aggregation calls in the projection, HAVING and ORDER BY (in that order, not in
-    /// nested query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation
-    /// binds. So do the calls in the ORDER BY, LIMIT and OFFSET (in that order) of a query nested
-    /// in those three clauses, or in such a nested query's ORDER BY, LIMIT or OFFSET, but not in
-    /// an argument of a function call (other than the special forms, such as `CAST`, and `MOD`,
-    /// which is the operator `%`), as the reference typer (release 1.6.1) plans them (no
-    /// reference typing result records one): the nested block reads them by name, as variables
-    /// of the enclosing block (or of its own aggregation, which binds the same names), and is
-    /// not an aggregation for them. (The reference does not take the block's own calls from a
-    /// function call's arguments either, as in `ABS(SUM(a))`; here it does, and no reference
-    /// typing result records either.) The aggregation also binds each GROUP BY key by its alias (else its binder, else `_n` for the
-    /// n-th key). In the projection only, each part equal to a key becomes a variable of the
-    /// key's alias, also in nested query blocks, except a key whose variable starts with a name
-    /// the nested block binds itself. HAVING and ORDER BY are not substituted. An
-    /// ORDER BY key that is a variable named like one select item's alias is that item's
-    /// expression as written, also not substituted, as the reference typing results type it:
-    /// `tpc_ds/query03` and `/query52` order by the alias of the key `item.i_brand_id`, whose
-    /// copy is an error node there (the aggregation's bindings are qualified by `dt`, and `item`
-    /// then names a table).
+    /// The aggregation calls in the projection, HAVING and ORDER BY (in that order, not in nested
+    /// query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation binds. So do
+    /// the calls in the ORDER BY, LIMIT and OFFSET (in that order) of a query nested in those three
+    /// clauses, or in such a nested query's ORDER BY, LIMIT or OFFSET, but not in an argument of a
+    /// function call (other than the special forms, such as `CAST`, and `MOD`, which is the
+    /// operator `%`), as the reference typer (release 1.6.1) plans them (no reference typing result
+    /// records one): the nested block reads them by name, as variables of the enclosing block (or
+    /// of its own aggregation, which binds the same names), and is not an aggregation for them.
+    /// (The reference does not take the block's own calls from a function call's arguments either,
+    /// as in `ABS(SUM(a))`; here it does, and no reference typing result records either.) The
+    /// aggregation also binds each GROUP BY key by its alias (else its binder, else `_n` for the
+    /// n-th key). In the projection only, each part equal to a key becomes a variable of the key's
+    /// alias, also in nested query blocks, except a key whose variable starts with a name the
+    /// nested block binds itself. HAVING and ORDER BY are not substituted. An ORDER BY key that is
+    /// a variable named like one select item's alias is that item's expression as written, also not
+    /// substituted, as the reference typing results type it: `tpc_ds/query03` and `/query52` order
+    /// by the alias of the key `item.i_brand_id`, whose copy is an error node there (the
+    /// aggregation's bindings are qualified by `dt`, and `item` then names a table).
     fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
         // A nested block's aggregations are its own, except those of its ORDER BY, LIMIT and
         // OFFSET where the enclosing block computes the calls of the clause it is in, and the
