@@ -173,8 +173,9 @@ impl Typer<'_> {
         acc.add(&default);
         let (ty, retype) = acc.result();
         let missing = acc.missing();
-        // A value is the CASE as it is, unless it is an absent literal retyped to the result,
-        // which then is the result's.
+        // Each value retyped to the result where it is an absent literal, with the marks the
+        // CASE has when it collapses to that value (only `collapsed` reads them; the other
+        // branches drop them): the value's own, or the result's for a retyped absent literal.
         let fit = |t: Typed| -> (IrRex, Missing) {
             let m = if retype && is_absent_literal(&t.rex) {
                 missing.clone()
@@ -481,7 +482,10 @@ impl Accumulator {
     }
 
     /// The MISSING marks of the result: the first value's when all the values have its type
-    /// and the result is that type (not a recomputed `DECIMAL` or text type).
+    /// and the result is that type (not a recomputed `DECIMAL` or text type). This is for parity
+    /// with the reference typer, which types the result as that first value. The value at run
+    /// time can differ: `COALESCE(a, b)` with `a` always MISSING and `b` NULL is NULL, yet it is
+    /// marked as always MISSING. No typing record has that shape.
     pub(super) fn missing(&self) -> Missing {
         match (&self.first, self.types.first().and_then(PartiqlShape::kind)) {
             (

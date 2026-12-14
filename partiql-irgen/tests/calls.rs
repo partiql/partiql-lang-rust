@@ -570,6 +570,12 @@ fn a_value_read_from_a_field_that_is_always_missing_is_reported() {
         "SELECT VALUE q.a IS BOOL FROM (SELECT * FROM (SELECT MISSING AS a FROM <<1>>) AS r) AS q",
         // A GROUP BY key keeps its marks.
         "SELECT VALUE q.k IS BOOL FROM (SELECT k FROM <<1>> AS x GROUP BY MISSING AS k) AS q",
+        // Next to an aggregation call, whose binding comes first.
+        "SELECT VALUE q.k IS BOOL \
+         FROM (SELECT COUNT(*) AS c, k FROM <<1>> AS x GROUP BY MISSING AS k) AS q",
+        // A field kept by an EXCLUDE of another one.
+        "SELECT VALUE q.a IS BOOL \
+         FROM (SELECT * EXCLUDE r.b FROM (SELECT MISSING AS a, 1 AS b FROM <<1>>) AS r) AS q",
     ] {
         let (_, problems) = plan(sql);
         assert_eq!(problems, am, "{sql}");
@@ -601,6 +607,13 @@ fn a_value_read_from_a_field_that_is_always_missing_is_reported() {
         // An aggregation call's result, and a field of a collection collapsed from rows of
         // several types.
         "SELECT VALUE q.c IS BOOL FROM (SELECT COUNT(MISSING) AS c FROM <<1>>) AS q",
+        "SELECT VALUE q.c + 1 \
+         FROM (SELECT COUNT(*) AS c, k FROM <<1>> AS x GROUP BY MISSING AS k) AS q",
+        // The field after an excluded always-MISSING one (a call that would report it).
+        "SELECT VALUE q.b + 1 \
+         FROM (SELECT * EXCLUDE r.a FROM (SELECT MISSING AS a, 1 AS b FROM <<1>>) AS r) AS q",
+        "SELECT VALUE q.b + 1 \
+         FROM (SELECT VALUE r EXCLUDE r.a FROM (SELECT MISSING AS a, 1 AS b FROM <<1>>) AS r) AS q",
         "SELECT VALUE v.a IS BOOL FROM <<{'a': MISSING}, {'a': 1}>> AS v",
     ] {
         let (_, problems) = plan(sql);
@@ -618,8 +631,9 @@ fn case_coalesce_nullif_and_unpivot_keep_the_marks_of_their_one_type() {
         "(CASE WHEN 1 = 1 THEN {'a': MISSING} ELSE {'a': MISSING} END).a IS BOOL",
         "NULLIF({'a': MISSING}, {'a': 1}).a IS BOOL",
         "SELECT VALUE COALESCE(q.a) IS BOOL FROM (SELECT MISSING AS a FROM <<1>>) AS q",
-        // Even when another value of that type may be taken instead: the reference typing
-        // results type the result as the first value, its flag included.
+        // Even when another value of that type may be taken instead, so that the value at run
+        // time can be NULL: the reference typer types the result as the first value, its flag
+        // included. No typing record has this shape; it is kept for parity with that typer.
         "SELECT VALUE COALESCE(q.a, q.b) IS BOOL \
          FROM (SELECT MISSING AS a, NULL AS b FROM <<1>>) AS q",
         "SELECT VALUE (CASE WHEN x = 1 THEN q.a ELSE q.b END) IS BOOL \

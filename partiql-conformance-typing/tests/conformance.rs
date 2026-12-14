@@ -262,6 +262,17 @@ fn a_pending_fixture_keeps_its_always_missing_count() {
     let session = catalog::session(record, &catalogs).expect("session");
     let out = Irgen::new().produce(record, &session).expect("produced");
     let count = |ps: &[Problem]| ps.iter().filter(|p| p.code == "ALWAYS_MISSING").count();
-    assert!(count(&record.problems) > 0);
-    assert_eq!(count(&out.problems), count(&record.problems));
+    let codes = |ps: &[Problem]| ps.iter().map(|p| p.code.clone()).collect::<Vec<_>>();
+    assert!(
+        count(&record.problems) > 0,
+        "tpc_ds/query80's record has no ALWAYS_MISSING: {:?}",
+        codes(&record.problems)
+    );
+    assert_eq!(
+        count(&out.problems),
+        count(&record.problems),
+        "tpc_ds/query80: ALWAYS_MISSING count; planned {:?}, recorded {:?}",
+        codes(&out.problems),
+        codes(&record.problems)
+    );
 }

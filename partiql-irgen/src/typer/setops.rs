@@ -153,6 +153,9 @@ impl Typer<'_> {
         let n = rel.bindings.len();
         TypedRel {
             rel: rel_out,
+            // TODO: set operation columns are unmarked here. The reference typer keeps the left
+            // side's columns, marks included, for OUTER INTERSECT and OUTER EXCEPT; what it keeps
+            // for the other set operations is not checked yet.
             missing: vec![Missing::No; n],
             qualifiers: vec![None; n],
             hidden: Vec::new(),
@@ -206,6 +209,9 @@ impl Typer<'_> {
         };
         TypedRel {
             rel: rel_out,
+            // TODO: set operation columns are unmarked here. The reference typer keeps the left
+            // side's columns, marks included, for OUTER INTERSECT and OUTER EXCEPT; what it keeps
+            // for the other set operations is not checked yet.
             missing: vec![Missing::No; n],
             qualifiers: vec![None; n],
             hidden: Vec::new(),

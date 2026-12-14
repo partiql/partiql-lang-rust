@@ -998,6 +998,8 @@ impl<'s> Typer<'s> {
         let signature = WindowSignature::new(call.name, params, returns, call.ignore_nulls);
         let function = WindowFunction::new(signature, args.into_iter().map(|a| a.rex).collect());
         let mut missing = input.missing;
+        // TODO: a window call's result is unmarked here; whether the reference typer keeps a
+        // value's marks through `LAG` or `LEAD` is not checked yet.
         missing.push(Missing::No);
         let mut qualifiers = input.qualifiers;
         qualifiers.push(None);
@@ -1850,6 +1852,10 @@ fn source_missing(t: &Typed) -> Missing {
 /// values have one type, or one once absent values are ignored; nothing for an element collapsed
 /// from several types. The element is not marked itself, as the reference keeps the parts of
 /// such a value's type but not its flag.
+///
+/// TODO: for rows of several types with the same field names, the reference typer collapses
+/// each field to the first of its equal types, which keeps that field's nested marks; such an
+/// element is unmarked here.
 fn collection_element_missing(values: &[Typed]) -> Missing {
     fn distinct<'a>(vs: impl Iterator<Item = &'a Typed>) -> Option<&'a Typed> {
         let mut first: Option<&Typed> = None;
