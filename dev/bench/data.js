@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797284414622,
+  "lastUpdate": 1797288323095,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -65587,6 +65587,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 18605,
             "range": "± 34",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b62a20c1616d08b72d23ec042b1eb64bf1f61d3f",
+          "message": "fix(irgen): read GROUP BY keys in nested query blocks without capture (#835)\n\n* fix(irgen): read GROUP BY keys in nested query blocks without capture\n\nA GROUP BY key read in a query block nested in the grouped projection\nwas left as written wherever the nested block bound the key's alias\n(or, for an implicit attribute, had any source), and the aggregation\nhides the FROM bindings, so valid queries reported VAR_REF_NOT_FOUND.\n\nConversion now marks such a read as a reference to the key by the\naggregation's number; the typer reads it from the grouped projection's\nscope, so no nested binding captures it. It keeps the read as written\nonly where a nested scope binds a first name of the key's variables,\nor, for an implicit attribute, has a binding that may have that field.\n\nFixes #795.\n\n* fix(irgen): keep keys substitutable and nested qualifiers uncaptured\n\nAn aggregation's number took part in comparing a projection's part with\na GROUP BY key, so a key holding an aggregating query no longer matched\nthe projection's copy of it. The number now compares equal to any other.\n\nA nested block's own aggregation qualifies its bindings by the names of\nits sources (x in FROM u AS x GROUP BY x.a), which no scope binds; a key\nread there is now kept as written when a nested binding is qualified by\na first name of its variables, so the outer key does not capture it.\n\n* fix(irgen): mark a budget-stopped key read as never MISSING with the Missing type\n\n* fix(irgen): keep a key read as written under a nested source its aggregation hides\n\nA nested block's own aggregation hides its FROM sources from every\nscope, so a source named like a first name of an outer key (x in\nFROM t AS z, t AS x GROUP BY z.b) was not seen, and the outer key\ncaptured the nested read. Conversion now records, for a key read in\nnested blocks, the FROM sources their aggregations hide; the read stays\nas written when a first name of the key's variables is one of them, or,\nfor an implicit attribute, when any is.\n\n* fix(irgen): find the sources a nested aggregation hides in the typer's scopes\n\nThe previous commit recorded, in conversion, the names of the FROM\nsources a nested block's aggregation hides, and applied them to every\nkey read in that block and to both sides of a set operation, and to an\nimplicit attribute whatever the hidden source's type. A key read in the\nnested block's own FROM or WHERE, in the other side of a UNION, or\nnaming no field a closed hidden source has, was then left as written\nand not found.\n\nThe typer now keeps, with each scope over an aggregation, the scope of\nthe FROM sources the aggregation hides, with their types. A key read\nstays as written where a source hidden from the read binds, qualifies\nor may have a field named like a first name of the key's variables, as\nfor a visible binding. Conversion no longer records hidden sources.\n\n* docs(irgen): say which relations keep hidden sources; test hiding two blocks in\n\nThe two-level test now hides x by an aggregation that does not qualify\nits bindings by x, so only the hidden-source rule keeps the read.\n\n* fix(irgen): do not count names a key's own query binds as the key's names\n\nA key holding a query, such as (SELECT VALUE i FROM <<x.a>> AS i), was\nkept as written in a nested block that binds i, as if i were one of the\nkey's variables; there the grouped block's x is hidden, so a valid\nquery reported VAR_REF_NOT_FOUND. Only the key's free names (here x)\nnow decide whether the nested block makes the key its own.\n\n* refactor(irgen): find a key's scope by its block depth; compute its names once\n\nAddress review:\n- A key read now records its depth in query blocks below the grouped\n  projection, and the typer the scopes around each block it enters, so\n  the read finds the projection's scope from the typer's own stack. The\n  aggregation numbers, their always-equal comparison and the map of\n  scope indexes are gone; a read out of place is an internal error.\n- Conversion finds each key's free names once, with a stack of binding\n  slices instead of copied name lists, charges that work, and stores the\n  names on the key read; the typer no longer walks the key per read.\n- One helper prices a name lookup among bindings, for every site.\n- Scopes keeps each scope with what its aggregation hides in one vector.\n- Tests: a nested read of an alias bound twice (code and message), and\n  names matched by case; each query in a test is planned once.\n- The CHANGELOG entry is shorter.\n\n* style(irgen): pass the name check itself (clippy)\n\n* fix(irgen): stop finding a key's names once over the budget; assert types\n\nAddress review:\n- A key's names are kept once by a set of their text and kind, not by\n  comparing each with every name kept, and the walk that finds them\n  stops once its work is over the budget left, which conversion then\n  reports as the plan size limit.\n- The test of reads no nested aggregation hides asserts the key's type\n  where it shows, and the free-name test asserts its exact problem.\n- The CHANGELOG line is dropped: partiql-irgen is new in this release.",
+          "timestamp": "2026-12-14T14:31:11-08:00",
+          "tree_id": "e7322eb752d83d61da81728c612450811e4c5189",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/b62a20c1616d08b72d23ec042b1eb64bf1f61d3f"
+        },
+        "date": 1797288321218,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 495846,
+            "range": "± 3303",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 766387,
+            "range": "± 3567",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 737547,
+            "range": "± 3944",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 761856,
+            "range": "± 3072",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 739423,
+            "range": "± 2612",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 762978,
+            "range": "± 3490",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 745347,
+            "range": "± 2127",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 770160,
+            "range": "± 3450",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 741376,
+            "range": "± 3365",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 764467,
+            "range": "± 3879",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 969567,
+            "range": "± 3206",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1258573,
+            "range": "± 9447",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1751735,
+            "range": "± 6492",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1102999,
+            "range": "± 5512",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1398188,
+            "range": "± 5802",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1890151,
+            "range": "± 6785",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3715,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 35613,
+            "range": "± 211",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 70108,
+            "range": "± 394",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1030,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14220,
+            "range": "± 110",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 29209,
+            "range": "± 193",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 44804,
+            "range": "± 312",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 737478,
+            "range": "± 40054",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1481507,
+            "range": "± 4674",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11905787,
+            "range": "± 31292",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 73489656,
+            "range": "± 198527",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 144698790,
+            "range": "± 457424",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 493592264,
+            "range": "± 7156253",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 375257441,
+            "range": "± 617094",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7163,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2116,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 224,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 528,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1702,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5035,
+            "range": "± 23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12879,
+            "range": "± 81",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18913,
+            "range": "± 186",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15648,
+            "range": "± 95",
             "unit": "ns/iter"
           }
         ]
