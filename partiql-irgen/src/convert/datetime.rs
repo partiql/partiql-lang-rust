@@ -283,9 +283,10 @@ fn days_in_month(y: i32, m: u8) -> u8 {
     }
 }
 
-/// The literal text for a message, shortened.
+/// The literal text for a message, shortened, quoted as in the query: a `'` in it is written
+/// `''`.
 fn quoted(text: &str) -> String {
-    format!("'{}'", crate::typer::clip(text))
+    format!("'{}'", crate::typer::clip(text).replace('\'', "''"))
 }
 
 #[cfg(test)]
@@ -546,6 +547,11 @@ mod tests {
             ),
             "a DATE literal with a time zone clause",
         );
+        // the text is quoted as in the query: a `'` in it is written `''`
+        match err(&[name("DATE")], "it's") {
+            LitError::Rejected(m) => assert_eq!(m, "not a DATE: 'it''s'"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
