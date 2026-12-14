@@ -303,6 +303,7 @@ tpc_ds/query11
 tpc_ds/query13
 tpc_ds/query15
 tpc_ds/query17
+tpc_ds/query18
 tpc_ds/query19
 tpc_ds/query22
 tpc_ds/query25
