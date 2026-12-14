@@ -349,20 +349,20 @@ impl Converter<'_> {
                         let args = vec![self.expr(x), self.expr(&n.value)];
                         builtin("position", args)
                     }
-                    _ => self.in_call_args(|cv| cv.routine(c)),
+                    _ => self.with_call_args(|cv| cv.routine(c)),
                 },
-                _ => self.in_call_args(|cv| cv.routine(c)),
+                _ => self.with_call_args(|cv| cv.routine(c)),
             },
             "SUBSTRING" => self.substring(c),
             "EXTRACT" => self.extract(args),
             // `MOD(a, b)` is the operator `a % b`, not a function call.
             "MOD" if args.len() == 2 => self.routine(c),
-            "DATE_ADD" | "DATE_DIFF" => self.in_call_args(|cv| cv.date_fn(&special, c)),
+            "DATE_ADD" | "DATE_DIFF" => self.with_call_args(|cv| cv.date_fn(&special, c)),
             "OVERLAY" => self.not_implemented("OVERLAY"),
             s if s.starts_with("COLL_") && COLL_AGGS.contains(&&s[5..]) => {
-                self.in_call_args(|cv| cv.coll_agg(&s[5..].to_ascii_lowercase(), args))
+                self.with_call_args(|cv| cv.coll_agg(&s[5..].to_ascii_lowercase(), args))
             }
-            _ => self.in_call_args(|cv| cv.routine(c)),
+            _ => self.with_call_args(|cv| cv.routine(c)),
         }
     }
 
@@ -523,7 +523,7 @@ impl Converter<'_> {
             _ => None,
         };
         let Some((x, s, l)) = parts else {
-            return self.in_call_args(|cv| cv.routine(c));
+            return self.with_call_args(|cv| cv.routine(c));
         };
         let x = self.expr(x);
         let start = match s {

@@ -1862,6 +1862,20 @@ fn aggregation_calls_in_a_nested_order_by_limit_or_offset_are_the_enclosing_bloc
     let dump = p.dump();
     assert_eq!(agg_calls(&dump), ["sum", "count", "min"], "{dump}");
     assert_eq!(rels(&dump, "RelAggregate").len(), 1, "{dump}");
+
+    // Within one clause the calls are numbered in the order of the text, a moved call among the
+    // clause's own.
+    let sql = "SELECT VALUE [(SELECT VALUE x FROM <<1>> AS x ORDER BY SUM(o.a)), MAX(o.a)] \
+               FROM t AS o";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    assert_eq!(agg_calls(&dump), ["sum", "max"], "{dump}");
+    assert_eq!(
+        rels(&dump, "RelAggregate"),
+        ["input: RelAggregate :: Rel[$agg_0: Int64, $agg_1: Int32]"],
+        "{dump}"
+    );
 }
 
 #[test]
@@ -1907,7 +1921,9 @@ fn a_moved_call_is_typed_in_the_enclosing_block_and_read_by_name() {
         problems_of("SELECT VALUE (SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x)) FROM t AS o"),
         [ProblemCode::VarRefNotFound]
     );
-    // A nested block that is an aggregation binds `$agg_0` too, and its ORDER BY reads its own.
+    // A nested block that is an aggregation binds `$agg_0` too, and its ORDER BY reads its own:
+    // the query sorts by the nested `COUNT(*)`, not by `SUM(o.a)`. This is kept to match the
+    // reference typer, which names the moved call before the nested block names its own.
     let sql = "SELECT VALUE (SELECT VALUE COUNT(*) FROM <<1>> AS x ORDER BY SUM(o.a)) FROM t AS o";
     let (p, problems) = plan(sql);
     assert!(problems.is_empty(), "{problems:?}");
@@ -1970,7 +1986,9 @@ fn a_call_in_a_function_argument_of_a_nested_clause_is_the_nested_blocks() {
     // A sibling call outside the function call is still the enclosing block's.
     let sql = "SELECT VALUE (SELECT VALUE x FROM <<1>> AS x ORDER BY ABS(SUM(o.a)), MAX(o.a)) \
                FROM t AS o";
-    let (p, _) = plan_unchecked(sql);
+    // (The nested block is an aggregation over `x`, so `o` is unresolved in `ABS(SUM(o.a))`.)
+    let (p, problems) = plan_unchecked(sql);
+    assert_eq!(problems, [ProblemCode::VarRefNotFound]);
     let dump = p.dump();
     assert_eq!(
         agg_inputs(&dump),
@@ -1985,13 +2003,18 @@ fn a_call_in_a_function_argument_of_a_nested_clause_is_the_nested_blocks() {
 
 #[test]
 fn a_nested_block_in_a_special_form_gives_its_calls_outward() {
-    // NULLIF, TRIM and EXTRACT are not function calls, so the enclosing block looks into them
-    // (as it does into COALESCE and MOD).
+    // NULLIF, TRIM, EXTRACT, POSITION ... IN and SUBSTRING ... FROM are not function calls, so
+    // the enclosing block looks into them (as it does into COALESCE and MOD). The parser takes no
+    // query as the operand of CAST, nor as the string before SUBSTRING's FROM.
     for sql in [
         "SELECT VALUE NULLIF((SELECT 1 AS v FROM <<1>> AS y LIMIT COUNT(*)), 0) FROM t AS o",
         "SELECT VALUE TRIM((SELECT 'a' AS v FROM <<1>> AS y LIMIT COUNT(*))) FROM t AS o",
         "SELECT VALUE EXTRACT(YEAR FROM (SELECT DATE '2020-01-01' AS v FROM <<1>> AS y \
          LIMIT COUNT(*))) FROM t AS o",
+        "SELECT VALUE POSITION('a' IN (SELECT 'abc' AS v FROM <<1>> AS y LIMIT COUNT(*))) \
+         FROM t AS o",
+        "SELECT VALUE SUBSTRING('abc' FROM (SELECT 1 AS v FROM <<1>> AS y LIMIT COUNT(*))) \
+         FROM t AS o",
     ] {
         let (p, problems) = plan(sql);
         assert!(problems.is_empty(), "{sql}: {problems:?}");
@@ -2007,8 +2030,8 @@ fn a_nested_block_in_a_special_form_gives_its_calls_outward() {
 #[test]
 fn a_nested_block_in_a_function_argument_keeps_its_own_calls() {
     // The enclosing block does not look into a function call's arguments (an aggregation call's
-    // or another function's, including the comma form of SUBSTRING and TUPLEUNION), so the
-    // nested block computes its ORDER BY call over `x`.
+    // or another function's, including the comma form of SUBSTRING, TUPLEUNION, DATE_ADD and
+    // COLL_<agg>), so the nested block computes its ORDER BY call over `x`.
     for sql in [
         "SELECT VALUE SIZE((SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))) FROM t AS o",
         "SELECT VALUE COUNT((SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))) FROM t AS o",
@@ -2016,8 +2039,12 @@ fn a_nested_block_in_a_function_argument_keeps_its_own_calls() {
          FROM t AS o",
         "SELECT VALUE TUPLEUNION({'a': (SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))}) \
          FROM t AS o",
+        "SELECT VALUE DATE_ADD(day, (SELECT 1 AS v FROM <<1>> AS x ORDER BY SUM(x) LIMIT 1), \
+         DATE '2020-01-01') FROM t AS o",
+        "SELECT VALUE COLL_SUM((SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))) FROM t AS o",
     ] {
-        let (p, _) = plan_unchecked(sql);
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
         let dump = p.dump();
         // (`COUNT` is the enclosing block's own call.)
         let inputs = agg_inputs(&dump);
@@ -2030,12 +2057,20 @@ fn a_nested_block_in_a_function_argument_keeps_its_own_calls() {
     }
     // Calls after the function call are the enclosing block's again; `MOD(a, b)` is the
     // operator `a % b`, which the enclosing block looks into.
-    for sql in [
-        "SELECT VALUE [SIZE((SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))), \
-         (SELECT VALUE 1 FROM <<1>> AS y ORDER BY SUM(o.a))] FROM t AS o",
-        "SELECT VALUE MOD((SELECT VALUE 1 FROM <<1>> AS y ORDER BY SUM(o.a)), 2) FROM t AS o",
+    // (`%` of a bag and a number has no overload.)
+    for (sql, expected) in [
+        (
+            "SELECT VALUE [SIZE((SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))), \
+             (SELECT VALUE 1 FROM <<1>> AS y ORDER BY SUM(o.a))] FROM t AS o",
+            &[][..],
+        ),
+        (
+            "SELECT VALUE MOD((SELECT VALUE 1 FROM <<1>> AS y ORDER BY SUM(o.a)), 2) FROM t AS o",
+            &[ProblemCode::FunctionTypeMismatch][..],
+        ),
     ] {
-        let (p, _) = plan_unchecked(sql);
+        let (p, problems) = plan_unchecked(sql);
+        assert_eq!(problems, expected, "{sql}");
         let dump = p.dump();
         let inputs = agg_inputs(&dump);
         assert_eq!(
@@ -2047,6 +2082,18 @@ fn a_nested_block_in_a_function_argument_keeps_its_own_calls() {
             !inputs.contains(&"RelScan :: Rel[y: Int32]"),
             "{sql}: {dump}"
         );
+    }
+    // POSITION without IN is a function call (of no routine): the enclosing block computes no
+    // call in it, and is no aggregation.
+    for sql in [
+        "SELECT VALUE POSITION((SELECT 'a' AS v FROM <<1>> AS x ORDER BY SUM(x) LIMIT 1), 'abc') \
+         FROM t AS o",
+        "SELECT VALUE POSITION((SELECT 'a' AS v FROM <<1>> AS x ORDER BY SUM(x) LIMIT 1)) \
+         FROM t AS o",
+    ] {
+        let (p, problems) = plan_unchecked(sql);
+        assert_eq!(problems, [ProblemCode::FunctionNotFound], "{sql}");
+        assert!(agg_inputs(&p.dump()).is_empty(), "{sql}: {}", p.dump());
     }
     // A special form is not a function call: the enclosing block computes the call.
     let sql = "SELECT VALUE COALESCE((SELECT VALUE x FROM <<1>> AS x LIMIT COUNT(*)), 0) \

@@ -57,9 +57,16 @@ pub(crate) struct Converter<'p> {
     /// aggregation call and the special forms): a query block there does not give the calls of
     /// its `ORDER BY`, `LIMIT` and `OFFSET` to the enclosing block.
     in_call_args: bool,
-    /// While [`Converter::enclosing`] gives the enclosing block the calls being converted: this
-    /// block's own aggregation calls. A call in a function call's argument there stays this
-    /// block's, as the enclosing block does not look into the argument.
+    /// This block's own aggregation calls, while [`Converter::enclosing`] gives the enclosing
+    /// block the calls being converted. A call in a function call's argument there stays this
+    /// block's, as the enclosing block does not look into the argument. Its three states:
+    /// - `None`: not in [`Converter::enclosing`], so a call goes to `aggs`;
+    /// - `Some(None)`: in it, where this block computes no calls (its `LIMIT` and `OFFSET`), so a
+    ///   call in a function call's argument is read by name;
+    /// - `Some(Some(calls))`: in it, in this block's `ORDER BY`, so such a call is one of `calls`.
+    ///
+    /// (These are fields, not a pre-pass over the nested clauses, so that each call is still
+    /// converted once, where it is written.)
     own_aggs: Option<Option<Vec<AggCall>>>,
     /// The window function calls of the query block being converted, with their windows'
     /// partitions and sort keys, while converting its projection (the only clause whose window
@@ -385,8 +392,11 @@ impl<'p> Converter<'p> {
     /// clauses, or in such a nested query's ORDER BY, LIMIT or OFFSET, but not in an argument of a
     /// function call (other than the special forms, such as `CAST`, and `MOD`, which is the
     /// operator `%`), as the reference typer (release 1.6.1) plans them (no reference typing result
-    /// records one): the nested block reads them by name, as variables of the enclosing block (or
-    /// of its own aggregation, which binds the same names), and is not an aggregation for them.
+    /// records one): the nested block reads them by name, as variables of the enclosing block, and
+    /// is not an aggregation for them. A nested block that is an aggregation itself binds the same
+    /// names, so it reads its own calls instead: `ORDER BY SUM(o.a)` in `SELECT VALUE COUNT(*)
+    /// ...` sorts by the `COUNT(*)`. This is kept to match the reference typer. Within a clause,
+    /// the calls are numbered in the order of the text, a moved call among the clause's own.
     /// (The reference does not take the block's own calls from a function call's arguments either,
     /// as in `ABS(SUM(a))`; here it does, and no reference typing result records either: #838.) The
     /// aggregation also binds each GROUP BY key by its alias (else its binder, else `_n` for the
@@ -439,7 +449,7 @@ impl<'p> Converter<'p> {
     /// Runs `f` on the arguments of a function call (other than an aggregation call and the
     /// special forms), where a query block keeps the calls of its `ORDER BY`, `LIMIT` and
     /// `OFFSET` (see [`Converter::in_call_args`]).
-    pub(super) fn in_call_args<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn with_call_args<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let outer = std::mem::replace(&mut self.in_call_args, true);
         let out = f(self);
         self.in_call_args = outer;
@@ -634,7 +644,8 @@ impl<'p> Converter<'p> {
         let aggs = self.aggs.take().unwrap_or_default();
         // Where the enclosing block computes their calls, LIMIT and OFFSET are converted with the
         // ORDER BY, LIMIT first, as the enclosing block numbers their calls, and so also when
-        // this block is not converted. This block computes none of theirs.
+        // this block is not converted. This block computes none of theirs. (Elsewhere OFFSET is
+        // converted first, after the aggregation, so their problems come in the other order.)
         let moved = self.enclosing_aggs.is_some().then(|| {
             self.enclosing(|c| {
                 let limit = block.limit.map(|e| c.expr(e));
@@ -1356,7 +1367,7 @@ impl<'p> Converter<'p> {
                 for a in &c.node.args {
                     match &a.node {
                         ast::CallArg::Positional(e) => {
-                            let e = self.in_call_args(|cv| cv.expr(e));
+                            let e = self.with_call_args(|cv| cv.expr(e));
                             args.push(TupleUnionArg::Expr(e));
                         }
                         _ => return self.not_implemented("non-positional TUPLEUNION arguments"),
