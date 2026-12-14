@@ -612,6 +612,39 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
     Rel { op, ..rel }
 }
 
+/// The first part of each variable in `rex`, in nested query blocks too, but those of a query
+/// block that name a binding of an input of the operator they are read in (`i` in
+/// `SELECT VALUE i FROM <<x.a>> AS i`), which no name outside `rex` can be. Other names a query
+/// in `rex` binds (as qualifiers of its aggregation, or across a join) are still listed.
+pub(crate) fn free_var_roots<'a>(rex: &'a Rex, f: &mut dyn FnMut(&'a IdentPart)) {
+    fn rex_roots<'a>(rex: &'a Rex, bound: &[&'a str], f: &mut dyn FnMut(&'a IdentPart)) {
+        if let Rex::Var(id, _) = rex {
+            if let Some(p) = id.parts().next() {
+                if !bound.iter().any(|b| p.matches(b)) {
+                    f(p);
+                }
+            }
+        }
+        for_each_child(rex, &mut |c| match c {
+            Child::Rex(r) => rex_roots(r, bound, f),
+            Child::Rel(r) => rel_roots(r, bound, f),
+        });
+    }
+    fn rel_roots<'a>(rel: &'a Rel, bound: &[&'a str], f: &mut dyn FnMut(&'a IdentPart)) {
+        let mut inner = bound.to_vec();
+        for_each_rel_child(rel, &mut |c| {
+            if let Child::Rel(r) = c {
+                inner.extend(r.bindings.iter().map(String::as_str));
+            }
+        });
+        for_each_rel_child(rel, &mut |c| match c {
+            Child::Rex(r) => rex_roots(r, &inner, f),
+            Child::Rel(r) => rel_roots(r, bound, f),
+        });
+    }
+    rex_roots(rex, &[], f);
+}
+
 /// The first part of each variable in `rex`, in nested query blocks too.
 pub(crate) fn var_roots<'a>(rex: &'a Rex, f: &mut dyn FnMut(&'a IdentPart)) {
     fn rel_roots<'a>(rel: &'a Rel, f: &mut dyn FnMut(&'a IdentPart)) {

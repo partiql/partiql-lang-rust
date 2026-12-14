@@ -1566,7 +1566,7 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: 
         .iter()
         .map(|(k, _)| {
             let mut fields: Vec<IdentPart> = Vec::new();
-            internal::var_roots(k, &mut |p| {
+            internal::free_var_roots(k, &mut |p| {
                 let known = fields
                     .iter()
                     .any(|f| f == p && f.is_regular() == p.is_regular());

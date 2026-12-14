@@ -1135,7 +1135,7 @@ impl<'s> Typer<'s> {
         let (projection, nested) = scopes.split(at.saturating_add(1));
         let aggregated = nested.hidden_by_aggregations();
         let mut names = Vec::new();
-        internal::var_roots(written, &mut |p| names.push(p));
+        internal::free_var_roots(written, &mut |p| names.push(p));
         let text = |p: &IdentPart| shapes::text_units(p.text().len()).saturating_add(1);
         let lookups = names
             .iter()

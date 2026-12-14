@@ -6607,3 +6607,27 @@ fn a_key_read_where_no_nested_aggregation_hides_its_name_is_substituted() {
         "{sql}"
     );
 }
+
+#[test]
+fn a_name_the_keys_own_query_binds_is_not_a_name_of_the_key() {
+    // `i` is bound by the query in the key, so a nested block that binds `i` too does not make
+    // the key its own: the key is read, as where the nested block binds another name.
+    let captured = [
+        "SELECT VALUE (SELECT VALUE (SELECT VALUE i FROM <<x.a>> AS i) FROM <<1>> AS i) \
+         FROM t AS x GROUP BY (SELECT VALUE i FROM <<x.a>> AS i) AS k",
+        "SELECT VALUE (SELECT VALUE (SELECT VALUE i.a FROM t AS i WHERE i.a = x.a) \
+         FROM <<1>> AS i) FROM t AS x GROUP BY (SELECT VALUE i.a FROM t AS i WHERE i.a = x.a) AS k",
+    ]
+    .into_iter()
+    .filter(|sql| !plan(sql).1.is_empty())
+    .map(|sql| (sql, plan(sql).1))
+    .collect::<Vec<_>>();
+    assert!(captured.is_empty(), "{captured:#?}");
+    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE i FROM <<x.a>> AS i) FROM <<1>> AS i) \
+               FROM t AS x GROUP BY (SELECT VALUE i FROM <<x.a>> AS i) AS k";
+    assert_eq!(ty(sql), bag(bag(bag(int()))), "{sql}");
+    // A name the key reads from outside its query is still the nested block's own.
+    let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE i FROM <<x.a>> AS i) FROM <<1>> AS x) \
+               FROM t AS x GROUP BY (SELECT VALUE i FROM <<x.a>> AS i) AS k";
+    assert!(!plan(sql).1.is_empty(), "{sql}");
+}
