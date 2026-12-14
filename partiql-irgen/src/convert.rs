@@ -49,6 +49,25 @@ pub(crate) struct Converter<'p> {
     /// The aggregation calls of the query block being converted, while converting the clauses
     /// whose aggregation calls the block computes (its projection, `HAVING` and `ORDER BY`).
     aggs: Option<Vec<AggCall>>,
+    /// While converting a query block: the aggregation calls of the enclosing block, when the
+    /// block is in a clause whose calls the enclosing block computes. The enclosing block then
+    /// computes the calls of this block's `ORDER BY`, `LIMIT` and `OFFSET` too.
+    enclosing_aggs: Option<Vec<AggCall>>,
+    /// Whether the node being converted is in an argument of a function call (other than an
+    /// aggregation call and the special forms): a query block there does not give the calls of
+    /// its `ORDER BY`, `LIMIT` and `OFFSET` to the enclosing block.
+    in_call_args: bool,
+    /// This block's own aggregation calls, while [`Converter::enclosing`] gives the enclosing
+    /// block the calls being converted. A call in a function call's argument there stays this
+    /// block's, as the enclosing block does not look into the argument. Its three states:
+    /// - `None`: not in [`Converter::enclosing`], so a call goes to `aggs`;
+    /// - `Some(None)`: in it, where this block computes no calls (its `LIMIT` and `OFFSET`), so a
+    ///   call in a function call's argument is read by name;
+    /// - `Some(Some(calls))`: in it, in this block's `ORDER BY`, so such a call is one of `calls`.
+    ///
+    /// (These are fields, not a pre-pass over the nested clauses, so that each call is still
+    /// converted once, where it is written.)
+    own_aggs: Option<Option<Vec<AggCall>>>,
     /// The window function calls of the query block being converted, with their windows'
     /// partitions and sort keys, while converting its projection (the only clause whose window
     /// function calls it computes).
@@ -84,6 +103,9 @@ impl<'p> Converter<'p> {
             too_deep: false,
             limited: false,
             aggs: None,
+            enclosing_aggs: None,
+            in_call_args: false,
+            own_aggs: None,
             windows: None,
             windows_reported: HashSet::new(),
             no_windows: OUTSIDE_THE_PROJECTION,
@@ -369,21 +391,36 @@ impl<'p> Converter<'p> {
     /// A query block: FROM, WHERE, the aggregation and HAVING, ORDER BY, OFFSET, LIMIT and the
     /// projection (then DISTINCT), under a `SELECT VALUE`.
     ///
-    /// The aggregation calls in the projection, HAVING and ORDER BY (in that order, not in
-    /// nested query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation
-    /// binds; it also binds each GROUP BY key by its alias (else its binder, else `_n` for the
-    /// n-th key). In the projection only, each part equal to a key becomes a variable of the
+    /// The aggregation calls in the projection, HAVING and ORDER BY (in that order, not in nested
+    /// query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation binds. So do
+    /// the calls in the ORDER BY, LIMIT and OFFSET (in that order) of a query nested in those three
+    /// clauses, or in such a nested query's ORDER BY, LIMIT or OFFSET, but not in an argument of a
+    /// function call (other than the special forms, such as `CAST`, and `MOD`, which is the
+    /// operator `%`), as the reference typer (release 1.6.1) plans them (no reference typing result
+    /// records one): the nested block reads them by name, as variables of the enclosing block, and
+    /// is not an aggregation for them. A nested block that is an aggregation itself binds the same
+    /// names, so it reads its own calls instead: `ORDER BY SUM(o.a)` in `SELECT VALUE COUNT(*)
+    /// ...` sorts by the `COUNT(*)`. This is kept to match the reference typer. Within a clause,
+    /// the calls are numbered in the order of the text, a moved call among the clause's own.
+    /// (The reference does not take the block's own calls from a function call's arguments either,
+    /// as in `ABS(SUM(a))`; here it does, and no reference typing result records either: #838.)
+    ///
+    /// The aggregation also binds each GROUP BY key by its alias (else its binder, else `_n` for
+    /// the n-th key). In the projection only, each part equal to a key becomes a variable of the
     /// key's alias; in nested query blocks, a reference to the key that no nested binding
-    /// captures, unless a nested binding is the key's own name ([`substitute_keys`]). HAVING
-    /// and ORDER BY are not substituted. An
-    /// ORDER BY key that is a variable named like one select item's alias is that item's
-    /// expression as written, also not substituted, as the reference typing results type it:
-    /// `tpc_ds/query03` and `/query52` order by the alias of the key `item.i_brand_id`, whose
-    /// copy is an error node there (the aggregation's bindings are qualified by `dt`, and `item`
-    /// then names a table).
+    /// captures, unless a nested binding is the key's own name ([`substitute_keys`]). HAVING and
+    /// ORDER BY are not substituted. An ORDER BY key that is a variable named like one select
+    /// item's alias is that item's expression as written, also not substituted, as the reference
+    /// typing results type it: `tpc_ds/query03` and `/query52` order by the alias of the key
+    /// `item.i_brand_id`, whose copy is an error node there (the aggregation's bindings are
+    /// qualified by `dt`, and `item` then names a table).
     fn select(&mut self, sel: &ast::Select, block: &Block<'_>) -> Rex {
-        // A nested block's aggregations are its own.
-        let outer_aggs = self.aggs.take();
+        // A nested block's aggregations are its own, except those of its ORDER BY, LIMIT and
+        // OFFSET where the enclosing block computes the calls of the clause it is in, and the
+        // block is not in a function call's argument.
+        let held = std::mem::take(&mut self.in_call_args).then(|| self.aggs.take());
+        let outer_own = self.own_aggs.take();
+        let outer_aggs = std::mem::replace(&mut self.enclosing_aggs, self.aggs.take());
         // So are its window function calls, and the reason one is not planned where it is.
         let outer_windows = self.windows.take();
         let outer_reason = std::mem::replace(&mut self.no_windows, OUTSIDE_THE_PROJECTION);
@@ -391,9 +428,38 @@ impl<'p> Converter<'p> {
         let outer_names = self.non_rows.len();
         let out = self.select_at(sel, block);
         self.non_rows.truncate(outer_names);
-        self.aggs = outer_aggs;
+        self.aggs = std::mem::replace(&mut self.enclosing_aggs, outer_aggs);
+        self.own_aggs = outer_own;
+        if let Some(held) = held {
+            self.aggs = held;
+            self.in_call_args = true;
+        }
         self.windows = outer_windows;
         self.no_windows = outer_reason;
+        out
+    }
+
+    /// Runs `f` with the enclosing block's aggregation calls as the block's, when there are
+    /// any ([`Converter::enclosing_aggs`]), so that it computes the calls `f` converts.
+    fn enclosing<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.enclosing_aggs.is_none() {
+            return f(self);
+        }
+        let own = std::mem::replace(&mut self.aggs, self.enclosing_aggs.take());
+        let outer_own = self.own_aggs.replace(own);
+        let out = f(self);
+        let own = std::mem::replace(&mut self.own_aggs, outer_own).unwrap_or_default();
+        self.enclosing_aggs = std::mem::replace(&mut self.aggs, own);
+        out
+    }
+
+    /// Runs `f` on the arguments of a function call (other than an aggregation call and the
+    /// special forms), where a query block keeps the calls of its `ORDER BY`, `LIMIT` and
+    /// `OFFSET` (see [`Converter::in_call_args`]).
+    pub(super) fn with_call_args<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.in_call_args, true);
+        let out = f(self);
+        self.in_call_args = outer;
         out
     }
 
@@ -580,9 +646,19 @@ impl<'p> Converter<'p> {
         let outer = std::mem::replace(&mut self.no_windows, IN_ORDER_BY);
         let sort_keys = block
             .order_by
-            .map(|o| self.sort_keys(o, &sel.project.node.kind));
+            .map(|o| self.enclosing(|c| c.sort_keys(o, &sel.project.node.kind)));
         self.no_windows = outer;
         let aggs = self.aggs.take().unwrap_or_default();
+        // Where the enclosing block computes their calls, LIMIT and OFFSET are converted with the
+        // ORDER BY, LIMIT first, as the enclosing block numbers their calls, and so also when
+        // this block is not converted. This block computes none of theirs. (Elsewhere OFFSET is
+        // converted first, after the aggregation, so their problems come in the other order.)
+        let moved = self.enclosing_aggs.is_some().then(|| {
+            self.enclosing(|c| {
+                let limit = block.limit.map(|e| c.expr(e));
+                (block.offset.map(|e| c.expr(e)), limit)
+            })
+        });
 
         let Some((mut constructor, name)) = projection else {
             return Rex::Error;
@@ -705,13 +781,17 @@ impl<'p> Converter<'p> {
         if let Some(keys) = sort_keys {
             rel = over(rel, |r| RelOp::Sort(r, keys));
         }
+        let (offset, limit) = moved.unwrap_or_else(|| {
+            (
+                block.offset.map(|e| self.expr(e)),
+                block.limit.map(|e| self.expr(e)),
+            )
+        });
         // OFFSET precedes LIMIT.
-        if let Some(offset) = block.offset {
-            let offset = self.expr(offset);
+        if let Some(offset) = offset {
             rel = over(rel, |r| RelOp::Offset(r, offset));
         }
-        if let Some(limit) = block.limit {
-            let limit = self.expr(limit);
+        if let Some(limit) = limit {
             rel = over(rel, |r| RelOp::Limit(r, limit));
         }
         // EXCLUDE applies to the rows the projection reads.
@@ -1083,10 +1163,18 @@ impl<'p> Converter<'p> {
         }
         // An aggregation's arguments are not clauses of the query block.
         let aggs = self.aggs.take();
+        let own = self.own_aggs.take();
         let args: Vec<Rex> = exprs.into_iter().map(|e| self.expr(e)).collect();
         self.aggs = aggs;
+        self.own_aggs = own;
         let name = part(&c.func_name);
-        match &mut self.aggs {
+        // In a function call's argument, a call the enclosing block would compute is this
+        // block's own (a variable of its aggregation, or a call by name where it computes none).
+        let target = match &mut self.own_aggs {
+            Some(own) if self.in_call_args => own,
+            _ => &mut self.aggs,
+        };
+        match target {
             Some(aggs) => {
                 let var =
                     Identifier::new(vec![], IdentPart::delimited(format!("$agg_{}", aggs.len())));
@@ -1309,7 +1397,10 @@ impl<'p> Converter<'p> {
                 let mut args = Vec::new();
                 for a in &c.node.args {
                     match &a.node {
-                        ast::CallArg::Positional(e) => args.push(TupleUnionArg::Expr(self.expr(e))),
+                        ast::CallArg::Positional(e) => {
+                            let e = self.with_call_args(|cv| cv.expr(e));
+                            args.push(TupleUnionArg::Expr(e));
+                        }
                         _ => return self.not_implemented("non-positional TUPLEUNION arguments"),
                     }
                 }
