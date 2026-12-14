@@ -355,6 +355,8 @@ impl Converter<'_> {
             },
             "SUBSTRING" => self.substring(c),
             "EXTRACT" => self.extract(args),
+            // `MOD(a, b)` is the operator `a % b`, not a function call.
+            "MOD" if args.len() == 2 => self.routine(c),
             "DATE_ADD" | "DATE_DIFF" => self.in_call_args(|cv| cv.date_fn(&special, c)),
             "OVERLAY" => self.not_implemented("OVERLAY"),
             s if s.starts_with("COLL_") && COLL_AGGS.contains(&&s[5..]) => {
@@ -521,7 +523,7 @@ impl Converter<'_> {
             _ => None,
         };
         let Some((x, s, l)) = parts else {
-            return self.routine(c);
+            return self.in_call_args(|cv| cv.routine(c));
         };
         let x = self.expr(x);
         let start = match s {

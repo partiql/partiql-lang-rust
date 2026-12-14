@@ -378,11 +378,13 @@ impl<'p> Converter<'p> {
     /// nested query blocks) become the variables `$agg_0`, `$agg_1`, ... that the aggregation
     /// binds. So do the calls in the ORDER BY, LIMIT and OFFSET (in that order) of a query nested
     /// in those three clauses, or in such a nested query's ORDER BY, LIMIT or OFFSET, but not in
-    /// an argument of a function call (other than the special forms, such as `CAST`), as the
-    /// reference typer (release 1.6.1) plans them (no reference typing result records one): the
-    /// nested block reads them by name, as variables of the enclosing block (or of its own
-    /// aggregation, which binds the same names), and is not an aggregation for them. The
-    /// aggregation also binds each GROUP BY key by its alias (else its binder, else `_n` for the
+    /// an argument of a function call (other than the special forms, such as `CAST`, and `MOD`,
+    /// which is the operator `%`), as the reference typer (release 1.6.1) plans them (no
+    /// reference typing result records one): the nested block reads them by name, as variables
+    /// of the enclosing block (or of its own aggregation, which binds the same names), and is
+    /// not an aggregation for them. (The reference does not take the block's own calls from a
+    /// function call's arguments either, as in `ABS(SUM(a))`; here it does, and no reference
+    /// typing result records either.) The aggregation also binds each GROUP BY key by its alias (else its binder, else `_n` for the
     /// n-th key). In the projection only, each part equal to a key becomes a variable of the
     /// key's alias, also in nested query blocks, except a key whose variable starts with a name
     /// the nested block binds itself. HAVING and ORDER BY are not substituted. An
@@ -1337,7 +1339,10 @@ impl<'p> Converter<'p> {
                 let mut args = Vec::new();
                 for a in &c.node.args {
                     match &a.node {
-                        ast::CallArg::Positional(e) => args.push(TupleUnionArg::Expr(self.expr(e))),
+                        ast::CallArg::Positional(e) => {
+                            let e = self.in_call_args(|cv| cv.expr(e));
+                            args.push(TupleUnionArg::Expr(e));
+                        }
                         _ => return self.not_implemented("non-positional TUPLEUNION arguments"),
                     }
                 }

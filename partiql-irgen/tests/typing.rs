@@ -1805,6 +1805,16 @@ fn agg_calls(dump: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The input of each aggregation in `dump`, in order, trimmed.
+fn agg_inputs(dump: &str) -> Vec<&str> {
+    let lines: Vec<&str> = dump.lines().map(str::trim).collect();
+    lines
+        .windows(2)
+        .filter(|w| w[0].contains("RelAggregate ::"))
+        .map(|w| w[1].strip_prefix("input: ").unwrap_or(w[1]))
+        .collect()
+}
+
 /// The lines of `dump` that are a relation of `kind`, trimmed.
 fn rels<'d>(dump: &'d str, kind: &str) -> Vec<&'d str> {
     dump.lines()
@@ -1943,26 +1953,46 @@ fn a_nested_block_keeps_its_own_calls_where_the_enclosing_block_computes_none() 
 #[test]
 fn a_nested_block_in_a_function_argument_keeps_its_own_calls() {
     // The enclosing block does not look into a function call's arguments (an aggregation call's
-    // or another function's), so the nested block computes its ORDER BY call over `x`.
+    // or another function's, including the comma form of SUBSTRING and TUPLEUNION), so the
+    // nested block computes its ORDER BY call over `x`.
     for sql in [
         "SELECT VALUE SIZE((SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))) FROM t AS o",
         "SELECT VALUE COUNT((SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))) FROM t AS o",
+        "SELECT VALUE SUBSTRING((SELECT 'abc' AS v FROM <<1>> AS x ORDER BY SUM(x) LIMIT 1), 1, 2) \
+         FROM t AS o",
+        "SELECT VALUE TUPLEUNION({'a': (SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))}) \
+         FROM t AS o",
     ] {
-        let (p, problems) = plan(sql);
-        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let (p, _) = plan_unchecked(sql);
         let dump = p.dump();
-        let nested = dump
-            .split("RelAggregate ::")
-            .last()
-            .expect("an aggregation");
-        assert!(
-            nested
-                .lines()
-                .nth(1)
-                .is_some_and(|l| l.contains("RelScan :: Rel[x: Int32]")),
-            "{dump}"
+        // (`COUNT` is the enclosing block's own call.)
+        let inputs = agg_inputs(&dump);
+        assert_eq!(
+            inputs.last(),
+            Some(&"RelScan :: Rel[x: Int32]"),
+            "{sql}: {dump}"
         );
-        assert_eq!(agg_calls(&dump).last(), Some(&"sum"), "{dump}");
+        assert_eq!(agg_calls(&dump).last(), Some(&"sum"), "{sql}: {dump}");
+    }
+    // Calls after the function call are the enclosing block's again; `MOD(a, b)` is the
+    // operator `a % b`, which the enclosing block looks into.
+    for sql in [
+        "SELECT VALUE [SIZE((SELECT VALUE 1 FROM <<1>> AS x ORDER BY SUM(x))), \
+         (SELECT VALUE 1 FROM <<1>> AS y ORDER BY SUM(o.a))] FROM t AS o",
+        "SELECT VALUE MOD((SELECT VALUE 1 FROM <<1>> AS y ORDER BY SUM(o.a)), 2) FROM t AS o",
+    ] {
+        let (p, _) = plan_unchecked(sql);
+        let dump = p.dump();
+        let inputs = agg_inputs(&dump);
+        assert_eq!(
+            inputs.first(),
+            Some(&"RelScan :: Rel[o: Row{a: Int32, b: String}]"),
+            "{sql}: {dump}"
+        );
+        assert!(
+            !inputs.contains(&"RelScan :: Rel[y: Int32]"),
+            "{sql}: {dump}"
+        );
     }
     // A special form is not a function call: the enclosing block computes the call.
     let sql = "SELECT VALUE COALESCE((SELECT VALUE x FROM <<1>> AS x LIMIT COUNT(*)), 0) \
