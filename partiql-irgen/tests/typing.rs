@@ -1951,6 +1951,60 @@ fn a_nested_block_keeps_its_own_calls_where_the_enclosing_block_computes_none() 
 }
 
 #[test]
+fn a_call_in_a_function_argument_of_a_nested_clause_is_the_nested_blocks() {
+    // The enclosing block does not look into `ABS(...)`, so a call there stays the nested
+    // block's: in ORDER BY a call of its own aggregation, in LIMIT a call by name (the block
+    // computes none of its LIMIT's calls), and the enclosing block is no aggregation.
+    let sql = "SELECT VALUE (SELECT VALUE 1 FROM <<1, 2>> AS x ORDER BY ABS(SUM(x))) FROM t AS o";
+    let (p, problems) = plan(sql);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dump = p.dump();
+    assert_eq!(agg_inputs(&dump), ["RelScan :: Rel[x: Int32]"], "{dump}");
+    let sql = "SELECT VALUE (SELECT VALUE x FROM <<1>> AS x LIMIT ABS(COUNT(*))) FROM t AS o";
+    let (p, problems) = plan(sql);
+    assert_eq!(
+        problems,
+        [ProblemCode::FunctionNotFound, ProblemCode::TypeUnexpected]
+    );
+    assert!(agg_inputs(&p.dump()).is_empty(), "{}", p.dump());
+    // A sibling call outside the function call is still the enclosing block's.
+    let sql = "SELECT VALUE (SELECT VALUE x FROM <<1>> AS x ORDER BY ABS(SUM(o.a)), MAX(o.a)) \
+               FROM t AS o";
+    let (p, _) = plan_unchecked(sql);
+    let dump = p.dump();
+    assert_eq!(
+        agg_inputs(&dump),
+        [
+            "RelScan :: Rel[o: Row{a: Int32, b: String}]",
+            "RelScan :: Rel[x: Int32]"
+        ],
+        "{dump}"
+    );
+    assert_eq!(agg_calls(&dump), ["max", "sum"], "{dump}");
+}
+
+#[test]
+fn a_nested_block_in_a_special_form_gives_its_calls_outward() {
+    // NULLIF, TRIM and EXTRACT are not function calls, so the enclosing block looks into them
+    // (as it does into COALESCE and MOD).
+    for sql in [
+        "SELECT VALUE NULLIF((SELECT 1 AS v FROM <<1>> AS y LIMIT COUNT(*)), 0) FROM t AS o",
+        "SELECT VALUE TRIM((SELECT 'a' AS v FROM <<1>> AS y LIMIT COUNT(*))) FROM t AS o",
+        "SELECT VALUE EXTRACT(YEAR FROM (SELECT DATE '2020-01-01' AS v FROM <<1>> AS y \
+         LIMIT COUNT(*))) FROM t AS o",
+    ] {
+        let (p, problems) = plan(sql);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+        let dump = p.dump();
+        assert_eq!(
+            agg_inputs(&dump),
+            ["RelScan :: Rel[o: Row{a: Int32, b: String}]"],
+            "{sql}: {dump}"
+        );
+    }
+}
+
+#[test]
 fn a_nested_block_in_a_function_argument_keeps_its_own_calls() {
     // The enclosing block does not look into a function call's arguments (an aggregation call's
     // or another function's, including the comma form of SUBSTRING and TUPLEUNION), so the

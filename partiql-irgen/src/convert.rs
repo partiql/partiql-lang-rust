@@ -57,6 +57,10 @@ pub(crate) struct Converter<'p> {
     /// aggregation call and the special forms): a query block there does not give the calls of
     /// its `ORDER BY`, `LIMIT` and `OFFSET` to the enclosing block.
     in_call_args: bool,
+    /// While [`Converter::enclosing`] gives the enclosing block the calls being converted: this
+    /// block's own aggregation calls. A call in a function call's argument there stays this
+    /// block's, as the enclosing block does not look into the argument.
+    own_aggs: Option<Option<Vec<AggCall>>>,
     /// The window function calls of the query block being converted, with their windows'
     /// partitions and sort keys, while converting its projection (the only clause whose window
     /// function calls it computes).
@@ -94,6 +98,7 @@ impl<'p> Converter<'p> {
             aggs: None,
             enclosing_aggs: None,
             in_call_args: false,
+            own_aggs: None,
             windows: None,
             windows_reported: HashSet::new(),
             no_windows: OUTSIDE_THE_PROJECTION,
@@ -397,6 +402,7 @@ impl<'p> Converter<'p> {
         // OFFSET where the enclosing block computes the calls of the clause it is in, and the
         // block is not in a function call's argument.
         let held = std::mem::take(&mut self.in_call_args).then(|| self.aggs.take());
+        let outer_own = self.own_aggs.take();
         let outer_aggs = std::mem::replace(&mut self.enclosing_aggs, self.aggs.take());
         // So are its window function calls, and the reason one is not planned where it is.
         let outer_windows = self.windows.take();
@@ -406,6 +412,7 @@ impl<'p> Converter<'p> {
         let out = self.select_at(sel, block);
         self.non_rows.truncate(outer_names);
         self.aggs = std::mem::replace(&mut self.enclosing_aggs, outer_aggs);
+        self.own_aggs = outer_own;
         if let Some(held) = held {
             self.aggs = held;
             self.in_call_args = true;
@@ -422,7 +429,9 @@ impl<'p> Converter<'p> {
             return f(self);
         }
         let own = std::mem::replace(&mut self.aggs, self.enclosing_aggs.take());
+        let outer_own = std::mem::replace(&mut self.own_aggs, Some(own));
         let out = f(self);
+        let own = std::mem::replace(&mut self.own_aggs, outer_own).unwrap_or_default();
         self.enclosing_aggs = std::mem::replace(&mut self.aggs, own);
         out
     }
@@ -622,16 +631,16 @@ impl<'p> Converter<'p> {
             .order_by
             .map(|o| self.enclosing(|c| c.sort_keys(o, &sel.project.node.kind)));
         self.no_windows = outer;
+        let aggs = self.aggs.take().unwrap_or_default();
         // Where the enclosing block computes their calls, LIMIT and OFFSET are converted with the
         // ORDER BY, LIMIT first, as the enclosing block numbers their calls, and so also when
-        // this block is not converted.
+        // this block is not converted. This block computes none of theirs.
         let moved = self.enclosing_aggs.is_some().then(|| {
             self.enclosing(|c| {
                 let limit = block.limit.map(|e| c.expr(e));
                 (block.offset.map(|e| c.expr(e)), limit)
             })
         });
-        let aggs = self.aggs.take().unwrap_or_default();
 
         let Some((mut constructor, name)) = projection else {
             return Rex::Error;
@@ -1112,10 +1121,18 @@ impl<'p> Converter<'p> {
         }
         // An aggregation's arguments are not clauses of the query block.
         let aggs = self.aggs.take();
+        let own = self.own_aggs.take();
         let args: Vec<Rex> = exprs.into_iter().map(|e| self.expr(e)).collect();
         self.aggs = aggs;
+        self.own_aggs = own;
         let name = part(&c.func_name);
-        match &mut self.aggs {
+        // In a function call's argument, a call the enclosing block would compute is this
+        // block's own (a variable of its aggregation, or a call by name where it computes none).
+        let target = match &mut self.own_aggs {
+            Some(own) if self.in_call_args => own,
+            _ => &mut self.aggs,
+        };
+        match target {
             Some(aggs) => {
                 let var =
                     Identifier::new(vec![], IdentPart::delimited(format!("$agg_{}", aggs.len())));
