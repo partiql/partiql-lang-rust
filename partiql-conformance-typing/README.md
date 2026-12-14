@@ -26,7 +26,7 @@ Two levels are checked:
   without the `examples` catalog, and with the source names of the 13 columns the shared
   catalogs name after their resolved type (`catalog::SOURCE_COLUMN_NAMES`). Loaded so, every
   table a reference plan scans has the type that plan gives it (`tests/data.rs`), and each of
-  their 54 tables equals what its removed source schema resolved to (checked once, when the
+  the 54 tables so loaded equals what its removed source schema resolved to (checked once, when the
   schemas were removed). The one other source schema in the manifest,
   `pql` `main.closed_ordered_duplicates_struct`, is not in the shared catalogs: the format does
   not distinguish ordered from unordered closed rows, so it would be written with the same type

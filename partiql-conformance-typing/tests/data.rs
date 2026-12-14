@@ -75,6 +75,40 @@ fn loads_every_catalog() {
     assert_eq!(names.iter().map(|(_, n)| n).sum::<usize>(), 54);
 }
 
+/// The shared catalogs hold every source schema the manifest lists but one, the ordered variant
+/// of `main.closed_duplicates_struct`, which the format writes with the same type (see README).
+#[test]
+fn shared_tables_are_the_manifest_schemas_but_one() {
+    let g = golden();
+    let cats = catalog::load().expect("catalogs load");
+    // A table as `<catalog>/<namespace levels>/<name>`.
+    let loaded: BTreeSet<String> = cats
+        .iter()
+        .flat_map(|c| {
+            c.tables().iter().map(move |t| {
+                let parts: Vec<&str> = t.name().parts().collect();
+                format!("{}/{}", c.name(), parts.join("/"))
+            })
+        })
+        .collect();
+    // A manifest schema path is `catalogs/default/<catalog>/..` or `catalogs/<catalog>/..`.
+    let listed: BTreeSet<String> = g
+        .manifest
+        .catalogs
+        .iter()
+        .map(|(p, _)| {
+            let p = p.strip_prefix("catalogs/").expect("catalogs/ path");
+            let p = p.strip_prefix("default/").unwrap_or(p);
+            p.strip_suffix(".ion").expect(".ion path").to_string()
+        })
+        .collect();
+    assert_eq!(listed.len(), 55);
+    let extra: Vec<&String> = loaded.difference(&listed).collect();
+    assert!(extra.is_empty(), "{extra:?}");
+    let missing: Vec<&String> = listed.difference(&loaded).collect();
+    assert_eq!(missing, ["pql/main/closed_ordered_duplicates_struct"]);
+}
+
 fn tables(n: &J, out: &mut Vec<(Vec<String>, usize)>) {
     if n["k"] == "RexTable" {
         let parts = n["a"]["table"]

@@ -6,7 +6,8 @@
 //! types the reference test fixtures resolve to. Two things differ from what the records were
 //! planned against, and [`load`] undoes both: the shared catalogs add an `examples` catalog of
 //! their own, and they name some columns after their resolved type
-//! ([`SOURCE_COLUMN_NAMES`]).
+//! ([`SOURCE_COLUMN_NAMES`]). A third difference is not undone: the shared catalogs leave out
+//! `pql` `main.closed_ordered_duplicates_struct`, which no record scans.
 
 use std::fmt;
 use std::sync::Arc;
