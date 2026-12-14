@@ -24,6 +24,7 @@ use crate::parse::parse_util::{
     is_i64_min_magnitude,
     in_rhs,
     unescape_quoted_ident,
+    unescape_string,
     is_window_function,
     is_datetime_type,
     named_type,
@@ -1575,7 +1576,7 @@ ExprTerm: Synth<ast::Expr> = {
     // `INTERVAL <sign> <string> <qualifier>`: a minus sign before the string
     // applies to the literal, a plus sign is dropped
     <lo:@L> "INTERVAL" <neg:IntervalSign> <ls:@L> <s:"String"> <q:IntervalQualifier> <hi:@R> => {
-        let lit = ast::Lit::TypedLit(s.to_owned(), ast::Type::IntervalType(q));
+        let lit = ast::Lit::TypedLit(unescape_string(s), ast::Type::IntervalType(q));
         // the literal spans `INTERVAL` too when the sign is dropped
         let lit = ast::Expr::Lit(state.node(lit, if neg { ls..hi } else { lo..hi }));
         if neg {
@@ -1913,7 +1914,7 @@ PathStep: ast::PathStep = {
 
 PathExprVarRef: ast::Expr = {
     <lo:@L> <s:"String"> <hi:@R> => ast::Expr::VarRef(state.node(ast::VarRef {
-            name: ast::SymbolPrimitive { value: s.to_owned(), case: ast::CaseSensitivity::CaseInsensitive },
+            name: ast::SymbolPrimitive { value: unescape_string(s), case: ast::CaseSensitivity::CaseInsensitive },
             qualifier: ast::ScopeQualifier::Unqualified
         }, lo..hi)),
     <VarRefExpr>,
@@ -1975,7 +1976,7 @@ ExcludePathStep: ast::ExcludePathStep = {
         ast::ExcludePathStep::PathIndex( state.node(l, lo..hi) )
     },
     "[" <lo:@L> <s:"String"> <hi:@R> "]" => {
-        let sym = ast::SymbolPrimitive { value: s.to_string(), case: ast::CaseSensitivity::CaseSensitive };
+        let sym = ast::SymbolPrimitive { value: unescape_string(s), case: ast::CaseSensitivity::CaseSensitive };
         ast::ExcludePathStep::PathProject( state.node(sym, lo..hi) )
     },
 }
@@ -2006,7 +2007,7 @@ LiteralScalar: ast::Lit = {
 }
 #[inline]
 LiteralString: ast::Lit = {
-    <s:"String"> => ast::Lit::CharStringLit(s.to_owned()),
+    <s:"String"> => ast::Lit::CharStringLit(unescape_string(s)),
 }
 #[inline]
 LiteralBool: ast::Lit = {
@@ -2240,10 +2241,10 @@ TwoWordTypeName: ast::Type = {
 
 #[inline]
 TypedLiteral: ast::Lit = {
-    <ty:TypeName> <s:"String"> => ast::Lit::TypedLit(s.to_owned(), ty),
+    <ty:TypeName> <s:"String"> => ast::Lit::TypedLit(unescape_string(s), ty),
     // `INTERVAL <string> <qualifier>`; for the
     // optional sign before the string, see `ExprTerm`
-    "INTERVAL" <s:"String"> <q:IntervalQualifier> => ast::Lit::TypedLit(s.to_owned(), ast::Type::IntervalType(q)),
+    "INTERVAL" <s:"String"> <q:IntervalQualifier> => ast::Lit::TypedLit(unescape_string(s), ast::Type::IntervalType(q)),
     // TODO we could support postgres-style literals with the following:
     //<s:"String"> "::" <ty:TypeName> => ast::Lit::TypedLit(s.to_owned(), ty),
 }
