@@ -134,6 +134,11 @@ impl Typer<'_> {
                 Err(e) => self.report(ProblemCode::InternalError, e.to_string()),
             }
         }
+        // Retyping the plan checks each exclusion again and finds it matches nothing (see
+        // [`super::with`]).
+        if self.opaque == 0 {
+            self.recurring_exclusions = self.recurring_exclusions.saturating_add(exclusions.len());
+        }
         let ty = RelType::new(fields, ordered);
         TypedRel {
             rel: IrRel::exclude(ty, input.rel, exclusions),
