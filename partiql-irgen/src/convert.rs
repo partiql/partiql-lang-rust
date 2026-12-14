@@ -24,8 +24,8 @@ use partiql_value::Value;
 use rust_decimal::Decimal;
 
 use crate::internal::{
-    self, AggCall, CollKind, ExcludePath, ExcludeStep, GroupId, JoinKind, LitType, Rel, RelOp, Rex,
-    SetKind, SortKey, TupleUnionArg, VarScope, WindowCall,
+    self, AggCall, CollKind, ExcludePath, ExcludeStep, JoinKind, LitType, Rel, RelOp, Rex, SetKind,
+    SortKey, TupleUnionArg, VarScope, WindowCall,
 };
 use crate::normalize::{
     binder, is_session_attribute, select_item_counter, star_operand, StarOperand,
@@ -73,9 +73,6 @@ pub(crate) struct Converter<'p> {
     copied: usize,
     /// Whether the work limit was reported (it is reported once).
     overworked: bool,
-    /// The number of aggregations converted so far: the next one's number
-    /// ([`RelOp::Aggregate`]).
-    groups: u32,
 }
 
 impl<'p> Converter<'p> {
@@ -94,7 +91,6 @@ impl<'p> Converter<'p> {
             work: 0,
             copied: 0,
             overworked: false,
-            groups: 0,
         }
     }
 
@@ -614,39 +610,50 @@ impl<'p> Converter<'p> {
             } else {
                 internal::node_count(&constructor)
             };
-            // A key read in a nested block holds the first names of the key's variables, which
-            // the typer compares with the nested block's bindings: one unit per name of up to a
-            // name's length.
+            // A key read in a nested block holds its alias and the first names of the key's free
+            // variables, which the typer compares with the nested block's bindings: one unit per
+            // name of up to a name's length. Finding those names, once per key, is work too.
             let nested = !star && internal::has_query(&constructor);
+            let mut found = 0usize;
+            let names: Vec<KeyNames> = groups
+                .iter()
+                .map(|(g, _)| {
+                    if !nested {
+                        return KeyNames::default();
+                    }
+                    let (names, cost) = key_names(g, &rel.bindings);
+                    found = found.saturating_add(cost);
+                    names
+                })
+                .collect();
             let key_parts: usize = groups
                 .iter()
-                .map(|(g, alias)| {
-                    let mut units = internal::node_count(g);
-                    if nested {
-                        let text = |len| crate::typer::shapes::text_units(len);
-                        units = units.saturating_add(text(alias.len()));
-                        internal::var_roots(g, &mut |p| {
-                            units = units.saturating_add(text(p.text().len()));
-                        });
-                    }
-                    units
+                .zip(&names)
+                .map(|((g, alias), names)| {
+                    let text = |len| crate::typer::shapes::text_units(len);
+                    names
+                        .names
+                        .iter()
+                        .chain(&names.fields)
+                        .map(|p| text(p.text().len()))
+                        .fold(
+                            internal::node_count(g).saturating_add(text(alias.len())),
+                            usize::saturating_add,
+                        )
                 })
                 .fold(0, usize::saturating_add);
             constructor = if star {
                 constructor
-            } else if self.charge(parts.saturating_mul(key_parts)) {
-                substitute_keys(constructor, &groups, &rel.bindings, GroupId(self.groups))
+            } else if self.charge(found) && self.charge(parts.saturating_mul(key_parts)) {
+                substitute_keys(constructor, &groups, &names)
             } else {
                 Rex::Error
             };
-            let group = GroupId(self.groups);
-            self.groups = self.groups.saturating_add(1);
             rel = Rel {
                 op: RelOp::Aggregate(
                     Box::new(rel),
                     aggs,
                     groups.into_iter().map(|(g, _)| g).collect(),
-                    group,
                 ),
                 bindings,
                 qualifier,
@@ -834,9 +841,9 @@ impl<'p> Converter<'p> {
             // Looking a name up among the aliases (each comparison up to the name's length) is
             // work the plan size bounds.
             let lookup = match expr {
-                ast::Expr::VarRef(v) => aliases
-                    .len()
-                    .saturating_mul(1 + crate::typer::shapes::text_units(v.node.name.value.len())),
+                ast::Expr::VarRef(v) => {
+                    crate::typer::shapes::lookup_units(aliases.len(), v.node.name.value.len())
+                }
                 _ => 0,
             };
             if !self.charge(lookup) {
@@ -1514,22 +1521,49 @@ fn qualifier_of(expr: &ast::Expr) -> Option<Vec<String>> {
     (!parts.is_empty()).then_some(parts)
 }
 
+/// The first names of a GROUP BY key's free variables ([`internal::free_var_roots`]), each
+/// once, and those of them that name no FROM source of the grouped block (implicit attributes).
+#[derive(Debug, Clone, Default)]
+struct KeyNames {
+    names: Vec<IdentPart>,
+    fields: Vec<IdentPart>,
+}
+
+/// The [`KeyNames`] of the key `key` of a block whose FROM sources are `sources`, and the work
+/// finding them took.
+fn key_names(key: &Rex, sources: &[String]) -> (KeyNames, usize) {
+    let mut out = KeyNames::default();
+    let mut cost = internal::free_var_roots(key, &mut |p| {
+        let known = out
+            .names
+            .iter()
+            .any(|n| n == p && n.is_regular() == p.is_regular());
+        if !known {
+            out.names.push(p.clone());
+        }
+    });
+    let n = out.names.len();
+    cost = cost.saturating_add(n.saturating_mul(n.saturating_add(sources.len())));
+    out.fields = out
+        .names
+        .iter()
+        .filter(|p| !sources.iter().any(|s| p.matches(s)))
+        .cloned()
+        .collect();
+    (out, cost)
+}
+
 /// `rex` with each part equal to a GROUP BY key (the last of equal keys) replaced, children
 /// first: in the grouped block's own projection by a local variable of the key's alias, in a
-/// query block nested in it by a [`Rex::GroupKey`] of aggregation `group`, which the typer
-/// reads from the grouped projection's scope, so that no nested binding captures it (#795).
-/// The typer keeps a nested reference as written where a nested binding is named like a first
-/// name of one of the key's variables (variables in queries in the key count too), or, for a
-/// first name that is none of `sources` (the grouped block's FROM sources, so an implicit
-/// attribute, a field of one), where a nested binding may have that field: there the name is
+/// query block nested in it by a [`Rex::GroupKey`] of its depth, which the typer reads from the
+/// grouped projection's scope, so that no nested binding captures it (#795). The typer keeps a
+/// nested reference as written where a nested binding is named like one of the key's `names`,
+/// or, for one of its `fields`, where a nested binding may have that field: there the name is
 /// the nested block's own.
-fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: GroupId) -> Rex {
+fn substitute_keys(rex: Rex, keys: &[(Rex, String)], names: &[KeyNames]) -> Rex {
     struct Keys<'k> {
         keys: &'k [(Rex, String)],
-        /// For each key, the first names of its variables that name no FROM source of the
-        /// grouped block (implicit attributes).
-        fields: Vec<Vec<IdentPart>>,
-        group: GroupId,
+        names: &'k [KeyNames],
         /// The depth in nested query blocks of the part being rewritten.
         nested: usize,
     }
@@ -1538,10 +1572,10 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: 
             let key = self
                 .keys
                 .iter()
-                .zip(&self.fields)
+                .zip(self.names)
                 .rev()
                 .find(|((k, _), _)| internal::same(k, &r));
-            let Some(((_, alias), fields)) = key else {
+            let Some(((_, alias), names)) = key else {
                 return r;
             };
             let alias = IdentPart::regular(alias.clone());
@@ -1549,10 +1583,11 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: 
                 return Rex::Var(Identifier::new(vec![], alias), VarScope::Local);
             }
             Rex::GroupKey {
-                group: self.group,
+                depth: u32::try_from(self.nested).unwrap_or(u32::MAX),
                 alias,
                 written: Box::new(r),
-                fields: fields.clone(),
+                names: names.names.clone(),
+                fields: names.fields.clone(),
             }
         }
         fn enter(&mut self, _: &Rel) {
@@ -1562,25 +1597,9 @@ fn substitute_keys(rex: Rex, keys: &[(Rex, String)], sources: &[String], group: 
             self.nested -= 1;
         }
     }
-    let fields = keys
-        .iter()
-        .map(|(k, _)| {
-            let mut fields: Vec<IdentPart> = Vec::new();
-            internal::free_var_roots(k, &mut |p| {
-                let known = fields
-                    .iter()
-                    .any(|f| f == p && f.is_regular() == p.is_regular());
-                if !known && !sources.iter().any(|s| p.matches(s)) {
-                    fields.push(p.clone());
-                }
-            });
-            fields
-        })
-        .collect();
     let mut f = Keys {
         keys,
-        fields,
-        group,
+        names,
         nested: 0,
     };
     internal::rewrite_bottom_up(rex, &mut f)

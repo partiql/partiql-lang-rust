@@ -43,7 +43,6 @@ mod setops;
 pub(crate) mod shapes;
 mod with;
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use partiql_catalog::typed::{resolve_table, IdentPart, Identifier, ResolveError, Session};
@@ -132,10 +131,11 @@ pub(crate) struct Typer<'s> {
     /// Why a set operation's side could not be retyped, and the names of the fields it sits in
     /// (innermost first, the column last), for its message.
     declined: Option<(String, Vec<String>)>,
-    /// For each aggregation typed so far, by its number, the index among the scopes of the scope
-    /// its query block's projection sees (the aggregation's bindings), which a
-    /// [`Rex::GroupKey`] reads.
-    grouped: HashMap<u32, usize>,
+    /// For each nested query block (`SELECT`, subquery, `PIVOT`) being typed, innermost last,
+    /// the number of scopes around it. A [`Rex::GroupKey`] `depth` blocks below a grouped
+    /// projection reads the scopes around the `depth`-th block out: the projection's, as
+    /// conversion counts the same blocks between the two.
+    blocks: Vec<usize>,
 }
 
 impl<'s> Typer<'s> {
@@ -163,7 +163,7 @@ impl<'s> Typer<'s> {
             in_element: false,
             inlined: false,
             declined: None,
-            grouped: HashMap::new(),
+            blocks: Vec::new(),
         }
     }
 
@@ -386,11 +386,7 @@ impl<'s> Typer<'s> {
             RelOp::Join(left, right, condition, kind) => {
                 self.join(left, right, condition, *kind, outer)
             }
-            RelOp::Aggregate(input, calls, groups, group) => {
-                // The projection over the aggregation sees the scopes `outer` with its bindings
-                // as the next (a HAVING, ORDER BY, LIMIT, OFFSET or EXCLUDE between them passes
-                // the same scopes down), so at the index of `outer`'s length.
-                self.grouped.insert(group.0, outer.len());
+            RelOp::Aggregate(input, calls, groups) => {
                 self.aggregate(rel, input, calls, groups, outer)
             }
             RelOp::Sort(input, keys) => {
@@ -479,9 +475,16 @@ impl<'s> Typer<'s> {
                 missing: Missing::No,
             };
         }
+        let block = matches!(rex, Rex::Select(_) | Rex::Subquery(_) | Rex::Pivot(_));
+        if block {
+            self.blocks.push(scopes.len());
+        }
         let t = self.deeper(usize::from(own_level(rex)), |t| {
             t.rex_at(rex, scopes, strategy)
         });
+        if block {
+            self.blocks.pop();
+        }
         // The node is built already; past the limit, the next expression typed is an error node.
         self.charge(
             shapes::size(t.rex.ty())
@@ -531,11 +534,12 @@ impl<'s> Typer<'s> {
             Rex::Table(name, schema) => Typed::of(IrRex::table(schema.clone(), name.clone())),
             Rex::With(index) => self.with_reference(*index),
             Rex::GroupKey {
-                group,
+                depth,
                 alias,
                 written,
+                names,
                 fields,
-            } => self.group_key(group.0, alias, written, fields, scopes, strategy),
+            } => self.group_key(*depth, alias, written, (names, fields), scopes, strategy),
             Rex::WindowValue(_) => self.error(
                 ProblemCode::InternalError,
                 "a window function call's value outside its query block",
@@ -1113,44 +1117,48 @@ impl<'s> Typer<'s> {
     /// The lookups are charged as name and field lookups are.
     fn group_key(
         &mut self,
-        group: u32,
+        depth: u32,
         alias: &IdentPart,
         written: &Rex,
-        fields: &[IdentPart],
+        (names, fields): (&[IdentPart], &[IdentPart]),
         scopes: &Scopes,
         strategy: Strategy,
     ) -> Typed {
-        let Some(at) = self
-            .grouped
-            .get(&group)
-            .copied()
-            .filter(|at| *at < scopes.len())
-        else {
+        // Not reachable from a query: conversion makes a key read only in a nested block, at
+        // its depth below the projection.
+        let at = (self.blocks.len())
+            .checked_sub(depth as usize)
+            .filter(|_| depth > 0)
+            .and_then(|i| self.blocks.get(i).copied())
+            .filter(|at| *at > 0 && *at <= scopes.len());
+        let Some(at) = at else {
             return self.error(
                 ProblemCode::InternalError,
                 "a GROUP BY key is read outside its query block",
                 PartiqlShape::Dynamic,
             );
         };
-        let (projection, nested) = scopes.split(at.saturating_add(1));
+        let (projection, nested) = scopes.split(at);
         let aggregated = nested.hidden_by_aggregations();
-        let mut names = Vec::new();
-        internal::free_var_roots(written, &mut |p| names.push(p));
-        let text = |p: &IdentPart| shapes::text_units(p.text().len()).saturating_add(1);
         let lookups = names
             .iter()
             .map(|p| {
-                (nested
-                    .binding_count()
-                    .saturating_add(aggregated.binding_count()))
-                .saturating_mul(text(p))
+                shapes::lookup_units(
+                    nested
+                        .binding_count()
+                        .saturating_add(aggregated.binding_count()),
+                    p.text().len(),
+                )
             })
             .chain(fields.iter().map(|_| {
                 nested
                     .field_count()
                     .saturating_add(aggregated.field_count())
             }))
-            .chain([projection.binding_count().saturating_mul(text(alias))])
+            .chain([shapes::lookup_units(
+                projection.binding_count(),
+                alias.text().len(),
+            )])
             .fold(0, usize::saturating_add);
         if !self.charge(lookups) {
             return Typed {
@@ -1178,6 +1186,7 @@ impl<'s> Typer<'s> {
                     .and_then(|n| depth.checked_add(n));
                 match depth {
                     Some(depth) => self.rex(&Rex::Local { depth, offset }, scopes, strategy),
+                    // Not reachable from a query: nesting is bounded far below `u32::MAX`.
                     None => self.error(
                         ProblemCode::InternalError,
                         "a GROUP BY key is nested too deep",
@@ -1295,13 +1304,12 @@ impl<'s> Typer<'s> {
         let head = parts.next()?;
         // A lookup scans the bindings in scope (an aggregation may bind many), each comparison
         // up to the name's length.
-        let per_binding = shapes::text_units(
-            id.parts()
-                .map(|p| p.text().len())
-                .fold(0, usize::saturating_add),
-        )
-        .saturating_add(1);
-        if !self.charge(scopes.binding_count().saturating_mul(per_binding)) {
+        let text = id
+            .parts()
+            .map(|p| p.text().len())
+            .fold(0, usize::saturating_add);
+        let per_binding = shapes::lookup_units(1, text);
+        if !self.charge(shapes::lookup_units(scopes.binding_count(), text)) {
             return None;
         }
         let root = scopes.find_root(head);
@@ -2196,7 +2204,7 @@ pub(super) mod tests {
         let mut rel: &Rel = rel;
         for _ in 0..levels {
             rel = match &rel.op {
-                RelOp::Project(input, _) | RelOp::Aggregate(input, _, _, _) => input,
+                RelOp::Project(input, _) | RelOp::Aggregate(input, _, _) => input,
                 other => panic!("no input: {other:?}"),
             };
         }
@@ -2239,7 +2247,7 @@ pub(super) mod tests {
         // A NULL argument is cast to the type of ANY's parameter.
         let root = converted("SELECT ANY(x.a) AS m FROM <<{'a': NULL}>> AS x");
         let agg = rel_of(&root, 1);
-        let RelOp::Aggregate(input, calls, groups, _) = &agg.op else {
+        let RelOp::Aggregate(input, calls, groups) = &agg.op else {
             unreachable!()
         };
         let outer = Scopes::default().push(Rc::new(vec![]));

@@ -203,10 +203,7 @@ impl Typer<'_> {
             .parts()
             .map(|p| p.text().len())
             .fold(0, usize::saturating_add);
-        let lookup = self
-            .withs
-            .len()
-            .saturating_mul(shapes::text_units(text).saturating_add(1));
+        let lookup = shapes::lookup_units(self.withs.len(), text);
         if !self.charge(lookup) {
             return None;
         }

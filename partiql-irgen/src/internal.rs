@@ -57,16 +57,18 @@ pub(crate) enum Rex {
     /// name resolution only, never by conversion).
     With(u32),
     /// A GROUP BY key read in a query block nested in the grouped block's projection (made by
-    /// conversion): the binding `alias` of the aggregation numbered `group`, looked up from
-    /// the scope of that projection out, so no nested binding captures it. It is `written`
-    /// instead where a scope nested in that projection binds or qualifies a name one of the
-    /// key's variables starts with, or, for one of `fields` (those names that are no FROM source
-    /// of the grouped block: implicit attributes), has a binding that may have that field; a FROM
-    /// source a nested aggregation hides from the read counts as a binding.
+    /// conversion), `depth` query blocks (`SELECT`, subquery, `PIVOT`) below that projection:
+    /// the binding `alias` of the aggregation, looked up from the projection's scope out, so no
+    /// nested binding captures it. It is `written` instead where a scope nested in that
+    /// projection binds or qualifies one of `names` (the first names of the key's free
+    /// variables), or, for one of `fields` (those names that are no FROM source of the grouped
+    /// block: implicit attributes), has a binding that may have that field; a FROM source a
+    /// nested aggregation hides from the read counts as a binding.
     GroupKey {
-        group: GroupId,
+        depth: u32,
         alias: IdentPart,
         written: Box<Rex>,
+        names: Vec<IdentPart>,
         fields: Vec<IdentPart>,
     },
     PathKey(Box<Rex>, Box<Rex>),
@@ -104,19 +106,6 @@ pub(crate) enum Rex {
     /// A node that could not be converted (its problem is already reported) over an operand
     /// that is still typed, for the operand's own problems: an error node.
     Failed(Box<Rex>),
-}
-
-/// The number of an aggregation ([`RelOp::Aggregate`]), unique in the statement, by which a
-/// [`Rex::GroupKey`] names it. It is not part of what a query is as written: any two numbers are
-/// equal, so that two conversions of the same text (a GROUP BY key and the projection's copy of
-/// it, which number their aggregations apart) compare equal ([`same`]).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GroupId(pub u32);
-
-impl PartialEq for GroupId {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
 }
 
 /// The routine a call names.
@@ -194,9 +183,8 @@ pub(crate) enum RelOp {
     /// `left JOIN right ON condition` (a comma or `CROSS JOIN` is an inner join on `TRUE`).
     Join(Box<Rel>, Box<Rel>, Rex, JoinKind),
     /// The aggregations of a query block (bound as `$agg_0`, `$agg_1`, ...), then its `GROUP BY`
-    /// keys; the last is the aggregation's number, unique in the statement, by which a
-    /// [`Rex::GroupKey`] names it.
-    Aggregate(Box<Rel>, Vec<AggCall>, Vec<Rex>, GroupId),
+    /// keys.
+    Aggregate(Box<Rel>, Vec<AggCall>, Vec<Rex>),
     /// `ORDER BY`.
     Sort(Box<Rel>, Vec<SortKey>),
     /// A window function call over the input, in its window's partitions (column references)
@@ -356,7 +344,7 @@ fn visit_names(rex: &Rex, f: &mut dyn FnMut(&IdentPart)) {
 }
 
 fn visit_rel_names(rel: &Rel, f: &mut dyn FnMut(&IdentPart)) {
-    if let RelOp::Aggregate(_, calls, _, _) = &rel.op {
+    if let RelOp::Aggregate(_, calls, _) = &rel.op {
         calls.iter().for_each(|c| f(&c.name));
     }
     for_each_rel_child(rel, &mut |c| match c {
@@ -427,7 +415,7 @@ fn for_each_rel_child<'a>(rel: &'a Rel, f: &mut dyn FnMut(Child<'a>)) {
             f(Child::Rel(r));
             f(Child::Rex(c));
         }
-        RelOp::Aggregate(i, calls, groups, _) => {
+        RelOp::Aggregate(i, calls, groups) => {
             f(Child::Rel(i));
             calls
                 .iter()
@@ -493,14 +481,16 @@ pub(crate) fn rewrite_bottom_up(rex: Rex, f: &mut dyn Rewrite) -> Rex {
         Rex::Cast(a, t) => Rex::Cast(b(a, f), t),
         Rex::Failed(a) => Rex::Failed(b(a, f)),
         Rex::GroupKey {
-            group,
+            depth,
             alias,
             written,
+            names,
             fields,
         } => Rex::GroupKey {
-            group,
+            depth,
             alias,
             written: b(written, f),
+            names,
             fields,
         },
         Rex::Collection(k, v) => Rex::Collection(k, all(v, f)),
@@ -550,7 +540,7 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
         RelOp::Offset(i, x) => RelOp::Offset(r(i, f), rewrite_bottom_up(x, f)),
         RelOp::Project(i, v) => RelOp::Project(r(i, f), all(v, f)),
         RelOp::Join(l, rr, c, k) => RelOp::Join(r(l, f), r(rr, f), rewrite_bottom_up(c, f), k),
-        RelOp::Aggregate(i, calls, groups, group) => RelOp::Aggregate(
+        RelOp::Aggregate(i, calls, groups) => RelOp::Aggregate(
             r(i, f),
             calls
                 .into_iter()
@@ -560,7 +550,6 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
                 })
                 .collect(),
             all(groups, f),
-            group,
         ),
         RelOp::Sort(i, keys) => RelOp::Sort(
             r(i, f),
@@ -615,53 +604,61 @@ fn rewrite_rel(rel: Rel, f: &mut dyn Rewrite) -> Rel {
 /// The first part of each variable in `rex`, in nested query blocks too, but those of a query
 /// block that name a binding of an input of the operator they are read in (`i` in
 /// `SELECT VALUE i FROM <<x.a>> AS i`), which no name outside `rex` can be. Other names a query
-/// in `rex` binds (as qualifiers of its aggregation, or across a join) are still listed.
-pub(crate) fn free_var_roots<'a>(rex: &'a Rex, f: &mut dyn FnMut(&'a IdentPart)) {
-    fn rex_roots<'a>(rex: &'a Rex, bound: &[&'a str], f: &mut dyn FnMut(&'a IdentPart)) {
+/// in `rex` binds (as qualifiers of its aggregation, or across a join) are still listed. Returns
+/// the work done: a unit per variable and per name it is compared with.
+pub(crate) fn free_var_roots<'a>(rex: &'a Rex, f: &mut dyn FnMut(&'a IdentPart)) -> usize {
+    /// The names bound for the expression being walked: the bindings of the inputs of each
+    /// operator around it, one slice per input, so that entering an operator copies no names.
+    type Bound<'a> = Vec<&'a [String]>;
+    fn rex_roots<'a>(
+        rex: &'a Rex,
+        bound: &mut Bound<'a>,
+        f: &mut dyn FnMut(&'a IdentPart),
+        cost: &mut usize,
+    ) {
         if let Rex::Var(id, _) = rex {
             if let Some(p) = id.parts().next() {
-                if !bound.iter().any(|b| p.matches(b)) {
+                let names = bound.iter().flat_map(|b| b.iter());
+                *cost = bound
+                    .iter()
+                    .map(|b| b.len())
+                    .fold(cost.saturating_add(1), usize::saturating_add);
+                if !names.into_iter().any(|b| p.matches(b)) {
                     f(p);
                 }
             }
         }
         for_each_child(rex, &mut |c| match c {
-            Child::Rex(r) => rex_roots(r, bound, f),
-            Child::Rel(r) => rel_roots(r, bound, f),
+            Child::Rex(r) => rex_roots(r, bound, f, cost),
+            Child::Rel(r) => rel_roots(r, bound, f, cost),
         });
     }
-    fn rel_roots<'a>(rel: &'a Rel, bound: &[&'a str], f: &mut dyn FnMut(&'a IdentPart)) {
-        let mut inner = bound.to_vec();
+    fn rel_roots<'a>(
+        rel: &'a Rel,
+        bound: &mut Bound<'a>,
+        f: &mut dyn FnMut(&'a IdentPart),
+        cost: &mut usize,
+    ) {
+        // The inputs see the names around the operator; its own expressions also its inputs'.
+        let outer = bound.len();
+        let mut inputs = Vec::new();
         for_each_rel_child(rel, &mut |c| {
             if let Child::Rel(r) = c {
-                inner.extend(r.bindings.iter().map(String::as_str));
+                rel_roots(r, bound, f, cost);
+                inputs.push(r.bindings.as_slice());
             }
         });
-        for_each_rel_child(rel, &mut |c| match c {
-            Child::Rex(r) => rex_roots(r, &inner, f),
-            Child::Rel(r) => rel_roots(r, bound, f),
+        bound.extend(inputs);
+        for_each_rel_child(rel, &mut |c| {
+            if let Child::Rex(r) = c {
+                rex_roots(r, bound, f, cost);
+            }
         });
+        bound.truncate(outer);
     }
-    rex_roots(rex, &[], f);
-}
-
-/// The first part of each variable in `rex`, in nested query blocks too.
-pub(crate) fn var_roots<'a>(rex: &'a Rex, f: &mut dyn FnMut(&'a IdentPart)) {
-    fn rel_roots<'a>(rel: &'a Rel, f: &mut dyn FnMut(&'a IdentPart)) {
-        for_each_rel_child(rel, &mut |c| match c {
-            Child::Rex(r) => var_roots(r, f),
-            Child::Rel(r) => rel_roots(r, f),
-        });
-    }
-    if let Rex::Var(id, _) = rex {
-        if let Some(p) = id.parts().next() {
-            f(p);
-        }
-    }
-    for_each_child(rex, &mut |c| match c {
-        Child::Rex(r) => var_roots(r, f),
-        Child::Rel(r) => rel_roots(r, f),
-    });
+    let mut cost = 0;
+    rex_roots(rex, &mut Vec::new(), f, &mut cost);
+    cost
 }
 
 /// Whether `rex` holds a nested query block.

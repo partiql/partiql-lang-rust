@@ -6619,8 +6619,10 @@ fn a_name_the_keys_own_query_binds_is_not_a_name_of_the_key() {
          FROM <<1>> AS i) FROM t AS x GROUP BY (SELECT VALUE i.a FROM t AS i WHERE i.a = x.a) AS k",
     ]
     .into_iter()
-    .filter(|sql| !plan(sql).1.is_empty())
-    .map(|sql| (sql, plan(sql).1))
+    .filter_map(|sql| {
+        let (_, problems) = plan(sql);
+        (!problems.is_empty()).then_some((sql, problems))
+    })
     .collect::<Vec<_>>();
     assert!(captured.is_empty(), "{captured:#?}");
     let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE i FROM <<x.a>> AS i) FROM <<1>> AS i) \
@@ -6630,4 +6632,37 @@ fn a_name_the_keys_own_query_binds_is_not_a_name_of_the_key() {
     let sql = "SELECT VALUE (SELECT VALUE (SELECT VALUE i FROM <<x.a>> AS i) FROM <<1>> AS x) \
                FROM t AS x GROUP BY (SELECT VALUE i FROM <<x.a>> AS i) AS k";
     assert!(!plan(sql).1.is_empty(), "{sql}");
+}
+
+#[test]
+fn a_nested_read_of_an_alias_bound_twice_is_not_found() {
+    // The aggregation binds `k` twice: the nested read is not resolved, and not left as
+    // written either, where a nested binding could capture it.
+    let sql = "SELECT VALUE (SELECT VALUE x.a FROM <<1>> AS y) FROM t AS x \
+               GROUP BY x.a AS k, x.b AS k";
+    let (_, problems) = plan(sql);
+    assert_eq!(
+        problems.first(),
+        Some(&ProblemCode::VarRefNotFound),
+        "{sql}"
+    );
+    let message = &messages(sql)[0];
+    assert!(message.contains("variable k not found"), "{sql}: {message}");
+}
+
+#[test]
+fn a_nested_name_of_a_key_matches_as_names_do() {
+    // A regular name matches any case: a nested `X` is the key's `x`, so `x.a` is its own.
+    let sql = "SELECT VALUE (SELECT VALUE x.a FROM <<{'a': 'str'}>> AS X) FROM t AS x \
+               GROUP BY x.a AS k";
+    assert_eq!(ty(sql), bag(bag(string())), "{sql}");
+    // A delimited name matches exactly: a nested source with a field `A` and no `a` has no
+    // field "a", so the key is read.
+    let sql = "SELECT VALUE (SELECT VALUE \"a\" FROM <<{'A': 'str'}>> AS y) FROM t AS x \
+               GROUP BY \"a\" AS k";
+    assert_eq!(ty(sql), bag(bag(int())), "{sql}");
+    // The regular `a` may be that field `A`: the read is the nested source's.
+    let sql = "SELECT VALUE (SELECT VALUE a FROM <<{'A': 'str'}>> AS y) FROM t AS x \
+               GROUP BY a AS k";
+    assert_eq!(ty(sql), bag(bag(string())), "{sql}");
 }
