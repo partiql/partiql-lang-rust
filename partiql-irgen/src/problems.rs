@@ -83,11 +83,12 @@ pub enum ProblemCode {
     InvalidType,
     /// A broken invariant: the query holds a node the planner cannot handle (e.g. a parse-error
     /// placeholder), or the session or a catalog fails a lookup (e.g. its current catalog is
-    /// missing). Problems the query causes have their own codes, except one: a datetime literal
-    /// whose text is not a value of its type (`DATE ':2'`, `DATE '2023-02-29'`) is reported with
-    /// this code, as in the reference typing results, and the literal is an error node; so is an
-    /// interval literal whose string does not match its qualifier (`INTERVAL '1-2' DAY`, as the
-    /// reference records for `tpc_h/tpc-h-01`).
+    /// missing). Problems the query causes have their own codes, except one class: a typed
+    /// literal whose text is not a value of its type is reported with this code, as in the
+    /// reference typing results, and the literal is an error node. That is a datetime literal
+    /// with such text (`DATE ':2'`, `DATE '2023-02-29'`), and an interval literal whose string
+    /// does not match its qualifier (`INTERVAL '1-2' DAY`, as the reference records for
+    /// `tpc_h/tpc-h-01`).
     InternalError,
     /// The query uses a construct this planner does not type yet.
     NotImplemented,

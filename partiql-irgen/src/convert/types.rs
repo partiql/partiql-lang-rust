@@ -15,7 +15,8 @@
 //! - `STRUCT` and `TUPLE`: an open struct; `LIST`: an array; `BAG`: a bag (of `DYNAMIC`).
 //!
 //! A parameter left out is marked unspecified ([`TypeParams`]). An interval qualifier, also in
-//! a `MAP` type, is checked first ([`super::interval`]). Other types (intervals, maps,
+//! a `MAP` type and in a type argument (`foo(INT, INTERVAL YEAR TO DAY)`), is checked first
+//! ([`super::interval`]). Other types (intervals, maps,
 //! `ANY`, `SYMBOL`, user-defined types) are not handled yet.
 
 use partiql_ast::ast;
@@ -48,6 +49,13 @@ pub(crate) fn of_expr(e: &ast::Expr) -> Result<PartiqlShape, TypeError> {
     match e {
         ast::Expr::VarRef(v) if is_regular(&v.node.name) => named(&v.node.name.value, &[]),
         ast::Expr::Call(c) if is_regular(&c.node.func_name) => {
+            // A type argument (`foo(INT, INTERVAL YEAR TO DAY)`) may hold an interval
+            // qualifier, checked before the type is reported as not handled.
+            if let Err(super::interval::IntervalError::Invalid(why)) =
+                super::interval::check_type_call(&c.node)
+            {
+                return Err(TypeError::Invalid(why));
+            }
             let mut params = Vec::with_capacity(c.node.args.len());
             for a in &c.node.args {
                 match &a.node {
@@ -91,7 +99,11 @@ pub(crate) fn of_type(t: &ast::Type) -> Result<PartiqlShape, TypeError> {
         T::TupleType => named("TUPLE", &[]),
         T::ListType => named("LIST", &[]),
         T::BagType => named("BAG", &[]),
-        T::CustomType(c) => custom(&c.parts),
+        // A type parameter of a custom type may hold an interval qualifier.
+        T::CustomType(c) => match super::interval::check_type(t) {
+            Err(super::interval::IntervalError::Invalid(why)) => Err(TypeError::Invalid(why)),
+            _ => custom(&c.parts),
+        },
         // Not handled yet, once their interval qualifiers are checked.
         T::IntervalType(_) | T::MapType(..) => match super::interval::check_type(t) {
             Err(super::interval::IntervalError::Invalid(why)) => Err(TypeError::Invalid(why)),

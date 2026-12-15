@@ -1363,6 +1363,51 @@ fn interval_qualifiers_and_literal_strings_are_checked() {
         mixed,
         &[ProblemCode::VarRefNotFound],
     );
+    // The message gives the qualifier as written, its precisions included.
+    rejected(
+        "INTERVAL ':1' DAY (3)",
+        "interval string ':1' does not match its qualifier DAY(3)",
+    );
+    rejected(
+        "INTERVAL '1' DAY(2) TO SECOND(3)",
+        "interval string '1' does not match its qualifier DAY(2) TO SECOND(3)",
+    );
+    invalid(
+        "INTERVAL '1' MINUTE(2) TO HOUR",
+        &order("MINUTE(2) TO HOUR"),
+        &[],
+    );
+    // In a type parameter of a custom type, as a `CAST` target and in a type test.
+    invalid(
+        "CAST(nope AS foo(INTERVAL YEAR TO DAY))",
+        mixed,
+        &[ProblemCode::VarRefNotFound],
+    );
+    invalid(
+        "nope IS foo(INTERVAL YEAR TO DAY)",
+        mixed,
+        &[ProblemCode::VarRefNotFound],
+    );
+    // Any type argument is checked, after a valid one, named, or in a call among the
+    // arguments; the first invalid qualifier in written order is reported.
+    for target in [
+        "foo(INT, INTERVAL YEAR TO DAY)",
+        "foo(a, INTERVAL YEAR TO DAY)",
+        "foo(a: INTERVAL YEAR TO DAY)",
+        "foo(bar(INTERVAL YEAR TO DAY))",
+        "foo(INTERVAL YEAR TO DAY, INTERVAL MONTH TO YEAR)",
+    ] {
+        invalid(
+            &format!("CAST(nope AS {target})"),
+            mixed,
+            &[ProblemCode::VarRefNotFound],
+        );
+        invalid(
+            &format!("nope IS {target}"),
+            mixed,
+            &[ProblemCode::VarRefNotFound],
+        );
+    }
     // A valid qualifier or string is still not implemented, with no other problem; so is a
     // value out of its range, which the conformance cases have fail at evaluation.
     for sql in [
@@ -1387,4 +1432,28 @@ fn interval_qualifiers_and_literal_strings_are_checked() {
         problems,
         [ProblemCode::NotImplemented, ProblemCode::VarRefNotFound]
     );
+}
+
+/// A type nests as deep as the text does: the check of its interval qualifiers does not
+/// recurse, so a deeply nested `MAP` type plans (and its innermost qualifier is still checked).
+#[test]
+fn interval_qualifiers_in_deeply_nested_map_types_are_checked() {
+    const LEVELS: usize = 10_000;
+    let nested = |innermost: &str| {
+        format!(
+            "CAST(1 AS {}{innermost}{})",
+            "MAP<INT, ".repeat(LEVELS),
+            " >".repeat(LEVELS)
+        )
+    };
+    let problems = plan_messages(&nested("INTERVAL YEAR TO DAY"));
+    assert_eq!(
+        problems,
+        [(
+            ProblemCode::InvalidType,
+            "interval qualifier YEAR TO DAY mixes year-month and day-time fields".to_string()
+        )]
+    );
+    let (_, problems) = plan(&nested("INT"));
+    assert_eq!(problems, [ProblemCode::NotImplemented]);
 }

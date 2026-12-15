@@ -63,6 +63,38 @@ fn field_name(f: ast::DatetimeField) -> &'static str {
     }
 }
 
+/// A qualifier as written, its precisions included: `DAY(3)`, `SECOND(2, 3)`,
+/// `DAY(2) TO SECOND(3)`. A fractional precision without a leading one, which only an AST built
+/// by hand has, is printed with SQL's default leading precision, 2, as the pretty printer does.
+fn qualifier_text(q: &ast::IntervalQualifier) -> String {
+    let field = |f: ast::DatetimeField, p: Option<u32>, fp: Option<u32>| match (p, fp) {
+        (None, None) => field_name(f).to_string(),
+        (Some(p), None) => format!("{}({p})", field_name(f)),
+        (p, Some(fp)) => format!("{}({}, {fp})", field_name(f), p.unwrap_or(2)),
+    };
+    match q {
+        ast::IntervalQualifier::Single {
+            field: f,
+            precision,
+            fractional_precision,
+        } => field(*f, *precision, *fractional_precision),
+        ast::IntervalQualifier::Range {
+            start,
+            start_precision,
+            end,
+            end_fractional_precision,
+        } => {
+            let end = match end_fractional_precision {
+                Some(fp) => format!("{}({fp})", field_name(*end)),
+                None => field_name(*end).to_string(),
+            };
+            format!("{} TO {end}", field(*start, *start_precision, None))
+        }
+        #[allow(unreachable_patterns)]
+        _ => "this interval qualifier".to_string(),
+    }
+}
+
 /// The fields a qualifier names, from the most significant (10.1 SR 2).
 fn fields(q: &ast::IntervalQualifier) -> Result<Vec<ast::DatetimeField>, IntervalError> {
     use ast::DatetimeField as F;
@@ -76,7 +108,7 @@ fn fields(q: &ast::IntervalQualifier) -> Result<Vec<ast::DatetimeField>, Interva
         ast::IntervalQualifier::Range { start, end, .. } => {
             let (s, s_ym) = rank(*start).ok_or_else(unknown)?;
             let (e, e_ym) = rank(*end).ok_or_else(unknown)?;
-            let range = format!("{} TO {}", field_name(*start), field_name(*end));
+            let range = qualifier_text(q);
             if s_ym != e_ym {
                 Err(IntervalError::Invalid(format!(
                     "interval qualifier {range} mixes year-month and day-time fields"
@@ -100,20 +132,70 @@ pub(super) fn check_qualifier(q: &ast::IntervalQualifier) -> Result<(), Interval
 }
 
 /// Checks the interval qualifiers in a written type, a `MAP`'s key and value types and a custom
-/// type's type parameters included; the error of the first one not accepted.
+/// type's type parameters included; the error of the first one not accepted, in written order.
 pub(super) fn check_type(t: &ast::Type) -> Result<(), IntervalError> {
-    match t {
-        ast::Type::IntervalType(q) => check_qualifier(q),
-        ast::Type::MapType(k, v) => check_type(k).and_then(|()| check_type(v)),
-        ast::Type::CustomType(c) => c.parts.iter().try_for_each(|p| match p {
-            ast::CustomTypePart::Parameterized(_, ps) => ps.iter().try_for_each(|p| match p {
-                ast::CustomTypeParam::Type(t) => check_type(t),
-                _ => Ok(()),
-            }),
-            _ => Ok(()),
-        }),
-        _ => Ok(()),
+    check(vec![Node::Type(t)])
+}
+
+/// Checks the interval qualifiers in the arguments of a type written as a call
+/// (`foo(INT, INTERVAL YEAR TO DAY)`): its type arguments, positional or named, and those of a
+/// call among its arguments (`foo(bar(INTERVAL YEAR TO DAY))`); the error of the first one not
+/// accepted, in written order.
+pub(super) fn check_type_call(c: &ast::Call) -> Result<(), IntervalError> {
+    check(args(c).collect())
+}
+
+/// A node the check visits: a type, or a call written where a type is.
+enum Node<'a> {
+    Type(&'a ast::Type),
+    Call(&'a ast::Call),
+}
+
+/// The type arguments of a call, and the calls among its arguments, in written order.
+fn args(c: &ast::Call) -> impl DoubleEndedIterator<Item = Node<'_>> {
+    c.args.iter().filter_map(|a| match &a.node {
+        ast::CallArg::PositionalType(t) => Some(Node::Type(t)),
+        ast::CallArg::NamedType(n) => Some(Node::Type(&n.ty)),
+        ast::CallArg::Positional(e) | ast::CallArg::Named(ast::CallArgNamed { value: e, .. }) => {
+            match &**e {
+                ast::Expr::Call(c) => Some(Node::Call(&c.node)),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// Checks the qualifiers under `first` (in order). The walk keeps its own stack rather than
+/// recursing, as types and calls nest as deep as the text does.
+fn check(first: Vec<Node<'_>>) -> Result<(), IntervalError> {
+    // The stack's top is the next node in written order.
+    let mut pending: Vec<Node<'_>> = first.into_iter().rev().collect();
+    while let Some(node) = pending.pop() {
+        match node {
+            Node::Type(ast::Type::IntervalType(q)) => check_qualifier(q)?,
+            // Pushed in reverse, so that the key is checked before the value.
+            Node::Type(ast::Type::MapType(k, v)) => pending.extend([Node::Type(v), Node::Type(k)]),
+            Node::Type(ast::Type::CustomType(c)) => {
+                let params: Vec<Node<'_>> = c
+                    .parts
+                    .iter()
+                    .flat_map(|p| match p {
+                        ast::CustomTypePart::Parameterized(_, ps) => ps.as_slice(),
+                        _ => &[],
+                    })
+                    .filter_map(|p| match p {
+                        ast::CustomTypeParam::Type(t) => Some(Node::Type(t)),
+                        _ => None,
+                    })
+                    .collect();
+                pending.extend(params.into_iter().rev());
+            }
+            Node::Type(_) => {}
+            Node::Call(c) => pending.extend(args(c).rev()),
+        }
     }
+    Ok(())
 }
 
 /// Checks an interval literal: its qualifier (10.1 SR 2), then its string against the
@@ -124,11 +206,7 @@ pub(super) fn check_literal(text: &str, q: &ast::IntervalQualifier) -> Result<()
     let mismatch = || {
         // As written: clipped, with `'` doubled.
         let quoted = format!("'{}'", crate::typer::clip(text).replace('\'', "''"));
-        let qualifier = match fields.as_slice() {
-            [f] => field_name(*f).to_string(),
-            [s, .., e] => format!("{} TO {}", field_name(*s), field_name(*e)),
-            [] => String::new(),
-        };
+        let qualifier = qualifier_text(q);
         IntervalError::Rejected(format!(
             "interval string {quoted} does not match its qualifier {qualifier}"
         ))
@@ -291,5 +369,50 @@ mod tests {
             panic!("not rejected")
         };
         assert!(m.len() < 1_000, "{}", m.len());
+    }
+
+    #[test]
+    fn custom_type_parameters_are_checked_in_written_order() {
+        let interval = |start, end| ast::Type::IntervalType(range(start, end));
+        let custom = |params: Vec<ast::Type>| {
+            ast::Type::CustomType(ast::CustomType {
+                parts: vec![ast::CustomTypePart::Parameterized(
+                    ast::SymbolPrimitive {
+                        value: "foo".to_string(),
+                        case: ast::CaseSensitivity::CaseInsensitive,
+                    },
+                    params.into_iter().map(ast::CustomTypeParam::Type).collect(),
+                )],
+            })
+        };
+        let message = |t: &ast::Type| match check_type(t) {
+            Err(IntervalError::Invalid(why)) => why,
+            other => panic!("{:?}", other.is_ok()),
+        };
+        let t = custom(vec![
+            ast::Type::Integer4Type,
+            interval(F::Month, F::Year),
+            interval(F::Year, F::Day),
+        ]);
+        assert!(message(&t).contains("MONTH TO YEAR"), "{}", message(&t));
+        let ok = custom(vec![ast::Type::Integer4Type, interval(F::Year, F::Month)]);
+        assert!(check_type(&ok).is_ok());
+    }
+
+    #[test]
+    fn qualifier_text_is_as_written() {
+        let q = ast::IntervalQualifier::Single {
+            field: F::Second,
+            precision: None,
+            fractional_precision: Some(3),
+        };
+        assert_eq!(qualifier_text(&q), "SECOND(2, 3)");
+        let q = ast::IntervalQualifier::Range {
+            start: F::Day,
+            start_precision: Some(3),
+            end: F::Second,
+            end_fractional_precision: Some(4),
+        };
+        assert_eq!(qualifier_text(&q), "DAY(3) TO SECOND(4)");
     }
 }
