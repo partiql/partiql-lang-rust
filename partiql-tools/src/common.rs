@@ -541,9 +541,7 @@ impl IonDataSource {
             vw.step_in_tuple()?;
             loop {
                 let item = reader.next().map_err(|e| {
-                    partiql_vm::EngineError::ReaderError(format!(
-                        "error reading struct field: {e}"
-                    ))
+                    partiql_vm::EngineError::ReaderError(format!("error reading struct field: {e}"))
                 })?;
                 match item {
                     ion_rs::StreamItem::Value(ion_type) => {
@@ -564,9 +562,7 @@ impl IonDataSource {
         } else {
             loop {
                 let item = reader.next().map_err(|e| {
-                    partiql_vm::EngineError::ReaderError(format!(
-                        "error reading struct field: {e}"
-                    ))
+                    partiql_vm::EngineError::ReaderError(format!("error reading struct field: {e}"))
                 })?;
                 let ion_type = match item {
                     ion_rs::StreamItem::Value(t) => t,
@@ -586,17 +582,13 @@ impl IonDataSource {
                 match ion_type {
                     IonType::Int => {
                         let v = reader.read_i64().map_err(|e| {
-                            partiql_vm::EngineError::ReaderError(format!(
-                                "failed to read i64: {e}"
-                            ))
+                            partiql_vm::EngineError::ReaderError(format!("failed to read i64: {e}"))
                         })?;
                         writer.write_i64(target_slot, v)?;
                     }
                     IonType::Float => {
                         let v = reader.read_f64().map_err(|e| {
-                            partiql_vm::EngineError::ReaderError(format!(
-                                "failed to read f64: {e}"
-                            ))
+                            partiql_vm::EngineError::ReaderError(format!("failed to read f64: {e}"))
                         })?;
                         writer.write_f64(target_slot, v)?;
                     }
@@ -737,9 +729,7 @@ fn decode_ion_value(
             })?;
             loop {
                 let item = reader.next().map_err(|e| {
-                    partiql_vm::EngineError::ReaderError(format!(
-                        "error reading list element: {e}"
-                    ))
+                    partiql_vm::EngineError::ReaderError(format!("error reading list element: {e}"))
                 })?;
                 match item {
                     ion_rs::StreamItem::Value(inner_ty) => {
