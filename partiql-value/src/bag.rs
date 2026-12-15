@@ -233,6 +233,9 @@ impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Bag> {
     }
 }
 
+/// The order `<` and `ORDER BY` use, not the order of `Eq`: it puts a nested `NULL` with a
+/// nested `MISSING` and compares an integer with a float as floats, so `cmp` can be `Equal`
+/// for two values that are not `==`.
 impl Ord for Bag {
     fn cmp(&self, other: &Self) -> Ordering {
         let mut l = self.0.clone();

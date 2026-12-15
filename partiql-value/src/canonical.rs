@@ -11,11 +11,22 @@
 //! - `NaN` equals `NaN`, which `Eq` needs;
 //! - a bag's elements and a tuple's attributes compare in any order.
 //!
-//! A top-level [`Value`] keeps its derived `PartialEq` and `Hash`.
+//! A top-level [`Value`] keeps its derived `PartialEq` and `Hash`, so `DISTINCT VALUE` and
+//! `GROUP BY` over bare `1` and `1e0` still keep two values. TODO: spec section 7.1.1 applies
+//! `eqg` at every depth, so a top-level number should follow this order too.
+//!
+//! This is not the only definition of nested `eqg` in the crate. `NullableEq` (the `=`
+//! operator, in `comparison.rs`) still compares an integer with a float through
+//! `coerce_int_to_real` and treats a nested `NULL` as equal to a nested `MISSING`. So
+//! `[9007199254740993] = [9007199254740992e0]` is `true`, while `DISTINCT` keeps both lists.
+//! TODO: make `=` use this order.
+//!
+//! `Ord` on these types is a different order, the one `<` uses: it puts `NULL` with `MISSING`
+//! and compares an integer with a float as floats. So `cmp` can return `Equal` for two values
+//! that are not `==`.
 
 use crate::util::coerce_f64_to_decimal;
 use crate::{Bag, DateTime, Graph, List, Tuple, Value, Variant};
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -39,9 +50,24 @@ fn exact(d: Decimal) -> Num {
     }
 }
 
+/// The float nearest to `d`, correctly rounded. `Decimal::to_f64` is not (it adds the
+/// integral and fractional parts as floats), and the order below needs rounding that is
+/// monotonic. Rust's `str::parse::<f64>` rounds correctly, and a decimal's `Display` is exact.
+fn nearest_f64(d: Decimal) -> f64 {
+    d.to_string()
+        .parse()
+        .expect("a decimal's text is a valid float")
+}
+
+/// Floats with an integral value below this convert to an `i64` exactly.
+const EXACT_INT_LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
+
 fn real(f: f64) -> Num {
+    if f.fract() == 0.0 && f.abs() < EXACT_INT_LIMIT {
+        return exact(Decimal::from(f as i64));
+    }
     match coerce_f64_to_decimal(&f) {
-        Some(d) if d.to_f64() == Some(f) => exact(d),
+        Some(d) if nearest_f64(d) == f => exact(d),
         _ => Num::Float(f),
     }
 }
@@ -56,17 +82,17 @@ fn float_cmp(l: f64, r: f64) -> Ordering {
     }
 }
 
-/// A decimal against a float that has no exact decimal form; never `Equal`. Rounding is
-/// monotonic, so when the decimal's nearest float differs from `f` that difference is exact.
-/// When it is `f` itself, the decimal sorts first. This is the order of the key
-/// `(nearest float, 0 for a decimal or 1 for a float, value)`, so it is total.
+/// A decimal against a float that has no exact decimal form; never `Equal`. Rounding to the
+/// nearest float is monotonic, so when the decimal's nearest float differs from `f` that
+/// difference is exact. When it is `f` itself, the decimal sorts first. This is the order of
+/// the key `(nearest float, 0 for a decimal or 1 for a float, value)`, so it is total.
 fn exact_float_cmp(d: Decimal, f: f64) -> Ordering {
     if f.is_nan() {
         return Ordering::Greater;
     }
-    match d.to_f64().map(|d| float_cmp(d, f)) {
-        Some(Ordering::Equal) | None => Ordering::Less,
-        Some(ord) => ord,
+    match float_cmp(nearest_f64(d), f) {
+        Ordering::Equal => Ordering::Less,
+        ord => ord,
     }
 }
 
@@ -388,6 +414,62 @@ mod tests {
                         assert_ne!(value_cmp(a, c), Ordering::Greater, "{a:?} {b:?} {c:?}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ord_is_not_eq() {
+        // `Ord` is the order of `<`, which puts NULL with MISSING and compares an integer
+        // with a float as floats. `Eq` tells both pairs apart.
+        let big = (1i64 << 53) + 1;
+        for (a, b) in [
+            (list![Value::Null], list![Value::Missing]),
+            (list![big], list![big as f64]),
+        ] {
+            assert_eq!(a.cmp(&b), Ordering::Equal);
+            assert_ne!(a, b);
+        }
+        assert_eq!(
+            bag![Value::Null].cmp(&bag![Value::Missing]),
+            Ordering::Equal
+        );
+        assert_ne!(bag![Value::Null], bag![Value::Missing]);
+    }
+
+    #[test]
+    fn value_cmp_is_transitive_across_decimal_scales() {
+        // Decimals at many scales next to floats with and without an exact decimal form.
+        let mut vals = vec![];
+        for scale in 0..=28u32 {
+            for m in [1i64, 3, 7, 10, 99_999, 123_456_789, 4_503_599_627_370_497] {
+                vals.push(Value::from(Decimal::new(m, scale)));
+                vals.push(Value::from(Decimal::new(-m, scale)));
+            }
+        }
+        for f in [
+            0.1,
+            0.3,
+            1.0 / 3.0,
+            1.0 + f64::EPSILON,
+            1.0 - f64::EPSILON / 2.0,
+            1e-30,
+            1e-20,
+            4_503_599_627_370_497.5,
+            1e300,
+            -0.1,
+            f64::MIN_POSITIVE,
+        ] {
+            vals.push(Value::from(f));
+            vals.push(Value::from(f.next_up()));
+            vals.push(Value::from(f.next_down()));
+        }
+        let mut sorted = vals.clone();
+        sorted.sort_by(value_cmp);
+        for (i, a) in sorted.iter().enumerate() {
+            for b in &sorted[i..] {
+                assert_ne!(value_cmp(a, b), Ordering::Greater, "{a:?} {b:?}");
+                assert_eq!(value_cmp(b, a), value_cmp(a, b).reverse(), "{a:?} {b:?}");
             }
         }
     }
