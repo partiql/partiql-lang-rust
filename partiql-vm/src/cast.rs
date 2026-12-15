@@ -1,7 +1,10 @@
 //! `CAST(x AS <type>)` over the VM's values, with the conversions of the legacy evaluator's
 //! cast (`partiql-eval`), which documents them: the two evaluators keep separate value models,
 //! so each has its own cast table. Both are checked against the same cases
-//! (`partiql/tests/cast_cases`). One difference comes from the value model: a VM datetime
+//! (`partiql/tests/cast_cases`). The value-model-free helpers (the Ion number text reader
+//! `parse_number` with `radix_float`, `float`, `decimal` and `digit_run`, and `float_text`,
+//! `clip`, `length`, `type_name` and `MAX_PADDED_LENGTH`) are copies of those in `partiql-eval`;
+//! keep the two in step until they move to a shared crate. One difference comes from the value model: a VM datetime
 //! holds microseconds, so a datetime with nanoseconds is rounded to microseconds before it is
 //! cast (`` `2017-01-02T03:04:05.123456789+01:00` `` casts to the text
 //! `'2017-01-02T03:04:05.123457+01:00'`). An Ion literal the VM keeps undecoded, such as an

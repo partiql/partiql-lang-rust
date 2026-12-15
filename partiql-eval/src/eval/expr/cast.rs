@@ -86,6 +86,9 @@ impl EvalExpr for EvalCastExpr {
             Ok(v) => Cow::Owned(v),
             Err(why) => {
                 if self.strict {
+                    // A failed cast of user data is reported as `IllegalState` (shown as
+                    // "Illegal State: CAST to INT: ..."), for want of an `EvaluationError`
+                    // variant for data errors; such a variant is a follow-up.
                     ctx.add_error(EvaluationError::IllegalState(format!(
                         "CAST to {}: {why}",
                         type_name(&self.as_type)
