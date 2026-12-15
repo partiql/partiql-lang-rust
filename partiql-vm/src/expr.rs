@@ -417,13 +417,16 @@ pub enum Inst {
         cursor_id: u16,
         func_name_idx: u16,
     },
-    /// `AT`: the position (from 0) of `cursor_id`'s current row in its source. A source that
-    /// is no list (a bag, or a value read as a bag of one) has none: MISSING, or in strict
-    /// mode an error.
+    /// `AT`: the position (from 0) of `cursor_id`'s current row in its source; MISSING for a
+    /// source that is no list (a bag, or a value read as a bag of one), which has none.
     Position {
         cursor_id: u16,
         dst: u16,
-        strict: bool,
+    },
+    /// Strict mode `AT`: fail unless the source `cursor_id` just opened is a list, whether or
+    /// not it has rows (the spec has a position variable over a bag mistyped).
+    AssertOrdered {
+        cursor_id: u16,
     },
     GetField {
         dst: u16,
@@ -1608,6 +1611,13 @@ impl Program {
                         }
                     }
                     _ if !*strict => ValueRef::Missing,
+                    // An integer too big for an i64 is decoded as a decimal of scale 0
+                    (ValueRef::List(items), ValueRef::Decimal(i)) if i.scale() == 0 => {
+                        return Err(EngineError::TypeError(format!(
+                            "index {i} is out of range for a list of {} elements",
+                            items.len()
+                        )))
+                    }
                     (ValueRef::List(_), index) => {
                         return Err(EngineError::TypeError(format!(
                             "an index must be an integer, not {}",
@@ -1731,6 +1741,7 @@ impl Program {
             Inst::OpenCursor { .. }
             | Inst::NextRow { .. }
             | Inst::Position { .. }
+            | Inst::AssertOrdered { .. }
             | Inst::CloseCursor { .. }
             | Inst::Jump { .. }
             | Inst::JumpIfNotTrue { .. }

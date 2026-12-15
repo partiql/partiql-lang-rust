@@ -1481,8 +1481,20 @@ fn strict_at_over_no_list() {
         assert!(err.contains("AT requires a list"), "{query}: {err}");
     }
     assert_eq!(strict_error("SELECT VALUE i FROM [1, 2] AS v AT i"), "None");
-    // An empty bag has no rows to give a position
-    assert_eq!(strict_error("SELECT VALUE i FROM <<>> AS v AT i"), "None");
+    assert_eq!(strict_error("SELECT VALUE i FROM [] AS v AT i"), "None");
+    // The source's type decides, not its rows: an empty bag, or a subquery's rows, fail too
+    for query in [
+        "SELECT VALUE i FROM <<>> AS v AT i",
+        "SELECT VALUE i FROM (SELECT VALUE w FROM [1] AS w WHERE false) AS v AT i",
+    ] {
+        let err = strict_error(query);
+        assert!(err.contains("AT requires a list"), "{query}: {err}");
+    }
+    // A scan that never opens (under an empty outer loop) does not fail
+    assert_eq!(
+        strict_error("SELECT VALUE i FROM [] AS x, <<1>> AS v AT i"),
+        "None"
+    );
 }
 
 /// In strict mode, an index that finds no element is an error, each cause its own: a position
@@ -1500,6 +1512,10 @@ fn strict_index_without_element() {
             "index -1 is out of range for a list of 3 elements",
         ),
         ("[1][9223372036854775807]", "out of range"),
+        (
+            "[1][9223372036854775808]",
+            "index 9223372036854775808 is out of range",
+        ),
         ("[1, 2, 3][1.0]", "an index must be an integer, not decimal"),
         ("<<1, 2>>[0]", "cannot index bag"),
         ("{'a': 1}[0]", "cannot index tuple"),

@@ -706,22 +706,22 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
 
-                Inst::Position {
-                    cursor_id,
-                    dst,
-                    strict,
-                } => {
+                Inst::Position { cursor_id, dst } => {
                     let position = self.vm.positions[*cursor_id as usize];
-                    regs[*dst as usize] =
-                        match (position.ordered, strict) {
-                            (true, _) => ValueRef::I64(position.row),
-                            // A bag's elements, and a value read as a bag of one, have no position
-                            (false, false) => ValueRef::Missing,
-                            (false, true) => return Some(Err(EngineError::StrictModeViolation(
-                                "AT requires a list; the FROM source is a bag or a single value"
-                                    .to_string(),
-                            ))),
-                        };
+                    // A bag's elements, and a value read as a bag of one, have no position
+                    regs[*dst as usize] = match position.ordered {
+                        true => ValueRef::I64(position.row),
+                        false => ValueRef::Missing,
+                    };
+                }
+
+                Inst::AssertOrdered { cursor_id } => {
+                    if !self.vm.positions[*cursor_id as usize].ordered {
+                        return Some(Err(EngineError::StrictModeViolation(
+                            "AT requires a list; the FROM source is a bag or a single value"
+                                .to_string(),
+                        )));
+                    }
                 }
 
                 Inst::CloseCursor { cursor_id } => {

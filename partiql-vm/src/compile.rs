@@ -400,7 +400,9 @@ impl<'q> Emitter<'q> {
 
     /// ```text
     ///         OpenCursor c
+    ///         [AT, strict mode: AssertOrdered c]
     ///   head: NextRow c, eof→done
+    ///         [AT: Position c → i]
     ///         <row>
     ///         Jump head
     ///   done: CloseCursor c
@@ -409,6 +411,9 @@ impl<'q> Emitter<'q> {
         let cursor_id = scan.cursor;
         let (head, done) = (self.asm.label(), self.asm.label());
         self.emit_open(&scan.open, cursor_id)?;
+        if scan.position.is_some() && self.asm.b.strict {
+            self.asm.push(Inst::AssertOrdered { cursor_id });
+        }
         self.asm.bind(head);
         self.asm.push_to(
             Inst::NextRow {
@@ -418,12 +423,7 @@ impl<'q> Emitter<'q> {
             done,
         );
         if let Some(dst) = scan.position {
-            let strict = self.asm.b.strict;
-            self.asm.push(Inst::Position {
-                cursor_id,
-                dst,
-                strict,
-            });
+            self.asm.push(Inst::Position { cursor_id, dst });
         }
         row(self)?;
         self.asm.jump(head);
