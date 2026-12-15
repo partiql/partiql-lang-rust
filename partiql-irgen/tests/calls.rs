@@ -250,21 +250,41 @@ fn session() -> Session {
 
 /// The plan of `sql` and its problem codes; every plan holds the typed plan's invariants.
 fn plan(sql: &str) -> (Plan, Vec<ProblemCode>) {
-    let (p, codes) = plan_unchecked(sql);
-    if let Err(v) = partiql_ir::validate(&p) {
-        panic!("{sql}: {v:?}\n{}", p.dump());
-    }
-    (p, codes)
+    let (p, problems) = plan_validated(sql);
+    (p, codes(problems))
 }
 
 fn plan_unchecked(sql: &str) -> (Plan, Vec<ProblemCode>) {
+    let (p, problems) = plan_with_messages(sql);
+    (p, codes(problems))
+}
+
+/// Plans `sql`, which parses, with its problems' codes and messages; the plan is not validated.
+fn plan_with_messages(sql: &str) -> (Plan, Vec<(ProblemCode, String)>) {
     let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
     let mut problems = Collector::default();
     let out = Planner::default()
         .plan(&session(), &parsed, &mut problems)
         .unwrap();
-    let codes = problems.problems.iter().map(|p| p.code()).collect();
-    (out.plan, codes)
+    let problems = problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.message().to_string()))
+        .collect();
+    (out.plan, problems)
+}
+
+/// As [`plan_with_messages`], with the plan validated.
+fn plan_validated(sql: &str) -> (Plan, Vec<(ProblemCode, String)>) {
+    let (p, problems) = plan_with_messages(sql);
+    if let Err(v) = partiql_ir::validate(&p) {
+        panic!("{sql}: {v:?}\n{}", p.dump());
+    }
+    (p, problems)
+}
+
+fn codes(problems: Vec<(ProblemCode, String)>) -> Vec<ProblemCode> {
+    problems.into_iter().map(|(code, _)| code).collect()
 }
 
 fn root(plan: &Plan) -> &Rex {
@@ -1283,19 +1303,7 @@ fn substring_for_a_length_alone_starts_at_one() {
 
 /// The problems `sql` reports, each with its message.
 fn plan_messages(sql: &str) -> Vec<(ProblemCode, String)> {
-    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
-    let mut problems = Collector::default();
-    let out = Planner::default()
-        .plan(&session(), &parsed, &mut problems)
-        .unwrap();
-    if let Err(v) = partiql_ir::validate(&out.plan) {
-        panic!("{sql}: {v:?}\n{}", out.plan.dump());
-    }
-    problems
-        .problems
-        .iter()
-        .map(|p| (p.code(), p.message().to_string()))
-        .collect()
+    plan_validated(sql).1
 }
 
 /// An interval qualifier whose range is out of order or mixes the year-month and day-time

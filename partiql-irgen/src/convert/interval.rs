@@ -108,14 +108,15 @@ fn fields(q: &ast::IntervalQualifier) -> Result<Vec<ast::DatetimeField>, Interva
         ast::IntervalQualifier::Range { start, end, .. } => {
             let (s, s_ym) = rank(*start).ok_or_else(unknown)?;
             let (e, e_ym) = rank(*end).ok_or_else(unknown)?;
-            let range = qualifier_text(q);
             if s_ym != e_ym {
                 Err(IntervalError::Invalid(format!(
-                    "interval qualifier {range} mixes year-month and day-time fields"
+                    "interval qualifier {} mixes year-month and day-time fields",
+                    qualifier_text(q)
                 )))
             } else if s >= e {
                 Err(IntervalError::Invalid(format!(
-                    "interval qualifier {range}: the start field must be more significant than the end field"
+                    "interval qualifier {}: the start field must be more significant than the end field",
+                    qualifier_text(q)
                 )))
             } else {
                 Ok(ALL[usize::from(s)..=usize::from(e)].to_vec())
@@ -143,6 +144,26 @@ pub(super) fn check_type(t: &ast::Type) -> Result<(), IntervalError> {
 /// accepted, in written order.
 pub(super) fn check_type_call(c: &ast::Call) -> Result<(), IntervalError> {
     check(args(c).collect())
+}
+
+/// Why a written type is invalid, if one of its interval qualifiers is (see [`check_type`]);
+/// the planners report this as an invalid type. A qualifier this planner does not know is not
+/// an invalid one, and is left to the caller's own handling of the type.
+pub(super) fn invalid_in_type(t: &ast::Type) -> Option<String> {
+    invalid(check_type(t))
+}
+
+/// Why a type written as a call is invalid, if an interval qualifier in its arguments is (see
+/// [`check_type_call`] and [`invalid_in_type`]).
+pub(super) fn invalid_in_type_call(c: &ast::Call) -> Option<String> {
+    invalid(check_type_call(c))
+}
+
+fn invalid(r: Result<(), IntervalError>) -> Option<String> {
+    match r {
+        Err(IntervalError::Invalid(why)) => Some(why),
+        _ => None,
+    }
 }
 
 /// A node the check visits: a type, or a call written where a type is.
@@ -387,7 +408,7 @@ mod tests {
         };
         let message = |t: &ast::Type| match check_type(t) {
             Err(IntervalError::Invalid(why)) => why,
-            other => panic!("{:?}", other.is_ok()),
+            other => panic!("{other:?}"),
         };
         let t = custom(vec![
             ast::Type::Integer4Type,

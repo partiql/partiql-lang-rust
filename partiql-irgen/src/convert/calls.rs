@@ -186,11 +186,8 @@ impl Converter<'_> {
             ast::Expr::Call(c) if is_regular(&c.node.func_name) => {
                 // A type argument (`foo(INT, INTERVAL YEAR TO DAY)`) may hold an interval
                 // qualifier: an invalid one is reported with the operand planned.
-                if let Err(super::interval::IntervalError::Invalid(why)) =
-                    super::interval::check_type_call(&c.node)
-                {
-                    self.report(Problem::new(ProblemCode::InvalidType, why));
-                    return Rex::Failed(Box::new(self.expr(value)));
+                if let Some(why) = super::interval::invalid_in_type_call(&c.node) {
+                    return self.invalid_type(why, value);
                 }
                 let mut params = Vec::with_capacity(c.node.args.len());
                 for a in &c.node.args {
@@ -242,11 +239,8 @@ impl Converter<'_> {
             T::CustomType(c) => {
                 // A type parameter may hold an interval qualifier, checked first, as for an
                 // interval or `MAP` type below.
-                if let Err(super::interval::IntervalError::Invalid(why)) =
-                    super::interval::check_type(&t.ty)
-                {
-                    self.report(Problem::new(ProblemCode::InvalidType, why));
-                    return Rex::Failed(Box::new(self.expr(&t.value)));
+                if let Some(why) = super::interval::invalid_in_type(&t.ty) {
+                    return self.invalid_type(why, &t.value);
                 }
                 // `TIME(p)` and `TIMESTAMP(p)`, with no time zone clause or `WITHOUT TIME ZONE`:
                 // the reference tests the type without its precision, whatever it is. A
@@ -305,11 +299,8 @@ impl Converter<'_> {
                 // Not handled yet, once their interval qualifiers are checked. An invalid one is
                 // reported with the operand planned, so that its own problems are reported too,
                 // as for an invalid `TIME(p)` above.
-                if let Err(super::interval::IntervalError::Invalid(why)) =
-                    super::interval::check_type(&t.ty)
-                {
-                    self.report(Problem::new(ProblemCode::InvalidType, why));
-                    return Rex::Failed(Box::new(self.expr(&t.value)));
+                if let Some(why) = super::interval::invalid_in_type(&t.ty) {
+                    return self.invalid_type(why, &t.value);
                 }
                 return self.not_implemented("this IS predicate");
             }
@@ -321,6 +312,13 @@ impl Converter<'_> {
         } else {
             rex
         }
+    }
+
+    /// A type test whose type is invalid (`why`): reported as `INVALID_TYPE`, with the operand
+    /// still planned so that its own problems are reported too.
+    fn invalid_type(&mut self, why: String, value: &ast::Expr) -> Rex {
+        self.report(Problem::new(ProblemCode::InvalidType, why));
+        Rex::Failed(Box::new(self.expr(value)))
     }
 
     /// `value IS <name>(<params>)`: the routine `is_<type>`, the type's parameters first. The

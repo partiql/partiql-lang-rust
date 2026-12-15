@@ -51,9 +51,7 @@ pub(crate) fn of_expr(e: &ast::Expr) -> Result<PartiqlShape, TypeError> {
         ast::Expr::Call(c) if is_regular(&c.node.func_name) => {
             // A type argument (`foo(INT, INTERVAL YEAR TO DAY)`) may hold an interval
             // qualifier, checked before the type is reported as not handled.
-            if let Err(super::interval::IntervalError::Invalid(why)) =
-                super::interval::check_type_call(&c.node)
-            {
+            if let Some(why) = super::interval::invalid_in_type_call(&c.node) {
                 return Err(TypeError::Invalid(why));
             }
             let mut params = Vec::with_capacity(c.node.args.len());
@@ -100,14 +98,14 @@ pub(crate) fn of_type(t: &ast::Type) -> Result<PartiqlShape, TypeError> {
         T::ListType => named("LIST", &[]),
         T::BagType => named("BAG", &[]),
         // A type parameter of a custom type may hold an interval qualifier.
-        T::CustomType(c) => match super::interval::check_type(t) {
-            Err(super::interval::IntervalError::Invalid(why)) => Err(TypeError::Invalid(why)),
-            _ => custom(&c.parts),
+        T::CustomType(c) => match super::interval::invalid_in_type(t) {
+            Some(why) => Err(TypeError::Invalid(why)),
+            None => custom(&c.parts),
         },
         // Not handled yet, once their interval qualifiers are checked.
-        T::IntervalType(_) | T::MapType(..) => match super::interval::check_type(t) {
-            Err(super::interval::IntervalError::Invalid(why)) => Err(TypeError::Invalid(why)),
-            _ => Err(TypeError::NotImplemented("this type".to_string())),
+        T::IntervalType(_) | T::MapType(..) => match super::interval::invalid_in_type(t) {
+            Some(why) => Err(TypeError::Invalid(why)),
+            None => Err(TypeError::NotImplemented("this type".to_string())),
         },
         _ => Err(TypeError::NotImplemented("this type".to_string())),
     }
