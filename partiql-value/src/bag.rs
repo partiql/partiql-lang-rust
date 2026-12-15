@@ -8,6 +8,7 @@ use std::hash::{Hash, Hasher};
 
 use std::{slice, vec};
 
+use crate::canonical;
 use crate::sort::NullSortedValue;
 use crate::{EqualityValue, List, NullableEq, Value};
 #[cfg(feature = "serde")]
@@ -176,10 +177,11 @@ impl Debug for Bag {
     }
 }
 
+/// Bags are equal when their elements are, in any order, under the canonical order of nested
+/// values: `eqg` with `NULL` and `MISSING` apart and `NaN` equal to `NaN`. `Hash` agrees.
 impl PartialEq for Bag {
     fn eq(&self, other: &Self) -> bool {
-        let wrap = EqualityValue::<true, false, _>;
-        NullableEq::eq(&wrap(self), &wrap(other)) == Value::Boolean(true)
+        self.len() == other.len() && canonical::bag_cmp(self, other) == Ordering::Equal
     }
 }
 
@@ -243,8 +245,6 @@ impl Ord for Bag {
 
 impl Hash for Bag {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for v in self.0.iter().sorted() {
-            v.hash(state);
-        }
+        canonical::bag_hash(self, state);
     }
 }

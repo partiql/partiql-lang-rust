@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::iter::{zip, Zip};
 use std::vec;
 
+use crate::canonical;
 use crate::sort::NullSortedValue;
 use crate::{BindingsName, EqualityValue, NullableEq, Value};
 #[cfg(feature = "serde")]
@@ -211,10 +212,12 @@ impl Iterator for Tuple {
     }
 }
 
+/// Tuples are equal when they have the same attributes, in any order, with values equal under
+/// the canonical order of nested values: `eqg` with `NULL` and `MISSING` apart and `NaN` equal
+/// to `NaN`. `Hash` agrees.
 impl PartialEq for Tuple {
     fn eq(&self, other: &Self) -> bool {
-        let wrap = EqualityValue::<true, false, _>;
-        NullableEq::eq(&wrap(self), &wrap(other)) == Value::Boolean(true)
+        self.len() == other.len() && canonical::tuple_cmp(self, other) == Ordering::Equal
     }
 }
 
@@ -253,10 +256,7 @@ impl PartialOrd for Tuple {
 
 impl Hash for Tuple {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for (k, v) in self.pairs().sorted() {
-            k.hash(state);
-            v.hash(state);
-        }
+        canonical::tuple_hash(self, state);
     }
 }
 

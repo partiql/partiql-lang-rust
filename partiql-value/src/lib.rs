@@ -4,6 +4,7 @@
 mod bag;
 mod bindings;
 pub mod boxed_variant;
+mod canonical;
 pub mod comparison;
 mod datetime;
 pub mod datum;
