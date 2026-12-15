@@ -698,6 +698,28 @@ pub struct LikeNonStringNonLiteralMatch {
 pub struct GraphMatchExpr {
     pub value: Box<ValueExpr>,
     pub pattern: graph::PathPatternMatch,
+    /// How each match becomes a result row.
+    pub output: GraphMatchOutput,
+}
+
+/// How a [`GraphMatchExpr`] turns each match into a result row.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum GraphMatchOutput {
+    /// `(g MATCH pattern)`: one tuple per match, from each named variable to its payload.
+    Payloads,
+    /// `GRAPH_TABLE (... COLUMNS (...))` with `ONE ROW PER MATCH`: one tuple per match with
+    /// these columns, in order.
+    Columns(Vec<GraphColumn>),
+}
+
+/// A column of a `GRAPH_TABLE`, evaluated once per match.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct GraphColumn {
+    pub name: String,
+    pub expr: ValueExpr,
 }
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -905,6 +927,9 @@ pub enum VarRefType {
     Global,
     /// Resolve the variable by looking in the local/lexical scope environment.
     Local,
+    /// The variable is an element variable of a `GRAPH_TABLE`: it names a node or an edge of
+    /// the current match, and a path from it reads the element's payload.
+    GraphElement,
 }
 
 #[cfg(test)]

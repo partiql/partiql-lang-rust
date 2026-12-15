@@ -11,9 +11,9 @@ use partiql_catalog::call_defs::{CallArgument, CallDef};
 use partiql_logical as logical;
 use partiql_logical::AggFunc::{AggAny, AggAvg, AggCount, AggEvery, AggMax, AggMin, AggSum};
 use partiql_logical::{
-    AggregateExpression, BagExpr, BetweenExpr, CastExpr, GraphMatchExpr, IsTypeExpr, LikeMatch,
-    LikeNonStringNonLiteralMatch, ListExpr, PathComponent, Pattern, PatternMatchExpr, TupleExpr,
-    ValueExpr, VarRefType,
+    AggregateExpression, BagExpr, BetweenExpr, CastExpr, GraphMatchExpr, GraphMatchOutput,
+    IsTypeExpr, LikeMatch, LikeNonStringNonLiteralMatch, ListExpr, PathComponent, Pattern,
+    PatternMatchExpr, TupleExpr, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
 use std::borrow::Cow;
@@ -451,6 +451,7 @@ impl Lowerer<'_> {
         Ok(ValueExpr::GraphMatch(Box::new(GraphMatchExpr {
             value,
             pattern,
+            output: GraphMatchOutput::Payloads,
         })))
     }
 }
