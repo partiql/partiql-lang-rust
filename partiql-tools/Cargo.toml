@@ -48,7 +48,9 @@ thiserror = "1.0"
 nu-ansi-term = "0.50"
 reedline = "0.48.0"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "_ring"] }
+# `curl()`: rustls (aws-lc-rs provider) with the OS trust store rather than the
+# bundled, CDLA-licensed webpki roots.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "_aws-lc-rs", "platform-verifier"] }
 
 [dev-dependencies]
 rstest = "0.23"
