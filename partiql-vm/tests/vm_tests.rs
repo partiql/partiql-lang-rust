@@ -1388,12 +1388,31 @@ fn cast_over_rows() {
 #[test]
 fn strict_cast_errors() {
     for query in [
-        "CAST('hello' AS INT)",
-        "CAST(32768 AS SMALLINT)",
-        "CAST([1] AS STRING)",
+        (
+            "CAST('hello' AS INT)",
+            "CAST to INT: the text 'hello' is not a number",
+        ),
+        (
+            "CAST(32768 AS SMALLINT)",
+            "CAST to SMALLINT: the number is out of the range of the type",
+        ),
+        (
+            "CAST([1] AS STRING)",
+            "CAST to STRING: a list does not convert",
+        ),
+        (
+            "CAST('yes' AS BOOL)",
+            "CAST to BOOL: the text does not convert",
+        ),
+        // An Ion integer beyond the VM's 96-bit decimal stays undecoded and has no cast.
+        (
+            "CAST(`170141183460469231731687303715884105727` AS DOUBLE PRECISION)",
+            "CAST to DOUBLE PRECISION: the Ion literal has no VM value",
+        ),
     ] {
+        let (query, message) = query;
         let err = strict_error(query);
-        assert!(err.contains("CAST to"), "{query}: {err}");
+        assert!(err.contains(message), "{query}: {err}");
     }
 }
 

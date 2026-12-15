@@ -4,7 +4,9 @@
 //! (`partiql/tests/cast_cases`). One difference comes from the value model: a VM datetime
 //! holds microseconds, so a datetime with nanoseconds is rounded to microseconds before it is
 //! cast (`` `2017-01-02T03:04:05.123456789+01:00` `` casts to the text
-//! `'2017-01-02T03:04:05.123457+01:00'`).
+//! `'2017-01-02T03:04:05.123457+01:00'`). An Ion literal the VM keeps undecoded, such as an
+//! integer beyond its 96-bit decimal, fails to cast (except to `ANY`): "the Ion literal has no
+//! VM value".
 //!
 //! The datetime choices are those of the legacy evaluator's cast: `TIMESTAMP` to `TIMESTAMP
 //! WITH TIME ZONE` takes the time as UTC; a zoned datetime to an unzoned one keeps the local
@@ -58,6 +60,10 @@ pub(crate) fn cast<'a>(
         ValueRef::Null => return Ok(ValueRef::Null),
         ValueRef::Missing => return Ok(ValueRef::Missing),
         _ => {}
+    }
+    if matches!(value, ValueRef::Variant(..)) && *t != Type::AnyType {
+        // An Ion value `lower` keeps undecoded, e.g. an integer beyond the VM's decimal.
+        return Err("the Ion literal has no VM value".to_string());
     }
     let fail = || Err(format!("{} does not convert", kind(&value)));
     let string = |s: String| ValueRef::Str(alloc_str(arena, &s));
@@ -580,6 +586,17 @@ mod tests {
         for bad in ["", "00xA", "1__0", ".5", "1e"] {
             assert_eq!(parse_number(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn an_ion_value_the_vm_cannot_hold_fails_with_a_reason() {
+        let arena = Arena::default();
+        let big = ValueRef::Variant(
+            b"170141183460469231731687303715884105727",
+            crate::value::variant::ION,
+        );
+        let why = cast(big, &Type::DoublePrecisionType, &arena).expect_err("fails");
+        assert_eq!(why, "the Ion literal has no VM value");
     }
 
     #[test]

@@ -38,11 +38,8 @@ fn assert_casts(cases: &[(&str, &str)], fails: bool) {
             .expect("the expected value");
         assert_eq!(value(cast, PERMISSIVE), want, "`{cast}`");
         if want == Value::Missing && fails {
-            assert_matches!(
-                eval_query(cast, mode(STRICT)),
-                Err(TestError::Eval(_)),
-                "`{cast}` (strict)"
-            );
+            let err = strict_error(cast);
+            assert!(err.contains("CAST to "), "`{cast}` (strict): {err}");
         } else {
             assert_eq!(value(cast, STRICT), want, "`{cast}` (strict)");
         }
@@ -71,16 +68,35 @@ fn a_datetime_keeps_its_nanoseconds() {
 #[test]
 fn a_failed_cast_is_an_error_in_strict_mode() {
     for cast in [
-        "CAST('hello' AS INT)",
-        "CAST(32768 AS SMALLINT)",
-        "CAST([1] AS STRING)",
-        "CAST('yes' AS BOOL)",
+        (
+            "CAST('hello' AS INT)",
+            "CAST to INT: the text 'hello' is not a number",
+        ),
+        (
+            "CAST(32768 AS SMALLINT)",
+            "CAST to SMALLINT: the number is out of the range of the type",
+        ),
+        (
+            "CAST([1] AS STRING)",
+            "CAST to STRING: a list does not convert",
+        ),
+        (
+            "CAST('yes' AS BOOL)",
+            "CAST to BOOL: the text does not convert",
+        ),
     ] {
-        assert_matches!(
-            eval_query(cast, mode(STRICT)),
-            Err(TestError::Eval(_)),
-            "{cast}"
-        );
+        let (cast, message) = cast;
+        let err = strict_error(cast);
+        assert!(err.contains(message), "{cast}: {err}");
+    }
+}
+
+/// The evaluation error of `cast` in strict mode, as text.
+#[track_caller]
+fn strict_error(cast: &str) -> String {
+    match eval_query(cast, mode(STRICT)) {
+        Err(TestError::Eval(err)) => format!("{err:?}"),
+        other => panic!("`{cast}` (strict): expected an evaluation error, got {other:?}"),
     }
 }
 
