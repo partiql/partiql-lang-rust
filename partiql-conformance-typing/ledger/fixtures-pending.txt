@@ -33,7 +33,7 @@ tpc_ds/query94: the reference does not parse the text
 tpc_ds/query95: the reference does not parse the text
 tpc_ds/query98: the reference does not parse the text
 tpc_ds/query99: the reference does not parse the text
-tpc_h/tpc-h-01: interval literals are not planned yet (partiql_value holds no interval value)
+tpc_h/tpc-h-01: the reference rejects the text of an INTERVAL literal (interval ':1' day (3)) and plans the whole statement as an error node
 tpc_h/tpc-h-02: the reference does not parse the text
 tpc_h/tpc-h-03: the reference rejects the text of a DATE literal (date ':2') and plans the whole statement as a NULL literal
 tpc_h/tpc-h-04: the reference rejects the text of a DATE literal (date ':1') and plans the whole statement as a NULL literal

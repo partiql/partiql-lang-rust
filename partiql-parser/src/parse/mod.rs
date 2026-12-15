@@ -1004,7 +1004,7 @@ mod tests {
                     "INTERVAL '10-3' YEAR TO MONTH",
                     "INTERVAL '10-3' YEAR TO MONTH",
                 ),
-                // no field-order check in the parser; see issue #768
+                // parses: the field order is checked when planning (partiql-irgen), not here
                 ("INTERVAL '1' MONTH TO YEAR", "INTERVAL '1' MONTH TO YEAR"),
                 ("INTERVAL -'1' DAY", "-INTERVAL '1' DAY"),
                 (

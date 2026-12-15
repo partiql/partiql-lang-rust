@@ -14,8 +14,10 @@
 //!   `TIMESTAMP [(p)] [WITH TIME ZONE]`: precision 6;
 //! - `STRUCT` and `TUPLE`: an open struct; `LIST`: an array; `BAG`: a bag (of `DYNAMIC`).
 //!
-//! A parameter left out is marked unspecified ([`TypeParams`]). Other types (intervals, maps,
-//! `ANY`, `SYMBOL`, user-defined types) are not handled yet.
+//! A parameter left out is marked unspecified ([`TypeParams`]). An interval qualifier, also in
+//! a `MAP` type and in a type argument (`foo(INT, INTERVAL YEAR TO DAY)`), is checked first
+//! ([`super::interval`]). Other types are not handled yet: intervals and maps, once their
+//! qualifiers are checked, and `ANY`, `SYMBOL` and user-defined types.
 
 use partiql_ast::ast;
 
@@ -28,8 +30,8 @@ use crate::typer::shapes::builder;
 pub(crate) enum TypeError {
     /// A type the planner does not handle yet; the text names it.
     NotImplemented(String),
-    /// A parameter out of range (a zero length, a scale above the precision, ...); the text
-    /// says which.
+    /// A parameter out of range (a zero length, a scale above the precision, ...) or an
+    /// interval qualifier out of order; the text says which.
     Invalid(String),
 }
 
@@ -47,6 +49,11 @@ pub(crate) fn of_expr(e: &ast::Expr) -> Result<PartiqlShape, TypeError> {
     match e {
         ast::Expr::VarRef(v) if is_regular(&v.node.name) => named(&v.node.name.value, &[]),
         ast::Expr::Call(c) if is_regular(&c.node.func_name) => {
+            // A type argument (`foo(INT, INTERVAL YEAR TO DAY)`) may hold an interval
+            // qualifier, checked before the type is reported as not handled.
+            if let Some(why) = super::interval::invalid_in_type_call(&c.node) {
+                return Err(TypeError::Invalid(why));
+            }
             let mut params = Vec::with_capacity(c.node.args.len());
             for a in &c.node.args {
                 match &a.node {
@@ -90,7 +97,16 @@ pub(crate) fn of_type(t: &ast::Type) -> Result<PartiqlShape, TypeError> {
         T::TupleType => named("TUPLE", &[]),
         T::ListType => named("LIST", &[]),
         T::BagType => named("BAG", &[]),
-        T::CustomType(c) => custom(&c.parts),
+        // A type parameter of a custom type may hold an interval qualifier.
+        T::CustomType(c) => match super::interval::invalid_in_type(t) {
+            Some(why) => Err(TypeError::Invalid(why)),
+            None => custom(&c.parts),
+        },
+        // Not handled yet, once their interval qualifiers are checked.
+        T::IntervalType(_) | T::MapType(..) => match super::interval::invalid_in_type(t) {
+            Some(why) => Err(TypeError::Invalid(why)),
+            None => Err(TypeError::NotImplemented("this type".to_string())),
+        },
         _ => Err(TypeError::NotImplemented("this type".to_string())),
     }
 }

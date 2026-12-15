@@ -313,7 +313,7 @@ pub(crate) type FieldPrecision = (u32, Option<u32>);
 /// fractional seconds precision 0 to 9, for a single field and a range alike.
 /// It does not check that a range's start field is more significant than its end field
 /// (SQL:2023 10.1 SR 2) or that a literal's string matches its qualifier (5.3 SR 42):
-/// lowering is to check both, see <https://github.com/partiql/partiql-lang-rust/issues/768>.
+/// planning checks both (partiql-irgen's `convert/interval.rs`).
 pub(crate) fn interval_qualifier(
     start: ast::DatetimeField,
     start_precision: Option<FieldPrecision>,
