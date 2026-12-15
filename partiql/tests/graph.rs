@@ -330,3 +330,95 @@ fn match_over_a_value_that_is_not_a_graph() {
         "Illegal State: expected a graph, found `STRING`",
     );
 }
+
+/// The rules of GRAPH_TABLE that are checked before evaluation, each with its exact message.
+#[test]
+fn graph_table_errors() {
+    let contents = include_str!("resources/gpml-paper-example.ion");
+    let e2 = "element variable `x` can only be used in a property reference, such as `x.name`";
+    let cases = [
+        // G905 is not supported: COLUMNS is required.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x))",
+            "GRAPH_TABLE needs a COLUMNS clause: add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
+        ),
+        (
+            "SELECT x.owner FROM GRAPH_TABLE (g MATCH (x))",
+            "GRAPH_TABLE needs a COLUMNS clause: add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
+        ),
+        // §6.5: an element variable is not a value.
+        ("SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x AS v)) AS r", e2),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x WHERE x IS NOT MISSING) COLUMNS (x.owner AS o)) AS r",
+            e2,
+        ),
+        (
+            "SELECT * FROM << {'k': 'owner'} >> AS t, GRAPH_TABLE (g MATCH (x) COLUMNS (x[t.k] AS v)) AS r",
+            e2,
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE x FROM << 1 >>) AS c)) AS r",
+            e2,
+        ),
+        // §7.1 SR 2)j): a column needs a name.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.owner, x.owner || '!')) AS r",
+            "COLUMNS item 2 needs a name: write `<expression> AS <name>`",
+        ),
+        // §7.1 SR 2)m): column names are distinct.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (x.owner, y.owner)) AS r",
+            "COLUMNS has two columns named `owner`: rename one with AS",
+        ),
+        (
+            r#"SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.owner AS o, x.isBlocked AS "O")) AS r"#,
+            "COLUMNS has two columns named `O`: rename one with AS",
+        ),
+        // COLUMNS belongs to GRAPH_TABLE.
+        (
+            "SELECT * FROM (g MATCH (x) COLUMNS (x.owner AS o))",
+            "COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`",
+        ),
+        // Not yet implemented.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (COUNT(x.owner) AS c)) AS r",
+            "Not yet implemented: aggregate functions in GRAPH_TABLE COLUMNS",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE x.owner FROM << 1 >>) AS c)) AS r",
+            "Not yet implemented: element variables in a subquery",
+        ),
+        // §4.7.5: a group reference needs an aggregate.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]->{1,2} (y) COLUMNS (e.amount AS a)) AS r",
+            "variable `e` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(e.id)`",
+        ),
+        // G041 is not supported: an element WHERE sees only its own element.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e.amount > a.cap]-> (b) COLUMNS (e.amount AS a)) AS r",
+            "this WHERE clause can only reference variables declared in its own pattern, and `a` is declared outside it; move the condition to the WHERE after the whole pattern",
+        ),
+        // Other rows clauses and EXPORT are not supported, in either form.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) ONE ROW PER STEP (x, e, y) COLUMNS (x.owner AS o)) AS r",
+            "Not yet implemented: MATCH expression ROWS are not yet supported.",
+        ),
+        (
+            "SELECT * FROM (g MATCH (x) -[e]-> (y) ONE ROW PER STEP (x, e, y))",
+            "Not yet implemented: MATCH expression ROWS are not yet supported.",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.owner AS o) EXPORT ALL SINGLETONS) AS r",
+            "Not yet implemented: MATCH expression EXPORT are not yet supported.",
+        ),
+        (
+            "SELECT * FROM (g MATCH (x) EXPORT ALL SINGLETONS)",
+            "Not yet implemented: MATCH expression EXPORT are not yet supported.",
+        ),
+    ];
+    for strict in [false, true] {
+        for (query, message) in cases {
+            graph_error(contents, mode(strict), query, message);
+        }
+    }
+}

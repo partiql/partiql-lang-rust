@@ -43,8 +43,10 @@ pub(super) enum BindingKind {
     GroupKey,
     /// A GROUP BY's `GROUP AS` name.
     GroupAs,
-    /// A node or edge variable of a graph pattern.
+    /// A node or edge variable of a `(g MATCH ...)` pattern, which binds to payloads.
     Graph,
+    /// An element variable of a `GRAPH_TABLE`, which binds to a node or an edge.
+    GraphElement,
 }
 
 #[derive(Debug, Clone)]

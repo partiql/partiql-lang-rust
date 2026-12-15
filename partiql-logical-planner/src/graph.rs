@@ -181,14 +181,15 @@ where
         mut self,
         graph_match: &ast::GraphMatch,
     ) -> Result<PathPatternMatch> {
-        if graph_match.shape.cols.is_some() {
-            not_yet_implemented_result!("MATCH expression COLUMNS are not yet supported.");
-        }
+        // COLUMNS is checked by the graph analysis pass, and lowered by the caller.
         if graph_match.shape.export.is_some() {
             not_yet_implemented_result!("MATCH expression EXPORT are not yet supported.");
         }
-        if graph_match.shape.rows.is_some() {
-            not_yet_implemented_result!("MATCH expression ROWS are not yet supported.");
+        match graph_match.shape.rows.as_ref().map(|rows| &rows.node) {
+            None | Some(ast::GraphTableRows::OneRowPerMatch) => {}
+            Some(_) => {
+                not_yet_implemented_result!("MATCH expression ROWS are not yet supported.");
+            }
         }
 
         let pattern = self.plan_graph_pattern(&graph_match.pattern)?;
