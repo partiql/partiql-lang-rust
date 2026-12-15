@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797360298615,
+  "lastUpdate": 1797370791974,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -67171,6 +67171,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15563,
             "range": "± 49",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8fa49410f86471fbcd602909681d341d108b4c0b",
+          "message": "feat(logical,eval,vm)!: lower and evaluate CAST in the older pipeline (#841)\n\n* feat(logical,eval,vm)!: lower and evaluate CAST in the older pipeline\n\nCAST had no plan in the older planner: a target written as a type\n(CAST(x AS VARCHAR(3))) was reported as not implemented, and one\nwritten as a name (CAST(x AS INT)) as an unknown function `cast`.\n\npartiql-logical: Type::CharacterType and Type::CharacterVaryingType\nnow carry the length, Option<u32> (None when none is written), and\nthe new ValueExpr::CastExpr(CastExpr { expr, as_type }) is the plan of\na CAST.\n\npartiql-logical-planner: CAST lowers to CastExpr for the targets BOOL,\nSMALLINT, INT, BIGINT, DECIMAL, NUMERIC, REAL, DOUBLE PRECISION,\nSTRING, CHAR [(n)], VARCHAR [(n)], DATE, TIME, TIMESTAMP, TIMESTAMP\nWITH TIME ZONE, LIST, BAG, STRUCT, TUPLE, ANY, NULL and MISSING (with\nthe synonyms of each). Other targets, and the other calls with a type\nargument, are still reported as not implemented, naming the type.\n\npartiql-eval and partiql-vm evaluate it, each over its own values:\nNULL casts to NULL and MISSING to MISSING; a value that does not\nconvert is MISSING, or an error in strict mode; a cast to NULL or\nMISSING is a planning error. Numbers convert to an integer type\nrounded half to even and within its range, to DECIMAL and NUMERIC\n(scale 0 when none is written) rounded half away from zero; text reads\nas a number as Ion number text and as a boolean if it is true or\nfalse; CHAR and VARCHAR have length 1 when none is written, and\nCHAR(n) pads with spaces, up to 1048576 characters; FLOAT is REAL; a\ndatetime casts to text in ISO 8601, with its UTC offset if it has one.\n\nConformance: 130 more cases pass with the legacy evaluator and 124\nmore with the VM, none fewer.\n\nCloses #787\n\n* fix(eval,vm): address review of #841\n\n- Hexadecimal or binary number text beyond a 128-bit integer now reads\n  as the nearest float, as decimal digits already did, in both cast\n  tables ('0x7FFF...' AS DOUBLE PRECISION was MISSING).\n- One table of CAST cases (partiql/tests/cast_cases) now runs on both\n  evaluators, in both modes, so the two cast tables are checked\n  against each other. It adds datetime values cast from Ion literals\n  (to DATE, TIME, TIMESTAMP, TIMESTAMP WITH TIME ZONE and text), and\n  cases that pin the DECIMAL rounding, float text read as a float, and\n  Ion null text per target.\n- The VM's microsecond datetimes are documented and tested; the\n  tree-walking evaluator keeps nanoseconds.\n- CastExpr is #[non_exhaustive], built with CastExpr::new.\n- Docs: why DECIMAL rounds half away from zero and the integer types\n  half to even, VARCHAR without a length, float text, Ion null text.\n\n* docs(eval): state the DECIMAL range of a cast\n\nA cast to DECIMAL or NUMERIC without a precision must fit a 96-bit\ndecimal (about 28 digits), less than DECIMAL(38, 0); the module doc\nsays so and the shared cases pin it ('1d28' converts, '1d29' fails).\n\n* fix(eval,vm): address the second review of #841\n\n- A NaN cast to DECIMAL fails with \"NaN has no DECIMAL value\" on both\n  evaluators, not as out of range.\n- Pin that NaN and the infinities cast to BOOL as true, and the Ion\n  number text the reader rejects, in the shared cast cases, so both\n  evaluators run the same bad-input list.\n- Pin the coercion of a SQL SELECT subquery operand, and test the\n  lowering of a quoted target, a MISSING target and TIME(3).\n- Document the datetime zone choices in both cast tables, the CHAR\n  length bound, and why VARCHAR without a length is length 1.\n- The VM cast reuses alloc_str instead of a new unsafe block; the\n  legacy number() returns an Option, as the VM copy does.\n- Shorten the CHANGELOG entry for CAST.\n\n* docs(eval): tidy the cast docs and CHANGELOG entry from review of 450f148\n\nMove the LIST/BAG bullet back into the conversion list, wrap the BOOL\nline, state the CHAR bound in characters, put the bad-text comment on\nits own line, and have the CHANGELOG entry name the MISSING/strict\noutcome and the zoned-text offset instead of pointing at a private\nmodule.\n\n* fix(vm): name the reason an undecoded Ion literal does not cast\n\nAddress the second partiql-agent round on #841:\n- The VM cast of an Ion literal it keeps undecoded (an integer beyond\n  its 96-bit decimal) fails with \"the Ion literal has no VM value\",\n  not \"the value does not convert\"; pinned by a unit test and a strict\n  query test.\n- The legacy strict-mode tests check the cast message, as the VM ones\n  do, and both evaluators pin the same four messages.\n- The shared case table: split the long literal so rustfmt formats the\n  NUMBERS group again, and drop the duplicate CAST(0.5 AS INT) row.\n\n* docs(eval,vm): note the IllegalState cast error and the copied cast helpers\n\nA strict-mode cast failure in the legacy evaluator is reported as\nEvaluationError::IllegalState for want of a data-error variant; say\nso where it is raised. The VM cast module lists the helpers it copies\nfrom partiql-eval, to keep in step until they move to a shared crate.\n\n* docs(vm): list is_white_space among the copied cast helpers\n\nName is_white_space, which both the boolean and number readers use to\ntrim, in the list of helpers the VM cast copies from partiql-eval, and\nrewrap the module doc to the width of the rest.",
+          "timestamp": "2026-12-15T13:25:31-08:00",
+          "tree_id": "688283c12421f3f7fb8ac2ff0de7866da3695e9a",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/8fa49410f86471fbcd602909681d341d108b4c0b"
+        },
+        "date": 1797370790461,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 493008,
+            "range": "± 4580",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 765815,
+            "range": "± 3253",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 735275,
+            "range": "± 5904",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 765052,
+            "range": "± 19518",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 736128,
+            "range": "± 6673",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 763732,
+            "range": "± 3695",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 743051,
+            "range": "± 2799",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 771143,
+            "range": "± 3519",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 736193,
+            "range": "± 3158",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 764824,
+            "range": "± 3712",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 965120,
+            "range": "± 3064",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1256533,
+            "range": "± 12085",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1735537,
+            "range": "± 9089",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1100263,
+            "range": "± 4005",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1394256,
+            "range": "± 7837",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1883034,
+            "range": "± 13333",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3556,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 34616,
+            "range": "± 182",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 67354,
+            "range": "± 390",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1039,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14254,
+            "range": "± 66",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 28980,
+            "range": "± 162",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 47386,
+            "range": "± 512",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 730293,
+            "range": "± 853",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1469423,
+            "range": "± 1831",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11737710,
+            "range": "± 26649",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 72016906,
+            "range": "± 199714",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 141795072,
+            "range": "± 335103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 471734974,
+            "range": "± 4338731",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 363738471,
+            "range": "± 273023",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7058,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2105,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 257,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 526,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1658,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4762,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12619,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18283,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15310,
+            "range": "± 24",
             "unit": "ns/iter"
           }
         ]
