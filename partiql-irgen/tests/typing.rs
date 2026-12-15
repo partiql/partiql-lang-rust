@@ -7305,8 +7305,27 @@ fn a_window_call_not_planned_still_reports_the_problems_of_its_parts() {
             "SELECT NTILE(nosuch.x) OVER (PARTITION BY t.a ORDER BY nosuch.y) AS s FROM t",
             ProblemCode::NotImplemented,
         ),
+        // A partition of a form not handled: the arguments and sort keys are still planned.
+        (
+            "SELECT LAG(nosuch.x) OVER (PARTITION BY t.a + 1 ORDER BY nosuch.y) AS s FROM t",
+            ProblemCode::NotImplemented,
+        ),
+        // The field of `DATE_ADD` and `DATE_DIFF` is no variable.
+        (
+            "SELECT DATE_ADD(day, 1, nosuch.x) OVER (ORDER BY nosuch.y) AS s FROM t",
+            ProblemCode::FunctionNotFound,
+        ),
+        (
+            "SELECT DATE_DIFF(month, nosuch.x, t.a) OVER (ORDER BY nosuch.y) AS s FROM t",
+            ProblemCode::FunctionNotFound,
+        ),
     ] {
         let (_, problems) = plan_messages(sql);
+        let others: Vec<_> = problems
+            .iter()
+            .filter(|(c, m)| *c == ProblemCode::VarRefNotFound && !m.contains("nosuch"))
+            .collect();
+        assert!(others.is_empty(), "{sql}: {problems:?}");
         let codes: Vec<ProblemCode> = problems.iter().map(|(c, _)| *c).collect();
         assert!(codes.contains(&code), "{sql}: {problems:?}");
         let unresolved = problems

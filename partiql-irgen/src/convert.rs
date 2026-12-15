@@ -1165,7 +1165,10 @@ impl<'p> Converter<'p> {
                 Some(id) => partitions.push(Rex::Var(id, VarScope::Local)),
                 None => {
                     self.not_implemented("a window partition that is not a column reference");
-                    return Err(vec![]);
+                    // The arguments are planned already; the window is planned for its problems.
+                    let mut parts = args;
+                    parts.extend(self.window_spec_parts(spec));
+                    return Err(parts);
                 }
             }
         }
@@ -1193,16 +1196,40 @@ impl<'p> Converter<'p> {
 
     /// The positional arguments of a window call that is not planned, and its window's
     /// partitions and sort keys, planned only so that their own problems (an unknown variable,
-    /// say) are reported when the call's failed plan is typed.
+    /// say) are reported when the call's failed plan is typed. An aggregation call among the
+    /// arguments (`foo(SUM(a)) OVER`) is planned as one, so it makes the query block an
+    /// aggregation, as it would outside a window call.
     fn window_parts(&mut self, w: &ast::WindowCall, spec: &ast::WindowSpec) -> Vec<Rex> {
         let mut parts = Vec::new();
-        // Only the positional arguments: a special form's other operands are named arguments
-        // that may name a type (`CAST(a AS INT)`), not a value.
-        for a in w.call.args() {
+        // Only the positional arguments that are values: a special form's other operands are
+        // named arguments that may name a type (`CAST(a AS INT)`), and the first argument of
+        // `DATE_ADD` and `DATE_DIFF` names a field (`day`).
+        let name = w.call.func_name();
+        let date_fn = is_regular(name)
+            && (name.value.eq_ignore_ascii_case("DATE_ADD")
+                || name.value.eq_ignore_ascii_case("DATE_DIFF"));
+        for (i, a) in w.call.args().iter().enumerate() {
             if let ast::CallArg::Positional(e) = &a.node {
-                parts.push(self.expr(e));
+                let field = match &**e {
+                    ast::Expr::VarRef(v) if date_fn && i == 0 && is_regular(&v.node.name) => {
+                        let f = v.node.name.value.to_ascii_lowercase();
+                        calls::DATE_FIELDS.contains(&f.as_str())
+                    }
+                    _ => false,
+                };
+                if !field {
+                    parts.push(self.expr(e));
+                }
             }
         }
+        parts.extend(self.window_spec_parts(spec));
+        parts
+    }
+
+    /// The partitions and sort keys of a window, planned for their problems (see
+    /// [`Self::window_parts`]).
+    fn window_spec_parts(&mut self, spec: &ast::WindowSpec) -> Vec<Rex> {
+        let mut parts = Vec::with_capacity(spec.partition_by.len());
         for p in &spec.partition_by {
             parts.push(self.expr(p));
         }
