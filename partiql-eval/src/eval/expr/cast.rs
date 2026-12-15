@@ -4,8 +4,8 @@
 //! literal is cast as the value it holds. Otherwise the operand converts as follows, and a value
 //! that does not convert (`CAST('a' AS INT)`, `CAST(40000 AS SMALLINT)`, `CAST([1] AS INT)`)
 //! fails: the result is MISSING, and in strict mode an error.
-//! - to `BOOL`: a boolean; a number is `true` unless it is 0 (so NaN is `true`); the text `true` or `false`, in
-//!   any case, with Ion's white space around it.
+//! - to `BOOL`: a boolean; a number is `true` unless it is 0 (so NaN is `true`); the text
+//!   `true` or `false`, in any case, with Ion's white space around it.
 //! - to `SMALLINT`, `INT` and `BIGINT`: a number in the range of the type (16, 32 and 64 bits),
 //!   rounded half to even (`CAST(2.5 AS INT)` is 2); a boolean is 1 or 0; text is read as a
 //!   number first, float text as a float (`CAST('2e1' AS INT)` is 20).
@@ -20,7 +20,7 @@
 //! - to `STRING`, `VARCHAR(n)` and `CHAR(n)`: text as is, a boolean, number or datetime as
 //!   text (a float that is not finite as `nan`, `+inf` or `-inf`, a datetime in ISO 8601 with
 //!   its UTC offset if it has one); `VARCHAR(n)` keeps the first `n` characters, `CHAR(n)` also
-//!   pads to `n` with spaces. A `CHAR(n)` with `n` over 1048576 (1 MiB of characters) fails:
+//!   pads to `n` with spaces. A `CHAR(n)` with `n` over 1048576 (2^20 characters) fails:
 //!   this bounds the text one cast builds, per value (a query that casts many rows to a large
 //!   `CHAR` still builds that much text per row). Without a length both have length 1
 //!   (`CAST('abc' AS VARCHAR)` is `'a'`; write `STRING` for text of any length). SQL gives an
@@ -29,6 +29,7 @@
 //!   typing results.
 //! - to `DATE`, `TIME`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`: a datetime that has the
 //!   parts of the target (a date as the midnight that starts it); text does not convert.
+//! - to `LIST` and `BAG`: a list or a bag; to `STRUCT` and `TUPLE`: a struct.
 //!
 //! SQL leaves casts between zoned and unzoned datetimes to the implementation (using the
 //! session time zone). With no session time zone here, these choices are made, as in the
@@ -39,7 +40,6 @@
 //! - a zoned datetime to text keeps its offset (`2020-01-02T03:04:05+01:00`). This differs on
 //!   purpose from the reference, which writes the local date and time only: the text then
 //!   names one instant.
-//! - to `LIST` and `BAG`: a list or a bag; to `STRUCT` and `TUPLE`: a struct.
 //!
 //! Text reads as a number as Ion number text, with leading zeros allowed, after Ion's white space
 //! around it (as for a boolean) is trimmed: an optional sign;

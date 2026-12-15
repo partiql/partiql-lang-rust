@@ -117,7 +117,8 @@ pub const NUMBERS: Cases = &[
         ("CAST('+0b10' AS INT)", "2"),
         // An Ion string literal is text.
         ("CAST(`\"100\"` AS INT)", "100"),
-        ("CAST('1.5' AS REAL)", "`1.5e0`"),        // Text that is no Ion number.
+        ("CAST('1.5' AS REAL)", "`1.5e0`"),
+        // Text that is no Ion number (with `''`, `'00xA'` and `'null.foo'` above).
         ("CAST('-' AS INT)", "MISSING"),
         ("CAST('+' AS INT)", "MISSING"),
         ("CAST('abc' AS INT)", "MISSING"),
