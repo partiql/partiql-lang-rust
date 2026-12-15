@@ -547,11 +547,18 @@ impl<'c> EvaluatorPlanner<'c> {
                 } = graph_match.as_ref();
                 let args = plan_args(&[value]);
                 let expr = match (output, self.plan_graph_plan::<{ STRICT }>(pattern)) {
+                    (_, Err(e)) => Ok(self.err(e) as Box<dyn EvalExpr>),
                     (GraphMatchOutput::Payloads, Ok(pattern)) => {
                         EvalGraphMatch::new(pattern).bind::<{ STRICT }>(args)
                     }
-                    (GraphMatchOutput::Payloads, Err(e)) => Ok(self.err(e) as Box<dyn EvalExpr>),
-                    _ => return self.err_nyi("GRAPH_TABLE COLUMNS"),
+                    (GraphMatchOutput::Columns(columns), Ok(pattern)) => {
+                        let columns = columns
+                            .iter()
+                            .map(|c| (c.name.clone(), self.plan_value::<{ STRICT }>(&c.expr)))
+                            .collect();
+                        EvalGraphMatch::with_columns(pattern, columns).bind::<{ STRICT }>(args)
+                    }
+                    _ => return self.err_nyi("graph match output"),
                 };
                 ("graphmatch expr", expr)
             }

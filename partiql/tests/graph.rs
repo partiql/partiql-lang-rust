@@ -5,7 +5,7 @@ use partiql_extension_ion::decode::{IonDecodeResult, IonDecoderBuilder, IonDecod
 
 use crate::common::{compile, evaluate, lower, parse};
 use partiql_extension_ion::Encoding;
-use partiql_value::{tuple, Value};
+use partiql_value::{tuple, Graph, GraphBuilder, Value};
 
 mod common;
 
@@ -179,6 +179,11 @@ fn run_graph_query(
     query: &str,
 ) -> Result<Value, Vec<String>> {
     let graph = decode_ion_text(contents, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+    run_query_over(graph, mode, query)
+}
+
+/// Runs `query` with `graph` bound to `g`, in `mode`.
+fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Value, Vec<String>> {
     let bindings = tuple![("g", graph)];
 
     let parsed =
@@ -420,5 +425,132 @@ fn graph_table_errors() {
         for (query, message) in cases {
             graph_error(contents, mode(strict), query, message);
         }
+    }
+}
+
+const GPML: &str = include_str!("resources/gpml-paper-example.ion");
+
+/// Asserts that `actual` prints as `expected`, ignoring line breaks and indentation.
+#[track_caller]
+fn assert_rows(actual: String, expected: &str) {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(flat(&actual), flat(expected));
+}
+
+/// The rows of `query` over the GPML paper graph, the same in both modes.
+#[track_caller]
+fn gpml_rows(query: &str) -> String {
+    let permissive = run_graph_query(GPML, mode(false), query).expect("permissive");
+    let strict = run_graph_query(GPML, mode(true), query).expect("strict");
+    assert_eq!(permissive, strict, "`{query}` differs between modes");
+    permissive.to_string()
+}
+
+#[test]
+fn graph_table_columns_one_row_per_match() {
+    // §7.1: one row per match, with the COLUMNS in order, under the correlation name.
+    let all = "<< { 'owner': 'Scott' }, { 'owner': 'Aretha' }, { 'owner': 'Mike' }, \
+               { 'owner': 'Jay' }, { 'owner': 'Charles' }, { 'owner': 'Dave' } >>";
+    let base = "GRAPH_TABLE (g MATCH (a:Account) COLUMNS (a.owner AS owner))";
+    assert_rows(gpml_rows(&format!("SELECT r.owner FROM {base} AS r")), all);
+    // §7.1: the correlation name without AS, and a generated one.
+    assert_rows(gpml_rows(&format!("SELECT r.owner FROM {base} r")), all);
+    assert_rows(gpml_rows(&format!("SELECT owner FROM {base}")), all);
+    assert_rows(gpml_rows(&format!("SELECT * FROM {base} AS r")), all);
+    // G903: ONE ROW PER MATCH may be written.
+    assert_rows(
+        gpml_rows(
+            "SELECT r.owner FROM GRAPH_TABLE (g MATCH (a:Account) ONE ROW PER MATCH COLUMNS (a.owner AS owner)) AS r"
+        ),
+        all
+    );
+}
+
+#[test]
+fn graph_table_columns_values() {
+    // §7.1 SR 2)j): a property reference names its column; WHERE clauses read element payloads.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Jay') -[t:Transfer WHERE t.amount > 9000000]-> (b) \
+             COLUMNS (a.owner, t.amount, b.owner AS dest, a.owner || '>' || b.owner AS hop)) AS r"
+        ),
+        "<< { 'owner': 'Jay', 'amount': 10000000.00, 'dest': 'Dave', 'hop': 'Jay>Dave' } >>"
+    );
+    // §6.5: an absent property is MISSING, so the column is left out of the row.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Jay') COLUMNS (a.owner AS o, a.nope AS n)) AS r"
+        ),
+        "<< { 'o': 'Jay' } >>"
+    );
+    // §9.11: a match whose columns are all MISSING is still a row (these edges have no payload).
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c) COLUMNS (e.since AS since)) AS r"
+        ),
+        "<< {  } >>"
+    );
+    // §4.7.5: element variables are not visible outside, and neither is an unknown name.
+    assert_rows(
+        gpml_rows(
+            "SELECT r.a FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') COLUMNS (a.owner AS o)) AS r"
+        ),
+        "<< {  } >>"
+    );
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') COLUMNS (y.name AS n)) AS r"
+        ),
+        "<< {  } >>"
+    );
+}
+
+#[test]
+fn graph_table_reads_earlier_from_items() {
+    // §7.1 SR 1): the graph expression, the pattern's WHERE and COLUMNS can all read earlier
+    // FROM items. An outer name in an element WHERE is not a pattern variable, so it is allowed.
+    let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+    for strict in [false, true] {
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT r.o, r.want FROM << {'gr': g, 'o': 'Mike'} >> AS t, \
+             GRAPH_TABLE (t.gr MATCH (x WHERE x.owner = t.o) COLUMNS (x.owner AS o, t.o AS want)) AS r",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< { 'o': 'Mike', 'want': 'Mike' } >>");
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT r.amount FROM << {'min': 10000000} >> AS t, \
+             GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Jay') -[e WHERE e.amount >= t.\"min\"]-> (b) COLUMNS (e.amount AS amount)) AS r",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< { 'amount': 10000000.00 } >>");
+    }
+}
+
+#[test]
+fn graph_table_null_property_and_payload() {
+    // §6.5: a NULL property stays NULL; a NULL payload has no properties, so they are MISSING.
+    let graph = Value::from(Graph::from(
+        GraphBuilder::new()
+            .node(
+                "n1",
+                ["A"],
+                Some(Value::from(tuple![("p", Value::Null), ("q", 1)])),
+            )
+            .node("n2", ["A"], Some(Value::Null))
+            .build()
+            .expect("graph"),
+    ));
+    for strict in [false, true] {
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:A) COLUMNS (x.p AS p, x.q AS q)) AS r",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< { 'p': NULL, 'q': 1 }, {  } >>");
     }
 }
