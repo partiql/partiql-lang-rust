@@ -6,91 +6,147 @@
 [![CI Build](https://github.com/partiql/partiql-lang-rust/workflows/CI%20Build/badge.svg)](https://github.com/partiql/partiql-lang-rust/actions?query=workflow%3A%22CI+Build%22)
 [![codecov](https://codecov.io/gh/partiql/partiql-lang-rust/branch/main/graph/badge.svg?token=PDCNQZPVBD)](https://codecov.io/gh/partiql/partiql-lang-rust)
 
-This is a collection of crates to provide Rust support for the [PartiQL][partiql] query language.
+A Rust implementation of [PartiQL][partiql], a SQL-compatible query language that also works with
+nested and semi-structured data.
 
-***The crates in this repository are considered experimental, under active/early development,
-and APIs are subject to change.***
+```sql
+SELECT e.name, p.title
+FROM employees AS e, e.projects AS p
+WHERE p.status = 'active'
+```
 
-This project uses [workspaces][workspaces] to manage the crates in this repository.  The `partiql` crate is intended
-to be the crate that exports all the relevant `partiql-*` sub-crate functionality.  It is factored in this way
-to make applications needing only some sub-component of the PartiQL implementation possible (e.g. an application
-that only requires the PartiQL parser can depend on `partiql-parser` directly).
+> **Status:** these crates are experimental and under active development. APIs may change
+> between releases.
 
-## Development
+## Try PartiQL
 
-Public enums are marked `#[non_exhaustive]` so that new variants can be added without
-requiring every consumer to update its matches. Matches in other crates, including
-other crates in this workspace, must handle unrecognized variants with a catch-all
-arm. Choose fallback behavior appropriate to the operation, such as returning an
-unsupported-operation error.
+- **In your browser:** the [PartiQL Playground][playground] runs queries with nothing to install.
+- **Learn the language:** [partiql.org][partiql] has the specification, tutorials, and docs.
+- **On your machine:** install [`pqlite`](#pqlite), the command-line shell built from this repository.
 
-This project uses a [git submodule](https://git-scm.com/book/en/v2/Git-Tools-Submodules) to pull in 
-[partiql-tests](https://github.com/partiql/partiql-tests). The easiest way to pull everything in is to clone the 
-repository recursively:
+## What's in this repository
+
+This repository provides PartiQL as a set of Rust libraries (crates). Each stage of a PartiQL
+implementation is its own crate, and you can use them however you like: embed the whole
+pipeline in an application, use only the parser to build tooling, or put your own planner,
+storage, or execution engine on top of them.
+
+| Crate | What it does |
+|---|---|
+| [`partiql-parser`](https://crates.io/crates/partiql-parser) | Parses PartiQL text into an AST |
+| [`partiql-ast`](https://crates.io/crates/partiql-ast) | AST data structures and visitors |
+| [`partiql-logical-planner`](https://crates.io/crates/partiql-logical-planner) | Lowers an AST to a logical plan |
+| [`partiql-logical`](https://crates.io/crates/partiql-logical) | Logical plan model |
+| [`partiql-eval`](https://crates.io/crates/partiql-eval) | Evaluates logical plans |
+| [`partiql-value`](https://crates.io/crates/partiql-value) | Runtime values: bags, lists, tuples, date/time, … |
+| [`partiql-types`](https://crates.io/crates/partiql-types) | Static type definitions |
+| [`partiql-catalog`](https://crates.io/crates/partiql-catalog) | Catalog of tables and functions, used for name resolution |
+| `partiql-extension-*` | Optional extensions: Ion and CSV data, DDL, extra functions, plan visualization |
+
+`pqlite` is one implementation of PartiQL built from these crates. It is a demonstration and a
+handy tool, not the only way to use them.
+
+## Installation
+
+### pqlite
+
+`pqlite` is an interactive PartiQL shell and one-shot query runner, with an optional on-disk
+database. You need a Rust toolchain ([rustup](https://rustup.rs/)) version 1.86.0 or newer.
+
+Install it straight from GitHub:
 
 ```bash
-$ git clone --recursive https://github.com/partiql/partiql-lang-rust.git
+cargo install --git https://github.com/partiql/partiql-lang-rust partiql-tools --bin pqlite
 ```
 
-You can also initialize the submodules as follows:
+Or, from a clone of the repository:
 
 ```bash
-$ git submodule update --init --recursive
+git clone https://github.com/partiql/partiql-lang-rust.git
+cd partiql-lang-rust
+cargo install --path partiql-tools --bin pqlite
 ```
 
-### Local CI Checks
-To run the same checks that GitHub Actions CI runs locally, you can use the provided Makefile:
+Either way, `pqlite` is installed into `~/.cargo/bin`, which needs to be on your `PATH`.
+
+Run a query:
 
 ```bash
-# Run all core CI checks (build, test, format, clippy, security)
-make ci-check
-
-# Or run individual checks
-make build        # Build the workspace
-make test         # Run tests
-make fmt          # Check code formatting
-make clippy       # Run clippy lints
-make deny         # Run cargo-deny security/license checks
-make conformance  # Run conformance tests (slower)
-make coverage     # Generate code coverage report
-make help         # Show all available targets
+pqlite exec "SELECT t.a FROM << {'a': 1}, {'a': 2} >> AS t WHERE t.a > 1"
 ```
 
-The `ci-check` target runs the essential checks that must pass for CI, equivalent to:
+Or work with a database file:
+
 ```bash
-cargo build --workspace && cargo test --workspace && cargo fmt --all -- --check && cargo clippy --all-features --workspace -- -D warnings && cargo deny check advisories && cargo deny check bans licenses sources
+pqlite exec --db scratch.pqlite "CREATE TABLE users"
+pqlite exec --db scratch.pqlite "INSERT INTO users SELECT * FROM << {'id': 1, 'name': 'alice'} >>"
+pqlite open scratch.pqlite   # interactive shell
 ```
 
-**Note:** The `deny` target requires [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) to be installed:
+Run `pqlite --help` for all options. [partiql-tools/PQLITE.md](partiql-tools/PQLITE.md) covers
+shell completions and more.
+
+### Rust libraries
+
+Add the crates you need to your project:
+
 ```bash
-cargo install cargo-deny
+cargo add partiql-parser partiql-catalog partiql-logical-planner partiql-eval partiql-value
 ```
 
-## Running the conformance tests
-Running `cargo test` from the `partiql-lang-rust` root will not run the conformance tests by default.
+Then parse, plan, and evaluate a query:
 
-To run all the tests (including conformance tests), you will need to run `cargo test` with the "conformance_test" `--features` flag:
+```rust
+use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_catalog::context::SystemContext;
+use partiql_eval::env::basic::MapBindings;
+use partiql_eval::eval::BasicContext;
+use partiql_eval::plan::{EvaluationMode, EvaluatorPlanner};
+use partiql_logical_planner::LogicalPlanner;
+use partiql_parser::Parser;
+use partiql_value::{DateTime, Value};
 
-```shell
-cargo test --features "conformance_test"
+fn main() {
+    let query = "SELECT p.name FROM << {'name': 'alice', 'age': 30}, {'name': 'bob', 'age': 25} >> AS p WHERE p.age > 26";
+
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+
+    // Parse, lower to a logical plan, then compile to an evaluation plan.
+    let parsed = Parser::default().parse(query).expect("parse");
+    let logical = LogicalPlanner::new(&catalog).lower(&parsed).expect("lower");
+    let plan = EvaluatorPlanner::new(EvaluationMode::Permissive, &catalog)
+        .compile(&logical)
+        .expect("compile");
+
+    // Evaluate with no external bindings.
+    let ctx = BasicContext::new(
+        MapBindings::<Value>::default(),
+        SystemContext { now: DateTime::from_system_now_utc() },
+    );
+    let result = plan.execute(&ctx).expect("evaluate");
+    println!("{:?}", result.result); // <<{ 'name': 'alice' }>>
+}
 ```
 
-Or to run just the conformance tests:
+API documentation for each crate is on [docs.rs](https://docs.rs/partiql-parser).
 
-```shell
-cargo test --package partiql-conformance-tests --features "conformance_test"
-```
+## Getting help
 
-More details on running individual tests can be found in the `partiql-conformance-tests` crate [README](partiql-conformance-tests/README.md).
+- Questions and bug reports: [GitHub issues](https://github.com/partiql/partiql-lang-rust/issues)
+- Language reference: [partiql.org][partiql]
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING](CONTRIBUTING.md) for guidelines and
+[DEVELOPMENT](DEVELOPMENT.md) for building, testing, and running the conformance suite.
 
 ## Security
 
-See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
+See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for how to report security issues.
 
 ## License
 
 This project is licensed under the Apache-2.0 License.
 
 [partiql]: https://partiql.org/
-[workspaces]: https://doc.rust-lang.org/stable/cargo/reference/workspaces.html
-[crates]: https://crates.io/policies
+[playground]: https://partiql.org/playground
