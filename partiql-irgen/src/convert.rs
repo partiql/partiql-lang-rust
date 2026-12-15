@@ -1064,9 +1064,9 @@ impl<'p> Converter<'p> {
     /// converted (its problem is reported), with the parts planned for their own problems (see
     /// [`Self::window_parts`]; empty when there are none, or past the nesting limit, and
     /// `window_call` then plans `Rex::Error` rather than a failed collection): a named window
-    /// (only its arguments and sort keys are planned; the call is not checked); a name that is no
-    /// window function
-    /// of SQL (`foo(a) OVER`, a special form such as `CAST(..) OVER`, a delimited name such as
+    /// (only its arguments, and the partitions and sort keys of a window naming an existing one,
+    /// are planned; the call is not checked); a name that is no window function of SQL
+    /// (`foo(a) OVER`, a special form such as `CAST(..) OVER`, a delimited name such as
     /// `"rank"()`), reported as [`ProblemCode::FunctionNotFound`]; a window function of SQL this
     /// planner has no rule for (`NTILE`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`) or an
     /// aggregation call before `OVER` (`SUM(a) OVER`), reported as not implemented, naming it;
@@ -1083,8 +1083,8 @@ impl<'p> Converter<'p> {
             ast::WindowNameOrSpec::Spec(s) if s.node.existing_name.is_none() => &s.node,
             other => {
                 self.not_implemented("named windows");
-                // The call is not checked, but its arguments and the window's own sort keys
-                // are planned for their problems.
+                // The call is not checked, but its arguments and the window's own partitions
+                // and sort keys are planned for their problems.
                 let mut parts = self.window_args(w);
                 if let ast::WindowNameOrSpec::Spec(s) = other {
                     parts.extend(self.window_spec_parts(&s.node));

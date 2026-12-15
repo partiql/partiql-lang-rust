@@ -7287,12 +7287,9 @@ fn a_window_call_of_another_function_is_reported_by_name() {
     }
 }
 
-/// A window call that is not planned (an aggregation call, a name that is no window function,
-/// a window function without a rule) still has its arguments and its window planned, so that
-/// their own problems are reported too, as for a call that is planned.
 /// A call over a named window is not planned (named windows are not implemented), but its
-/// positional arguments, and the sort keys of a window that names an existing one, are planned
-/// for their problems.
+/// positional arguments, and the partitions and sort keys of a window that names an existing
+/// one, are planned for their problems.
 #[test]
 fn a_window_call_over_a_named_window_still_reports_the_problems_of_its_parts() {
     for (sql, unresolved) in [
@@ -7302,11 +7299,17 @@ fn a_window_call_over_a_named_window_still_reports_the_problems_of_its_parts() {
             "SELECT LAG(nosuch.x) OVER (w ORDER BY nosuch.y) AS s FROM t",
             2,
         ),
+        (
+            "SELECT LAG(nosuch.x) OVER (w PARTITION BY nosuch.p) AS s FROM t",
+            2,
+        ),
     ] {
         let (_, problems) = plan_messages(sql);
-        let codes: Vec<ProblemCode> = problems.iter().map(|(c, _)| *c).collect();
         assert!(
-            codes.contains(&ProblemCode::NotImplemented),
+            problems
+                .iter()
+                .any(|(c, m)| *c == ProblemCode::NotImplemented
+                    && m == "not implemented yet: named windows"),
             "{sql}: {problems:?}"
         );
         let found = problems
@@ -7322,6 +7325,9 @@ fn a_window_call_over_a_named_window_still_reports_the_problems_of_its_parts() {
     }
 }
 
+/// A window call that is not planned (an aggregation call, a name that is no window function,
+/// a window function without a rule) still has its arguments and its window planned, so that
+/// their own problems are reported too, as for a call that is planned.
 #[test]
 fn a_window_call_not_planned_still_reports_the_problems_of_its_parts() {
     for (sql, code) in [
