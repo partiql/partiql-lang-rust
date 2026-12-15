@@ -290,12 +290,69 @@ fn null_and_missing_payloads() {
     let absent = one_node(None);
     assert_equal(&null, &one_node(Some(Value::Null)));
     assert_equal(&missing, &one_node(Some(Value::Missing)));
-    // `eqg` treats NULL and MISSING as equal.
-    assert_equal(&null, &missing);
+    // NULL and MISSING are different payloads, and different at every depth.
+    assert_unequal(&null, &missing);
+    assert_ne!(hash_of(&null), hash_of(&missing));
+    let list = |v: Value| one_node(Some(Value::from(List::from(vec![v]))));
+    assert_equal(&list(Value::Null), &list(Value::Null));
+    assert_equal(&list(Value::Missing), &list(Value::Missing));
+    assert_unequal(&list(Value::Null), &list(Value::Missing));
+    assert_ne!(hash_of(&list(Value::Null)), hash_of(&list(Value::Missing)));
     // An absent payload equals only another absent payload.
     assert_equal(&absent, &one_node(None));
     assert_unequal(&absent, &missing);
     assert_unequal(&absent, &null);
+}
+
+#[test]
+fn edge_payloads_null_missing_and_absent() {
+    let edge = |v: Option<Value>| {
+        graph(
+            GraphBuilder::new()
+                .node("a", NO_LABELS, None)
+                .edge("e", "a", "a", NO_LABELS, v, D),
+        )
+    };
+    let (null, missing, absent) = (
+        edge(Some(Value::Null)),
+        edge(Some(Value::Missing)),
+        edge(None),
+    );
+    assert_equal(&null, &edge(Some(Value::Null)));
+    assert_equal(&missing, &edge(Some(Value::Missing)));
+    assert_equal(&absent, &edge(None));
+    assert_unequal(&null, &missing);
+    assert_unequal(&null, &absent);
+    assert_unequal(&missing, &absent);
+}
+
+#[test]
+fn edge_label_order_does_not_matter() {
+    let edge = |labels: [&str; 3]| {
+        graph(
+            GraphBuilder::new()
+                .node("a", NO_LABELS, None)
+                .edge("e", "a", "a", labels, None, D),
+        )
+    };
+    assert_equal(&edge(["x", "y", "z"]), &edge(["z", "x", "y"]));
+    assert_unequal(&edge(["x", "y", "z"]), &edge(["x", "y", "w"]));
+}
+
+#[test]
+fn floats_compare_by_exact_value() {
+    let real = |f: f64| one_node(Some(Value::from(f)));
+    let one_ulp_up = f64::from_bits(1.0f64.to_bits() + 1);
+    assert_unequal(&real(1.0), &real(one_ulp_up));
+    assert_unequal(&one_node(Some(Value::from(1))), &real(one_ulp_up));
+    assert_unequal(&real(1e-30), &real(2e-30));
+    // `1e-30` has no exact decimal form here; it is not the decimal `0` it would round to.
+    assert_unequal(&real(1e-30), &one_node(Some(Value::from(Decimal::ZERO))));
+    assert_equal(&real(1e-30), &real(1e-30));
+    assert!(real(0.0) < real(1e-30));
+    assert!(real(1e-30) < real(2e-30));
+    assert!(real(1.0) < real(one_ulp_up));
+    assert!(real(one_ulp_up) < one_node(Some(Value::from(2))));
 }
 
 #[test]
@@ -340,8 +397,10 @@ fn bags_and_tuples_compare_as_multisets() {
         &bag(vec![Value::from(1)]),
     );
     let t1 = Value::from(tuple![("a", 1), ("b", Value::Null)]);
-    let t2 = Value::from(tuple![("b", Value::Missing), ("a", 1.0)]);
-    assert_equal(&one_node(Some(t1)), &one_node(Some(t2)));
+    let t2 = Value::from(tuple![("b", Value::Null), ("a", 1.0)]);
+    let t3 = Value::from(tuple![("b", Value::Missing), ("a", 1.0)]);
+    assert_equal(&one_node(Some(t1.clone())), &one_node(Some(t2)));
+    assert_unequal(&one_node(Some(t1)), &one_node(Some(t3)));
 }
 
 #[test]
@@ -386,6 +445,11 @@ fn ordering_is_total_and_agrees_with_equality() {
         one_node(None),
         one_node(Some(Value::Null)),
         one_node(Some(Value::Missing)),
+        one_node(Some(Value::from(List::from(vec![Value::Null])))),
+        one_node(Some(Value::from(List::from(vec![Value::Missing])))),
+        one_node(Some(Value::from(1e-30))),
+        one_node(Some(Value::from(Decimal::ZERO))),
+        one_node(Some(Value::from(f64::from_bits(1.0f64.to_bits() + 1)))),
         one_node(Some(Value::from(1))),
         one_node(Some(Value::from(1.0))),
         one_node(Some(Value::from(1e300))),
@@ -427,7 +491,7 @@ fn ordering_is_total_and_agrees_with_equality() {
     }
     // Fewer nodes sort first, then fewer edges.
     assert!(graphs[0] < graphs[1]);
-    assert!(graphs[9] < graphs[10]);
+    assert!(graphs[14] < graphs[15]);
 }
 
 #[test]
@@ -439,6 +503,22 @@ fn value_cmp_of_huge_real_and_decimal_does_not_panic() {
     assert_eq!(one.cmp(&huge), Ordering::Less);
     assert_eq!(neg.cmp(&one), Ordering::Less);
     assert_eq!(one.cmp(&neg), Ordering::Greater);
+}
+
+#[test]
+fn value_cmp_past_the_decimal_range_is_transitive() {
+    let big = Value::from(2f64.powi(96));
+    let max = Value::from(Decimal::MAX);
+    let below = Value::from(Decimal::MAX - Decimal::ONE);
+    assert_eq!(big.cmp(&max), Ordering::Greater);
+    assert_eq!(max.cmp(&big), Ordering::Less);
+    assert_eq!(max.cmp(&below), Ordering::Greater);
+    assert_eq!(big.cmp(&below), Ordering::Greater);
+    assert_eq!(below.cmp(&big), Ordering::Less);
+    let small = Value::from(-(2f64.powi(96)));
+    let min = Value::from(Decimal::MIN);
+    assert_eq!(small.cmp(&min), Ordering::Less);
+    assert_eq!(min.cmp(&small), Ordering::Greater);
 }
 
 #[test]
@@ -575,8 +655,26 @@ mod serde {
 
     #[test]
     fn hand_edited_graph_fails_to_serialize() {
+        let err = |g: SimpleGraph| {
+            serde_json::to_string(&Graph::from(g))
+                .unwrap_err()
+                .to_string()
+        };
+        // Two connections for one edge.
         let mut g = small().build().unwrap();
         g.g_dir.push((GNodeId(0), GEdgeId(0), GNodeId(1)));
-        assert!(serde_json::to_string(&Graph::from(g)).is_err());
+        assert!(err(g).contains("edge 'e1' has 2 connections"));
+        // No connection for an edge.
+        let mut g = small().build().unwrap();
+        g.g_undir.clear();
+        assert!(err(g).contains("edge 'e2' has 0 connections"));
+        // A connection for an edge index that is not an edge.
+        let mut g = small().build().unwrap();
+        g.g_dir.push((GNodeId(0), GEdgeId(7), GNodeId(1)));
+        assert!(err(g).contains("edge index 7"));
+        // A connection to a node index that is not a node.
+        let mut g = small().build().unwrap();
+        g.g_dir[0].2 = GNodeId(9);
+        assert!(err(g).contains("node index 9"));
     }
 }

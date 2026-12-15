@@ -15,6 +15,22 @@ mod tests;
 ///
 /// Equality, hashing and ordering are structural; they do not depend on the order in which
 /// elements or labels were added. See [`SimpleGraph`] for the rules.
+///
+/// With the `serde` feature, a graph serializes in the shape of the Ion `$graph::` literal:
+///
+/// ```json
+/// {"nodes": [{"id": "n1", "labels": ["A"], "payload": 1}],
+///  "edges": [{"id": "e1", "labels": [], "ends": ["n1", "->", "n1"], "payload": null}]}
+/// ```
+///
+/// - `payload` is always written; `null` stands for an absent payload, and `NULL` and
+///   `MISSING` payloads are written as values, so the three stay distinct.
+/// - Labels are written sorted.
+/// - A directed edge is written `->` from its source, so an edge read as `(a <- b)` is
+///   written `["b", "->", "a"]`. An undirected edge is written `--`.
+/// - Reading accepts `->`, `<-` and `--`, and checks the graph as [`GraphBuilder::build`]
+///   does. Writing a graph whose edges were edited by hand to have no connection, several,
+///   or one to a missing node is an error.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Graph {
@@ -64,10 +80,13 @@ impl GElem {
     }
 }
 
-/// Whether an edge is directed (from its first endpoint to its second) or undirected.
+/// Whether an edge is directed or undirected.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum EdgeDirection {
+    /// The edge goes from its first endpoint (the source) to its second (the destination).
     Directed,
+    /// The edge connects its two endpoints with no direction; their order does not matter.
     Undirected,
 }
 
@@ -77,10 +96,20 @@ pub enum EdgeDirection {
 ///
 /// Two graphs are equal when they have the same node ids and edge ids, each element with a
 /// given id has the same set of labels and an equal payload, and each edge has the same
-/// endpoints and direction. Payloads are equal as under `GROUP BY` and `DISTINCT` (`NULL` and
-/// `MISSING` are equal, `1` and `1.0` are equal, `NaN` equals `NaN`); an absent payload equals
-/// only another absent payload. Hashing and ordering agree with this equality. Graphs order by
-/// node count, then edge count, then their elements sorted by id.
+/// endpoints and direction. Element order and label order do not matter. Payloads are equal as
+/// under `GROUP BY` and `DISTINCT` (`1` equals `1.0`, `NaN` equals `NaN`), with these
+/// exceptions:
+/// - `NULL` and `MISSING` are different at every depth, and an absent payload equals only
+///   another absent payload.
+/// - Numbers compare by exact value: an integer past 2^53 does not equal the float it rounds
+///   to, and a float with no exact decimal form (`1e-30`) does not equal the decimal it would
+///   round to (`0`).
+/// - Two `TIME WITH TIME ZONE` values that `DateTime` orders as equal but that have different
+///   offsets are different.
+/// - Bags and tuples compare as multisets.
+///
+/// Hashing and ordering agree with this equality. Graphs order by node count, then edge count,
+/// then their elements sorted by id; the order is total.
 ///
 /// The fields are public. A graph edited through them still compares, hashes and orders
 /// without panicking, but only graphs from [`GraphBuilder`] are sure to be well formed.
@@ -225,6 +254,7 @@ pub struct GraphBuilder {
 }
 
 impl GraphBuilder {
+    /// An empty builder; the same as [`GraphBuilder::default`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -245,7 +275,8 @@ impl GraphBuilder {
         self
     }
 
-    /// Adds an edge between the nodes with ids `from` and `to`.
+    /// Adds an edge between the nodes with ids `from` and `to`. A directed edge goes from
+    /// `from` to `to`; for an undirected edge their order does not matter.
     #[must_use]
     pub fn edge<I, L>(
         mut self,
@@ -380,6 +411,7 @@ impl SimpleGraph {
     /// # Panics
     /// Panics where [`SimpleGraph::try_from_spec`] returns an error.
     #[deprecated(
+        since = "0.16.0",
         note = "use `SimpleGraph::try_from_spec` or `GraphBuilder`, which return an error"
     )]
     pub fn from_spec(node_specs: NodeSpec, edge_specs: EdgesSpec) -> Self {
