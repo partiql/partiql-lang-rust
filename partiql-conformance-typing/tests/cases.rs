@@ -23,7 +23,7 @@ fn loads_every_case_and_catalog() {
     let root = typing_root();
     check_version(&root).expect("format version");
     let cases = load_cases(&root).expect("cases load");
-    assert_eq!(cases.len(), 265);
+    assert_eq!(cases.len(), 286);
     let fails = cases
         .iter()
         .filter(|c| c.assertion == Assertion::Fail)
