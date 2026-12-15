@@ -12,6 +12,7 @@
 
 mod calls;
 mod datetime;
+mod interval;
 mod types;
 
 use partiql_ast::ast;
@@ -1546,9 +1547,23 @@ impl<'p> Converter<'p> {
                     }
                 }
             }
-            ast::Lit::TypedLit(_, ast::Type::IntervalType(_)) => {
-                // `partiql_value` holds no interval value.
-                self.not_implemented("interval literals")
+            ast::Lit::TypedLit(text, ast::Type::IntervalType(q)) => {
+                match interval::check_literal(text, q) {
+                    // `partiql_value` holds no interval value.
+                    Ok(()) => self.not_implemented("interval literals"),
+                    Err(interval::IntervalError::Invalid(why)) => {
+                        self.report(Problem::new(ProblemCode::InvalidType, why));
+                        Rex::Error
+                    }
+                    // As the reference reports it: see `ProblemCode::InternalError`.
+                    Err(interval::IntervalError::Rejected(why)) => {
+                        self.report(Problem::new(ProblemCode::InternalError, why));
+                        Rex::Error
+                    }
+                    Err(interval::IntervalError::NotImplemented(what)) => {
+                        self.not_implemented(&what)
+                    }
+                }
             }
             ast::Lit::TypedLit(..) => self.not_implemented("typed literals of this type"),
             #[allow(unreachable_patterns)]

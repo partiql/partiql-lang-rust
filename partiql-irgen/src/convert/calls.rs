@@ -285,6 +285,18 @@ impl Converter<'_> {
                     None => return self.not_implemented("this IS predicate"),
                 }
             }
+            T::IntervalType(_) | T::MapType(..) => {
+                // Not handled yet, once their interval qualifiers are checked. An invalid one is
+                // reported with the operand planned, so that its own problems are reported too,
+                // as for an invalid `TIME(p)` above.
+                if let Err(super::interval::IntervalError::Invalid(why)) =
+                    super::interval::check_type(&t.ty)
+                {
+                    self.report(Problem::new(ProblemCode::InvalidType, why));
+                    return Rex::Failed(Box::new(self.expr(&t.value)));
+                }
+                return self.not_implemented("this IS predicate");
+            }
             _ => return self.not_implemented("this IS predicate"),
         };
         let rex = self.is_type(&t.value, name, &params);

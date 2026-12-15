@@ -1280,3 +1280,111 @@ fn substring_for_a_length_alone_starts_at_one() {
         p.dump()
     );
 }
+
+/// The problems `sql` reports, each with its message.
+fn plan_messages(sql: &str) -> Vec<(ProblemCode, String)> {
+    let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+    let mut problems = Collector::default();
+    let out = Planner::default()
+        .plan(&session(), &parsed, &mut problems)
+        .unwrap();
+    if let Err(v) = partiql_ir::validate(&out.plan) {
+        panic!("{sql}: {v:?}\n{}", out.plan.dump());
+    }
+    problems
+        .problems
+        .iter()
+        .map(|p| (p.code(), p.message().to_string()))
+        .collect()
+}
+
+/// An interval qualifier whose range is out of order or mixes the year-month and day-time
+/// fields (SQL:2023 10.1 SR 2) is an invalid type, and an interval literal whose string does not
+/// match its qualifier (5.3 SR 42) an internal error, as the reference typing results record it
+/// (`tpc_h/tpc-h-01`); the parser accepts both (issue #768). A valid interval is still not
+/// implemented, and the operand of a `CAST` or `IS` with an invalid qualifier is still planned.
+#[test]
+fn interval_qualifiers_and_literal_strings_are_checked() {
+    let reported = |code: ProblemCode, sql: &str, message: &str, more: &[ProblemCode]| {
+        let problems = plan_messages(sql);
+        assert_eq!(
+            problems.first(),
+            Some(&(code, message.to_string())),
+            "{sql}: {problems:?}"
+        );
+        let rest: Vec<_> = problems[1..].iter().map(|(c, _)| *c).collect();
+        assert_eq!(rest, more, "{sql}: {problems:?}");
+    };
+    let invalid = |sql: &str, message: &str, more: &[ProblemCode]| {
+        reported(ProblemCode::InvalidType, sql, message, more)
+    };
+    let rejected =
+        |sql: &str, message: &str| reported(ProblemCode::InternalError, sql, message, &[]);
+    let mixed = "interval qualifier YEAR TO DAY mixes year-month and day-time fields";
+    let order = |r: &str| {
+        format!(
+            "interval qualifier {r}: the start field must be more significant than the end field"
+        )
+    };
+    invalid("INTERVAL '1' YEAR TO DAY", mixed, &[]);
+    invalid("INTERVAL '1' MINUTE TO HOUR", &order("MINUTE TO HOUR"), &[]);
+    invalid("INTERVAL '1' MONTH TO YEAR", &order("MONTH TO YEAR"), &[]);
+    invalid("-INTERVAL '1' MONTH TO YEAR", &order("MONTH TO YEAR"), &[]);
+    rejected(
+        "INTERVAL '1-2' DAY",
+        "interval string '1-2' does not match its qualifier DAY",
+    );
+    rejected(
+        "INTERVAL 'abc' HOUR",
+        "interval string 'abc' does not match its qualifier HOUR",
+    );
+    rejected(
+        "INTERVAL '1 2' DAY TO MINUTE",
+        "interval string '1 2' does not match its qualifier DAY TO MINUTE",
+    );
+    rejected(
+        "INTERVAL 'it''s' DAY",
+        "interval string 'it''s' does not match its qualifier DAY",
+    );
+    // As a `CAST` target, also in a `MAP` type; the operand is planned after the check.
+    invalid(
+        "CAST(nope AS INTERVAL YEAR TO DAY)",
+        mixed,
+        &[ProblemCode::VarRefNotFound],
+    );
+    invalid(
+        "CAST(nope AS MAP<STRING, INTERVAL YEAR TO DAY>)",
+        mixed,
+        &[ProblemCode::VarRefNotFound],
+    );
+    // In a type test, in a `MAP` type (the parser takes no `IS INTERVAL ...`).
+    invalid(
+        "nope IS NOT MAP<INTERVAL YEAR TO DAY, INT>",
+        mixed,
+        &[ProblemCode::VarRefNotFound],
+    );
+    // A valid qualifier or string is still not implemented, with no other problem; so is a
+    // value out of its range, which the conformance cases have fail at evaluation.
+    for sql in [
+        "INTERVAL '1-2' YEAR TO MONTH",
+        "INTERVAL '-1 2:30:45.5' DAY TO SECOND",
+        "INTERVAL '100' DAY",
+        "INTERVAL '1 24' DAY TO HOUR",
+        "-INTERVAL '1' DAY",
+    ] {
+        let problems = plan_messages(sql);
+        assert_eq!(
+            problems,
+            [(
+                ProblemCode::NotImplemented,
+                "not implemented yet: interval literals".to_string()
+            )],
+            "{sql}"
+        );
+    }
+    let (_, problems) = plan("CAST(nope AS INTERVAL YEAR TO MONTH)");
+    assert_eq!(
+        problems,
+        [ProblemCode::NotImplemented, ProblemCode::VarRefNotFound]
+    );
+}

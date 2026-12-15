@@ -14,7 +14,8 @@
 //!   `TIMESTAMP [(p)] [WITH TIME ZONE]`: precision 6;
 //! - `STRUCT` and `TUPLE`: an open struct; `LIST`: an array; `BAG`: a bag (of `DYNAMIC`).
 //!
-//! A parameter left out is marked unspecified ([`TypeParams`]). Other types (intervals, maps,
+//! A parameter left out is marked unspecified ([`TypeParams`]). An interval qualifier, also in
+//! a `MAP` type, is checked first ([`super::interval`]). Other types (intervals, maps,
 //! `ANY`, `SYMBOL`, user-defined types) are not handled yet.
 
 use partiql_ast::ast;
@@ -28,8 +29,8 @@ use crate::typer::shapes::builder;
 pub(crate) enum TypeError {
     /// A type the planner does not handle yet; the text names it.
     NotImplemented(String),
-    /// A parameter out of range (a zero length, a scale above the precision, ...); the text
-    /// says which.
+    /// A parameter out of range (a zero length, a scale above the precision, ...) or an
+    /// interval qualifier out of order; the text says which.
     Invalid(String),
 }
 
@@ -91,6 +92,11 @@ pub(crate) fn of_type(t: &ast::Type) -> Result<PartiqlShape, TypeError> {
         T::ListType => named("LIST", &[]),
         T::BagType => named("BAG", &[]),
         T::CustomType(c) => custom(&c.parts),
+        // Not handled yet, once their interval qualifiers are checked.
+        T::IntervalType(_) | T::MapType(..) => match super::interval::check_type(t) {
+            Err(super::interval::IntervalError::Invalid(why)) => Err(TypeError::Invalid(why)),
+            _ => Err(TypeError::NotImplemented("this type".to_string())),
+        },
         _ => Err(TypeError::NotImplemented("this type".to_string())),
     }
 }
