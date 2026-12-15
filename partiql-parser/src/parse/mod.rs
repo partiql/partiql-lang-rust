@@ -3468,6 +3468,34 @@ mod tests {
     mod graph {
         use super::*;
 
+        /// The correlation name of a `GRAPH_TABLE`, with or without `AS`.
+        #[test]
+        fn graph_table_correlation_name() {
+            fn alias(q: &str) -> Option<String> {
+                let parsed = parse_partiql(q).expect("parse");
+                let ast::Statement::Query(query) = &parsed.statements[0].node else {
+                    panic!("a query");
+                };
+                let ast::QuerySet::Select(select) = &query.query.node.set.node else {
+                    panic!("a SELECT");
+                };
+                let from = select.node.from.as_ref().expect("FROM");
+                let ast::FromSource::FromLet(from_let) = &from.node.source else {
+                    panic!("one FROM item");
+                };
+                assert_eq!(from_let.node.kind, ast::FromLetKind::GraphTable);
+                from_let.node.as_alias.as_ref().map(|a| a.value.clone())
+            }
+            let q = "SELECT r.a FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a AS a))";
+            assert_eq!(alias(&format!("{q} AS r")), Some("r".to_string()));
+            assert_eq!(alias(&format!("{q} r")), Some("r".to_string()));
+            assert_eq!(alias(q), None);
+            assert!(parse_partiql(&format!("{q} AS r AT i")).is_err());
+            parse!(
+                r#"SELECT r.a FROM GRAPH_TABLE (g MATCH (x) ONE ROW PER MATCH COLUMNS (x.a AS a)) AS r, t"#
+            );
+        }
+
         #[test]
         fn no_labels() {
             parse!(r#"SELECT 1 FROM GRAPH_TABLE (my_graph MATCH ())"#);

@@ -417,11 +417,11 @@ TableBaseReference: ast::AstNode<ast::FromLet> = {
 // 7.1
 
 GraphTable: ast::AstNode<ast::FromLet> = {
-    <lo:@L> "GRAPH_TABLE" <e:ParenGraphMatch> <hi:@R> => {
+    <lo:@L> "GRAPH_TABLE" <e:ParenGraphMatch> <as_alias:AsIdent?> <hi:@R> => {
         state.node(ast::FromLet {
             expr: Box::new(e),
             kind: ast::FromLetKind::GraphTable,
-            as_alias: None,
+            as_alias,
             at_alias: None,
             by_alias: None,
         }, lo..hi)
