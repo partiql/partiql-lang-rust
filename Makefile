@@ -12,6 +12,7 @@ build:
 test:
 	@echo "Running tests..."
 	cargo test --workspace
+	cargo test -p partiql-value --features serde
 
 fmt:
 	@echo "Checking code formatting..."

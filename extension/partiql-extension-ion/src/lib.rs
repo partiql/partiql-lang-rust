@@ -433,4 +433,99 @@ mod tests {
             tuple![("k", list![1, 2, 3])],
         );
     }
+
+    fn decode_graph(contents: &str) -> IonDecodeResult {
+        decode_ion_text(contents, Encoding::PartiqlEncodedAsIon)
+    }
+
+    #[test]
+    fn graph_literals_decode() {
+        use partiql_value::{EdgeDirection, Graph, GraphBuilder};
+        let empty = decode_graph("$graph::{nodes: [], edges: []}").expect("empty graph");
+        assert_eq!(
+            empty,
+            Value::from(Graph::from(GraphBuilder::new().build().unwrap()))
+        );
+
+        let g = decode_graph(
+            "$graph::{nodes: [{id: a, labels: [\"L\"], payload: 1}, {id: b}], \
+             edges: [{id: e, ends: (a <- b)}, {id: u, labels: [\"M\"], ends: (a -- b), payload: \"x\"}]}",
+        )
+        .expect("graph");
+        let want = GraphBuilder::new()
+            .node("a", ["L"], Some(Value::from(1)))
+            .node("b", [] as [&str; 0], None)
+            .edge(
+                "e",
+                "b",
+                "a",
+                [] as [&str; 0],
+                None,
+                EdgeDirection::Directed,
+            )
+            .edge(
+                "u",
+                "b",
+                "a",
+                ["M"],
+                Some(Value::from("x")),
+                EdgeDirection::Undirected,
+            )
+            .build()
+            .unwrap();
+        assert_eq!(g, Value::from(Graph::from(want)));
+    }
+
+    #[test]
+    fn invalid_graph_literals_are_errors() {
+        use crate::decode::IonDecodeError;
+        for (ion, msg) in [
+            ("$graph::{}", "Invalid graph specified"),
+            ("$graph::{nodes: []}", "Invalid graph specified"),
+            ("$graph::{edges: []}", "Invalid graph specified"),
+            (
+                "$graph::{nodes: [{id: a}, {id: a}], edges: []}",
+                "graph has two elements with id 'a'",
+            ),
+            (
+                "$graph::{nodes: [{id: a}], edges: [{id: a, ends: (a -> a)}]}",
+                "graph has two elements with id 'a'",
+            ),
+            (
+                "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a -> z)}]}",
+                "edge 'e' has endpoint 'z', which is not a node of the graph",
+            ),
+            (
+                "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a => a)}]}",
+                "Invalid graph specified",
+            ),
+        ] {
+            let err = decode_graph(ion).expect_err(ion);
+            assert!(
+                matches!(&err, IonDecodeError::ConversionError(m) if m == msg),
+                "{ion}: {err:?}"
+            );
+        }
+        // Malformed `ends` fail in the Ion reader.
+        for ion in [
+            "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a ->)}]}",
+            "$graph::{nodes: [{id: a}], edges: [{id: e, ends: ()}]}",
+        ] {
+            let err = decode_graph(ion).expect_err(ion);
+            assert!(
+                matches!(err, IonDecodeError::IonReaderError(_)),
+                "{ion}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn graph_encoding_is_an_error() {
+        use partiql_value::{Graph, GraphBuilder};
+        let g = Value::from(Graph::from(GraphBuilder::new().build().unwrap()));
+        for encoding in [Encoding::Ion, Encoding::PartiqlEncodedAsIon] {
+            let err = encode_ion_text(&g, encoding).expect_err("graph encoding");
+            assert_eq!(err, IonEncodeError::UnsupportedType("graph"));
+        }
+    }
 }
