@@ -16,7 +16,6 @@ pub struct GraphTable {
 pub struct GraphMatch {
     pub expr: Box<Expr>,
     pub pattern: AstNode<GraphPattern>,
-    #[visit(skip)]
     pub shape: GraphTableShape,
 }
 

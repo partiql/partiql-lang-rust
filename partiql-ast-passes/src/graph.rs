@@ -1,0 +1,679 @@
+//! Analysis of graph matches, shared by the planners.
+//!
+//! [`analyze_graph_match`] finds the element variables of a graph pattern, the degree of each
+//! reference to them (SQL/PGQ §4.7.5), and the names of the `COLUMNS` of a `GRAPH_TABLE`
+//! (§7.1). It reports the errors of a `GRAPH_TABLE` that these rules define, so that each planner
+//! only consumes the result.
+
+use crate::error::AstTransformError;
+use partiql_ast::ast::{self, CaseSensitivity, Expr, PathStep, SymbolPrimitive};
+use partiql_ast::visit::{Traverse, Visit, Visitor};
+use partiql_common::node::NodeId;
+use std::collections::{HashMap, HashSet};
+
+/// Which syntax a graph match was written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphForm {
+    /// The `(g MATCH pattern)` expression, whose variables bind to payloads.
+    Match,
+    /// `GRAPH_TABLE (g MATCH pattern COLUMNS (...))`, whose variables bind to elements.
+    GraphTable,
+}
+
+/// Whether an element variable binds to nodes or to edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphElementKind {
+    Node,
+    Edge,
+}
+
+/// An element variable declared in a graph pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphVariable {
+    pub name: SymbolPrimitive,
+    pub kind: GraphElementKind,
+}
+
+/// How many elements a reference to an element variable stands for (§4.7.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Degree {
+    /// At most one element.
+    Singleton,
+    /// The list of elements a variable declared under a quantifier binds, referenced from
+    /// outside that quantifier.
+    Group,
+}
+
+/// A reference to an element variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElementReference {
+    /// The index of the variable in [`GraphAnalysis::variables`].
+    pub variable: usize,
+    pub degree: Degree,
+}
+
+/// The result of [`analyze_graph_match`].
+#[derive(Debug, Clone, Default)]
+pub struct GraphAnalysis {
+    /// The element variables, in the order they are first declared.
+    pub variables: Vec<GraphVariable>,
+    /// For a `GRAPH_TABLE`, the name of each `COLUMNS` item, in order.
+    pub columns: Vec<SymbolPrimitive>,
+    /// For a `GRAPH_TABLE`, each reference to an element variable, by the id of its `VarRef`.
+    pub references: HashMap<NodeId, ElementReference>,
+}
+
+/// Analyzes a graph match written in `form`. Every error found is returned.
+pub fn analyze_graph_match(
+    graph_match: &ast::GraphMatch,
+    form: GraphForm,
+) -> Result<GraphAnalysis, Vec<AstTransformError>> {
+    let shape = &graph_match.shape;
+    let mut errors = vec![];
+    let mut collector = Collector::default();
+    collector.pattern(&graph_match.pattern.node);
+    let mut analysis = GraphAnalysis {
+        variables: collector.vars.iter().map(|d| d.var.clone()).collect(),
+        ..GraphAnalysis::default()
+    };
+
+    let columns = match (form, &shape.cols) {
+        (GraphForm::Match, None) => return Ok(analysis),
+        (GraphForm::Match, Some(_)) => {
+            return Err(vec![invalid(
+                "COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`",
+            )])
+        }
+        (GraphForm::GraphTable, None) => {
+            return Err(vec![invalid(
+                "GRAPH_TABLE needs a COLUMNS clause: add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
+            )])
+        }
+        (GraphForm::GraphTable, Some(cols)) => &cols.node.columns,
+    };
+
+    for site in &collector.wheres {
+        let mut check = RefCheck::new(&collector.vars, site, false, &mut analysis, &mut errors);
+        site.expr.visit(&mut check);
+    }
+    let all = WhereSite {
+        expr: None,
+        scopes: vec![],
+        locals: Locals::All,
+    };
+    for (i, column) in columns.iter().enumerate() {
+        let ast::GraphTableColumnDef::Expr(expr, alias) = column else {
+            errors.push(AstTransformError::NotYetImplemented(
+                "x.* in GRAPH_TABLE COLUMNS".into(),
+            ));
+            continue;
+        };
+        let mut check = RefCheck::new(&collector.vars, &all, true, &mut analysis, &mut errors);
+        expr.visit(&mut check);
+        match alias.clone().or_else(|| implicit_column_name(expr)) {
+            Some(name) => analysis.columns.push(name),
+            None => errors.push(invalid(format!(
+                "COLUMNS item {} needs a name: write `<expression> AS <name>`",
+                i + 1
+            ))),
+        }
+    }
+    for (i, name) in analysis.columns.iter().enumerate() {
+        if analysis.columns[..i].iter().any(|n| names_clash(n, name)) {
+            errors.push(invalid(format!(
+                "COLUMNS has two columns named `{}`: rename one with AS",
+                name.value
+            )));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(analysis)
+    } else {
+        Err(errors)
+    }
+}
+
+fn invalid(msg: impl Into<String>) -> AstTransformError {
+    AstTransformError::InvalidGraphTable(msg.into())
+}
+
+/// Whether reference `name` refers to a variable declared as `declared`: exactly if the
+/// reference is quoted, else ignoring case.
+fn refers_to(name: &SymbolPrimitive, declared: &str) -> bool {
+    match name.case {
+        CaseSensitivity::CaseSensitive => name.value == declared,
+        _ => unicase::eq(name.value.as_str(), declared),
+    }
+}
+
+/// Whether two column names would be found by the same lookup: exactly equal when both are
+/// quoted, equal ignoring case otherwise (SQL §5.2, SQL/PGQ §7.1 SR 2)m)).
+fn names_clash(a: &SymbolPrimitive, b: &SymbolPrimitive) -> bool {
+    match (&a.case, &b.case) {
+        (CaseSensitivity::CaseSensitive, CaseSensitivity::CaseSensitive) => a.value == b.value,
+        _ => unicase::eq(a.value.as_str(), b.value.as_str()),
+    }
+}
+
+/// The name of a `COLUMNS` item without `AS` (§7.1 SR 2)j)): the property of a property
+/// reference (`x.name`), or the column of a column reference (`k`, `t.k`).
+fn implicit_column_name(expr: &Expr) -> Option<SymbolPrimitive> {
+    match expr {
+        Expr::VarRef(var) => Some(var.node.name.clone()),
+        Expr::Path(path) => match (&*path.node.root, path.node.steps.as_slice()) {
+            (Expr::VarRef(_), [PathStep::PathProject(step) | PathStep::PathIndex(step)]) => {
+                key_name(&step.index)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The attribute name of a path step `.name`, `."Name"`, `['name']` or `[name]`.
+fn key_name(index: &Expr) -> Option<SymbolPrimitive> {
+    match index {
+        Expr::VarRef(var) => Some(var.node.name.clone()),
+        Expr::Lit(lit) => match &lit.node {
+            ast::Lit::CharStringLit(s) => Some(SymbolPrimitive {
+                value: s.clone(),
+                case: CaseSensitivity::CaseInsensitive,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An element variable and the innermost quantifier it is declared under, if any.
+#[derive(Debug)]
+struct Declared {
+    var: GraphVariable,
+    quantifier: Option<u32>,
+}
+
+/// The element variables a WHERE clause may reference.
+#[derive(Debug)]
+enum Locals {
+    All,
+    Only(Vec<usize>),
+}
+
+/// A WHERE clause inside a pattern, with the quantifiers that enclose it.
+#[derive(Debug)]
+struct WhereSite<'a> {
+    expr: Option<&'a Expr>,
+    scopes: Vec<u32>,
+    locals: Locals,
+}
+
+/// Collects the element variables and the WHERE clauses of a pattern, tracking one scope per
+/// quantified path primary.
+#[derive(Debug, Default)]
+struct Collector<'a> {
+    vars: Vec<Declared>,
+    scopes: Vec<u32>,
+    next_scope: u32,
+    /// The variables declared while walking each enclosing parenthesized path.
+    declaring: Vec<Vec<usize>>,
+    wheres: Vec<WhereSite<'a>>,
+}
+
+impl<'a> Collector<'a> {
+    fn pattern(&mut self, pattern: &'a ast::GraphPattern) {
+        for path in &pattern.patterns {
+            self.path(&path.node.path.node);
+        }
+        if let Some(expr) = &pattern.where_clause {
+            self.wheres.push(WhereSite {
+                expr: Some(expr),
+                scopes: vec![],
+                locals: Locals::All,
+            });
+        }
+    }
+
+    fn declare(&mut self, name: &SymbolPrimitive, kind: GraphElementKind) -> usize {
+        let idx = match self.vars.iter().position(|d| d.var.name == *name) {
+            Some(idx) => idx,
+            None => {
+                self.vars.push(Declared {
+                    var: GraphVariable {
+                        name: name.clone(),
+                        kind,
+                    },
+                    quantifier: self.scopes.last().copied(),
+                });
+                self.vars.len() - 1
+            }
+        };
+        for declared in &mut self.declaring {
+            declared.push(idx);
+        }
+        idx
+    }
+
+    fn element(
+        &mut self,
+        variable: &Option<SymbolPrimitive>,
+        kind: GraphElementKind,
+        where_clause: &'a Option<Box<Expr>>,
+    ) {
+        let idx = variable.as_ref().map(|v| self.declare(v, kind));
+        if let Some(expr) = where_clause {
+            self.wheres.push(WhereSite {
+                expr: Some(expr),
+                scopes: self.scopes.clone(),
+                locals: Locals::Only(idx.into_iter().collect()),
+            });
+        }
+    }
+
+    fn path(&mut self, path: &'a ast::GraphMatchPathPattern) {
+        use ast::GraphMatchPathPattern as P;
+        match path {
+            P::Path(parts) | P::Union(parts) | P::Multiset(parts) => {
+                for part in parts {
+                    self.path(&part.node);
+                }
+            }
+            P::Questioned(part) => self.path(&part.node),
+            P::Quantified(quantified) => {
+                self.scopes.push(self.next_scope);
+                self.next_scope += 1;
+                self.path(&quantified.path.node);
+                self.scopes.pop();
+            }
+            P::Sub(sub) => {
+                self.declaring.push(vec![]);
+                self.path(&sub.node.path.node);
+                let declared = self.declaring.pop().unwrap_or_default();
+                if let Some(expr) = &sub.node.where_clause {
+                    self.wheres.push(WhereSite {
+                        expr: Some(expr),
+                        scopes: self.scopes.clone(),
+                        locals: Locals::Only(declared),
+                    });
+                }
+            }
+            P::Node(node) => self.element(
+                &node.node.variable,
+                GraphElementKind::Node,
+                &node.node.where_clause,
+            ),
+            P::Edge(edge) => self.element(
+                &edge.node.variable,
+                GraphElementKind::Edge,
+                &edge.node.where_clause,
+            ),
+            // Simplified patterns declare no variables.
+            _ => {}
+        }
+    }
+}
+
+/// Checks the references to element variables in one WHERE clause or `COLUMNS` item, and
+/// records them.
+struct RefCheck<'s, 'a> {
+    vars: &'s [Declared],
+    site: &'s WhereSite<'a>,
+    in_columns: bool,
+    analysis: &'s mut GraphAnalysis,
+    errors: &'s mut Vec<AstTransformError>,
+    /// The ids of the AST nodes entered and not yet exited.
+    nodes: Vec<NodeId>,
+    /// `VarRef`s that are attribute names in a path step (`b` in `a.b`), not variables.
+    attribute_names: HashSet<NodeId>,
+    /// `VarRef`s that are the root of a property reference.
+    property_roots: HashSet<NodeId>,
+    subqueries: u32,
+    aggregates: u32,
+}
+
+impl<'s, 'a> RefCheck<'s, 'a> {
+    fn new(
+        vars: &'s [Declared],
+        site: &'s WhereSite<'a>,
+        in_columns: bool,
+        analysis: &'s mut GraphAnalysis,
+        errors: &'s mut Vec<AstTransformError>,
+    ) -> Self {
+        RefCheck {
+            vars,
+            site,
+            in_columns,
+            analysis,
+            errors,
+            nodes: vec![],
+            attribute_names: HashSet::new(),
+            property_roots: HashSet::new(),
+            subqueries: 0,
+            aggregates: 0,
+        }
+    }
+
+    fn lookup(&self, name: &SymbolPrimitive) -> Option<usize> {
+        self.vars
+            .iter()
+            .position(|d| refers_to(name, &d.var.name.value))
+    }
+
+    fn degree(&self, var: usize) -> Degree {
+        match self.vars[var].quantifier {
+            Some(q) if !self.site.scopes.contains(&q) => Degree::Group,
+            _ => Degree::Singleton,
+        }
+    }
+}
+
+impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
+    fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
+        self.nodes.push(id);
+        Traverse::Continue
+    }
+
+    fn exit_ast_node(&mut self, _id: NodeId) -> Traverse {
+        self.nodes.pop();
+        Traverse::Continue
+    }
+
+    fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
+        for step in &path.steps {
+            if let PathStep::PathProject(step) | PathStep::PathIndex(step) = step {
+                if let Expr::VarRef(var) = &*step.index {
+                    self.attribute_names.insert(var.id);
+                }
+            }
+        }
+        // The positions where an element variable may appear: the root of a path whose first
+        // step names a property. Further kinds (such as function arguments) can be added here.
+        if let (Expr::VarRef(root), Some(PathStep::PathProject(step) | PathStep::PathIndex(step))) =
+            (&*path.root, path.steps.first())
+        {
+            if key_name(&step.index).is_some() {
+                self.property_roots.insert(root.id);
+            }
+        }
+        Traverse::Continue
+    }
+
+    fn enter_var_ref(&mut self, var_ref: &'ast ast::VarRef) -> Traverse {
+        let Some(&id) = self.nodes.last() else {
+            return Traverse::Continue;
+        };
+        if self.attribute_names.contains(&id) {
+            return Traverse::Continue;
+        }
+        let Some(variable) = self.lookup(&var_ref.name) else {
+            return Traverse::Continue;
+        };
+        let name = &self.vars[variable].var.name.value;
+        if !self.property_roots.contains(&id) {
+            self.errors.push(invalid(format!(
+                "element variable `{name}` can only be used in a property reference, such as `{name}.name`"
+            )));
+            return Traverse::Continue;
+        }
+        if self.subqueries > 0 {
+            self.errors.push(AstTransformError::NotYetImplemented(
+                "element variables in a subquery".into(),
+            ));
+            return Traverse::Continue;
+        }
+        if let Locals::Only(locals) = &self.site.locals {
+            if !locals.contains(&variable) {
+                self.errors.push(invalid(format!(
+                    "this WHERE clause can only reference variables declared in its own pattern, and `{name}` is declared outside it; move the condition to the WHERE after the whole pattern"
+                )));
+                return Traverse::Continue;
+            }
+        }
+        let degree = self.degree(variable);
+        if degree == Degree::Group && self.aggregates == 0 {
+            self.errors.push(invalid(format!(
+                "variable `{name}` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT({name}.id)`"
+            )));
+            return Traverse::Continue;
+        }
+        self.analysis
+            .references
+            .insert(id, ElementReference { variable, degree });
+        Traverse::Continue
+    }
+
+    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+        self.subqueries += 1;
+        Traverse::Continue
+    }
+
+    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+        self.subqueries -= 1;
+        Traverse::Continue
+    }
+
+    fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
+        if self.subqueries == 0 {
+            let place = if self.in_columns {
+                "aggregate functions in GRAPH_TABLE COLUMNS"
+            } else {
+                "aggregate functions in a graph pattern WHERE clause"
+            };
+            self.errors
+                .push(AstTransformError::NotYetImplemented(place.into()));
+        }
+        self.aggregates += 1;
+        Traverse::Continue
+    }
+
+    fn exit_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
+        self.aggregates -= 1;
+        Traverse::Continue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first graph match in `query`.
+    struct FindMatch<'ast>(Option<&'ast ast::GraphMatch>);
+
+    impl<'ast> Visitor<'ast> for FindMatch<'ast> {
+        fn enter_graph_match(&mut self, graph_match: &'ast ast::GraphMatch) -> Traverse {
+            self.0.get_or_insert(graph_match);
+            Traverse::Continue
+        }
+    }
+
+    fn analyze(query: &str, form: GraphForm) -> Result<GraphAnalysis, Vec<String>> {
+        let parsed = partiql_parser::Parser::default()
+            .parse(query)
+            .expect("parse");
+        let mut find = FindMatch(None);
+        parsed.statements[0].visit(&mut find);
+        analyze_graph_match(find.0.expect("a graph match"), form)
+            .map_err(|errors| errors.iter().map(ToString::to_string).collect())
+    }
+
+    fn table(query: &str) -> Result<GraphAnalysis, Vec<String>> {
+        analyze(query, GraphForm::GraphTable)
+    }
+
+    fn columns(query: &str) -> Vec<String> {
+        table(query)
+            .expect("no errors")
+            .columns
+            .into_iter()
+            .map(|c| c.value)
+            .collect()
+    }
+
+    #[track_caller]
+    fn fails_with(query: &str, message: &str) {
+        let errors = table(query).expect_err("an error");
+        assert!(
+            errors.iter().any(|e| e == message),
+            "`{query}` failed with {errors:?}; expected `{message}`"
+        );
+    }
+
+    const E2_X: &str =
+        "element variable `x` can only be used in a property reference, such as `x.name`";
+
+    #[test]
+    fn implicit_column_names() {
+        assert_eq!(
+            columns(
+                r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.title, x."Title2", x['t'], t.k, x.a + 1 AS e))"#
+            ),
+            vec!["title", "Title2", "t", "k", "e"]
+        );
+        assert_eq!(
+            columns("SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (k))"),
+            vec!["k"]
+        );
+    }
+
+    #[test]
+    fn unnamed_column() {
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.id AS id, x.a + 1))",
+            "COLUMNS item 2 needs a name: write `<expression> AS <name>`",
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a.b))",
+            "COLUMNS item 1 needs a name: write `<expression> AS <name>`",
+        );
+    }
+
+    #[test]
+    fn duplicate_columns() {
+        let dup =
+            |name: &str| format!("COLUMNS has two columns named `{name}`: rename one with AS");
+        fails_with(
+            r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a AS a, x.b AS "A"))"#,
+            &dup("A"),
+        );
+        fails_with(
+            r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a AS a, x.b AS "a"))"#,
+            &dup("a"),
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (x.id, y.id))",
+            &dup("id"),
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (x.id, y.name AS ID))",
+            &dup("ID"),
+        );
+        assert_eq!(
+            columns(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a AS "a", x.b AS "A"))"#),
+            vec!["a", "A"]
+        );
+    }
+
+    #[test]
+    fn element_variable_outside_a_property_reference() {
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x AS v))",
+            E2_X,
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x WHERE x IS NOT NULL) COLUMNS (x.a AS a))",
+            E2_X,
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x[1 + 1] AS v))",
+            E2_X,
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE x FROM <<1>>) AS c))",
+            E2_X,
+        );
+        // An attribute named like a variable is not a reference to it.
+        assert_eq!(
+            columns("SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.x))"),
+            vec!["x"]
+        );
+    }
+
+    #[test]
+    fn not_yet_implemented() {
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE x.a FROM <<1>>) AS c))",
+            "Not yet implemented: element variables in a subquery",
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (COUNT(x.a) AS c))",
+            "Not yet implemented: aggregate functions in GRAPH_TABLE COLUMNS",
+        );
+    }
+
+    #[test]
+    fn columns_clause_by_form() {
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x))",
+            "GRAPH_TABLE needs a COLUMNS clause: add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
+        );
+        let errors =
+            analyze("(g MATCH (x) COLUMNS (x.a AS a))", GraphForm::Match).expect_err("an error");
+        assert_eq!(
+            errors,
+            vec!["COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`"]
+        );
+        let ok = analyze("(g MATCH (x WHERE x = 1) -[e]-> (y))", GraphForm::Match).expect("ok");
+        assert_eq!(ok.variables.len(), 3);
+        assert!(ok.references.is_empty());
+    }
+
+    #[test]
+    fn non_local_predicates() {
+        let message = "this WHERE clause can only reference variables declared in its own pattern, and `a` is declared outside it; move the condition to the WHERE after the whole pattern";
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e.x = a.x]-> (b) COLUMNS (e.x AS x))",
+            message,
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) ((b) -> (c) WHERE b.x = a.x) COLUMNS (b.x AS x))",
+            message,
+        );
+        // The WHERE after the pattern sees every variable, and names the pattern does not
+        // declare are left to name resolution.
+        table(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]-> (b) WHERE e.x = a.x COLUMNS (e.x AS x))",
+        )
+        .expect("ok");
+        table(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e.x = t.x]-> (b) COLUMNS (e.x AS x))",
+        )
+        .expect("ok");
+    }
+
+    #[test]
+    fn degrees() {
+        let analysis =
+            table("SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e.w > 1]->{1,3} (b) COLUMNS (a.id AS id))")
+                .expect("ok");
+        let e = analysis
+            .variables
+            .iter()
+            .position(|v| v.name.value == "e")
+            .expect("e");
+        assert_eq!(analysis.variables[e].kind, GraphElementKind::Edge);
+        let degrees: Vec<_> = analysis
+            .references
+            .values()
+            .map(|r| (r.variable, r.degree))
+            .collect();
+        assert!(degrees.contains(&(e, Degree::Singleton)));
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) COLUMNS (e.w AS w))",
+            "variable `e` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(e.id)`",
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) WHERE e.w > 1 COLUMNS (a.id AS id))",
+            "variable `e` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(e.id)`",
+        );
+    }
+}

@@ -93,6 +93,25 @@ where
     }
 }
 
+/// Visits the expressions of a `COLUMNS` clause. The rows and export clauses hold only names.
+impl Visit for ast::GraphTableShape {
+    fn visit<'ast, V>(&'ast self, v: &mut V) -> Traverse
+    where
+        V: Visitor<'ast>,
+    {
+        if let Some(cols) = &self.cols {
+            for col in &cols.node.columns {
+                if let ast::GraphTableColumnDef::Expr(expr, _) = col {
+                    if expr.visit(v) == Traverse::Stop {
+                        return Traverse::Stop;
+                    }
+                }
+            }
+        }
+        Traverse::Continue
+    }
+}
+
 pub trait Visitor<'ast> {
     fn enter_ast_node(&mut self, _id: NodeId) -> Traverse {
         Traverse::Continue
