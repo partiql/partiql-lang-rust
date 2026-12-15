@@ -1,4 +1,5 @@
 use crate::arena::{Arena, SlotId};
+use crate::cast;
 use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
 use crate::value::{value_get_field_ref, variant, ValueOwned, ValueRef};
@@ -32,6 +33,8 @@ pub enum Expr {
     Pos(Box<Expr>),
     IsNull(Box<Expr>),
     IsMissing(Box<Expr>),
+    /// `CAST(<expr> AS <type>)` (see `cast`).
+    Cast(Box<Expr>, partiql_logical::Type),
     Concat(Box<Expr>, Box<Expr>),
     In(Box<Expr>, Box<Expr>),
     Like {
@@ -106,7 +109,8 @@ impl Expr {
             | Expr::GetField(e, _)
             | Expr::CollToScalar(e)
             | Expr::IsNull(e)
-            | Expr::IsMissing(e) => e.for_each_subquery(f),
+            | Expr::IsMissing(e)
+            | Expr::Cast(e, _) => e.for_each_subquery(f),
             Expr::NullIf(a, b) => {
                 a.for_each_subquery(f);
                 b.for_each_subquery(f);
@@ -307,6 +311,14 @@ pub enum Inst {
         strict: bool,
     },
     // --- Lt ---
+    /// `CAST(src AS to)`: a value that does not convert gives MISSING, or in `strict` mode an
+    /// error.
+    CastValue {
+        dst: u16,
+        src: u16,
+        to: Box<partiql_logical::Type>,
+        strict: bool,
+    },
     // --- Concat ---
     ConcatStr {
         dst: u16,
@@ -1472,6 +1484,23 @@ impl Program {
                 regs[*dst as usize] =
                     ValueRef::Bool(matches!(regs[*src as usize], ValueRef::Missing));
             }
+            Inst::CastValue {
+                dst,
+                src,
+                to,
+                strict,
+            } => {
+                regs[*dst as usize] = match cast::cast(regs[*src as usize], to, arena) {
+                    Ok(v) => v,
+                    Err(why) if *strict => {
+                        return Err(EngineError::TypeError(format!(
+                            "CAST to {}: {why}",
+                            cast::type_name(to)
+                        )))
+                    }
+                    Err(_) => ValueRef::Missing,
+                };
+            }
             Inst::NegNum { dst, src } => {
                 regs[*dst as usize] = match regs[*src as usize] {
                     ValueRef::I64(n) => ValueRef::I64(arithmetic(n.checked_neg())?),
@@ -1970,6 +1999,17 @@ impl ExprCompiler<'_> {
                 let src = self.compile_expr(expr)?;
                 let dst = self.builder.alloc_reg()?;
                 self.builder.insts.push(Inst::IsMissing { dst, src });
+                Ok(dst)
+            }
+            Expr::Cast(expr, to) => {
+                let src = self.compile_expr(expr)?;
+                let dst = self.builder.alloc_reg()?;
+                self.builder.insts.push(Inst::CastValue {
+                    dst,
+                    src,
+                    to: Box::new(to.clone()),
+                    strict: self.builder.strict,
+                });
                 Ok(dst)
             }
             Expr::Neg(expr) => {
@@ -2514,6 +2554,23 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                     Ok(check)
                 }
             }
+            ValueExpr::CastExpr(cast) => {
+                use partiql_logical::Type;
+                match cast.as_type {
+                    Type::NullType | Type::MissingType => Err(EngineError::InvalidPlan(format!(
+                        "there is no cast to {}",
+                        if cast.as_type == Type::NullType {
+                            "NULL"
+                        } else {
+                            "MISSING"
+                        }
+                    ))),
+                    _ => Ok(Expr::Cast(
+                        self.lower_expr(&cast.expr)?.into(),
+                        cast.as_type.clone(),
+                    )),
+                }
+            }
             ValueExpr::NullIfExpr(nullif) => Ok(Expr::NullIf(
                 self.lower_expr(&nullif.lhs)?.into(),
                 self.lower_expr(&nullif.rhs)?.into(),
@@ -2670,6 +2727,7 @@ impl ValueOperands {
             | Inst::CollToScalar { dst, src }
             | Inst::IsNull { dst, src }
             | Inst::IsMissing { dst, src }
+            | Inst::CastValue { dst, src, .. }
             | Inst::CoerceToTuple { dst, src, .. } => ops(Some(dst), &[src]),
             Inst::Cast { dst, from, .. } => ops(Some(dst), &[from]),
             Inst::GetField { dst, base, .. } => ops(Some(dst), &[base]),

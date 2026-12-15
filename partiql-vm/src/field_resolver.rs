@@ -179,6 +179,7 @@ impl<'a> ExprFieldExtractor<'a> {
             }
             ValueExpr::SearchedCase(c) => self.walk_cases(&c.cases, c.default.as_deref()),
             ValueExpr::IsTypeExpr(t) => self.walk(&t.expr),
+            ValueExpr::CastExpr(c) => self.walk(&c.expr),
             ValueExpr::NullIfExpr(n) => self.walk_all([&*n.lhs, &*n.rhs]),
             ValueExpr::CoalesceExpr(c) => self.walk_all(&c.elements),
             ValueExpr::Call(c) => self.walk_all(&c.arguments),

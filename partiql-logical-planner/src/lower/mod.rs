@@ -5,6 +5,7 @@
 //! resolves its names against the [`Scope`] that the clauses before it built. See
 //! `docs/scratch/clause_ordered_lowering.md`.
 
+mod cast;
 mod expr;
 mod scope;
 #[cfg(test)]

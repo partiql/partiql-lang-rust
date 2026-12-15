@@ -1,5 +1,9 @@
 use std::sync::Arc;
 
+// The `CAST` cases the legacy evaluator runs too.
+#[path = "../../partiql/tests/cast_cases/mod.rs"]
+mod cast_cases;
+
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
 use partiql_common::catalog::EntryId;
 use partiql_extension_ion::decode::{IonDecoderBuilder, IonDecoderConfig};
@@ -1337,4 +1341,98 @@ fn string_step_doubled_quote() {
         &[("data", r#"[{"it's": 1}]"#)],
         "$bag::[1]",
     );
+}
+
+/// `CAST`: the cases the legacy evaluator also runs (`partiql/tests/cast.rs`), in both modes
+/// (see `cast_cases`).
+#[test]
+fn cast_cases() {
+    for (group, cases) in cast_cases::ALL {
+        for (cast, expected) in cases {
+            // An Ion literal in `expected` is compared as the value it holds.
+            let want = partiql_value::datum::DatumLower::into_lower(eval_vm(expected, &[]))
+                .expect("the expected value");
+            assert_eq!(eval_vm(cast, &[]), want, "{group}: `{cast}`");
+            if want == Value::Missing && cases != cast_cases::NULL_AND_MISSING {
+                let err = strict_error(cast);
+                assert!(err.contains("CAST to"), "{group}: `{cast}` (strict): {err}");
+            } else {
+                let strict = eval_vm_mode(cast, &[], &[None], EvaluationMode::Strict);
+                assert_eq!(strict, [want], "{group}: `{cast}` (strict)");
+            }
+        }
+    }
+}
+
+/// A VM datetime holds microseconds, so nanoseconds are rounded before a cast (the legacy
+/// evaluator keeps them).
+#[test]
+fn a_datetime_is_cast_with_microseconds() {
+    assert_eq!(
+        eval_vm("CAST(`2017-01-02T03:04:05.123456789+01:00` AS STRING)", &[]),
+        Value::from("2017-01-02T03:04:05.123457+01:00")
+    );
+}
+
+/// `CAST` of a field of each row.
+#[test]
+fn cast_over_rows() {
+    assert_vm_eval(
+        "SELECT CAST(t.a AS INT) AS a FROM t",
+        &[("t", "[{a: \"1\"}, {a: 2.5}, {a: null}]")],
+        "$bag::[{a: 1}, {a: 2}, {a: null}]",
+    );
+}
+
+/// In strict mode, a value that does not convert is an error.
+#[test]
+fn strict_cast_errors() {
+    for query in [
+        (
+            "CAST('hello' AS INT)",
+            "CAST to INT: the text 'hello' is not a number",
+        ),
+        (
+            "CAST(32768 AS SMALLINT)",
+            "CAST to SMALLINT: the number is out of the range of the type",
+        ),
+        (
+            "CAST([1] AS STRING)",
+            "CAST to STRING: a list does not convert",
+        ),
+        (
+            "CAST('yes' AS BOOL)",
+            "CAST to BOOL: the text does not convert",
+        ),
+        // An Ion integer beyond the VM's 96-bit decimal stays undecoded and has no cast.
+        (
+            "CAST(`170141183460469231731687303715884105727` AS DOUBLE PRECISION)",
+            "CAST to DOUBLE PRECISION: the Ion literal has no VM value",
+        ),
+    ] {
+        let (query, message) = query;
+        let err = strict_error(query);
+        assert!(err.contains(message), "{query}: {err}");
+    }
+}
+
+/// There is no cast to NULL or MISSING: the query does not compile, in either mode.
+#[test]
+fn no_cast_to_null_or_missing() {
+    for query in ["CAST(NULL AS NULL)", "CAST(1 AS MISSING)"] {
+        for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+            let parsed = Parser::default().parse(query).expect("parse failed");
+            let catalog = PartiqlCatalog::default().to_shared_catalog();
+            let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
+            let logical = planner.lower(&parsed).expect("lower failed");
+            let context = CompilationContext::new();
+            let Err(err) = PlanCompiler::new(&context, mode).compile(&logical) else {
+                panic!("{query} compiles");
+            };
+            assert!(
+                format!("{err:?}").contains("no cast to"),
+                "{query}: {err:?}"
+            );
+        }
+    }
 }

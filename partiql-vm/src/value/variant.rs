@@ -216,7 +216,7 @@ fn decimal(d: &ion_rs::Decimal) -> Option<Decimal> {
     Some(value)
 }
 
-fn alloc_str<'a>(arena: &'a Arena, s: &str) -> &'a str {
+pub(crate) fn alloc_str<'a>(arena: &'a Arena, s: &str) -> &'a str {
     let bytes = arena.alloc_slice(s.as_bytes());
     // Safety: copied from a `str`
     unsafe { std::str::from_utf8_unchecked(bytes) }
