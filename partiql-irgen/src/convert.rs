@@ -1060,19 +1060,36 @@ impl<'p> Converter<'p> {
     /// typing results (release 1.6.1) plan it: `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`
     /// and `ROW_NUMBER` without arguments; `LEAD` and `LAG` with three, the offset a `BIGINT`
     /// (1 when not written) and the default a `NULL` typed `DYNAMIC` when not written. A
-    /// partition is a column reference, resolved as a local variable. `None` when it is not
-    /// converted (its problem is reported): a named window; a name that is no window function
+    /// partition is a column reference, resolved as a local variable. `Err` when it is not
+    /// converted (its problem is reported), with the parts planned for their own problems (see
+    /// [`Self::window_parts`]; empty when there are none, or past the nesting limit, and
+    /// `window_call` then plans `Rex::Error` rather than a failed collection): a named window
+    /// (only its arguments and sort keys are planned; the call is not checked); a name that is no
+    /// window function
     /// of SQL (`foo(a) OVER`, a special form such as `CAST(..) OVER`, a delimited name such as
     /// `"rank"()`), reported as [`ProblemCode::FunctionNotFound`]; a window function of SQL this
     /// planner has no rule for (`NTILE`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`) or an
     /// aggregation call before `OVER` (`SUM(a) OVER`), reported as not implemented, naming it;
     /// arguments or a partition of a form not handled.
+    ///
+    /// Which names are window functions is decided by fixed lists, not by the catalog: the
+    /// parser makes `SUM(a)`, `COUNT(*)` and the other names it knows as aggregates an
+    /// aggregation call, and the names of SQL:2023 6.10 below are the window functions (the
+    /// parser's `check_window_function` keeps its own copy of them; keep the two in step). So an
+    /// aggregation of the catalog that the parser does not know (`my_agg(a) OVER`) is reported
+    /// as no window function.
     fn window(&mut self, w: &ast::WindowCall) -> Result<Window, Vec<Rex>> {
         let spec = match &w.window {
             ast::WindowNameOrSpec::Spec(s) if s.node.existing_name.is_none() => &s.node,
-            _ => {
+            other => {
                 self.not_implemented("named windows");
-                return Err(vec![]);
+                // The call is not checked, but its arguments and the window's own sort keys
+                // are planned for their problems.
+                let mut parts = self.window_args(w);
+                if let ast::WindowNameOrSpec::Spec(s) = other {
+                    parts.extend(self.window_spec_parts(&s.node));
+                }
+                return Err(parts);
             }
         };
         // Any call may stand before OVER; the name decides, before the arguments are read. A
@@ -1200,6 +1217,14 @@ impl<'p> Converter<'p> {
     /// arguments (`foo(SUM(a)) OVER`) is planned as one, so it makes the query block an
     /// aggregation, as it would outside a window call.
     fn window_parts(&mut self, w: &ast::WindowCall, spec: &ast::WindowSpec) -> Vec<Rex> {
+        let mut parts = self.window_args(w);
+        parts.extend(self.window_spec_parts(spec));
+        parts
+    }
+
+    /// The positional arguments of a window call that is not planned (see
+    /// [`Self::window_parts`]).
+    fn window_args(&mut self, w: &ast::WindowCall) -> Vec<Rex> {
         let mut parts = Vec::new();
         // Only the positional arguments that are values: a special form's other operands are
         // named arguments that may name a type (`CAST(a AS INT)`), and the first argument of
@@ -1222,7 +1247,6 @@ impl<'p> Converter<'p> {
                 }
             }
         }
-        parts.extend(self.window_spec_parts(spec));
         parts
     }
 

@@ -1346,7 +1346,10 @@ mod tests {
         // error named beside it. Any other call is accepted (`any_call_before_over`).
         #[test]
         fn window_function_errors() {
-            const WINDOW: &str = "invalid window function call";
+            // The full message of each of the three reasons.
+            const NO_ARGS: &str = "invalid window function call: RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST and ROW_NUMBER take no arguments";
+            const LEAD_LAG: &str = "invalid window function call: LEAD and LAG take (<expr> [, <non-negative integer offset> [, <default>]])";
+            const NULLS: &str = "invalid window function call: RESPECT NULLS and IGNORE NULLS follow only LEAD, LAG, FIRST_VALUE, LAST_VALUE and NTH_VALUE";
             const PRESERVE: &str = "ORDER BY PRESERVE is not allowed in a window specification";
             let error = |q: &str| {
                 let errors = parse_partiql(q).unwrap_err().errors;
@@ -1357,25 +1360,25 @@ mod tests {
                 }
             };
             for (query, expected) in [
-                ("RANK(a) OVER (ORDER BY a)", WINDOW),
-                ("ROW_NUMBER() IGNORE NULLS OVER (ORDER BY a)", WINDOW),
+                ("RANK(a) OVER (ORDER BY a)", NO_ARGS),
+                ("ROW_NUMBER() IGNORE NULLS OVER (ORDER BY a)", NULLS),
                 // a null treatment follows neither an aggregation call nor another function
-                ("SUM(a) IGNORE NULLS OVER (ORDER BY a)", WINDOW),
-                ("foo(a) RESPECT NULLS OVER (ORDER BY a)", WINDOW),
-                (r#""LAG"(a) IGNORE NULLS OVER (ORDER BY a)"#, WINDOW),
-                ("LAG() OVER (ORDER BY a)", WINDOW),
-                ("LAG(a, b) OVER (ORDER BY a)", WINDOW),
-                ("LAG(a, 1, 2, 3) OVER (ORDER BY a)", WINDOW),
+                ("SUM(a) IGNORE NULLS OVER (ORDER BY a)", NULLS),
+                ("foo(a) RESPECT NULLS OVER (ORDER BY a)", NULLS),
+                (r#""LAG"(a) IGNORE NULLS OVER (ORDER BY a)"#, NULLS),
+                ("LAG() OVER (ORDER BY a)", LEAD_LAG),
+                ("LAG(a, b) OVER (ORDER BY a)", LEAD_LAG),
+                ("LAG(a, 1, 2, 3) OVER (ORDER BY a)", LEAD_LAG),
                 // the offset must be a non-negative integer literal, also when a minus sign
                 // folds into the literal, and an integer beyond i64 (a decimal) is not one
-                ("LAG(a, -1) OVER (ORDER BY a)", WINDOW),
-                ("LAG(a, -9223372036854775808) OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, -1) OVER (ORDER BY a)", LEAD_LAG),
+                ("LAG(a, -9223372036854775808) OVER (ORDER BY a)", LEAD_LAG),
                 (
                     "LEAD(a, - 9223372036854775808, 0) OVER (ORDER BY a)",
-                    WINDOW,
+                    LEAD_LAG,
                 ),
-                ("LAG(a, 1.5) OVER (ORDER BY a)", WINDOW),
-                ("LAG(a, 99999999999999999999) OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, 1.5) OVER (ORDER BY a)", LEAD_LAG),
+                ("LAG(a, 99999999999999999999) OVER (ORDER BY a)", LEAD_LAG),
                 // beyond the range of a decimal, the literal itself is the error
                 (
                     "LAG(a, 79228162514264337593543950336) OVER (ORDER BY a)",

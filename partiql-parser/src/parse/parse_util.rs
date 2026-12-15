@@ -260,7 +260,8 @@ pub(crate) fn expr_to_lit<'a>(expr: ast::Expr) -> LitFlattenResult<'a, ast::AstN
 /// an optional default, all positional; a null treatment (`with_null_treatment`) follows only
 /// `LEAD`, `LAG`, `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE`, and never an aggregation call.
 /// Every other call, and every aggregation call, is accepted: which names are window functions
-/// is left to planning. The message says what is wrong.
+/// is left to planning. The message says what is wrong. partiql-irgen keeps its own list of
+/// these names (its window conversion); keep the two in step.
 pub(crate) fn check_window_function(
     function: &ast::WindowFunction,
     with_null_treatment: bool,
