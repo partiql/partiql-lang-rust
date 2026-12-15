@@ -30,10 +30,6 @@ pub enum IonEncodeError {
     /// Unsupported type error.
     #[error("Ion write error: unsupported value of type `{}`", .0)]
     UnsupportedType(&'static str),
-
-    /// A value that cannot be written to Ion yet.
-    #[error("Ion write error: {}", .0)]
-    Unsupported(&'static str),
 }
 
 impl From<IonError> for IonEncodeError {
@@ -139,9 +135,7 @@ where
             Value::List(l) => self.encode_list(l.as_ref()),
             Value::Bag(b) => self.encode_bag(b.as_ref()),
             Value::Tuple(t) => self.encode_tuple(t.as_ref()),
-            Value::Graph(_) => Err(IonEncodeError::Unsupported(
-                "graph values can't be encoded to Ion yet",
-            )),
+            Value::Graph(_) => Err(IonEncodeError::UnsupportedType("graph")),
             Value::Variant(v) => self.encode_variant(v),
             _ => Err(IonEncodeError::UnsupportedType("unknown value variant")),
         }

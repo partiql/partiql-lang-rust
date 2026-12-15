@@ -478,6 +478,7 @@ mod tests {
 
     #[test]
     fn invalid_graph_literals_are_errors() {
+        use crate::decode::IonDecodeError;
         for (ion, msg) in [
             ("$graph::{}", "Invalid graph specified"),
             ("$graph::{nodes: []}", "Invalid graph specified"),
@@ -496,16 +497,25 @@ mod tests {
             ),
             (
                 "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a => a)}]}",
-                "",
+                "Invalid graph specified",
             ),
-            (
-                "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a ->)}]}",
-                "",
-            ),
-            ("$graph::{nodes: [{id: a}], edges: [{id: e, ends: ()}]}", ""),
         ] {
             let err = decode_graph(ion).expect_err(ion);
-            assert!(err.to_string().contains(msg), "{ion}: {err}");
+            assert!(
+                matches!(&err, IonDecodeError::ConversionError(m) if m == msg),
+                "{ion}: {err:?}"
+            );
+        }
+        // Malformed `ends` fail in the Ion reader.
+        for ion in [
+            "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a ->)}]}",
+            "$graph::{nodes: [{id: a}], edges: [{id: e, ends: ()}]}",
+        ] {
+            let err = decode_graph(ion).expect_err(ion);
+            assert!(
+                matches!(err, IonDecodeError::IonReaderError(_)),
+                "{ion}: {err:?}"
+            );
         }
     }
 
@@ -515,11 +525,7 @@ mod tests {
         let g = Value::from(Graph::from(GraphBuilder::new().build().unwrap()));
         for encoding in [Encoding::Ion, Encoding::PartiqlEncodedAsIon] {
             let err = encode_ion_text(&g, encoding).expect_err("graph encoding");
-            assert!(
-                err.to_string()
-                    .contains("graph values can't be encoded to Ion yet"),
-                "{err}"
-            );
+            assert_eq!(err, IonEncodeError::UnsupportedType("graph"));
         }
     }
 }
