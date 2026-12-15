@@ -783,7 +783,9 @@ pub struct Call {
 /// parser checks the forms SQL gives some of them: `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`,
 /// `CUME_DIST()` and `ROW_NUMBER()` take no arguments, `LEAD`/`LAG(<expr> [, <offset>
 /// [, <default>]])` a non-negative integer literal offset, and only `LEAD`, `LAG`,
-/// `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE` take a null treatment.
+/// `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE` take a null treatment. It does not check that
+/// an aggregation call with `DISTINCT` has a window without `ORDER BY` (SQL:2023 6.10); that
+/// is left to planning, which does not plan aggregation calls as window functions yet.
 ///
 /// `call` names the window function; it is not a scalar function call or an aggregation,
 /// though a visitor's `enter_call` or `enter_call_agg` sees it as one (inside

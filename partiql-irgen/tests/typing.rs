@@ -7253,6 +7253,15 @@ fn a_window_call_of_another_function_is_reported_by_name() {
             r#"SELECT "rank"() OVER (ORDER BY a) AS r FROM t"#,
             not_found(r#""rank""#),
         ),
+        // A delimited name is no aggregate either, whatever its text.
+        (
+            r#"SELECT "sum"(a) OVER (ORDER BY a) AS r FROM t"#,
+            not_found(r#""sum""#),
+        ),
+        (
+            r#"SELECT "COUNT"(*) OVER (ORDER BY a) AS r FROM t"#,
+            not_found(r#""COUNT""#),
+        ),
     ] {
         let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
         let mut problems = Collector::default();
@@ -7275,5 +7284,35 @@ fn a_window_call_of_another_function_is_reported_by_name() {
             ],
             "{sql}"
         );
+    }
+}
+
+/// A window call that is not planned (an aggregation call, a name that is no window function,
+/// a window function without a rule) still has its arguments and its window planned, so that
+/// their own problems are reported too, as for a call that is planned.
+#[test]
+fn a_window_call_not_planned_still_reports_the_problems_of_its_parts() {
+    for (sql, code) in [
+        (
+            "SELECT foo(nosuch.x) OVER (ORDER BY nosuch.y) AS s FROM t",
+            ProblemCode::FunctionNotFound,
+        ),
+        (
+            "SELECT SUM(nosuch.x) OVER (ORDER BY nosuch.y) AS s FROM t",
+            ProblemCode::NotImplemented,
+        ),
+        (
+            "SELECT NTILE(nosuch.x) OVER (PARTITION BY t.a ORDER BY nosuch.y) AS s FROM t",
+            ProblemCode::NotImplemented,
+        ),
+    ] {
+        let (_, problems) = plan_messages(sql);
+        let codes: Vec<ProblemCode> = problems.iter().map(|(c, _)| *c).collect();
+        assert!(codes.contains(&code), "{sql}: {problems:?}");
+        let unresolved = problems
+            .iter()
+            .filter(|(c, m)| *c == ProblemCode::VarRefNotFound && m.contains("nosuch"))
+            .count();
+        assert_eq!(unresolved, 2, "{sql}: {problems:?}");
     }
 }
