@@ -438,7 +438,7 @@ impl Lowerer<'_> {
         cx: Cx<'_>,
     ) -> Result<ValueExpr> {
         let value = Box::new(self.lower_expr(&graph_match.expr, cx)?);
-        let mut pattern_scope = Scope::new(Some(cx.scope));
+        let mut pattern_scope = Scope::graph(cx.scope);
         let mut variables = GraphVariables::default();
         graph_match.pattern.visit(&mut variables);
         for name in variables.0 {

@@ -162,6 +162,15 @@ fn repeated_identifers() {
     )
 }
 
+/// The evaluation mode: strict, or permissive.
+fn mode(strict: bool) -> EvaluationMode {
+    if strict {
+        EvaluationMode::Strict
+    } else {
+        EvaluationMode::Permissive
+    }
+}
+
 /// Runs `query` over the graph in `contents`, bound to `g`, in `mode`. On failure returns the
 /// message of every error, from whichever stage failed first.
 fn run_graph_query(
@@ -266,5 +275,58 @@ fn select_star_gpml_paper() {
         contents,
         EvaluationMode::Permissive,
         "SELECT * FROM (g MATCH (x) -[e]- (y))",
+    );
+}
+
+/// A pattern's WHERE clauses can read the FROM items before the match. Before, these queries
+/// returned no rows.
+#[test]
+fn where_reads_earlier_from_items() {
+    let contents = include_str!("resources/gpml-paper-example.ion");
+    for strict in [false, true] {
+        let rows = run_graph_query(
+            contents,
+            mode(strict),
+            "SELECT x.owner AS owner FROM << {'o': 'Scott'} >> AS t, (g MATCH (x WHERE x.owner = t.o))",
+        )
+        .expect("query");
+        assert_eq!(rows.to_string(), "<< { 'owner': 'Scott' } >>");
+        let correlated = run_graph_query(
+            contents,
+            mode(strict),
+            "SELECT e.amount AS amount FROM << {'min': 10000000} >> AS t, (g MATCH (x) -[e WHERE e.amount >= t.\"min\"]-> (y))",
+        )
+        .expect("query");
+        let literal = run_graph_query(
+            contents,
+            mode(strict),
+            "SELECT e.amount AS amount FROM (g MATCH (x) -[e WHERE e.amount >= 10000000]-> (y))",
+        )
+        .expect("query");
+        assert_eq!(correlated, literal);
+        assert_ne!(correlated.to_string(), "<<  >>");
+        // A pattern variable hides an earlier FROM item with the same name.
+        let rows = run_graph_query(
+            contents,
+            mode(strict),
+            "SELECT m.x.owner AS owner FROM << {'owner': 'nobody'} >> AS x, (g MATCH (x WHERE x.owner = 'Jay')) AS m",
+        )
+        .expect("query");
+        assert_eq!(rows.to_string(), "<< { 'owner': 'Jay' } >>");
+    }
+}
+
+/// A graph match over a value that is not a graph is MISSING; in strict mode it is also an
+/// error that names the value's type, never the value.
+#[test]
+fn match_over_a_value_that_is_not_a_graph() {
+    let contents = include_str!("resources/gpml-paper-example.ion");
+    let rows = run_graph_query(contents, mode(false), "('secret' MATCH (x))").expect("query");
+    assert_eq!(rows, Value::Missing);
+    graph_error(
+        contents,
+        mode(true),
+        "('secret' MATCH (x))",
+        "Illegal State: expected a graph, found `STRING`",
     );
 }
