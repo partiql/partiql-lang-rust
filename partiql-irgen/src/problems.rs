@@ -37,7 +37,8 @@ pub enum ProblemCode {
     FunctionTypeMismatch,
     /// A call names no scalar routine on the session's routine path, or none with an overload
     /// of the call's number of arguments (or a name that only an operator may use: one starting
-    /// with [`partiql_catalog::typed::HIDDEN_ROUTINE_PREFIX`]).
+    /// with [`partiql_catalog::typed::HIDDEN_ROUTINE_PREFIX`]). Also reported for a call before
+    /// `OVER` that names no window function of SQL (`foo(a) OVER (...)`).
     FunctionNotFound,
     /// A call names several routines it cannot choose between: two in one catalog, or a scalar
     /// routine and an aggregation.

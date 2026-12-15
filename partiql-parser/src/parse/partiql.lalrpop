@@ -25,7 +25,7 @@ use crate::parse::parse_util::{
     in_rhs,
     unescape_quoted_ident,
     unescape_string,
-    is_window_function,
+    check_window_function,
     is_datetime_type,
     named_type,
     bare_map_var,
@@ -1520,20 +1520,21 @@ ExprPrecedence01: Synth<ast::Expr> = {
         Synth::empty(call)
     },
     // A window function
+    // Any call or aggregation call; which names are window functions is left to planning.
     <lo:@L> <call:FunctionCall> <call_hi:@R> <null_treatment:NullTreatment?> "OVER" <window:WindowNameOrSpec> <hi:@R> =>? {
-        let call = match call {
-            CallSite::Call(call) => Some(call),
-            CallSite::CallAgg(_) => None,
+        let function: ast::WindowFunction = match call {
+            CallSite::Call(call) => state.node(call, lo..call_hi).into(),
+            CallSite::CallAgg(call) => state.node(call, lo..call_hi).into(),
+        };
+        if let Err(why) = check_window_function(&function, null_treatment.is_some()) {
+            return Err(lpop::ParseError::User{
+                error: ParseError::SyntaxError(
+                    format!("invalid window function call: {why}")
+                        .to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            });
         }
-        .filter(|call| is_window_function(call, null_treatment.is_some()))
-        .ok_or_else(|| lpop::ParseError::User{
-            error: ParseError::SyntaxError(
-                "unsupported window function: only RANK(), DENSE_RANK(), PERCENT_RANK(), CUME_DIST(), ROW_NUMBER() and LEAD/LAG(<expr> [, <non-negative integer offset> [, <default>]]) [RESPECT NULLS | IGNORE NULLS] are supported before OVER"
-                    .to_string().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
-        })?;
-        let call = state.node(call, lo..call_hi);
         Ok(Synth::empty(ast::Expr::WindowCall(
-            state.node(ast::WindowCall::new(call, null_treatment, window), lo..hi)
+            state.node(ast::WindowCall::new(function, null_treatment, window), lo..hi)
         )))
     },
     <ExprTerm>,

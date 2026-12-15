@@ -1059,8 +1059,12 @@ impl<'p> Converter<'p> {
     /// and `ROW_NUMBER` without arguments; `LEAD` and `LAG` with three, the offset a `BIGINT`
     /// (1 when not written) and the default a `NULL` typed `DYNAMIC` when not written. A
     /// partition is a column reference, resolved as a local variable. `None` when it is not
-    /// converted (its problem is reported): a named window, or a partition that is no column
-    /// reference.
+    /// converted (its problem is reported): a named window; a name that is no window function
+    /// of SQL (`foo(a) OVER`, a special form such as `CAST(..) OVER`, a delimited name such as
+    /// `"rank"()`), reported as [`ProblemCode::FunctionNotFound`]; a window function of SQL this
+    /// planner has no rule for (`NTILE`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`) or an
+    /// aggregation call before `OVER` (`SUM(a) OVER`), reported as not implemented, naming it;
+    /// arguments or a partition of a form not handled.
     fn window(&mut self, w: &ast::WindowCall) -> Option<Window> {
         let spec = match &w.window {
             ast::WindowNameOrSpec::Spec(s) if s.node.existing_name.is_none() => &s.node,
@@ -1069,8 +1073,51 @@ impl<'p> Converter<'p> {
                 return None;
             }
         };
-        let mut args = Vec::with_capacity(w.call.node.args.len());
-        for a in &w.call.node.args {
+        // Any call may stand before OVER; the name decides, before the arguments are read.
+        let written = crate::typer::clip(&w.call.func_name().value);
+        let call = match &w.call {
+            ast::WindowFunction::CallAgg(_) => {
+                self.not_implemented(&format!(
+                    "the aggregation call {written} as a window function"
+                ));
+                return None;
+            }
+            ast::WindowFunction::Call(c) => &c.node,
+            #[allow(unreachable_patterns)]
+            _ => {
+                self.not_implemented("this window function");
+                return None;
+            }
+        };
+        let known = is_regular(&call.func_name)
+            && matches!(
+                call.func_name.value.to_ascii_uppercase().as_str(),
+                "RANK"
+                    | "DENSE_RANK"
+                    | "PERCENT_RANK"
+                    | "CUME_DIST"
+                    | "ROW_NUMBER"
+                    | "LEAD"
+                    | "LAG"
+                    | "NTILE"
+                    | "FIRST_VALUE"
+                    | "LAST_VALUE"
+                    | "NTH_VALUE"
+            );
+        if !known {
+            let name = if is_regular(&call.func_name) {
+                written.clone()
+            } else {
+                quoted(&call.func_name.value)
+            };
+            self.report(Problem::new(
+                ProblemCode::FunctionNotFound,
+                format!("{name} is not a window function"),
+            ));
+            return None;
+        }
+        let mut args = Vec::with_capacity(call.args.len());
+        for a in &call.args {
             match &a.node {
                 ast::CallArg::Positional(e) => args.push(&**e),
                 _ => {
@@ -1079,7 +1126,7 @@ impl<'p> Converter<'p> {
                 }
             }
         }
-        let name = w.call.node.func_name.value.to_ascii_lowercase();
+        let name = call.func_name.value.to_ascii_lowercase();
         let (name, args): (&'static str, Vec<Rex>) = match (name.as_str(), args.as_slice()) {
             ("rank", []) => ("rank", vec![]),
             ("dense_rank", []) => ("dense_rank", vec![]),
@@ -1106,7 +1153,7 @@ impl<'p> Converter<'p> {
                 (n, vec![extent, offset, default])
             }
             _ => {
-                self.not_implemented("this window function");
+                self.not_implemented(&format!("the window function {written}"));
                 return None;
             }
         };
@@ -1135,7 +1182,7 @@ impl<'p> Converter<'p> {
             .collect();
         let call = WindowCall {
             name,
-            written: w.call.node.func_name.value.clone(),
+            written: call.func_name.value.clone(),
             args,
             ignore_nulls: w.null_treatment == Some(ast::NullTreatment::IgnoreNulls),
         };

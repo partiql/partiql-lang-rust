@@ -364,6 +364,12 @@ pub trait Visitor<'ast> {
     fn exit_window_call(&mut self, _window_call: &'ast ast::WindowCall) -> Traverse {
         Traverse::Continue
     }
+    fn enter_window_function(&mut self, _function: &'ast ast::WindowFunction) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_window_function(&mut self, _function: &'ast ast::WindowFunction) -> Traverse {
+        Traverse::Continue
+    }
     fn enter_window_name_or_spec(&mut self, _window: &'ast ast::WindowNameOrSpec) -> Traverse {
         Traverse::Continue
     }

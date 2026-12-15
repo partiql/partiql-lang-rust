@@ -6806,14 +6806,10 @@ fn first_window_call<'a>(
 }
 
 #[test]
-fn a_window_function_the_parser_does_not_name_is_not_implemented() {
-    // The parser makes window function calls of its names only; a statement built otherwise
-    // may name any function.
-    let mut parsed = partiql_parser::Parser::default()
-        .parse("SELECT RANK() OVER () AS r FROM t")
+fn a_window_function_without_a_rule_is_not_implemented() {
+    let parsed = partiql_parser::Parser::default()
+        .parse("SELECT NTILE(4) OVER () AS r FROM t")
         .unwrap();
-    let w = first_window_call(&mut parsed);
-    w.node.call.node.func_name.value = "NTILE".to_string();
     let mut problems = Collector::default();
     Planner::default()
         .plan(&session(), &parsed, &mut problems)
@@ -6823,9 +6819,10 @@ fn a_window_function_the_parser_does_not_name_is_not_implemented() {
         codes,
         [ProblemCode::Experimental, ProblemCode::NotImplemented]
     );
-    assert!(problems.problems[1]
-        .message()
-        .contains("this window function"));
+    assert_eq!(
+        problems.problems[1].message(),
+        "not implemented yet: the window function NTILE"
+    );
 }
 
 #[test]
@@ -6880,8 +6877,11 @@ fn a_window_function_offset_that_is_no_literal_is_not_implemented() {
         .parse("SELECT LAG(x.a, 1) OVER (ORDER BY x.a) AS l FROM t AS x")
         .unwrap();
     let w = first_window_call(&mut parsed);
-    let value = w.node.call.node.args[0].clone();
-    w.node.call.node.args[1] = value;
+    let partiql_ast::ast::WindowFunction::Call(call) = &mut w.node.call else {
+        panic!("not a call")
+    };
+    let value = call.node.args[0].clone();
+    call.node.args[1] = value;
     let mut problems = Collector::default();
     Planner::default()
         .plan(&session(), &parsed, &mut problems)
@@ -7204,4 +7204,76 @@ fn a_group_key_read_in_a_row_value_subquery_is_the_key() {
         [(array(PartiqlShape::Dynamic), false)],
         "{sql}"
     );
+}
+
+/// Any call may stand before OVER (issue #783). A window function of SQL the planner has no
+/// rule for, or an aggregation call, is not implemented, naming it; a name that is no window
+/// function (a special form, a delimited name) is not found. Each after the window call itself
+/// is reported as experimental.
+#[test]
+fn a_window_call_of_another_function_is_reported_by_name() {
+    let nyi = |what: &str| {
+        (
+            ProblemCode::NotImplemented,
+            format!("not implemented yet: {what}"),
+        )
+    };
+    let not_found = |name: &str| {
+        (
+            ProblemCode::FunctionNotFound,
+            format!("{name} is not a window function"),
+        )
+    };
+    for (sql, expected) in [
+        (
+            "SELECT SUM(a) OVER (ORDER BY a) AS r FROM t",
+            nyi("the aggregation call SUM as a window function"),
+        ),
+        (
+            "SELECT COUNT(*) OVER (PARTITION BY a) AS r FROM t",
+            nyi("the aggregation call COUNT as a window function"),
+        ),
+        (
+            "SELECT NTILE(4) OVER (ORDER BY a) AS r FROM t",
+            nyi("the window function NTILE"),
+        ),
+        (
+            "SELECT FIRST_VALUE(a) IGNORE NULLS OVER (ORDER BY a) AS r FROM t",
+            nyi("the window function FIRST_VALUE"),
+        ),
+        (
+            "SELECT foo(a) OVER (ORDER BY a) AS r FROM t",
+            not_found("foo"),
+        ),
+        (
+            "SELECT CAST(a AS INT) OVER (ORDER BY a) AS r FROM t",
+            not_found("CAST"),
+        ),
+        (
+            r#"SELECT "rank"() OVER (ORDER BY a) AS r FROM t"#,
+            not_found(r#""rank""#),
+        ),
+    ] {
+        let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+        let mut problems = Collector::default();
+        Planner::default()
+            .plan(&session(), &parsed, &mut problems)
+            .unwrap();
+        let got: Vec<(ProblemCode, String)> = problems
+            .problems
+            .iter()
+            .map(|p| (p.code(), p.message().to_string()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    ProblemCode::Experimental,
+                    "experimental: window function call".to_string()
+                ),
+                expected,
+            ],
+            "{sql}"
+        );
+    }
 }
