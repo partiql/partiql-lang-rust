@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797370791974,
+  "lastUpdate": 1797372545311,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -67435,6 +67435,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15310,
             "range": "± 24",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c8581b42803d205460c0505c98fd381f405cf6d8",
+          "message": "feat(ast,parser,irgen): accept any call before OVER (#842)\n\n* feat(ast,parser,irgen)!: accept any call before OVER\n\nThe parser accepted only RANK(), DENSE_RANK(), PERCENT_RANK(),\nCUME_DIST(), ROW_NUMBER(), LEAD and LAG before OVER, so the aggregates\nSQL:2023 6.10 allows as window functions (SUM(a) OVER (ORDER BY b),\nCOUNT(*) OVER (...)) and the other window functions (NTILE,\nFIRST_VALUE, LAST_VALUE, NTH_VALUE) were syntax errors. Any call or\naggregation call may now stand before OVER; which names are window\nfunctions is left to planning.\n\nBREAKING: ast::WindowCall::call is now an ast::WindowFunction, Call or\nCallAgg, with func_name() and args(). WindowCall::new takes either\nnode, so existing callers compile. The serialized shape of `call`\nchanges, and visitors get enter_window_function/exit_window_function.\n\nThe parser keeps the syntactic checks: RANK, DENSE_RANK, PERCENT_RANK,\nCUME_DIST and ROW_NUMBER take no arguments; a LEAD/LAG offset is a\nnon-negative integer literal; a null treatment follows only LEAD, LAG,\nFIRST_VALUE, LAST_VALUE and NTH_VALUE. The error now reads \"invalid\nwindow function call: ...\".\n\nThe typed planner reports a name that is no window function\n(foo(a) OVER, CAST(..) OVER, \"rank\"() OVER) as FUNCTION_NOT_FOUND, and\na window function or aggregation call it has no rule for as\nNOT_IMPLEMENTED, naming it. The older planner does not lower window\ncalls, as before.\n\nCloses #783\n\n* fix(irgen): address review of #842\n\n- A delimited name before OVER (\"sum\"(a), \"COUNT\"(*)) is no aggregate:\n  it is now FUNCTION_NOT_FOUND, as \"rank\"() already was, instead of\n  NOT_IMPLEMENTED as an aggregation call.\n- A window call that is not planned (an aggregation call, a name that\n  is no window function, a window function without a rule) still has\n  its positional arguments and its window planned, so that their own\n  problems are reported too: foo(nosuch.x) OVER (ORDER BY nosuch.y)\n  now also reports both unknown variables.\n- Test the order of visitor events for SUM(a) OVER (ORDER BY b) and\n  RANK() OVER (), the enter_window_function/exit_window_function hooks\n  included.\n- Document that the SQL:2023 6.10 rule against DISTINCT with a window\n  ORDER BY is not checked yet.\n\n* fix(irgen): plan the parts of every window call not planned\n\n- The first argument of DATE_ADD and DATE_DIFF before OVER names a\n  field, not a variable: DATE_ADD(day, 1, x) OVER (...) no longer\n  reports day as an unknown variable.\n- A window whose partition is of a form not handled still has the\n  call's arguments and the window's partitions and sort keys planned\n  for their problems, as every other call not planned does.\n- Document that an aggregation call among the arguments makes the\n  query block an aggregation, as it would outside a window call.\n\n* fix(irgen): plan the parts of a call over a named window\n\nAddress the partiql-agent review of #842:\n- A window call over a named window still reports `named windows` as\n  not implemented, but now plans its positional arguments, and the\n  sort keys of a window naming an existing one, so their own problems\n  are reported (`foo(nosuch.x) OVER w`).\n- The `window` doc says it returns `Err` with the parts, and that the\n  window functions are fixed name lists, not the catalog; the parser\n  and irgen lists note each other.\n- The parser test checks the full message of each of the three\n  reasons a window function call is rejected.\n- The CHANGELOG folds the #783 change into the unreleased window\n  function entry, since that shape was never released.\n\n* docs(irgen): name the partitions a named window plans, pin its message\n\nAddress the second partiql-agent round on #842: the window doc and the\nnamed-window comment say that the partitions and sort keys of a window\nnaming an existing one are planned (reflowing the doc); the stale doc\ncomment moves back above the test it describes; and the named-window\ntest asserts the 'named windows' message and covers a partition.\n\n* fix(irgen): report a window function kind not handled as not implemented\n\nast::WindowFunction is non-exhaustive: match the delimited aggregation\ncall explicitly, and report any other kind as not implemented (with\nits parts planned) rather than as no window function.",
+          "timestamp": "2026-12-15T13:54:18-08:00",
+          "tree_id": "28a20af4c46dd1b32a4f337537ca8431c049888d",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/c8581b42803d205460c0505c98fd381f405cf6d8"
+        },
+        "date": 1797372543220,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 503465,
+            "range": "± 8180",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 800172,
+            "range": "± 4365",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 767895,
+            "range": "± 4613",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 794472,
+            "range": "± 4103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 768516,
+            "range": "± 4132",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 794198,
+            "range": "± 15424",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 776426,
+            "range": "± 4104",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 803657,
+            "range": "± 5855",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 770786,
+            "range": "± 4791",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 796308,
+            "range": "± 3634",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 999708,
+            "range": "± 12017",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1297143,
+            "range": "± 8602",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1795906,
+            "range": "± 8648",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1139559,
+            "range": "± 6138",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1439436,
+            "range": "± 8401",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1939139,
+            "range": "± 10270",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4593,
+            "range": "± 27",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 44359,
+            "range": "± 218",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 86623,
+            "range": "± 529",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1071,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14729,
+            "range": "± 88",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 29835,
+            "range": "± 153",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 46348,
+            "range": "± 288",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 722055,
+            "range": "± 4250",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1453266,
+            "range": "± 10314",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12224440,
+            "range": "± 76270",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 76183876,
+            "range": "± 756946",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 148865675,
+            "range": "± 629334",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 512154668,
+            "range": "± 4069279",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 382238687,
+            "range": "± 1147659",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7404,
+            "range": "± 54",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2319,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 232,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 569,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1706,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5051,
+            "range": "± 40",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13729,
+            "range": "± 88",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 19266,
+            "range": "± 110",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15931,
+            "range": "± 89",
             "unit": "ns/iter"
           }
         ]
