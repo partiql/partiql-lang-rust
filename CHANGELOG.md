@@ -101,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Plans are not `Send`/`Sync`.
 
 ### Fixed
+- partiql-value: comparing or hashing nested bags and tuples sorts each one once, so deep nesting no longer grows the cost 4x per level or overflows the stack in `==`, `cmp` or `hash` ([#846](https://github.com/partiql/partiql-lang-rust/issues/846)).
 - partiql-irgen (EXPERIMENTAL): an interval qualifier out of order or mixing year-month and day-time fields (`MONTH TO YEAR`, `YEAR TO DAY`) now reports `INVALID_TYPE` instead of `NOT_IMPLEMENTED` ([#768](https://github.com/partiql/partiql-lang-rust/issues/768)).
 - partiql-parser: a special form (`CAST`, `TRIM`, `SUBSTRING`, `EXTRACT`, `POSITION`, `OVERLAY`) or aggregation call nested in the arguments of another is no longer dropped; `SUM(CAST(a AS INT))` read as `SUM(cast)` and `SUM(COUNT(a))` was a syntax error. Some `POSITION` inputs that were syntax errors, such as `POSITION(COUNT(a) IN 'a')`, now read as a one-argument `IN` test, as `POSITION(CASE .. END IN s)` already did ([#826](https://github.com/partiql/partiql-lang-rust/issues/826)).
 - partiql-parser: many special forms in one argument are rewritten in linear time; `CAST([<20,000 casts>] AS INT)` took seconds.

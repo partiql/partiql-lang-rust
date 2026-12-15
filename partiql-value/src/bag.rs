@@ -6,8 +6,8 @@ use std::hash::{Hash, Hasher};
 
 use std::{slice, vec};
 
+use crate::forest;
 use crate::sort::NullSortedValue;
-use crate::sorted::Forest;
 use crate::{EqualityValue, List, NullableEq, Value};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -191,8 +191,10 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
         if l.len() != r.len() {
             return Value::Boolean(false);
         }
-        let leaf = crate::sorted::eqg_leaf::<NAN_EQUAL>;
-        let eq = Forest::of_bag(l).cmp(&Forest::of_bag(r), &leaf) == Ordering::Equal;
+        // Sorted with `NullSortedValue<false>`, as before.
+        let leaf = forest::eqg_leaf::<NAN_EQUAL>;
+        let canon = forest::null_sorted_leaf::<false>;
+        let eq = forest::bag_cmp(l, r, &leaf, &canon) == Ordering::Equal;
         Value::Boolean(eq)
     }
 
@@ -211,19 +213,19 @@ impl PartialOrd for Bag {
 
 impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Bag> {
     fn cmp(&self, other: &Self) -> Ordering {
-        let leaf = crate::sorted::null_sorted_leaf::<NULLS_FIRST>;
-        Forest::of_bag(self.0).cmp(&Forest::of_bag(other.0), &leaf)
+        let leaf = forest::null_sorted_leaf::<NULLS_FIRST>;
+        forest::bag_cmp(self.0, other.0, &leaf, &Value::cmp)
     }
 }
 
 impl Ord for Bag {
     fn cmp(&self, other: &Self) -> Ordering {
-        Forest::of_bag(self).cmp(&Forest::of_bag(other), &Value::cmp)
+        forest::bag_cmp(self, other, &Value::cmp, &Value::cmp)
     }
 }
 
 impl Hash for Bag {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Forest::of_bag(self).hash(state);
+        forest::bag_hash(self, state);
     }
 }

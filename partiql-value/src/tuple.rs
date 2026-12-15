@@ -7,8 +7,8 @@ use std::hash::{Hash, Hasher};
 use std::iter::{zip, Zip};
 use std::vec;
 
+use crate::forest;
 use crate::sort::NullSortedValue;
-use crate::sorted::Forest;
 use crate::{BindingsName, EqualityValue, NullableEq, Value};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -227,8 +227,10 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
         if self.0.vals.len() != other.0.vals.len() {
             return Value::Boolean(false);
         }
-        let leaf = crate::sorted::eqg_leaf::<NAN_EQUAL>;
-        let eq = Forest::of_tuple(self.0).cmp(&Forest::of_tuple(other.0), &leaf) == Ordering::Equal;
+        // Sorted with `NullSortedValue<false>`, as a bag compared with `eqg` was.
+        let leaf = forest::eqg_leaf::<NAN_EQUAL>;
+        let canon = forest::null_sorted_leaf::<false>;
+        let eq = forest::tuple_cmp(self.0, other.0, &leaf, &canon) == Ordering::Equal;
         Value::Boolean(eq)
     }
 
@@ -247,7 +249,7 @@ impl PartialOrd for Tuple {
 
 impl Hash for Tuple {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Forest::of_tuple(self).hash(state);
+        forest::tuple_hash(self, state);
     }
 }
 
@@ -268,14 +270,14 @@ impl Debug for Tuple {
 
 impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Tuple> {
     fn cmp(&self, other: &Self) -> Ordering {
-        let leaf = crate::sorted::null_sorted_leaf::<NULLS_FIRST>;
-        Forest::of_tuple(self.0).cmp(&Forest::of_tuple(other.0), &leaf)
+        let leaf = forest::null_sorted_leaf::<NULLS_FIRST>;
+        forest::tuple_cmp(self.0, other.0, &leaf, &Value::cmp)
     }
 }
 
 impl Ord for Tuple {
     fn cmp(&self, other: &Self) -> Ordering {
-        Forest::of_tuple(self).cmp(&Forest::of_tuple(other), &Value::cmp)
+        forest::tuple_cmp(self, other, &Value::cmp, &Value::cmp)
     }
 }
 
