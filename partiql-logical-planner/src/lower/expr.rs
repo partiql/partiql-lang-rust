@@ -11,13 +11,14 @@ use partiql_catalog::call_defs::{CallArgument, CallDef};
 use partiql_logical as logical;
 use partiql_logical::AggFunc::{AggAny, AggAvg, AggCount, AggEvery, AggMax, AggMin, AggSum};
 use partiql_logical::{
-    AggregateExpression, BagExpr, BetweenExpr, GraphMatchExpr, IsTypeExpr, LikeMatch,
+    AggregateExpression, BagExpr, BetweenExpr, CastExpr, GraphMatchExpr, IsTypeExpr, LikeMatch,
     LikeNonStringNonLiteralMatch, ListExpr, PathComponent, Pattern, PatternMatchExpr, TupleExpr,
     ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
 use std::borrow::Cow;
 
+use super::cast;
 use super::scope::{BindingKind, Clause, Cx, Scope};
 use super::{nyi, symprim_to_binding, Lowerer, Result};
 use crate::functions::Function;
@@ -290,10 +291,18 @@ impl Lowerer<'_> {
 
     fn lower_call(&mut self, call: &Call, cx: Cx<'_>) -> Result<ValueExpr> {
         let name = call.func_name.value.to_lowercase();
-        // A call with a type argument (e.g. `CAST(x AS VARCHAR(3))`, whose target is a named
-        // type argument) has no lowering yet. Lower its other arguments, so that errors in them
-        // are reported, then report the call as not implemented and keep lowering, to report
-        // further errors too.
+        if name == "cast" {
+            if let [operand, target] = call.args.as_slice() {
+                if let (CallArg::Positional(operand), true) =
+                    (&operand.node, cast::is_target(&target.node))
+                {
+                    return self.lower_cast(operand, &target.node, cx);
+                }
+            }
+        }
+        // Any other call with a type argument (e.g. `CAN_CAST(x AS INT)`) has no lowering yet.
+        // Lower its other arguments, so that errors in them are reported, then report the call
+        // as not implemented and keep lowering, to report further errors too.
         if call
             .args
             .iter()
@@ -333,6 +342,24 @@ impl Lowerer<'_> {
             self.errors.push(err);
             ValueExpr::Lit(Box::new(logical::Lit::Missing))
         }))
+    }
+
+    /// Lowers `CAST(operand AS target)`. A target with no plan yet is reported as not
+    /// implemented, after lowering the operand (so that its errors are reported too), and
+    /// lowering goes on, to report further errors.
+    fn lower_cast(&mut self, operand: &Expr, target: &CallArg, cx: Cx<'_>) -> Result<ValueExpr> {
+        // As a scalar position, a SQL `SELECT` subquery operand is coerced to its single value.
+        let expr = self.lower_expr(operand, cx.coerce(true))?;
+        Ok(match cast::target(target) {
+            Ok(as_type) => ValueExpr::CastExpr(CastExpr {
+                expr: Box::new(expr),
+                as_type,
+            }),
+            Err(what) => {
+                self.errors.push(AstTransformError::NotYetImplemented(what));
+                ValueExpr::Lit(Box::new(logical::Lit::Missing))
+            }
+        })
     }
 
     /// Lowers an SQL aggregate call (`SUM(b)`, not the `COLL_` functions) to a reference to the

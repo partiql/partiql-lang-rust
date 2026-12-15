@@ -6,12 +6,12 @@ use crate::eval::evaluable::{
     EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, Max, Min, Sum,
 };
 use crate::eval::expr::{
-    BindError, BindEvalExpr, EvalBagExpr, EvalBetweenExpr, EvalCollFn, EvalDynamicLookup, EvalExpr,
-    EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr, EvalFnCardinality, EvalFnCollToScalar,
-    EvalFnExists, EvalFnOverlay, EvalFnPosition, EvalFnSubstring, EvalGraphMatch, EvalIsTypeExpr,
-    EvalLikeMatch, EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary,
-    EvalOpUnary, EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr,
-    EvalVarRef,
+    is_cast_target, BindError, BindEvalExpr, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
+    EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
+    EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
+    EvalFnSubstring, EvalGraphMatch, EvalIsTypeExpr, EvalLikeMatch,
+    EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary,
+    EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
 };
 use crate::eval::graph::plan::ValueFilter;
 use crate::eval::graph::string_graph::StringGraphTypes;
@@ -615,6 +615,26 @@ impl<'c> EvaluatorPlanner<'c> {
                     invert: i.not,
                 }) as Box<dyn EvalExpr>),
             ),
+            ValueExpr::CastExpr(c) => {
+                if !is_cast_target(&c.as_type) {
+                    self.errors.push(PlanningError::IllegalState(format!(
+                        "there is no cast to {}",
+                        match c.as_type {
+                            Type::NullType => "NULL",
+                            _ => "MISSING",
+                        }
+                    )));
+                    return Box::new(ErrorNode::new());
+                }
+                (
+                    "cast",
+                    Ok(Box::new(EvalCastExpr {
+                        expr: self.plan_value::<{ STRICT }>(c.expr.as_ref()),
+                        as_type: c.as_type.clone(),
+                        strict: STRICT,
+                    }) as Box<dyn EvalExpr>),
+                )
+            }
             ValueExpr::NullIfExpr(n) => {
                 // NULLIF can be rewritten using CASE WHEN expressions as per section 6.9 pg 142 of SQL-92 spec:
                 //     1) NULLIF (V1, V2) is equivalent to the following <case specification>:

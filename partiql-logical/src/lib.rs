@@ -525,6 +525,7 @@ pub enum ValueExpr {
     SimpleCase(SimpleCase),
     SearchedCase(SearchedCase),
     IsTypeExpr(IsTypeExpr),
+    CastExpr(CastExpr),
     NullIfExpr(NullIfExpr),
     CoalesceExpr(CoalesceExpr),
     Call(CallExpr),
@@ -738,6 +739,15 @@ pub struct IsTypeExpr {
     pub is_type: Type,
 }
 
+/// Represents a `CAST` expression, e.g. `CAST(a AS INT)`: the value of `expr` as a value of
+/// `as_type`.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct CastExpr {
+    pub expr: Box<ValueExpr>,
+    pub as_type: Type,
+}
+
 /// Represents a `PartiQL` Type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -753,8 +763,10 @@ pub enum Type {
     RealType,
     DoublePrecisionType,
     TimestampType,
-    CharacterType,
-    CharacterVaryingType,
+    /// `CHAR [(<length>)]`; `None` when no length is written, which a `CAST` reads as 1.
+    CharacterType(Option<u32>),
+    /// `VARCHAR [(<length>)]`; `None` when no length is written, which a `CAST` reads as 1.
+    CharacterVaryingType(Option<u32>),
     MissingType,
     StringType,
     SymbolType,

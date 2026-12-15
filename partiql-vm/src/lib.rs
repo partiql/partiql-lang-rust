@@ -4,6 +4,7 @@
 mod aggregate;
 mod arena;
 mod builtins;
+mod cast;
 mod catalog;
 mod compare;
 mod compile;

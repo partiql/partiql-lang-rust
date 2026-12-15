@@ -28,35 +28,77 @@ fn test_plan_non_existent_fns() {
     );
 }
 
-// A call with a type argument (e.g. a CAST to a character string type, whose target is a
-// named type argument) is not implemented yet: lowering reports that, naming the call, after
-// lowering the other arguments (so errors inside the operand are reported too), and goes on to
-// report later errors.
+// A CAST to a type that has no plan yet, and any other call with a type argument, is not
+// implemented yet: lowering reports that, naming the type or the call, after lowering the other
+// arguments (so errors inside the operand are reported too), and goes on to report later errors.
 #[test]
 fn type_argument_call_is_not_yet_implemented() {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let parsed = partiql_parser::Parser::default()
-        .parse("SELECT CAST(nosuchfn(a) AS VARCHAR(3)), CAST(b AS DATE), otherfn(c) FROM t")
+        .parse(
+            "SELECT CAST(nosuchfn(a) AS DECIMAL(5, 2)), CAST(b AS TINYINT), \
+             CAN_CAST(b AS VARCHAR(2)), CAST(b AS VARCHAR(3)), otherfn(c) FROM t",
+        )
         .expect("Expect successful parse");
     let planner = LogicalPlanner::new(&catalog);
     let errs = planner.lower(&parsed).expect_err("Expect errs").errors;
-    assert_eq!(errs.len(), 4, "{errs:?}");
+    assert_eq!(errs.len(), 5, "{errs:?}");
     assert_matches!(
         errs.first(),
         Some(AstTransformError::UnsupportedFunction(fnc)) if fnc == "nosuchfn"
     );
     assert_matches!(
         errs.get(1),
-        Some(AstTransformError::NotYetImplemented(msg)) if msg == "`cast` with a type argument"
+        Some(AstTransformError::NotYetImplemented(msg)) if msg == "CAST to DECIMAL with parameters"
     );
     assert_matches!(
         errs.get(2),
-        Some(AstTransformError::NotYetImplemented(msg)) if msg == "`cast` with a type argument"
+        Some(AstTransformError::NotYetImplemented(msg)) if msg == "CAST to TINYINT"
     );
     assert_matches!(
         errs.get(3),
+        Some(AstTransformError::NotYetImplemented(msg)) if msg == "`can_cast` with a type argument"
+    );
+    assert_matches!(
+        errs.get(4),
         Some(AstTransformError::UnsupportedFunction(fnc)) if fnc == "otherfn"
     );
+}
+
+// A CAST lowers to a cast expression, whether its target is a name, a type node or NULL.
+#[test]
+fn cast_lowers_to_a_cast_expression() {
+    use partiql_logical::{BindingsOp, CastExpr, Type, ValueExpr};
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    for (text, want) in [
+        ("CAST(1 AS INT)", Type::Integer4Type),
+        ("cast(1 as bigint)", Type::Integer8Type),
+        ("CAST(1 AS VARCHAR(3))", Type::CharacterVaryingType(Some(3))),
+        ("CAST(1 AS CHAR)", Type::CharacterType(None)),
+        ("CAST(1 AS DOUBLE PRECISION)", Type::DoublePrecisionType),
+        ("CAST(1 AS DATE)", Type::DateType),
+        (
+            "CAST(1 AS TIMESTAMP WITH TIME ZONE)",
+            Type::ZonedTimestampType,
+        ),
+        ("CAST(1 AS NULL)", Type::NullType),
+        ("CAST(1 AS ANY)", Type::AnyType),
+    ] {
+        let parsed = partiql_parser::Parser::default()
+            .parse(text)
+            .expect("Expect successful parse");
+        let plan = LogicalPlanner::new(&catalog)
+            .lower(&parsed)
+            .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        let found = plan.operators().iter().find_map(|op| match op {
+            BindingsOp::ExprQuery(q) => match &q.expr {
+                ValueExpr::CastExpr(CastExpr { as_type, .. }) => Some(as_type.clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(found, Some(want), "{text}");
+    }
 }
 
 #[test]

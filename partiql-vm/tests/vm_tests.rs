@@ -1338,3 +1338,116 @@ fn string_step_doubled_quote() {
         "$bag::[1]",
     );
 }
+
+/// `CAST`, in permissive mode: each query against the value it gives, MISSING for a value
+/// that does not convert. The conversions are those of the legacy evaluator.
+#[test]
+fn cast_values() {
+    use rust_decimal::Decimal;
+    let s = |s: &str| Value::from(s);
+    for (query, want) in [
+        ("CAST(true AS INT)", Value::from(1)),
+        ("CAST(1.5 AS INT)", Value::from(2)),
+        ("CAST(0.5 AS INT)", Value::from(0)),
+        ("CAST(-1.5 AS INT)", Value::from(-2)),
+        ("CAST(`1.5e0` AS INT)", Value::from(2)),
+        ("CAST(`-0.9e0` AS SMALLINT)", Value::from(-1)),
+        ("CAST(32768 AS SMALLINT)", Value::Missing),
+        ("CAST(2147483648 AS INT)", Value::Missing),
+        ("CAST(2147483648 AS BIGINT)", Value::from(2147483648_i64)),
+        ("CAST('-0x0A' AS INT)", Value::from(-10)),
+        ("CAST('+0b10' AS INT)", Value::from(2)),
+        ("CAST(' 12 ' AS INT)", Value::from(12)),
+        ("CAST('2e10' AS INT)", Value::Missing),
+        ("CAST('hello' AS INT)", Value::Missing),
+        ("CAST(`\"100\"` AS INT)", Value::from(100)),
+        ("CAST(2.5 AS DECIMAL)", Value::from(Decimal::new(3, 0))),
+        ("CAST('1.25' AS NUMERIC)", Value::from(Decimal::new(1, 0))),
+        ("CAST(2 AS DOUBLE PRECISION)", Value::from(2.0)),
+        ("CAST('1.5' AS REAL)", Value::from(1.5)),
+        ("CAST(`1e300` AS REAL)", Value::Missing),
+        ("CAST(0 AS BOOL)", Value::from(false)),
+        ("CAST(' TRUE ' AS BOOLEAN)", Value::from(true)),
+        ("CAST('yes' AS BOOL)", Value::Missing),
+        ("CAST(12 AS STRING)", s("12")),
+        ("CAST(true AS STRING)", s("true")),
+        ("CAST(1.25 AS STRING)", s("1.25")),
+        ("CAST('abc' AS VARCHAR(2))", s("ab")),
+        ("CAST('abc' AS VARCHAR)", s("a")),
+        ("CAST('ab' AS CHAR(4))", s("ab  ")),
+        ("CAST(NULL AS INT)", Value::Null),
+        ("CAST(MISSING AS INT)", Value::Missing),
+        ("CAST(1 AS ANY)", Value::from(1)),
+        (
+            "CAST([1, 2] AS BAG)",
+            Value::from(Bag::from(vec![Value::from(1), Value::from(2)])),
+        ),
+        (
+            "CAST(<<1>> AS LIST)",
+            Value::from(List::from(vec![Value::from(1)])),
+        ),
+        ("CAST([1] AS INT)", Value::Missing),
+        (
+            "CAST({'a': 1} AS STRUCT)",
+            Value::from(Tuple::from([("a", Value::from(1))])),
+        ),
+        ("CAST([1] AS STRUCT)", Value::Missing),
+        ("CAST('2020-01-02' AS DATE)", Value::Missing),
+        ("CAST('0d999999999999999999' AS INT)", Value::from(0)),
+        ("CAST('1d-99999999' AS INT)", Value::from(0)),
+        ("CAST('1e400' AS DOUBLE PRECISION)", Value::Missing),
+        (
+            "CAST(CAST(CAST('+inf' AS DOUBLE PRECISION) AS STRING) AS DOUBLE PRECISION)",
+            Value::from(f64::INFINITY),
+        ),
+        ("CAST(0.5 AS FLOAT)", Value::from(0.5)),
+        ("CAST('a' AS CHAR(1048577))", Value::Missing),
+        ("CAST('\u{a0}1' AS INT)", Value::Missing),
+    ] {
+        assert_eq!(eval_vm(query, &[]), want, "{query}");
+    }
+}
+
+/// `CAST` of a field of each row.
+#[test]
+fn cast_over_rows() {
+    assert_vm_eval(
+        "SELECT CAST(t.a AS INT) AS a FROM t",
+        &[("t", "[{a: \"1\"}, {a: 2.5}, {a: null}]")],
+        "$bag::[{a: 1}, {a: 2}, {a: null}]",
+    );
+}
+
+/// In strict mode, a value that does not convert is an error.
+#[test]
+fn strict_cast_errors() {
+    for query in [
+        "CAST('hello' AS INT)",
+        "CAST(32768 AS SMALLINT)",
+        "CAST([1] AS STRING)",
+    ] {
+        let err = strict_error(query);
+        assert!(err.contains("CAST to"), "{query}: {err}");
+    }
+}
+
+/// There is no cast to NULL or MISSING: the query does not compile, in either mode.
+#[test]
+fn no_cast_to_null_or_missing() {
+    for query in ["CAST(NULL AS NULL)", "CAST(1 AS MISSING)"] {
+        for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+            let parsed = Parser::default().parse(query).expect("parse failed");
+            let catalog = PartiqlCatalog::default().to_shared_catalog();
+            let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
+            let logical = planner.lower(&parsed).expect("lower failed");
+            let context = CompilationContext::new();
+            let Err(err) = PlanCompiler::new(&context, mode).compile(&logical) else {
+                panic!("{query} compiles");
+            };
+            assert!(
+                format!("{err:?}").contains("no cast to"),
+                "{query}: {err:?}"
+            );
+        }
+    }
+}
