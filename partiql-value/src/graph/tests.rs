@@ -1,0 +1,582 @@
+use super::*;
+use crate::{tuple, DateTime, List, Value};
+use ordered_float::OrderedFloat;
+use rust_decimal::Decimal;
+use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::str::FromStr;
+
+const D: EdgeDirection = EdgeDirection::Directed;
+const U: EdgeDirection = EdgeDirection::Undirected;
+const NO_LABELS: [&str; 0] = [];
+
+fn hash_of<T: Hash>(t: &T) -> u64 {
+    let mut h = DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
+}
+
+fn graph(b: GraphBuilder) -> Graph {
+    Graph::from(b.build().expect("valid graph"))
+}
+
+/// A graph with one node whose payload is `v`.
+fn one_node(v: Option<Value>) -> Graph {
+    graph(GraphBuilder::new().node("n", NO_LABELS, v))
+}
+
+fn assert_equal(a: &Graph, b: &Graph) {
+    assert_eq!(a, b);
+    assert_eq!(b, a);
+    assert_eq!(a.cmp(b), Ordering::Equal);
+    assert_eq!(hash_of(a), hash_of(b));
+    assert_eq!(
+        hash_of(&Value::from(a.clone())),
+        hash_of(&Value::from(b.clone()))
+    );
+}
+
+fn assert_unequal(a: &Graph, b: &Graph) {
+    assert_ne!(a, b);
+    assert_ne!(a.cmp(b), Ordering::Equal);
+    assert_eq!(a.cmp(b), b.cmp(a).reverse());
+}
+
+fn small() -> GraphBuilder {
+    GraphBuilder::new()
+        .node("a", ["Person", "Admin"], Some(Value::from(1)))
+        .node("b", ["Person"], Some(Value::Null))
+        .node("c", NO_LABELS, None)
+        .edge("e1", "a", "b", ["Knows"], Some(Value::from("x")), D)
+        .edge("e2", "c", "b", NO_LABELS, None, U)
+}
+
+fn spec_nodes(ids: &[&str]) -> (Vec<String>, Vec<HashSet<String>>, Vec<Option<Value>>) {
+    (
+        ids.iter().map(|s| s.to_string()).collect(),
+        ids.iter().map(|_| HashSet::new()).collect(),
+        ids.iter().map(|_| None).collect(),
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn spec_edges(
+    edges: &[(&str, &str, &str)],
+) -> (
+    Vec<String>,
+    Vec<HashSet<String>>,
+    Vec<EdgeSpec>,
+    Vec<Option<Value>>,
+) {
+    (
+        edges.iter().map(|e| e.0.to_string()).collect(),
+        edges.iter().map(|_| HashSet::new()).collect(),
+        edges
+            .iter()
+            .map(|e| EdgeSpec::Directed(e.1.to_string(), e.2.to_string()))
+            .collect(),
+        edges.iter().map(|_| None).collect(),
+    )
+}
+
+#[test]
+fn builder_rejects_duplicate_node_id() {
+    let err = GraphBuilder::new()
+        .node("a", NO_LABELS, None)
+        .node("a", NO_LABELS, None)
+        .build()
+        .unwrap_err();
+    assert_eq!(err, GraphBuildError::DuplicateId("a".into()));
+    assert_eq!(err.to_string(), "graph has two elements with id 'a'");
+}
+
+#[test]
+fn builder_rejects_duplicate_edge_id() {
+    let err = GraphBuilder::new()
+        .node("a", NO_LABELS, None)
+        .edge("e", "a", "a", NO_LABELS, None, D)
+        .edge("e", "a", "a", NO_LABELS, None, U)
+        .build()
+        .unwrap_err();
+    assert_eq!(err, GraphBuildError::DuplicateId("e".into()));
+}
+
+#[test]
+fn builder_rejects_node_and_edge_sharing_an_id() {
+    let err = GraphBuilder::new()
+        .node("x", NO_LABELS, None)
+        .edge("x", "x", "x", NO_LABELS, None, D)
+        .build()
+        .unwrap_err();
+    assert_eq!(err, GraphBuildError::DuplicateId("x".into()));
+}
+
+#[test]
+fn builder_rejects_unknown_endpoints() {
+    let to_missing = GraphBuilder::new()
+        .node("a", NO_LABELS, None)
+        .edge("e", "a", "m", NO_LABELS, None, D)
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        to_missing,
+        GraphBuildError::UnknownEndpoint {
+            edge: "e".into(),
+            node: "m".into()
+        }
+    );
+    assert_eq!(
+        to_missing.to_string(),
+        "edge 'e' has endpoint 'm', which is not a node of the graph"
+    );
+    let from_missing = GraphBuilder::new()
+        .node("a", NO_LABELS, None)
+        .edge("e", "m", "a", NO_LABELS, None, U)
+        .build()
+        .unwrap_err();
+    assert!(matches!(
+        from_missing,
+        GraphBuildError::UnknownEndpoint { .. }
+    ));
+    // An edge id is not a node.
+    let to_edge = GraphBuilder::new()
+        .node("a", NO_LABELS, None)
+        .edge("e", "a", "a", NO_LABELS, None, D)
+        .edge("f", "a", "e", NO_LABELS, None, D)
+        .build()
+        .unwrap_err();
+    assert!(matches!(to_edge, GraphBuildError::UnknownEndpoint { .. }));
+}
+
+#[test]
+fn builder_allows_edges_before_nodes() {
+    let g = GraphBuilder::default()
+        .edge("e", "a", "b", NO_LABELS, None, D)
+        .node("a", NO_LABELS, None)
+        .node("b", NO_LABELS, None)
+        .build()
+        .unwrap();
+    assert_eq!(g.g_dir, vec![(GNodeId(0), GEdgeId(0), GNodeId(1))]);
+}
+
+#[test]
+fn try_from_spec_rejects_length_mismatch() {
+    let (ids, labels, _) = spec_nodes(&["a"]);
+    let err = SimpleGraph::try_from_spec((ids, labels, vec![]), spec_edges(&[])).unwrap_err();
+    assert_eq!(err, GraphBuildError::SpecLengthMismatch);
+    let (ids, labels, ends, _) = spec_edges(&[("e", "a", "a")]);
+    let err =
+        SimpleGraph::try_from_spec(spec_nodes(&["a"]), (ids, labels, ends, vec![])).unwrap_err();
+    assert_eq!(err, GraphBuildError::SpecLengthMismatch);
+}
+
+#[test]
+fn try_from_spec_reports_build_errors() {
+    let err = SimpleGraph::try_from_spec(spec_nodes(&["a", "a"]), spec_edges(&[])).unwrap_err();
+    assert_eq!(err, GraphBuildError::DuplicateId("a".into()));
+    let err =
+        SimpleGraph::try_from_spec(spec_nodes(&["a"]), spec_edges(&[("e", "a", "z")])).unwrap_err();
+    assert!(matches!(err, GraphBuildError::UnknownEndpoint { .. }));
+}
+
+#[test]
+#[should_panic(expected = "graph has two elements with id 'a'")]
+#[allow(deprecated)]
+fn from_spec_panics_on_invalid_spec() {
+    let _ = SimpleGraph::from_spec(spec_nodes(&["a", "a"]), spec_edges(&[]));
+}
+
+#[test]
+#[allow(deprecated)]
+fn from_spec_still_builds() {
+    let g = SimpleGraph::from_spec(spec_nodes(&["a", "b"]), spec_edges(&[("e", "a", "b")]));
+    assert_eq!(g.edges[0].id, "e");
+}
+
+#[test]
+fn ids_are_kept() {
+    let g = small().build().unwrap();
+    let nodes: Vec<_> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+    let edges: Vec<_> = g.edges.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(nodes, ["a", "b", "c"]);
+    assert_eq!(edges, ["e1", "e2"]);
+    let g = SimpleGraph::try_from_spec(spec_nodes(&["x", "y"]), spec_edges(&[("k", "y", "x")]))
+        .unwrap();
+    assert_eq!(g.nodes[1].id, "y");
+    assert_eq!(g.edges[0].id, "k");
+    assert_eq!(g.g_dir, vec![(GNodeId(1), GEdgeId(0), GNodeId(0))]);
+}
+
+#[test]
+fn equality_ignores_element_and_label_order() {
+    let reordered = GraphBuilder::new()
+        .edge("e2", "b", "c", NO_LABELS, None, U)
+        .node("c", NO_LABELS, None)
+        .node("b", ["Person"], Some(Value::Null))
+        .edge("e1", "a", "b", ["Knows"], Some(Value::from("x")), D)
+        .node("a", ["Admin", "Person"], Some(Value::from(1)));
+    assert_equal(&graph(small()), &graph(reordered));
+}
+
+#[test]
+fn different_structure_is_unequal() {
+    let base = graph(small());
+    let other_node_labels = GraphBuilder::new()
+        .node("a", ["Person"], Some(Value::from(1)))
+        .node("b", ["Person"], Some(Value::Null))
+        .node("c", NO_LABELS, None)
+        .edge("e1", "a", "b", ["Knows"], Some(Value::from("x")), D)
+        .edge("e2", "c", "b", NO_LABELS, None, U);
+    let other_edge_labels = GraphBuilder::new()
+        .node("a", ["Person", "Admin"], Some(Value::from(1)))
+        .node("b", ["Person"], Some(Value::Null))
+        .node("c", NO_LABELS, None)
+        .edge("e1", "a", "b", ["Likes"], Some(Value::from("x")), D)
+        .edge("e2", "c", "b", NO_LABELS, None, U);
+    let reversed_edge = GraphBuilder::new()
+        .node("a", ["Person", "Admin"], Some(Value::from(1)))
+        .node("b", ["Person"], Some(Value::Null))
+        .node("c", NO_LABELS, None)
+        .edge("e1", "b", "a", ["Knows"], Some(Value::from("x")), D)
+        .edge("e2", "c", "b", NO_LABELS, None, U);
+    let undirected_edge = GraphBuilder::new()
+        .node("a", ["Person", "Admin"], Some(Value::from(1)))
+        .node("b", ["Person"], Some(Value::Null))
+        .node("c", NO_LABELS, None)
+        .edge("e1", "a", "b", ["Knows"], Some(Value::from("x")), U)
+        .edge("e2", "c", "b", NO_LABELS, None, U);
+    let other_edge_id = GraphBuilder::new()
+        .node("a", ["Person", "Admin"], Some(Value::from(1)))
+        .node("b", ["Person"], Some(Value::Null))
+        .node("c", NO_LABELS, None)
+        .edge("e9", "a", "b", ["Knows"], Some(Value::from("x")), D)
+        .edge("e2", "c", "b", NO_LABELS, None, U);
+    let other_payload = GraphBuilder::new()
+        .node("a", ["Person", "Admin"], Some(Value::from(2)))
+        .node("b", ["Person"], Some(Value::Null))
+        .node("c", NO_LABELS, None)
+        .edge("e1", "a", "b", ["Knows"], Some(Value::from("x")), D)
+        .edge("e2", "c", "b", NO_LABELS, None, U);
+    for other in [
+        other_node_labels,
+        other_edge_labels,
+        reversed_edge,
+        undirected_edge,
+        other_edge_id,
+        other_payload,
+    ] {
+        assert_unequal(&base, &graph(other));
+    }
+}
+
+#[test]
+fn undirected_endpoint_order_does_not_matter() {
+    let ab = GraphBuilder::new()
+        .node("a", NO_LABELS, None)
+        .node("b", NO_LABELS, None)
+        .edge("e", "a", "b", NO_LABELS, None, U);
+    let ba = GraphBuilder::new()
+        .node("a", NO_LABELS, None)
+        .node("b", NO_LABELS, None)
+        .edge("e", "b", "a", NO_LABELS, None, U);
+    assert_equal(&graph(ab), &graph(ba));
+}
+
+#[test]
+fn null_and_missing_payloads() {
+    let null = one_node(Some(Value::Null));
+    let missing = one_node(Some(Value::Missing));
+    let absent = one_node(None);
+    assert_equal(&null, &one_node(Some(Value::Null)));
+    assert_equal(&missing, &one_node(Some(Value::Missing)));
+    // `eqg` treats NULL and MISSING as equal.
+    assert_equal(&null, &missing);
+    // An absent payload equals only another absent payload.
+    assert_equal(&absent, &one_node(None));
+    assert_unequal(&absent, &missing);
+    assert_unequal(&absent, &null);
+}
+
+#[test]
+fn numbers_compare_by_value() {
+    let int = one_node(Some(Value::from(1)));
+    let real = one_node(Some(Value::from(1.0)));
+    let dec = one_node(Some(Value::from(Decimal::from_str("1.00").unwrap())));
+    assert_equal(&int, &real);
+    assert_equal(&int, &dec);
+    assert_equal(&real, &dec);
+    assert_equal(
+        &one_node(Some(Value::from(0.0))),
+        &one_node(Some(Value::from(-0.0))),
+    );
+    assert_unequal(&int, &one_node(Some(Value::from(2))));
+    // Nested numbers too.
+    let nested = |v: Value| one_node(Some(Value::from(tuple![("a", List::from(vec![v]))])));
+    assert_equal(&nested(Value::from(1)), &nested(Value::from(1.0)));
+}
+
+#[test]
+fn nan_equals_nan() {
+    let nan = || one_node(Some(Value::Real(OrderedFloat(f64::NAN))));
+    assert_equal(&nan(), &nan());
+    assert_equal(
+        &nan(),
+        &one_node(Some(Value::Real(OrderedFloat(-f64::NAN)))),
+    );
+    assert_unequal(&nan(), &one_node(Some(Value::from(f64::INFINITY))));
+    assert_unequal(&nan(), &one_node(Some(Value::from(1))));
+}
+
+#[test]
+fn bags_and_tuples_compare_as_multisets() {
+    let bag = |vs: Vec<Value>| one_node(Some(Value::from(crate::Bag::from(vs))));
+    assert_equal(
+        &bag(vec![Value::from(1), Value::from(2.0)]),
+        &bag(vec![Value::from(2), Value::from(1.0)]),
+    );
+    assert_unequal(
+        &bag(vec![Value::from(1), Value::from(1)]),
+        &bag(vec![Value::from(1)]),
+    );
+    let t1 = Value::from(tuple![("a", 1), ("b", Value::Null)]);
+    let t2 = Value::from(tuple![("b", Value::Missing), ("a", 1.0)]);
+    assert_equal(&one_node(Some(t1)), &one_node(Some(t2)));
+}
+
+#[test]
+fn datetimes_with_offsets() {
+    let t = |h: u8, off: i8| {
+        one_node(Some(Value::from(DateTime::from_hms_nano_tz(
+            h,
+            0,
+            0,
+            0,
+            Some(off),
+            None,
+        ))))
+    };
+    assert_equal(&t(1, 0), &t(1, 0));
+    // `DateTime`'s ordering puts these together; they are still different values.
+    assert_eq!(
+        DateTime::from_hms_nano_tz(1, 0, 0, 0, Some(1), None).cmp(&DateTime::from_hms_nano_tz(
+            2,
+            0,
+            0,
+            0,
+            Some(0),
+            None
+        )),
+        Ordering::Equal
+    );
+    assert_unequal(&t(1, 1), &t(2, 0));
+}
+
+#[test]
+fn graph_payloads_nest() {
+    let inner = |v: i64| Value::from(one_node(Some(Value::from(v))));
+    assert_equal(&one_node(Some(inner(1))), &one_node(Some(inner(1))));
+    assert_unequal(&one_node(Some(inner(1))), &one_node(Some(inner(2))));
+}
+
+#[test]
+fn ordering_is_total_and_agrees_with_equality() {
+    let graphs = [
+        graph(GraphBuilder::new()),
+        one_node(None),
+        one_node(Some(Value::Null)),
+        one_node(Some(Value::Missing)),
+        one_node(Some(Value::from(1))),
+        one_node(Some(Value::from(1.0))),
+        one_node(Some(Value::from(1e300))),
+        one_node(Some(Value::Real(OrderedFloat(f64::NAN)))),
+        one_node(Some(Value::from("s"))),
+        graph(
+            GraphBuilder::new()
+                .node("a", NO_LABELS, None)
+                .node("b", NO_LABELS, None),
+        ),
+        graph(
+            GraphBuilder::new()
+                .node("a", NO_LABELS, None)
+                .node("b", NO_LABELS, None)
+                .edge("e", "a", "b", NO_LABELS, None, D),
+        ),
+        graph(
+            GraphBuilder::new()
+                .node("a", NO_LABELS, None)
+                .node("b", NO_LABELS, None)
+                .edge("e", "a", "b", NO_LABELS, None, U),
+        ),
+        graph(small()),
+    ];
+    for a in &graphs {
+        for b in &graphs {
+            let ord = a.cmp(b);
+            assert_eq!(ord, b.cmp(a).reverse(), "{a:?} {b:?}");
+            assert_eq!(ord == Ordering::Equal, a == b, "{a:?} {b:?}");
+            if a == b {
+                assert_eq!(hash_of(a), hash_of(b));
+            }
+            for c in &graphs {
+                if a <= b && b <= c {
+                    assert!(a <= c, "{a:?} {b:?} {c:?}");
+                }
+            }
+        }
+    }
+    // Fewer nodes sort first, then fewer edges.
+    assert!(graphs[0] < graphs[1]);
+    assert!(graphs[9] < graphs[10]);
+}
+
+#[test]
+fn value_cmp_of_huge_real_and_decimal_does_not_panic() {
+    let huge = Value::from(1e300);
+    let neg = Value::from(-1e300);
+    let one = Value::from(Decimal::from_str("1.0").unwrap());
+    assert_eq!(huge.cmp(&one), Ordering::Greater);
+    assert_eq!(one.cmp(&huge), Ordering::Less);
+    assert_eq!(neg.cmp(&one), Ordering::Less);
+    assert_eq!(one.cmp(&neg), Ordering::Greater);
+}
+
+#[test]
+fn hand_edited_graph_compares_without_panicking() {
+    let mut bad = small().build().unwrap();
+    bad.g_dir.push((GNodeId(0), GEdgeId(7), GNodeId(9)));
+    bad.g_undir.push((GNodeId(42), GEdgeId(0), GNodeId(1)));
+    let bad = Graph::from(bad);
+    let good = graph(small());
+    assert_unequal(&bad, &good);
+    assert_eq!(bad, bad.clone());
+    let _ = hash_of(&bad);
+    let _ = format!("{bad:?}");
+}
+
+#[test]
+fn shared_graphs_are_equal() {
+    let g = graph(small());
+    assert_equal(&g, &g.clone());
+}
+
+#[test]
+fn pretty_prints_the_literal_shape() {
+    use partiql_common::pretty::ToPretty;
+    let g = Value::from(graph(
+        GraphBuilder::new()
+            .node("a", ["L"], Some(Value::from(1)))
+            .node("b", NO_LABELS, None)
+            .edge("e", "a", "b", NO_LABELS, None, D),
+    ));
+    let text = g.to_pretty_string(200).unwrap();
+    assert_eq!(
+        text,
+        r#"$graph::{nodes: [ {id: 'a', labels: ["L"], payload: 1}, {id: 'b', labels: []} ], edges: [ {id: 'e', labels: [], ends: ('a' -> 'b')} ]}"#
+    );
+}
+
+#[cfg(feature = "serde")]
+mod serde {
+    use super::*;
+
+    fn round_trip(g: &Graph) -> Graph {
+        let json = serde_json::to_string(g).unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn rich() -> Graph {
+        graph(
+            GraphBuilder::new()
+                .node(
+                    "a",
+                    ["B", "A"],
+                    Some(Value::from(tuple![
+                        ("x", List::from(vec![Value::from(1), Value::from(2.5)])),
+                        ("y", "s")
+                    ])),
+                )
+                .node("b", NO_LABELS, Some(Value::Null))
+                .node("c", NO_LABELS, Some(Value::Missing))
+                .node("d", NO_LABELS, None)
+                .edge("d1", "a", "b", ["R"], Some(Value::from(true)), D)
+                .edge("u1", "c", "d", NO_LABELS, None, U)
+                .edge("self", "a", "a", NO_LABELS, None, D),
+        )
+    }
+
+    fn payloads(g: &Graph) -> Vec<Option<Value>> {
+        let Graph::Simple(g) = g;
+        g.nodes.iter().map(|n| n.value.clone()).collect()
+    }
+
+    #[test]
+    fn round_trip_is_lossless() {
+        let g = rich();
+        let back = round_trip(&g);
+        assert_equal(&g, &back);
+        // NULL, MISSING and absent stay distinct, and ids, order and directions are kept.
+        assert_eq!(payloads(&back)[1], Some(Value::Null));
+        assert_eq!(payloads(&back)[2], Some(Value::Missing));
+        assert_eq!(payloads(&back)[3], None);
+        let Graph::Simple(b) = &back;
+        let ids: Vec<_> = b.edges.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["d1", "u1", "self"]);
+        assert_eq!(b.g_undir, vec![(GNodeId(2), GEdgeId(1), GNodeId(3))]);
+    }
+
+    #[test]
+    fn shape_matches_the_ion_literal() {
+        let g = graph(
+            GraphBuilder::new()
+                .node("a", ["Z", "A"], None)
+                .node("b", NO_LABELS, Some(Value::from(1)))
+                .edge("e", "a", "b", NO_LABELS, None, D),
+        );
+        let json: serde_json::Value = serde_json::to_value(&g).unwrap();
+        assert_eq!(json["nodes"][0]["id"], "a");
+        assert_eq!(json["nodes"][0]["labels"], serde_json::json!(["A", "Z"]));
+        assert_eq!(json["nodes"][0]["payload"], serde_json::Value::Null);
+        assert_eq!(
+            json["edges"][0]["ends"],
+            serde_json::json!(["a", "->", "b"])
+        );
+    }
+
+    #[test]
+    fn empty_graph_round_trips() {
+        let g = graph(GraphBuilder::new());
+        assert_equal(&g, &round_trip(&g));
+        let v = Value::from(g);
+        let back: Value = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(v, back);
+    }
+
+    #[test]
+    fn reversed_edge_is_written_forward() {
+        let json = r#"{"nodes": [{"id": "a"}, {"id": "b"}],
+                       "edges": [{"id": "e", "ends": ["a", "<-", "b"]}]}"#;
+        let g: Graph = serde_json::from_str(json).unwrap();
+        let out = serde_json::to_value(&g).unwrap();
+        assert_eq!(out["edges"][0]["ends"], serde_json::json!(["b", "->", "a"]));
+    }
+
+    #[test]
+    fn invalid_input_is_an_error() {
+        for json in [
+            r#"{"nodes": [{"id": "a"}, {"id": "a"}], "edges": []}"#,
+            r#"{"nodes": [{"id": "a"}], "edges": [{"id": "a", "ends": ["a", "->", "a"]}]}"#,
+            r#"{"nodes": [{"id": "a"}], "edges": [{"id": "e", "ends": ["a", "->", "z"]}]}"#,
+            r#"{"nodes": [{"id": "a"}], "edges": [{"id": "e", "ends": ["a", "=>", "a"]}]}"#,
+        ] {
+            assert!(serde_json::from_str::<Graph>(json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn hand_edited_graph_fails_to_serialize() {
+        let mut g = small().build().unwrap();
+        g.g_dir.push((GNodeId(0), GEdgeId(0), GNodeId(1)));
+        assert!(serde_json::to_string(&Graph::from(g)).is_err());
+    }
+}

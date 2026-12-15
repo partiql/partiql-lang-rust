@@ -140,19 +140,19 @@ fn nodes2_edges3() {
     )
 }
 
+// The following examples are valid per ISL, but are rejected by a processor.
+
+// Nodes and edges share one id space (SQL/PGQ 6.6).
 #[test]
 fn shared_identifiers() {
-    pass(r##"$graph::{nodes: [ {id: x}, {id: y} ], edges: [ {id:x, ends: (x -> y)} ] }"##)
+    fail(r##"$graph::{nodes: [ {id: x}, {id: y} ], edges: [ {id:x, ends: (x -> y)} ] }"##)
 }
 
-// The following examples are valid per ISL, but should be rejected by a processor.
 #[test]
-#[ignore] // TODO: this currently panics; fix to return error
 fn edges_bad_nodes() {
     fail(r##"$graph::{nodes: [ {id: n1}, {id: n2} ], edges: [ {id:e1, ends: (z1 -> z2)} ] }"##)
 }
 #[test]
-#[ignore] // TODO: this currently panics; fix to return error
 fn repeated_identifers() {
     fail(
         r##"$graph::{

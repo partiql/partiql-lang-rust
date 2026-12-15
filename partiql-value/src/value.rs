@@ -404,9 +404,8 @@ impl Ord for Value {
                 } else {
                     match RustDecimal::from_f64(l.0) {
                         Some(l_d) => l_d.cmp(r),
-                        None => todo!(
-                            "Decide default behavior when f64 can't be converted to RustDecimal"
-                        ),
+                        // A finite float beyond the decimal range: compare as floats.
+                        None => l.cmp(&ordered_float::OrderedFloat(decimal_to_f64(r))),
                     }
                 }
             }
@@ -418,9 +417,8 @@ impl Ord for Value {
                 } else {
                     match RustDecimal::from_f64(r.0) {
                         Some(r_d) => l.as_ref().cmp(&r_d),
-                        None => todo!(
-                            "Decide default behavior when f64 can't be converted to RustDecimal"
-                        ),
+                        // A finite float beyond the decimal range: compare as floats.
+                        None => ordered_float::OrderedFloat(decimal_to_f64(l)).cmp(r),
                     }
                 }
             }
@@ -455,7 +453,7 @@ impl Ord for Value {
             (Value::Bag(_), _) => Ordering::Less,
             (_, Value::Bag(_)) => Ordering::Greater,
 
-            // TODO need to RFC graph comparison behavior
+            // Graphs compare structurally; see `SimpleGraph`.
             (Value::Graph(l), Value::Graph(r)) => l.cmp(r),
             (Value::Graph(_), _) => Ordering::Less,
             (_, Value::Graph(_)) => Ordering::Greater,
@@ -463,6 +461,12 @@ impl Ord for Value {
             (Value::Variant(l), Value::Variant(r)) => l.cmp(r),
         }
     }
+}
+
+/// A decimal as the nearest `f64`. Every decimal converts; `0.0` is a fallback that is never
+/// reached.
+fn decimal_to_f64(d: &RustDecimal) -> f64 {
+    rust_decimal::prelude::ToPrimitive::to_f64(d).unwrap_or(0.0)
 }
 
 impl From<bool> for Value {

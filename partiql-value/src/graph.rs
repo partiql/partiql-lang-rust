@@ -1,69 +1,37 @@
 use crate::Value;
 use lasso::{Key, Rodeo, RodeoReader, Spur};
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use thiserror::Error;
 
+mod canonical;
+#[cfg(feature = "serde")]
+mod serde_impl;
+#[cfg(test)]
+mod tests;
+
+/// A graph value.
+///
+/// Equality, hashing and ordering are structural; they do not depend on the order in which
+/// elements or labels were added. See [`SimpleGraph`] for the rules.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Graph {
     Simple(Rc<SimpleGraph>),
 }
 
-#[cfg(feature = "serde")]
-impl Serialize for Graph {
-    fn serialize<S>(&self, _: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        todo!("Serialize for Graph")
+impl From<SimpleGraph> for Graph {
+    fn from(graph: SimpleGraph) -> Self {
+        Graph::Simple(Rc::new(graph))
     }
 }
 
-#[cfg(feature = "serde")]
-impl<'de> Deserialize<'de> for Graph {
-    fn deserialize<D>(_: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        todo!("Deserialize for Graph")
-    }
-}
-
-impl Hash for Graph {
-    fn hash<H: Hasher>(&self, _state: &mut H) {
-        todo!("Hash for Graph")
-    }
-}
-
-impl Eq for Graph {}
-impl PartialEq for Graph {
-    fn eq(&self, _other: &Self) -> bool {
-        todo!("PartialEq for Graph")
-    }
-}
-
-impl PartialOrd for Graph {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Graph {
-    fn cmp(&self, _other: &Self) -> Ordering {
-        todo!("Ord for Graph")
-    }
-}
-
-/// The id of a node in the graph.
+/// The id of a node in the graph: its index in [`SimpleGraph::nodes`].
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub struct GNodeId(pub usize);
 
-/// The id of an edge in the graph.
+/// The id of an edge in the graph: its index in [`SimpleGraph::edges`].
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub struct GEdgeId(pub usize);
 
@@ -72,23 +40,50 @@ pub struct GEdgeId(pub usize);
 pub struct GLabelId(pub Spur);
 
 /// A set of labels applied to an element.
+///
+/// Equality compares interned label keys, so it is only meaningful between elements of the
+/// same graph.
 #[derive(Clone, PartialEq, Eq)]
 pub struct GLabels(pub HashSet<GLabelId>);
 
-/// An element's attributes: labels and optional payload.
+/// An element's attributes: the id its caller gave it, its labels, and an optional payload.
+///
+/// Equality compares interned label keys, so it is only meaningful between elements of the
+/// same graph. To compare graphs, compare [`Graph`] values.
 #[derive(Clone, PartialEq, Eq)]
 pub struct GElem {
+    /// The caller's id for the element, unique among all nodes and edges of its graph.
+    pub id: String,
     pub value: Option<Value>,
     pub labels: GLabels,
 }
 
 impl GElem {
-    pub fn new(value: Option<Value>, labels: GLabels) -> Self {
-        GElem { value, labels }
+    pub fn new(id: String, value: Option<Value>, labels: GLabels) -> Self {
+        GElem { id, value, labels }
     }
 }
 
+/// Whether an edge is directed (from its first endpoint to its second) or undirected.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EdgeDirection {
+    Directed,
+    Undirected,
+}
+
 /// A 'simple' graph of nodes and edges in both directed and undirected graphs.
+///
+/// Build one with [`GraphBuilder`] or [`SimpleGraph::try_from_spec`].
+///
+/// Two graphs are equal when they have the same node ids and edge ids, each element with a
+/// given id has the same set of labels and an equal payload, and each edge has the same
+/// endpoints and direction. Payloads are equal as under `GROUP BY` and `DISTINCT` (`NULL` and
+/// `MISSING` are equal, `1` and `1.0` are equal, `NaN` equals `NaN`); an absent payload equals
+/// only another absent payload. Hashing and ordering agree with this equality. Graphs order by
+/// node count, then edge count, then their elements sorted by id.
+///
+/// The fields are public. A graph edited through them still compares, hashes and orders
+/// without panicking, but only graphs from [`GraphBuilder`] are sure to be well formed.
 pub struct SimpleGraph {
     pub nodes: Vec<GElem>,
     pub edges: Vec<GElem>,
@@ -118,8 +113,8 @@ impl Debug for DebugGElems<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let mut l = f.debug_list();
 
-        for (id, gelem) in self.1.iter().enumerate() {
-            l.entry(&DebugGElem(id, self.0, gelem, self.2));
+        for (idx, gelem) in self.1.iter().enumerate() {
+            l.entry(&DebugGElem(idx, self.0, gelem, self.2));
         }
 
         l.finish()
@@ -128,13 +123,18 @@ impl Debug for DebugGElems<'_> {
 
 impl Debug for DebugGElem<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let DebugGElem(id, name, GElem { value, labels, .. }, reader) = self;
-        let labels = labels
+        let DebugGElem(idx, name, GElem { id, value, labels }, reader) = self;
+        let mut labels = labels
             .0
             .iter()
-            .map(|id| reader.resolve(&id.0))
+            .map(|l| match reader.try_resolve(&l.0) {
+                Some(name) => name.to_string(),
+                None => format!("<label #{}>", l.0.into_usize()),
+            })
             .collect::<Vec<_>>();
+        labels.sort_unstable();
         f.debug_struct(name)
+            .field("index", idx)
             .field("id", id)
             .field("value", value)
             .field("labels", &labels)
@@ -170,73 +170,257 @@ type EdgesSpec = (
     Vec<Option<Value>>,
 );
 
-impl SimpleGraph {
-    pub fn from_spec(node_specs: NodeSpec, edge_specs: EdgesSpec) -> Self {
-        let mut node_ids = Rodeo::default();
-        let mut label_ids = Rodeo::default();
-        let mut nodes: Vec<GElem> = vec![];
+/// An error building a graph.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum GraphBuildError {
+    /// Two elements (nodes or edges) have the same id. Nodes and edges share one id space.
+    #[error("graph has two elements with id '{0}'")]
+    DuplicateId(String),
+    /// An edge names an endpoint that is not a node of the graph.
+    #[error("edge '{edge}' has endpoint '{node}', which is not a node of the graph")]
+    UnknownEndpoint { edge: String, node: String },
+    /// The parallel vectors given to [`SimpleGraph::try_from_spec`] have different lengths.
+    #[error("graph spec vectors have different lengths")]
+    SpecLengthMismatch,
+}
 
-        // Process all nodes
-        let (ids, labels, values) = node_specs;
-        assert_eq!(ids.len(), labels.len());
-        assert_eq!(ids.len(), values.len());
-        for ((id, labels), value) in ids.into_iter().zip(labels).zip(values) {
-            let nid = node_ids.get_or_intern(id);
-            let labels: HashSet<_> = labels
-                .into_iter()
-                .map(|l| GLabelId(label_ids.get_or_intern(l)))
-                .collect();
-            let nidx = nid.into_usize();
-            assert_eq!(nodes.len(), nidx);
-            nodes.push(GElem::new(value, GLabels(labels)));
-        }
+#[derive(Debug)]
+struct PendingNode {
+    id: String,
+    labels: Vec<String>,
+    payload: Option<Value>,
+}
 
-        let mut edge_ids = Rodeo::default();
-        let mut edges: Vec<GElem> = vec![];
+#[derive(Debug)]
+struct PendingEdge {
+    id: String,
+    from: String,
+    to: String,
+    labels: Vec<String>,
+    payload: Option<Value>,
+    direction: EdgeDirection,
+}
 
-        let mut g_dir = vec![];
-        let mut g_undir = vec![];
+/// Builds a [`SimpleGraph`].
+///
+/// [`GraphBuilder::node`] and [`GraphBuilder::edge`] only record elements; [`GraphBuilder::build`]
+/// checks them, so edges may be added before their endpoints. Elements keep the order in which
+/// they were added.
+///
+/// ```
+/// use partiql_value::{EdgeDirection, GraphBuilder, Value};
+/// let graph = GraphBuilder::new()
+///     .node("a", ["Person"], Some(Value::from(1)))
+///     .node("b", ["Person"], None)
+///     .edge("e", "a", "b", ["Knows"], None, EdgeDirection::Directed)
+///     .build()
+///     .expect("a valid graph");
+/// assert_eq!(graph.nodes[0].id, "a");
+/// ```
+#[derive(Debug, Default)]
+pub struct GraphBuilder {
+    nodes: Vec<PendingNode>,
+    edges: Vec<PendingEdge>,
+}
 
-        // Process all edges
-        let (ids, labels, ends, values) = edge_specs;
-        assert_eq!(ids.len(), labels.len());
-        assert_eq!(ids.len(), ends.len());
-        assert_eq!(ids.len(), values.len());
-        for (((id, labels), edge_spec), value) in ids.into_iter().zip(labels).zip(ends).zip(values)
-        {
-            let eid = edge_ids.get_or_intern(id);
-            let labels: HashSet<_> = labels
-                .into_iter()
-                .map(|l| GLabelId(label_ids.get_or_intern(l)))
-                .collect();
+impl GraphBuilder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-            let eidx = eid.into_usize();
-            assert_eq!(edges.len(), eidx);
-            edges.push(GElem::new(value, GLabels(labels)));
+    /// Adds a node.
+    #[must_use]
+    pub fn node<I, L>(mut self, id: impl Into<String>, labels: I, payload: Option<Value>) -> Self
+    where
+        I: IntoIterator<Item = L>,
+        L: Into<String>,
+    {
+        self.nodes.push(PendingNode {
+            id: id.into(),
+            labels: labels.into_iter().map(Into::into).collect(),
+            payload,
+        });
+        self
+    }
 
-            match edge_spec {
-                EdgeSpec::Directed(l, r) => {
-                    let eidx = GEdgeId(eidx);
-                    let lidx = GNodeId(node_ids.get(l).expect("expected node").into_usize());
-                    let ridx = GNodeId(node_ids.get(r).expect("expected node").into_usize());
-                    g_dir.push((lidx, eidx, ridx));
-                }
-                EdgeSpec::Undirected(l, r) => {
-                    let eidx = GEdgeId(eidx);
-                    let lidx = GNodeId(node_ids.get(l).expect("expected node").into_usize());
-                    let ridx = GNodeId(node_ids.get(r).expect("expected node").into_usize());
-                    g_undir.push((lidx, eidx, ridx));
-                }
+    /// Adds an edge between the nodes with ids `from` and `to`.
+    #[must_use]
+    pub fn edge<I, L>(
+        mut self,
+        id: impl Into<String>,
+        from: impl Into<String>,
+        to: impl Into<String>,
+        labels: I,
+        payload: Option<Value>,
+        direction: EdgeDirection,
+    ) -> Self
+    where
+        I: IntoIterator<Item = L>,
+        L: Into<String>,
+    {
+        self.edges.push(PendingEdge {
+            id: id.into(),
+            from: from.into(),
+            to: to.into(),
+            labels: labels.into_iter().map(Into::into).collect(),
+            payload,
+            direction,
+        });
+        self
+    }
+
+    /// Checks the elements and builds the graph.
+    ///
+    /// # Errors
+    /// [`GraphBuildError::DuplicateId`] if two elements share an id, and
+    /// [`GraphBuildError::UnknownEndpoint`] if an edge's endpoint is not a node.
+    pub fn build(self) -> Result<SimpleGraph, GraphBuildError> {
+        // Node index for node ids, `None` for edge ids.
+        let mut ids: HashMap<&str, Option<usize>> =
+            HashMap::with_capacity(self.nodes.len() + self.edges.len());
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if ids.insert(&node.id, Some(idx)).is_some() {
+                return Err(GraphBuildError::DuplicateId(node.id.clone()));
             }
         }
+        for edge in &self.edges {
+            if ids.insert(&edge.id, None).is_some() {
+                return Err(GraphBuildError::DuplicateId(edge.id.clone()));
+            }
+        }
+        let endpoint = |edge: &PendingEdge, node: &str| match ids.get(node) {
+            Some(Some(idx)) => Ok(GNodeId(*idx)),
+            _ => Err(GraphBuildError::UnknownEndpoint {
+                edge: edge.id.clone(),
+                node: node.to_string(),
+            }),
+        };
+        let mut g_dir = vec![];
+        let mut g_undir = vec![];
+        for (idx, edge) in self.edges.iter().enumerate() {
+            let triple = (
+                endpoint(edge, &edge.from)?,
+                GEdgeId(idx),
+                endpoint(edge, &edge.to)?,
+            );
+            match edge.direction {
+                EdgeDirection::Directed => g_dir.push(triple),
+                EdgeDirection::Undirected => g_undir.push(triple),
+            }
+        }
+        drop(ids);
 
-        let labels = label_ids.into_reader();
-        SimpleGraph {
+        let mut label_ids = Rodeo::default();
+        let mut intern = |labels: Vec<String>| {
+            GLabels(
+                labels
+                    .into_iter()
+                    .map(|l| GLabelId(label_ids.get_or_intern(l)))
+                    .collect(),
+            )
+        };
+        let nodes = self
+            .nodes
+            .into_iter()
+            .map(|n| GElem::new(n.id, n.payload, intern(n.labels)))
+            .collect();
+        let edges = self
+            .edges
+            .into_iter()
+            .map(|e| GElem::new(e.id, e.payload, intern(e.labels)))
+            .collect();
+
+        Ok(SimpleGraph {
             nodes,
             edges,
-            labels,
             g_dir,
             g_undir,
+            labels: label_ids.into_reader(),
+        })
+    }
+}
+
+impl SimpleGraph {
+    /// Builds a graph from parallel vectors of node and edge attributes.
+    ///
+    /// # Errors
+    /// [`GraphBuildError::SpecLengthMismatch`] if the parallel vectors differ in length, and
+    /// the errors of [`GraphBuilder::build`].
+    pub fn try_from_spec(
+        node_specs: NodeSpec,
+        edge_specs: EdgesSpec,
+    ) -> Result<Self, GraphBuildError> {
+        let (ids, labels, values) = node_specs;
+        if ids.len() != labels.len() || ids.len() != values.len() {
+            return Err(GraphBuildError::SpecLengthMismatch);
         }
+        let (eids, elabels, ends, evalues) = edge_specs;
+        if eids.len() != elabels.len() || eids.len() != ends.len() || eids.len() != evalues.len() {
+            return Err(GraphBuildError::SpecLengthMismatch);
+        }
+
+        let mut builder = GraphBuilder::new();
+        for ((id, labels), value) in ids.into_iter().zip(labels).zip(values) {
+            builder = builder.node(id, labels, value);
+        }
+        for (((id, labels), end), value) in eids.into_iter().zip(elabels).zip(ends).zip(evalues) {
+            let (from, to, direction) = match end {
+                EdgeSpec::Directed(l, r) => (l, r, EdgeDirection::Directed),
+                EdgeSpec::Undirected(l, r) => (l, r, EdgeDirection::Undirected),
+            };
+            builder = builder.edge(id, from, to, labels, value, direction);
+        }
+        builder.build()
+    }
+
+    /// Builds a graph from parallel vectors of node and edge attributes.
+    ///
+    /// # Panics
+    /// Panics where [`SimpleGraph::try_from_spec`] returns an error.
+    #[deprecated(
+        note = "use `SimpleGraph::try_from_spec` or `GraphBuilder`, which return an error"
+    )]
+    pub fn from_spec(node_specs: NodeSpec, edge_specs: EdgesSpec) -> Self {
+        match Self::try_from_spec(node_specs, edge_specs) {
+            Ok(graph) => graph,
+            Err(e) => panic!("invalid graph spec: {e}"),
+        }
+    }
+
+    /// For each edge (by index), the triples that name it, as
+    /// `(direction, from node index, to node index)`; built in one pass over the triples.
+    /// Triples whose edge index is out of range are returned separately.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn edge_ends(
+        &self,
+    ) -> (
+        Vec<Vec<(EdgeDirection, usize, usize)>>,
+        Vec<(usize, EdgeDirection, usize, usize)>,
+    ) {
+        let mut ends = vec![Vec::new(); self.edges.len()];
+        let mut stray = vec![];
+        let dir = self.g_dir.iter().map(|t| (EdgeDirection::Directed, t));
+        let undir = self.g_undir.iter().map(|t| (EdgeDirection::Undirected, t));
+        for (d, (from, edge, to)) in dir.chain(undir) {
+            match ends.get_mut(edge.0) {
+                Some(e) => e.push((d, from.0, to.0)),
+                None => stray.push((edge.0, d, from.0, to.0)),
+            }
+        }
+        (ends, stray)
+    }
+
+    /// The label names of an element, sorted. `None` for a label the interner does not know.
+    pub(crate) fn label_names<'a>(&'a self, elem: &'a GElem) -> Vec<Option<&'a str>> {
+        let mut names: Vec<_> = elem
+            .labels
+            .0
+            .iter()
+            .map(|l| self.labels.try_resolve(&l.0))
+            .collect();
+        names.sort_unstable();
+        names
     }
 }

@@ -795,10 +795,11 @@ fn dump_follows_a_raised_depth_limit() {
 fn graph_with_node_value(v: partiql_value::Value) -> partiql_value::Value {
     use partiql_value::{Graph, SimpleGraph, Value};
     use std::collections::HashSet;
-    let g = SimpleGraph::from_spec(
+    let g = SimpleGraph::try_from_spec(
         (vec!["n".to_string()], vec![HashSet::new()], vec![Some(v)]),
         (vec![], vec![], vec![], vec![]),
-    );
+    )
+    .expect("valid graph");
     Value::Graph(Box::new(Graph::Simple(std::rc::Rc::new(g))))
 }
 
@@ -845,7 +846,7 @@ fn graph_labels_and_edges_are_printed() {
     use partiql_value::{EdgeSpec, Graph, SimpleGraph, Value};
     use std::collections::HashSet;
     let graph = |label: &str, dir: (&str, &str)| {
-        let g = SimpleGraph::from_spec(
+        let g = SimpleGraph::try_from_spec(
             (
                 vec!["a".to_string(), "b".to_string()],
                 vec![HashSet::from([label.to_string()]), HashSet::new()],
@@ -857,7 +858,8 @@ fn graph_labels_and_edges_are_printed() {
                 vec![EdgeSpec::Directed(dir.0.to_string(), dir.1.to_string())],
                 vec![None],
             ),
-        );
+        )
+        .expect("valid graph");
         let v = Value::Graph(Box::new(Graph::Simple(std::rc::Rc::new(g))));
         Plan::query(Rex::lit(dynamic(), v)).dump()
     };
@@ -894,7 +896,7 @@ fn graph_links_print_in_full() {
     use partiql_value::{EdgeSpec, GEdgeId, GNodeId, Graph, SimpleGraph, Value};
     use std::collections::HashSet;
     let build = |extra: bool| {
-        let mut g = SimpleGraph::from_spec(
+        let mut g = SimpleGraph::try_from_spec(
             (
                 vec!["a".to_string(), "b".to_string()],
                 vec![HashSet::new(), HashSet::new()],
@@ -906,7 +908,8 @@ fn graph_links_print_in_full() {
                 vec![EdgeSpec::Undirected("a".to_string(), "b".to_string())],
                 vec![None],
             ),
-        );
+        )
+        .expect("valid graph");
         if extra {
             g.g_dir.push((GNodeId(0), GEdgeId(7), GNodeId(1)));
         }
@@ -931,7 +934,9 @@ fn shared_graph_literals_are_walked_once() {
     let graph = |values: Vec<Option<Value>>| {
         let names = (0..values.len()).map(|i| format!("n{i}")).collect();
         let labels = values.iter().map(|_| HashSet::new()).collect();
-        let g = SimpleGraph::from_spec((names, labels, values), (vec![], vec![], vec![], vec![]));
+        let g =
+            SimpleGraph::try_from_spec((names, labels, values), (vec![], vec![], vec![], vec![]))
+                .expect("valid graph");
         Value::Graph(Box::new(Graph::Simple(std::rc::Rc::new(g))))
     };
     let start = std::time::Instant::now();
@@ -980,14 +985,15 @@ fn shared_graph_is_checked_at_every_occurrence() {
     for _ in 0..60 {
         tall = Value::from(List::from(vec![tall]));
     }
-    let g = SimpleGraph::from_spec(
+    let g = SimpleGraph::try_from_spec(
         (
             vec!["n".to_string()],
             vec![HashSet::new()],
             vec![Some(tall)],
         ),
         (vec![], vec![], vec![], vec![]),
-    );
+    )
+    .expect("valid graph");
     let g = Value::Graph(Box::new(Graph::Simple(std::rc::Rc::new(g))));
     let shallow = Rex::lit(dynamic(), g.clone());
     let mut deep = Rex::lit(dynamic(), g);
