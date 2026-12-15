@@ -87,6 +87,10 @@ pub const NUMBERS: Cases = &[
         ("CAST(1.5 AS DECIMAL)", "2."),
         ("CAST(0.5 AS NUMERIC)", "1."),
         ("CAST(0.5 AS INT)", "0"),
+        // The decimal of both evaluators has 96 bits (about 28 digits).
+        ("CAST('1d28' AS DECIMAL)", "10000000000000000000000000000."),
+        ("CAST('1d29' AS DECIMAL)", "MISSING"),
+        ("CAST(`1e29` AS DECIMAL)", "MISSING"),
         // Float text (an `e` exponent) reads as a float, which then converts as a float does:
         // `'2e10'` is not an INT because it is out of range, and is a BIGINT.
         ("CAST('2e1' AS INT)", "20"),

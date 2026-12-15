@@ -12,7 +12,9 @@
 //! - to `DECIMAL` and `NUMERIC`: a number, rounded half away from zero to scale 0. Without a
 //!   precision and scale the target is `DECIMAL(38, 0)`, as in the reference cast semantics,
 //!   which round a decimal to its scale half away from zero (`CAST(1.5 AS DECIMAL)` is 2);
-//!   only the integer types round half to even, as the conformance cases pin.
+//!   only the integer types round half to even, as the conformance cases pin. The value must
+//!   fit this evaluator's decimal, 96 bits (about 28 digits; ``CAST(`1e29` AS DECIMAL)`` fails),
+//!   less than the 38 digits of `DECIMAL(38, 0)`.
 //! - to `REAL` (32 bits; `FLOAT` is `REAL`) and `DOUBLE PRECISION`: a number in the range of
 //!   the type, rounded to the nearest value of the type.
 //! - to `STRING`, `VARCHAR(n)` and `CHAR(n)`: text as is, a boolean, number or datetime as
