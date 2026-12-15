@@ -712,16 +712,16 @@ impl<'vm> QueryIterator<'vm> {
                     strict,
                 } => {
                     let position = self.vm.positions[*cursor_id as usize];
-                    regs[*dst as usize] = match (position.ordered, strict) {
-                        (true, _) => ValueRef::I64(position.row),
-                        // A bag's elements, and a value read as a bag of one, have no position
-                        (false, false) => ValueRef::Missing,
-                        (false, true) => {
-                            return Some(Err(EngineError::StrictModeViolation(
-                                "AT over a collection that is no list".to_string(),
-                            )))
-                        }
-                    };
+                    regs[*dst as usize] =
+                        match (position.ordered, strict) {
+                            (true, _) => ValueRef::I64(position.row),
+                            // A bag's elements, and a value read as a bag of one, have no position
+                            (false, false) => ValueRef::Missing,
+                            (false, true) => return Some(Err(EngineError::StrictModeViolation(
+                                "AT requires a list; the FROM source is a bag or a single value"
+                                    .to_string(),
+                            ))),
+                        };
                 }
 
                 Inst::CloseCursor { cursor_id } => {

@@ -1281,28 +1281,10 @@ impl<'a> Lowerer<'a> {
                 });
                 outputs.push(Output::CoerceToTuple(dst));
             }
-            ResolverKind::Pipeline(_) | ResolverKind::Multi(_) => {
-                let bindings = match resolver {
-                    ResolverKind::Multi(bindings) => bindings.as_slice(),
-                    _ => std::slice::from_ref(match resolver {
-                        ResolverKind::Pipeline(binding) => binding,
-                        _ => unreachable!("matched above"),
-                    }),
-                };
-                // Concatenate each variable's fields, in FROM order: a binding's, then its AT
-                // variable's (a position is no tuple, so it is `_1`, as for any such value)
-                let mut srcs = Vec::with_capacity(bindings.len());
-                for b in bindings {
-                    srcs.push(b.base_row_slot.ok_or_else(|| {
-                        EngineError::InvalidPlan(format!(
-                            "SELECT * without the whole row of {}",
-                            b.scan_alias
-                        ))
-                    })?);
-                    srcs.extend(b.at_slot);
-                }
-                outputs.push(Output::ConcatTuples { dst, srcs });
+            ResolverKind::Pipeline(binding) => {
+                outputs.push(Self::concat_variables(std::slice::from_ref(binding), dst)?)
             }
+            ResolverKind::Multi(bindings) => outputs.push(Self::concat_variables(bindings, dst)?),
             ResolverKind::Empty => {
                 return Err(EngineError::InvalidPlan(
                     "SELECT * on expression query".to_string(),
@@ -1310,6 +1292,23 @@ impl<'a> Lowerer<'a> {
             }
         }
         Ok((outputs, dst))
+    }
+
+    /// `SELECT *` over `bindings`: the concatenation of each FROM variable's fields, in FROM
+    /// order: a binding's, then its AT variable's (a position is no tuple, so it is `_1`, as
+    /// for any such value).
+    fn concat_variables(bindings: &[PipelineSlotResolver], dst: SlotId) -> Result<Output> {
+        let mut srcs = Vec::with_capacity(bindings.len());
+        for b in bindings {
+            srcs.push(b.base_row_slot.ok_or_else(|| {
+                EngineError::InvalidPlan(format!(
+                    "SELECT * without the whole row of {}",
+                    b.scan_alias
+                ))
+            })?);
+            srcs.extend(b.at_slot);
+        }
+        Ok(Output::ConcatTuples { dst, srcs })
     }
 
     /// Lower GROUP BY over `input`, and the resolver for what follows (group keys, aggregates

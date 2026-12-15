@@ -689,7 +689,7 @@ fn ctas_then_select_missing_column() {
     assert!(ok, "SELECT failed: {err}");
     // A row has no attribute whose value is MISSING, so each stored row is `{}`
     assert!(
-        out.contains("{}") && !out.contains('x'),
+        out.contains("{}") && !out.contains("x:"),
         "expected rows without `x`; got: {out}"
     );
 }

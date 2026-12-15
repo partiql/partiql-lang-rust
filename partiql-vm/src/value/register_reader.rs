@@ -50,6 +50,8 @@ impl<'a> RegisterReader<'a> {
         &'s self,
         fields: &'s [FieldShape],
     ) -> impl Iterator<Item = (&'s str, &'s RowShape)> + 's {
+        // No compiled query names a result attribute from a register today
+        // (`FieldShape::dynamic_scalar` has no caller in the compiler), so no row loses one
         fields.iter().filter_map(move |field| {
             let name = match &field.name {
                 FieldName::Static(name) => name.as_str(),

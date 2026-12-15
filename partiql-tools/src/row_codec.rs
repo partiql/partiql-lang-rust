@@ -17,6 +17,8 @@ pub const MAX_FIELDS_PER_ROW: u32 = 1024;
 
 /// Cap on `name_len` (UTF-8 byte length) to bound allocations on corruption.
 pub const MAX_NAME_LEN_BYTES: u32 = 1024 * 1024;
+/// How many characters of a too-long name an error quotes.
+const QUOTED_NAME_CHARS: usize = 64;
 
 /// Cap on `bytes` payload length to bound allocations on corruption.
 pub const MAX_BYTES_LEN: u32 = 1024 * 1024;
@@ -190,7 +192,7 @@ fn write_tuple(
     buf.extend_from_slice(&field_count.to_le_bytes());
     for (name, value) in attributes {
         if name.len() > MAX_NAME_LEN_BYTES as usize {
-            let start: String = name.chars().take(64).collect();
+            let start: String = name.chars().take(QUOTED_NAME_CHARS).collect();
             return Err(SerializeError::Unsupported(format!(
                 "field {start:?}…: name length {} bytes exceeds MAX_NAME_LEN_BYTES ({})",
                 name.len(),

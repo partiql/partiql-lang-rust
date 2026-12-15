@@ -1459,6 +1459,12 @@ fn at_over_a_table() {
         &tables,
         "$bag::[[$missing::null, 5]]",
     );
+    // SELECT * of a table's rows and their positions
+    assert_vm_eval(
+        "SELECT * FROM l AS r AT i",
+        &tables,
+        "$bag::[{a: 5, _1: 0}, {a: 6, _1: 1}]",
+    );
     // The position of each run's rows starts again from 0
     let runs = eval_vm_runs("SELECT VALUE i FROM l AS r AT i", &tables, &[Some(1), None]);
     assert_eq!(runs, [parse_ion("$bag::[0]"), parse_ion("$bag::[0, 1]")]);
@@ -1472,28 +1478,55 @@ fn strict_at_over_no_list() {
         "SELECT VALUE i FROM (SELECT VALUE w FROM [1] AS w) AS v AT i",
     ] {
         let err = strict_error(query);
-        assert!(err.contains("AT over a collection"), "{query}: {err}");
+        assert!(err.contains("AT requires a list"), "{query}: {err}");
     }
     assert_eq!(strict_error("SELECT VALUE i FROM [1, 2] AS v AT i"), "None");
     // An empty bag has no rows to give a position
     assert_eq!(strict_error("SELECT VALUE i FROM <<>> AS v AT i"), "None");
 }
 
-/// In strict mode, an index that finds no element is an error: a position outside the list,
-/// an index that is no integer, a base that is no list. A NULL or MISSING base is MISSING.
+/// In strict mode, an index that finds no element is an error, each cause its own: a position
+/// outside the list, an index that is no integer, a base that is no list. A NULL or MISSING
+/// base, or a NULL or MISSING index, is an absent value instead.
 #[test]
 fn strict_index_without_element() {
-    for query in [
-        "[1, 2, 3][3]",
-        "[1, 2, 3][-1]",
-        "[1, 2, 3][1.0]",
-        "<<1, 2>>[0]",
-        "{'a': 1}[0]",
+    for (query, message) in [
+        (
+            "[1, 2, 3][3]",
+            "index 3 is out of range for a list of 3 elements",
+        ),
+        (
+            "[1, 2, 3][-1]",
+            "index -1 is out of range for a list of 3 elements",
+        ),
+        ("[1][9223372036854775807]", "out of range"),
+        ("[1, 2, 3][1.0]", "an index must be an integer, not decimal"),
+        ("<<1, 2>>[0]", "cannot index bag"),
+        ("{'a': 1}[0]", "cannot index tuple"),
     ] {
         let err = strict_error(query);
-        assert!(err.contains("no element"), "{query}: {err}");
+        assert!(err.contains(message), "{query}: {err}");
     }
-    for query in ["[1, 2, 3][2]", "NULL[0]", "MISSING[0]"] {
+    for query in [
+        "[1, 2, 3][2]",
+        "NULL[0]",
+        "MISSING[0]",
+        "[1, 2, 3][NULL]",
+        "[1, 2, 3][MISSING]",
+        "<<1>>[NULL]",
+    ] {
         assert_eq!(strict_error(query), "None", "{query}");
     }
+}
+
+/// A NULL index is NULL and a MISSING one MISSING, of any base but a NULL or MISSING one (which
+/// is MISSING); a huge position is outside the list.
+#[test]
+fn index_of_absent_values() {
+    assert_vm_eval(
+        "[[1, 2, 3][NULL], [1, 2, 3][MISSING], <<1>>[NULL], NULL[NULL], MISSING[NULL], \
+         [1][9223372036854775807]]",
+        &[],
+        "[null, $missing::null, null, $missing::null, $missing::null, $missing::null]",
+    );
 }

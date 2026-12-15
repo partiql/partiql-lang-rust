@@ -430,9 +430,10 @@ pub enum Inst {
         base: u16,
         key_idx: u16,
     },
-    /// `base[index]`: element `index` (from 0) of the list `base`. A position outside it, an
-    /// index that is no integer, or a base that is no list (a bag has no positions) is
-    /// MISSING, or in strict mode an error; a NULL or MISSING base is MISSING.
+    /// `base[index]`: element `index` (from 0) of the list `base`. A NULL or MISSING base is
+    /// MISSING; otherwise a NULL index is NULL and a MISSING one MISSING. A position outside
+    /// the list, an index that is no integer, or a base that is no list (a bag has no
+    /// positions) is MISSING, or in strict mode an error.
     GetIndex {
         dst: u16,
         base: u16,
@@ -1587,21 +1588,35 @@ impl Program {
                 strict,
             } => {
                 let (base, index) = (regs[*base as usize], regs[*index as usize]);
-                let element = match (base, index) {
+                regs[*dst as usize] = match (base, index) {
+                    // TODO(#844): in strict mode the suite has indexing an untyped NULL or
+                    // MISSING fail, but a NULL list (`CAST(NULL AS LIST)[0]`) be NULL; without
+                    // typed NULLs the VM can't tell them apart, so both are MISSING here
+                    (ValueRef::Null | ValueRef::Missing, _) => ValueRef::Missing,
+                    (_, ValueRef::Null) => ValueRef::Null,
+                    (_, ValueRef::Missing) => ValueRef::Missing,
                     (ValueRef::List(items), ValueRef::I64(i)) => {
-                        usize::try_from(i).ok().and_then(|i| items.get(i).copied())
+                        match usize::try_from(i).ok().and_then(|i| items.get(i)) {
+                            Some(element) => *element,
+                            None if *strict => {
+                                return Err(EngineError::TypeError(format!(
+                                    "index {i} is out of range for a list of {} elements",
+                                    items.len()
+                                )))
+                            }
+                            None => ValueRef::Missing,
+                        }
                     }
-                    _ => None,
-                };
-                regs[*dst as usize] = match element {
-                    Some(element) => element,
-                    None if !*strict || matches!(base, ValueRef::Null | ValueRef::Missing) => {
-                        ValueRef::Missing
-                    }
-                    None => {
+                    _ if !*strict => ValueRef::Missing,
+                    (ValueRef::List(_), index) => {
                         return Err(EngineError::TypeError(format!(
-                            "no element {} in {}",
-                            crate::compare::type_name(&index),
+                            "an index must be an integer, not {}",
+                            crate::compare::type_name(&index)
+                        )))
+                    }
+                    (base, _) => {
+                        return Err(EngineError::TypeError(format!(
+                            "cannot index {}: only a list has positions",
                             crate::compare::type_name(&base)
                         )))
                     }
@@ -2388,7 +2403,9 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
 
     /// Apply path `components` to `base`: a key step reads an attribute, an index step an
     /// element of a list. The planner writes `a['k']` as a key step, so a computed key
-    /// (`KeyExpr`) never reaches the VM.
+    /// (`KeyExpr`) never reaches the VM. A computed index the VM can't type is read as a list
+    /// index, so `{'a': 1}[CAST('a' AS STRING)]`, which the spec reads as tuple navigation, is
+    /// MISSING here, as in the legacy evaluator (see #750).
     fn path_tail(&self, base: Expr, components: &[PathComponent]) -> Result<Expr> {
         components
             .iter()
