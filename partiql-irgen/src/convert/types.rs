@@ -16,8 +16,8 @@
 //!
 //! A parameter left out is marked unspecified ([`TypeParams`]). An interval qualifier, also in
 //! a `MAP` type and in a type argument (`foo(INT, INTERVAL YEAR TO DAY)`), is checked first
-//! ([`super::interval`]). Other types (intervals, maps,
-//! `ANY`, `SYMBOL`, user-defined types) are not handled yet.
+//! ([`super::interval`]). Other types are not handled yet: intervals and maps, once their
+//! qualifiers are checked, and `ANY`, `SYMBOL` and user-defined types.
 
 use partiql_ast::ast;
 
