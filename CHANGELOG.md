@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-value: a node and an edge in one graph can no longer share an id (SQL/PGQ §6.6). Ion `$graph::` literals that do this now fail to decode with an error naming the id.
-- *BREAKING* partiql-value: `GElem::new(value, labels)` becomes `GElem::new(id, value, labels)`. Build graphs with `GraphBuilder` or `SimpleGraph::try_from_spec`; `SimpleGraph::from_spec` is deprecated.
+- *BREAKING* partiql-value: a node and an edge in one graph can no longer share an id (SQL/PGQ §6.6). Ion `$graph::` literals that do this now fail to decode with an error naming the id. Give the edge its own id.
+- *BREAKING* partiql-value: `GElem` gains an `id` field and `GElem::new(value, labels)` becomes `GElem::new(id, value, labels)`. Build graphs with `GraphBuilder` or `SimpleGraph::try_from_spec`.
 - partiql-irgen (EXPERIMENTAL): an interval literal whose string does not match its qualifier (`INTERVAL '1-2' DAY`) is now reported as `INTERNAL_ERROR`, as the reference typing results do, where it was `NOT_IMPLEMENTED` ([#768](https://github.com/partiql/partiql-lang-rust/issues/768)).
 - *BREAKING* partiql-ast: `ast::List` and `ast::ListLit` gain a `kind: ListKind` field (`Array` for `[a, b]`, `Row` for `(a, b)`). Code that builds either with a struct literal must set it; a serialized AST without the field reads as `Array`.
 - partiql-ast: the pretty printer writes a row value as a row, `(a, b)` (a row of one value as `(a,)`), no longer as `[a, b]`.
@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-logical: `Type::CharacterType` and `Type::CharacterVaryingType` now carry the length, `Option<u32>` (`None` when none is written), so code that matches the unit variants must change; a serialized plan changes shape too. A new `ValueExpr::CastExpr(CastExpr { expr, as_type })` is the plan of a `CAST` (`CastExpr` is `#[non_exhaustive]`, built with `CastExpr::new`) ([#787](https://github.com/partiql/partiql-lang-rust/issues/787)).
 
 ### Added
-- partiql-value: `GraphBuilder` and `SimpleGraph::try_from_spec` build graphs and return an error for a duplicate id or an unknown endpoint. Graphs keep each element's id, compare, hash and order structurally, and serialize with serde in the shape of the Ion `$graph::` literal; serialization sorts labels and writes `<-` edges as `->`.
+- partiql-value: `GraphBuilder`, `SimpleGraph::try_from_spec`, `GraphBuildError` and `EdgeDirection`. Graphs keep element ids and compare, hash, order and serialize structurally.
 - partiql-logical-planner, partiql-eval, partiql-vm: `CAST(x AS <type>)` is lowered and evaluated by both evaluators for the scalar, text, datetime and collection types ([#787](https://github.com/partiql/partiql-lang-rust/issues/787)). A value that does not convert is MISSING, or in strict mode an evaluation error; a zoned datetime cast to text keeps its offset. Other targets, and `CAN_CAST`, `CAN_LOSSLESS_CAST` and `TRY_CAST`, still report `NotYetImplemented`.
 - partiql-conformance-typing (new, not published): reference typed plans for the PartiQL typing cases, a plan comparator, a runner for the shared `partiql-tests-typing` cases, and ratchet ledgers.
 - partiql-types (EXPERIMENTAL): `PartiqlShape::of(Static)`, a nullable static shape without a node id (as `PartiqlNoIdShapeBuilder` builds it), `PartiqlShape::element_type()`, the element of an `ARRAY` or `BAG`, and `StructType::constraints()`, the constraints a struct was built with (read-only).
@@ -102,8 +102,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The dump is order-preserving, not canonical.
   - Plans are not `Send`/`Sync`.
 
+### Deprecated
+- partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec`.
+
 ### Fixed
-- partiql-value, partiql-extension-ion: graph equality, hashing, ordering, serde and pretty-printing no longer panic (`todo!()`), and neither does ordering a float beyond the decimal range against a decimal. A malformed Ion `$graph::` literal is a decode error, and encoding a graph to Ion is an `IonEncodeError::Unsupported` error.
+- partiql-value: graph `==`, hashing, ordering, serde and pretty-printing no longer panic, nor does ordering a float beyond the decimal range against a decimal.
+- partiql-extension-ion: a malformed `$graph::` literal is a decode error instead of a panic, and encoding a graph returns `IonEncodeError::UnsupportedType`.
 - partiql-irgen (EXPERIMENTAL): an interval qualifier out of order or mixing year-month and day-time fields (`MONTH TO YEAR`, `YEAR TO DAY`) now reports `INVALID_TYPE` instead of `NOT_IMPLEMENTED` ([#768](https://github.com/partiql/partiql-lang-rust/issues/768)).
 - partiql-parser: a special form (`CAST`, `TRIM`, `SUBSTRING`, `EXTRACT`, `POSITION`, `OVERLAY`) or aggregation call nested in the arguments of another is no longer dropped; `SUM(CAST(a AS INT))` read as `SUM(cast)` and `SUM(COUNT(a))` was a syntax error. Some `POSITION` inputs that were syntax errors, such as `POSITION(COUNT(a) IN 'a')`, now read as a one-argument `IN` test, as `POSITION(CASE .. END IN s)` already did ([#826](https://github.com/partiql/partiql-lang-rust/issues/826)).
 - partiql-parser: many special forms in one argument are rewritten in linear time; `CAST([<20,000 casts>] AS INT)` took seconds.
