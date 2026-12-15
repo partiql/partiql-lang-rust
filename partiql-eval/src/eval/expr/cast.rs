@@ -8,15 +8,19 @@
 //!   any case, with Ion's white space around it.
 //! - to `SMALLINT`, `INT` and `BIGINT`: a number in the range of the type (16, 32 and 64 bits),
 //!   rounded half to even (`CAST(2.5 AS INT)` is 2); a boolean is 1 or 0; text is read as a
-//!   number first.
-//! - to `DECIMAL` and `NUMERIC`: a number, rounded half away from zero to scale 0.
+//!   number first, float text as a float (`CAST('2e1' AS INT)` is 20).
+//! - to `DECIMAL` and `NUMERIC`: a number, rounded half away from zero to scale 0. Without a
+//!   precision and scale the target is `DECIMAL(38, 0)`, as in the reference cast semantics,
+//!   which round a decimal to its scale half away from zero (`CAST(1.5 AS DECIMAL)` is 2);
+//!   only the integer types round half to even, as the conformance cases pin.
 //! - to `REAL` (32 bits; `FLOAT` is `REAL`) and `DOUBLE PRECISION`: a number in the range of
 //!   the type, rounded to the nearest value of the type.
 //! - to `STRING`, `VARCHAR(n)` and `CHAR(n)`: text as is, a boolean, number or datetime as
 //!   text (a float that is not finite as `nan`, `+inf` or `-inf`, a datetime in ISO 8601 with
 //!   its UTC offset if it has one); `VARCHAR(n)` keeps the first `n` characters, `CHAR(n)` also
 //!   pads to `n` with spaces (a `CHAR` longer than 1048576 characters is not supported);
-//!   without a length both have length 1.
+//!   without a length both have length 1, as in the reference cast semantics
+//!   (`CAST('abc' AS VARCHAR)` is `'a'`; write `STRING` for text of any length).
 //! - to `DATE`, `TIME`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`: a datetime that has the
 //!   parts of the target (a date as the midnight that starts it); text does not convert.
 //! - to `LIST` and `BAG`: a list or a bag; to `STRUCT` and `TUPLE`: a struct.
@@ -25,7 +29,8 @@
 //! around it (as for a boolean) is trimmed: an optional sign;
 //! digits, `0x` hexadecimal or `0b` binary digits, each run may have single `_` between digits;
 //! an optional fraction and `d` exponent (a decimal) or an `e` exponent (a float); `nan`,
-//! `+inf`, `-inf`; and Ion's `null`, `null.int`, ... which read as NULL. A number beyond the
+//! `+inf`, `-inf`; and Ion's `null`, `null.int`, ... which read as NULL for a number target
+//! (to `BOOL` such text fails, and to a text type it stays text). A number beyond the
 //! range or the digits of a 128-bit integer or a decimal reads as the nearest float, and one
 //! beyond the range of a float is no number.
 
@@ -459,8 +464,15 @@ fn parse_number(text: &str) -> Option<Option<Num>> {
     for (lower, upper, base) in [("0x", "0X", 16), ("0b", "0B", 2)] {
         if let Some(digits) = radix(lower, upper) {
             let digits = digit_run(digits, base)?;
-            let n = i128::from_str_radix(&digits, base).ok()?;
-            return Some(Some(Num::Int(if negative { -n } else { n })));
+            let n = match i128::from_str_radix(&digits, base) {
+                Ok(n) => Num::Int(if negative { -n } else { n }),
+                // Beyond the range of `i128`: the nearest float, as for decimal digits.
+                Err(_) => {
+                    let f = radix_float(&digits, base)?;
+                    Num::Float(if negative { -f } else { f })
+                }
+            };
+            return Some(Some(n));
         }
     }
     // Integer digits, then an optional fraction, then an optional `d` or `e` exponent.
@@ -520,6 +532,37 @@ fn parse_number(text: &str) -> Option<Option<Num>> {
     number
         .or_else(|| float(&format!("{sign}{int}{frac}")).map(Num::Float))
         .map(Some)
+}
+
+/// The float nearest the hexadecimal or binary `digits` (`base` 16 or 2), if it is finite. The
+/// digits are written out in decimal for [`float`] to round; digits beyond the range of a
+/// float are no number, so at most some 1024 bits are converted.
+fn radix_float(digits: &str, base: u32) -> Option<f64> {
+    const LIMB: u64 = 1_000_000_000;
+    let digits = digits.trim_start_matches('0');
+    let bits = if base == 16 { 4 } else { 1 };
+    if digits.len().saturating_mul(bits) > 1024 + 4 {
+        return None;
+    }
+    // The value in base 10^9, least significant limb first.
+    let mut limbs: Vec<u64> = vec![0];
+    for c in digits.chars() {
+        let mut carry = u64::from(c.to_digit(base)?);
+        for limb in &mut limbs {
+            let v = *limb * u64::from(base) + carry;
+            *limb = v % LIMB;
+            carry = v / LIMB;
+        }
+        while carry > 0 {
+            limbs.push(carry % LIMB);
+            carry /= LIMB;
+        }
+    }
+    let mut text = limbs.last().copied().unwrap_or(0).to_string();
+    for limb in limbs.iter().rev().skip(1) {
+        text.push_str(&format!("{limb:09}"));
+    }
+    float(&text)
 }
 
 /// The float of `text`, if it is finite: text beyond the range of a float is no number.

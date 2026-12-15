@@ -1,6 +1,10 @@
 //! `CAST(x AS <type>)` over the VM's values, with the conversions of the legacy evaluator's
 //! cast (`partiql-eval`), which documents them: the two evaluators keep separate value models,
-//! so each has its own cast table.
+//! so each has its own cast table. Both are checked against the same cases
+//! (`partiql/tests/cast_cases`). One difference comes from the value model: a VM datetime
+//! holds microseconds, so a datetime with nanoseconds is rounded to microseconds before it is
+//! cast (`` `2017-01-02T03:04:05.123456789+01:00` `` casts to the text
+//! `'2017-01-02T03:04:05.123457+01:00'`).
 
 use crate::arena::Arena;
 use crate::value::ValueRef;
@@ -409,8 +413,15 @@ fn parse_number(text: &str) -> Option<Option<Num>> {
     for (lower, upper, base) in [("0x", "0X", 16), ("0b", "0B", 2)] {
         if let Some(digits) = radix(lower, upper) {
             let digits = digit_run(digits, base)?;
-            let n = i128::from_str_radix(&digits, base).ok()?;
-            return Some(Some(Num::Int(if negative { -n } else { n })));
+            let n = match i128::from_str_radix(&digits, base) {
+                Ok(n) => Num::Int(if negative { -n } else { n }),
+                // Beyond the range of `i128`: the nearest float, as for decimal digits.
+                Err(_) => {
+                    let f = radix_float(&digits, base)?;
+                    Num::Float(if negative { -f } else { f })
+                }
+            };
+            return Some(Some(n));
         }
     }
     // Integer digits, then an optional fraction, then an optional `d` or `e` exponent.
@@ -470,6 +481,37 @@ fn parse_number(text: &str) -> Option<Option<Num>> {
     number
         .or_else(|| float(&format!("{sign}{int}{frac}")).map(Num::Float))
         .map(Some)
+}
+
+/// The float nearest the hexadecimal or binary `digits` (`base` 16 or 2), if it is finite. The
+/// digits are written out in decimal for [`float`] to round; digits beyond the range of a
+/// float are no number, so at most some 1024 bits are converted.
+fn radix_float(digits: &str, base: u32) -> Option<f64> {
+    const LIMB: u64 = 1_000_000_000;
+    let digits = digits.trim_start_matches('0');
+    let bits = if base == 16 { 4 } else { 1 };
+    if digits.len().saturating_mul(bits) > 1024 + 4 {
+        return None;
+    }
+    // The value in base 10^9, least significant limb first.
+    let mut limbs: Vec<u64> = vec![0];
+    for c in digits.chars() {
+        let mut carry = u64::from(c.to_digit(base)?);
+        for limb in &mut limbs {
+            let v = *limb * u64::from(base) + carry;
+            *limb = v % LIMB;
+            carry = v / LIMB;
+        }
+        while carry > 0 {
+            limbs.push(carry % LIMB);
+            carry /= LIMB;
+        }
+    }
+    let mut text = limbs.last().copied().unwrap_or(0).to_string();
+    for limb in limbs.iter().rev().skip(1) {
+        text.push_str(&format!("{limb:09}"));
+    }
+    float(&text)
 }
 
 /// The float of `text`, if it is finite: text beyond the range of a float is no number.

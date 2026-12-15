@@ -1,5 +1,9 @@
 use std::sync::Arc;
 
+// The `CAST` cases the legacy evaluator runs too.
+#[path = "../../partiql/tests/cast_cases/mod.rs"]
+mod cast_cases;
+
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
 use partiql_common::catalog::EntryId;
 use partiql_extension_ion::decode::{IonDecoderBuilder, IonDecoderConfig};
@@ -1339,73 +1343,35 @@ fn string_step_doubled_quote() {
     );
 }
 
-/// `CAST`, in permissive mode: each query against the value it gives, MISSING for a value
-/// that does not convert. The conversions are those of the legacy evaluator.
+/// `CAST`: the cases the legacy evaluator also runs (`partiql/tests/cast.rs`), in both modes
+/// (see `cast_cases`).
 #[test]
-fn cast_values() {
-    use rust_decimal::Decimal;
-    let s = |s: &str| Value::from(s);
-    for (query, want) in [
-        ("CAST(true AS INT)", Value::from(1)),
-        ("CAST(1.5 AS INT)", Value::from(2)),
-        ("CAST(0.5 AS INT)", Value::from(0)),
-        ("CAST(-1.5 AS INT)", Value::from(-2)),
-        ("CAST(`1.5e0` AS INT)", Value::from(2)),
-        ("CAST(`-0.9e0` AS SMALLINT)", Value::from(-1)),
-        ("CAST(32768 AS SMALLINT)", Value::Missing),
-        ("CAST(2147483648 AS INT)", Value::Missing),
-        ("CAST(2147483648 AS BIGINT)", Value::from(2147483648_i64)),
-        ("CAST('-0x0A' AS INT)", Value::from(-10)),
-        ("CAST('+0b10' AS INT)", Value::from(2)),
-        ("CAST(' 12 ' AS INT)", Value::from(12)),
-        ("CAST('2e10' AS INT)", Value::Missing),
-        ("CAST('hello' AS INT)", Value::Missing),
-        ("CAST(`\"100\"` AS INT)", Value::from(100)),
-        ("CAST(2.5 AS DECIMAL)", Value::from(Decimal::new(3, 0))),
-        ("CAST('1.25' AS NUMERIC)", Value::from(Decimal::new(1, 0))),
-        ("CAST(2 AS DOUBLE PRECISION)", Value::from(2.0)),
-        ("CAST('1.5' AS REAL)", Value::from(1.5)),
-        ("CAST(`1e300` AS REAL)", Value::Missing),
-        ("CAST(0 AS BOOL)", Value::from(false)),
-        ("CAST(' TRUE ' AS BOOLEAN)", Value::from(true)),
-        ("CAST('yes' AS BOOL)", Value::Missing),
-        ("CAST(12 AS STRING)", s("12")),
-        ("CAST(true AS STRING)", s("true")),
-        ("CAST(1.25 AS STRING)", s("1.25")),
-        ("CAST('abc' AS VARCHAR(2))", s("ab")),
-        ("CAST('abc' AS VARCHAR)", s("a")),
-        ("CAST('ab' AS CHAR(4))", s("ab  ")),
-        ("CAST(NULL AS INT)", Value::Null),
-        ("CAST(MISSING AS INT)", Value::Missing),
-        ("CAST(1 AS ANY)", Value::from(1)),
-        (
-            "CAST([1, 2] AS BAG)",
-            Value::from(Bag::from(vec![Value::from(1), Value::from(2)])),
-        ),
-        (
-            "CAST(<<1>> AS LIST)",
-            Value::from(List::from(vec![Value::from(1)])),
-        ),
-        ("CAST([1] AS INT)", Value::Missing),
-        (
-            "CAST({'a': 1} AS STRUCT)",
-            Value::from(Tuple::from([("a", Value::from(1))])),
-        ),
-        ("CAST([1] AS STRUCT)", Value::Missing),
-        ("CAST('2020-01-02' AS DATE)", Value::Missing),
-        ("CAST('0d999999999999999999' AS INT)", Value::from(0)),
-        ("CAST('1d-99999999' AS INT)", Value::from(0)),
-        ("CAST('1e400' AS DOUBLE PRECISION)", Value::Missing),
-        (
-            "CAST(CAST(CAST('+inf' AS DOUBLE PRECISION) AS STRING) AS DOUBLE PRECISION)",
-            Value::from(f64::INFINITY),
-        ),
-        ("CAST(0.5 AS FLOAT)", Value::from(0.5)),
-        ("CAST('a' AS CHAR(1048577))", Value::Missing),
-        ("CAST('\u{a0}1' AS INT)", Value::Missing),
-    ] {
-        assert_eq!(eval_vm(query, &[]), want, "{query}");
+fn cast_cases() {
+    for (group, cases) in cast_cases::ALL {
+        for (cast, expected) in cases {
+            // An Ion literal in `expected` is compared as the value it holds.
+            let want = partiql_value::datum::DatumLower::into_lower(eval_vm(expected, &[]))
+                .expect("the expected value");
+            assert_eq!(eval_vm(cast, &[]), want, "{group}: `{cast}`");
+            if want == Value::Missing && cases != cast_cases::NULL_AND_MISSING {
+                let err = strict_error(cast);
+                assert!(err.contains("CAST to"), "{group}: `{cast}` (strict): {err}");
+            } else {
+                let strict = eval_vm_mode(cast, &[], &[None], EvaluationMode::Strict);
+                assert_eq!(strict, [want], "{group}: `{cast}` (strict)");
+            }
+        }
     }
+}
+
+/// A VM datetime holds microseconds, so nanoseconds are rounded before a cast (the legacy
+/// evaluator keeps them).
+#[test]
+fn a_datetime_is_cast_with_microseconds() {
+    assert_eq!(
+        eval_vm("CAST(`2017-01-02T03:04:05.123456789+01:00` AS STRING)", &[]),
+        Value::from("2017-01-02T03:04:05.123457+01:00")
+    );
 }
 
 /// `CAST` of a field of each row.

@@ -351,10 +351,7 @@ impl Lowerer<'_> {
         // As a scalar position, a SQL `SELECT` subquery operand is coerced to its single value.
         let expr = self.lower_expr(operand, cx.coerce(true))?;
         Ok(match cast::target(target) {
-            Ok(as_type) => ValueExpr::CastExpr(CastExpr {
-                expr: Box::new(expr),
-                as_type,
-            }),
+            Ok(as_type) => ValueExpr::CastExpr(CastExpr::new(Box::new(expr), as_type)),
             Err(what) => {
                 self.errors.push(AstTransformError::NotYetImplemented(what));
                 ValueExpr::Lit(Box::new(logical::Lit::Missing))

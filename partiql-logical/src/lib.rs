@@ -740,12 +740,21 @@ pub struct IsTypeExpr {
 }
 
 /// Represents a `CAST` expression, e.g. `CAST(a AS INT)`: the value of `expr` as a value of
-/// `as_type`.
+/// `as_type`. `#[non_exhaustive]`, so that fields can be added (for targets with more
+/// parameters); build one with [`CastExpr::new`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct CastExpr {
     pub expr: Box<ValueExpr>,
     pub as_type: Type,
+}
+
+impl CastExpr {
+    /// The cast of `expr` to `as_type`.
+    pub fn new(expr: Box<ValueExpr>, as_type: Type) -> Self {
+        CastExpr { expr, as_type }
+    }
 }
 
 /// Represents a `PartiQL` Type.
