@@ -4,7 +4,7 @@
 //! literal is cast as the value it holds. Otherwise the operand converts as follows, and a value
 //! that does not convert (`CAST('a' AS INT)`, `CAST(40000 AS SMALLINT)`, `CAST([1] AS INT)`)
 //! fails: the result is MISSING, and in strict mode an error.
-//! - to `BOOL`: a boolean; a number is `true` unless it is 0; the text `true` or `false`, in
+//! - to `BOOL`: a boolean; a number is `true` unless it is 0 (so NaN is `true`); the text `true` or `false`, in
 //!   any case, with Ion's white space around it.
 //! - to `SMALLINT`, `INT` and `BIGINT`: a number in the range of the type (16, 32 and 64 bits),
 //!   rounded half to even (`CAST(2.5 AS INT)` is 2); a boolean is 1 or 0; text is read as a
@@ -20,11 +20,25 @@
 //! - to `STRING`, `VARCHAR(n)` and `CHAR(n)`: text as is, a boolean, number or datetime as
 //!   text (a float that is not finite as `nan`, `+inf` or `-inf`, a datetime in ISO 8601 with
 //!   its UTC offset if it has one); `VARCHAR(n)` keeps the first `n` characters, `CHAR(n)` also
-//!   pads to `n` with spaces (a `CHAR` longer than 1048576 characters is not supported);
-//!   without a length both have length 1, as in the reference cast semantics
-//!   (`CAST('abc' AS VARCHAR)` is `'a'`; write `STRING` for text of any length).
+//!   pads to `n` with spaces. A `CHAR(n)` with `n` over 1048576 (1 MiB of characters) fails:
+//!   this bounds the text one cast builds, per value (a query that casts many rows to a large
+//!   `CHAR` still builds that much text per row). Without a length both have length 1
+//!   (`CAST('abc' AS VARCHAR)` is `'a'`; write `STRING` for text of any length). SQL gives an
+//!   omitted `CHAR` length as 1 but requires a `VARCHAR` length, so length 1 for `VARCHAR` is an
+//!   implementation-defined choice: it is the default length of both types in the reference
+//!   typing results.
 //! - to `DATE`, `TIME`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`: a datetime that has the
 //!   parts of the target (a date as the midnight that starts it); text does not convert.
+//!
+//! SQL leaves casts between zoned and unzoned datetimes to the implementation (using the
+//! session time zone). With no session time zone here, these choices are made, as in the
+//! reference cast semantics unless said otherwise:
+//! - `TIMESTAMP` (and `DATE`) to `TIMESTAMP WITH TIME ZONE` takes the time as UTC;
+//! - `TIMESTAMP WITH TIME ZONE` to `TIMESTAMP`, `TIME` or `DATE` keeps the local date and time
+//!   and drops the offset;
+//! - a zoned datetime to text keeps its offset (`2020-01-02T03:04:05+01:00`). This differs on
+//!   purpose from the reference, which writes the local date and time only: the text then
+//!   names one instant.
 //! - to `LIST` and `BAG`: a list or a bag; to `STRUCT` and `TUPLE`: a struct.
 //!
 //! Text reads as a number as Ion number text, with leading zeros allowed, after Ion's white space
@@ -137,7 +151,7 @@ fn cast(value: &Value, t: &Type) -> Result<Value, String> {
                     _ => fail(),
                 }
             }
-            _ => match number(value)? {
+            _ => match number(value) {
                 Some(Num::Int(i)) => Ok(Value::Boolean(i != 0)),
                 Some(Num::Dec(d)) => Ok(Value::Boolean(!d.is_zero())),
                 Some(Num::Float(f)) => Ok(Value::Boolean(f != 0.0)),
@@ -151,6 +165,7 @@ fn cast(value: &Value, t: &Type) -> Result<Value, String> {
             let d = match number_or_text(value)? {
                 Some(Num::Int(i)) => Decimal::from_i128(i),
                 Some(Num::Dec(d)) => Some(d),
+                Some(Num::Float(f)) if f.is_nan() => return Err("NaN has no DECIMAL value".into()),
                 Some(Num::Float(f)) => Decimal::from_f64(f),
                 None => return text_null(value).map_or_else(fail, Ok),
             };
@@ -287,14 +302,14 @@ enum Num {
 }
 
 /// The number a boolean or number is (a boolean is 1 or 0); `None` for other values.
-fn number(value: &Value) -> Result<Option<Num>, String> {
-    Ok(match value {
+fn number(value: &Value) -> Option<Num> {
+    match value {
         Value::Boolean(b) => Some(Num::Int(i128::from(*b))),
         Value::Integer(i) => Some(Num::Int(i128::from(*i))),
         Value::Decimal(d) => Some(Num::Dec(**d)),
         Value::Real(f) => Some(Num::Float(f.0)),
         _ => None,
-    })
+    }
 }
 
 /// As [`number`], and text read as a number; `None` for other values and for text that is
@@ -306,7 +321,7 @@ fn number_or_text(value: &Value) -> Result<Option<Num>, String> {
             Some(None) => Ok(None),
             None => Err(format!("the text '{}' is not a number", clip(s))),
         },
-        _ => number(value),
+        _ => Ok(number(value)),
     }
 }
 
@@ -654,6 +669,12 @@ mod tests {
         ] {
             assert_eq!(parse_number(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn nan_has_no_decimal() {
+        let why = cast(&Value::from(f64::NAN), &Type::DecimalType).expect_err("fails");
+        assert_eq!(why, "NaN has no DECIMAL value");
     }
 
     #[test]

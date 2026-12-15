@@ -5,8 +5,14 @@
 //! holds microseconds, so a datetime with nanoseconds is rounded to microseconds before it is
 //! cast (`` `2017-01-02T03:04:05.123456789+01:00` `` casts to the text
 //! `'2017-01-02T03:04:05.123457+01:00'`).
+//!
+//! The datetime choices are those of the legacy evaluator's cast: `TIMESTAMP` to `TIMESTAMP
+//! WITH TIME ZONE` takes the time as UTC; a zoned datetime to an unzoned one keeps the local
+//! date and time; a zoned datetime to text keeps its offset (the one deliberate difference from
+//! the reference cast semantics, which write the local date and time only).
 
 use crate::arena::Arena;
+use crate::value::variant::alloc_str;
 use crate::value::ValueRef;
 use crate::value::{Date, Offset, Time, Timestamp};
 use partiql_logical::Type;
@@ -54,11 +60,7 @@ pub(crate) fn cast<'a>(
         _ => {}
     }
     let fail = || Err(format!("{} does not convert", kind(&value)));
-    let string = |s: String| {
-        let bytes = arena.alloc_slice(s.as_bytes());
-        // Safety: the bytes of a `String`, valid UTF-8
-        ValueRef::Str(unsafe { std::str::from_utf8_unchecked(bytes) })
-    };
+    let string = |s: String| ValueRef::Str(alloc_str(arena, &s));
     match t {
         Type::AnyType => Ok(value),
         Type::BooleanType => match value {
@@ -84,6 +86,7 @@ pub(crate) fn cast<'a>(
             let d = match number_or_text(&value)? {
                 Some(Num::Int(i)) => Decimal::from_i128(i),
                 Some(Num::Dec(d)) => Some(d),
+                Some(Num::Float(f)) if f.is_nan() => return Err("NaN has no DECIMAL value".into()),
                 Some(Num::Float(f)) => Decimal::from_f64(f),
                 None => return text_null(&value).map_or_else(fail, Ok),
             };
@@ -577,6 +580,13 @@ mod tests {
         for bad in ["", "00xA", "1__0", ".5", "1e"] {
             assert_eq!(parse_number(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn nan_has_no_decimal() {
+        let arena = Arena::default();
+        let why = cast(ValueRef::F64(f64::NAN), &Type::DecimalType, &arena).expect_err("fails");
+        assert_eq!(why, "NaN has no DECIMAL value");
     }
 
     #[test]

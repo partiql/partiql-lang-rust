@@ -117,7 +117,24 @@ pub const NUMBERS: Cases = &[
         ("CAST('+0b10' AS INT)", "2"),
         // An Ion string literal is text.
         ("CAST(`\"100\"` AS INT)", "100"),
-        ("CAST('1.5' AS REAL)", "`1.5e0`"),
+        ("CAST('1.5' AS REAL)", "`1.5e0`"),        // Text that is no Ion number.
+        ("CAST('-' AS INT)", "MISSING"),
+        ("CAST('+' AS INT)", "MISSING"),
+        ("CAST('abc' AS INT)", "MISSING"),
+        ("CAST('00b10' AS INT)", "MISSING"),
+        ("CAST('0x' AS INT)", "MISSING"),
+        ("CAST('1__0' AS INT)", "MISSING"),
+        ("CAST('_1' AS INT)", "MISSING"),
+        ("CAST('1_' AS INT)", "MISSING"),
+        ("CAST('1.5.5' AS INT)", "MISSING"),
+        ("CAST('1e' AS INT)", "MISSING"),
+        ("CAST('1d+' AS INT)", "MISSING"),
+        ("CAST('1 2' AS INT)", "MISSING"),
+        ("CAST('.5' AS INT)", "MISSING"),
+        ("CAST('123456A' AS INT)", "MISSING"),
+        ("CAST('0x1G' AS INT)", "MISSING"),
+        ("CAST('--1' AS INT)", "MISSING"),
+        ("CAST('1e5d' AS INT)", "MISSING"),
 ];
 
 pub const BOOLEANS: Cases = &[
@@ -133,6 +150,10 @@ pub const BOOLEANS: Cases = &[
     ("CAST('\u{a0}true' AS BOOL)", "MISSING"),
     ("CAST('\ttrue\n' AS BOOL)", "true"),
     ("CAST(true AS BOOL)", "true"),
+    // A float that is not 0 is true, NaN and the infinities too, as `NaN != 0` holds.
+    ("CAST(`nan` AS BOOL)", "true"),
+    ("CAST(`-inf` AS BOOL)", "true"),
+    ("CAST(`-0e0` AS BOOL)", "false"),
     // Ion's `null` text is no boolean: only `true` and `false` are.
     ("CAST('null' AS BOOL)", "MISSING"),
 ];
@@ -254,6 +275,8 @@ pub const COLLECTIONS: Cases = &[
 ];
 
 pub const ANY: Cases = &[
+    // A SQL SELECT subquery operand is coerced to its single value.
+    ("CAST((SELECT a FROM <<{'a': '7'}>>) AS INT)", "7"),
     ("CAST(1 AS ANY)", "1"),
     ("CAST('a' AS ANY)", "'a'"),
     ("CAST([1] AS ANY)", "[1]"),

@@ -37,12 +37,13 @@ fn type_argument_call_is_not_yet_implemented() {
     let parsed = partiql_parser::Parser::default()
         .parse(
             "SELECT CAST(nosuchfn(a) AS DECIMAL(5, 2)), CAST(b AS TINYINT), \
-             CAN_CAST(b AS VARCHAR(2)), CAST(b AS VARCHAR(3)), otherfn(c) FROM t",
+             CAN_CAST(b AS VARCHAR(2)), CAST(b AS VARCHAR(3)), otherfn(c), CAST(b AS \"INT\"), \
+             CAST(b AS TIME(3)) FROM t",
         )
         .expect("Expect successful parse");
     let planner = LogicalPlanner::new(&catalog);
     let errs = planner.lower(&parsed).expect_err("Expect errs").errors;
-    assert_eq!(errs.len(), 5, "{errs:?}");
+    assert_eq!(errs.len(), 7, "{errs:?}");
     assert_matches!(
         errs.first(),
         Some(AstTransformError::UnsupportedFunction(fnc)) if fnc == "nosuchfn"
@@ -63,9 +64,18 @@ fn type_argument_call_is_not_yet_implemented() {
         errs.get(4),
         Some(AstTransformError::UnsupportedFunction(fnc)) if fnc == "otherfn"
     );
+    assert_matches!(
+        errs.get(5),
+        Some(AstTransformError::NotYetImplemented(msg)) if msg == "CAST to \"INT\""
+    );
+    assert_matches!(
+        errs.get(6),
+        Some(AstTransformError::NotYetImplemented(msg)) if msg == "CAST to TIME with parameters"
+    );
 }
 
-// A CAST lowers to a cast expression, whether its target is a name, a type node or NULL.
+// A CAST lowers to a cast expression, whether its target is a name, a type node, NULL or
+// MISSING.
 #[test]
 fn cast_lowers_to_a_cast_expression() {
     use partiql_logical::{BindingsOp, CastExpr, Type, ValueExpr};
@@ -82,6 +92,7 @@ fn cast_lowers_to_a_cast_expression() {
             Type::ZonedTimestampType,
         ),
         ("CAST(1 AS NULL)", Type::NullType),
+        ("CAST(1 AS MISSING)", Type::MissingType),
         ("CAST(1 AS ANY)", Type::AnyType),
     ] {
         let parsed = partiql_parser::Parser::default()
