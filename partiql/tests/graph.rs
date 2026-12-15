@@ -230,19 +230,19 @@ fn select_star_rfc_0025() {
         "RFC0025 Nodes",
         contents,
         EvaluationMode::Permissive,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x))",
+        "SELECT * FROM (g MATCH (x))",
     );
     snapshot_test_graph_eval(
         "RFC0025 L Triples",
         contents,
         EvaluationMode::Permissive,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x) -> (y))",
+        "SELECT * FROM (g MATCH (x) -> (y))",
     );
     snapshot_test_graph_eval(
         "RFC0025 LUR Triples",
         contents,
         EvaluationMode::Permissive,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x) - (y))",
+        "SELECT * FROM (g MATCH (x) - (y))",
     );
 }
 
@@ -253,18 +253,18 @@ fn select_star_gpml_paper() {
         "GPML Nodes",
         contents,
         EvaluationMode::Permissive,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x))",
+        "SELECT * FROM (g MATCH (x))",
     );
     snapshot_test_graph_eval(
         "GPML L Triples",
         contents,
         EvaluationMode::Permissive,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y))",
+        "SELECT * FROM (g MATCH (x) -[e]-> (y))",
     );
     snapshot_test_graph_eval(
         "GPML LUR Triples",
         contents,
         EvaluationMode::Permissive,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]- (y))",
+        "SELECT * FROM (g MATCH (x) -[e]- (y))",
     );
 }
