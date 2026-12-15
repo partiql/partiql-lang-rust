@@ -162,18 +162,64 @@ fn repeated_identifers() {
     )
 }
 
-#[track_caller]
-fn snapshot_test_graph_eval(name: &'static str, contents: &'static str, query: &'static str) {
+/// Runs `query` over the graph in `contents`, bound to `g`, in `mode`. On failure returns the
+/// message of every error, from whichever stage failed first.
+fn run_graph_query(
+    contents: &str,
+    mode: EvaluationMode,
+    query: &str,
+) -> Result<Value, Vec<String>> {
     let graph = decode_ion_text(contents, Encoding::PartiqlEncodedAsIon).expect("graph decode");
     let bindings = tuple![("g", graph)];
 
-    let parsed = parse(query).expect("parse");
+    let parsed =
+        parse(query).map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let lowered = lower(&catalog, &parsed).expect("lower");
-    let plan = compile(EvaluationMode::Permissive, &catalog, lowered).expect("compile");
-    let res = evaluate(plan, bindings.into());
-    assert!(res.is_ok());
-    assert_snapshot!(name, res.unwrap().result);
+    let lowered = lower(&catalog, &parsed)
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+    let plan = compile(mode, &catalog, lowered)
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+    let res = evaluate(plan, bindings.into())
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+    Ok(res.result)
+}
+
+#[track_caller]
+fn snapshot_test_graph_eval(
+    name: &'static str,
+    contents: &'static str,
+    mode: EvaluationMode,
+    query: &'static str,
+) {
+    match run_graph_query(contents, mode, query) {
+        Ok(result) => assert_snapshot!(name, result),
+        Err(errors) => panic!("`{query}` failed: {errors:?}"),
+    }
+}
+
+/// Asserts that `query` fails in `mode` with an error whose message is exactly `message`.
+#[track_caller]
+fn graph_error(contents: &str, mode: EvaluationMode, query: &str, message: &str) {
+    match run_graph_query(contents, mode, query) {
+        Ok(result) => panic!("`{query}` succeeded with {result}; expected error `{message}`"),
+        Err(errors) => assert!(
+            errors.iter().any(|e| e == message),
+            "`{query}` failed with {errors:?}; expected `{message}`"
+        ),
+    }
+}
+
+#[test]
+fn unsupported_path_variable_is_an_error() {
+    let contents = include_str!("resources/gpml-paper-example.ion");
+    for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+        graph_error(
+            contents,
+            mode,
+            "SELECT * FROM (g MATCH p = (x))",
+            "Not yet implemented: MATCH pattern path variables are not yet supported.",
+        );
+    }
 }
 
 #[test]
@@ -183,16 +229,19 @@ fn select_star_rfc_0025() {
     snapshot_test_graph_eval(
         "RFC0025 Nodes",
         contents,
+        EvaluationMode::Permissive,
         "SELECT * FROM GRAPH_TABLE (g MATCH (x))",
     );
     snapshot_test_graph_eval(
         "RFC0025 L Triples",
         contents,
+        EvaluationMode::Permissive,
         "SELECT * FROM GRAPH_TABLE (g MATCH (x) -> (y))",
     );
     snapshot_test_graph_eval(
         "RFC0025 LUR Triples",
         contents,
+        EvaluationMode::Permissive,
         "SELECT * FROM GRAPH_TABLE (g MATCH (x) - (y))",
     );
 }
@@ -203,16 +252,19 @@ fn select_star_gpml_paper() {
     snapshot_test_graph_eval(
         "GPML Nodes",
         contents,
+        EvaluationMode::Permissive,
         "SELECT * FROM GRAPH_TABLE (g MATCH (x))",
     );
     snapshot_test_graph_eval(
         "GPML L Triples",
         contents,
+        EvaluationMode::Permissive,
         "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y))",
     );
     snapshot_test_graph_eval(
         "GPML LUR Triples",
         contents,
+        EvaluationMode::Permissive,
         "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]- (y))",
     );
 }
