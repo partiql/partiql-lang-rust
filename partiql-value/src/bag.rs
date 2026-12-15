@@ -1,5 +1,3 @@
-use itertools::Itertools;
-
 use std::cmp::Ordering;
 
 use std::collections::HashSet;
@@ -9,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::{slice, vec};
 
 use crate::sort::NullSortedValue;
+use crate::sorted::Forest;
 use crate::{EqualityValue, List, NullableEq, Value};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -188,22 +187,13 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
 {
     #[inline(always)]
     fn eq(&self, other: &Self) -> Value {
-        let ord_wrap = NullSortedValue::<'_, false, _>;
         let (l, r) = (self.0, other.0);
         if l.len() != r.len() {
             return Value::Boolean(false);
         }
-
-        let li = l.iter().map(ord_wrap).sorted().map(|nsv| nsv.0);
-        let ri = r.iter().map(ord_wrap).sorted().map(|nsv| nsv.0);
-
-        for (v1, v2) in li.zip(ri) {
-            let wrap = EqualityValue::<{ NULLS_EQUAL }, { NAN_EQUAL }, Value>;
-            if NullableEq::eqg(&wrap(v1), &wrap(v2)) != Value::Boolean(true) {
-                return Value::Boolean(false);
-            }
-        }
-        Value::Boolean(true)
+        let leaf = crate::sorted::eqg_leaf::<NAN_EQUAL>;
+        let eq = Forest::of_bag(l).cmp(&Forest::of_bag(r), &leaf) == Ordering::Equal;
+        Value::Boolean(eq)
     }
 
     #[inline(always)]
@@ -221,30 +211,19 @@ impl PartialOrd for Bag {
 
 impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Bag> {
     fn cmp(&self, other: &Self) -> Ordering {
-        let wrap = NullSortedValue::<{ NULLS_FIRST }, List>;
-
-        let mut l = self.0.clone();
-        l.0.sort();
-        let mut r = other.0.clone();
-        r.0.sort();
-        wrap(&List::from(l)).cmp(&wrap(&List::from(r)))
+        let leaf = crate::sorted::null_sorted_leaf::<NULLS_FIRST>;
+        Forest::of_bag(self.0).cmp(&Forest::of_bag(other.0), &leaf)
     }
 }
 
 impl Ord for Bag {
     fn cmp(&self, other: &Self) -> Ordering {
-        let mut l = self.0.clone();
-        l.sort();
-        let mut r = other.0.clone();
-        r.sort();
-        List::from(l).cmp(&List::from(r))
+        Forest::of_bag(self).cmp(&Forest::of_bag(other), &Value::cmp)
     }
 }
 
 impl Hash for Bag {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for v in self.0.iter().sorted() {
-            v.hash(state);
-        }
+        Forest::of_bag(self).hash(state);
     }
 }

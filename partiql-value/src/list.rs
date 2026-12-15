@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::{slice, vec};
 
 use crate::sort::NullSortedValue;
+use crate::sorted::Forest;
 use crate::{Bag, EqualityValue, NullableEq, Value};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -188,13 +189,9 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
         if self.0.len() != other.0.len() {
             return Value::Boolean(false);
         }
-        for (v1, v2) in self.0.iter().zip(other.0.iter()) {
-            let wrap = EqualityValue::<{ NULLS_EQUAL }, { NAN_EQUAL }, Value>;
-            if NullableEq::eqg(&wrap(v1), &wrap(v2)) != Value::Boolean(true) {
-                return Value::Boolean(false);
-            }
-        }
-        Value::Boolean(true)
+        let leaf = crate::sorted::eqg_leaf::<NAN_EQUAL>;
+        let eq = Forest::of_list(self.0).cmp(&Forest::of_list(other.0), &leaf) == Ordering::Equal;
+        Value::Boolean(eq)
     }
 
     #[inline(always)]
@@ -212,50 +209,19 @@ impl PartialOrd for List {
 
 impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, List> {
     fn cmp(&self, other: &Self) -> Ordering {
-        let wrap = NullSortedValue::<{ NULLS_FIRST }, _>;
-
-        let mut l = self.0 .0.iter();
-        let mut r = other.0 .0.iter();
-
-        loop {
-            match (l.next(), r.next()) {
-                (None, None) => return Ordering::Equal,
-                (Some(_), None) => return Ordering::Greater,
-                (None, Some(_)) => return Ordering::Less,
-                (Some(lv), Some(rv)) => match wrap(lv).cmp(&wrap(rv)) {
-                    Ordering::Less => return Ordering::Less,
-                    Ordering::Greater => return Ordering::Greater,
-                    Ordering::Equal => continue,
-                },
-            }
-        }
+        let leaf = crate::sorted::null_sorted_leaf::<NULLS_FIRST>;
+        Forest::of_list(self.0).cmp(&Forest::of_list(other.0), &leaf)
     }
 }
 
 impl Ord for List {
     fn cmp(&self, other: &Self) -> Ordering {
-        let mut l = self.0.iter();
-        let mut r = other.0.iter();
-
-        loop {
-            match (l.next(), r.next()) {
-                (None, None) => return Ordering::Equal,
-                (Some(_), None) => return Ordering::Greater,
-                (None, Some(_)) => return Ordering::Less,
-                (Some(lv), Some(rv)) => match lv.cmp(rv) {
-                    Ordering::Less => return Ordering::Less,
-                    Ordering::Greater => return Ordering::Greater,
-                    Ordering::Equal => continue,
-                },
-            }
-        }
+        Forest::of_list(self).cmp(&Forest::of_list(other), &Value::cmp)
     }
 }
 
 impl Hash for List {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for v in &self.0 {
-            v.hash(state);
-        }
+        Forest::of_list(self).hash(state);
     }
 }

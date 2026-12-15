@@ -8,6 +8,7 @@ use std::iter::{zip, Zip};
 use std::vec;
 
 use crate::sort::NullSortedValue;
+use crate::sorted::Forest;
 use crate::{BindingsName, EqualityValue, NullableEq, Value};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -226,16 +227,9 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
         if self.0.vals.len() != other.0.vals.len() {
             return Value::Boolean(false);
         }
-        for ((ls, lv), (rs, rv)) in self.0.pairs().sorted().zip(other.0.pairs().sorted()) {
-            if ls != rs {
-                return Value::Boolean(false);
-            }
-            let wrap = EqualityValue::<{ NULLS_EQUAL }, { NAN_EQUAL }, Value>;
-            if NullableEq::eqg(&wrap(lv), &wrap(rv)) != Value::Boolean(true) {
-                return Value::Boolean(false);
-            }
-        }
-        Value::Boolean(true)
+        let leaf = crate::sorted::eqg_leaf::<NAN_EQUAL>;
+        let eq = Forest::of_tuple(self.0).cmp(&Forest::of_tuple(other.0), &leaf) == Ordering::Equal;
+        Value::Boolean(eq)
     }
 
     #[inline(always)]
@@ -253,10 +247,7 @@ impl PartialOrd for Tuple {
 
 impl Hash for Tuple {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for (k, v) in self.pairs().sorted() {
-            k.hash(state);
-            v.hash(state);
-        }
+        Forest::of_tuple(self).hash(state);
     }
 }
 
@@ -277,49 +268,14 @@ impl Debug for Tuple {
 
 impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Tuple> {
     fn cmp(&self, other: &Self) -> Ordering {
-        let wrap = NullSortedValue::<{ NULLS_FIRST }, Value>;
-
-        let self_pairs = self.0.pairs();
-        let other_pairs = other.0.pairs();
-        let mut p1 = self_pairs.sorted();
-        let mut p2 = other_pairs.sorted();
-
-        loop {
-            return match (p1.next(), p2.next()) {
-                (None, None) => Ordering::Equal,
-                (Some(_), None) => Ordering::Greater,
-                (None, Some(_)) => Ordering::Less,
-                (Some((ls, lv)), Some((rs, rv))) => match (ls.cmp(rs), wrap(lv).cmp(&wrap(rv))) {
-                    (Ordering::Less, _) => Ordering::Less,
-                    (Ordering::Greater, _) => Ordering::Greater,
-                    (_, Ordering::Less) => Ordering::Less,
-                    (_, Ordering::Greater) => Ordering::Greater,
-                    (_, Ordering::Equal) => continue,
-                },
-            };
-        }
+        let leaf = crate::sorted::null_sorted_leaf::<NULLS_FIRST>;
+        Forest::of_tuple(self.0).cmp(&Forest::of_tuple(other.0), &leaf)
     }
 }
 
 impl Ord for Tuple {
     fn cmp(&self, other: &Self) -> Ordering {
-        let self_pairs = self.pairs();
-        let other_pairs = other.pairs();
-        let mut p1 = self_pairs.sorted();
-        let mut p2 = other_pairs.sorted();
-
-        loop {
-            return match (p1.next(), p2.next()) {
-                (None, None) => Ordering::Equal,
-                (Some(_), None) => Ordering::Greater,
-                (None, Some(_)) => Ordering::Less,
-                (Some(lv), Some(rv)) => match lv.cmp(&rv) {
-                    Ordering::Less => Ordering::Less,
-                    Ordering::Greater => Ordering::Greater,
-                    Ordering::Equal => continue,
-                },
-            };
-        }
+        Forest::of_tuple(self).cmp(&Forest::of_tuple(other), &Value::cmp)
     }
 }
 

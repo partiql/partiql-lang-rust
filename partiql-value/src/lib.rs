@@ -11,6 +11,7 @@ mod graph;
 mod list;
 mod pretty;
 mod sort;
+mod sorted;
 mod tuple;
 mod util;
 mod value;
