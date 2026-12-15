@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797295638854,
+  "lastUpdate": 1797360298615,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -66907,6 +66907,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16043,
             "range": "± 78",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9eef983d6655b997ef5e5c7f455003ab590cb665",
+          "message": "fix(irgen): check interval qualifier field order and literal strings (#840)\n\n* fix(irgen): check interval qualifier field order and literal strings\n\nThe parser accepts any interval qualifier range and any literal string;\nSQL:2023 leaves two syntax rules to planning. The typed planner now\nchecks them before it reports interval literals and types as not\nimplemented:\n\n- 10.1 SR 2: in `<start field> TO <end field>` the start field is more\n  significant than the end field, and both are year-month or both\n  day-time. `YEAR TO DAY`, `MINUTE TO HOUR` and `MONTH TO YEAR` report\n  INVALID_TYPE, in an interval literal, a CAST target and a type test\n  (also inside MAP<k, v> there).\n- 5.3 SR 42: an interval literal's string has the qualifier's fields,\n  in order, with their separators, after an optional sign; only SECOND\n  has a fraction. `INTERVAL '1-2' DAY` and `INTERVAL 'abc' HOUR` report\n  INTERNAL_ERROR, as the reference typing results record for\n  `interval ':1' day (3)` (tpc_h/tpc-h-01) and as malformed datetime\n  literal text already does.\n\nA value out of its field's range ('100' DAY, '1 24' DAY TO HOUR) is of\nthe form and is left to evaluation, as the partiql-tests cases expect.\nNo partiql-tests statement with an interval fails either check. The\ntpc-h-01 pending reason is updated: its problem now matches, and the\nreference plans the whole statement as an error node.\n\nThe older planner lowers no interval and is unchanged.\n\nCloses #768\n\n* fix(irgen): address review of #840\n\n- The check of the interval qualifiers in a written type walks MAP key\n  and value types, type parameters and type arguments with its own\n  stack instead of recursing, so a deeply nested MAP type no longer\n  overflows the stack (a 10,000-level CAST target now plans).\n- Every type argument of a type written as a call is checked, in\n  written order, positional or named, also in a call among the\n  arguments: `CAST(x AS foo(INT, INTERVAL YEAR TO DAY))` and\n  `x IS foo(a: INTERVAL YEAR TO DAY)` report INVALID_TYPE, with the\n  operand planned.\n- The messages give the qualifier as written, precisions included:\n  \"interval string ':1' does not match its qualifier DAY(3)\".\n- The InternalError doc describes its exception as one class, typed\n  literal text that is not a value of its type.\n- The CHANGELOG attributes only INTERNAL_ERROR to the reference typing\n  results and lists the code change under Changed too.\n\n* fix(irgen): address second review of #840\n\n- Build an interval qualifier's text only when the range is rejected.\n- Share the invalid-qualifier handling: interval::invalid_in_type and\n  invalid_in_type_call give the reason, and a type test reports it through\n  one invalid_type method.\n- Print the unexpected result in the custom-type test's panic.\n- Tests share one planning helper for codes and messages.\n- CHANGELOG: shorten the Fixed entry to the qualifier check; drop caller\n  guidance from the Changed entry; the parser entry and its doc comment\n  now say partiql-irgen checks qualifiers and literal strings, and that\n  partiql-logical-planner does not lower interval literals or types yet.\n\n* docs(irgen): rewrap the types module doc on unhandled types\n\nIntervals and maps are listed as not handled yet once their qualifiers\nare checked, matching the comment on their arm (review of #840).",
+          "timestamp": "2026-12-15T10:30:58-08:00",
+          "tree_id": "c9409bc842a3c72d3073161559a7e336c6bf619c",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/9eef983d6655b997ef5e5c7f455003ab590cb665"
+        },
+        "date": 1797360296133,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 480966,
+            "range": "± 1129",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 748302,
+            "range": "± 1369",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 720362,
+            "range": "± 1182",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 744838,
+            "range": "± 1362",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 722279,
+            "range": "± 1386",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 746859,
+            "range": "± 1283",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 728052,
+            "range": "± 2694",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 752658,
+            "range": "± 1204",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 721408,
+            "range": "± 1609",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 746650,
+            "range": "± 5385",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 945472,
+            "range": "± 1240",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1224959,
+            "range": "± 2115",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1703904,
+            "range": "± 2676",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1077880,
+            "range": "± 1399",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1371175,
+            "range": "± 2984",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1848390,
+            "range": "± 8529",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3642,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 34267,
+            "range": "± 58",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 66279,
+            "range": "± 159",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1032,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 13987,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 28611,
+            "range": "± 107",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 43631,
+            "range": "± 129",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 722882,
+            "range": "± 806",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1452541,
+            "range": "± 1808",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11705831,
+            "range": "± 72720",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 73834675,
+            "range": "± 801338",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 142795894,
+            "range": "± 571148",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 498574351,
+            "range": "± 15058519",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 371592336,
+            "range": "± 783179",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7133,
+            "range": "± 33",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2138,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 231,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 537,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1650,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4852,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12562,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18830,
+            "range": "± 86",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15563,
+            "range": "± 49",
             "unit": "ns/iter"
           }
         ]
