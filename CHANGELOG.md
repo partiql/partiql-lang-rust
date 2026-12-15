@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-ast-passes: `GRAPH_TABLE` without `COLUMNS` is an error (SQL/PGQ feature G905 is not supported). `SELECT x.owner FROM GRAPH_TABLE (g MATCH (x))` becomes `SELECT r.owner FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.owner AS owner)) AS r`, or `SELECT x.owner FROM (g MATCH (x))`.
+- *BREAKING* partiql-logical: `GraphMatchExpr` gains an `output` field (`GraphMatchOutput::Payloads` or `Columns`), and `VarRefType` gains `GraphElement`. Code that builds `GraphMatchExpr` with a struct literal must set `output`.
+- partiql-ast: visitors now visit the expressions of a graph match's `COLUMNS`.
 - *BREAKING* partiql-value: a node and an edge in one graph can no longer share an id (SQL/PGQ §6.6). Ion `$graph::` literals that do this now fail to decode with an error naming the id. Give the edge its own id.
 - *BREAKING* partiql-value: `GElem` gains an `id` field and `GElem::new(value, labels)` becomes `GElem::new(id, value, labels)`. Build graphs with `GraphBuilder` or `SimpleGraph::try_from_spec`.
 - partiql-irgen (EXPERIMENTAL): an interval literal whose string does not match its qualifier (`INTERVAL '1-2' DAY`) is now reported as `INTERNAL_ERROR`, as the reference typing results do, where it was `NOT_IMPLEMENTED` ([#768](https://github.com/partiql/partiql-lang-rust/issues/768)).
@@ -43,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-logical: `Type::CharacterType` and `Type::CharacterVaryingType` now carry the length, `Option<u32>` (`None` when none is written), so code that matches the unit variants must change; a serialized plan changes shape too. A new `ValueExpr::CastExpr(CastExpr { expr, as_type })` is the plan of a `CAST` (`CastExpr` is `#[non_exhaustive]`, built with `CastExpr::new`) ([#787](https://github.com/partiql/partiql-lang-rust/issues/787)).
 
 ### Added
+- partiql-parser, partiql-ast-passes, partiql-logical-planner, partiql-eval: `GRAPH_TABLE (g MATCH ... COLUMNS (...)) [AS] r` (SQL/PGQ §7.1), one row per match. Inside it, `x.name` reads a property of the payload of element `x`, and an absent property is MISSING.
 - partiql-value: `GraphBuilder`, `SimpleGraph::try_from_spec`, `GraphBuildError` and `EdgeDirection`. Graphs keep element ids and compare, hash, order and serialize structurally.
 - partiql-logical-planner, partiql-eval, partiql-vm: `CAST(x AS <type>)` is lowered and evaluated by both evaluators for the scalar, text, datetime and collection types ([#787](https://github.com/partiql/partiql-lang-rust/issues/787)). A value that does not convert is MISSING, or in strict mode an evaluation error; a zoned datetime cast to text keeps its offset. Other targets, and `CAN_CAST`, `CAN_LOSSLESS_CAST` and `TRY_CAST`, still report `NotYetImplemented`.
 - partiql-conformance-typing (new, not published): reference typed plans for the PartiQL typing cases, a plan comparator, a runner for the shared `partiql-tests-typing` cases, and ratchet ledgers.
@@ -106,6 +110,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec`.
 
 ### Fixed
+- partiql-eval, partiql-logical-planner: graph WHERE clauses can now read earlier FROM items; these queries returned no rows before. For example, `FROM t, (g MATCH (x WHERE x.owner = t.o))`.
+- partiql-eval: in strict mode, a graph `MATCH` over a value that is not a graph reports the value's type (``expected a graph, found `STRING` ``), where it named `MISSING`.
 - partiql-value: graph `==`, hashing, ordering, serde and pretty-printing no longer panic, nor does ordering a float beyond the decimal range against a decimal.
 - partiql-extension-ion: a malformed `$graph::` literal is a decode error instead of a panic, and encoding a graph returns `IonEncodeError::UnsupportedType`.
 - partiql-irgen (EXPERIMENTAL): an interval qualifier out of order or mixing year-month and day-time fields (`MONTH TO YEAR`, `YEAR TO DAY`) now reports `INVALID_TYPE` instead of `NOT_IMPLEMENTED` ([#768](https://github.com/partiql/partiql-lang-rust/issues/768)).
