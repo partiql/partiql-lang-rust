@@ -766,7 +766,7 @@ const EXTRACT_FIELDS: [&str; 8] = [
 ];
 
 /// The fields of `DATE_ADD` and `DATE_DIFF`.
-const DATE_FIELDS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
+pub(super) const DATE_FIELDS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
 
 /// Whether `e` is an array constructor written `[..]` (not the row value `(..)`), its values
 /// literals or not.

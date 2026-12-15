@@ -777,40 +777,89 @@ pub struct Call {
 }
 
 /// A window function call, `<call> [RESPECT | IGNORE NULLS] OVER <window>`, e.g.
-/// `LAG(a, 1) IGNORE NULLS OVER (PARTITION BY b ORDER BY c)`. `call` is
-/// one of `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`, `CUME_DIST()`, `ROW_NUMBER()`, or
-/// `LEAD`/`LAG(<expr> [, <offset> [, <default>]])`; only `LEAD` and `LAG` take a null treatment.
+/// `LAG(a, 1) IGNORE NULLS OVER (PARTITION BY b ORDER BY c)` or `SUM(a) OVER (ORDER BY b)`.
+/// `call` is any call ([`WindowFunction::Call`]) or aggregation call
+/// ([`WindowFunction::CallAgg`]); which names are window functions is left to planning. The
+/// parser checks the forms SQL gives some of them: `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`,
+/// `CUME_DIST()` and `ROW_NUMBER()` take no arguments, `LEAD`/`LAG(<expr> [, <offset>
+/// [, <default>]])` a non-negative integer literal offset, and only `LEAD`, `LAG`,
+/// `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE` take a null treatment. It does not check that
+/// an aggregation call with `DISTINCT` has a window without `ORDER BY` (SQL:2023 6.10); that
+/// is left to planning, which does not plan aggregation calls as window functions yet.
 ///
-/// `call` names the window function; it is not a scalar function call, though a visitor's
-/// `enter_call` sees it as one (inside `enter_window_call`). A pass that resolves function names
-/// should handle `WindowCall` before descending into it.
+/// `call` names the window function; it is not a scalar function call or an aggregation,
+/// though a visitor's `enter_call` or `enter_call_agg` sees it as one (inside
+/// `enter_window_call`). A pass that resolves function names should handle `WindowCall` before
+/// descending into it.
 ///
 /// `#[non_exhaustive]`, so that fields can be added; build one with [`WindowCall::new`].
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct WindowCall {
-    pub call: AstNode<Call>,
+    pub call: WindowFunction,
     #[visit(skip)]
     pub null_treatment: Option<NullTreatment>,
     pub window: WindowNameOrSpec,
 }
 
 impl WindowCall {
+    /// `call` is a [`WindowFunction`], or an `AstNode<Call>` or `AstNode<CallAgg>` for one.
     pub fn new(
-        call: AstNode<Call>,
+        call: impl Into<WindowFunction>,
         null_treatment: Option<NullTreatment>,
         window: WindowNameOrSpec,
     ) -> Self {
         Self {
-            call,
+            call: call.into(),
             null_treatment,
             window,
         }
     }
 }
 
-/// `RESPECT NULLS` or `IGNORE NULLS` of a `LEAD` or `LAG` window function
+/// The function of a [`WindowCall`]: a call (`RANK()`, `LAG(a)`, `NTILE(4)`, ...) or an
+/// aggregation call (`SUM(a)`, `COUNT(*)`, ...).
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum WindowFunction {
+    Call(AstNode<Call>),
+    CallAgg(AstNode<CallAgg>),
+}
+
+impl WindowFunction {
+    /// The function's name as written.
+    pub fn func_name(&self) -> &SymbolPrimitive {
+        match self {
+            WindowFunction::Call(c) => &c.node.func_name,
+            WindowFunction::CallAgg(c) => &c.node.func_name,
+        }
+    }
+
+    /// The function's arguments.
+    pub fn args(&self) -> &[AstNode<CallArg>] {
+        match self {
+            WindowFunction::Call(c) => &c.node.args,
+            WindowFunction::CallAgg(c) => &c.node.args,
+        }
+    }
+}
+
+impl From<AstNode<Call>> for WindowFunction {
+    fn from(call: AstNode<Call>) -> Self {
+        WindowFunction::Call(call)
+    }
+}
+
+impl From<AstNode<CallAgg>> for WindowFunction {
+    fn from(call: AstNode<CallAgg>) -> Self {
+        WindowFunction::CallAgg(call)
+    }
+}
+
+/// `RESPECT NULLS` or `IGNORE NULLS` of a `LEAD`, `LAG`, `FIRST_VALUE`, `LAST_VALUE` or
+/// `NTH_VALUE` window function
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]

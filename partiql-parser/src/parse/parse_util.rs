@@ -254,32 +254,60 @@ pub(crate) fn expr_to_lit<'a>(expr: ast::Expr) -> LitFlattenResult<'a, ast::AstN
     }
 }
 
-/// Whether `call` is one of the window functions (any case):
-/// `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`, `CUME_DIST()` or `ROW_NUMBER()`, or `LEAD` or
-/// `LAG` of an expression with an optional non-negative integer-literal offset and an optional
-/// default.
-/// Only `LEAD` and `LAG` take a null treatment (`with_null_treatment`).
-pub(crate) fn is_window_function(call: &ast::Call, with_null_treatment: bool) -> bool {
-    // a quoted name such as `"LAG"` is a user function, not a window function
-    if call.func_name.case != ast::CaseSensitivity::CaseInsensitive {
-        return false;
+/// Checks the forms SQL:2023 6.10 gives some window functions (names in any case, unquoted):
+/// `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`, `CUME_DIST()` and `ROW_NUMBER()` take no arguments;
+/// `LEAD` and `LAG` take an expression with an optional non-negative integer-literal offset and
+/// an optional default, all positional; a null treatment (`with_null_treatment`) follows only
+/// `LEAD`, `LAG`, `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE`, and never an aggregation call.
+/// Every other call, and every aggregation call, is accepted: which names are window functions
+/// is left to planning. The message says what is wrong. partiql-irgen keeps its own list of
+/// these names (its window conversion); keep the two in step.
+pub(crate) fn check_window_function(
+    function: &ast::WindowFunction,
+    with_null_treatment: bool,
+) -> Result<(), &'static str> {
+    const NULL_TREATMENT: &str = "RESPECT NULLS and IGNORE NULLS follow only LEAD, LAG, FIRST_VALUE, LAST_VALUE and NTH_VALUE";
+    let call = match function {
+        ast::WindowFunction::Call(c) => &c.node,
+        ast::WindowFunction::CallAgg(_) if with_null_treatment => return Err(NULL_TREATMENT),
+        _ => return Ok(()),
+    };
+    // a quoted name such as `"LAG"` is a user function, which takes any arguments
+    let name = (call.func_name.case == ast::CaseSensitivity::CaseInsensitive)
+        .then(|| call.func_name.value.to_ascii_uppercase());
+    let name = name.as_deref().unwrap_or("");
+    if with_null_treatment
+        && !matches!(
+            name,
+            "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
+        )
+    {
+        return Err(NULL_TREATMENT);
     }
-    let positional = call
-        .args
-        .iter()
-        .all(|a| matches!(a.node, ast::CallArg::Positional(_)));
-    match call.func_name.value.to_ascii_uppercase().as_str() {
+    match name {
         "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" | "ROW_NUMBER" => {
-            call.args.is_empty() && !with_null_treatment
+            if call.args.is_empty() {
+                Ok(())
+            } else {
+                Err("RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST and ROW_NUMBER take no arguments")
+            }
         }
         "LEAD" | "LAG" => {
+            let positional = call
+                .args
+                .iter()
+                .all(|a| matches!(a.node, ast::CallArg::Positional(_)));
             let offset_ok = call.args.get(1).is_none_or(|a| {
                 matches!(&a.node, ast::CallArg::Positional(e)
                     if matches!(e.as_ref(), Expr::Lit(l) if matches!(l.node, Lit::Int64Lit(n) if n >= 0)))
             });
-            positional && (1..=3).contains(&call.args.len()) && offset_ok
+            if positional && (1..=3).contains(&call.args.len()) && offset_ok {
+                Ok(())
+            } else {
+                Err("LEAD and LAG take (<expr> [, <non-negative integer offset> [, <default>]])")
+            }
         }
-        _ => false,
+        _ => Ok(()),
     }
 }
 

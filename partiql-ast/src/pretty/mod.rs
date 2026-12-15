@@ -1270,6 +1270,20 @@ impl PrettyDoc for WindowCall {
     }
 }
 
+impl PrettyDoc for WindowFunction {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        match self {
+            WindowFunction::Call(call) => call.pretty_doc(arena),
+            WindowFunction::CallAgg(call) => call.pretty_doc(arena),
+        }
+    }
+}
+
 impl PrettyDoc for WindowSpec {
     fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
     where

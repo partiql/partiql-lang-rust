@@ -29,7 +29,9 @@
 //! reference release 1.6.1, which the typing results come from: its elements do not see
 //! themselves, and the column list is ignored (so it is still an error node where a `WITH`
 //! without them is one). Everything else (`FROM ... BY`, LET,
-//! GROUP AS, other window function calls, interval literals, `MAP` constructors, `UNPIVOT` of a
+//! GROUP AS, other window function calls (aggregation calls before `OVER`, `NTILE`,
+//! `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`; a name that is no window function is
+//! [`ProblemCode::FunctionNotFound`]), interval literals, `MAP` constructors, `UNPIVOT` of a
 //! `MAP` or of another value that is not a struct, a set operation's side whose row is not
 //! written as a `{...}` constructor and has renamed or repeated field names, or whose row in a
 //! collection or map has renamed fields, ...) is reported as

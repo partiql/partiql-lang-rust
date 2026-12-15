@@ -1038,17 +1038,19 @@ impl<'p> Converter<'p> {
         // is written, it is not planned, so the chain of windows is bounded (operators above it
         // are counted when planning ends, which then replaces a plan still too deep).
         let outer = std::mem::replace(&mut self.no_windows, NESTED_IN_A_WINDOW);
-        let window = self.nested_or(1 + windows.len(), |c| c.window(&w.node), || None);
+        let window = self.nested_or(1 + windows.len(), |c| c.window(&w.node), || Err(vec![]));
         self.no_windows = outer;
         let rex = match window {
-            Some(window) => {
+            Ok(window) => {
                 // The n-th call's value, by its position among the window bindings
                 // ([`window_values`] resolves it).
                 let n = u32::try_from(windows.len()).unwrap_or(u32::MAX);
                 windows.push(window);
                 Rex::WindowValue(n)
             }
-            None => Rex::Error,
+            Err(parts) if parts.is_empty() => Rex::Error,
+            // Typed for the problems of its parts only.
+            Err(parts) => Rex::Failed(Box::new(Rex::Collection(CollKind::Array, parts))),
         };
         self.windows = Some(windows);
         rex
@@ -1058,28 +1060,97 @@ impl<'p> Converter<'p> {
     /// typing results (release 1.6.1) plan it: `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`
     /// and `ROW_NUMBER` without arguments; `LEAD` and `LAG` with three, the offset a `BIGINT`
     /// (1 when not written) and the default a `NULL` typed `DYNAMIC` when not written. A
-    /// partition is a column reference, resolved as a local variable. `None` when it is not
-    /// converted (its problem is reported): a named window, or a partition that is no column
-    /// reference.
-    fn window(&mut self, w: &ast::WindowCall) -> Option<Window> {
+    /// partition is a column reference, resolved as a local variable. `Err` when it is not
+    /// converted (its problem is reported), with the parts planned for their own problems (see
+    /// [`Self::window_parts`]; empty when there are none, or past the nesting limit, and
+    /// `window_call` then plans `Rex::Error` rather than a failed collection): a named window
+    /// (only its arguments, and the partitions and sort keys of a window naming an existing one,
+    /// are planned; the call is not checked); a name that is no window function of SQL
+    /// (`foo(a) OVER`, a special form such as `CAST(..) OVER`, a delimited name such as
+    /// `"rank"()`), reported as [`ProblemCode::FunctionNotFound`]; a window function of SQL this
+    /// planner has no rule for (`NTILE`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`) or an
+    /// aggregation call before `OVER` (`SUM(a) OVER`), reported as not implemented, naming it;
+    /// arguments or a partition of a form not handled.
+    ///
+    /// Which names are window functions is decided by fixed lists, not by the catalog: the
+    /// parser makes `SUM(a)`, `COUNT(*)` and the other names it knows as aggregates an
+    /// aggregation call, and the names of SQL:2023 6.10 below are the window functions (the
+    /// parser's `check_window_function` keeps its own copy of them; keep the two in step). So an
+    /// aggregation of the catalog that the parser does not know (`my_agg(a) OVER`) is reported
+    /// as no window function.
+    fn window(&mut self, w: &ast::WindowCall) -> Result<Window, Vec<Rex>> {
         let spec = match &w.window {
             ast::WindowNameOrSpec::Spec(s) if s.node.existing_name.is_none() => &s.node,
-            _ => {
+            other => {
                 self.not_implemented("named windows");
-                return None;
+                // The call is not checked, but its arguments and the window's own partitions
+                // and sort keys are planned for their problems.
+                let mut parts = self.window_args(w);
+                if let ast::WindowNameOrSpec::Spec(s) = other {
+                    parts.extend(self.window_spec_parts(&s.node));
+                }
+                return Err(parts);
             }
         };
-        let mut args = Vec::with_capacity(w.call.node.args.len());
-        for a in &w.call.node.args {
+        // Any call may stand before OVER; the name decides, before the arguments are read. A
+        // call not planned still has its parts planned, for their own problems.
+        let written = crate::typer::clip(&w.call.func_name().value);
+        let regular = is_regular(w.call.func_name());
+        let call = match &w.call {
+            ast::WindowFunction::CallAgg(_) if regular => {
+                self.not_implemented(&format!(
+                    "the aggregation call {written} as a window function"
+                ));
+                return Err(self.window_parts(w, spec));
+            }
+            ast::WindowFunction::Call(c) => Some(&c.node),
+            // A delimited name is no aggregate: it is reported below as no window function.
+            ast::WindowFunction::CallAgg(_) => None,
+            // A kind of window function the AST may gain (the enum is non-exhaustive).
+            _ => {
+                self.not_implemented("this window function call");
+                return Err(self.window_parts(w, spec));
+            }
+        };
+        let known = regular
+            && call.is_some()
+            && matches!(
+                w.call.func_name().value.to_ascii_uppercase().as_str(),
+                "RANK"
+                    | "DENSE_RANK"
+                    | "PERCENT_RANK"
+                    | "CUME_DIST"
+                    | "ROW_NUMBER"
+                    | "LEAD"
+                    | "LAG"
+                    | "NTILE"
+                    | "FIRST_VALUE"
+                    | "LAST_VALUE"
+                    | "NTH_VALUE"
+            );
+        let (true, Some(call)) = (known, call) else {
+            let name = if regular {
+                written.clone()
+            } else {
+                quoted(&w.call.func_name().value)
+            };
+            self.report(Problem::new(
+                ProblemCode::FunctionNotFound,
+                format!("{name} is not a window function"),
+            ));
+            return Err(self.window_parts(w, spec));
+        };
+        let mut args = Vec::with_capacity(call.args.len());
+        for a in &call.args {
             match &a.node {
                 ast::CallArg::Positional(e) => args.push(&**e),
                 _ => {
                     self.not_implemented("these arguments of a window function call");
-                    return None;
+                    return Err(self.window_parts(w, spec));
                 }
             }
         }
-        let name = w.call.node.func_name.value.to_ascii_lowercase();
+        let name = call.func_name.value.to_ascii_lowercase();
         let (name, args): (&'static str, Vec<Rex>) = match (name.as_str(), args.as_slice()) {
             ("rank", []) => ("rank", vec![]),
             ("dense_rank", []) => ("dense_rank", vec![]),
@@ -1094,7 +1165,7 @@ impl<'p> Converter<'p> {
                 };
                 let Some(offset) = offset else {
                     self.not_implemented("this offset of a window function call");
-                    return None;
+                    return Err(self.window_parts(w, spec));
                 };
                 let extent = self.expr(extent);
                 let offset = Rex::Lit(Value::from(offset), LitType::BigInt);
@@ -1106,8 +1177,8 @@ impl<'p> Converter<'p> {
                 (n, vec![extent, offset, default])
             }
             _ => {
-                self.not_implemented("this window function");
-                return None;
+                self.not_implemented(&format!("the window function {written}"));
+                return Err(self.window_parts(w, spec));
             }
         };
         let mut partitions = Vec::with_capacity(spec.partition_by.len());
@@ -1116,7 +1187,10 @@ impl<'p> Converter<'p> {
                 Some(id) => partitions.push(Rex::Var(id, VarScope::Local)),
                 None => {
                     self.not_implemented("a window partition that is not a column reference");
-                    return None;
+                    // The arguments are planned already; the window is planned for its problems.
+                    let mut parts = args;
+                    parts.extend(self.window_spec_parts(spec));
+                    return Err(parts);
                 }
             }
         }
@@ -1135,11 +1209,64 @@ impl<'p> Converter<'p> {
             .collect();
         let call = WindowCall {
             name,
-            written: w.call.node.func_name.value.clone(),
+            written: call.func_name.value.clone(),
             args,
             ignore_nulls: w.null_treatment == Some(ast::NullTreatment::IgnoreNulls),
         };
-        Some((call, partitions, keys))
+        Ok((call, partitions, keys))
+    }
+
+    /// The positional arguments of a window call that is not planned, and its window's
+    /// partitions and sort keys, planned only so that their own problems (an unknown variable,
+    /// say) are reported when the call's failed plan is typed. An aggregation call among the
+    /// arguments (`foo(SUM(a)) OVER`) is planned as one, so it makes the query block an
+    /// aggregation, as it would outside a window call.
+    fn window_parts(&mut self, w: &ast::WindowCall, spec: &ast::WindowSpec) -> Vec<Rex> {
+        let mut parts = self.window_args(w);
+        parts.extend(self.window_spec_parts(spec));
+        parts
+    }
+
+    /// The positional arguments of a window call that is not planned (see
+    /// [`Self::window_parts`]).
+    fn window_args(&mut self, w: &ast::WindowCall) -> Vec<Rex> {
+        let mut parts = Vec::new();
+        // Only the positional arguments that are values: a special form's other operands are
+        // named arguments that may name a type (`CAST(a AS INT)`), and the first argument of
+        // `DATE_ADD` and `DATE_DIFF` names a field (`day`).
+        let name = w.call.func_name();
+        let date_fn = is_regular(name)
+            && (name.value.eq_ignore_ascii_case("DATE_ADD")
+                || name.value.eq_ignore_ascii_case("DATE_DIFF"));
+        for (i, a) in w.call.args().iter().enumerate() {
+            if let ast::CallArg::Positional(e) = &a.node {
+                let field = match &**e {
+                    ast::Expr::VarRef(v) if date_fn && i == 0 && is_regular(&v.node.name) => {
+                        let f = v.node.name.value.to_ascii_lowercase();
+                        calls::DATE_FIELDS.contains(&f.as_str())
+                    }
+                    _ => false,
+                };
+                if !field {
+                    parts.push(self.expr(e));
+                }
+            }
+        }
+        parts
+    }
+
+    /// The partitions and sort keys of a window, planned for their problems (see
+    /// [`Self::window_parts`]).
+    fn window_spec_parts(&mut self, spec: &ast::WindowSpec) -> Vec<Rex> {
+        let mut parts = Vec::with_capacity(spec.partition_by.len());
+        for p in &spec.partition_by {
+            parts.push(self.expr(p));
+        }
+        let keys = spec.order_by.iter().flat_map(|o| &o.node.sort_specs);
+        for key in keys {
+            parts.push(self.expr(&key.node.expr));
+        }
+        parts
     }
 
     /// An aggregation call: in a clause whose aggregations the query block computes, the

@@ -1300,8 +1300,8 @@ mod tests {
                 ),
             ] {
                 let w = window(query);
-                assert_eq!(w.call.node.func_name.value, name, "{query}");
-                assert_eq!(w.call.node.args.len(), args, "{query}");
+                assert_eq!(w.call.func_name().value, name, "{query}");
+                assert_eq!(w.call.args().len(), args, "{query}");
                 assert_eq!(w.null_treatment, None, "{query}");
                 let s = spec(&w);
                 assert_eq!(s.existing_name, None, "{query}");
@@ -1342,12 +1342,14 @@ mod tests {
             }
         }
 
-        // Only the window functions listed on `WindowCall`, with their arguments; each input
-        // fails with the error named beside it. Aggregates and other functions before OVER are
-        // not supported yet (https://github.com/partiql/partiql-lang-rust/issues/783).
+        // The forms the parser checks before OVER (see `WindowCall`); each input fails with the
+        // error named beside it. Any other call is accepted (`any_call_before_over`).
         #[test]
         fn window_function_errors() {
-            const WINDOW: &str = "unsupported window function";
+            // The full message of each of the three reasons.
+            const NO_ARGS: &str = "invalid window function call: RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST and ROW_NUMBER take no arguments";
+            const LEAD_LAG: &str = "invalid window function call: LEAD and LAG take (<expr> [, <non-negative integer offset> [, <default>]])";
+            const NULLS: &str = "invalid window function call: RESPECT NULLS and IGNORE NULLS follow only LEAD, LAG, FIRST_VALUE, LAST_VALUE and NTH_VALUE";
             const PRESERVE: &str = "ORDER BY PRESERVE is not allowed in a window specification";
             let error = |q: &str| {
                 let errors = parse_partiql(q).unwrap_err().errors;
@@ -1358,30 +1360,30 @@ mod tests {
                 }
             };
             for (query, expected) in [
-                ("SUM(a) OVER (ORDER BY a)", WINDOW),
-                ("COUNT(*) OVER (ORDER BY a)", WINDOW),
-                ("foo(a) OVER (ORDER BY a)", WINDOW),
-                ("RANK(a) OVER (ORDER BY a)", WINDOW),
-                ("ROW_NUMBER() IGNORE NULLS OVER (ORDER BY a)", WINDOW),
-                ("LAG() OVER (ORDER BY a)", WINDOW),
-                ("LAG(a, b) OVER (ORDER BY a)", WINDOW),
-                ("LAG(a, 1, 2, 3) OVER (ORDER BY a)", WINDOW),
+                ("RANK(a) OVER (ORDER BY a)", NO_ARGS),
+                ("ROW_NUMBER() IGNORE NULLS OVER (ORDER BY a)", NULLS),
+                // a null treatment follows neither an aggregation call nor another function
+                ("SUM(a) IGNORE NULLS OVER (ORDER BY a)", NULLS),
+                ("foo(a) RESPECT NULLS OVER (ORDER BY a)", NULLS),
+                (r#""LAG"(a) IGNORE NULLS OVER (ORDER BY a)"#, NULLS),
+                ("LAG() OVER (ORDER BY a)", LEAD_LAG),
+                ("LAG(a, b) OVER (ORDER BY a)", LEAD_LAG),
+                ("LAG(a, 1, 2, 3) OVER (ORDER BY a)", LEAD_LAG),
                 // the offset must be a non-negative integer literal, also when a minus sign
                 // folds into the literal, and an integer beyond i64 (a decimal) is not one
-                ("LAG(a, -1) OVER (ORDER BY a)", WINDOW),
-                ("LAG(a, -9223372036854775808) OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, -1) OVER (ORDER BY a)", LEAD_LAG),
+                ("LAG(a, -9223372036854775808) OVER (ORDER BY a)", LEAD_LAG),
                 (
                     "LEAD(a, - 9223372036854775808, 0) OVER (ORDER BY a)",
-                    WINDOW,
+                    LEAD_LAG,
                 ),
-                ("LAG(a, 1.5) OVER (ORDER BY a)", WINDOW),
-                ("LAG(a, 99999999999999999999) OVER (ORDER BY a)", WINDOW),
+                ("LAG(a, 1.5) OVER (ORDER BY a)", LEAD_LAG),
+                ("LAG(a, 99999999999999999999) OVER (ORDER BY a)", LEAD_LAG),
                 // beyond the range of a decimal, the literal itself is the error
                 (
                     "LAG(a, 79228162514264337593543950336) OVER (ORDER BY a)",
                     "invalid literal",
                 ),
-                (r#""LAG"(a) OVER (ORDER BY a)"#, WINDOW),
                 ("ROW_NUMBER() OVER (ORDER BY PRESERVE)", PRESERVE),
                 ("ROW_NUMBER() OVER (ORDER BY a", "end of input"),
                 ("ROW_NUMBER() OVER", "end of input"),
@@ -1392,6 +1394,40 @@ mod tests {
             // the largest offset and offset 0 are accepted
             parse!("LAG(a, 9223372036854775807) OVER (ORDER BY a)");
             parse!("LEAD(a, 0, a) OVER (ORDER BY a)");
+        }
+
+        // Any call may stand before OVER, an aggregation call too; which names are window
+        // functions is left to planning (issue #783). A null treatment follows only LEAD, LAG,
+        // FIRST_VALUE, LAST_VALUE and NTH_VALUE.
+        #[test]
+        fn any_call_before_over() {
+            for query in [
+                "SUM(a) OVER (ORDER BY b)",
+                "COUNT(*) OVER (PARTITION BY a)",
+                "COUNT(DISTINCT a) OVER (PARTITION BY b)",
+                "AVG(a) OVER w",
+                "MIN(a) OVER (ORDER BY b)",
+                "MAX(a) OVER (ORDER BY b)",
+                "NTILE(4) OVER (ORDER BY a)",
+                "FIRST_VALUE(a) OVER (ORDER BY b)",
+                "LAST_VALUE(a) IGNORE NULLS OVER (ORDER BY b)",
+                "NTH_VALUE(a, 2) RESPECT NULLS OVER (ORDER BY b)",
+                "foo(a) OVER (ORDER BY a)",
+                r#""LAG"(a, b) OVER (ORDER BY a)"#,
+                "SELECT SUM(t.a) OVER (PARTITION BY t.b ORDER BY t.c) AS s FROM t",
+            ] {
+                if !query.starts_with("SELECT") {
+                    let w = window(query);
+                    let is_agg = matches!(w.call, ast::WindowFunction::CallAgg(_));
+                    let name = w.call.func_name().value.to_ascii_uppercase();
+                    assert_eq!(
+                        is_agg,
+                        matches!(name.as_str(), "SUM" | "COUNT" | "AVG" | "MIN" | "MAX"),
+                        "{query}"
+                    );
+                }
+                assert_round_trip(query);
+            }
         }
 
         // The parser does not check where a window call appears or how a window spec combines
