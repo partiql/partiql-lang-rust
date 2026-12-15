@@ -1105,7 +1105,12 @@ impl<'p> Converter<'p> {
             }
             ast::WindowFunction::Call(c) => Some(&c.node),
             // A delimited name is no aggregate: it is reported below as no window function.
-            _ => None,
+            ast::WindowFunction::CallAgg(_) => None,
+            // A kind of window function the AST may gain (the enum is non-exhaustive).
+            _ => {
+                self.not_implemented("this window function call");
+                return Err(self.window_parts(w, spec));
+            }
         };
         let known = regular
             && call.is_some()
