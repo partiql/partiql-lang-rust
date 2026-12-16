@@ -34,7 +34,7 @@ pub(super) enum DatetimeError {
     NotYetImplemented(String),
     /// A malformed datetime type (a precision outside 0 to 9, or `DATE` with a precision or a
     /// time zone); the text says why. A type that is no datetime type is `Ok(None)` instead.
-    Invalid(String),
+    Invalid(&'static str),
 }
 
 /// The written datetime type `parts`, or `None` when it is not `DATE`, `TIME` or `TIMESTAMP`.
@@ -78,13 +78,13 @@ fn written(parts: &[CustomTypePart]) -> Result<Option<Written>, DatetimeError> {
         Some([CustomTypeParam::Lit(Lit::Int64Lit(0..=9))]) => true,
         Some(_) => {
             return Err(DatetimeError::Invalid(
-                "a datetime type takes one precision, from 0 to 9".to_string(),
+                "a datetime type takes one precision, from 0 to 9",
             ))
         }
     };
     if form == Form::Date && (precision || zone != Zone::Unwritten) {
         return Err(DatetimeError::Invalid(
-            "DATE takes no precision and no time zone".to_string(),
+            "DATE takes no precision and no time zone",
         ));
     }
     Ok(Some(Written {
@@ -182,5 +182,37 @@ mod tests {
             word("ZONE", CaseInsensitive),
         ]);
         assert_eq!(is_type(&plain), Ok(Type::TimeType));
+    }
+
+    // A malformed datetime type: a precision out of range, or DATE with a time zone (the parser
+    // builds neither; an AST built by hand can).
+    #[test]
+    fn a_malformed_datetime_type_is_invalid() {
+        use ast::CaseSensitivity::CaseInsensitive;
+        let precision_12 = custom(vec![CustomTypePart::Parameterized(
+            ast::SymbolPrimitive {
+                value: "TIME".to_string(),
+                case: CaseInsensitive,
+            },
+            vec![CustomTypeParam::Lit(Lit::Int64Lit(12))],
+        )]);
+        assert_eq!(
+            is_type(&precision_12),
+            Err(DatetimeError::Invalid(
+                "a datetime type takes one precision, from 0 to 9"
+            ))
+        );
+        let zoned_date = custom(vec![
+            word("DATE", CaseInsensitive),
+            word("WITH", CaseInsensitive),
+            word("TIME", CaseInsensitive),
+            word("ZONE", CaseInsensitive),
+        ]);
+        assert_eq!(
+            is_type(&zoned_date),
+            Err(DatetimeError::Invalid(
+                "DATE takes no precision and no time zone"
+            ))
+        );
     }
 }
