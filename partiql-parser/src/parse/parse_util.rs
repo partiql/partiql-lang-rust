@@ -460,11 +460,34 @@ pub(crate) fn is_i64_min_magnitude(expr: &Expr, text: &str) -> bool {
         && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The error for a character string type written with an empty length, `CHAR()`, or with a
-/// length that is no list of values (a named or type argument, `*`).
-fn char_length_error() -> String {
+/// The error for a character string type written with an empty length, `CHAR()`, in every
+/// position.
+pub(crate) fn empty_char_length_error() -> String {
     "a character string length must be written as one or more values between the parentheses"
         .to_string()
+}
+
+/// The error for a parameter of a character string length that is not written as one may be,
+/// where the type is written as an expression (`VARCHAR(NULL)`, `VARCHAR(a.b)`, `VARCHAR(DATE)`).
+fn char_length_param_error() -> String {
+    "a parameter of a character string length must be a number, string or boolean literal, \
+     a signed number or a name"
+        .to_string()
+}
+
+/// Whether the unquoted name `name` (any case) is a character string type with a length:
+/// `CHAR`, `CHARACTER` or `VARCHAR`.
+pub(crate) fn is_char_type_name(name: &ast::SymbolPrimitive) -> bool {
+    name.case == ast::CaseSensitivity::CaseInsensitive && char_type_of_name(&name.value).is_some()
+}
+
+/// Whether the two words `first second` are a character string type with a length:
+/// `CHAR VARYING` or `CHARACTER VARYING` (any case).
+pub(crate) fn is_two_word_char_type(first: &str, second: &str) -> bool {
+    matches!(
+        two_word_type("", first, second, None),
+        Some(Ok(ast::Type::CharacterVaryingType(_)))
+    )
 }
 
 /// The character string type, [`ast::Type::CharacterType`] or [`ast::Type::CharacterVaryingType`],
@@ -519,7 +542,8 @@ fn char_length_of_args(input: &str, args: &[TypeArg]) -> Result<ast::CharLength,
     let params: Option<Vec<String>> = args.iter().map(param).collect();
     match params {
         Some(params) if !params.is_empty() => Ok(ast::CharLength { params }),
-        _ => Err(char_length_error()),
+        Some(_) => Err(empty_char_length_error()),
+        None => Err(char_length_param_error()),
     }
 }
 
@@ -652,7 +676,8 @@ pub(crate) fn cast_char_type(
             let params: Option<Vec<String>> = c.node.args.iter().map(param).collect();
             let length = match params {
                 Some(params) if !params.is_empty() => Ok(ast::CharLength { params }),
-                _ => Err(char_length_error()),
+                Some(_) => Err(empty_char_length_error()),
+                None => Err(char_length_param_error()),
             };
             Some(length.map(|n| ty(Some(n))))
         }

@@ -133,6 +133,67 @@ fn invalid_character_string_length_is_a_lowering_error() {
     }
 }
 
+// Every statement shape of the partiql-tests character string StaticAnalysisFail cases (each
+// spelling, each position, each kind of invalid length) parses, and then fails in lowering with
+// the length error, not at parse: the generated conformance tests cannot show the stage, as they
+// also pass when a statement does not parse.
+#[test]
+fn invalid_character_string_lengths_fail_in_lowering_not_at_parse() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lengths = [
+        "-1",
+        "+3",
+        "a",
+        "1.5",
+        "1e2",
+        "3, 4",
+        "0",
+        "2147483648",
+        "18446744073709551616",
+        "99999999999999999999",
+    ];
+    let one_word = ["CHAR", "CHARACTER", "VARCHAR", "char", "varchar"];
+    let two_word = ["CHAR VARYING", "CHARACTER VARYING", "character varying"];
+    let mut statements = vec![];
+    for len in lengths {
+        for ty in one_word.iter().chain(&two_word) {
+            let ty = format!("{ty}({len})");
+            statements.extend([
+                format!("CAST(5 AS {ty})"),
+                format!("CAST(5 AS MAP<{ty}, INT>)"),
+                format!("CAST(5 AS MAP<STRING, {ty}>)"),
+                format!("5 IS MAP<{ty}, INT>"),
+                format!("5 IS MAP<STRING, {ty}>"),
+                format!("CAN_CAST(5 AS {ty})"),
+                format!("CAN_LOSSLESS_CAST(5 AS {ty})"),
+                format!("TRY_CAST(5 AS {ty})"),
+                format!("CAN_CAST(5 AS MAP<{ty}, INT>)"),
+                format!("f(t: {ty})"),
+            ]);
+        }
+        for ty in one_word {
+            statements.push(format!("5 IS {ty}({len})"));
+            statements.push(format!("5 IS NOT {ty}({len})"));
+        }
+    }
+    assert_eq!(statements.len(), 10 * (8 * 10 + 5 * 2));
+    for text in &statements {
+        let parsed = partiql_parser::Parser::default()
+            .parse(text)
+            .unwrap_or_else(|e| panic!("{text} must parse: {:?}", e.errors));
+        let errs = LogicalPlanner::new(&catalog)
+            .lower(&parsed)
+            .expect_err(text)
+            .errors;
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, AstTransformError::Unknown(m)
+                if m.starts_with("the length of ") || m.contains(" takes one length"))),
+            "{text}: {errs:?}"
+        );
+    }
+}
+
 // A CAST to a type that has no plan yet, and any other call with a type argument, is not
 // implemented yet: lowering reports that, naming the type or the call, after lowering the other
 // arguments (so errors inside the operand are reported too), and goes on to report later errors.

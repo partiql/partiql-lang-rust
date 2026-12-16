@@ -27,7 +27,7 @@
 use partiql_ast::ast;
 
 use super::{int_lit, is_regular, is_sql_select, part, types, Converter, Position};
-use crate::internal::{builtin, not, Callee, LitType, Rex};
+use crate::internal::{builtin, not, Callee, CollKind, LitType, Rex};
 use crate::problems::{Problem, ProblemCode};
 use partiql_value::Value;
 
@@ -427,6 +427,23 @@ impl Converter<'_> {
     /// A call of the routine its name names, with positional arguments. The arguments of
     /// `SIZE` and `EXISTS` are not coerced to scalars (a query is the collection itself).
     fn routine(&mut self, c: &ast::Call) -> Rex {
+        // A type argument with an invalid character string length is an invalid type
+        // (`CAN_CAST(x AS VARCHAR(0))`, `f(t: CHAR(1.5))`), reported with the value arguments
+        // still planned, so that their own problems are reported too, as for `CAST` and `IS`.
+        if let Some(why) = super::interval::invalid_char_length_in_call(c) {
+            self.report(Problem::new(ProblemCode::InvalidType, why));
+            let values = c
+                .args
+                .iter()
+                .filter_map(|a| match &a.node {
+                    ast::CallArg::Positional(e) => Some(&**e),
+                    ast::CallArg::Named(n) => Some(&*n.value),
+                    _ => None,
+                })
+                .map(|e| self.expr(e))
+                .collect();
+            return Rex::Failed(Box::new(Rex::Collection(CollKind::Array, values)));
+        }
         let name = part(&c.func_name);
         let args = if name.matches("SIZE") || name.matches("EXISTS") {
             let exprs: Option<Vec<&ast::Expr>> = c
@@ -449,15 +466,7 @@ impl Converter<'_> {
                 )),
                 args,
             ),
-            // A type argument with an invalid character string length is an invalid type
-            // (`CAN_CAST(x AS VARCHAR(0))`, `f(t: CHAR(1.5))`).
-            None => match super::interval::invalid_char_length_in_call(c) {
-                Some(why) => {
-                    self.report(Problem::new(ProblemCode::InvalidType, why));
-                    Rex::Error
-                }
-                None => self.not_implemented("named or type arguments of a function call"),
-            },
+            None => self.not_implemented("named or type arguments of a function call"),
         }
     }
 

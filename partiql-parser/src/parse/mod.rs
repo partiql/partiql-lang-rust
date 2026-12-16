@@ -2119,26 +2119,63 @@ mod tests {
         fn empty_length_is_a_syntax_error() {
             for ty in [
                 "VARCHAR()",
+                "varchar()",
                 "CHAR()",
                 "CHARACTER()",
                 "CHAR VARYING()",
                 "CHARACTER VARYING()",
             ] {
-                for q in [
+                let mut positions = vec![
                     format!("CAST(x AS {ty})"),
                     format!("CAST(x AS MAP<STRING, {ty}>)"),
+                    format!("CAST(x AS MAP<{ty}, INT>)"),
+                    format!("x IS MAP<{ty}, INT>"),
                     format!("CAN_CAST(x AS {ty})"),
+                    format!("CAN_LOSSLESS_CAST(x AS {ty})"),
+                    format!("TRY_CAST(x AS {ty})"),
                     format!("f(t: {ty})"),
-                ] {
-                    assert!(parse_partiql(&q).is_err(), "{q}");
+                ];
+                // after IS, the one-word spellings (two words there read as a type and an alias)
+                if !ty.contains(' ') {
+                    positions.push(format!("x IS {ty}"));
+                    positions.push(format!("x IS NOT {ty}"));
+                }
+                for q in positions {
+                    let errors = errors(&q);
+                    assert!(errors.contains(EMPTY), "{q}: {errors}");
                 }
             }
-            for q in ["x IS VARCHAR()", "x IS NOT CHAR()", "CAST(x AS VARCHAR())"] {
-                assert!(errors(q).contains(EMPTY), "{q}");
+            // other names keep the unexpected `)`
+            for q in [
+                "CAST(x AS MAP<DECIMAL(), INT>)",
+                "CAST(x AS MAP<\"VARCHAR\"(), INT>)",
+                "CAST(x AS DOUBLE PRECISION())",
+            ] {
+                let errors = errors(q);
+                assert!(
+                    !errors.contains(EMPTY) && errors.contains(')'),
+                    "{q}: {errors}"
+                );
             }
-            // a length that is no list of values
-            for q in ["CAST(x AS VARCHAR(*))", "CAST(x AS VARCHAR(n: 3))"] {
-                assert!(parse_partiql(q).is_err(), "{q}");
+        }
+
+        // A parameter that is no length, where the type is written as an expression, says so.
+        #[test]
+        fn not_a_length_parameter() {
+            const PARAM: &str = "a parameter of a character string length must be a number, \
+                string or boolean literal, a signed number or a name";
+            for len in [
+                "NULL", "MISSING", "\"a\"", "`1`", "@a", "((1))", "a.b", "DATE", "*", "n: 3",
+            ] {
+                for q in [
+                    format!("CAST(x AS VARCHAR({len}))"),
+                    format!("x IS NOT CHAR({len})"),
+                    format!("f(t: CHARACTER({len}))"),
+                    format!("TRY_CAST(x AS VARCHAR(3, {len}))"),
+                ] {
+                    let errors = errors(&q);
+                    assert!(errors.contains(PARAM), "{q}: {errors}");
+                }
             }
         }
 

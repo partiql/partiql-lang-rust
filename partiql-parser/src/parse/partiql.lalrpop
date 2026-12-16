@@ -30,6 +30,9 @@ use crate::parse::parse_util::{
     named_type,
     bare_map_var,
     two_word_type,
+    empty_char_length_error,
+    is_char_type_name,
+    is_two_word_char_type,
     named_type_args,
     is_char_type_test,
     TypeArg,
@@ -2189,6 +2192,15 @@ MapTypeArg: ast::Type = {
     <IntervalTypeName>,
     <MapTypeName>,
     <TwoWordTypeName>,
+    // an empty length, `VARCHAR()`, has the error it has in every position; for any other name
+    // the `)` is unexpected
+    <lo:@L> <name:TypeIdent> "(" <pl:@L> ")" <ph:@R> <hi:@R> =>? Err(if is_char_type_name(&name) {
+        lpop::ParseError::User{
+            error: ParseError::SyntaxError(empty_char_length_error().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        }
+    } else {
+        lpop::ParseError::UnrecognizedToken{ token: (pl, lexer::Token::CloseParen, ph), expected: vec![] }
+    }),
     // a character string length is kept as written, e.g. `VARCHAR(-1)` or `VARCHAR(a)`, and
     // checked in planning
     <lo:@L> <name:TypeIdent> <args:("(" <CommaSepPlus<WrittenTypeParam>> ")")?> <hi:@R> =>? named_type(input, name, args)
@@ -2208,6 +2220,18 @@ TypeIdent: ast::SymbolPrimitive = {
 // made of two words that are not keywords here; a length is kept as written, e.g.
 // `CHAR VARYING(-1)`, and checked in planning
 TwoWordTypeName: ast::Type = {
+    // an empty length, `CHAR VARYING()`, has the error it has in every position
+    <lo:@L> <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> "(" <pl:@L> ")" <ph:@R> <hi:@R> =>?
+        Err(if is_two_word_char_type(a, b) {
+            lpop::ParseError::User{
+                error: ParseError::SyntaxError(empty_char_length_error().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            }
+        } else if two_word_type(input, a, b, None).is_some() {
+            lpop::ParseError::UnrecognizedToken{ token: (pl, lexer::Token::CloseParen, ph), expected: vec![] }
+        } else {
+            // two words that are no type: the second is an unexpected token
+            lpop::ParseError::UnrecognizedToken{ token: (bl, lexer::Token::UnquotedIdent(b), br), expected: vec![] }
+        }),
     <lo:@L> <a:"UnquotedIdent"> <bl:@L> <b:"UnquotedIdent"> <br:@R> <args:("(" <CommaSepPlus<WrittenTypeParam>> ")")?> <hi:@R> =>?
         match two_word_type(input, a, b, args) {
             Some(Ok(ty)) => Ok(ty),

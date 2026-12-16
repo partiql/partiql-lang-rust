@@ -789,6 +789,23 @@ fn character_string_lengths_are_checked() {
             "{sql}: {problems:?}"
         );
     }
+    // the other arguments are still planned, so that their own problems are reported too, in
+    // every position
+    for sql in [
+        "CAST(no_such_fn(1) AS VARCHAR(0))",
+        "no_such_fn(1) IS VARCHAR(0)",
+        "CAN_CAST(no_such_fn(1) AS VARCHAR(0))",
+        "CAN_LOSSLESS_CAST(no_such_fn(1) AS CHAR(1.5))",
+        "TRY_CAST(no_such_fn(1) AS VARCHAR(a))",
+        "f(no_such_fn(1), t: VARCHAR(0))",
+    ] {
+        let codes: Vec<_> = plan_messages(sql).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(
+            codes,
+            [ProblemCode::InvalidType, ProblemCode::FunctionNotFound],
+            "{sql}"
+        );
+    }
     // a valid length still plans, leading zeros and the largest length included
     for sql in [
         "CAST('a' AS VARCHAR(03))",
