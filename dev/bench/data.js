@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797449657159,
+  "lastUpdate": 1797452697631,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -68491,6 +68491,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15299,
             "range": "± 82",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "40360967+johnedquinn@users.noreply.github.com",
+            "name": "John Ed Quinn",
+            "username": "johnedquinn"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9696525155c76e572f59f66f7900ba9c54a92875",
+          "message": "ci(conformance): publish legacy and VM conformance badges to the README (#850)\n\n* ci(conformance): publish legacy and VM conformance badges to the README\n\nRun the partiql-vm conformance suite on pushes as well as PRs, generate\nshields.io endpoint JSON for both engines with a new `generate_badge`\nbin, and publish them to `conformance/` on gh-pages from a separate\njob that is the only one with contents: write and runs no repo code.\n\n* ci(conformance): only publish badges for complete runs\n\n`generate_badge` now reads the raw `cargo test` JSON and refuses to write\na badge unless every test suite that started also finished, so a compile\nfailure or abort leaves the published badge unchanged. Badge steps are\ncontinue-on-error, the VM suite only runs on PRs and main, only the run\nfor the tip of main publishes, and the badges name the crates.\n\n* ci(conformance): run only the conformance target; tighten badge tests\n\nSelect `--test mod` so reports and badges count only conformance tests,\nbuild the VM report only on PRs (the badge reads the raw results), assert\nthe exact `count_tests` errors, and note the fallback arm in `badge`.",
+          "timestamp": "2026-12-16T12:10:18-08:00",
+          "tree_id": "e36b0580b0c4f12234a2471021988caa9f09d05b",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/9696525155c76e572f59f66f7900ba9c54a92875"
+        },
+        "date": 1797452695836,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 526254,
+            "range": "± 5518",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 815967,
+            "range": "± 6344",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 784359,
+            "range": "± 5131",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 813468,
+            "range": "± 5053",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 787914,
+            "range": "± 5191",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 815170,
+            "range": "± 6005",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 798663,
+            "range": "± 4869",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 822532,
+            "range": "± 5574",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 789544,
+            "range": "± 5653",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 815555,
+            "range": "± 4909",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1029510,
+            "range": "± 7804",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1330774,
+            "range": "± 8698",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1850404,
+            "range": "± 11801",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1172395,
+            "range": "± 8468",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1482266,
+            "range": "± 9698",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2003805,
+            "range": "± 12922",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3863,
+            "range": "± 47",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 35678,
+            "range": "± 294",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 71288,
+            "range": "± 814",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1111,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15089,
+            "range": "± 133",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 30770,
+            "range": "± 188",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 50097,
+            "range": "± 371",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 780838,
+            "range": "± 3891",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1566452,
+            "range": "± 9357",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12598188,
+            "range": "± 77274",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 78140434,
+            "range": "± 702892",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 153824662,
+            "range": "± 916535",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 516903669,
+            "range": "± 5651816",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 388740915,
+            "range": "± 1436540",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7690,
+            "range": "± 63",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2219,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 238,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 19,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 568,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1717,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5182,
+            "range": "± 33",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13413,
+            "range": "± 123",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 19919,
+            "range": "± 191",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 16737,
+            "range": "± 104",
             "unit": "ns/iter"
           }
         ]
