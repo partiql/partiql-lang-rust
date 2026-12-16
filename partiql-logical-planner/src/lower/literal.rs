@@ -635,22 +635,53 @@ mod tests {
         assert!(dt("1 2", range(F::Hour, None, F::Day, None)).is_err());
         assert!(dt("1-2", range(F::Year, None, F::Day, None)).is_err());
         assert!(dt("99999999999999999999999", single(F::Day, Some(9), None)).is_err());
-        // Precisions the parser does not make, in an AST built by hand, are rejected.
-        for q in [
-            single(F::Day, Some(12), None),
-            single(F::Day, Some(0), None),
-            single(F::Second, Some(2), Some(10)),
-            range(F::Day, Some(10), F::Hour, None),
-            range(F::Day, None, F::Second, Some(12)),
+        // Precisions the parser does not make, in an AST built by hand, are rejected. Each text
+        // matches its qualifier, so that without the check the literal would be accepted (or
+        // fail with another message).
+        for (text, q, why) in [
+            (
+                "1",
+                single(F::Day, Some(12), None),
+                "leading field precision 12 is not from 1 to 9",
+            ),
+            (
+                "1",
+                single(F::Day, Some(0), None),
+                "leading field precision 0 is not from 1 to 9",
+            ),
+            (
+                "1",
+                single(F::Second, Some(2), Some(10)),
+                "fractional seconds precision 10 is not from 0 to 9",
+            ),
+            (
+                "1 1",
+                range(F::Day, Some(10), F::Hour, None),
+                "leading field precision 10 is not from 1 to 9",
+            ),
+            (
+                "1 1:1:1",
+                range(F::Day, None, F::Second, Some(12)),
+                "fractional seconds precision 12 is not from 0 to 9",
+            ),
             // A fractional precision on a field other than SECOND.
-            single(F::Day, Some(2), Some(3)),
-            range(F::Day, None, F::Hour, Some(3)),
+            (
+                "1",
+                single(F::Day, Some(2), Some(3)),
+                "only a SECOND field takes a fractional seconds precision",
+            ),
+            (
+                "1 1",
+                range(F::Day, None, F::Hour, Some(3)),
+                "only a SECOND field takes a fractional seconds precision",
+            ),
         ] {
-            assert!(
-                matches!(interval("1", &q), Err(AstTransformError::Literal { .. }))
-                    || matches!(interval("1 1", &q), Err(AstTransformError::Literal { .. })),
-                "{q:?}"
-            );
+            match interval(text, &q) {
+                Err(AstTransformError::Literal { error, .. }) => {
+                    assert!(error.contains(why), "{q:?}: {error}")
+                }
+                other => panic!("{q:?} '{text}': {other:?}"),
+            }
         }
         // A field too long for its precision says how to write it.
         let message = |text, q| format!("{:?}", interval(text, &q).unwrap_err());
