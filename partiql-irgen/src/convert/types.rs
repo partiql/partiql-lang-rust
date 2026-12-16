@@ -239,6 +239,11 @@ fn named(name: &str, params: &[u64]) -> Result<PartiqlShape, TypeError> {
     }
 }
 
+/// Whether `n` is a valid character string length, 1 to [`MAX_LENGTH`].
+pub(super) fn is_valid_length(n: u32) -> bool {
+    (1..=MAX_LENGTH).contains(&u64::from(n))
+}
+
 /// The error for a string type `name` whose length is outside 1 to [`MAX_LENGTH`]. A character
 /// string type is named `CHAR` or `VARCHAR`, whatever spelling was written (`CHAR VARYING` is
 /// `VARCHAR`), as the syntax tree keeps no spelling.

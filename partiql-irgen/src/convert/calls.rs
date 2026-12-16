@@ -213,15 +213,15 @@ impl Converter<'_> {
     /// `value IS [NOT] <type>` written with the type as a type.
     pub(super) fn is_type_node(&mut self, t: &ast::IsType) -> Rex {
         use ast::Type as T;
+        // A character string length outside 1 to 2147483647 (a 0, which parses, or one past the
+        // largest, in a tree built by hand) is an invalid type with the message a `CAST` target
+        // has, as is an invalid interval qualifier; reported with the operand planned.
+        if let T::CharacterType(_) | T::CharacterVaryingType(_) = &t.ty {
+            if let Some(why) = super::interval::invalid_in_type(&t.ty) {
+                return self.invalid_type(why, &t.value);
+            }
+        }
         let (name, params): (&str, Vec<Option<i64>>) = match &t.ty {
-            // a length of 0 parses, and is an invalid type with the message a `CAST` target
-            // has, reported with the operand planned
-            T::CharacterType(Some(0)) => {
-                return self.invalid_type(types::length_out_of_range("CHAR"), &t.value);
-            }
-            T::CharacterVaryingType(Some(0)) => {
-                return self.invalid_type(types::length_out_of_range("VARCHAR"), &t.value);
-            }
             T::CharacterType(n) => ("CHAR", vec![n.map(i64::from)]),
             T::CharacterVaryingType(n) => ("VARCHAR", vec![n.map(i64::from)]),
             T::BooleanType => ("BOOLEAN", vec![]),
@@ -304,7 +304,8 @@ impl Converter<'_> {
                 }
             }
             T::IntervalType(_) | T::MapType(..) => {
-                // Not handled yet, once their interval qualifiers are checked. An invalid one is
+                // Not handled yet, once their interval qualifiers and character string lengths
+                // are checked. An invalid one is
                 // reported with the operand planned, so that its own problems are reported too,
                 // as for an invalid `TIME(p)` above.
                 if let Some(why) = super::interval::invalid_in_type(&t.ty) {

@@ -203,15 +203,18 @@ fn check(first: Vec<Node<'_>>) -> Result<(), IntervalError> {
     while let Some(node) = pending.pop() {
         match node {
             Node::Type(ast::Type::IntervalType(q)) => check_qualifier(q)?,
-            // A character string length of 0 parses, and is an invalid type here too (in a `MAP`
-            // key or value type, the one place parsed text puts a character string type under
-            // another type), as in a `CAST` target.
-            Node::Type(ast::Type::CharacterType(Some(0))) => {
+            // A character string length of 0 (which parses), or one past the largest (in a tree
+            // built by hand), is an invalid type, as in a `CAST` target: at the top of the type,
+            // and in a `MAP` key or value type, the one place parsed text puts a character string
+            // type under another type.
+            Node::Type(ast::Type::CharacterType(Some(n))) if !super::types::is_valid_length(*n) => {
                 return Err(IntervalError::Invalid(super::types::length_out_of_range(
                     "CHAR",
                 )))
             }
-            Node::Type(ast::Type::CharacterVaryingType(Some(0))) => {
+            Node::Type(ast::Type::CharacterVaryingType(Some(n)))
+                if !super::types::is_valid_length(*n) =>
+            {
                 return Err(IntervalError::Invalid(super::types::length_out_of_range(
                     "VARCHAR",
                 )))

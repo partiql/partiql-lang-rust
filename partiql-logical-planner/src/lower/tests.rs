@@ -85,6 +85,53 @@ fn zero_character_string_length_is_a_lowering_error() {
     assert!(LogicalPlanner::new(&catalog).lower(&parsed).is_ok());
 }
 
+// A syntax tree built by hand (or deserialized) can hold a length past 2147483647, which the
+// parser never builds; a CAST to it is the same lowering error as a length of 0, so both
+// planners reject the same range.
+#[test]
+fn a_hand_built_character_string_length_past_the_largest_is_a_lowering_error() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    for (sql, n, message) in [
+        (
+            "CAST(5 AS VARCHAR(1))",
+            2_147_483_648u32,
+            "the length of VARCHAR must be from 1 to 2147483647",
+        ),
+        (
+            "CAST(5 AS CHAR(1))",
+            u32::MAX,
+            "the length of CHAR must be from 1 to 2147483647",
+        ),
+    ] {
+        let mut parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+        let ast::Statement::Query(q) = &mut parsed.statements[0].node else {
+            panic!("not a query")
+        };
+        let ast::QuerySet::Expr(e) = &mut q.query.node.set.node else {
+            panic!("not an expression")
+        };
+        let ast::Expr::Call(c) = &mut **e else {
+            panic!("not a call: {e:?}")
+        };
+        let ast::CallArg::NamedType(t) = &mut c.node.args[1].node else {
+            panic!("not a type argument")
+        };
+        t.ty = match t.ty {
+            ast::Type::CharacterType(_) => ast::Type::CharacterType(Some(n)),
+            _ => ast::Type::CharacterVaryingType(Some(n)),
+        };
+        let errs = LogicalPlanner::new(&catalog)
+            .lower(&parsed)
+            .expect_err(sql)
+            .errors;
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, AstTransformError::Unknown(m) if m == message)),
+            "{sql} with {n}: {errs:?}"
+        );
+    }
+}
+
 // A CAST to a type that has no plan yet, and any other call with a type argument, is not
 // implemented yet: lowering reports that, naming the type or the call, after lowering the other
 // arguments (so errors inside the operand are reported too), and goes on to report later errors.

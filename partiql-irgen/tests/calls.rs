@@ -800,6 +800,64 @@ fn a_zero_character_string_length_is_an_invalid_type() {
     );
 }
 
+/// A syntax tree built by hand (or deserialized) can hold a length past 2147483647, which the
+/// parser never builds; after `IS` it is the same invalid type as a length of 0, as in a `CAST`
+/// target.
+#[test]
+fn a_hand_built_character_string_length_past_the_largest_is_an_invalid_type() {
+    use partiql_ast::ast;
+    for (sql, n, message) in [
+        (
+            "5 IS VARCHAR(1)",
+            2_147_483_648u32,
+            "the length of VARCHAR must be from 1 to 2147483647",
+        ),
+        (
+            "5 IS NOT CHAR(1)",
+            u32::MAX,
+            "the length of CHAR must be from 1 to 2147483647",
+        ),
+        (
+            "CAST(5 AS VARCHAR(1))",
+            2_147_483_648u32,
+            "the length of VARCHAR must be from 1 to 2147483647",
+        ),
+    ] {
+        let mut parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+        let ast::Statement::Query(q) = &mut parsed.statements[0].node else {
+            panic!("not a query")
+        };
+        let ast::QuerySet::Expr(e) = &mut q.query.node.set.node else {
+            panic!("not an expression")
+        };
+        let ty = match &mut **e {
+            ast::Expr::IsType(is) => &mut is.node.ty,
+            ast::Expr::Call(c) => match &mut c.node.args[1].node {
+                ast::CallArg::NamedType(t) => &mut t.ty,
+                other => panic!("not a type argument: {other:?}"),
+            },
+            other => panic!("not IS or CAST: {other:?}"),
+        };
+        *ty = match ty {
+            ast::Type::CharacterType(_) => ast::Type::CharacterType(Some(n)),
+            _ => ast::Type::CharacterVaryingType(Some(n)),
+        };
+        let mut problems = Collector::default();
+        Planner::default()
+            .plan_statement(&session(), &parsed.statements[0].node, &mut problems)
+            .unwrap();
+        let first = problems
+            .problems
+            .first()
+            .map(|p| (p.code(), p.message().to_string()));
+        assert_eq!(
+            first,
+            Some((ProblemCode::InvalidType, message.to_string())),
+            "{sql} with {n}"
+        );
+    }
+}
+
 #[test]
 fn type_parameters_out_of_range_are_reported() {
     for sql in [
