@@ -3550,6 +3550,25 @@ mod tests {
             }
         }
 
+        /// `PATH_LENGTH` (SQL/PGQ §6.10) takes one expression, which the graph analysis pass
+        /// checks names a path variable.
+        #[test]
+        fn path_length() {
+            let call = element_call("PATH_LENGTH(p)");
+            assert_eq!(call.func, ast::GraphElementFn::PathLength);
+            assert_eq!(call.args.len(), 1);
+            assert!(matches!(*call.args[0], ast::Expr::VarRef(_)));
+            assert_eq!(
+                element_call("path_length(p.x)").func,
+                ast::GraphElementFn::PathLength
+            );
+            assert_round_trip(
+                "SELECT r.n FROM GRAPH_TABLE (g MATCH p = TRAIL (a) -[e]-> {0,5} (b) COLUMNS (PATH_LENGTH(p) AS n)) AS r",
+            );
+            syntax_error("PATH_LENGTH()", r#"token: ")""#);
+            syntax_error("PATH_LENGTH(p, q)", r#"token: ",""#);
+        }
+
         /// `SAME` and `ALL_DIFFERENT` take two or more element variables (§8.5, §8.6).
         #[test]
         fn element_functions_need_arguments() {

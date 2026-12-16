@@ -619,9 +619,10 @@ impl PrettyDoc for GraphElementCall {
                 .group()
         };
         match func {
-            GraphElementFn::ElementId | GraphElementFn::Same | GraphElementFn::AllDifferent => {
-                call(None)
-            }
+            GraphElementFn::ElementId
+            | GraphElementFn::Same
+            | GraphElementFn::AllDifferent
+            | GraphElementFn::PathLength => call(None),
             GraphElementFn::PropertyExists(name) => call(Some(name)),
             GraphElementFn::IsLabeled { label, not } => {
                 let value = match args.first() {
