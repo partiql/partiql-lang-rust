@@ -651,6 +651,11 @@ mod tests {
             ),
             (
                 "1",
+                single(F::Year, Some(10), None),
+                "leading field precision 10 is not from 1 to 9",
+            ),
+            (
+                "1",
                 single(F::Second, Some(2), Some(10)),
                 "fractional seconds precision 10 is not from 0 to 9",
             ),
@@ -678,7 +683,7 @@ mod tests {
         ] {
             match interval(text, &q) {
                 Err(AstTransformError::Literal { error, .. }) => {
-                    assert!(error.contains(why), "{q:?}: {error}")
+                    assert!(error.contains(why), "{q:?} '{text}': {error}")
                 }
                 other => panic!("{q:?} '{text}': {other:?}"),
             }
