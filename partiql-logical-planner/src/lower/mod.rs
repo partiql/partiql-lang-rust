@@ -7,6 +7,7 @@
 
 mod cast;
 mod expr;
+mod literal;
 mod scope;
 #[cfg(test)]
 mod tests;
@@ -179,6 +180,10 @@ impl<'a> Lowerer<'a> {
     fn lower_query_set(&mut self, set: &QuerySet, outer: Option<&Scope<'_>>) -> Result<OpId> {
         match set {
             QuerySet::BagOp(bag_op) => {
+                // Lowering does not check that the two sides' schemas are compatible
+                // (`SELECT 1 UNION SELECT DATE '2024-01-01'` is planned and evaluated); the
+                // partiql-tests case `set op static analysis UNION INT and DATE` expects it to
+                // fail when planned.
                 let bag_op = &bag_op.node;
                 let lhs = self.lower_query(&bag_op.lhs.node, outer)?;
                 let rhs = self.lower_query(&bag_op.rhs.node, outer)?;

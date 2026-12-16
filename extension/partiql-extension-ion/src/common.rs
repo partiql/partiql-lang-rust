@@ -18,6 +18,16 @@ pub(crate) const TIME_ANNOT: &str = "$time";
 pub(crate) const DATE_ANNOT: &str = "$date";
 pub(crate) const MISSING_ANNOT: &str = "$missing";
 pub(crate) const GRAPH_ANNOT: &str = "$graph";
+/// A year-month interval, `$interval_ym::{sign: "+", years: 1, months: 2}`, as partiql-tests
+/// writes one.
+pub(crate) const INTERVAL_YM_ANNOT: &str = "$interval_ym";
+/// A day-time interval, `$interval_dt::{sign: "-", days: 1, hours: 2, minutes: 3, seconds: 4,
+/// nanos: 5}`, as partiql-tests writes one.
+pub(crate) const INTERVAL_DT_ANNOT: &str = "$interval_dt";
+pub(crate) const INTERVAL_SIGN_KEY: &str = "sign";
+/// The field names of a year-month interval, then of a day-time one, after `sign`.
+pub(crate) const INTERVAL_YM_KEYS: [&str; 2] = ["years", "months"];
+pub(crate) const INTERVAL_DT_KEYS: [&str; 5] = ["days", "hours", "minutes", "seconds", "nanos"];
 pub(crate) const TIME_PART_HOUR_KEY: &str = "hour";
 pub(crate) const TIME_PART_MINUTE_KEY: &str = "minute";
 pub(crate) const TIME_PART_SECOND_KEY: &str = "second";

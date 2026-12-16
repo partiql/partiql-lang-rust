@@ -144,6 +144,8 @@ fn main() {
 }
 ```
 
+To query property graphs with SQL/PGQ `GRAPH_TABLE`, see [Graph queries](docs/graph-queries.md).
+
 ## Getting help
 
 - Questions and bug reports: [GitHub issues](https://github.com/partiql/partiql-lang-rust/issues)

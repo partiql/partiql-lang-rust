@@ -18,6 +18,7 @@ pub enum ValueType {
     Date,
     Time,
     Timestamp,
+    Interval,
     Variant,
 }
 
@@ -104,6 +105,7 @@ impl<'a> ValueView<'a> {
             ValueRef::Date(_) => ValueType::Date,
             ValueRef::Time(_) => ValueType::Time,
             ValueRef::Timestamp(_) => ValueType::Timestamp,
+            ValueRef::Interval(_) => ValueType::Interval,
             ValueRef::Variant(_, _) => ValueType::Variant,
         }
     }
@@ -215,6 +217,17 @@ impl<'a> ValueView<'a> {
             ValueRef::Timestamp(t) => Ok(t),
             _ => Err(EngineError::TypeError(format!(
                 "expected Timestamp, got {:?}",
+                self.get_type()
+            ))),
+        }
+    }
+
+    /// Get an interval
+    pub fn get_interval(&self) -> Result<partiql_value::Interval> {
+        match self.current {
+            ValueRef::Interval(i) => Ok(i),
+            _ => Err(EngineError::TypeError(format!(
+                "expected Interval, got {:?}",
                 self.get_type()
             ))),
         }

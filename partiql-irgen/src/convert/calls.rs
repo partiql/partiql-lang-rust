@@ -213,6 +213,14 @@ impl Converter<'_> {
     /// `value IS [NOT] <type>` written with the type as a type.
     pub(super) fn is_type_node(&mut self, t: &ast::IsType) -> Rex {
         use ast::Type as T;
+        // A character string length outside 1 to 2147483647 (a 0, which parses, or one past the
+        // largest, in a tree built by hand) is an invalid type with the message a `CAST` target
+        // has, as is an invalid interval qualifier; reported with the operand planned.
+        if let T::CharacterType(_) | T::CharacterVaryingType(_) = &t.ty {
+            if let Some(why) = super::interval::invalid_in_type(&t.ty) {
+                return self.invalid_type(why, &t.value);
+            }
+        }
         let (name, params): (&str, Vec<Option<i64>>) = match &t.ty {
             T::CharacterType(n) => ("CHAR", vec![n.map(i64::from)]),
             T::CharacterVaryingType(n) => ("VARCHAR", vec![n.map(i64::from)]),
@@ -296,9 +304,9 @@ impl Converter<'_> {
                 }
             }
             T::IntervalType(_) | T::MapType(..) => {
-                // Not handled yet, once their interval qualifiers are checked. An invalid one is
-                // reported with the operand planned, so that its own problems are reported too,
-                // as for an invalid `TIME(p)` above.
+                // Not handled yet, once their interval qualifiers and character string lengths
+                // are checked. An invalid one is reported with the operand planned, so that its
+                // own problems are reported too, as for an invalid `TIME(p)` above.
                 if let Some(why) = super::interval::invalid_in_type(&t.ty) {
                     return self.invalid_type(why, &t.value);
                 }
@@ -441,6 +449,10 @@ impl Converter<'_> {
                 )),
                 args,
             ),
+            // TODO: a character string length of 0 in a type argument of a top-level call
+            // (`CAN_CAST(x AS VARCHAR(0))`, `TRY_CAST`, `CAN_LOSSLESS_CAST`, `f(t: CHAR(0))`) is
+            // reported as not implemented with the call, not as an invalid type, until such calls
+            // are planned.
             None => self.not_implemented("named or type arguments of a function call"),
         }
     }

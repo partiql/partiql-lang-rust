@@ -6,7 +6,7 @@ use std::hash::Hash;
 use rust_decimal::Decimal as RustDecimal;
 
 use crate::variant::Variant;
-use crate::{tuple, Bag, BindingIntoIter, BindingIter, DateTime, Graph, List, Tuple};
+use crate::{tuple, Bag, BindingIntoIter, BindingIter, DateTime, Graph, Interval, List, Tuple};
 use rust_decimal::prelude::FromPrimitive;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,8 @@ pub enum Value {
     String(Box<String>),
     Blob(Box<Vec<u8>>),
     DateTime(Box<DateTime>),
+    /// A year-month or day-time interval.
+    Interval(Box<Interval>),
     List(Box<List>),
     Bag(Box<Bag>),
     Tuple(Box<Tuple>),
@@ -327,6 +329,7 @@ impl Debug for Value {
                 write!(f, "'")
             }
             Value::DateTime(t) => Debug::fmt(&t, f),
+            Value::Interval(i) => Debug::fmt(&i, f),
             Value::List(l) => Debug::fmt(&l, f),
             Value::Bag(b) => Debug::fmt(&b, f),
             Value::Tuple(t) => Debug::fmt(&t, f),
@@ -434,6 +437,10 @@ impl Ord for Value {
             (Value::DateTime(l), Value::DateTime(r)) => l.cmp(r),
             (Value::DateTime(_), _) => Ordering::Less,
             (_, Value::DateTime(_)) => Ordering::Greater,
+
+            (Value::Interval(l), Value::Interval(r)) => l.cmp(r),
+            (Value::Interval(_), _) => Ordering::Less,
+            (_, Value::Interval(_)) => Ordering::Greater,
 
             (Value::String(l), Value::String(r)) => l.cmp(r),
             (Value::String(_), _) => Ordering::Less,
@@ -592,6 +599,13 @@ impl From<DateTime> for Value {
     #[inline]
     fn from(t: DateTime) -> Self {
         Value::DateTime(Box::new(t))
+    }
+}
+
+impl From<Interval> for Value {
+    #[inline]
+    fn from(i: Interval) -> Self {
+        Value::Interval(Box::new(i))
     }
 }
 

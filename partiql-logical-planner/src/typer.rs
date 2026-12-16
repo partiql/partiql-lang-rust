@@ -4,8 +4,8 @@ use partiql_ast::ast::{CaseSensitivity, SymbolPrimitive};
 use partiql_catalog::catalog::SharedCatalog;
 use partiql_logical::{BindingsOp, Lit, LogicalPlan, OpId, PathComponent, ValueExpr, VarRefType};
 use partiql_types::{
-    type_array, type_bag, type_bool, type_decimal, type_dynamic, type_float64, type_int,
-    type_string, type_struct, ArrayType, BagType, PartiqlShape, PartiqlShapeBuilder,
+    type_array, type_bag, type_bool, type_datetime, type_decimal, type_dynamic, type_float64,
+    type_int, type_string, type_struct, ArrayType, BagType, PartiqlShape, PartiqlShapeBuilder,
     ShapeResultError, Static, StructConstraint, StructField, StructType,
 };
 use partiql_value::BindingsName;
@@ -376,6 +376,9 @@ impl<'c> PlanTyper<'c> {
                     Lit::Struct(_) => type_struct!(self.bld),
                     Lit::Bag(_) => type_bag!(self.bld),
                     Lit::List(_) => type_array!(self.bld),
+                    Lit::DateTime(_) => type_datetime!(self.bld),
+                    // partiql-types has no interval type yet.
+                    Lit::Interval(_) => type_dynamic!(self.bld),
                     _ => {
                         self.errors
                             .push(TypingError::NotYetImplemented("literal variant".into()));
@@ -915,6 +918,30 @@ mod tests {
                 TypingError::IllegalState(err2.to_string()),
             ],
         );
+    }
+
+    #[test]
+    fn datetime_and_interval_literals() {
+        let mut bld = PartiqlNoIdShapeBuilder::default();
+        let mut field_type = |query: &str| {
+            let schema = create_customer_schema(true, IndexSet::new(), &mut bld);
+            let entry = TypeEnvEntry::new("customers", &[], schema);
+            let shape = type_query(TypingMode::Strict, query, entry).expect(query);
+            let Static::Bag(bag) = shape.expect_static().expect("static").ty().clone() else {
+                panic!("{query}: not a bag");
+            };
+            let row = bag.element_type().expect_struct().expect("a struct");
+            let field = row.fields().next().expect("a field").clone();
+            field.ty().clone()
+        };
+        let date = field_type("SELECT DATE '2023-01-01' AS x FROM customers");
+        assert!(
+            matches!(&date, PartiqlShape::Static(s) if *s.ty() == Static::DateTime),
+            "{date:?}"
+        );
+        // partiql-types has no interval type: an interval literal is dynamic.
+        let interval = field_type("SELECT INTERVAL '1' DAY AS x FROM customers");
+        assert_eq!(interval, PartiqlShape::Dynamic);
     }
 
     fn assert_err(result: Result<(), TypeErr>, expected_errors: Vec<TypingError>) {

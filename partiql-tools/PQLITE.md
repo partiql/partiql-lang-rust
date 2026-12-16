@@ -79,8 +79,6 @@ after upgrading pqlite.
 
 ## Usage
 
-As of August 18th 2026, Ingestion Functions (`curl()`,`read()`,`stdin()`,`exec()`) are present on `feat/pqlite-ingestion-functions` branch. There is an open PR for this ([#661](https://github.com/partiql/partiql-lang-rust/pull/661)), and switching to that branch will allow for usage of these functions.
-
 **Build**
 
 ```
@@ -170,8 +168,33 @@ mem(rows, cols)      generated integer data (cols named 'a', 'b'; use cols<=2)
 read(path)           JSON or Ion from a file
 stdin()              JSON or Ion from stdin
 exec(command)        sh -c <command>, read stdout
-curl(url)            HTTPS GET, read body
+curl(url)            HTTP GET, read body
 ```
+
+`read()`, `stdin()`, `exec()` and `curl()` read JSON or Ion: a stream of objects (as in JSON
+Lines) or a top-level array of them, each object a row. A null holds no row; any other value
+where a row should be is an error. Values nest at most 128 levels deep.
+
+`stdin()` reads piped input only (`cat rows.json | pqlite exec "SELECT * FROM stdin()"`); it
+is an error when stdin is a terminal, as in the REPL.
+
+`curl()` is a plain GET, with no options (headers, methods, auth): it follows redirects,
+times out after 30 s for the whole request, and reads at most 1 GiB of body. To send more,
+run `curl` itself through `exec()`. An `https://` URL is never redirected to plain `http://`.
+HTTPS trusts the OS's root certificates; `SSL_CERT_FILE` (a PEM bundle) or `SSL_CERT_DIR`
+picks others. If none are found (a container without a CA bundle), HTTPS fails with `no root
+certificates found in the OS's store`: install one (`ca-certificates`) or set
+`SSL_CERT_FILE`. They are loaded once per process.
+
+A join reads its inner side once per outer row. `stdin()`, `exec()` and `curl()` read their
+source only once, and replay its bytes for a later read: `exec()` and `curl()` within the
+statement, `stdin()` for the whole process. They keep up to 64 MiB for this; past that, or
+if the first read stopped early (`LIMIT`), a second read is an error. Load such a source
+into a table first to read it more than once (`CREATE TABLE t AS SELECT * FROM stdin()`).
+
+**Queries run commands.** `exec()` runs any shell command and `curl()` fetches any URL, as
+the user running pqlite, from the text of a query alone. Treat a query you did not write,
+such as one that a script or an agent builds, as you would a shell script.
 
 **Examples**
 
@@ -229,7 +252,8 @@ partiql-tools/
 │   ├── storage.rs              # HeedDB: LMDB env, tables, writers
 │   ├── catalog.rs              # HeedTableSource (chunked reader), metadata
 │   ├── row_codec.rs            # tagged binary row format
-│   ├── common.rs               # parse/lower helpers; mem, rand, scan_ion table functions
+│   ├── common.rs               # parse/lower helpers; mem, table-function stubs
+│   ├── ingest.rs               # read, stdin, exec, curl: JSON/Ion decoder and byte sources
 │   └── lib.rs
 └── tests/
     ├── pqlite_cli.rs           # CLI integration tests via subprocess

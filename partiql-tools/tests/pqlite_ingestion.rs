@@ -1,0 +1,438 @@
+//! End-to-end tests for `read`, `stdin`, `exec`, `curl`.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PQLITE: &str = env!("CARGO_BIN_EXE_pqlite");
+
+fn run_exec(query: &str) -> (bool, String, String) {
+    let out = Command::new(PQLITE)
+        .arg("exec")
+        .arg(query)
+        .output()
+        .expect("failed to spawn pqlite");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn run_with_stdin(query: &str, input: &[u8]) -> (bool, String, String) {
+    let mut child = Command::new(PQLITE)
+        .arg("exec")
+        .arg(query)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn pqlite");
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(input)
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait pqlite");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn stdin_reads_jsonl() {
+    let (ok, stdout, stderr) = run_with_stdin("SELECT * FROM stdin()", b"{\"a\": 1}\n{\"a\": 2}\n");
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("{ 'a': 1 }"), "got: {stdout}");
+    assert!(stdout.contains("{ 'a': 2 }"), "got: {stdout}");
+}
+
+#[test]
+fn stdin_reads_nested_json() {
+    let input = b"{\"id\": 1, \"author\": {\"login\": \"alice\"}, \"tags\": [1, 2]}\n";
+    let (ok, stdout, stderr) = run_with_stdin("SELECT * FROM stdin()", input);
+    assert!(ok, "stderr: {stderr}");
+    assert!(
+        stdout.contains("'author': { 'login': 'alice' }"),
+        "got: {stdout}"
+    );
+    assert!(stdout.contains("'tags': [1, 2]"), "got: {stdout}");
+}
+
+#[test]
+fn stdin_unwraps_top_level_array() {
+    let (ok, stdout, stderr) = run_with_stdin(
+        "SELECT * FROM stdin()",
+        b"[{\"a\": 1}, {\"a\": 2}, {\"a\": 3}]",
+    );
+    assert!(ok, "stderr: {stderr}");
+    assert!(stderr.contains("3 rows"), "got: {stderr}");
+    assert!(stdout.contains("{ 'a': 1 }"), "got: {stdout}");
+    assert!(stdout.contains("{ 'a': 3 }"), "got: {stdout}");
+}
+
+#[test]
+fn read_decodes_json_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.json");
+    std::fs::write(&path, b"[{\"a\": 1}, {\"a\": 2}]").unwrap();
+    let (ok, stdout, stderr) = run_exec(&format!("SELECT * FROM read('{}')", path.display()));
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("{ 'a': 1 }"), "got: {stdout}");
+    assert!(stdout.contains("{ 'a': 2 }"), "got: {stdout}");
+}
+
+#[test]
+fn read_decodes_ion_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.ion");
+    std::fs::write(&path, b"{a: 1}\n{a: 2}\n").unwrap();
+    let (ok, stdout, stderr) = run_exec(&format!("SELECT * FROM read('{}')", path.display()));
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("{ 'a': 1 }"), "got: {stdout}");
+    assert!(stdout.contains("{ 'a': 2 }"), "got: {stdout}");
+}
+
+#[test]
+fn read_projects_nested_object_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.json");
+    std::fs::write(
+        &path,
+        b"[{\"number\": 1, \"state\": \"open\", \"author\": {\"login\": \"alice\"}}]",
+    )
+    .unwrap();
+    let (ok, stdout, stderr) = run_exec(&format!(
+        "SELECT number, state, author FROM read('{}')",
+        path.display()
+    ));
+    assert!(ok, "stderr: {stderr}");
+    assert!(
+        stdout.contains("'author': { 'login': 'alice' }"),
+        "got: {stdout}"
+    );
+}
+
+#[test]
+fn exec_reads_subprocess_stdout() {
+    let (ok, stdout, stderr) = run_exec("SELECT * FROM exec('echo {\"n\": 7}')");
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("'n': 7"), "got: {stdout}");
+}
+
+#[test]
+fn exec_surfaces_command_failure() {
+    let (ok, _stdout, stderr) = run_exec("SELECT * FROM exec('sh -c \"echo boom 1>&2; exit 1\"')");
+    assert!(!ok, "should fail; stderr: {stderr}");
+    assert!(
+        stderr.contains("exec") && stderr.contains("boom"),
+        "got: {stderr}"
+    );
+}
+
+#[test]
+fn create_table_from_stdin_persists_across_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    let dbp = dir.path().join("t.pqlite");
+
+    let mut child = Command::new(PQLITE)
+        .arg("exec")
+        .arg("--db")
+        .arg(&dbp)
+        .arg("CREATE TABLE issues AS (SELECT * FROM stdin())")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn CTAS");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            b"[{\"n\": 1, \"a\": {\"login\": \"alice\"}}, {\"n\": 2, \"a\": {\"login\": \"bob\"}}]",
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "CTAS failed; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = Command::new(PQLITE)
+        .arg("exec")
+        .arg("--db")
+        .arg(&dbp)
+        .arg("SELECT * FROM issues")
+        .output()
+        .expect("spawn SELECT");
+    assert!(
+        out.status.success(),
+        "reopen SELECT failed; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("'a': { 'login': 'alice' }"),
+        "got: {stdout}"
+    );
+    assert!(stdout.contains("'a': { 'login': 'bob' }"), "got: {stdout}");
+}
+
+/// Run `query` with `--format ion` in `dir`, feeding `input` to stdin, killing pqlite if it
+/// runs past `timeout`. Returns success, stdout and stderr.
+fn run_ion(dir: &Path, query: &str, input: &[u8], timeout: Duration) -> (bool, String, String) {
+    let mut child = Command::new(PQLITE)
+        .args(["exec", "--format", "ion", query])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn pqlite");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > timeout {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("pqlite ran past {timeout:?}: {query}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The Ion rows of `query` over `input` on stdin.
+fn stdin_rows(query: &str, input: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, stdout, stderr) =
+        run_ion(dir.path(), query, input.as_bytes(), Duration::from_secs(60));
+    assert!(ok, "stderr: {stderr}");
+    stdout
+}
+
+/// The error of `query` over `input` on stdin.
+fn stdin_error(query: &str, input: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, stdout, stderr) =
+        run_ion(dir.path(), query, input.as_bytes(), Duration::from_secs(60));
+    assert!(!ok, "should fail; stdout: {stdout}");
+    stderr
+}
+
+#[test]
+fn json_fractions_are_decimals() {
+    // The Ion text reader reads a JSON number with a fraction and no exponent as a decimal
+    let expected = "{rows: $bag::[{a: 1.5}]}";
+    assert_eq!(
+        stdin_rows("SELECT * FROM stdin()", r#"{"a": 1.5}"#),
+        expected
+    );
+    assert_eq!(
+        stdin_rows("SELECT t.a FROM stdin() t", r#"{"a": 1.5}"#),
+        expected
+    );
+    assert_eq!(
+        stdin_rows("SELECT VALUE t.a FROM stdin() t", r#"{"a": [{"b": 2.25}]}"#),
+        "{rows: $bag::[[{b: 2.25}]]}"
+    );
+}
+
+#[test]
+fn integers_wider_than_64_bits_are_decimals() {
+    let input = r#"{"id": 12345678901234567890}"#;
+    let expected = "{rows: $bag::[{id: 1.2345678901234567890d19}]}";
+    assert_eq!(stdin_rows("SELECT * FROM stdin()", input), expected);
+    assert_eq!(stdin_rows("SELECT t.id FROM stdin() t", input), expected);
+}
+
+#[test]
+fn ion_symbols_timestamps_and_sexps_decode() {
+    let rows = stdin_rows(
+        "SELECT * FROM stdin()",
+        "{s: sym, t: 2024-01-02T03:04:05.123Z, x: (1 2)}",
+    );
+    assert!(rows.contains(r#"s: "sym""#), "got: {rows}");
+    assert!(rows.contains("t: 2024-01-02T03:04:05.123"), "got: {rows}");
+    assert!(rows.contains("x: [1, 2]"), "got: {rows}");
+}
+
+#[test]
+fn empty_input_has_no_rows() {
+    assert_eq!(stdin_rows("SELECT * FROM stdin()", ""), "{rows: $bag::[]}");
+}
+
+#[test]
+fn nulls_hold_no_rows() {
+    assert_eq!(
+        stdin_rows("SELECT * FROM stdin()", r#"null [null, {"a": 1}]"#),
+        "{rows: $bag::[{a: 1}]}"
+    );
+}
+
+#[test]
+fn rows_must_be_objects() {
+    let err = stdin_error("SELECT * FROM stdin()", "1");
+    assert!(
+        err.contains("a top-level value must be an object or an array of objects; got int"),
+        "got: {err}"
+    );
+    let err = stdin_error("SELECT * FROM stdin()", "[1, 2]");
+    assert!(
+        err.contains("a top-level array's element must be an object; got int"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn over_deep_nesting_is_an_error() {
+    let input = format!(r#"{{"a": {}{}}}"#, "[".repeat(200), "]".repeat(200));
+    let err = stdin_error("SELECT * FROM stdin()", &input);
+    assert!(
+        err.contains("values nest more than 128 levels deep"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn read_names_a_missing_file() {
+    let (ok, _stdout, stderr) = run_exec("SELECT * FROM read('no-such-file.json')");
+    assert!(!ok);
+    assert!(
+        stderr.contains("read `no-such-file.json`: cannot open"),
+        "got: {stderr}"
+    );
+}
+
+#[test]
+fn a_join_replays_stdin() {
+    // The inner side is read once per outer row
+    assert_eq!(
+        stdin_rows(
+            "SELECT m.a, s.x FROM mem(2, 1) m, stdin() s",
+            "{x: 1} {x: 2}"
+        ),
+        "{rows: $bag::[{a: 0, x: 1}, {a: 0, x: 2}, {a: 1, x: 1}, {a: 1, x: 2}]}"
+    );
+}
+
+#[test]
+fn a_join_runs_an_exec_command_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = r#"SELECT m.a, e.x FROM mem(3, 1) m, exec('echo run >> runs; echo "{x: 1}"') e"#;
+    let (ok, stdout, stderr) = run_ion(dir.path(), query, b"", Duration::from_secs(60));
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "{rows: $bag::[{a: 0, x: 1}, {a: 1, x: 1}, {a: 2, x: 1}]}"
+    );
+    let runs = std::fs::read_to_string(dir.path().join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 1, "the command ran {runs:?}");
+}
+
+#[test]
+fn exec_pipeline_under_limit_does_not_hang() {
+    // `yes | cat` never ends on its own: tearing the source down early must stop it
+    let dir = tempfile::tempdir().unwrap();
+    let query = r#"SELECT t.a FROM exec('yes "{a: 1}" | cat') t LIMIT 1"#;
+    let (ok, stdout, stderr) = run_ion(dir.path(), query, b"", Duration::from_secs(30));
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(stdout, "{rows: $bag::[{a: 1}]}");
+}
+
+/// Serve `body` to one HTTP request on a loopback port; returns the URL.
+fn serve_once(body: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/rows", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 4096];
+        let _ = stream.read(&mut request);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+    });
+    url
+}
+
+#[test]
+fn curl_reads_a_response_body() {
+    // One request, though the join reads the body once per outer row
+    let url = serve_once(r#"[{"n": 1}, {"n": 2.5}]"#);
+    let dir = tempfile::tempdir().unwrap();
+    let query = format!("SELECT m.a, c.n FROM mem(2, 1) m, curl('{url}') c");
+    let (ok, stdout, stderr) = run_ion(dir.path(), &query, b"", Duration::from_secs(60));
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "{rows: $bag::[{a: 0, n: 1}, {a: 0, n: 2.5}, {a: 1, n: 1}, {a: 1, n: 2.5}]}"
+    );
+}
+
+/// `n` rows of `{x: <i>}`, more than the decoder's read buffer holds.
+fn many_rows(n: usize) -> String {
+    (0..n).map(|i| format!("{{x: {i}}}\n")).collect()
+}
+
+#[test]
+fn a_self_join_of_one_exec_command_is_an_error() {
+    // The inner side opens while the outer side's first read is under way. The output is
+    // larger than one buffered read, so that read has not reached its end
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rows.ion"), many_rows(5000)).unwrap();
+    let query = "SELECT a.x FROM exec('cat rows.ion') a, exec('cat rows.ion') b";
+    let (ok, _stdout, stderr) = run_ion(dir.path(), query, b"", Duration::from_secs(60));
+    assert!(!ok, "should fail");
+    assert!(
+        stderr.contains(
+            "exec('cat rows.ion') is read more than once in this statement, and its first \
+             read is not finished"
+        ),
+        "got: {stderr}"
+    );
+}
+
+#[test]
+fn stdin_after_a_limited_read_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = "SELECT * FROM stdin() LIMIT 1; SELECT * FROM stdin()";
+    let input = many_rows(5000);
+    let (ok, stdout, stderr) =
+        run_ion(dir.path(), query, input.as_bytes(), Duration::from_secs(60));
+    assert!(!ok, "should fail");
+    assert!(stdout.contains("{rows: $bag::[{x: 0}]}"), "got: {stdout}");
+    assert!(
+        stderr.contains(
+            "stdin() was read before, and its first read stopped before its end, so it can't \
+             be read again; load it into a table in the first statement that reads it"
+        ),
+        "got: {stderr}"
+    );
+}
+
+#[test]
+fn stdin_is_replayed_for_a_later_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = "SELECT * FROM stdin(); SELECT * FROM stdin()";
+    let (ok, stdout, stderr) = run_ion(dir.path(), query, b"{x: 1}", Duration::from_secs(60));
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(
+        stdout.matches("{rows: $bag::[{x: 1}]}").count(),
+        2,
+        "got: {stdout}"
+    );
+}

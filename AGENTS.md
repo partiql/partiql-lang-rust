@@ -85,7 +85,7 @@ cargo run --bin pqlite -- exec --format none "SELECT t.a FROM mem(1000, 2) t; SE
 
 Query rows and Ion output go to **stdout**; the timing lines (`Statement N: (...)` per statement when there are several, then `Total Timing: (...)`), debug dumps, and errors go to **stderr**. That split is load-bearing for scripting — `2>/dev/null` gets you clean data.
 
-Built-in table functions available inside queries: `mem(rows, cols)` (sequential ints), `rand(rows, cols)` (random ints), `scan_ion(path)` (read an Ion file).
+Built-in table functions available inside queries: `mem(rows, cols)` (sequential ints), and JSON/Ion readers `read(path)` (file), `stdin()`, `exec(command)` (`sh -c` stdout), `curl(url)` (HTTP GET body).
 
 ### `--debug` pipeline dumps
 

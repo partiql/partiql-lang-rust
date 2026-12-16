@@ -108,9 +108,23 @@ pub(super) fn build_exec_context(
     compiled: &partiql_vm::CompiledPlan,
 ) -> ExecutionContext {
     let mut exec_context = ExecutionContext::new();
-    exec_context.register_table_function("rand", Arc::new(common::RandTableFunction));
     exec_context.register_table_function("mem", Arc::new(common::MemTableFunction));
-    exec_context.register_table_function("scan_ion", Arc::new(common::ScanIonTableFunction));
+    exec_context.register_table_function(
+        "read",
+        Arc::new(crate::ingest::JsonIonTableFunction::read()),
+    );
+    exec_context.register_table_function(
+        "stdin",
+        Arc::new(crate::ingest::JsonIonTableFunction::stdin()),
+    );
+    exec_context.register_table_function(
+        "exec",
+        Arc::new(crate::ingest::JsonIonTableFunction::exec()),
+    );
+    exec_context.register_table_function(
+        "curl",
+        Arc::new(crate::ingest::JsonIonTableFunction::curl()),
+    );
 
     if let Some(db) = db {
         let mut heed_exec = HeedExecutionCatalog::new(db);
