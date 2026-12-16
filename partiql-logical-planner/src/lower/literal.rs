@@ -18,6 +18,9 @@
 //! - 5.3 SR 42: the string has the fields the qualifier names, in order, with their separators
 //!   (`'[+|-]y-m'`, `'[+|-]d h:m:s[.f]'`, ...), each unsigned digits; only `SECOND` has a
 //!   fraction;
+//! - 10.1: only a SECOND field, alone or as a range's end, takes a fractional seconds
+//!   precision; the parser makes no other, and one in an AST built by hand is rejected (as are
+//!   precisions outside 1 to 9 and 0 to 9). This planner checks it; partiql-irgen does not.
 //! - 10.1 SR 4 and 5: the leading field has at most its precision's digits (default 2), and
 //!   every other field is within its range (a month below 12, an hour below 24, a minute and a
 //!   second below 60). The value is the amount the fields make, so `INTERVAL '999' HOUR(3)` is
@@ -299,6 +302,8 @@ fn days_in_month(y: i32, m: u8) -> u8 {
 const DEFAULT_LEADING_PRECISION: u32 = 2;
 const DEFAULT_FRACTIONAL_PRECISION: u32 = 6;
 const MAX_FRACTION_DIGITS: usize = 9;
+/// The largest leading or fractional seconds precision the parser accepts.
+const MAX_PRECISION: u32 = 9;
 
 // A field's rank: its position from the most significant, `YEAR`. The tables below are indexed
 // by it.
@@ -440,14 +445,14 @@ fn interval(text: &str, q: &ast::IntervalQualifier) -> Result<Interval> {
     let error = |why: String| literal_error(written.clone(), why);
     // The parser allows a leading precision of 1 to 9 and a fractional one of 0 to 9; an AST
     // built by hand with others is rejected.
-    if !(1..=9).contains(&leading_precision) {
+    if !(1..=MAX_PRECISION).contains(&leading_precision) {
         return Err(error(format!(
-            "the leading field precision {leading_precision} is not from 1 to 9"
+            "the leading field precision {leading_precision} is not from 1 to {MAX_PRECISION}"
         )));
     }
-    if fractional_precision > 9 {
+    if fractional_precision > MAX_PRECISION {
         return Err(error(format!(
-            "the fractional seconds precision {fractional_precision} is not from 0 to 9"
+            "the fractional seconds precision {fractional_precision} is not from 0 to {MAX_PRECISION}"
         )));
     }
     let mismatch = || error("the interval string does not match its qualifier".to_string());
@@ -489,18 +494,30 @@ fn interval(text: &str, q: &ast::IntervalQualifier) -> Result<Interval> {
                         .iter()
                         .skip_while(|d| **d == b'0')
                         .count();
-                    // A written fractional precision (only `SECOND(p, s)` has one here) is kept.
-                    let written_fraction = match q {
+                    // The qualifier to write: the leading field with the precision it needs,
+                    // keeping a written fractional precision and a range's end field.
+                    let suggested = match q {
                         ast::IntervalQualifier::Single {
                             fractional_precision: Some(s),
                             ..
-                        } => format!(", {s}"),
-                        _ => String::new(),
+                        } => format!("{name}({digits}, {s})"),
+                        ast::IntervalQualifier::Range {
+                            end,
+                            end_fractional_precision,
+                            ..
+                        } => {
+                            let end = rank(*end).map_or("?", |r| FIELD_NAMES[r]);
+                            match end_fractional_precision {
+                                Some(s) => format!("{name}({digits}) TO {end}({s})"),
+                                None => format!("{name}({digits}) TO {end}"),
+                            }
+                        }
+                        _ => format!("{name}({digits})"),
                     };
-                    let fix = if digits <= 9 {
-                        format!("write {name}({digits}{written_fraction}) to allow {digits}")
+                    let fix = if digits <= MAX_PRECISION as usize {
+                        format!("write {suggested} to allow {digits}")
                     } else {
-                        "a precision allows at most 9".to_string()
+                        format!("a precision allows at most {MAX_PRECISION}")
                     };
                     return Err(error(format!(
                         "the {name} field has more than {leading_precision} digits; {fix}"
@@ -650,7 +667,9 @@ mod tests {
             "{m}"
         );
         let m = message("-0100-1", range(F::Year, None, F::Month, None));
-        assert!(m.contains("write YEAR(3) to allow 3"), "{m}");
+        assert!(m.contains("write YEAR(3) TO MONTH to allow 3"), "{m}");
+        let m = message("100 1:1:1.5", range(F::Day, None, F::Second, Some(3)));
+        assert!(m.contains("write DAY(3) TO SECOND(3) to allow 3"), "{m}");
         let m = message("100.5", single(F::Second, Some(2), Some(3)));
         assert!(m.contains("write SECOND(3, 3) to allow 3"), "{m}");
         let m = message("1234567890", single(F::Day, Some(9), None));
