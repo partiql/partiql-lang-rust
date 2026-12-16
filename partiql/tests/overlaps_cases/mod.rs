@@ -5,7 +5,8 @@
 //! and rows.
 //!
 //! Each `(query, expected)`: the query evaluates, in both modes, to what the expression
-//! `expected` evaluates to; in [`DATA_ERRORS`] it is MISSING, and an error in strict mode.
+//! `expected` evaluates to; in [`DATA_ERRORS`] it is MISSING, and an error in strict mode; in
+//! [`MESSAGES`] `expected` is part of the strict-mode error.
 
 pub type Cases = &'static [(&'static str, &'static str)];
 
@@ -209,5 +210,31 @@ pub const SUB_MICROSECOND: &[(&str, &str, &str)] = &[
         "TIMESTAMP '2023-01-01 00:00:00.0000005' = TIMESTAMP '2023-01-01 00:00:00.000001'",
         "false",
         "true",
+    ),
+];
+
+/// Data errors with the message both evaluators give in strict mode, so that the two name
+/// types the same way.
+pub const MESSAGES: Cases = &[
+    (
+        "'a' OVERLAPS [DATE '2000-01-01', DATE '2000-01-02']",
+        "a period is a list or bag of two values, not STRING",
+    ),
+    (
+        "[DATE '2000-01-01', 1] OVERLAPS [DATE '2000-01-01', DATE '2000-01-02']",
+        "a period's values are datetimes or an interval, not INT",
+    ),
+    (
+        "(DATE '2023-01-01', NULL) OVERLAPS (TIMESTAMP '2023-01-01 00:00:00', NULL)",
+        "a DATE does not compare with a TIMESTAMP",
+    ),
+    (
+        "(TIME '10:00:00', NULL) OVERLAPS (TIME WITH TIME ZONE '10:00:00+00:00', NULL)",
+        "a TIME does not compare with a TIME WITH TIME ZONE",
+    ),
+    // The interval's display may differ between the evaluators, so only the start is checked.
+    (
+        "(DATE '9999-12-31', INTERVAL '1' DAY) OVERLAPS (DATE '2023-01-01', NULL)",
+        "OVERLAPS: a DATE plus ",
     ),
 ];

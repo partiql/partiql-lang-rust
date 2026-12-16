@@ -48,6 +48,20 @@ fn overlaps_data_errors() {
     }
 }
 
+/// Each case of [`overlaps_cases::MESSAGES`] is an error with its message in strict mode.
+#[test]
+fn overlaps_error_messages() {
+    for (query, message) in overlaps_cases::MESSAGES {
+        match eval_query(query, EvaluationMode::Strict) {
+            Err(TestError::Eval(err)) => {
+                let err = format!("{err:?}");
+                assert!(err.contains(message), "`{query}` (strict): {err}");
+            }
+            other => panic!("`{query}` (strict): expected an evaluation error, got {other:?}"),
+        }
+    }
+}
+
 /// An interval literal is a value of its own: displayed as a literal that reads back, and
 /// equal to another of the same kind and amount, as SQL compares intervals.
 #[test]

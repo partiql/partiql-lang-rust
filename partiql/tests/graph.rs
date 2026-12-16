@@ -347,6 +347,12 @@ fn match_over_a_value_that_is_not_a_graph() {
         "('secret' MATCH (x))",
         "Illegal State: expected a graph, found `STRING`",
     );
+    graph_error(
+        contents,
+        mode(true),
+        "(DATE '2000-01-01' MATCH (x))",
+        "Illegal State: expected a graph, found `DATE`",
+    );
 }
 
 /// The rules of GRAPH_TABLE that are checked before evaluation, each with its exact message.
