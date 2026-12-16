@@ -23,6 +23,11 @@ required-features = ["report_tool"]
 bench = false
 
 [[bin]]
+name = "generate_badge"
+required-features = ["report_tool"]
+bench = false
+
+[[bin]]
 name = "generate_cts_report"
 required-features = ["report_tool"]
 bench = false

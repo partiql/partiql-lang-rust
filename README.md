@@ -5,6 +5,8 @@
 [![License](https://img.shields.io/hexpm/l/plug.svg)](https://github.com/partiql/partiql-lang-rust/blob/main/LICENSE)
 [![CI Build](https://github.com/partiql/partiql-lang-rust/workflows/CI%20Build/badge.svg)](https://github.com/partiql/partiql-lang-rust/actions?query=workflow%3A%22CI+Build%22)
 [![codecov](https://codecov.io/gh/partiql/partiql-lang-rust/branch/main/graph/badge.svg?token=PDCNQZPVBD)](https://codecov.io/gh/partiql/partiql-lang-rust)
+[![Conformance (partiql-eval)](https://img.shields.io/endpoint?url=https%3A%2F%2Fpartiql.org%2Fpartiql-lang-rust%2Fconformance%2Fpartiql-eval.json)](https://github.com/partiql/partiql-lang-rust/actions/workflows/ci_build_test.yml?query=branch%3Amain)
+[![Conformance (partiql-vm, experimental)](https://img.shields.io/endpoint?url=https%3A%2F%2Fpartiql.org%2Fpartiql-lang-rust%2Fconformance%2Fpartiql-vm.json)](https://github.com/partiql/partiql-lang-rust/actions/workflows/ci_build_test.yml?query=branch%3Amain)
 
 This is a collection of crates to provide Rust support for the [PartiQL][partiql] query language.
 
