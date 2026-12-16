@@ -24,6 +24,8 @@ pub enum EngineError {
     StrictModeViolation(String),
     #[error("invalid Ion literal: {0}")]
     InvalidIon(String),
+    #[error("invalid LIKE pattern: {0}")]
+    InvalidLike(String),
     #[error("arithmetic error: {0}")]
     Arithmetic(String),
     /// The query needs more of something (registers, constants, instructions, ...) than

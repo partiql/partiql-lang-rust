@@ -2,6 +2,7 @@ use crate::arena::{Arena, SlotId};
 use crate::cast;
 use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
+use crate::function::{resolve, ParamType, Resolved, Signature};
 use crate::value::{value_get_field_ref, variant, ValueOwned, ValueRef};
 use partiql_logical::{
     CallExpr, CallName, DBRef, Lit, PathComponent, SubQueryExpr, ValueExpr, VarRefType,
@@ -389,16 +390,22 @@ pub enum Inst {
         dst: u16,
         src: u16,
     },
+    /// `value LIKE pattern` for a pattern known when compiling, as the regex at `pattern_idx`.
+    /// A `value` that is no string is MISSING, or in `strict` mode an error.
     LikeMatch {
         dst: u16,
         value: u16,
         pattern_idx: u16,
+        strict: bool,
     },
+    /// `value LIKE pattern ESCAPE escape`, all three computed. Any that is no string, or an
+    /// escape of more than one character, is MISSING, or in `strict` mode an error.
     LikeDynamicMatch {
         dst: u16,
         value: u16,
         pattern: u16,
         escape: u16,
+        strict: bool,
     },
     /// Bind cursor `cursor_id` to the elements of the collection in `src`, or to the value
     /// as `coercion` reads one that is no collection.
@@ -1539,19 +1546,22 @@ impl Program {
                 dst,
                 value,
                 pattern_idx,
+                strict,
             } => {
                 let pattern_str = self
                     .keys
                     .get(*pattern_idx as usize)
                     .ok_or_else(|| EngineError::IllegalState("invalid pattern key".to_string()))?;
-                regs[*dst as usize] = match regs[*value as usize] {
-                    ValueRef::Str(s) => match regex::Regex::new(pattern_str) {
-                        Ok(re) => ValueRef::Bool(re.is_match(s)),
-                        Err(_) => ValueRef::Missing,
+                let args = [regs[*value as usize]];
+                regs[*dst as usize] = match resolve("LIKE", LIKE_LITERAL, &args, *strict)? {
+                    Resolved::Result(result) => result,
+                    Resolved::Call(_, args) => match (args[0], regex::Regex::new(pattern_str)) {
+                        (ValueRef::Str(s), Ok(re)) => ValueRef::Bool(re.is_match(s)),
+                        (_, Err(e)) if *strict => {
+                            return Err(EngineError::InvalidLike(e.to_string()))
+                        }
+                        _ => ValueRef::Missing,
                     },
-                    ValueRef::Null => ValueRef::Null,
-                    ValueRef::Missing => ValueRef::Missing,
-                    _ => ValueRef::Missing,
                 };
             }
             Inst::LikeDynamicMatch {
@@ -1559,22 +1569,25 @@ impl Program {
                 value,
                 pattern,
                 escape,
+                strict,
             } => {
-                regs[*dst as usize] = match (
+                let args = [
                     regs[*value as usize],
                     regs[*pattern as usize],
                     regs[*escape as usize],
-                ) {
-                    (ValueRef::Str(v), ValueRef::Str(p), ValueRef::Str(e)) => {
-                        let re_pattern = like_to_re_pattern(p, e);
-                        match regex::Regex::new(&re_pattern) {
-                            Ok(re) => ValueRef::Bool(re.is_match(v)),
-                            Err(_) => ValueRef::Missing,
+                ];
+                regs[*dst as usize] = match resolve("LIKE", LIKE_DYNAMIC, &args, *strict)? {
+                    Resolved::Result(result) => result,
+                    Resolved::Call(_, args) => match (args[0], args[1], args[2]) {
+                        (ValueRef::Str(v), ValueRef::Str(p), ValueRef::Str(e)) => {
+                            match like_regex(p, e) {
+                                Ok(re) => ValueRef::Bool(re.is_match(v)),
+                                Err(e) if *strict => return Err(e),
+                                Err(_) => ValueRef::Missing,
+                            }
                         }
-                    }
-                    (ValueRef::Null, _, _) | (_, ValueRef::Null, _) => ValueRef::Null,
-                    (ValueRef::Missing, _, _) | (_, ValueRef::Missing, _) => ValueRef::Missing,
-                    _ => ValueRef::Missing,
+                        _ => ValueRef::Missing,
+                    },
                 };
             }
             Inst::GetField { dst, base, key_idx } => {
@@ -2101,14 +2114,17 @@ impl ExprCompiler<'_> {
                 pattern,
                 escape,
             } => {
+                // As in the legacy evaluator, a literal pattern that is no LIKE pattern is an
+                // error in the query, in permissive mode too
+                let regex = like_regex(pattern, escape)?;
                 let value_reg = self.compile_expr(value)?;
                 let dst = self.builder.alloc_reg()?;
-                let regex_str = like_to_re_pattern(pattern, escape);
-                let pattern_idx = self.builder.intern_key(regex_str)?;
+                let pattern_idx = self.builder.intern_key(regex.as_str().to_string())?;
                 self.builder.insts.push(Inst::LikeMatch {
                     dst,
                     value: value_reg,
                     pattern_idx,
+                    strict: self.builder.strict,
                 });
                 Ok(dst)
             }
@@ -2126,6 +2142,7 @@ impl ExprCompiler<'_> {
                     value: value_reg,
                     pattern: pattern_reg,
                     escape: escape_reg,
+                    strict: self.builder.strict,
                 });
                 Ok(dst)
             }
@@ -2852,6 +2869,7 @@ impl ValueOperands {
                 value,
                 pattern,
                 escape,
+                ..
             } => ops(Some(dst), &[value, pattern, escape]),
             _ => None,
         }
@@ -2860,6 +2878,26 @@ impl ValueOperands {
     fn regs(&self) -> &[u16] {
         &self.regs[..self.len]
     }
+}
+
+/// What `LIKE` takes: a string value, with a pattern known when compiling.
+const LIKE_LITERAL: &[Signature] = &[Signature::new(&[ParamType::String])];
+/// What `LIKE` takes: a string value, pattern and escape, all computed.
+const LIKE_DYNAMIC: &[Signature] = &[Signature::new(&[
+    ParamType::String,
+    ParamType::String,
+    ParamType::String,
+])];
+
+/// The regex matching what LIKE `pattern` with `escape` (of no more than one character) does.
+fn like_regex(pattern: &str, escape: &str) -> Result<regex::Regex> {
+    if escape.chars().count() > 1 {
+        return Err(EngineError::InvalidLike(format!(
+            "ESCAPE of more than one character: '{escape}'"
+        )));
+    }
+    regex::Regex::new(&like_to_re_pattern(pattern, escape))
+        .map_err(|e| EngineError::InvalidLike(e.to_string()))
 }
 
 fn like_to_re_pattern(like_expr: &str, escape: &str) -> String {

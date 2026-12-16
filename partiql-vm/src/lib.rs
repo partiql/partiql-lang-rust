@@ -11,6 +11,7 @@ mod compile;
 mod error;
 mod expr;
 mod field_resolver;
+mod function;
 mod hash_table;
 mod lower_ir;
 mod plan;

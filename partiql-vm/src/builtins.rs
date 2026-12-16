@@ -1,7 +1,10 @@
+use std::borrow::Cow;
+
 use crate::aggregate;
 use crate::arena::Arena;
 use crate::error::{EngineError, Result};
 use crate::expr::{AggFunc, UdfRegistry};
+use crate::function::{resolve, ParamType as T, Resolved, Signature};
 use crate::value::ValueRef;
 
 pub(crate) struct BuiltinFunctions {
@@ -22,22 +25,14 @@ impl UdfRegistry for BuiltinFunctions {
         args: &[ValueRef<'a>],
         arena: &'a Arena,
     ) -> Result<ValueRef<'a>> {
+        if let Some(function) = FUNCTIONS.iter().find(|f| f.name == name) {
+            let signatures = function.overloads.iter().map(|o| &o.signature);
+            return match resolve(name, signatures, args, self.strict)? {
+                Resolved::Call(index, args) => (function.overloads[index].body)(&args, arena),
+                Resolved::Result(result) => Ok(result),
+            };
+        }
         match name {
-            "CharLength" => builtin_char_length(args),
-            "Lower" => builtin_lower(args, arena),
-            "Upper" => builtin_upper(args, arena),
-            "OctetLength" => builtin_octet_length(args),
-            "BitLength" => builtin_bit_length(args),
-            "Substring" => builtin_substring(args, arena),
-            "Position" => builtin_position(args),
-            "Overlay" => builtin_overlay(args, arena),
-            "Abs" => builtin_abs(args),
-            "Mod" => builtin_mod(args),
-            "Cardinality" => builtin_cardinality(args),
-            "LTrim" => builtin_ltrim(args),
-            "BTrim" => builtin_btrim(args),
-            "RTrim" => builtin_rtrim(args),
-            "Exists" => builtin_exists(args),
             _ if name.starts_with("Extract") => match DateTimeField::named(name) {
                 Some(field) => self.extract(field, args.first().copied()),
                 None => Err(EngineError::UdfNotFound(name.to_string())),
@@ -53,248 +48,310 @@ impl UdfRegistry for BuiltinFunctions {
     }
 }
 
-fn builtin_char_length<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match args.first() {
-        Some(ValueRef::Str(s)) => Ok(ValueRef::I64(s.chars().count() as i64)),
-        Some(ValueRef::Null) => Ok(ValueRef::Null),
-        Some(ValueRef::Missing) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
+// =============================================================================
+// Scalar functions, by their overloads
+// =============================================================================
+
+/// An implementation of an overload, called only with arguments of its signature's types.
+/// NULL and MISSING never reach it.
+type Body = for<'a> fn(&[ValueRef<'a>], &'a Arena) -> Result<ValueRef<'a>>;
+
+struct Overload {
+    signature: Signature,
+    body: Body,
+}
+
+/// A function: the overloads a call of it resolves among (see [`resolve`]).
+struct Function {
+    /// The name the planner calls it.
+    name: &'static str,
+    overloads: &'static [Overload],
+}
+
+const fn overload(params: &'static [T], body: Body) -> Overload {
+    Overload {
+        signature: Signature::new(params),
+        body,
     }
 }
 
-fn builtin_lower<'a>(args: &[ValueRef<'a>], arena: &'a Arena) -> Result<ValueRef<'a>> {
-    match args.first() {
-        Some(ValueRef::Str(s)) => {
-            let lowered = s.to_lowercase();
-            let bytes = arena.alloc_slice(lowered.as_bytes());
-            let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-            Ok(ValueRef::Str(s))
+const FUNCTIONS: &[Function] = &[
+    Function {
+        name: "CharLength",
+        overloads: &[overload(&[T::String], char_length)],
+    },
+    Function {
+        name: "OctetLength",
+        overloads: &[overload(&[T::String], octet_length)],
+    },
+    Function {
+        name: "BitLength",
+        overloads: &[overload(&[T::String], bit_length)],
+    },
+    Function {
+        name: "Lower",
+        overloads: &[overload(&[T::String], lower)],
+    },
+    Function {
+        name: "Upper",
+        overloads: &[overload(&[T::String], upper)],
+    },
+    Function {
+        name: "Substring",
+        overloads: &[Overload {
+            signature: Signature::optional(&[T::String, T::Int64, T::Int64], 2),
+            body: substring,
+        }],
+    },
+    Function {
+        name: "Position",
+        overloads: &[overload(&[T::String, T::String], position)],
+    },
+    Function {
+        name: "Overlay",
+        overloads: &[Overload {
+            signature: Signature::optional(&[T::String, T::String, T::Int64, T::Int64], 3),
+            body: overlay,
+        }],
+    },
+    // The characters to trim, then the string to trim them from
+    Function {
+        name: "LTrim",
+        overloads: &[overload(&[T::String, T::String], ltrim)],
+    },
+    Function {
+        name: "BTrim",
+        overloads: &[overload(&[T::String, T::String], btrim)],
+    },
+    Function {
+        name: "RTrim",
+        overloads: &[overload(&[T::String, T::String], rtrim)],
+    },
+    Function {
+        name: "Abs",
+        overloads: &[
+            overload(&[T::Int64], abs_int),
+            overload(&[T::Decimal], abs_decimal),
+            overload(&[T::Float64], abs_float),
+        ],
+    },
+    Function {
+        name: "Mod",
+        overloads: &[
+            overload(&[T::Int64, T::Int64], mod_int),
+            overload(&[T::Decimal, T::Decimal], mod_decimal),
+            overload(&[T::Float64, T::Float64], mod_float),
+        ],
+    },
+    Function {
+        name: "Cardinality",
+        overloads: &[
+            overload(&[T::List], cardinality),
+            overload(&[T::Bag], cardinality),
+            overload(&[T::Tuple], cardinality),
+        ],
+    },
+    Function {
+        name: "Exists",
+        overloads: &[overload(&[T::Any], exists)],
+    },
+];
+
+/// The type an overload's body was resolved for, and the argument isn't of it: the function's
+/// signature and body disagree.
+fn mismatch<V>(index: usize, arg: Option<&ValueRef<'_>>) -> Result<V> {
+    Err(EngineError::IllegalState(format!(
+        "builtin argument {index} is not of its parameter's type: {arg:?}"
+    )))
+}
+
+fn str_arg<'a>(args: &[ValueRef<'a>], index: usize) -> Result<&'a str> {
+    match args.get(index) {
+        Some(ValueRef::Str(s)) => Ok(s),
+        other => mismatch(index, other),
+    }
+}
+
+fn int_arg(args: &[ValueRef<'_>], index: usize) -> Result<i64> {
+    match args.get(index) {
+        Some(ValueRef::I64(n)) => Ok(*n),
+        other => mismatch(index, other),
+    }
+}
+
+fn decimal_arg(args: &[ValueRef<'_>], index: usize) -> Result<rust_decimal::Decimal> {
+    match args.get(index) {
+        Some(ValueRef::Decimal(d)) => Ok(*d),
+        other => mismatch(index, other),
+    }
+}
+
+fn float_arg(args: &[ValueRef<'_>], index: usize) -> Result<f64> {
+    match args.get(index) {
+        Some(ValueRef::F64(n)) => Ok(*n),
+        other => mismatch(index, other),
+    }
+}
+
+/// `s` as a string value, borrowed if it is, else copied to the arena.
+fn str_value<'a>(s: Cow<'a, str>, arena: &'a Arena) -> ValueRef<'a> {
+    match s {
+        Cow::Borrowed(s) => ValueRef::Str(s),
+        Cow::Owned(s) => {
+            let bytes = arena.alloc_slice(s.as_bytes());
+            // SAFETY: the bytes were copied from a `str`
+            ValueRef::Str(unsafe { std::str::from_utf8_unchecked(bytes) })
         }
-        Some(ValueRef::Null) => Ok(ValueRef::Null),
-        Some(ValueRef::Missing) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
     }
 }
 
-fn builtin_upper<'a>(args: &[ValueRef<'a>], arena: &'a Arena) -> Result<ValueRef<'a>> {
-    match args.first() {
-        Some(ValueRef::Str(s)) => {
-            let uppered = s.to_uppercase();
-            let bytes = arena.alloc_slice(uppered.as_bytes());
-            let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-            Ok(ValueRef::Str(s))
-        }
-        Some(ValueRef::Null) => Ok(ValueRef::Null),
-        Some(ValueRef::Missing) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
-    }
+fn overflow() -> EngineError {
+    EngineError::Arithmetic("overflow".to_string())
 }
 
-fn builtin_octet_length<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match args.first() {
-        Some(ValueRef::Str(s)) => Ok(ValueRef::I64(s.len() as i64)),
-        Some(ValueRef::Null) => Ok(ValueRef::Null),
-        Some(ValueRef::Missing) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
-    }
+fn char_length<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    Ok(ValueRef::I64(str_arg(args, 0)?.chars().count() as i64))
 }
 
-fn builtin_bit_length<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match args.first() {
-        Some(ValueRef::Str(s)) => Ok(ValueRef::I64((s.len() * 8) as i64)),
-        Some(ValueRef::Null) => Ok(ValueRef::Null),
-        Some(ValueRef::Missing) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
-    }
+fn octet_length<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    Ok(ValueRef::I64(str_arg(args, 0)?.len() as i64))
 }
 
-fn builtin_substring<'a>(args: &[ValueRef<'a>], arena: &'a Arena) -> Result<ValueRef<'a>> {
-    match args.len() {
-        2 => match (&args[0], &args[1]) {
-            (ValueRef::Str(s), ValueRef::I64(offset)) => {
-                let offset = (std::cmp::max(*offset, 1) - 1) as usize;
-                let substring: String = s.chars().skip(offset).collect();
-                let bytes = arena.alloc_slice(substring.as_bytes());
-                let result = unsafe { std::str::from_utf8_unchecked(bytes) };
-                Ok(ValueRef::Str(result))
-            }
-            (ValueRef::Null, _) | (_, ValueRef::Null) => Ok(ValueRef::Null),
-            (ValueRef::Missing, _) | (_, ValueRef::Missing) => Ok(ValueRef::Missing),
-            _ => Ok(ValueRef::Missing),
-        },
-        3 => match (&args[0], &args[1], &args[2]) {
-            (ValueRef::Str(s), ValueRef::I64(offset), ValueRef::I64(length)) => {
-                let (skip, take) = if *length < 1 {
-                    (0, 0)
-                } else if *offset < 1 {
-                    let take = std::cmp::max(offset + (length - 1), 0) as usize;
-                    (0, take)
-                } else {
-                    ((*offset - 1) as usize, *length as usize)
-                };
-                let substring: String = s.chars().skip(skip).take(take).collect();
-                let bytes = arena.alloc_slice(substring.as_bytes());
-                let result = unsafe { std::str::from_utf8_unchecked(bytes) };
-                Ok(ValueRef::Str(result))
-            }
-            _ if args.iter().any(|a| matches!(a, ValueRef::Null)) => Ok(ValueRef::Null),
-            _ if args.iter().any(|a| matches!(a, ValueRef::Missing)) => Ok(ValueRef::Missing),
-            _ => Ok(ValueRef::Missing),
-        },
-        _ => Ok(ValueRef::Missing),
-    }
+fn bit_length<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    Ok(ValueRef::I64((str_arg(args, 0)?.len() * 8) as i64))
 }
 
-fn builtin_position<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match (args.first(), args.get(1)) {
-        (Some(ValueRef::Str(needle)), Some(ValueRef::Str(haystack))) => {
-            let pos = haystack.find(needle).map_or(0, |l| l + 1) as i64;
-            Ok(ValueRef::I64(pos))
-        }
-        (Some(ValueRef::Null), _) | (_, Some(ValueRef::Null)) => Ok(ValueRef::Null),
-        (Some(ValueRef::Missing), _) | (_, Some(ValueRef::Missing)) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
-    }
+fn lower<'a>(args: &[ValueRef<'a>], arena: &'a Arena) -> Result<ValueRef<'a>> {
+    Ok(str_value(
+        Cow::Owned(str_arg(args, 0)?.to_lowercase()),
+        arena,
+    ))
 }
 
-fn builtin_overlay<'a>(args: &[ValueRef<'a>], arena: &'a Arena) -> Result<ValueRef<'a>> {
-    fn do_overlay(value: &str, replacement: &str, offset: i64, length: usize) -> String {
-        let mut result = value.to_string();
-        let start = std::cmp::max(offset - 1, 0) as usize;
-        if start > result.len() {
-            result += replacement;
-        } else {
-            let end = std::cmp::min(start + length, result.len());
-            result.replace_range(start..end, replacement);
-        }
-        result
-    }
-
-    match args.len() {
-        3 => match (&args[0], &args[1], &args[2]) {
-            (ValueRef::Str(value), ValueRef::Str(replacement), ValueRef::I64(offset)) => {
-                let length = replacement.len();
-                let result = do_overlay(value, replacement, *offset, length);
-                let bytes = arena.alloc_slice(result.as_bytes());
-                let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-                Ok(ValueRef::Str(s))
-            }
-            _ if args.iter().any(|a| matches!(a, ValueRef::Null)) => Ok(ValueRef::Null),
-            _ if args.iter().any(|a| matches!(a, ValueRef::Missing)) => Ok(ValueRef::Missing),
-            _ => Ok(ValueRef::Missing),
-        },
-        4 => match (&args[0], &args[1], &args[2], &args[3]) {
-            (
-                ValueRef::Str(value),
-                ValueRef::Str(replacement),
-                ValueRef::I64(offset),
-                ValueRef::I64(length),
-            ) => {
-                let length = std::cmp::max(*length, 0) as usize;
-                let result = do_overlay(value, replacement, *offset, length);
-                let bytes = arena.alloc_slice(result.as_bytes());
-                let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-                Ok(ValueRef::Str(s))
-            }
-            _ if args.iter().any(|a| matches!(a, ValueRef::Null)) => Ok(ValueRef::Null),
-            _ if args.iter().any(|a| matches!(a, ValueRef::Missing)) => Ok(ValueRef::Missing),
-            _ => Ok(ValueRef::Missing),
-        },
-        _ => Ok(ValueRef::Missing),
-    }
+fn upper<'a>(args: &[ValueRef<'a>], arena: &'a Arena) -> Result<ValueRef<'a>> {
+    Ok(str_value(
+        Cow::Owned(str_arg(args, 0)?.to_uppercase()),
+        arena,
+    ))
 }
 
-fn builtin_abs<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match args.first() {
-        Some(ValueRef::I64(n)) => n
-            .checked_abs()
-            .map(ValueRef::I64)
-            .ok_or_else(|| EngineError::Arithmetic("overflow".to_string())),
-        Some(ValueRef::F64(n)) => Ok(ValueRef::F64(n.abs())),
-        Some(ValueRef::Decimal(d)) => {
-            let abs_val = if d.is_sign_negative() { -d } else { *d };
-            Ok(ValueRef::Decimal(abs_val))
-        }
-        Some(ValueRef::Null) => Ok(ValueRef::Null),
-        Some(ValueRef::Missing) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
-    }
-}
-
-fn builtin_mod<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match (args.first(), args.get(1)) {
-        (Some(ValueRef::I64(a)), Some(ValueRef::I64(b))) => {
-            if *b == 0 {
-                Ok(ValueRef::Missing)
+/// `SUBSTRING(s FROM offset [FOR length])`, positions from 1.
+fn substring<'a>(args: &[ValueRef<'a>], arena: &'a Arena) -> Result<ValueRef<'a>> {
+    let s = str_arg(args, 0)?;
+    let offset = int_arg(args, 1)?;
+    let substring: String = match args.get(2) {
+        None => s.chars().skip((offset.max(1) - 1) as usize).collect(),
+        Some(_) => {
+            let length = int_arg(args, 2)?;
+            let (skip, take) = if length < 1 {
+                (0, 0)
+            } else if offset < 1 {
+                (0, (offset + (length - 1)).max(0) as usize)
             } else {
-                a.checked_rem(*b)
-                    .map(ValueRef::I64)
-                    .ok_or_else(|| EngineError::Arithmetic("overflow".to_string()))
-            }
+                ((offset - 1) as usize, length as usize)
+            };
+            s.chars().skip(skip).take(take).collect()
         }
-        (Some(ValueRef::F64(a)), Some(ValueRef::F64(b))) => Ok(ValueRef::F64(a % b)),
-        (Some(ValueRef::Null), _) | (_, Some(ValueRef::Null)) => Ok(ValueRef::Null),
-        (Some(ValueRef::Missing), _) | (_, Some(ValueRef::Missing)) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
+    };
+    Ok(str_value(Cow::Owned(substring), arena))
+}
+
+/// `POSITION(needle IN haystack)`: where `needle` starts in `haystack`, from 1, or 0.
+fn position<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    let (needle, haystack) = (str_arg(args, 0)?, str_arg(args, 1)?);
+    Ok(ValueRef::I64(
+        haystack.find(needle).map_or(0, |l| l + 1) as i64
+    ))
+}
+
+/// `OVERLAY(value PLACING replacement FROM offset [FOR length])`; the length is the
+/// replacement's if left off.
+fn overlay<'a>(args: &[ValueRef<'a>], arena: &'a Arena) -> Result<ValueRef<'a>> {
+    let (value, replacement, offset) = (str_arg(args, 0)?, str_arg(args, 1)?, int_arg(args, 2)?);
+    let length = match args.get(3) {
+        None => replacement.len(),
+        Some(_) => int_arg(args, 3)?.max(0) as usize,
+    };
+    let mut result = value.to_string();
+    let start = (offset - 1).max(0) as usize;
+    if start > result.len() {
+        result += replacement;
+    } else {
+        let end = (start + length).min(result.len());
+        result.replace_range(start..end, replacement);
+    }
+    Ok(str_value(Cow::Owned(result), arena))
+}
+
+fn trim<'a>(args: &[ValueRef<'a>], f: fn(&'a str, &[char]) -> &'a str) -> Result<ValueRef<'a>> {
+    let chars: Vec<char> = str_arg(args, 0)?.chars().collect();
+    Ok(ValueRef::Str(f(str_arg(args, 1)?, &chars)))
+}
+
+fn ltrim<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    trim(args, |s, chars| s.trim_start_matches(chars))
+}
+
+fn btrim<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    trim(args, |s, chars| s.trim_matches(chars))
+}
+
+fn rtrim<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    trim(args, |s, chars| s.trim_end_matches(chars))
+}
+
+fn abs_int<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    let n = int_arg(args, 0)?;
+    n.checked_abs().map(ValueRef::I64).ok_or_else(overflow)
+}
+
+fn abs_decimal<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    Ok(ValueRef::Decimal(decimal_arg(args, 0)?.abs()))
+}
+
+fn abs_float<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    Ok(ValueRef::F64(float_arg(args, 0)?.abs()))
+}
+
+/// `MOD(a, b)`; MISSING for a zero `b`.
+fn mod_int<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    let (a, b) = (int_arg(args, 0)?, int_arg(args, 1)?);
+    match b {
+        0 => Ok(ValueRef::Missing),
+        _ => a.checked_rem(b).map(ValueRef::I64).ok_or_else(overflow),
     }
 }
 
-fn builtin_cardinality<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match args.first() {
-        Some(ValueRef::List(items)) => Ok(ValueRef::I64(items.len() as i64)),
-        Some(ValueRef::Bag(items)) => Ok(ValueRef::I64(items.len() as i64)),
-        Some(ValueRef::Tuple(t)) => Ok(ValueRef::I64(t.fields.len() as i64)),
-        Some(ValueRef::Null) => Ok(ValueRef::Null),
-        Some(ValueRef::Missing) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
+/// `MOD(a, b)`; MISSING for a zero `b`.
+fn mod_decimal<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    let (a, b) = (decimal_arg(args, 0)?, decimal_arg(args, 1)?);
+    match b.is_zero() {
+        true => Ok(ValueRef::Missing),
+        false => a.checked_rem(b).map(ValueRef::Decimal).ok_or_else(overflow),
     }
 }
 
-fn builtin_ltrim<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match (args.first(), args.get(1)) {
-        (Some(ValueRef::Str(trim_chars)), Some(ValueRef::Str(source))) => {
-            let chars: Vec<char> = trim_chars.chars().collect();
-            Ok(ValueRef::Str(source.trim_start_matches(&chars[..])))
-        }
-        (Some(ValueRef::Null), _) | (_, Some(ValueRef::Null)) => Ok(ValueRef::Null),
-        (Some(ValueRef::Missing), _) | (_, Some(ValueRef::Missing)) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
-    }
+fn mod_float<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    Ok(ValueRef::F64(float_arg(args, 0)? % float_arg(args, 1)?))
 }
 
-fn builtin_btrim<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match (args.first(), args.get(1)) {
-        (Some(ValueRef::Str(trim_chars)), Some(ValueRef::Str(source))) => {
-            let chars: Vec<char> = trim_chars.chars().collect();
-            Ok(ValueRef::Str(source.trim_matches(&chars[..])))
-        }
-        (Some(ValueRef::Null), _) | (_, Some(ValueRef::Null)) => Ok(ValueRef::Null),
-        (Some(ValueRef::Missing), _) | (_, Some(ValueRef::Missing)) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
-    }
+/// The number of elements of a list or bag, or of fields of a tuple.
+fn cardinality<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    let len = match args.first() {
+        Some(ValueRef::List(items) | ValueRef::Bag(items)) => items.len(),
+        Some(ValueRef::Tuple(t)) => t.fields.len(),
+        other => return mismatch(0, other),
+    };
+    Ok(ValueRef::I64(len as i64))
 }
 
-fn builtin_rtrim<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match (args.first(), args.get(1)) {
-        (Some(ValueRef::Str(trim_chars)), Some(ValueRef::Str(source))) => {
-            let chars: Vec<char> = trim_chars.chars().collect();
-            Ok(ValueRef::Str(source.trim_end_matches(&chars[..])))
-        }
-        (Some(ValueRef::Null), _) | (_, Some(ValueRef::Null)) => Ok(ValueRef::Null),
-        (Some(ValueRef::Missing), _) | (_, Some(ValueRef::Missing)) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
-    }
-}
-
-fn builtin_exists<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match args.first() {
-        Some(ValueRef::Tuple(t)) => Ok(ValueRef::Bool(!t.fields.is_empty())),
-        Some(ValueRef::List(items)) => Ok(ValueRef::Bool(!items.is_empty())),
-        Some(ValueRef::Bag(items)) => Ok(ValueRef::Bool(!items.is_empty())),
-        Some(ValueRef::Null) => Ok(ValueRef::Null),
-        Some(ValueRef::Missing) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Bool(false)),
-    }
+/// Whether a collection or tuple has any elements or fields; false for any other value.
+fn exists<'a>(args: &[ValueRef<'a>], _: &'a Arena) -> Result<ValueRef<'a>> {
+    Ok(ValueRef::Bool(match args.first() {
+        Some(ValueRef::Tuple(t)) => !t.fields.is_empty(),
+        Some(ValueRef::List(items) | ValueRef::Bag(items)) => !items.is_empty(),
+        _ => false,
+    }))
 }
 
 /// A field `EXTRACT` reads of a datetime.
