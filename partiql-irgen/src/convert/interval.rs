@@ -206,8 +206,8 @@ fn args(c: &ast::Call) -> impl DoubleEndedIterator<Item = Node<'_>> {
 /// when `qualifiers` is set. The walk keeps its own stack rather than recursing, as types and
 /// calls nest as deep as the text does.
 fn check(first: Vec<Node<'_>>, qualifiers: bool) -> Result<(), IntervalError> {
-    let length = |name: &str, n: &ast::CharLength| {
-        super::types::char_length(name, n)
+    let length = |n: &ast::CharLength| {
+        super::types::char_length(n)
             .map(|_| ())
             .map_err(IntervalError::Invalid)
     };
@@ -216,8 +216,9 @@ fn check(first: Vec<Node<'_>>, qualifiers: bool) -> Result<(), IntervalError> {
     while let Some(node) = pending.pop() {
         match node {
             Node::Type(ast::Type::IntervalType(q)) if qualifiers => check_qualifier(q)?,
-            Node::Type(ast::Type::CharacterType(Some(n))) => length("CHAR", n)?,
-            Node::Type(ast::Type::CharacterVaryingType(Some(n))) => length("VARCHAR", n)?,
+            Node::Type(
+                ast::Type::CharacterType(Some(n)) | ast::Type::CharacterVaryingType(Some(n)),
+            ) => length(n)?,
             // Pushed in reverse, so that the key is checked before the value.
             Node::Type(ast::Type::MapType(k, v)) => pending.extend([Node::Type(v), Node::Type(k)]),
             Node::Type(ast::Type::CustomType(c)) => {

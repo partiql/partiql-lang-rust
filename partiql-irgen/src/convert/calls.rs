@@ -216,11 +216,11 @@ impl Converter<'_> {
         let (name, params): (&str, Vec<Option<i64>>) = match &t.ty {
             // An invalid length is reported with the operand planned, as for an invalid
             // `TIME(p)` below.
-            T::CharacterType(n) => match char_test_params("CHAR", n) {
+            T::CharacterType(n) => match char_test_params(n) {
                 Ok(params) => ("CHAR", params),
                 Err(why) => return self.invalid_type(why, &t.value),
             },
-            T::CharacterVaryingType(n) => match char_test_params("VARCHAR", n) {
+            T::CharacterVaryingType(n) => match char_test_params(n) {
                 Ok(params) => ("VARCHAR", params),
                 Err(why) => return self.invalid_type(why, &t.value),
             },
@@ -431,7 +431,10 @@ impl Converter<'_> {
         // (`CAN_CAST(x AS VARCHAR(0))`, `f(t: CHAR(1.5))`), reported with the positional
         // arguments still planned, so that their own problems are reported too, as for `CAST`
         // and `IS`. A named value is not planned: it may be a type written as an expression
-        // (`TRY_CAST(x AS INT)`).
+        // (`TRY_CAST(x AS INT)`). The callee is not resolved, as for a valid length: a call with
+        // a type argument has no routine here yet (it reports NOT_IMPLEMENTED, never
+        // FUNCTION_NOT_FOUND), so the invalid type is its own one problem; a nested call is
+        // planned as an argument and reports its own.
         if let Some(why) = super::interval::invalid_char_length_in_call(c) {
             self.report(Problem::new(ProblemCode::InvalidType, why));
             let values = c
@@ -811,12 +814,9 @@ fn is_sql_select_expr(e: &ast::Expr) -> bool {
     matches!(e, ast::Expr::Query(q) if is_sql_select(&q.node))
 }
 
-/// The parameters of a type test of the character string type `name` with the length `n`, if
+/// The parameters of a type test of a character string type with the length `n`, if
 /// one is written: the length, or why it is invalid.
-fn char_test_params(name: &str, n: &Option<ast::CharLength>) -> Result<Vec<Option<i64>>, String> {
-    let length = n
-        .as_ref()
-        .map(|n| types::char_length(name, n))
-        .transpose()?;
+fn char_test_params(n: &Option<ast::CharLength>) -> Result<Vec<Option<i64>>, String> {
+    let length = n.as_ref().map(types::char_length).transpose()?;
     Ok(vec![length.and_then(|n| i64::try_from(n).ok())])
 }

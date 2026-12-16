@@ -15,6 +15,8 @@ pub(super) fn target(arg: &CallArg) -> Result<Type, AstTransformError> {
     match arg {
         CallArg::Named(n) => of_expr(&n.value).map_err(AstTransformError::NotYetImplemented),
         CallArg::NamedType(n) => {
+            // `Unknown`, the lowering error variant: a dedicated variant would add to the public
+            // `AstTransformError`, which this change leaves as it is; the message names the cause
             if let Some(why) = invalid_char_length(&n.ty) {
                 return Err(AstTransformError::Unknown(why));
             }
@@ -29,15 +31,17 @@ pub(super) fn target(arg: &CallArg) -> Result<Type, AstTransformError> {
 /// The largest length of a character string type.
 const MAX_CHAR_LENGTH: u64 = i32::MAX as u64;
 
-/// The length of the character string type `name` (`CHAR` or `VARCHAR`) written as `length`:
-/// one unsigned integer from 1 to 2147483647. `Err` says why it is not one.
-fn char_length(name: &str, length: &ast::CharLength) -> Result<u32, String> {
-    let written = || clip(&length.params.join(", "));
+/// The length of a character string type written as `length`: one unsigned integer from 1 to
+/// 2147483647. `Err` says why it is not one; the messages name no type, as the spelling written
+/// (`CHAR`, `CHARACTER VARYING`, ...) is not kept.
+fn char_length(length: &ast::CharLength) -> Result<u32, String> {
+    let written = || clip_length(&length.params.join(", "));
     match length.params.as_slice() {
         [p] if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
             let digits = p.trim_start_matches('0');
-            // more than 10 digits is out of range, and is not parsed, so that no length overflows
-            let n = if digits.len() > 10 {
+            // a length of more digits than the largest has is out of range, and is not parsed,
+            // so that no length overflows
+            let n = if digits.len() > MAX_DIGITS {
                 None
             } else if digits.is_empty() {
                 Some(0)
@@ -47,23 +51,30 @@ fn char_length(name: &str, length: &ast::CharLength) -> Result<u32, String> {
             match n {
                 Some(n) if (1..=MAX_CHAR_LENGTH).contains(&n) => Ok(n as u32),
                 _ => Err(format!(
-                    "the length of {name} must be from 1 to {MAX_CHAR_LENGTH}, not `{}`",
+                    "a character string length must be from 1 to {MAX_CHAR_LENGTH}, not `{}`",
                     written()
                 )),
             }
         }
         [_] => Err(format!(
-            "the length of {name} must be an unsigned integer, not `{}`",
+            "a character string length must be an unsigned integer, not `{}`",
             written()
         )),
-        _ => Err(format!("{name} takes one length, not `{}`", written())),
+        _ => Err(format!(
+            "a character string type takes one length, not `{}`",
+            written()
+        )),
     }
 }
 
-/// `text`, cut to its first 32 characters (with `...`) when longer.
-fn clip(text: &str) -> String {
-    const MAX: usize = 32;
-    match text.char_indices().nth(MAX) {
+/// The number of digits of the largest length, 2147483647.
+const MAX_DIGITS: usize = (MAX_CHAR_LENGTH.ilog10() + 1) as usize;
+
+/// The text of a length in a message, cut to its first 32 characters (with `...`) when longer;
+/// the same in both planners, so that they give the same messages.
+fn clip_length(text: &str) -> String {
+    const CLIP: usize = 32;
+    match text.char_indices().nth(CLIP) {
         Some((i, _)) => format!("{}...", &text[..i]),
         None => text.to_string(),
     }
@@ -77,13 +88,8 @@ pub(super) fn invalid_char_length(t: &ast::Type) -> Option<String> {
     let mut pending = vec![t];
     while let Some(t) = pending.pop() {
         match t {
-            ast::Type::CharacterType(Some(n)) => {
-                if let Err(why) = char_length("CHAR", n) {
-                    return Some(why);
-                }
-            }
-            ast::Type::CharacterVaryingType(Some(n)) => {
-                if let Err(why) = char_length("VARCHAR", n) {
+            ast::Type::CharacterType(Some(n)) | ast::Type::CharacterVaryingType(Some(n)) => {
+                if let Err(why) = char_length(n) {
                     return Some(why);
                 }
             }
@@ -152,8 +158,8 @@ fn of_type(t: &ast::Type) -> Result<Type, String> {
         T::TimestampType => Type::TimestampType,
         T::ZonedTimestampType => Type::ZonedTimestampType,
         // a length is valid here: `target` checks it first
-        T::CharacterType(n) => Type::CharacterType(valid_length("CHAR", n)?),
-        T::CharacterVaryingType(n) => Type::CharacterVaryingType(valid_length("VARCHAR", n)?),
+        T::CharacterType(n) => Type::CharacterType(valid_length(n)?),
+        T::CharacterVaryingType(n) => Type::CharacterVaryingType(valid_length(n)?),
         T::StringType => Type::StringType,
         T::DateType => Type::DateType,
         T::TimeType => Type::TimeType,
@@ -173,8 +179,8 @@ fn of_type(t: &ast::Type) -> Result<Type, String> {
 }
 
 /// A character string length, if one is written, of a type [`invalid_char_length`] accepts.
-fn valid_length(name: &str, n: &Option<ast::CharLength>) -> Result<Option<u32>, String> {
-    n.as_ref().map(|n| char_length(name, n)).transpose()
+fn valid_length(n: &Option<ast::CharLength>) -> Result<Option<u32>, String> {
+    n.as_ref().map(char_length).transpose()
 }
 
 /// A type written as words: one name (`DATE`), or `TIME` or `TIMESTAMP` with `WITHOUT TIME ZONE`,

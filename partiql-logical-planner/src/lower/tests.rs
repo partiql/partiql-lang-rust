@@ -42,13 +42,13 @@ fn invalid_character_string_length_is_a_lowering_error() {
             .map(|_| ())
             .map_err(|e| e.errors)
     };
-    let range = |name: &str, n: &str| {
-        format!("the length of {name} must be from 1 to 2147483647, not `{n}`")
+    let range = |_: &str, n: &str| {
+        format!("a character string length must be from 1 to 2147483647, not `{n}`")
     };
-    let integer = |name: &str, n: &str| {
-        format!("the length of {name} must be an unsigned integer, not `{n}`")
+    let integer = |_: &str, n: &str| {
+        format!("a character string length must be an unsigned integer, not `{n}`")
     };
-    let one = |name: &str, n: &str| format!("{name} takes one length, not `{n}`");
+    let one = |_: &str, n: &str| format!("a character string type takes one length, not `{n}`");
     let huge = "9".repeat(28);
     for (text, message) in [
         (
@@ -109,6 +109,15 @@ fn invalid_character_string_length_is_a_lowering_error() {
             integer("VARCHAR", "-1"),
         ),
         ("f(t: CHARACTER(1e2))".to_string(), integer("CHAR", "1e2")),
+        // a length past 32 characters is clipped, as in the other planner
+        (
+            "CAST(5 AS VARCHAR(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12))".to_string(),
+            one("VARCHAR", "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1..."),
+        ),
+        (
+            "CAST(5 AS CHARACTER VARYING(a_very_long_name_that_goes_past_32_chars))".to_string(),
+            integer("VARCHAR", "a_very_long_name_that_goes_past_..."),
+        ),
     ] {
         let errs = lower(&text).expect_err(&text);
         assert!(
@@ -188,7 +197,8 @@ fn invalid_character_string_lengths_fail_in_lowering_not_at_parse() {
         assert!(
             errs.iter()
                 .any(|e| matches!(e, AstTransformError::Unknown(m)
-                if m.starts_with("the length of ") || m.contains(" takes one length"))),
+                if m.starts_with("a character string length must be ")
+                    || m.starts_with("a character string type takes one length"))),
             "{text}: {errs:?}"
         );
     }

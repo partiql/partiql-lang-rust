@@ -732,13 +732,13 @@ fn unwritten_type_parameters_take_defaults_marked_unspecified() {
 /// says which rule the written length breaks.
 #[test]
 fn character_string_lengths_are_checked() {
-    let range = |name: &str, n: &str| {
-        format!("the length of {name} must be from 1 to 2147483647, not `{n}`")
+    let range = |_: &str, n: &str| {
+        format!("a character string length must be from 1 to 2147483647, not `{n}`")
     };
-    let integer = |name: &str, n: &str| {
-        format!("the length of {name} must be an unsigned integer, not `{n}`")
+    let integer = |_: &str, n: &str| {
+        format!("a character string length must be an unsigned integer, not `{n}`")
     };
-    let one = |name: &str, n: &str| format!("{name} takes one length, not `{n}`");
+    let one = |_: &str, n: &str| format!("a character string type takes one length, not `{n}`");
     let past_64_bits = "18446744073709551616";
     for (sql, message) in [
         ("CAST(5 AS VARCHAR(1.5))", integer("VARCHAR", "1.5")),
@@ -781,6 +781,15 @@ fn character_string_lengths_are_checked() {
             integer("VARCHAR", "-1"),
         ),
         ("f(t: CHAR VARYING(3, 4))", one("VARCHAR", "3, 4")),
+        // a length past 32 characters is clipped, as in the other planner
+        (
+            "CAST(5 AS VARCHAR(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12))",
+            one("VARCHAR", "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1..."),
+        ),
+        (
+            "CAST(5 AS CHARACTER VARYING(a_very_long_name_that_goes_past_32_chars))",
+            integer("VARCHAR", "a_very_long_name_that_goes_past_..."),
+        ),
     ] {
         let problems = plan_messages(sql);
         assert_eq!(
