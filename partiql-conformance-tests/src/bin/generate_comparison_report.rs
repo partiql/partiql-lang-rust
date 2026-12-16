@@ -33,9 +33,12 @@ struct CTSReport {
 /// - number of tests passing in the first report but missing from the second report (removed,
 ///   renamed, not generated, e.g. after a test generation failure, or not run)
 ///   - also lists out up to [`MAX_LISTED`] of these tests and gives a warning
+/// - the same for tests failing, and for tests ignored, in the first report
 /// - number of tests that are new in the second report (in none of the first report's sets) and
 ///   fail there
 ///   - also lists out up to [`MAX_LISTED`] of these tests
+///
+/// Every list is sorted and shows at most [`MAX_LISTED`] names, then a count of the rest.
 ///
 /// Requires the 3 following arguments
 /// 1. path to first conformance report (will most commonly refer to the target branch's report)
@@ -70,12 +73,14 @@ fn main() {
 
     let passing_in_both = orig_passing.intersection(&new_passing);
     let failing_in_both = orig_failing.intersection(&new_failing);
-    let passing_orig_failing_new: Vec<&String> = orig_passing.intersection(&new_failing).collect();
-    let failure_orig_passing_new: Vec<&String> = orig_failing.intersection(&new_passing).collect();
+    let passing_orig_failing_new = sorted(orig_passing.intersection(&new_failing));
+    let failure_orig_passing_new = sorted(orig_failing.intersection(&new_passing));
     let passing_orig_missing_new =
         missing_tests(&orig_passing, &new_passing, &new_failing, &new_ignored);
     let failing_orig_missing_new =
         missing_tests(&orig_failing, &new_passing, &new_failing, &new_ignored);
+    let ignored_orig_missing_new =
+        missing_tests(&orig_ignored, &new_passing, &new_failing, &new_ignored);
     let new_and_failing =
         new_failing_tests(&orig_passing, &orig_failing, &orig_ignored, &new_failing);
 
@@ -94,8 +99,8 @@ fn main() {
     let total_orig = num_orig_passing + num_orig_failing + num_orig_ignored;
     let total_new = num_new_passing + num_new_failing + num_new_ignored;
 
-    let orig_passing = num_orig_passing as f32 / total_orig as f32 * 100.;
-    let new_passing = num_new_passing as f32 / total_new as f32 * 100.;
+    let orig_passing = percent(num_orig_passing, total_orig);
+    let new_passing = percent(num_new_passing, total_new);
 
     comparison_report_file
         .write_all(
@@ -139,6 +144,7 @@ Number passing in Base ({}) but now fail: {}\n
 Number failing in Base ({}) but now pass: {}\n
 Number passing in Base ({}) but now missing: {}\n
 Number failing in Base ({}) but now missing: {}\n
+Number ignored in Base ({}) but now missing: {}\n
 Number new in {} and failing: {}
 ",
                 passing_in_both.count(),
@@ -151,6 +157,8 @@ Number new in {} and failing: {}
                 passing_orig_missing_new.len(),
                 orig_report.commit_hash,
                 failing_orig_missing_new.len(),
+                orig_report.commit_hash,
+                ignored_orig_missing_new.len(),
                 new_report.commit_hash,
                 new_and_failing.len()
             )
@@ -158,60 +166,40 @@ Number new in {} and failing: {}
         )
         .expect("Failure when writing to file");
 
+    // The partiql-vm step of `.github/workflows/ci_build_test.yml` cuts these sections out of the
+    // PR comment by matching their headings (":interrobang:", "previously failing but now pass",
+    // "but are missing from", "are new in .. and fail"); keep the two in step.
+    let mut sections = Vec::new();
     if !passing_orig_failing_new.is_empty() {
-        comparison_report_file.write_all(
-            "\n:interrobang: CONFORMANCE REPORT REGRESSION DETECTED :interrobang:. The following test(s) were previously passing but now fail:\n<details><summary>Click here to see</summary>\n\n".as_bytes()
-        ).expect("write passing_orig_failing_new heading");
-        for test_name in &passing_orig_failing_new {
-            comparison_report_file
-                .write_all(format!("- {test_name}\n").as_bytes())
-                .expect("write passing_orig_failing_new test case");
-        }
-        comparison_report_file
-            .write_all("\n</details>".as_bytes())
-            .expect("write passing_orig_failing_new closing");
-    };
-
+        sections.push(listed_section(
+            ":interrobang: CONFORMANCE REPORT REGRESSION DETECTED :interrobang:. The following test(s) were previously passing but now fail:",
+            &passing_orig_failing_new,
+        ));
+    }
     if !failure_orig_passing_new.is_empty() {
-        comparison_report_file.write_all(
-            "\nThe following test(s) were previously failing but now pass. Before merging, confirm they are intended to pass: \n<details><summary>Click here to see</summary>\n\n".as_bytes()
-        ).expect("write failure_orig_passing_new heading");
-        for test_name in &failure_orig_passing_new {
-            comparison_report_file
-                .write_all(format!("- {test_name}\n").as_bytes())
-                .expect("write failure_orig_passing_new test case");
+        sections.push(listed_section(
+            "The following test(s) were previously failing but now pass. Before merging, confirm they are intended to pass:",
+            &failure_orig_passing_new,
+        ));
+    }
+    for (outcome, missing) in [
+        ("passed", &passing_orig_missing_new),
+        ("failed", &failing_orig_missing_new),
+        ("were ignored", &ignored_orig_missing_new),
+    ] {
+        if !missing.is_empty() {
+            sections.push(missing_section(
+                outcome,
+                &orig_report.commit_hash,
+                &new_report.commit_hash,
+                missing,
+            ));
         }
-        comparison_report_file
-            .write_all("\n</details>".as_bytes())
-            .expect("write failure_orig_passing_new closing");
     }
-
-    if !passing_orig_missing_new.is_empty() {
+    for section in &sections {
         comparison_report_file
-            .write_all(
-                missing_section(
-                    "passed",
-                    &orig_report.commit_hash,
-                    &new_report.commit_hash,
-                    &passing_orig_missing_new,
-                )
-                .as_bytes(),
-            )
-            .expect("write passing_orig_missing_new section");
-    }
-
-    if !failing_orig_missing_new.is_empty() {
-        comparison_report_file
-            .write_all(
-                missing_section(
-                    "failed",
-                    &orig_report.commit_hash,
-                    &new_report.commit_hash,
-                    &failing_orig_missing_new,
-                )
-                .as_bytes(),
-            )
-            .expect("write failing_orig_missing_new section");
+            .write_all(section.as_bytes())
+            .expect("write comparison report section");
     }
 
     if !new_and_failing.is_empty() {
@@ -219,6 +207,22 @@ Number new in {} and failing: {}
             .write_all(new_failing_section(&new_report.commit_hash, &new_and_failing).as_bytes())
             .expect("write new_and_failing section");
     }
+}
+
+/// `part` as a percentage of `total`; 0 when `total` is 0 (a run with no tests), rather than NaN.
+fn percent(part: i32, total: i32) -> f32 {
+    if total == 0 {
+        0.
+    } else {
+        part as f32 / total as f32 * 100.
+    }
+}
+
+/// `names`, sorted, so the report lists them in the same order on every run.
+fn sorted<'a>(names: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
+    let mut names: Vec<&String> = names.collect();
+    names.sort();
+    names
 }
 
 /// The tests that fail in `new_failing` and are in none of the first run's sets, sorted: tests
@@ -239,7 +243,7 @@ fn new_failing_tests<'a>(
     new
 }
 
-/// The tests of `orig` (the base run's passing or failing tests) that are in none of the new run's
+/// The tests of `orig` (the base run's passing, failing or ignored tests) that are in none of the new run's
 /// sets (removed, renamed, not generated, or not run), sorted. A test that now fails is not
 /// missing: it shows as a regression or among the tests failing in both. A test that is now
 /// ignored is not missing either: it still exists, and the table's Ignored row counts it (the
@@ -260,8 +264,8 @@ fn missing_tests<'a>(
     missing
 }
 
-/// The report section listing `missing` tests, which `outcome` ("passed" or "failed") in the base
-/// run, at most [`MAX_LISTED`] of them by name. The partiql-vm step of
+/// The report section listing `missing` tests, which `outcome` ("passed", "failed" or "were
+/// ignored") in the base run, at most [`MAX_LISTED`] of them by name. The partiql-vm step of
 /// `.github/workflows/ci_build_test.yml` cuts this section out of the PR comment by matching
 /// "but are missing from"; keep the two in step.
 fn missing_section(
@@ -346,6 +350,18 @@ mod tests {
         let names = [String::from("a::failed_gone")];
         let section = missing_section("failed", "base", "new", &names.iter().collect::<Vec<_>>());
         assert!(section.contains("failed in Base (base) but are missing from new"));
+    }
+
+    #[test]
+    fn percent_of_an_empty_run_is_zero() {
+        assert_eq!(percent(0, 0), 0.);
+        assert_eq!(percent(1, 4), 25.);
+    }
+
+    #[test]
+    fn sorted_orders_names() {
+        let names = set(&["b", "a", "c"]);
+        assert_eq!(sorted(names.iter()), vec!["a", "b", "c"]);
     }
 
     #[test]
