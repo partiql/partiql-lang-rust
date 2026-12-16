@@ -25,6 +25,10 @@ use std::cmp::Ordering;
 
 const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 const MICROS_PER_DAY: i64 = 86_400_000_000;
+/// The last year of the legacy evaluator's dates (partiql-value's `DateTime`, whose `time` dates
+/// reach the years -9999 to 9999), to which a sum is held so that both evaluators agree on which
+/// periods are out of range.
+const MAX_YEAR: i32 = 9999;
 
 /// A period's value: unknown (NULL or MISSING), a datetime, or (as its second value) an
 /// interval.
@@ -182,9 +186,12 @@ fn plus<'a>(datetime: ValueRef<'a>, interval: Interval) -> Option<ValueRef<'a>> 
     let year = match sum {
         ValueRef::Date(d) => d.ymd().0,
         ValueRef::Timestamp(ts) => ts.local().0.ymd().0,
-        _ => 0,
+        // A time of day has no year: it wraps around midnight.
+        ValueRef::Time(_) => return Some(sum),
+        // `plus_unbounded` makes only datetimes.
+        _ => return None,
     };
-    (-9999..=9999).contains(&year).then_some(sum)
+    (-MAX_YEAR..=MAX_YEAR).contains(&year).then_some(sum)
 }
 
 fn plus_unbounded<'a>(datetime: ValueRef<'a>, interval: Interval) -> Option<ValueRef<'a>> {
