@@ -4,7 +4,8 @@ use crate::eval::graph::engine::{GraphAccess, GraphEngine, GraphFilter, TripleSc
 use crate::eval::graph::result::{GraphElement, PathPatternNodes, Triple};
 
 use crate::eval::graph::plan::{
-    BindSpec, EdgeFilter, GraphPlanConvert, LabelFilter, NodeFilter, TripleFilter, ValueFilter,
+    label_filter_matches, BindSpec, EdgeFilter, GraphPlanConvert, LabelFilter, NodeFilter,
+    TripleFilter, ValueFilter,
 };
 use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
 use crate::eval::graph::string_graph::StringGraphTypes;
@@ -421,21 +422,8 @@ impl SimpleGraphEngine<'_> {
         node: &GNodeId,
         _ctx: &dyn EvalContext,
     ) -> bool {
-        match spec {
-            LabelFilter::Never => false,
-            LabelFilter::Always => true,
-            LabelFilter::AnyLabel => !self.graph.nodes[node.0].labels.0.is_empty(),
-            LabelFilter::Named(l) => self.graph.nodes[node.0].labels.0.contains(l),
-            LabelFilter::Negated(inner) => {
-                !self.node_label_matches(_binder, inner.as_ref(), node, _ctx)
-            }
-            LabelFilter::Disjunction(inner) => inner
-                .iter()
-                .any(|l| self.node_label_matches(_binder, l, node, _ctx)),
-            LabelFilter::Conjunction(inner) => inner
-                .iter()
-                .all(|l| self.node_label_matches(_binder, l, node, _ctx)),
-        }
+        let labels = &self.graph.nodes[node.0].labels.0;
+        label_filter_matches(spec, !labels.is_empty(), &|l| labels.contains(l))
     }
 
     fn node_value_matches(
@@ -483,21 +471,8 @@ impl SimpleGraphEngine<'_> {
         edge: &GEdgeId,
         _ctx: &dyn EvalContext,
     ) -> bool {
-        match spec {
-            LabelFilter::Never => false,
-            LabelFilter::Always => true,
-            LabelFilter::AnyLabel => !self.graph.edges[edge.0].labels.0.is_empty(),
-            LabelFilter::Named(l) => self.graph.edges[edge.0].labels.0.contains(l),
-            LabelFilter::Negated(inner) => {
-                !self.edge_label_matches(_binder, inner.as_ref(), edge, _ctx)
-            }
-            LabelFilter::Disjunction(inner) => inner
-                .iter()
-                .any(|l| self.edge_label_matches(_binder, l, edge, _ctx)),
-            LabelFilter::Conjunction(inner) => inner
-                .iter()
-                .all(|l| self.edge_label_matches(_binder, l, edge, _ctx)),
-        }
+        let labels = &self.graph.edges[edge.0].labels.0;
+        label_filter_matches(spec, !labels.is_empty(), &|l| labels.contains(l))
     }
 
     fn edge_value_matches(

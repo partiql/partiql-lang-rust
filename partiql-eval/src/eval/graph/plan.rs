@@ -52,6 +52,24 @@ pub enum LabelFilter<GT: GraphTypes> {
     Never,
 }
 
+/// Whether an element whose labels `has` tests, and that has a label at all when `any`, satisfies
+/// `filter` (SQL/PGQ §9.4).
+pub(crate) fn label_filter_matches<GT: GraphTypes>(
+    filter: &LabelFilter<GT>,
+    any: bool,
+    has: &impl Fn(&GT::Label) -> bool,
+) -> bool {
+    match filter {
+        LabelFilter::Always => true,
+        LabelFilter::Never => false,
+        LabelFilter::AnyLabel => any,
+        LabelFilter::Named(l) => has(l),
+        LabelFilter::Negated(inner) => !label_filter_matches(inner, any, has),
+        LabelFilter::Disjunction(inner) => inner.iter().any(|l| label_filter_matches(l, any, has)),
+        LabelFilter::Conjunction(inner) => inner.iter().all(|l| label_filter_matches(l, any, has)),
+    }
+}
+
 /// A plan specification for value filtering.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -178,4 +196,32 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
 
     fn convert_label_filter(&self, node: &LabelFilter<In>) -> LabelFilter<Out>;
     fn convert_binder(&self, binder: &BindSpec<In>) -> BindSpec<Out>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::graph::string_graph::StringGraphTypes;
+
+    #[test]
+    fn label_filters() {
+        type F = LabelFilter<StringGraphTypes>;
+        let labels = ["A".to_string(), "B".to_string()];
+        let has = |l: &String| labels.contains(l);
+        let named = |l: &str| F::Named(l.to_string());
+        let matches = |f: &F, any: bool| label_filter_matches(f, any, &has);
+        assert!(matches(&F::Always, false));
+        assert!(!matches(&F::Never, true));
+        assert!(matches(&F::AnyLabel, true));
+        assert!(!matches(&F::AnyLabel, false));
+        assert!(matches(&F::Negated(Box::new(F::AnyLabel)), false));
+        assert!(matches(&named("A"), true));
+        assert!(!matches(&named("a"), true));
+        assert!(matches(&F::Conjunction(vec![named("A"), named("B")]), true));
+        assert!(!matches(
+            &F::Conjunction(vec![named("A"), named("C")]),
+            true
+        ));
+        assert!(matches(&F::Disjunction(vec![named("C"), named("B")]), true));
+    }
 }
