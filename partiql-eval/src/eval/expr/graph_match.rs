@@ -1,5 +1,5 @@
 use crate::error::EvaluationError;
-use crate::eval::expr::{BindError, BindEvalExpr, EvalExpr};
+use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::graph::binding::{ElementRef, MatchBindings};
 use crate::eval::graph::evaluator::GraphEvaluator;
 use crate::eval::graph::result::GraphElement;
@@ -219,7 +219,7 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                 if STRICT {
                     ctx.add_error(EvaluationError::IllegalState(format!(
                         "expected a graph, found `{}`",
-                        value_kind(other)
+                        value_type_name(other)
                     )));
                 }
                 Value::Missing
@@ -233,28 +233,6 @@ fn element_ref(element: &GraphElement<'_, SimpleGraphTypes>) -> ElementRef {
     match element {
         GraphElement::Node(id) => ElementRef::Node(**id),
         GraphElement::Edge(id) => ElementRef::Edge(**id),
-    }
-}
-
-/// The kind of `value`, for error messages that must not show the value itself.
-fn value_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "NULL",
-        Value::Missing => "MISSING",
-        Value::Boolean(_) => "BOOL",
-        Value::Integer(_) => "INT",
-        Value::Real(_) => "DOUBLE PRECISION",
-        Value::Decimal(_) => "DECIMAL",
-        Value::String(_) => "STRING",
-        Value::Blob(_) => "BLOB",
-        Value::DateTime(_) => "DATETIME",
-        Value::Interval(_) => "INTERVAL",
-        Value::List(_) => "LIST",
-        Value::Bag(_) => "BAG",
-        Value::Tuple(_) => "STRUCT",
-        Value::Graph(_) => "GRAPH",
-        Value::Variant(_) => "VARIANT",
-        _ => "value",
     }
 }
 

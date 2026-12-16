@@ -915,16 +915,19 @@ fn strict_aggregate_inputs() {
 /// time zone of a timestamp without one), is an error (permissive mode gives MISSING).
 #[test]
 fn strict_extract_of_no_datetime() {
-    for query in ["EXTRACT(YEAR FROM 1)", "EXTRACT(HOUR FROM 'a')"] {
+    for (query, name) in [
+        ("EXTRACT(YEAR FROM 1)", "no datetime: INT\""),
+        ("EXTRACT(HOUR FROM 'a')", "no datetime: STRING\""),
+    ] {
         let err = strict_error(query);
-        assert!(err.contains("no datetime"), "{query}: {err}");
+        assert!(err.contains(name), "{query}: {err}");
     }
     for query in [
         "EXTRACT(TIMEZONE_HOUR FROM `2000T`)",
         "EXTRACT(TIMEZONE_MINUTE FROM `2000-01-01T00:00-00:00`)",
     ] {
         let err = strict_error(query);
-        assert!(err.contains("without it"), "{query}: {err}");
+        assert!(err.contains("without it: TIMESTAMP\""), "{query}: {err}");
     }
     assert_eq!(strict_error("EXTRACT(YEAR FROM `2000T`)"), "None");
 }
@@ -933,9 +936,14 @@ fn strict_extract_of_no_datetime() {
 /// gives MISSING).
 #[test]
 fn strict_comparison_of_incomparable_types() {
-    for query in ["1 < 'a'", "[1] >= 1", "'a' BETWEEN 1 AND 2"] {
+    for (query, types) in [
+        ("1 < 'a'", "INT and STRING"),
+        ("[1] >= 1", "LIST and INT"),
+        ("'a' BETWEEN 1 AND 2", "STRING and INT"),
+    ] {
         let err = strict_error(query);
         assert!(err.contains("don't compare"), "{query}: {err}");
+        assert!(err.contains(types), "{query}: {err}");
     }
 }
 
@@ -1427,6 +1435,10 @@ fn overlaps_cases() {
         let err = strict_error(query);
         assert!(err.contains("OVERLAPS: "), "`{query}` (strict): {err}");
     }
+    for (query, message) in overlaps_cases::MESSAGES {
+        let err = strict_error(query);
+        assert!(err.contains(message), "`{query}` (strict): {err}");
+    }
 }
 
 /// Below a microsecond the VM's datetimes round, so its results differ from the tree-walking
@@ -1674,9 +1686,9 @@ fn strict_index_without_element() {
             "[1][9223372036854775808]",
             "index 9223372036854775808 is out of range",
         ),
-        ("[1, 2, 3][1.0]", "an index must be an integer, not decimal"),
-        ("<<1, 2>>[0]", "cannot index bag"),
-        ("{'a': 1}[0]", "cannot index tuple"),
+        ("[1, 2, 3][1.0]", "an index must be an integer, not DECIMAL"),
+        ("<<1, 2>>[0]", "cannot index BAG"),
+        ("{'a': 1}[0]", "cannot index STRUCT"),
     ] {
         let err = strict_error(query);
         assert!(err.contains(message), "{query}: {err}");

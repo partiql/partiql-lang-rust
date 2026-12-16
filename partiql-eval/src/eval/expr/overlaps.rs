@@ -19,7 +19,7 @@
 //!   instant; any other pair is a data error.
 
 use crate::error::EvaluationError;
-use crate::eval::expr::EvalExpr;
+use crate::eval::expr::{datetime_type_name, value_type_name, EvalExpr};
 use crate::eval::EvalContext;
 use partiql_value::datum::{DatumLower, RefTupleView};
 use partiql_value::{DateTime, Interval, Value};
@@ -108,7 +108,7 @@ fn period(side: &Value) -> Result<(Point, Point), String> {
         other => {
             return Err(format!(
                 "a period is a list or bag of two values, not {}",
-                describe(other)
+                value_type_name(other)
             ))
         }
     };
@@ -136,7 +136,7 @@ fn point(v: &Value) -> Result<Point, String> {
         other => {
             return Err(format!(
                 "a period's values are datetimes or an interval, not {}",
-                describe(other)
+                value_type_name(other)
             ))
         }
     })
@@ -149,8 +149,8 @@ fn start_end(d: Point, second: Point) -> Result<(Point, Point), String> {
             Some(end) => Point::At(end),
             None => {
                 return Err(format!(
-                    "{} plus {i} is out of range or undefined",
-                    describe_datetime(start)
+                    "a {} plus {i} is out of range or undefined",
+                    datetime_type_name(start)
                 ))
             }
         },
@@ -184,9 +184,9 @@ fn compare(a: &Point, b: &Point) -> Result<Option<Ordering>, String> {
         (D::TimestampWithTz(l), D::TimestampWithTz(r)) => l.cmp(r),
         _ => {
             return Err(format!(
-                "{} does not compare with {}",
-                describe_datetime(a),
-                describe_datetime(b)
+                "a {} does not compare with a {}",
+                datetime_type_name(a),
+                datetime_type_name(b)
             ))
         }
     }))
@@ -219,33 +219,6 @@ fn or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 
 fn not(a: Option<bool>) -> Option<bool> {
     a.map(|b| !b)
-}
-
-fn describe_datetime(dt: &DateTime) -> &'static str {
-    match dt {
-        DateTime::Date(_) => "a DATE",
-        DateTime::Time(_) => "a TIME",
-        DateTime::TimeWithTz(..) => "a TIME WITH TIME ZONE",
-        DateTime::Timestamp(_) => "a TIMESTAMP",
-        DateTime::TimestampWithTz(_) => "a TIMESTAMP WITH TIME ZONE",
-        #[allow(unreachable_patterns)]
-        _ => "a datetime",
-    }
-}
-
-fn describe(v: &Value) -> &'static str {
-    match v {
-        Value::Boolean(_) => "a boolean",
-        Value::Integer(_) | Value::Real(_) | Value::Decimal(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Blob(_) => "a blob",
-        Value::DateTime(dt) => describe_datetime(dt),
-        Value::Interval(_) => "an interval",
-        Value::List(_) => "a list",
-        Value::Bag(_) => "a bag",
-        Value::Tuple(_) => "a tuple",
-        _ => "this value",
-    }
 }
 
 #[cfg(test)]

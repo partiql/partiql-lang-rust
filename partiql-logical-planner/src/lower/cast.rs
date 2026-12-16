@@ -17,6 +17,33 @@ pub(super) fn target(arg: &CallArg) -> Result<Type, String> {
     }
 }
 
+/// Why the target `arg` is invalid, if it is a character string type whose length is outside 1 to
+/// [`MAX_CHAR_LENGTH`]: a 0, which parses and is rejected here, or one past the largest, which
+/// only a hand-built syntax tree can hold; the other planner rejects the same range. The message
+/// is the other planner's: the type is named `CHAR` or `VARCHAR`, whatever spelling was written,
+/// as the syntax tree keeps no spelling.
+pub(super) fn invalid_char_length(arg: &CallArg) -> Option<String> {
+    let name = match arg {
+        CallArg::NamedType(n) => match n.ty {
+            ast::Type::CharacterType(Some(n)) if !is_valid_length(n) => "CHAR",
+            ast::Type::CharacterVaryingType(Some(n)) if !is_valid_length(n) => "VARCHAR",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(format!(
+        "the length of {name} must be from 1 to {MAX_CHAR_LENGTH}"
+    ))
+}
+
+/// The largest length of a character string type, 2147483647.
+const MAX_CHAR_LENGTH: u32 = i32::MAX as u32;
+
+/// Whether `n` is a valid character string length, 1 to [`MAX_CHAR_LENGTH`].
+fn is_valid_length(n: u32) -> bool {
+    (1..=MAX_CHAR_LENGTH).contains(&n)
+}
+
 /// Whether `arg` is the `AS <target>` argument of a `CAST`.
 pub(super) fn is_target(arg: &CallArg) -> bool {
     match arg {

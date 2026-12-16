@@ -105,6 +105,7 @@ pub(crate) fn is_cast_target(t: &Type) -> bool {
     !matches!(t, Type::NullType | Type::MissingType)
 }
 
+/// The name of a cast target, for messages.
 pub(crate) fn type_name(t: &Type) -> String {
     match t {
         Type::BooleanType => "BOOL".into(),
@@ -128,6 +129,41 @@ pub(crate) fn type_name(t: &Type) -> String {
         Type::TupleType => "TUPLE".into(),
         Type::AnyType => "ANY".into(),
         other => format!("{other:?}"),
+    }
+}
+
+/// The name of `value`'s type, for messages that must not show the value itself. Every error
+/// that names a value's type uses it, with the names [`type_name`] gives the cast targets.
+pub(crate) fn value_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NULL",
+        Value::Missing => "MISSING",
+        Value::Boolean(_) => "BOOL",
+        Value::Integer(_) => "INT",
+        Value::Real(_) => "DOUBLE PRECISION",
+        Value::Decimal(_) => "DECIMAL",
+        Value::String(_) => "STRING",
+        Value::Blob(_) => "BLOB",
+        Value::DateTime(dt) => datetime_type_name(dt),
+        Value::Interval(_) => "INTERVAL",
+        Value::List(_) => "LIST",
+        Value::Bag(_) => "BAG",
+        Value::Tuple(_) => "STRUCT",
+        Value::Graph(_) => "GRAPH",
+        Value::Variant(_) => "VARIANT",
+        _ => "VALUE",
+    }
+}
+
+/// As [`value_type_name`], for a datetime.
+pub(crate) fn datetime_type_name(dt: &DateTime) -> &'static str {
+    match dt {
+        DateTime::Date(_) => "DATE",
+        DateTime::Time(_) => "TIME",
+        DateTime::TimeWithTz(..) => "TIME WITH TIME ZONE",
+        DateTime::Timestamp(_) => "TIMESTAMP",
+        DateTime::TimestampWithTz(_) => "TIMESTAMP WITH TIME ZONE",
+        _ => "DATETIME",
     }
 }
 
@@ -636,6 +672,52 @@ fn digit_run(s: &str, base: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use partiql_value::{bag, list, tuple, GraphBuilder, Interval};
+    use std::num::NonZeroU8;
+
+    /// A value's type has the name of its cast target, so that errors name a type one way.
+    #[test]
+    fn value_type_names() {
+        let jan = NonZeroU8::new(1).unwrap();
+        let timestamp = |offset| {
+            Value::from(DateTime::from_ymdhms_nano_offset_minutes(
+                2000, jan, 1, 0, 0, 0, 0, offset,
+            ))
+        };
+        for (value, target) in [
+            (Value::Boolean(true), Type::BooleanType),
+            (Value::Integer(1), Type::Integer4Type),
+            (Value::from(1.0), Type::DoublePrecisionType),
+            (Value::from(Decimal::ONE), Type::DecimalType),
+            (Value::from("a"), Type::StringType),
+            (
+                Value::from(DateTime::from_ymd(2000, jan, 1)),
+                Type::DateType,
+            ),
+            (Value::from(DateTime::from_hms(0, 0, 0)), Type::TimeType),
+            (timestamp(None), Type::TimestampType),
+            (timestamp(Some(0)), Type::ZonedTimestampType),
+            (Value::from(list![]), Type::ListType),
+            (Value::from(bag![]), Type::BagType),
+            (Value::from(tuple![]), Type::StructType),
+        ] {
+            assert_eq!(value_type_name(&value), type_name(&target), "{value:?}");
+        }
+        let zoned_time = DateTime::from_hms_nano_tz(0, 0, 0, 0, Some(0), None);
+        for (value, name) in [
+            (Value::Missing, "MISSING"),
+            (Value::Null, "NULL"),
+            (Value::Blob(Box::new(vec![1])), "BLOB"),
+            (Value::from(zoned_time), "TIME WITH TIME ZONE"),
+            (Value::from(Interval::from_months(1)), "INTERVAL"),
+            (
+                Value::Graph(Box::new(GraphBuilder::new().build().unwrap().into())),
+                "GRAPH",
+            ),
+        ] {
+            assert_eq!(value_type_name(&value), name, "{value:?}");
+        }
+    }
 
     #[test]
     fn number_text() {
