@@ -43,7 +43,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             GraphElement::Node(n) => self.graph.node(n),
             GraphElement::Edge(e) => self.graph.edge(e),
         };
-        self.eval_rows(matcher, ctx, |named, groups| {
+        self.eval_rows(matcher, ctx, |named, groups, _| {
             let mut kvs: Tuple = named
                 .iter()
                 .filter_map(|(name, elt)| match payload(elt) {
@@ -68,8 +68,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     }
 
     /// Matches `matcher` and returns a bag of one row per match. `row` builds each row from the
-    /// match's named variables and their elements, in the order the pattern declares them, and
-    /// from its group variables, each with its elements in path order.
+    /// match's named variables and their elements, in the order the pattern declares them, from
+    /// its group variables, each with its elements in path order, and from the number of edges
+    /// of each path pattern's path, in pattern order (for path variables, SQL/PGQ §6.10).
     pub fn eval_rows<F>(
         &self,
         matcher: &PathPatternMatch<StringGraphTypes>,
@@ -77,7 +78,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         mut row: F,
     ) -> Value
     where
-        F: FnMut(&[(&str, GraphElement<'_, GT>)], &[(&str, Vec<GraphElement<'_, GT>>)]) -> Value,
+        F: FnMut(
+            &[(&str, GraphElement<'_, GT>)],
+            &[(&str, Vec<GraphElement<'_, GT>>)],
+            &[usize],
+        ) -> Value,
     {
         // encode plan
         let matcher = self.graph.convert_pathpattern_match(matcher);
@@ -111,6 +116,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         }
 
         let mut results = Vec::with_capacity(matches.rows.len());
+        // The number of edges of each path pattern's path in a row: the length of its stored
+        // path, read in O(1). A path's edges were charged when it was stored.
+        let mut lengths: Vec<usize> = vec![0; matches.paths.len()];
         if matches.paths.iter().any(|p| p.slots.is_some()) {
             // A searched path pattern binds its variables by slot, not by position.
             let mut singles = vec![];
@@ -119,9 +127,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 let mut named: Vec<(&str, GraphElement<'_, GT>)> = vec![];
                 let mut grouped: Vec<(&str, Vec<GraphElement<'_, GT>>)> = vec![];
                 for (p, (path, row)) in matches.paths.iter().zip(match_row).enumerate() {
+                    lengths[p] = 0;
                     let Some(nodes) = path.bindings.get_index(*row as usize) else {
                         continue;
                     };
+                    lengths[p] = nodes.tail.len();
                     singles.clear();
                     groups.clear();
                     path.bound(nodes, &mut singles, &mut groups);
@@ -146,7 +156,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         grouped.push((keys[p][index].0.as_str(), elements));
                     }
                 }
-                results.push(row(&named, &grouped));
+                results.push(row(&named, &grouped, &lengths));
             }
             return Value::from(Bag::from(results));
         }
@@ -160,16 +170,18 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 .enumerate()
             {
                 elements.clear();
+                lengths[p] = 0;
                 if let Some(nodes) = path.bindings.get_index(*row as usize) {
                     debug_assert_eq!(keys[p].len(), nodes.len());
                     elements.extend(nodes.iter());
+                    lengths[p] = nodes.tail.len();
                 }
             }
             let named: Vec<(&str, GraphElement<'_, GT>)> = firsts
                 .iter()
                 .filter_map(|(p, pos, name)| elements[*p].get(*pos).map(|e| (*name, e.clone())))
                 .collect();
-            results.push(row(&named, &[]));
+            results.push(row(&named, &[], &lengths));
         }
 
         Value::from(Bag::from(results))

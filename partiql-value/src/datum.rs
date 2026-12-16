@@ -1,6 +1,6 @@
 use crate::{
-    Bag, BagIntoIterator, BindingsName, GElemBinding, Graph, GraphVarIndex, List, ListIntoIterator,
-    PairsIntoIter, PairsIter, Tuple, Value,
+    Bag, BagIntoIterator, BindingsName, GElemBinding, GPathBinding, Graph, GraphVarIndex, List,
+    ListIntoIterator, PairsIntoIter, PairsIter, Tuple, Value,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -203,6 +203,13 @@ pub trait RefTupleView<'a, DV: DatumValue<DV>>: TupleDatum + Debug {
     fn graph_group(&self, _var: GraphVarIndex) -> Option<Vec<GElemBinding<'a>>> {
         None
     }
+
+    /// What the path variable `var` of a graph match is bound to, for `PATH_LENGTH`
+    /// (SQL/PGQ §6.10). Only the bindings of a match have path variables; every other view has
+    /// none. A path is never a value: it is reached only through this borrow.
+    fn graph_path(&self, _var: GraphVarIndex) -> Option<GPathBinding<'a>> {
+        None
+    }
 }
 
 pub struct OwnedFieldView<D: Datum<D>> {
@@ -286,6 +293,13 @@ impl<'a> RefTupleView<'a, Value> for DatumTupleRef<'a> {
     fn graph_group(&self, var: GraphVarIndex) -> Option<Vec<GElemBinding<'a>>> {
         match self {
             DatumTupleRef::Dynamic(dynamic) => dynamic.graph_group(var),
+            _ => None,
+        }
+    }
+
+    fn graph_path(&self, var: GraphVarIndex) -> Option<GPathBinding<'a>> {
+        match self {
+            DatumTupleRef::Dynamic(dynamic) => dynamic.graph_path(var),
             _ => None,
         }
     }

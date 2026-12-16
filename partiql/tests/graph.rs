@@ -2258,3 +2258,217 @@ fn a_repeated_where_pays_for_the_part_it_reads() {
     // Each path of k edges ends one repetition of the part, whose log holds 3k + 1 entries.
     assert!(with >= without + 3 * 1_275 + 50, "{with} vs {without}");
 }
+
+/// `SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH <pattern> COLUMNS (PATH_LENGTH(p) AS n)) AS r`.
+fn path_lengths(pattern: &str) -> String {
+    gpml_rows(&format!(
+        "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (PATH_LENGTH(p) AS n)) AS r"
+    ))
+}
+
+#[test]
+fn path_length_counts_edges() {
+    // §6.10 GR 2 (G802): PATH_LENGTH is the number of edges of the path a path variable (G004)
+    // binds. A path of one node has none: 0, not NULL.
+    let scott = "(a WHERE a.owner = 'Scott')";
+    assert_rows(
+        path_lengths(&format!(
+            "p = {scott} -[e:Transfer]-> (b) -[f:Transfer]-> (c)"
+        )),
+        "<<2, 2>>",
+    );
+    assert_rows(path_lengths(&format!("p = {scott}")), "<<0>>");
+    // §9.6 GR 14: anonymous elements are part of the path.
+    assert_rows(
+        path_lengths(&format!("p = {scott} -[:Transfer]-> () -[:Transfer]-> (b)")),
+        "<<2, 2>>",
+    );
+    // An undirected edge counts once.
+    assert_rows(
+        path_lengths(&format!("p = {scott} -[:hasPhone]- (x)")),
+        "<<1>>",
+    );
+}
+
+#[test]
+fn path_length_with_quantifiers() {
+    // G004 with a quantifier: the path's length is the number of repetitions of a one-edge
+    // body, so it equals the COUNT of the group variable; zero repetitions give 0.
+    let rows = gpml_rows(
+        "SELECT VALUE [r.n, r.c] FROM GRAPH_TABLE (g MATCH p = (a WHERE a.owner = 'Scott') -[e:Transfer]->{0,2} (b) COLUMNS (PATH_LENGTH(p) AS n, COUNT(e.amount) AS c)) AS r",
+    );
+    assert_rows(rows, "<<[0, 0], [1, 1], [2, 2], [2, 2]>>");
+    // Under a path mode prefix, which follows the declaration (§10.4).
+    assert_rows(
+        path_lengths("p = TRAIL (a WHERE a.owner = 'Scott') -[e:Transfer]->{1,3} (b)"),
+        "<<1, 2, 2, 3, 3>>",
+    );
+}
+
+#[test]
+fn a_path_variable_names_its_own_path_pattern() {
+    // §10.4, §10.11 GR 2: each path variable binds the path of the path pattern that declares
+    // it, and the patterns still join on `b`.
+    let rows = gpml_rows(
+        "SELECT VALUE [r.n, r.m] FROM GRAPH_TABLE (g MATCH p = (a WHERE a.owner = 'Scott') -[:Transfer]-> (b), q = (b) -[:Transfer]->{1,2} (c) COLUMNS (PATH_LENGTH(p) AS n, PATH_LENGTH(q) AS m)) AS r",
+    );
+    assert_rows(rows, "<<[1, 1], [1, 1], [1, 2], [1, 2]>>");
+    // A path variable on one of two patterns, under DIFFERENT EDGES.
+    let rows = gpml_rows(
+        "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH DIFFERENT EDGES (a WHERE a.owner = 'Scott') -[e:Transfer]-> (b), p = (b) -[f:Transfer]-> (c) -[h:Transfer]-> (d) COLUMNS (PATH_LENGTH(p) AS n)) AS r",
+    );
+    assert_rows(rows, "<<2, 2>>");
+}
+
+#[test]
+fn a_lateral_path_variable_is_per_outer_row() {
+    // A lateral GRAPH_TABLE matches once per outer row, and its path variable binds each
+    // row's paths.
+    let rows = gpml_rows(
+        "SELECT o.k AS k, r.n AS n FROM << {'k': 1}, {'k': 2} >> AS o, GRAPH_TABLE (g MATCH p = (a WHERE a.owner = 'Scott') -[e:Transfer]->{1,2} (b) WHERE COUNT(e.amount) = o.k COLUMNS (PATH_LENGTH(p) AS n)) AS r",
+    );
+    assert_rows(
+        rows,
+        "<<{'k': 1, 'n': 1}, {'k': 2, 'n': 2}, {'k': 2, 'n': 2}>>",
+    );
+}
+
+#[test]
+fn the_hld_chain_with_a_path_variable() {
+    // The chain walk of `a_chain_walked_with_a_bounded_quantifier`, with the hop count from
+    // PATH_LENGTH: the head, then each of the 50 decisions after it.
+    let chain = || {
+        let id = |s: String| Some(Value::from(tuple![("id", s)]));
+        let mut g = GraphBuilder::new();
+        for i in 0..60 {
+            g = g.node(format!("d{i}"), ["Decision"], id(format!("d{i}")));
+        }
+        for i in 0..59 {
+            g = g.edge(
+                format!("s{i}"),
+                format!("d{i}"),
+                format!("d{}", i + 1),
+                ["SUPERSEDES"],
+                None,
+                partiql_value::EdgeDirection::Directed,
+            );
+        }
+        g.build().expect("graph")
+    };
+    let rows = rows_over(
+        chain,
+        "SELECT VALUE r.hop FROM GRAPH_TABLE (g MATCH p = TRAIL (h:Decision WHERE h.id = 'd0') -[:SUPERSEDES]->{0,50} (d:Decision) COLUMNS (d.id AS id, PATH_LENGTH(p) AS hop)) AS r",
+    );
+    let hops: Vec<String> = (0..=50).map(|h| h.to_string()).collect();
+    assert_rows(rows, &format!("<<{}>>", hops.join(", ")));
+}
+
+#[test]
+fn path_variable_errors() {
+    // E33 comes first in the (g MATCH ...) form, so the other path variable errors are
+    // checked in GRAPH_TABLE.
+    let gt = |pattern: &str, columns: &str| {
+        format!("SELECT * FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS ({columns})) AS r")
+    };
+    let cases = [
+        (
+            gt("p = (a), p = (b)", "a.owner AS o"),
+            "path variable `p` is declared by path patterns 1 and 2; a path variable names one path pattern, so rename one".to_string(),
+        ),
+        (
+            gt("p = (a) -[p]-> (b)", "a.owner AS o"),
+            "variable `p` is declared as a path variable and as an edge variable: give them different names".to_string(),
+        ),
+        (
+            gt("p = (a)", "p AS c"),
+            "path variable `p` can only be used as the argument of PATH_LENGTH, such as `PATH_LENGTH(p)`".to_string(),
+        ),
+        (
+            gt("p = (a) -[e]-> (b) WHERE PATH_LENGTH(p) > 1", "a.owner AS o"),
+            "path variable `p` can only be used in COLUMNS: return `PATH_LENGTH(p) AS len` as a column and filter on `len` outside the GRAPH_TABLE".to_string(),
+        ),
+        (
+            gt("p = (a) -[e]-> (b)", "PATH_LENGTH(e) AS n"),
+            "the argument of PATH_LENGTH must be a path variable, declared as `p = ...` before a path pattern, but it is the edge variable `e`".to_string(),
+        ),
+        (
+            "SELECT * FROM (g MATCH (q = (a) -[e]-> (b)))".to_string(),
+            "Not yet implemented: subpath variables `(q = ...)` (SQL/PGQ feature G048)".to_string(),
+        ),
+        (
+            "SELECT PATH_LENGTH(x) AS n FROM << 1 >> AS x".to_string(),
+            "PATH_LENGTH needs a path variable, so it is only allowed in GRAPH_TABLE COLUMNS: write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))`".to_string(),
+        ),
+    ];
+    for strict in [false, true] {
+        for (query, message) in &cases {
+            graph_error(GPML, mode(strict), query, message);
+        }
+    }
+}
+
+#[test]
+fn a_hand_built_path_variable_is_refused() {
+    // Evaluation planning checks each path variable and graph function argument, so a plan
+    // built without the planner cannot read a path pattern the match does not have, or the
+    // wrong kind of variable.
+    use partiql_logical::{BindingsOp, GraphMatchOutput, ValueExpr};
+    let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = (a) -[e]-> (b) COLUMNS (PATH_LENGTH(p) AS n, ELEMENT_ID(e) AS i)) AS r";
+    let parsed = parse(query).expect("parse");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    type Edit = fn(&mut partiql_logical::GraphMatchExpr);
+    let edits: [(Edit, &str); 4] = [
+        (
+            |m| m.paths[0].pattern = 1,
+            "invalid graph plan: path variable `p` names path pattern 2, but the match has 1",
+        ),
+        (
+            |m| m.paths[0].variable = 0,
+            "invalid graph plan: path variable 0 is not after the 3 element variables of the match",
+        ),
+        (
+            |m| {
+                if let GraphMatchOutput::Columns(columns) = &mut m.output {
+                    if let ValueExpr::GraphElementCall(call) = &mut columns[0].expr {
+                        call.args[0].index = 1;
+                    }
+                }
+            },
+            "invalid graph plan: argument 1 of PATH_LENGTH names `p`, which is not a path variable",
+        ),
+        (
+            |m| {
+                if let GraphMatchOutput::Columns(columns) = &mut m.output {
+                    if let ValueExpr::GraphElementCall(call) = &mut columns[1].expr {
+                        call.args[0].index = 3;
+                    }
+                }
+            },
+            "invalid graph plan: argument 1 of a graph element function names `e`, which is not an element variable",
+        ),
+    ];
+    for strict in [false, true] {
+        for (edit, message) in &edits {
+            let mut plan = lower(&catalog, &parsed).expect("lower");
+            let ids: Vec<_> = plan.operators_by_id().map(|(id, _)| id).collect();
+            let mut edited = false;
+            for id in ids {
+                if let Some(BindingsOp::Scan(scan)) = plan.operator_as_mut(id) {
+                    if let ValueExpr::GraphMatch(graph_match) = &mut scan.expr {
+                        edit(graph_match);
+                        edited = true;
+                    }
+                }
+            }
+            assert!(edited, "{message}");
+            let errors = compile(mode(strict), &catalog, plan)
+                .map(|_| vec![])
+                .unwrap_or_else(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+            assert_eq!(
+                errors,
+                vec![format!("Illegal State: {message}")],
+                "strict: {strict}"
+            );
+        }
+    }
+}
