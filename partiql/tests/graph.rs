@@ -5,7 +5,7 @@ use partiql_extension_ion::decode::{IonDecodeResult, IonDecoderBuilder, IonDecod
 
 use crate::common::{compile, evaluate, lower, parse};
 use partiql_extension_ion::Encoding;
-use partiql_value::{tuple, Graph, GraphBuilder, Value};
+use partiql_value::{tuple, Bag, Graph, GraphBuilder, Value};
 
 mod common;
 
@@ -195,7 +195,20 @@ fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Val
         .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
     let res = evaluate(plan, bindings.into())
         .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
-    Ok(res.result)
+    Ok(sorted(res.result))
+}
+
+/// `value` with the elements of a bag in `Value`'s total order. Graph matches have no order
+/// (SQL/PGQ §9.1), so tests and snapshots see each bag in one fixed order.
+fn sorted(value: Value) -> Value {
+    match value {
+        Value::Bag(bag) => {
+            let mut elements: Vec<Value> = bag.into_iter().collect();
+            elements.sort();
+            Value::from(Bag::from(elements))
+        }
+        other => other,
+    }
 }
 
 #[track_caller]
@@ -443,11 +456,14 @@ fn graph_table_errors() {
 
 const GPML: &str = include_str!("resources/gpml-paper-example.ion");
 
-/// Asserts that `actual` prints as `expected`, ignoring line breaks and indentation.
+/// Asserts that `actual` prints as the PartiQL literal `expected`, as bags: the order of a
+/// bag's elements in `expected` does not matter. Line breaks and indentation are ignored.
 #[track_caller]
 fn assert_rows(actual: String, expected: &str) {
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(flat(&actual), flat(expected));
+    let expected = run_query_over(Value::Missing, mode(true), expected)
+        .unwrap_or_else(|e| panic!("expected rows `{expected}` do not evaluate: {e:?}"));
+    assert_eq!(flat(&actual), flat(&expected.to_string()));
 }
 
 /// The rows of `query` over the GPML paper graph, the same in both modes.

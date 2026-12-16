@@ -329,7 +329,14 @@ mod tests {
 
         let pretty = |v: &Value| v.to_pretty_string(80).unwrap();
 
-        assert_eq!(pretty(&expected), pretty(res.as_ref()));
+        // Matches have no order (SQL/PGQ §9.1), so the bags compare as multisets.
+        assert_eq!(
+            &expected,
+            res.as_ref(),
+            "expected {}, got {}",
+            pretty(&expected),
+            pretty(res.as_ref())
+        );
     }
 
     #[test]
