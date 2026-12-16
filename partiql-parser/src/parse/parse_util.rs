@@ -482,7 +482,6 @@ fn char_type_of_name(name: &str, length: Option<u32>) -> Option<ast::Type> {
 /// A character string length written as the integer `n`: 0 to [`MAX_CHAR_LENGTH`]; a 0 is rejected
 /// in planning.
 fn char_length(n: i64) -> Result<u32, String> {
-    // a length of 0 is of the form, and is rejected in planning
     if (0..=MAX_CHAR_LENGTH).contains(&n) {
         Ok(n as u32)
     } else {
