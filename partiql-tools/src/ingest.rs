@@ -17,7 +17,7 @@ use partiql_vm::{EngineError, Result};
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Cursor, IsTerminal, Read};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -105,23 +105,20 @@ impl JsonIonTableFunction {
         }
     }
 
-    /// The replay of `stdin()`, or of `exec()` or `curl()` with argument `arg`.
-    fn replay(&self, arg: String) -> Arc<Replay> {
+    /// An opener that replays the source read by `open`, kept by `arg`: the replay made by
+    /// the first call with `arg`. `call` is the call as a user would write it (`exec('ls')`).
+    fn replayed(&self, arg: String, call: String, open: Opener) -> Opener {
+        let scope = match self.kind {
+            Kind::Stdin => ReplayScope::Process,
+            _ => ReplayScope::Statement,
+        };
         let mut replays = self.replays.lock().expect("replays lock");
-        let replay = replays.entry(arg).or_insert_with_key(|arg| {
-            let arg = arg.clone();
-            let (what, open): (String, Opener) = match self.kind {
-                Kind::Stdin => (
-                    "stdin()".to_string(),
-                    Box::new(|| Ok(Box::new(std::io::stdin()) as ByteSource)),
-                ),
-                Kind::Exec => (format!("exec(`{arg}`)"), Box::new(move || open_exec(&arg))),
-                Kind::Curl => (format!("curl(`{arg}`)"), Box::new(move || open_curl(&arg))),
-                Kind::Read => unreachable!("a file is read again, not replayed"),
-            };
-            Arc::new(Replay::new(what, open))
-        });
-        Arc::clone(replay)
+        let replay = Arc::clone(
+            replays
+                .entry(arg)
+                .or_insert_with(|| Arc::new(Replay::new(call, scope, open))),
+        );
+        Box::new(move || replay.open())
     }
 }
 
@@ -138,16 +135,19 @@ impl TableFunction for JsonIonTableFunction {
                 Box::new(move || open_file(&path))
             }
             Kind::Stdin => {
-                let replay = self.replay(String::new());
-                Box::new(move || replay.open())
+                self.replayed(String::new(), "stdin()".to_string(), Box::new(open_stdin))
             }
-            Kind::Exec | Kind::Curl => {
-                let (name, what) = match self.kind {
-                    Kind::Exec => ("exec", "command"),
-                    _ => ("curl", "URL"),
-                };
-                let replay = self.replay(str_arg(reader, arg_slots, name, what)?);
-                Box::new(move || replay.open())
+            Kind::Exec => {
+                let command = str_arg(reader, arg_slots, "exec", "command")?;
+                let call = format!("exec({})", string_literal(&command));
+                let arg = command.clone();
+                self.replayed(arg, call, Box::new(move || open_exec(&command)))
+            }
+            Kind::Curl => {
+                let url = str_arg(reader, arg_slots, "curl", "URL")?;
+                let call = format!("curl({})", string_literal(&url));
+                let arg = url.clone();
+                self.replayed(arg, call, Box::new(move || open_curl(&url)))
             }
         };
         Ok(Box::new(IonDataSource::new(opener, layout)))
@@ -168,9 +168,27 @@ fn str_arg(
         .ok_or_else(|| reader_error(format!("{name}: expected a string {what}")))
 }
 
+/// `text` as a PartiQL string literal.
+fn string_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 // =============================================================================
 // Byte sources
 // =============================================================================
+
+/// Stdin, when input is piped to it: in the REPL, or run at a terminal, stdin is the
+/// terminal, and reading it would wait for the user to type rows.
+fn open_stdin() -> Result<ByteSource> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(reader_error(
+            "stdin(): stdin is a terminal; pipe JSON or Ion into pqlite instead \
+             (`cat rows.json | pqlite exec \"SELECT * FROM stdin()\"`)",
+        ));
+    }
+    Ok(Box::new(stdin))
+}
 
 fn open_file(path: &str) -> Result<ByteSource> {
     let file =
@@ -179,11 +197,33 @@ fn open_file(path: &str) -> Result<ByteSource> {
 }
 
 fn open_curl(url: &str) -> Result<ByteSource> {
+    let https = is_https(url);
+    let roots = match os_root_certs() {
+        Ok(roots) => roots,
+        Err(e) if https => return Err(e),
+        // A plain HTTP URL needs no certificates, unless it redirects to HTTPS, which then
+        // fails to verify
+        Err(_) => ureq::tls::RootCerts::Specific(Arc::new(Vec::new())),
+    };
+    open_curl_with(url, roots)
+}
+
+/// Whether `url` is an HTTPS URL.
+fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
+/// GET `url`, trusting `roots`. An HTTPS URL may redirect only to HTTPS URLs, so that a
+/// redirect can't downgrade the request to plaintext.
+fn open_curl_with(url: &str, roots: ureq::tls::RootCerts) -> Result<ByteSource> {
     let tls = ureq::tls::TlsConfig::builder()
-        .root_certs(os_root_certs()?)
+        .root_certs(roots)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(CURL_TIMEOUT))
+        .https_only(is_https(url))
         .tls_config(tls)
         .build()
         .into();
@@ -199,20 +239,24 @@ fn open_curl(url: &str) -> Result<ByteSource> {
     Ok(Box::new(body))
 }
 
-/// The OS's root certificates, loaded once (`SSL_CERT_FILE` and `SSL_CERT_DIR` override
-/// where they are read from). A certificate that fails to load is skipped; no certificate
-/// at all is an error.
+/// The OS's root certificates (`SSL_CERT_FILE` and `SSL_CERT_DIR` override where they are
+/// read from). A certificate that fails to load is skipped; no certificate at all is an
+/// error. They are loaded once per process, and so is the error: fixing the store takes a
+/// new process.
 fn os_root_certs() -> Result<ureq::tls::RootCerts> {
     static ROOTS: OnceLock<std::result::Result<ureq::tls::RootCerts, String>> = OnceLock::new();
     ROOTS
         .get_or_init(|| {
             let loaded = rustls_native_certs::load_native_certs();
             if loaded.certs.is_empty() {
-                let errors: Vec<String> = loaded.errors.iter().map(|e| e.to_string()).collect();
-                return Err(format!(
-                    "curl: no root certificates found in the OS's store ({})",
-                    errors.join("; ")
-                ));
+                let mut message = "curl: no root certificates found in the OS's store; \
+                                   install a CA bundle or set SSL_CERT_FILE"
+                    .to_string();
+                if !loaded.errors.is_empty() {
+                    let errors: Vec<String> = loaded.errors.iter().map(|e| e.to_string()).collect();
+                    message.push_str(&format!(" ({})", errors.join("; ")));
+                }
+                return Err(message);
             }
             Ok(loaded
                 .certs
@@ -346,10 +390,20 @@ impl Drop for ExecReader {
 /// the first read stopped before the end of the source, a later read is an error rather
 /// than a read of different (or no) rows.
 struct Replay {
-    /// The source, as a user wrote it (`exec(`ls`)`).
-    what: String,
+    /// The call that reads the source, as a user would write it (`exec('ls')`).
+    call: String,
+    scope: ReplayScope,
     open: Opener,
+    /// The most bytes kept.
+    cap: usize,
     state: Mutex<ReplayState>,
+}
+
+/// How long a [`Replay`] is kept.
+#[derive(Clone, Copy)]
+enum ReplayScope {
+    Statement,
+    Process,
 }
 
 enum ReplayState {
@@ -362,10 +416,12 @@ enum ReplayState {
 }
 
 impl Replay {
-    fn new(what: String, open: Opener) -> Self {
+    fn new(call: String, scope: ReplayScope, open: Opener) -> Self {
         Replay {
-            what,
+            call,
+            scope,
             open,
+            cap: REPLAY_CAP,
             state: Mutex::new(ReplayState::Unread),
         }
     }
@@ -388,11 +444,18 @@ impl Replay {
     }
 
     fn cannot_replay(&self, why: &str) -> EngineError {
-        reader_error(format!(
-            "{} is read more than once in this statement, and {why}; load it into a table \
-             first (CREATE TABLE t AS SELECT * FROM {})",
-            self.what, self.what
-        ))
+        let call = &self.call;
+        reader_error(match self.scope {
+            ReplayScope::Statement => format!(
+                "{call} is read more than once in this statement, and {why}; load it into a \
+                 table first (CREATE TABLE t AS SELECT * FROM {call}), then read the table"
+            ),
+            ReplayScope::Process => format!(
+                "{call} was read before, and {why}, so it can't be read again; load it into a \
+                 table in the first statement that reads it \
+                 (CREATE TABLE t AS SELECT * FROM {call}), then read the table"
+            ),
+        })
     }
 }
 
@@ -409,13 +472,15 @@ impl Read for RecordingReader {
         if let ReplayState::Reading(bytes) = &mut *state {
             *state = match &result {
                 Ok(0) => ReplayState::Read(std::mem::take(bytes).into()),
-                Ok(n) if bytes.len() + n > REPLAY_CAP => {
+                Ok(n) if bytes.len() + n > self.replay.cap => {
                     ReplayState::Lost("it is too large to keep (over 64 MiB)")
                 }
                 Ok(n) => {
                     bytes.extend_from_slice(&buf[..*n]);
                     return result;
                 }
+                // Retried by the caller
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return result,
                 Err(_) => ReplayState::Lost("its first read failed"),
             };
         }
@@ -571,6 +636,8 @@ fn read_row(
     reader.step_in().map_err(decode_error)?;
     while let Some(ion_type) = next_value(reader)? {
         let field = reader.field_name().map_err(decode_error)?;
+        // A field with no name text (an unknown symbol, in Ion binary) can't be named by a
+        // query; it is skipped here and in a whole-row read alike
         let Some(&slot) = field.text().and_then(|name| row.field_to_slot.get(name)) else {
             continue;
         };
@@ -617,9 +684,10 @@ fn read_container(
     while let Some(child_type) = next_value(reader)? {
         if ion_type == IonType::Struct {
             let field = reader.field_name().map_err(decode_error)?;
-            let name = field
-                .text()
-                .ok_or_else(|| reader_error("a field name has no text"))?;
+            // Skipped, as in a column read (see `read_row`)
+            let Some(name) = field.text() else {
+                continue;
+            };
             vw.put_field_name(scratch.str(name))?;
         }
         match read_scalar(reader, scratch, child_type)? {
@@ -632,6 +700,7 @@ fn read_container(
 }
 
 /// A scalar value read, its text and bytes in [`Scratch`].
+#[derive(Debug)]
 enum Scalar<'s> {
     Null,
     Bool(bool),
@@ -721,20 +790,42 @@ fn big_int(int: &ion_rs::Int) -> Result<Decimal> {
         .ok_or_else(|| reader_error(format!("integer {text} is out of range")))
 }
 
-/// An Ion decimal, when it fits a `Decimal` (28 digits of scale). Its scale is kept
-/// (`1.50`), and so is the sign of a negative zero.
+/// An Ion decimal, when it fits a `Decimal` (96 bits of coefficient, 28 digits of scale):
+/// exactly, never rounded. Its scale is kept (`1.50`), and so is the sign of a negative
+/// zero.
 fn decimal(d: &ion_rs::Decimal) -> Result<Decimal> {
-    // Ion writes a decimal as digits with an optional `.` and `d` exponent: `1.5`, `150.`,
-    // `15d1`, `1.234567d-12`
+    // ion-rs 0.18 keeps a decimal's coefficient and exponent private, so read them from its
+    // text: digits with an optional `.` and `d` exponent (`1.5`, `150.`, `15d1`,
+    // `1.234567d-12`)
     let text = d.to_string();
-    let digits = text.strip_suffix('.').unwrap_or(&text);
-    let mut value = match digits.contains('d') {
-        true => Decimal::from_scientific(&digits.replace('d', "e")),
-        false => Decimal::from_str_exact(digits),
+    let out_of_range = || reader_error(format!("decimal {text} is out of range"));
+    let (mantissa, exponent) = match text.split_once('d') {
+        Some((mantissa, exponent)) => (
+            mantissa,
+            exponent.parse::<i64>().map_err(|_| out_of_range())?,
+        ),
+        None => (text.as_str(), 0),
+    };
+    let (negative, mantissa) = match mantissa.strip_prefix('-') {
+        Some(mantissa) => (true, mantissa),
+        None => (false, mantissa),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let coefficient: i128 = format!("{whole}{fraction}")
+        .parse()
+        .map_err(|_| out_of_range())?;
+    let scale = i64::try_from(fraction.len()).map_err(|_| out_of_range())? - exponent;
+    let mut value = match u32::try_from(scale) {
+        Ok(scale) => Decimal::try_from_i128_with_scale(coefficient, scale).ok(),
+        // A positive exponent past the fraction: scale the coefficient up
+        Err(_) => u32::try_from(-scale)
+            .ok()
+            .and_then(|power| 10i128.checked_pow(power))
+            .and_then(|factor| coefficient.checked_mul(factor))
+            .and_then(|scaled| Decimal::try_from_i128_with_scale(scaled, 0).ok()),
     }
-    .map_err(|_| reader_error(format!("decimal {text} is out of range")))?;
-    // Parsing drops a negative zero's sign
-    value.set_sign_negative(text.starts_with('-'));
+    .ok_or_else(out_of_range)?;
+    value.set_sign_negative(negative);
     Ok(value)
 }
 
@@ -820,17 +911,17 @@ mod tests {
         }
     }
 
-    fn ion_reader(text: &str) -> ion_rs::Reader<'_> {
+    fn ion_reader(text: &'static str) -> ion_rs::Reader<'static> {
         let mut reader = ReaderBuilder::new().build(text.as_bytes()).unwrap();
         reader.next().unwrap();
         reader
     }
 
-    fn ion_decimal(text: &str) -> ion_rs::Decimal {
+    fn ion_decimal(text: &'static str) -> ion_rs::Decimal {
         ion_reader(text).read_decimal().unwrap()
     }
 
-    fn ion_int(text: &str) -> ion_rs::Int {
+    fn ion_int(text: &'static str) -> ion_rs::Int {
         ion_reader(text).read_int().unwrap()
     }
 
@@ -861,11 +952,81 @@ mod tests {
     }
 
     #[test]
+    fn decimals_are_never_rounded() {
+        // 29 digits fit a decimal's 96-bit coefficient; 32 don't, with an exponent or without
+        let d = decimal(&ion_decimal("1.2345678901234567890123456789")).unwrap();
+        assert_eq!(format!("{d:?}"), "1.2345678901234567890123456789");
+        assert!(decimal(&ion_decimal("1.2345678901234567890123456789012")).is_err());
+        assert!(decimal(&ion_decimal("1.2345678901234567890123456789012d0")).is_err());
+        assert!(decimal(&ion_decimal("12345678901234567890123456789012d-31")).is_err());
+        // A positive exponent past the fraction scales the coefficient up, exactly
+        let d = decimal(&ion_decimal("1.5d20")).unwrap();
+        assert_eq!(format!("{d:?}"), "150000000000000000000");
+        assert!(decimal(&ion_decimal("1d40")).is_err());
+    }
+
+    fn scalar(text: &'static str) -> String {
+        let mut reader = ion_reader(text);
+        let ion_type = reader.ion_type().unwrap();
+        let mut scratch = Scratch::default();
+        let scalar = read_scalar(&mut reader, &mut scratch, ion_type).unwrap();
+        format!("{scalar:?}")
+    }
+
+    #[test]
+    fn lobs_are_bytes() {
+        assert_eq!(
+            scalar("{{aGVsbG8=}}"),
+            format!("Some(Bytes({:?}))", b"hello")
+        );
+        assert_eq!(scalar(r#"{{"hi"}}"#), format!("Some(Bytes({:?}))", b"hi"));
+    }
+
+    fn ion_timestamp(text: &'static str) -> Timestamp {
+        timestamp(&ion_reader(text).read_timestamp().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn timestamps_without_a_known_offset_have_no_time_zone() {
+        for text in ["2024-01-02T03:04:05-00:00", "2024-01-02T"] {
+            assert_eq!(ion_timestamp(text).offset(), Offset::NONE, "{text}");
+        }
+        let ts = ion_timestamp("2024-01-02T03:04:05+01:00");
+        assert_eq!(ts.offset(), Offset::minutes(60).unwrap());
+        let (date, time) = ion_timestamp("2024-01-02T").local();
+        assert_eq!(date.ymd(), (2024, 1, 2));
+        assert_eq!(time.hms_micro(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn timestamps_round_to_microseconds_but_not_past_year_9999() {
+        let (_, time) = ion_timestamp("2024-01-02T03:04:05.1234567Z").local();
+        assert_eq!(time.hms_micro(), (3, 4, 5, 123457));
+        // Rounding up would carry into year 10000: truncate instead
+        let (date, time) = ion_timestamp("9999-12-31T23:59:59.9999999Z").local();
+        assert_eq!(date.ymd(), (9999, 12, 31));
+        assert_eq!(time.hms_micro(), (23, 59, 59, 999999));
+    }
+
+    fn test_replay(bytes: &'static [u8], scope: ReplayScope) -> Arc<Replay> {
+        Arc::new(Replay::new(
+            "exec('ls')".to_string(),
+            scope,
+            Box::new(move || Ok(Box::new(Cursor::new(bytes)) as ByteSource)),
+        ))
+    }
+
+    fn replay_error(replay: &Arc<Replay>) -> String {
+        replay.open().err().expect("a replay error").to_string()
+    }
+
+    #[test]
     fn replay_opens_its_source_once() {
         let opened = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&opened);
         let replay = Arc::new(Replay::new(
             "test()".to_string(),
+            ReplayScope::Statement,
             Box::new(move || {
                 count.fetch_add(1, Ordering::SeqCst);
                 Ok(Box::new(Cursor::new(b"{a: 1}".to_vec())) as ByteSource)
@@ -881,17 +1042,165 @@ mod tests {
 
     #[test]
     fn replay_after_an_unfinished_read_is_an_error() {
-        let replay = Arc::new(Replay::new(
-            "test()".to_string(),
-            Box::new(|| Ok(Box::new(Cursor::new(b"{a: 1}".to_vec())) as ByteSource)),
-        ));
+        let replay = test_replay(b"{a: 1}", ReplayScope::Statement);
         let mut first = replay.open().unwrap();
         let mut byte = [0u8; 1];
         first.read_exact(&mut byte).unwrap();
-        let err = replay.open().err().expect("first read in progress");
-        assert!(err.to_string().contains("not finished"), "{err}");
+        let err = replay_error(&replay);
+        assert!(err.contains("its first read is not finished"), "{err}");
         drop(first);
-        let err = replay.open().err().expect("first read stopped early");
-        assert!(err.to_string().contains("stopped before its end"), "{err}");
+        let err = replay_error(&replay);
+        assert!(
+            err.contains(
+                "exec('ls') is read more than once in this statement, and its first read \
+                 stopped before its end; load it into a table first (CREATE TABLE t AS \
+                 SELECT * FROM exec('ls')), then read the table"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn replay_past_its_cap_is_an_error() {
+        let mut replay = Replay::new(
+            "exec('ls')".to_string(),
+            ReplayScope::Statement,
+            Box::new(|| Ok(Box::new(Cursor::new(vec![b' '; 64])) as ByteSource)),
+        );
+        replay.cap = 16;
+        let replay = Arc::new(replay);
+        let mut bytes = Vec::new();
+        replay.open().unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len(), 64, "the first read is whole");
+        let err = replay_error(&replay);
+        assert!(err.contains("it is too large to keep"), "{err}");
+    }
+
+    #[test]
+    fn stdin_replay_errors_name_the_earlier_read() {
+        let replay = test_replay(b"{a: 1}", ReplayScope::Process);
+        drop(replay.open().unwrap());
+        let err = replay_error(&replay);
+        assert!(
+            err.contains("was read before, and its first read stopped"),
+            "{err}"
+        );
+        assert!(
+            err.contains("in the first statement that reads it"),
+            "{err}"
+        );
+    }
+
+    /// A source whose first read is interrupted.
+    struct InterruptedOnce(Option<Cursor<&'static [u8]>>);
+
+    impl Read for InterruptedOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match &mut self.0 {
+                Some(cursor) => cursor.read(buf),
+                None => {
+                    self.0 = Some(Cursor::new(b"{a: 1}"));
+                    Err(std::io::ErrorKind::Interrupted.into())
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_keeps_the_replay() {
+        let replay = Arc::new(Replay::new(
+            "exec('ls')".to_string(),
+            ReplayScope::Statement,
+            Box::new(|| Ok(Box::new(InterruptedOnce(None)) as ByteSource)),
+        ));
+        let mut bytes = Vec::new();
+        // `read_to_end` retries an interrupted read
+        replay.open().unwrap().read_to_end(&mut bytes).unwrap();
+        let mut replayed = Vec::new();
+        replay.open().unwrap().read_to_end(&mut replayed).unwrap();
+        assert_eq!(replayed, b"{a: 1}");
+    }
+
+    #[test]
+    fn string_literals_double_quotes() {
+        assert_eq!(string_literal("echo 'hi'"), "'echo ''hi'''");
+    }
+
+    /// A loopback HTTPS server with a certificate for 127.0.0.1, signed by a new CA. It
+    /// answers one request with `response`; returns its port and the CA.
+    fn serve_https_once(response: String) -> (u16, ureq::tls::RootCerts) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut leaf_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf_params.subject_alt_names = vec![SanType::IpAddress([127, 0, 0, 1].into())];
+        let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+            )
+            .unwrap();
+        // Loopback only
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut request = [0u8; 4096];
+            let _ = tls.read(&mut request);
+            let _ = std::io::Write::write_all(&mut tls, response.as_bytes());
+            tls.conn.send_close_notify();
+            let _ = std::io::Write::flush(&mut tls);
+        });
+        let ca_cert = ureq::tls::Certificate::from_der(ca.der().as_ref()).to_owned();
+        (port, ureq::tls::RootCerts::new_with_certs(&[ca_cert]))
+    }
+
+    fn http_response(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn curl_reads_over_https() {
+        let (port, roots) = serve_https_once(http_response("200 OK", "", r#"{"a": 1}"#));
+        let mut body = String::new();
+        open_curl_with(&format!("https://127.0.0.1:{port}/rows"), roots)
+            .unwrap()
+            .read_to_string(&mut body)
+            .unwrap();
+        assert_eq!(body, r#"{"a": 1}"#);
+    }
+
+    #[test]
+    fn curl_rejects_an_untrusted_certificate() {
+        let (port, _) = serve_https_once(http_response("200 OK", "", "{}"));
+        let roots = ureq::tls::RootCerts::Specific(Arc::new(Vec::new()));
+        let err = open_curl_with(&format!("https://127.0.0.1:{port}/"), roots)
+            .err()
+            .expect("an untrusted certificate");
+        assert!(err.to_string().contains("certificate"), "{err}");
+    }
+
+    #[test]
+    fn curl_does_not_follow_https_to_http() {
+        let redirect = "Location: http://127.0.0.1:1/rows\r\n";
+        let (port, roots) = serve_https_once(http_response("302 Found", redirect, ""));
+        let err = open_curl_with(&format!("https://127.0.0.1:{port}/"), roots)
+            .err()
+            .expect("a refused downgrade");
+        assert!(err.to_string().contains("https only"), "{err}");
     }
 }

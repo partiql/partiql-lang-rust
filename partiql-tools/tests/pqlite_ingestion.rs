@@ -382,3 +382,57 @@ fn curl_reads_a_response_body() {
         "{rows: $bag::[{a: 0, n: 1}, {a: 0, n: 2.5}, {a: 1, n: 1}, {a: 1, n: 2.5}]}"
     );
 }
+
+/// `n` rows of `{x: <i>}`, more than the decoder's read buffer holds.
+fn many_rows(n: usize) -> String {
+    (0..n).map(|i| format!("{{x: {i}}}\n")).collect()
+}
+
+#[test]
+fn a_self_join_of_one_exec_command_is_an_error() {
+    // The inner side opens while the outer side's first read is under way. The output is
+    // larger than one buffered read, so that read has not reached its end
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rows.ion"), many_rows(5000)).unwrap();
+    let query = "SELECT a.x FROM exec('cat rows.ion') a, exec('cat rows.ion') b";
+    let (ok, _stdout, stderr) = run_ion(dir.path(), query, b"", Duration::from_secs(60));
+    assert!(!ok, "should fail");
+    assert!(
+        stderr.contains(
+            "exec('cat rows.ion') is read more than once in this statement, and its first \
+             read is not finished"
+        ),
+        "got: {stderr}"
+    );
+}
+
+#[test]
+fn stdin_after_a_limited_read_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = "SELECT * FROM stdin() LIMIT 1; SELECT * FROM stdin()";
+    let input = many_rows(5000);
+    let (ok, stdout, stderr) =
+        run_ion(dir.path(), query, input.as_bytes(), Duration::from_secs(60));
+    assert!(!ok, "should fail");
+    assert!(stdout.contains("{rows: $bag::[{x: 0}]}"), "got: {stdout}");
+    assert!(
+        stderr.contains(
+            "stdin() was read before, and its first read stopped before its end, so it can't \
+             be read again; load it into a table in the first statement that reads it"
+        ),
+        "got: {stderr}"
+    );
+}
+
+#[test]
+fn stdin_is_replayed_for_a_later_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = "SELECT * FROM stdin(); SELECT * FROM stdin()";
+    let (ok, stdout, stderr) = run_ion(dir.path(), query, b"{x: 1}", Duration::from_secs(60));
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(
+        stdout.matches("{rows: $bag::[{x: 1}]}").count(),
+        2,
+        "got: {stdout}"
+    );
+}
