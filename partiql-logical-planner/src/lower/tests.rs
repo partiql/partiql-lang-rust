@@ -1229,6 +1229,12 @@ fn malformed_datetime_literals_are_literal_errors() {
         "TIME WITH TIME ZONE '12:30:45'",
         "TIME WITHOUT TIME ZONE '12:30:45+05:00'",
         "TIMESTAMP '2021-02-28T12:30:45'",
+        // an empty fraction, a field out of range, a short offset
+        "TIME '12:30:45.'",
+        "TIME '12:60:00'",
+        "TIME '12:30:60'",
+        "TIME '12:30:45+05:60'",
+        "TIME '12:30:45+5:00'",
     ] {
         let errs = lower_item(expr).expect_err(expr);
         assert_matches!(

@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] DATE | TIME | TIMESTAMP` lowers and evaluates; `IS .. WITH TIME ZONE` and a precision report `NotYetImplemented` ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).
+- partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] DATE | TIME | TIMESTAMP` lowers and evaluates; `IS TIME | TIMESTAMP WITH TIME ZONE` and `IS TIME | TIMESTAMP (p)` report `NotYetImplemented` ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).
 - partiql-logical-planner, partiql-eval, partiql-vm: the typed literals `DATE '..'`, `TIME [(p)] [WITH | WITHOUT TIME ZONE] '..'` and `TIMESTAMP [(p)] [WITH | WITHOUT TIME ZONE] '..'` lower to datetime values (new `partiql_logical::Lit::DateTime`) ([#855](https://github.com/partiql/partiql-lang-rust/pull/855)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `&` is the bitwise AND of two integers (new `partiql_logical::BinaryOp::BitwiseAnd`) ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).
 - partiql-vm: index paths, `a[0]` and `a[expr]`, on lists; a missing element is MISSING, or an error in strict mode ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
