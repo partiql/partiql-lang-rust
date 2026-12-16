@@ -6,14 +6,15 @@ use partiql_ast::ast::{
     PathStep, ProjectionKind, QuerySet, UniOpKind,
 };
 use partiql_ast_passes::error::AstTransformError;
-use partiql_ast_passes::graph::{analyze_graph_match, GraphForm};
+use partiql_ast_passes::graph::{analyze_graph_match, element_call_outside_graph_table, GraphForm};
 use partiql_catalog::call_defs::{CallArgument, CallDef};
 use partiql_logical as logical;
 use partiql_logical::AggFunc::{AggAny, AggAvg, AggCount, AggEvery, AggMax, AggMin, AggSum};
 use partiql_logical::{
-    AggregateExpression, BagExpr, BetweenExpr, CastExpr, GraphColumn, GraphMatchExpr,
-    GraphMatchOutput, IsTypeExpr, LikeMatch, LikeNonStringNonLiteralMatch, ListExpr, PathComponent,
-    Pattern, PatternMatchExpr, TupleExpr, ValueExpr, VarRefType,
+    AggregateExpression, BagExpr, BetweenExpr, CastExpr, GraphColumn, GraphElementArg,
+    GraphElementCallExpr, GraphMatchExpr, GraphMatchOutput, IsTypeExpr, LikeMatch,
+    LikeNonStringNonLiteralMatch, ListExpr, PathComponent, Pattern, PatternMatchExpr, TupleExpr,
+    ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
 use std::borrow::Cow;
@@ -22,7 +23,7 @@ use super::cast;
 use super::scope::{BindingKind, Clause, Cx, Scope};
 use super::{nyi, symprim_to_binding, Lowerer, Result};
 use crate::functions::Function;
-use crate::graph::GraphToLogical;
+use crate::graph::{plan_graph_pattern_label, GraphToLogical};
 
 impl Lowerer<'_> {
     /// Lowers `expr`, resolving its names in `cx`.
@@ -103,7 +104,7 @@ impl Lowerer<'_> {
             Expr::GraphMatch(graph_match) => {
                 self.lower_graph_match(&graph_match.node, cx, GraphForm::Match)?
             }
-            Expr::GraphElementCall(_) => return Err(nyi("graph element functions")),
+            Expr::GraphElementCall(call) => self.lower_graph_element_call(&call.node)?,
             Expr::Query(query) => {
                 let subquery = self.lower_subquery(&query.node, cx.scope)?;
                 // A SQL-style `SELECT` (a list or `*`) in a single-value position is coerced to
@@ -472,6 +473,11 @@ impl Lowerer<'_> {
         if form == GraphForm::GraphTable {
             self.graph_element_refs
                 .extend(analysis.references.keys().copied());
+            for (id, reference) in &analysis.references {
+                let name = analysis.variables[reference.variable].name.value.clone();
+                self.graph_element_vars
+                    .insert(*id, (name, reference.variable));
+            }
         }
         let pattern = GraphToLogical::new(&analysis, |expr: &Expr| {
             self.lower_expr(expr, Cx::new(&pattern_scope, Clause::Graph))
@@ -494,9 +500,49 @@ impl Lowerer<'_> {
             }
             _ => GraphMatchOutput::Payloads,
         };
-        Ok(ValueExpr::GraphMatch(Box::new(GraphMatchExpr::new(
-            value, pattern, output,
-        ))))
+        let variables = analysis
+            .variables
+            .iter()
+            .map(|v| v.name.value.clone())
+            .collect();
+        Ok(ValueExpr::GraphMatch(Box::new(
+            GraphMatchExpr::new(value, pattern, output).with_variables(variables),
+        )))
+    }
+
+    /// A graph element function or predicate. The graph pass has checked its arguments inside
+    /// a `GRAPH_TABLE`, so an argument that is not an element variable is one outside it.
+    fn lower_graph_element_call(&mut self, call: &ast::GraphElementCall) -> Result<ValueExpr> {
+        let mut args = Vec::with_capacity(call.args.len());
+        for arg in &call.args {
+            match &**arg {
+                Expr::VarRef(var) => match self.graph_element_vars.get(&var.id) {
+                    Some((name, index)) => args.push(GraphElementArg::new(name.clone(), *index)),
+                    None => return Err(element_call_outside_graph_table(&call.func)),
+                },
+                _ => return Err(element_call_outside_graph_table(&call.func)),
+            }
+        }
+        let (func, not) = match &call.func {
+            ast::GraphElementFn::ElementId => (logical::GraphElementFn::ElementId, false),
+            ast::GraphElementFn::Same => (logical::GraphElementFn::Same, false),
+            ast::GraphElementFn::AllDifferent => (logical::GraphElementFn::AllDifferent, false),
+            ast::GraphElementFn::PropertyExists(name) => (
+                logical::GraphElementFn::PropertyExists(symprim_to_binding(name)?),
+                false,
+            ),
+            ast::GraphElementFn::IsLabeled { label, not } => (
+                logical::GraphElementFn::IsLabeled(plan_graph_pattern_label(Some(&label.node))?),
+                *not,
+            ),
+            _ => return Err(nyi("graph element function")),
+        };
+        let call = ValueExpr::GraphElementCall(Box::new(GraphElementCallExpr::new(func, args)));
+        Ok(if not {
+            ValueExpr::UnExpr(logical::UnaryOp::Not, Box::new(call))
+        } else {
+            call
+        })
     }
 }
 

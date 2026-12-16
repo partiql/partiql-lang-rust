@@ -64,6 +64,9 @@ pub(crate) struct Lowerer<'a> {
     errors: Vec<AstTransformError>,
     /// The `VarRef`s that reference an element variable of a `GRAPH_TABLE`.
     graph_element_refs: FxHashSet<NodeId>,
+    /// For each `VarRef` that references an element variable of a `GRAPH_TABLE`, the variable's
+    /// name as declared and its position among the pattern's variables.
+    graph_element_vars: FxHashMap<NodeId, (String, usize)>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -78,6 +81,7 @@ impl<'a> Lowerer<'a> {
             aggs: vec![],
             errors: vec![],
             graph_element_refs: FxHashSet::default(),
+            graph_element_vars: FxHashMap::default(),
         }
     }
 

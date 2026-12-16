@@ -1,0 +1,258 @@
+//! The graph element functions and predicates: `ELEMENT_ID` (SQL/PGQ §6.6), `IS LABELED`
+//! (§8.3), `ALL_DIFFERENT` (§8.5), `SAME` (§8.6) and `PROPERTY_EXISTS` (§8.8).
+
+use crate::error::EvaluationError;
+use crate::eval::expr::EvalExpr;
+use crate::eval::graph::plan::{label_filter_matches, LabelFilter};
+use crate::eval::graph::string_graph::StringGraphTypes;
+use crate::eval::EvalContext;
+use partiql_value::datum::RefTupleView;
+use partiql_value::{BindingsName, GElemBinding, GElemRef, GraphVarIndex, Value};
+use smallvec::SmallVec;
+use std::borrow::Cow;
+
+/// Which element function or predicate an [`EvalGraphElementCall`] computes.
+#[derive(Debug)]
+pub(crate) enum ElementFn {
+    /// The id the caller gave the element.
+    ///
+    /// SQL/PGQ leaves the type of `ELEMENT_ID` to the implementation (IV120), as long as it
+    /// can be compared for equality and grouped (§6.6 SR 2). PartiQL uses STRING: the id
+    /// from the graph's builder or its Ion literal.
+    ElementId,
+    Same,
+    AllDifferent,
+    PropertyExists(BindingsName<'static>),
+    IsLabeled(LabelFilter<StringGraphTypes>),
+}
+
+/// An element function or predicate applied to element variables of the current match.
+#[derive(Debug)]
+pub(crate) struct EvalGraphElementCall {
+    func: ElementFn,
+    /// Each argument's name, for errors, and its index among the pattern's variables.
+    args: Vec<(String, GraphVarIndex)>,
+}
+
+impl EvalGraphElementCall {
+    pub(crate) fn new(func: ElementFn, args: Vec<(String, GraphVarIndex)>) -> Self {
+        EvalGraphElementCall { func, args }
+    }
+}
+
+/// An error that only a bug in the graph analysis pass can cause.
+fn no_binding<'o>(ctx: &dyn EvalContext, name: &str) -> Cow<'o, Value> {
+    ctx.add_error(EvaluationError::IllegalState(format!(
+        "element variable `{name}` has no element binding"
+    )));
+    Cow::Owned(Value::Missing)
+}
+
+/// A key that orders elements: nodes before edges, then by index.
+fn order_key(elem: GElemRef) -> (u8, usize) {
+    match elem {
+        GElemRef::Node(id) => (0, id.0),
+        GElemRef::Edge(id) => (1, id.0),
+        _ => (2, 0),
+    }
+}
+
+/// Whether no two of `elems` are the same element.
+fn all_different(elems: &mut [GElemRef]) -> bool {
+    if elems.len() <= 8 {
+        elems
+            .iter()
+            .enumerate()
+            .all(|(i, a)| elems[i + 1..].iter().all(|b| a != b))
+    } else {
+        elems.sort_unstable_by_key(|e| order_key(*e));
+        elems.windows(2).all(|w| w[0] != w[1])
+    }
+}
+
+impl EvalExpr for EvalGraphElementCall {
+    fn evaluate<'a, 'c, 'o>(
+        &'a self,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'o, Value>
+    where
+        'c: 'a,
+        'a: 'o,
+    {
+        let mut found: SmallVec<[GElemBinding<'a>; 8]> = SmallVec::new();
+        for (name, var) in &self.args {
+            match bindings.graph_element(*var) {
+                Some(binding) => found.push(binding),
+                None => return no_binding(ctx, name),
+            }
+        }
+        let first = match found.first() {
+            Some(first) => *first,
+            None => return no_binding(ctx, "?"),
+        };
+        let value = match &self.func {
+            // An unbound variable gives the null value (§6.6 GR 2)a), §8.3 GR 2)a),
+            // §8.8 GR 2)a)).
+            ElementFn::ElementId => match first.id() {
+                Some(id) => Value::from(id),
+                None => Value::Null,
+            },
+            ElementFn::IsLabeled(label) => match first.elem() {
+                Some(_) => Value::Boolean(label_filter_matches(
+                    label,
+                    first.has_any_label(),
+                    &|name: &String| first.has_label(name),
+                )),
+                None => Value::Null,
+            },
+            // The element has the property, whatever its value (§8.8 GR 2)b)).
+            ElementFn::PropertyExists(name) => match first.elem() {
+                Some(_) => Value::Boolean(match first.payload() {
+                    Some(Value::Tuple(tuple)) => tuple.get(name).is_some(),
+                    _ => false,
+                }),
+                None => Value::Null,
+            },
+            // The arguments are unconditional singletons (§8.5, §8.6 SR 1), so each is bound.
+            ElementFn::Same | ElementFn::AllDifferent => {
+                let mut elems: SmallVec<[GElemRef; 8]> = SmallVec::new();
+                for ((name, _), binding) in self.args.iter().zip(&found) {
+                    match binding.elem() {
+                        Some(elem) => elems.push(elem),
+                        None => return no_binding(ctx, name),
+                    }
+                }
+                Value::Boolean(match self.func {
+                    ElementFn::Same => elems.iter().all(|e| *e == elems[0]),
+                    _ => all_different(&mut elems),
+                })
+            }
+        };
+        Cow::Owned(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::graph::binding::{ElementRef, MatchBindings};
+    use crate::eval::{BasicContext, MapBindings};
+    use partiql_catalog::context::SystemContext;
+    use partiql_value::datum::DatumTupleRef;
+    use partiql_value::{tuple, DateTime, EdgeDirection, GEdgeId, GNodeId, GraphBuilder, Tuple};
+
+    fn context() -> BasicContext<'static> {
+        let sys = SystemContext {
+            now: DateTime::from_system_now_utc(),
+        };
+        BasicContext::new(MapBindings::default(), sys)
+    }
+
+    /// `func` on each variable of a graph whose nodes have a struct payload with `p`, no
+    /// payload, an integer payload, and a struct whose `p` is MISSING.
+    fn run(func: fn() -> ElementFn, vars: &[usize]) -> (Value, usize) {
+        let mut missing = Tuple::new();
+        missing.insert("p", Value::Missing);
+        let g = GraphBuilder::default()
+            .node(
+                "n1",
+                vec!["A".to_string()],
+                Some(Value::from(tuple![("p", Value::Null)])),
+            )
+            .node("n2", Vec::<String>::new(), None)
+            .node("n3", Vec::<String>::new(), Some(Value::Integer(3)))
+            .node("n4", Vec::<String>::new(), Some(Value::from(missing)))
+            .edge(
+                "e1",
+                "n1",
+                "n2",
+                vec!["T".to_string()],
+                None,
+                EdgeDirection::Directed,
+            )
+            .build()
+            .expect("graph");
+        let declared: Vec<String> = ["a", "b", "c", "d", "e", "u"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let outer = DatumTupleRef::Empty;
+        let mut mb = MatchBindings::new(&g, &declared, &outer);
+        mb.bind("a", ElementRef::Node(GNodeId(0)));
+        mb.bind("b", ElementRef::Node(GNodeId(1)));
+        mb.bind("c", ElementRef::Node(GNodeId(2)));
+        mb.bind("d", ElementRef::Node(GNodeId(3)));
+        mb.bind("e", ElementRef::Edge(GEdgeId(0)));
+        let args = vars
+            .iter()
+            .map(|i| {
+                let name = declared.get(*i).cloned().unwrap_or_else(|| "z".into());
+                (name, GraphVarIndex(*i))
+            })
+            .collect();
+        let call = EvalGraphElementCall::new(func(), args);
+        let ctx = context();
+        let value = call.evaluate(&mb, &ctx).into_owned();
+        (value, ctx.errors().len())
+    }
+
+    #[test]
+    fn element_functions_by_binding() {
+        let p = || ElementFn::PropertyExists(BindingsName::CaseInsensitive(Cow::Borrowed("P")));
+        // §8.8 GR 2)b): present even when NULL or MISSING; absent for no payload or a non-struct.
+        assert_eq!(run(p, &[0]), (Value::Boolean(true), 0));
+        assert_eq!(run(p, &[1]), (Value::Boolean(false), 0));
+        assert_eq!(run(p, &[2]), (Value::Boolean(false), 0));
+        assert_eq!(run(p, &[3]), (Value::Boolean(true), 0));
+        assert_eq!(run(p, &[4]), (Value::Boolean(false), 0));
+        // Unbound: the null value.
+        assert_eq!(run(p, &[5]), (Value::Null, 0));
+        assert_eq!(run(|| ElementFn::ElementId, &[5]), (Value::Null, 0));
+        assert_eq!(run(|| ElementFn::ElementId, &[4]), (Value::from("e1"), 0));
+        let labeled = || ElementFn::IsLabeled(LabelFilter::Named("T".to_string()));
+        assert_eq!(run(labeled, &[4]), (Value::Boolean(true), 0));
+        assert_eq!(run(labeled, &[0]), (Value::Boolean(false), 0));
+        assert_eq!(run(labeled, &[5]), (Value::Null, 0));
+        assert_eq!(
+            run(|| ElementFn::IsLabeled(LabelFilter::AnyLabel), &[1]),
+            (Value::Boolean(false), 0)
+        );
+        assert_eq!(
+            run(|| ElementFn::Same, &[0, 0, 0]),
+            (Value::Boolean(true), 0)
+        );
+        assert_eq!(run(|| ElementFn::Same, &[0, 4]), (Value::Boolean(false), 0));
+        assert_eq!(
+            run(|| ElementFn::AllDifferent, &[0, 4, 1]),
+            (Value::Boolean(true), 0)
+        );
+        assert_eq!(
+            run(|| ElementFn::AllDifferent, &[0, 4, 0]),
+            (Value::Boolean(false), 0)
+        );
+        // Only a bug in the pass leaves SAME's argument unbound, or names no variable.
+        assert_eq!(run(|| ElementFn::Same, &[0, 5]), (Value::Missing, 1));
+        assert_eq!(run(|| ElementFn::ElementId, &[9]), (Value::Missing, 1));
+    }
+
+    #[test]
+    fn all_different_small_and_large() {
+        let nodes = |ids: &[usize]| {
+            ids.iter()
+                .map(|i| GElemRef::Node(GNodeId(*i)))
+                .collect::<Vec<_>>()
+        };
+        assert!(all_different(&mut nodes(&[0, 1])));
+        assert!(!all_different(&mut nodes(&[0, 0])));
+        assert!(all_different(&mut nodes(&[0, 1, 2, 3, 4, 5, 6, 7])));
+        assert!(!all_different(&mut nodes(&[0, 1, 2, 3, 4, 5, 6, 0])));
+        assert!(all_different(&mut nodes(&[0, 1, 2, 3, 4, 5, 6, 7, 8])));
+        assert!(!all_different(&mut nodes(&[8, 1, 2, 3, 4, 5, 6, 7, 8])));
+        let mut mixed = nodes(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        mixed.push(GElemRef::Edge(GEdgeId(0)));
+        assert!(all_different(&mut mixed));
+        mixed.push(GElemRef::Node(GNodeId(5)));
+        assert!(!all_different(&mut mixed));
+    }
+}

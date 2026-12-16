@@ -2,7 +2,7 @@
 $graph::{
   nodes: [
     { id: n1, labels: ["A"], payload: {name: "n1"} },
-    { id: n2, labels: [], payload: {name: "n2"} },
+    { id: n2, labels: [], payload: {name: "n2", nothing: null} },
     { id: n3, labels: ["A", "B"], payload: {name: "n3"} },
   ],
   edges: [

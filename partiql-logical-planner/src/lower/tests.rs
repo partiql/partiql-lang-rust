@@ -1116,3 +1116,42 @@ fn graph_table_columns() {
         partiql_logical::GraphMatchOutput::Payloads
     );
 }
+
+// Element functions lower to the declared variables by index, in declaration order; IS NOT
+// LABELED is a NOT around IS LABELED, and `%` is AnyLabel.
+#[test]
+fn graph_element_calls() {
+    use partiql_logical::graph::LabelFilter;
+    use partiql_logical::{GraphElementArg, GraphElementFn, UnaryOp};
+    let plan = lower_graph_query(
+        "SELECT r.i FROM GRAPH_TABLE (g MATCH (x) -[e]-> (Y) COLUMNS (ELEMENT_ID(e) AS i, \
+         SAME(y, X) AS s, x IS NOT LABELED % AS l)) AS r",
+    );
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    assert_eq!(graph_match.variables, vec!["x", "e", "Y"]);
+    let partiql_logical::GraphMatchOutput::Columns(columns) = graph_match.output else {
+        panic!("COLUMNS output");
+    };
+    let call = |expr: &ValueExpr| match expr {
+        ValueExpr::GraphElementCall(call) => call.as_ref().clone(),
+        other => panic!("not an element call: {other:?}"),
+    };
+    let id = call(&columns[0].expr);
+    assert_eq!(id.func, GraphElementFn::ElementId);
+    assert_eq!(id.args, vec![GraphElementArg::new("e".into(), 1)]);
+    let same = call(&columns[1].expr);
+    assert_eq!(
+        same.args,
+        vec![
+            GraphElementArg::new("Y".into(), 2),
+            GraphElementArg::new("x".into(), 0)
+        ]
+    );
+    let ValueExpr::UnExpr(UnaryOp::Not, inner) = &columns[2].expr else {
+        panic!("NOT");
+    };
+    assert_eq!(
+        call(inner).func,
+        GraphElementFn::IsLabeled(LabelFilter::AnyLabel)
+    );
+}

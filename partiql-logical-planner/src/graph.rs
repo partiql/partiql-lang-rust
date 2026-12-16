@@ -467,7 +467,9 @@ fn plan_path_mode(mode: Option<&ast::GraphPathMode>) -> Result<PathMode> {
     })
 }
 
-fn plan_graph_pattern_label(label: Option<&ast::GraphMatchLabel>) -> Result<LabelFilter> {
+pub(crate) fn plan_graph_pattern_label(
+    label: Option<&ast::GraphMatchLabel>,
+) -> Result<LabelFilter> {
     if let Some(label) = label {
         match label {
             ast::GraphMatchLabel::Name(n) => Ok(LabelFilter::Named(n.value.clone())),

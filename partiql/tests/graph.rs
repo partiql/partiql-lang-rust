@@ -665,3 +665,176 @@ fn label_wildcard_needs_a_label() {
         "<< 'n1', 'n3' >>",
     );
 }
+
+#[test]
+fn element_id_is_the_callers_id() {
+    // §6.6, with the type STRING (IV120).
+    assert_rows(
+        gpml_rows(
+            "SELECT VALUE r.id FROM GRAPH_TABLE (g MATCH (a:Account) COLUMNS (ELEMENT_ID(a) AS id)) AS r",
+        ),
+        "<< 'a1', 'a2', 'a3', 'a4', 'a5', 'a6' >>",
+    );
+    assert_rows(
+        unlabeled_rows(
+            "SELECT VALUE r.id FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) WHERE ELEMENT_ID(x) = 'n1' COLUMNS (ELEMENT_ID(e) AS id)) AS r",
+        ),
+        "<< 'e1' >>",
+    );
+}
+
+#[test]
+fn is_labeled() {
+    // §8.3, with the label expressions of a pattern (§9.4).
+    let labeled = |label: &str| {
+        gpml_rows(&format!(
+            "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH (x WHERE x IS LABELED {label}) COLUMNS (x.name AS n)) AS r"
+        ))
+    };
+    assert_rows(labeled("City"), "<< 'Ankh-Morpork' >>");
+    assert_rows(labeled("City & Country"), "<< 'Ankh-Morpork' >>");
+    assert_rows(labeled("Country & !City"), "<< 'Zembla' >>");
+    assert_rows(
+        labeled("(City | Country)"),
+        "<< 'Zembla', 'Ankh-Morpork' >>",
+    );
+    assert_rows(labeled("Nope"), "<< >>");
+    assert_rows(
+        gpml_rows(
+            "SELECT r.n, r.city, r.not_city, r.ip FROM GRAPH_TABLE (g MATCH (x:Country) \
+             COLUMNS (x.name AS n, x IS LABELED City AS city, x IS NOT LABELED City AS not_city, \
+             x IS LABELED City | IP AS ip)) AS r",
+        ),
+        "<< { 'n': 'Zembla', 'city': false, 'not_city': true, 'ip': false }, \
+            { 'n': 'Ankh-Morpork', 'city': true, 'not_city': false, 'ip': true } >>",
+    );
+    // §9.4 NOTE 58: `%` needs a label.
+    assert_rows(
+        unlabeled_rows(
+            "SELECT r.n, r.l, r.u FROM GRAPH_TABLE (g MATCH (x) \
+             COLUMNS (x.name AS n, x IS LABELED % AS l, x IS LABELED !% AS u)) AS r",
+        ),
+        "<< { 'n': 'n1', 'l': true, 'u': false }, { 'n': 'n2', 'l': false, 'u': true }, \
+            { 'n': 'n3', 'l': true, 'u': false } >>",
+    );
+    assert_rows(
+        unlabeled_rows(
+            "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH () -[e WHERE e IS LABELED %]-> () COLUMNS (e.name AS n)) AS r",
+        ),
+        "<< 'e1' >>",
+    );
+}
+
+#[test]
+fn same_and_all_different() {
+    // §8.5 and §8.6. Under REPEATABLE ELEMENTS (D3) a match may revisit an element; names are
+    // unique, so comparing them is the oracle. A node is never the same element as an edge.
+    let pattern = "(x) -[e]- (y) -[f]- (z)";
+    let pairs = [
+        ("SAME(x, z)", "x.name = z.name"),
+        ("SAME(e, f)", "e.name = f.name"),
+        (
+            "ALL_DIFFERENT(x, y, z)",
+            "x.name <> y.name AND y.name <> z.name AND x.name <> z.name",
+        ),
+        ("ALL_DIFFERENT(e, f, x)", "e.name <> f.name"),
+        ("SAME(x, e, z)", "false"),
+        (
+            "ALL_DIFFERENT(x, e, y, f, z)",
+            "x.name <> y.name AND y.name <> z.name AND x.name <> z.name AND e.name <> f.name",
+        ),
+    ];
+    for (call, oracle) in pairs {
+        let q = |cond: &str| {
+            unlabeled_rows(&format!(
+                "SELECT r.x, r.e, r.y, r.f, r.z FROM GRAPH_TABLE (g MATCH {pattern} WHERE {cond} \
+                 COLUMNS (x.name AS x, e.name AS e, y.name AS y, f.name AS f, z.name AS z)) AS r"
+            ))
+        };
+        assert_eq!(q(call), q(oracle), "{call}");
+    }
+    // At least one match revisits a node, so the comparisons are not vacuous.
+    assert_ne!(
+        unlabeled_rows(&format!(
+            "SELECT VALUE 1 FROM GRAPH_TABLE (g MATCH {pattern} WHERE SAME(x, z) COLUMNS (x.name AS n))"
+        )),
+        "<<>>"
+    );
+}
+
+#[test]
+fn property_exists() {
+    // §8.8 GR 2)b): the element has the property, whatever its value.
+    assert_rows(
+        gpml_rows(
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') \
+             COLUMNS (PROPERTY_EXISTS(a, owner) AS o, PROPERTY_EXISTS(a, OWNER) AS u, \
+             PROPERTY_EXISTS(a, \"Owner\") AS q, PROPERTY_EXISTS(a, name) AS n)) AS r",
+        ),
+        "<< { 'o': true, 'u': true, 'q': false, 'n': false } >>",
+    );
+    // An edge with no payload has no properties.
+    assert_rows(
+        gpml_rows(
+            "SELECT VALUE r.p FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c) \
+             COLUMNS (PROPERTY_EXISTS(e, name) AS p)) AS r",
+        ),
+        "<< false >>",
+    );
+    // A NULL property exists.
+    assert_rows(
+        unlabeled_rows(
+            "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH (x WHERE PROPERTY_EXISTS(x, nothing)) COLUMNS (x.name AS n)) AS r",
+        ),
+        "<< 'n2' >>",
+    );
+}
+
+#[test]
+fn element_function_errors() {
+    let e9 = |name: &str| {
+        format!("{name} needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`")
+    };
+    let cases = [
+        // D2: the (g MATCH ...) form binds payloads.
+        (
+            "SELECT * FROM (g MATCH (x WHERE ELEMENT_ID(x) = 'a1'))".to_string(),
+            e9("ELEMENT_ID"),
+        ),
+        (
+            "SELECT * FROM (g MATCH (x) -> (y) WHERE x IS LABELED Account)".to_string(),
+            e9("IS LABELED"),
+        ),
+        // Outside any graph match.
+        ("SELECT ELEMENT_ID(t) FROM << 1 >> AS t".to_string(), e9("ELEMENT_ID")),
+        ("SELECT SAME(a, b) FROM << 1 >> AS a, << 2 >> AS b".to_string(), e9("SAME")),
+        (
+            "SELECT * FROM << {'x': 1} >> AS t WHERE t IS LABELED A".to_string(),
+            e9("IS LABELED"),
+        ),
+        // §10.10: an argument is an element variable.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (ELEMENT_ID(x.owner) AS i)) AS r".to_string(),
+            "argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is a path".to_string(),
+        ),
+        (
+            "SELECT * FROM << 1 >> AS t, GRAPH_TABLE (g MATCH (x) COLUMNS (SAME(x, t) AS s)) AS r".to_string(),
+            "argument 2 of SAME must be an element variable, such as `x`, but it is `t`, which the pattern does not declare".to_string(),
+        ),
+        // §8.5, §8.6: two or more arguments.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (SAME(x) AS s)) AS r".to_string(),
+            "Syntax Error: SAME needs at least two element variables at `(b48..b55)`".to_string(),
+        ),
+        // §6.6 SR 1: a single element.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,2} (b) COLUMNS (ELEMENT_ID(e) AS i)) AS r".to_string(),
+            "argument 1 of ELEMENT_ID must be a single element, but `e` is declared under a quantifier and binds a list here".to_string(),
+        ),
+    ];
+    for strict in [false, true] {
+        for (query, message) in &cases {
+            graph_error(GPML, mode(strict), query, message);
+        }
+    }
+}
