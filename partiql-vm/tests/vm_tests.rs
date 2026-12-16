@@ -1784,6 +1784,8 @@ fn datetime_literal_with_an_offset_has_a_time_zone() {
 #[test]
 fn bitwise_and() {
     assert_vm_both("5 & 3", "1");
+    // An Ion operand is the value it decodes to.
+    assert_vm_both("`5` & 3", "1");
     assert_vm_both("-1 & 12", "12");
     // An unknown operand makes the result unknown, MISSING over NULL; the same cases as the
     // tree-walking evaluator's test.
@@ -1811,7 +1813,12 @@ fn bitwise_and() {
     }
     // The coercion of other numbers to BIGINT is not implemented: an error in strict mode,
     // MISSING in permissive mode, as in the tree-walking evaluator.
-    for query in ["1.5 & 3", "3 & 2e0", "99999999999999999999 & 1"] {
+    for query in [
+        "1.5 & 3",
+        "3 & 2e0",
+        "99999999999999999999 & 1",
+        "`1.5` & 3",
+    ] {
         let err = strict_error(query);
         assert!(
             err.contains("UnsupportedExpr") && err.contains("DECIMAL"),
