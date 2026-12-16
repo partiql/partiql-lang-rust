@@ -1,0 +1,13 @@
+// Nodes and edges with and without labels, for the label wildcard `%` (SQL/PGQ §9.4 NOTE 58).
+$graph::{
+  nodes: [
+    { id: n1, labels: ["A"], payload: {name: "n1"} },
+    { id: n2, labels: [], payload: {name: "n2"} },
+    { id: n3, labels: ["A", "B"], payload: {name: "n3"} },
+  ],
+  edges: [
+    { id: e1, labels: ["T"], ends: (n1 -> n2), payload: {name: "e1"} },
+    { id: e2, labels: [], ends: (n2 -> n3), payload: {name: "e2"} },
+    { id: e3, labels: [], ends: (n1 -- n3), payload: {name: "e3"} },
+  ],
+}

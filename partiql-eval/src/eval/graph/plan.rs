@@ -40,8 +40,11 @@ pub struct BindSpec<GT: GraphTypes>(pub GT::Binder);
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub enum LabelFilter<GT: GraphTypes> {
+    /// No label expression: every element matches, labeled or not.
     #[default]
     Always,
+    /// The wildcard label `%`: an element with at least one label matches.
+    AnyLabel,
     Named(GT::Label),
     Negated(Box<LabelFilter<GT>>),
     Disjunction(Vec<LabelFilter<GT>>),

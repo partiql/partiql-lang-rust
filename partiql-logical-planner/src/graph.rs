@@ -471,7 +471,9 @@ fn plan_graph_pattern_label(label: Option<&ast::GraphMatchLabel>) -> Result<Labe
     if let Some(label) = label {
         match label {
             ast::GraphMatchLabel::Name(n) => Ok(LabelFilter::Named(n.value.clone())),
-            ast::GraphMatchLabel::Wildcard => Ok(LabelFilter::Always),
+            // `%` needs a label (SQL/PGQ §9.4 SR 2)b), NOTE 58); no label expression matches
+            // every element.
+            ast::GraphMatchLabel::Wildcard => Ok(LabelFilter::AnyLabel),
             ast::GraphMatchLabel::Negated(l) => {
                 let inner = plan_graph_pattern_label(Some(l.as_ref()))?;
                 Ok(LabelFilter::Negated(Box::new(inner)))

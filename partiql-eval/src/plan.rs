@@ -919,6 +919,7 @@ impl<'c> EvaluatorPlanner<'c> {
         Ok(match pattern {
             logical::graph::LabelFilter::Always => physical::LabelFilter::Always,
             logical::graph::LabelFilter::Never => physical::LabelFilter::Never,
+            logical::graph::LabelFilter::AnyLabel => physical::LabelFilter::AnyLabel,
             logical::graph::LabelFilter::Named(n) => physical::LabelFilter::Named(n.clone()),
             logical::graph::LabelFilter::Negated(inner) => physical::LabelFilter::Negated(
                 Box::new(self.plan_label_filter::<{ STRICT }>(inner)?),

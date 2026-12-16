@@ -628,3 +628,40 @@ fn match_reads_a_graph_from_an_earlier_from_item() {
         assert_rows(rows.to_string(), "<< { 'owner': 'Mike' } >>");
     }
 }
+
+const UNLABELED: &str = include_str!("resources/unlabeled-example.ion");
+
+/// The rows of `query` over a graph with unlabeled nodes and edges, the same in both modes.
+#[track_caller]
+fn unlabeled_rows(query: &str) -> String {
+    let permissive = run_graph_query(UNLABELED, mode(false), query).expect("permissive");
+    let strict = run_graph_query(UNLABELED, mode(true), query).expect("strict");
+    assert_eq!(permissive, strict, "`{query}` differs between modes");
+    permissive.to_string()
+}
+
+#[test]
+fn label_wildcard_needs_a_label() {
+    // §9.4 SR 2)b), NOTE 58: `%` matches an element with a label; no label matches every element.
+    let nodes = |label: &str| {
+        unlabeled_rows(&format!(
+            "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH (x{label}) COLUMNS (x.name AS n)) AS r"
+        ))
+    };
+    assert_rows(nodes(""), "<< 'n1', 'n2', 'n3' >>");
+    assert_rows(nodes(":%"), "<< 'n1', 'n3' >>");
+    assert_rows(nodes(":!%"), "<< 'n2' >>");
+    assert_rows(nodes(" IS % | B"), "<< 'n1', 'n3' >>");
+    let edges = |label: &str| {
+        unlabeled_rows(&format!(
+            "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH () -[e{label}]- () COLUMNS (e.name AS n)) AS r"
+        ))
+    };
+    assert_rows(edges(":%"), "<< 'e1', 'e1' >>");
+    assert_rows(edges(":!%"), "<< 'e3', 'e3', 'e2', 'e2' >>");
+    // The `(g MATCH ...)` form follows the same rule.
+    assert_rows(
+        unlabeled_rows("SELECT VALUE x.name FROM (g MATCH (x:%))"),
+        "<< 'n1', 'n3' >>",
+    );
+}

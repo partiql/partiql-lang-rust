@@ -82,6 +82,7 @@ impl GraphPlanConvert<StringGraphTypes, SimpleGraphTypes> for SimpleGraphEngine<
         match label {
             LabelFilter::Always => LabelFilter::Always,
             LabelFilter::Never => LabelFilter::Never,
+            LabelFilter::AnyLabel => LabelFilter::AnyLabel,
             LabelFilter::Named(l) => {
                 if let Some(l) = self.graph.labels.get(l) {
                     // If the label exists in the graph, filter by it
@@ -118,6 +119,7 @@ impl GraphPlanConvert<SimpleGraphTypes, StringGraphTypes> for SimpleGraphEngine<
         match label {
             LabelFilter::Always => LabelFilter::Always,
             LabelFilter::Never => LabelFilter::Never,
+            LabelFilter::AnyLabel => LabelFilter::AnyLabel,
             LabelFilter::Named(l) => {
                 LabelFilter::Named(self.graph.labels.resolve(&l.0).to_string())
             }
@@ -422,6 +424,7 @@ impl SimpleGraphEngine<'_> {
         match spec {
             LabelFilter::Never => false,
             LabelFilter::Always => true,
+            LabelFilter::AnyLabel => !self.graph.nodes[node.0].labels.0.is_empty(),
             LabelFilter::Named(l) => self.graph.nodes[node.0].labels.0.contains(l),
             LabelFilter::Negated(inner) => {
                 !self.node_label_matches(_binder, inner.as_ref(), node, _ctx)
@@ -483,6 +486,7 @@ impl SimpleGraphEngine<'_> {
         match spec {
             LabelFilter::Never => false,
             LabelFilter::Always => true,
+            LabelFilter::AnyLabel => !self.graph.edges[edge.0].labels.0.is_empty(),
             LabelFilter::Named(l) => self.graph.edges[edge.0].labels.0.contains(l),
             LabelFilter::Negated(inner) => {
                 !self.edge_label_matches(_binder, inner.as_ref(), edge, _ctx)
