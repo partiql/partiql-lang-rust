@@ -12,10 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-parser: `(x IS LABELED)` and `x IS labeled` are now syntax errors; write `(x:LABELED)` or quote the name.
 - *BREAKING* partiql-parser: `(x IS DIRECTED)` is now a syntax error. Write `(x:DIRECTED)`.
 - *BREAKING* partiql-ast-passes: a node and an edge can no longer share a variable name, as in `(x)-[x]->(y)`, in `GRAPH_TABLE` and `(g MATCH ...)`; rename one.
-- *BREAKING* partiql-eval: graph patterns stop after `EvalContext::max_graph_bindings` units of work, default 1,000,000; the error is fatal, also in PERMISSIVE mode. Raise it with `with_max_graph_bindings(n)`.
-- *BREAKING* partiql-logical-planner: a path mode on a parenthesized part, as in `(TRAIL (a)-[e]->(b))-[f]->(c)`, applies to that part only; release builds applied it to the whole path or dropped it.
+- *BREAKING* partiql-eval: graph patterns stop after `max_graph_bindings` units of work, default 1,000,000, fatal in both modes; raise it with `with_max_graph_bindings(n)`.
+- *BREAKING* partiql-logical-planner: a path mode on a part, as in `(TRAIL (a)-[e]->(b))-[f]->(c)`, applies to that part only; write the mode before the path pattern.
 - *BREAKING* partiql-eval: `max_graph_bindings` now limits a whole query: graph matches in subqueries and lateral items share one count. Raise the limit for such queries.
-- partiql-ast-passes: an aggregate in `GRAPH_TABLE` that aggregates no variable declared under a quantifier is an invalid query, not a missing feature.
+- *BREAKING* partiql-ast-passes: an aggregate in `GRAPH_TABLE` must aggregate a variable declared under a quantifier, such as `COUNT(e.id)`.
+- *BREAKING* partiql-ast-passes: an aggregate in a WHERE clause of `(g MATCH ...)` is now an error; use `GRAPH_TABLE`.
 - *BREAKING* partiql-logical-planner: `(a)-[e]->((b)-[f]->(c))` and a filtered parenthesized path with several parts dropped a part in release builds; their results change.
 - partiql-eval: graph paths expand through an adjacency index, reading only each node's own edges, instead of scanning every edge per step.
 - partiql-ast-passes: the error for an element variable outside a property reference now also names element functions, such as `ELEMENT_ID(x)`.
@@ -142,7 +143,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - partiql-logical-planner: `(a)()`, `(a)(a)` and `-[e]->-[f]->` now run; debug builds panicked on them.
-- partiql-ast-passes: an aggregate in a WHERE clause of `(g MATCH ...)` is an error; debug builds panicked on it.
 - partiql-eval, partiql-logical-planner: graph WHERE clauses can read earlier FROM items, as in `FROM t, (g MATCH (x WHERE x.owner = t.o))`; they returned no rows.
 - partiql-eval: in strict mode, a graph `MATCH` over a value that is not a graph reports the value's type (``expected a graph, found `STRING` ``), where it named `MISSING`.
 - partiql-value: graph `==`, hashing, ordering, serde and pretty-printing no longer panic, nor does ordering a float beyond the decimal range against a decimal.

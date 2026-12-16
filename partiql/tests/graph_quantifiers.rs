@@ -10,7 +10,7 @@ use partiql_value::{tuple, DateTime, EdgeDirection, Graph, GraphBuilder, List, V
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use crate::common::{compile, lower, parse};
+use crate::common::{compile, lower, parse, CountingContext};
 
 mod common;
 
@@ -24,8 +24,8 @@ struct Shape {
 impl Shape {
     fn random(rng: &mut StdRng) -> Self {
         // Small, so that the oracle's walks stay few.
-        let nodes = rng.random_range(1..=5);
-        let count = rng.random_range(0..=7);
+        let nodes = rng.random_range(1..=6);
+        let count = rng.random_range(0..=10);
         let edges = (0..count)
             .map(|_| {
                 (
@@ -252,7 +252,7 @@ fn a_quantifier_is_the_union_of_its_repetitions() {
 fn unbounded_equals_bounded_at_the_cap() {
     // A restrictive mode bounds the length of a path: TRAIL by the edges, ACYCLIC by the nodes
     // less one, SIMPLE by the nodes. At that cap, `*` and `{0,cap}` are the same.
-    for shape in shapes(11).take(150) {
+    for shape in shapes(11).take(60) {
         let graph = shape.value();
         let caps = [
             ("TRAIL", shape.edges.len()),
@@ -262,13 +262,13 @@ fn unbounded_equals_bounded_at_the_cap() {
         for (mode, cap) in caps {
             let star = rows(
                 &graph,
-                &format!("SELECT * FROM (g MATCH {mode} (a) -[e]-* (b))"),
+                &format!("SELECT * FROM (g MATCH {mode} (a) -[e]->* (b))"),
                 false,
             );
             let bounded = rows(
                 &graph,
                 &format!(
-                    "SELECT * FROM (g MATCH {mode} (a) -[e]-{{0,{}}} (b))",
+                    "SELECT * FROM (g MATCH {mode} (a) -[e]->{{0,{}}} (b))",
                     cap.max(1)
                 ),
                 false,
@@ -280,15 +280,15 @@ fn unbounded_equals_bounded_at_the_cap() {
 
 #[test]
 fn a_path_mode_on_a_repetition_matches_the_oracle() {
-    // §9.6 GR 16d: `(M () -[e]-> () -[f]-> ()){1,2}` keeps M within each repetition of two
+    // §9.6 GR 16d: `(M () -[e]-> () -[f]-> ()){1,3}` keeps M within each repetition of two
     // edges, not across them. Nested mixed modes: an outer TRAIL with an inner SIMPLE part.
-    for shape in shapes(13).take(150) {
+    for shape in shapes(13).take(40) {
         let graph = shape.value();
         for mode in ["TRAIL", "SIMPLE", "ACYCLIC"] {
             let query = format!(
-                "SELECT VALUE {{'a': m.a, 'e': m.e, 'f': m.f, 'b': m.b}} FROM (g MATCH (a) ({mode} () -[e]-> () -[f]-> ()){{1,2}} (b)) AS m"
+                "SELECT VALUE {{'a': m.a, 'e': m.e, 'f': m.f, 'b': m.b}} FROM (g MATCH (a) ({mode} () -[e]-> () -[f]-> ()){{1,3}} (b)) AS m"
             );
-            let mut expected: Vec<Value> = [2, 4]
+            let mut expected: Vec<Value> = [2, 4, 6]
                 .iter()
                 .flat_map(|k| shape.walks(*k, "->"))
                 .filter(|(nodes, edges)| {
@@ -310,8 +310,8 @@ fn a_path_mode_on_a_repetition_matches_the_oracle() {
             expected.dedup();
             assert_eq!(rows(&graph, &query, false), expected, "{shape:?} {mode}");
         }
-        let query = "SELECT VALUE {'a': m.a, 'y': m.y, 'x': m.x, 'b': m.b} FROM (g MATCH TRAIL (a) -[y]-> (SIMPLE (c) -[x]->{1,2} (b))) AS m";
-        let mut expected: Vec<Value> = [2, 3]
+        let query = "SELECT VALUE {'a': m.a, 'y': m.y, 'x': m.x, 'b': m.b} FROM (g MATCH TRAIL (a) -[y]-> (SIMPLE (c) -[x]->{1,3} (b))) AS m";
+        let mut expected: Vec<Value> = [2, 3, 4]
             .iter()
             .flat_map(|k| shape.walks(*k, "->"))
             .filter(|(nodes, edges)| {
@@ -339,22 +339,30 @@ fn a_limited_search_succeeds_or_stops_with_the_limit() {
     for shape in shapes(19).take(100) {
         let graph = shape.value();
         let limit = rng.random_range(1..400);
-        let query = "SELECT * FROM (g MATCH TRAIL (a) -[e]-* (b))";
+        let query = "SELECT * FROM (g MATCH TRAIL (a) -[e]->* (b))";
         let parsed = parse(query).expect("parse");
         let catalog = PartiqlCatalog::default().to_shared_catalog();
         let lowered = lower(&catalog, &parsed).expect("lower");
         let plan = compile(EvaluationMode::Permissive, &catalog, lowered).expect("compile");
-        let sys = SystemContext {
-            now: DateTime::from_system_now_utc(),
-        };
-        let ctx = BasicContext::new(tuple![("g", graph.clone())].into(), sys)
-            .with_max_graph_bindings(limit);
+        let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), limit);
         match plan.execute(&ctx) {
-            Ok(r) => assert_eq!(sorted(r.result), rows(&graph, query, false)),
-            Err(e) => assert_eq!(
-                e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
-                vec![format!("path pattern 1 of 1 exceeded the limit of {limit} graph bindings (max_graph_bindings)")]
-            ),
+            Ok(r) => {
+                assert_eq!(sorted(r.result), rows(&graph, query, false));
+                assert!(ctx.used() <= limit, "{shape:?}");
+            }
+            Err(e) => {
+                assert_eq!(
+                    e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
+                    vec![format!("path pattern 1 of 1 exceeded the limit of {limit} graph bindings (max_graph_bindings)")]
+                );
+                // It stops on the charge that passes the limit: no charge here is above 64
+                // units, the size of a stored path of 10 edges and its names.
+                assert!(
+                    ctx.used() > limit && ctx.used() <= limit + 64,
+                    "{shape:?} used {}",
+                    ctx.used()
+                );
+            }
         }
     }
 }

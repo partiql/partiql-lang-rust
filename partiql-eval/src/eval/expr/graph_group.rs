@@ -47,15 +47,16 @@ impl EvalExpr for EvalGraphGroup {
         };
         // Each aggregate reads its group's list again, so each pays for its length.
         if let Some(work) = ctx.graph_work() {
-            // Once the query is past its limit, it stops with the error already recorded.
+            // Past the limit the query stops with a fatal error, so the list is never used;
+            // an empty one keeps the aggregate from adding errors of its own.
             if work.exceeded() {
-                return Cow::Owned(Value::Missing);
+                return Cow::Owned(Value::from(List::default()));
             }
             if !work.charge(elements.len()) {
                 ctx.add_error(EvaluationError::GraphAggregateLimitExceeded {
                     limit: work.limit(),
                 });
-                return Cow::Owned(Value::Missing);
+                return Cow::Owned(Value::from(List::default()));
             }
         }
         let values: List = elements

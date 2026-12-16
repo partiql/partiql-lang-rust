@@ -225,8 +225,11 @@ impl PathPatternMatch {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub enum PathElement {
+    /// A node pattern.
     Node(NodeMatch),
+    /// An edge pattern, with the directions it matches.
     Edge(DirectionFilter, EdgeMatch),
+    /// A parenthesized path, or the body of a quantifier.
     Group(Box<PathGroup>),
 }
 
@@ -236,7 +239,9 @@ pub enum PathElement {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct Quantifier {
+    /// The fewest repetitions.
     pub lower: u32,
+    /// The most repetitions; `None` for no upper bound.
     pub upper: Option<u32>,
 }
 
@@ -333,8 +338,9 @@ impl PathGroup {
         if self.quantifier.is_some() {
             return Err("a quantified path pattern");
         }
-        // How deep groups nest, without recursion, before the recursive checks below.
-        let mut stack = vec![(self, 1usize)];
+        // How deep groups nest inside the root, without recursion, before the recursive checks
+        // below.
+        let mut stack = vec![(self, 0usize)];
         while let Some((group, depth)) = stack.pop() {
             if depth > max_depth {
                 return Err("groups nested too deep");

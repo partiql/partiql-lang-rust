@@ -2,6 +2,7 @@ use super::*;
 use crate::LogicalPlanner;
 use assert_matches::assert_matches;
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
+use partiql_logical::graph::PathElement;
 use partiql_logical::BindingsOp::Project;
 use partiql_logical::ValueExpr;
 use partiql_types::PartiqlShape;
@@ -1252,7 +1253,6 @@ fn graph_quantifiers_plan_as_groups() {
     let plan = lower_graph_query("SELECT * FROM (g MATCH TRAIL (a) -[e]-> ((b) -[f]-> (c)))");
     let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
     assert!(matches!(graph_match.pattern, PathPatternMatch::Concat(..)));
-    use partiql_logical::graph::PathElement;
 }
 
 // Every plan the planner builds passes the check evaluation runs before a search.
@@ -1273,4 +1273,27 @@ fn graph_groups_pass_the_search_check() {
             "`{pattern}`"
         );
     }
+}
+
+// An aggregate over a group variable lowers to a collection aggregate over the group's list,
+// keeping its set quantifier.
+#[test]
+fn graph_aggregates_lower_to_collection_aggregates() {
+    let plan = lower_graph_query(
+        "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) COLUMNS (SUM(DISTINCT e.w) AS s)) AS r",
+    );
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    let partiql_logical::GraphMatchOutput::Columns(columns) = graph_match.output else {
+        panic!("COLUMNS output");
+    };
+    assert_matches!(
+        &columns[0].expr,
+        ValueExpr::Call(partiql_logical::CallExpr {
+            name: partiql_logical::CallName::CollSum(partiql_logical::SetQuantifier::Distinct),
+            arguments,
+        }) if matches!(
+            arguments.as_slice(),
+            [ValueExpr::GraphGroup(group)] if group.variable.name == "e"
+        )
+    );
 }

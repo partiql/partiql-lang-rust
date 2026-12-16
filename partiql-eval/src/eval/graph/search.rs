@@ -24,7 +24,11 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
 /// The index of a variable in a program's table of binders.
-type Slot = u16;
+pub(crate) type Slot = u16;
+
+/// The position of the first node test of a program, the path's head, just after the root's
+/// `Enter`. The node scan tests it, so the search does not test it again.
+const HEAD: usize = 1;
 
 /// A node or an edge on the path being searched.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,10 +254,10 @@ impl<GT: GraphTypes> PathProgram<GT> {
     }
 }
 
-/// How deep groups nest in `group`, itself included, without recursion.
+/// How deep groups nest inside `group`, without recursion: 0 for none.
 fn depth<GT: GraphTypes>(group: &PathGroup<GT>) -> usize {
     let mut deepest = 0;
-    let mut stack = vec![(group, 1usize)];
+    let mut stack = vec![(group, 0usize)];
     while let Some((g, d)) = stack.pop() {
         deepest = deepest.max(d);
         for element in &g.elements {
@@ -374,7 +378,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
 
     /// Every path of the program, reduced and once each (§4.7.6, §9.6 GR 14).
     pub(crate) fn run(mut self) -> Result<PathPatternBinding<GT>, Stop> {
-        let Some(Op::Node { node, .. }) = self.program.ops.get(1).copied() else {
+        let Some(Op::Node { node, .. }) = self.program.ops.get(HEAD).copied() else {
             return Err(self.graph.invalid_plan("a path pattern with no first node"));
         };
         for head in self.graph.heads(&self.program.nodes[node], self.ctx)? {
@@ -480,7 +484,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                                     },
                                 });
                             }
-                            if self.take_edge(pc, edge, node.clone()) {
+                            if self.take_edge(pc, edge, node.clone())? {
                                 current = Some((pc + 1, node));
                             }
                         }
@@ -515,7 +519,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                 }
                 Op::Node { node, slot } => {
                     // The first node pattern is the head, which the node scan has tested.
-                    if pc != 1
+                    if pc != HEAD
                         && !self
                             .graph
                             .check_node(&self.program.nodes[node], &vertex, self.ctx)?
@@ -612,41 +616,52 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
     /// Takes `edge` to `node` for the edge step at `pc`, unless a path mode forbids it
     /// (§9.6 GR 16d). Each restrictive mode applies within each open repetition of the group
     /// that declares it; DIFFERENT EDGES applies to the whole path.
-    fn take_edge(&mut self, pc: usize, edge: GT::EdgeId, node: GT::NodeId) -> bool {
+    fn take_edge(&mut self, pc: usize, edge: GT::EdgeId, node: GT::NodeId) -> Result<bool, Stop> {
         let Op::Edge { slot, .. } = self.program.ops[pc] else {
-            return false;
+            return Err(self
+                .graph
+                .invalid_plan("an edge choice at a step that is not an edge"));
         };
         let previous_edge = self.last_edge.get(&edge).copied();
         let previous_vertex = self.last_vertex.get(&node).copied();
         if self.different_edges && previous_edge.is_some() {
-            return false;
+            return Ok(false);
         }
         let mut closes: Vec<usize> = vec![];
         for (i, instance) in self.instances.iter().enumerate() {
             let start = instance.edge_start;
             let seen = |p: Option<u32>| p.is_some_and(|p| p >= start);
             match self.program.groups[instance.group].mode {
+                // No restriction.
+                PathMode::Walk => {}
                 // No edge twice.
-                PathMode::Trail if seen(previous_edge) => return false,
+                PathMode::Trail => {
+                    if seen(previous_edge) {
+                        return Ok(false);
+                    }
+                }
                 // No vertex twice.
-                PathMode::Acyclic if seen(previous_vertex) => return false,
+                PathMode::Acyclic => {
+                    if seen(previous_vertex) {
+                        return Ok(false);
+                    }
+                }
                 // No vertex twice, except the first, as the last.
                 PathMode::Simple => {
                     if instance.closed {
-                        return false;
+                        return Ok(false);
                     }
                     if let Some(p) = previous_vertex.filter(|p| *p >= start) {
                         if p > start {
-                            return false;
+                            return Ok(false);
                         }
                         closes.push(i);
                     }
                 }
-                _ => {}
             }
         }
         if !self.bind(slot, Item::Edge(edge.clone())) {
-            return false;
+            return Ok(false);
         }
         self.log.push((slot, Item::Edge(edge.clone())));
         self.undo.push(Undo::Log);
@@ -661,7 +676,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             self.instances[i].closed = true;
             self.undo.push(Undo::Closed(i));
         }
-        true
+        Ok(true)
     }
 
     /// Whether the WHERE of `group` holds for the repetition that ends now. It sees the
@@ -706,8 +721,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         self.graph.charge(entries)?;
         let mut head = None;
         let mut tail = Vec::with_capacity(self.edges as usize);
-        let mut names: Vec<(u32, u16)> = vec![];
-        let mut firsts = vec![u32::MAX; self.program.binders.len()];
+        let mut names: Vec<(u32, Slot)> = vec![];
+        let mut firsts: Vec<Option<u32>> = vec![None; self.program.binders.len()];
         let mut position: u32 = 0;
         let mut edge = None;
         for (slot, item) in &self.log {
@@ -731,9 +746,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             let s = usize::from(*slot);
             if self.program.named[s] {
                 names.push((position, *slot));
-                if firsts[s] == u32::MAX {
-                    firsts[s] = position;
-                }
+                firsts[s].get_or_insert(position);
             }
         }
         let Some(head) = head else {

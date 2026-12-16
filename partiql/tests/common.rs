@@ -128,3 +128,71 @@ pub fn eval_query(statement: &str, mode: EvaluationMode) -> Result<Evaluated, Te
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     eval_query_with_catalog(statement, &catalog, mode)
 }
+
+/// A context that counts the graph work of a query against `limit`, and lets a test read the
+/// count afterwards.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct CountingContext {
+    inner: BasicContext<'static>,
+    work: partiql_eval::eval::GraphWork,
+}
+
+#[allow(dead_code)]
+impl CountingContext {
+    pub fn new(bindings: MapBindings<Value>, limit: usize) -> Self {
+        let sys = SystemContext {
+            now: DateTime::from_system_now_utc(),
+        };
+        CountingContext {
+            inner: BasicContext::new(bindings, sys),
+            work: partiql_eval::eval::GraphWork::new(limit),
+        }
+    }
+
+    /// The graph work spent so far.
+    pub fn used(&self) -> usize {
+        self.work.used()
+    }
+}
+
+impl partiql_catalog::context::SessionContext for CountingContext {
+    fn system_context(&self) -> &SystemContext {
+        self.inner.system_context()
+    }
+
+    fn user_context(&self, name: &str) -> Option<&dyn std::any::Any> {
+        self.inner.user_context(name)
+    }
+}
+
+impl partiql_catalog::context::Bindings<Value> for CountingContext {
+    fn get<'a>(
+        &'a self,
+        name: &partiql_value::BindingsName<'_>,
+    ) -> Option<std::borrow::Cow<'a, Value>> {
+        self.inner.get(name)
+    }
+}
+
+impl partiql_eval::eval::EvalContext for CountingContext {
+    fn add_error(&self, error: partiql_eval::error::EvaluationError) {
+        self.inner.add_error(error)
+    }
+
+    fn has_errors(&self) -> bool {
+        self.inner.has_errors()
+    }
+
+    fn errors(&self) -> Vec<partiql_eval::error::EvaluationError> {
+        self.inner.errors()
+    }
+
+    fn max_graph_bindings(&self) -> usize {
+        self.work.limit()
+    }
+
+    fn graph_work(&self) -> Option<&partiql_eval::eval::GraphWork> {
+        Some(&self.work)
+    }
+}

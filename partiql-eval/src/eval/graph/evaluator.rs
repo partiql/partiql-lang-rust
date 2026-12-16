@@ -1158,8 +1158,13 @@ mod search_count_tests {
             3_000_000,
         );
         assert_eq!(rows, None);
-        assert!(error.is_some());
-        assert!(stats.max_depth.get() >= 1_000, "{stats:?}");
+        assert_eq!(
+            error.as_deref(),
+            Some("path pattern 1 of 1 exceeded the limit of 3000000 graph bindings (max_graph_bindings)")
+        );
+        // One open choice per step, the other of its two edges, so the stack is as deep as the
+        // path is long when it reaches its upper bound of 1,000 repetitions.
+        assert_eq!(stats.max_depth.get(), 1_000, "{stats:?}");
         // Nested fixed quantifiers: one path of 10,000 edges from each node of a 2-cycle.
         use partiql_logical::graph::bind_name::FreshBinder;
         let fresh = FreshBinder::default();

@@ -1842,10 +1842,9 @@ fn aggregates_over_no_repetition() {
 
 #[test]
 fn a_chain_walked_with_a_bounded_quantifier() {
-    // The query of the design: from the head of a 60-node SUPERSEDES chain, every decision at
-    // most 50 steps on, with its distance.
+    // A TRAIL from the head of a 60-node SUPERSEDES chain, `{0,50}`, finds the head and each
+    // of the 50 decisions after it, and counts the edges to each one.
     let chain = || {
-        let none = Vec::<String>::new;
         let id = |s: String| Some(Value::from(tuple![("id", s)]));
         let mut g = GraphBuilder::new();
         for i in 0..60 {
@@ -1979,36 +1978,186 @@ fn searches_with_long_paths_of_names_are_charged() {
             vec!["path pattern 1 of 1 exceeded the limit of 1000000 graph bindings (max_graph_bindings)".to_string()]
         );
     }
-    // Each aggregate over a group reads its list again, and pays for it.
+    // Each aggregate over a group reads its list again, and pays for it. Past the limit, the
+    // aggregate reports it, and the row that the next match builds reports it too.
     let aggregates = (0..2_000)
-        .map(|i| format!("SUM(x.id) AS s{i}"))
+        .map(|i| format!("COUNT(x.id) AS s{i}"))
         .collect::<Vec<_>>()
         .join(", ");
     let query = format!(
         "SELECT VALUE 1 FROM GRAPH_TABLE (g MATCH (a) ((((x)) ((y))){{1000}}) (((z)) ((u))){{0,400}} (b) COLUMNS ({aggregates})) AS r"
     );
-    let errors = run_query_over(Value::from(Graph::from(one())), mode(false), &query)
-        .expect_err("past the limit");
-    assert_eq!(
-        errors.first().map(String::as_str),
-        Some("an aggregate over a graph group variable exceeded the limit of 1000000 graph bindings (max_graph_bindings)")
-    );
+    for strict in [false, true] {
+        let errors = run_query_over(Value::from(Graph::from(one())), mode(strict), &query)
+            .expect_err("past the limit");
+        assert_eq!(
+            errors,
+            vec![
+                "an aggregate over a graph group variable exceeded the limit of 1000000 graph bindings (max_graph_bindings)".to_string(),
+                "path pattern 1 of 1 exceeded the limit of 1000000 graph bindings (max_graph_bindings)".to_string(),
+            ]
+        );
+    }
 }
 
 #[test]
 fn groups_nest_at_most_256_deep() {
-    let nested = |depth: usize| {
+    // Each parenthesized path and each quantifier nests one level: `depth - 1` parentheses
+    // around a quantified node make `depth` levels.
+    let pattern = |depth: usize| {
         format!(
-            "SELECT VALUE 1 FROM (g MATCH (a) {}() -[]-> (){{1}}{} (b))",
-            "(".repeat(depth),
-            ")".repeat(depth)
+            "(a) {}() -[]-> (){{1}}{} (b)",
+            "(".repeat(depth - 1),
+            ")".repeat(depth - 1)
         )
     };
-    assert!(run_graph_query(GPML, mode(false), &nested(200)).is_ok());
-    graph_error(
-        GPML,
-        mode(false),
-        &nested(300),
-        "a graph pattern nests parenthesized paths and quantifiers more than 256 deep",
+    let too_deep = "a graph pattern nests parenthesized paths and quantifiers more than 256 deep";
+    for strict in [false, true] {
+        for form in [
+            "SELECT VALUE 1 FROM (g MATCH {p})",
+            "SELECT VALUE 1 FROM GRAPH_TABLE (g MATCH {p} COLUMNS (1 AS c)) AS r",
+        ] {
+            let query = |depth| form.replace("{p}", &pattern(depth));
+            assert!(
+                run_graph_query(GPML, mode(strict), &query(256)).is_ok(),
+                "`{form}` at 256"
+            );
+            graph_error(GPML, mode(strict), &query(257), too_deep);
+        }
+    }
+}
+
+#[test]
+fn a_hand_built_group_is_refused_before_it_is_searched() {
+    // Evaluation planning checks every group again: a plan built without the planner, here an
+    // empty group or an unbounded quantifier under WALK, is refused rather than searched.
+    use partiql_logical::graph::{PathElement, PathPatternMatch};
+    use partiql_logical::{BindingsOp, ValueExpr};
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = parse("SELECT * FROM (g MATCH TRAIL (a) -[e]->{1,2} (b))").expect("parse");
+    let edits: [(fn(&mut partiql_logical::graph::PathGroup), &str); 2] = [
+        (|group| group.elements.clear(), "a group with no parts"),
+        (
+            |group| {
+                if let PathElement::Group(inner) = &mut group.elements[0] {
+                    inner.quantifier = Some(partiql_logical::graph::Quantifier::new(1, None));
+                }
+            },
+            "an unbounded quantifier under WALK",
+        ),
+    ];
+    for strict in [false, true] {
+        for (edit, what) in &edits {
+            let mut plan = lower(&catalog, &parsed).expect("lower");
+            let ids: Vec<_> = plan.operators_by_id().map(|(id, _)| id).collect();
+            let mut edited = false;
+            for id in ids {
+                let Some(BindingsOp::Scan(scan)) = plan.operator_as_mut(id) else {
+                    continue;
+                };
+                let ValueExpr::GraphMatch(graph_match) = &mut scan.expr else {
+                    continue;
+                };
+                let PathPatternMatch::Group(root) = &mut graph_match.pattern else {
+                    continue;
+                };
+                // The quantified edge is the root's second part.
+                if *what == "a group with no parts" {
+                    if let PathElement::Group(inner) = &mut root.elements[1] {
+                        edit(inner);
+                    }
+                } else {
+                    root.mode = partiql_logical::graph::PathMode::Walk;
+                    let mut wrapper = root.clone();
+                    wrapper.elements = vec![root.elements[1].clone()];
+                    edit(&mut wrapper);
+                    root.elements[1] = wrapper.elements[0].clone();
+                }
+                edited = true;
+            }
+            assert!(edited, "{what}");
+            let errors = compile(mode(strict), &catalog, plan)
+                .map(|_| vec![])
+                .unwrap_or_else(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+            assert_eq!(errors.len(), 1, "{what}: {errors:?}");
+            assert!(
+                errors[0].contains("invalid graph path plan: "),
+                "{what}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_nested_graph_table_shares_the_budget() {
+    // A GRAPH_TABLE in a COLUMNS subquery runs once for each match of the outer one, and every
+    // run spends the query's one budget.
+    let query = "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH (a:Account) COLUMNS ((SELECT VALUE COUNT(*) FROM GRAPH_TABLE (g MATCH (x:Account), (y:Account) COLUMNS (1 AS c)) AS s) AS n)) AS r";
+    let run = |strict: bool, limit: usize| {
+        let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+        let parsed = parse(query).expect("parse");
+        let catalog = PartiqlCatalog::default().to_shared_catalog();
+        let lowered = lower(&catalog, &parsed).expect("lower");
+        let plan = compile(mode(strict), &catalog, lowered).expect("compile");
+        let ctx = common::CountingContext::new(tuple![("g", graph)].into(), limit);
+        let result = plan
+            .execute(&ctx)
+            .map(|r| r.result)
+            .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+        (result, ctx.used())
+    };
+    for strict in [false, true] {
+        let (rows, all) = run(strict, 0);
+        assert!(matches!(rows, Ok(Value::Bag(b)) if b.len() == 6));
+        assert!(run(strict, all).0.is_ok());
+        let limit = all - 1;
+        let (stopped, used) = run(strict, limit);
+        assert_eq!(
+            stopped,
+            Err(vec![format!(
+                "path pattern 2 of 2 exceeded the limit of {limit} graph bindings (max_graph_bindings)"
+            )])
+        );
+        // It stops on the charge that passes the limit, a joined row of width 2, or refuses a
+        // cross product before building it, so it never spends more than 2 units past it.
+        assert!(used <= limit + 2, "used {used} of {limit}");
+    }
+}
+
+#[test]
+fn aggregates_over_payloads_that_are_missing() {
+    // An edge with no payload has no property, so COUNT skips it; arithmetic over a group and
+    // a single variable runs per element.
+    let none = Vec::<String>::new;
+    let g = || {
+        GraphBuilder::new()
+            .node("n0", none(), Some(Value::from(tuple![("k", 3)])))
+            .node("n1", none(), None)
+            .node("n2", none(), None)
+            .edge(
+                "e1",
+                "n0",
+                "n1",
+                none(),
+                None,
+                partiql_value::EdgeDirection::Directed,
+            )
+            .edge(
+                "e2",
+                "n1",
+                "n2",
+                none(),
+                Some(Value::from(tuple![("w", 5)])),
+                partiql_value::EdgeDirection::Directed,
+            )
+            .build()
+            .expect("graph")
+    };
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a WHERE a.k = 3) -[e]->{1,2} (b) COLUMNS (COUNT(e.w) AS n, MAX(e.w * a.k) AS m)) AS r",
+        ),
+        "<<{'n': 0, 'm': NULL}, {'n': 1, 'm': 15}>>",
     );
 }

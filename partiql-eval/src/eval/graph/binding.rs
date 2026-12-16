@@ -245,6 +245,38 @@ mod tests {
         BindingsName::CaseInsensitive(Cow::Owned(n.to_string()))
     }
 
+    /// A group variable reads as the list of its payloads, NULL for an element with none or
+    /// with a stored MISSING payload; `graph_group` gives its elements in order.
+    #[test]
+    fn a_group_reads_as_a_list_of_payloads() {
+        let g = graph();
+        let declared = vec!["x".to_string()];
+        let outer_tuple = tuple![];
+        let outer = DatumTupleRef::Tuple(&outer_tuple);
+        let elements = [
+            ElementRef::Node(GNodeId(0)),
+            ElementRef::Node(GNodeId(1)),
+            ElementRef::Node(GNodeId(2)),
+            ElementRef::Node(GNodeId(3)),
+        ];
+        let mut mb = MatchBindings::new(&g, &declared, &outer);
+        mb.bind_group("x", &elements);
+        let list = mb.get_val(&name("x")).expect("bound").into_owned();
+        let expected: partiql_value::List = [
+            Value::from(tuple![("p", 1)]),
+            Value::Null,
+            Value::Null,
+            Value::Integer(4),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(list, Value::from(expected));
+        let group = mb.graph_group(GraphVarIndex(0)).expect("a group");
+        assert_eq!(group.len(), 4);
+        assert_eq!(group[2].id(), Some("n3"));
+        assert!(mb.graph_element(GraphVarIndex(0)).is_none());
+    }
+
     #[test]
     fn variables_read_payloads_and_names_fall_through() {
         let g = graph();
