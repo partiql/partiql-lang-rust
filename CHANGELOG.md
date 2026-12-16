@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-logical: `GraphMatchExpr` is `#[non_exhaustive]` with a new `output` field; build it with `GraphMatchExpr::new`. Serialized plans change shape ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
 - *BREAKING* partiql-value: a node and an edge in one graph can no longer share an id (SQL/PGQ §6.6). Ion `$graph::` literals that do this now fail to decode with an error naming the id. Give the edge its own id ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 - *BREAKING* partiql-value: `GElem` gains an `id` field and `GElem::new(value, labels)` becomes `GElem::new(id, value, labels)`. Build graphs with `GraphBuilder` or `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
+- partiql-ast-passes: a path variable in `(g MATCH ...)`, as in `(g MATCH p = (x))`, now fails in the graph pass with an error that names `GRAPH_TABLE`.
+- partiql-ast-passes: subpath variables `(q = ...)` now fail in the graph pass, in both forms, naming SQL/PGQ feature G048.
+- partiql-ast-passes: `PATH_LENGTH` outside `GRAPH_TABLE` has its own error, and an element function given a path variable names it.
+- partiql-logical: `GraphMatchExpr::variables` lists the element variables, then the path variables of `GraphMatchExpr::paths`.
 - partiql-eval: graph paths expand through an adjacency index, reading only each node's own edges, instead of scanning every edge per step ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - partiql-ast-passes: the error for an element variable outside a property reference now also names element functions, such as `ELEMENT_ID(x)` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
 - partiql-logical-planner: with dynamic name resolution, an unqualified name in a graph WHERE now also finds earlier FROM items ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
@@ -60,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-parser, partiql-logical-planner, partiql-eval: path variables, as in `MATCH p = (a) -[e]-> (b)` (G004), and `PATH_LENGTH(p)` (G802) in `GRAPH_TABLE` `COLUMNS`.
+- partiql-ast: `GraphElementFn::PathLength`; partiql-logical: `GraphPathVariable`, `GraphMatchExpr::paths` and `GraphElementFn::PathLength`; partiql-value: `RefTupleView::graph_path` and `GPathBinding`.
 - partiql-logical-planner, partiql-eval: graph quantifiers such as `{m,n}`, `*` and `+`, path modes on parenthesized paths, and aggregates over group variables, such as `SUM(e.w)` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
 - partiql-logical: `PathPatternMatch::Group`, with `PathGroup`, `PathElement` and `Quantifier`, and `ValueExpr::GraphGroup` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
 - partiql-eval: `EvalContext::graph_work` and `GraphWork`, one graph work count per query, and `EvaluationError::GraphAggregateLimitExceeded`; partiql-value: `RefTupleView::graph_group` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
