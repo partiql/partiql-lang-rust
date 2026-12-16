@@ -806,6 +806,32 @@ fn character_string_lengths_are_checked() {
             "{sql}"
         );
     }
+    // a length inside a nested call is reported once, by that call, and the outer call keeps its
+    // own problems; a target written as an expression is not planned as a value
+    for (sql, expected) in [
+        (
+            "upper(CAST(1 AS VARCHAR(0)))",
+            vec![ProblemCode::InvalidType],
+        ),
+        (
+            "upper(TRY_CAST(1 AS VARCHAR(0)))",
+            vec![ProblemCode::InvalidType],
+        ),
+        (
+            "f(1, g(t: VARCHAR(0)))",
+            vec![ProblemCode::InvalidType, ProblemCode::FunctionNotFound],
+        ),
+        // the outer TRY_CAST, with no invalid length of its own, is not implemented yet
+        (
+            "TRY_CAST(CAST(1 AS VARCHAR(0)) AS INT)",
+            vec![ProblemCode::InvalidType, ProblemCode::NotImplemented],
+        ),
+        ("CAN_CAST(5 AS VARCHAR(0))", vec![ProblemCode::InvalidType]),
+        ("f(t: VARCHAR(0), u: INT)", vec![ProblemCode::InvalidType]),
+    ] {
+        let codes: Vec<_> = plan_messages(sql).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(codes, expected, "{sql}");
+    }
     // a valid length still plans, leading zeros and the largest length included
     for sql in [
         "CAST('a' AS VARCHAR(03))",

@@ -427,9 +427,11 @@ impl Converter<'_> {
     /// A call of the routine its name names, with positional arguments. The arguments of
     /// `SIZE` and `EXISTS` are not coerced to scalars (a query is the collection itself).
     fn routine(&mut self, c: &ast::Call) -> Rex {
-        // A type argument with an invalid character string length is an invalid type
-        // (`CAN_CAST(x AS VARCHAR(0))`, `f(t: CHAR(1.5))`), reported with the value arguments
-        // still planned, so that their own problems are reported too, as for `CAST` and `IS`.
+        // A type argument of its own with an invalid character string length is an invalid type
+        // (`CAN_CAST(x AS VARCHAR(0))`, `f(t: CHAR(1.5))`), reported with the positional
+        // arguments still planned, so that their own problems are reported too, as for `CAST`
+        // and `IS`. A named value is not planned: it may be a type written as an expression
+        // (`TRY_CAST(x AS INT)`).
         if let Some(why) = super::interval::invalid_char_length_in_call(c) {
             self.report(Problem::new(ProblemCode::InvalidType, why));
             let values = c
@@ -437,7 +439,6 @@ impl Converter<'_> {
                 .iter()
                 .filter_map(|a| match &a.node {
                     ast::CallArg::Positional(e) => Some(&**e),
-                    ast::CallArg::Named(n) => Some(&*n.value),
                     _ => None,
                 })
                 .map(|e| self.expr(e))

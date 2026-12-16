@@ -147,11 +147,16 @@ pub(super) fn check_type_call(c: &ast::Call) -> Result<(), IntervalError> {
     check(args(c).collect(), true)
 }
 
-/// Why a call is invalid, if a character string length in its type arguments is (as in
-/// [`check_type_call`], interval qualifiers aside): e.g. `CAN_CAST(x AS VARCHAR(0))` or
-/// `f(t: CHAR(1.5))`.
+/// Why a call is invalid, if a character string length in its own type arguments is, interval
+/// qualifiers aside: e.g. `CAN_CAST(x AS VARCHAR(0))` or `f(t: CHAR(1.5))`. Calls among its
+/// arguments are not looked into: each reports its own when it is planned.
 pub(super) fn invalid_char_length_in_call(c: &ast::Call) -> Option<String> {
-    invalid(check(args(c).collect(), false))
+    let own = c.args.iter().filter_map(|a| match &a.node {
+        ast::CallArg::PositionalType(t) => Some(Node::Type(t)),
+        ast::CallArg::NamedType(n) => Some(Node::Type(&n.ty)),
+        _ => None,
+    });
+    invalid(check(own.collect(), false))
 }
 
 /// Why a written type is invalid, if one of its interval qualifiers or character string lengths
