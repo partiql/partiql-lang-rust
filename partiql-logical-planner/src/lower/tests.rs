@@ -130,6 +130,11 @@ fn a_hand_built_character_string_length_past_the_largest_is_a_lowering_error() {
             "{sql} with {n}: {errs:?}"
         );
     }
+    // the largest length still lowers
+    let parsed = partiql_parser::Parser::default()
+        .parse("CAST('a' AS VARCHAR(2147483647))")
+        .unwrap();
+    assert!(LogicalPlanner::new(&catalog).lower(&parsed).is_ok());
 }
 
 // A CAST to a type that has no plan yet, and any other call with a type argument, is not

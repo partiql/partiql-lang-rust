@@ -856,6 +856,34 @@ fn a_hand_built_character_string_length_past_the_largest_is_an_invalid_type() {
             "{sql} with {n}"
         );
     }
+    // in a MAP key type too, through the type walk; and the largest length is no invalid type
+    for (n, invalid) in [(2_147_483_648u32, true), (2_147_483_647u32, false)] {
+        for sql in ["5 IS MAP<VARCHAR(1), INT>", "5 IS VARCHAR(1)"] {
+            let mut parsed = partiql_parser::Parser::default().parse(sql).unwrap();
+            let ast::Statement::Query(q) = &mut parsed.statements[0].node else {
+                panic!("not a query")
+            };
+            let ast::QuerySet::Expr(e) = &mut q.query.node.set.node else {
+                panic!("not an expression")
+            };
+            let ast::Expr::IsType(is) = &mut **e else {
+                panic!("not IS: {e:?}")
+            };
+            match &mut is.node.ty {
+                ast::Type::MapType(k, _) => **k = ast::Type::CharacterVaryingType(Some(n)),
+                ty => *ty = ast::Type::CharacterVaryingType(Some(n)),
+            }
+            let mut problems = Collector::default();
+            Planner::default()
+                .plan_statement(&session(), &parsed.statements[0].node, &mut problems)
+                .unwrap();
+            let has_invalid = problems
+                .problems
+                .iter()
+                .any(|p| p.code() == ProblemCode::InvalidType);
+            assert_eq!(has_invalid, invalid, "{sql} with {n}");
+        }
+    }
 }
 
 #[test]

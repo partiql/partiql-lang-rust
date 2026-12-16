@@ -305,9 +305,8 @@ impl Converter<'_> {
             }
             T::IntervalType(_) | T::MapType(..) => {
                 // Not handled yet, once their interval qualifiers and character string lengths
-                // are checked. An invalid one is
-                // reported with the operand planned, so that its own problems are reported too,
-                // as for an invalid `TIME(p)` above.
+                // are checked. An invalid one is reported with the operand planned, so that its
+                // own problems are reported too, as for an invalid `TIME(p)` above.
                 if let Some(why) = super::interval::invalid_in_type(&t.ty) {
                     return self.invalid_type(why, &t.value);
                 }

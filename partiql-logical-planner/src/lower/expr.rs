@@ -350,8 +350,8 @@ impl Lowerer<'_> {
     fn lower_cast(&mut self, operand: &Expr, target: &CallArg, cx: Cx<'_>) -> Result<ValueExpr> {
         // As a scalar position, a SQL `SELECT` subquery operand is coerced to its single value.
         let expr = self.lower_expr(operand, cx.coerce(true))?;
-        // a length of 0 is a lowering error (`Unknown`: no variant is added to the public
-        // `AstTransformError` for it)
+        // a length outside 1 to 2147483647 is a lowering error (`Unknown`: no variant is added
+        // to the public `AstTransformError` for it)
         if let Some(why) = cast::invalid_char_length(target) {
             self.errors.push(AstTransformError::Unknown(why));
             return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
