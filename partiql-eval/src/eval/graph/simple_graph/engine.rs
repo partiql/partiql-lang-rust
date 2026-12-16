@@ -243,6 +243,14 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
         MatchStats::add(&self.stats.work, units);
         Ok(())
     }
+
+    fn count_join_row_built(&self) {
+        MatchStats::add(&self.stats.join_rows_built, 1);
+    }
+
+    fn count_join_row_probed(&self) {
+        MatchStats::add(&self.stats.join_rows_probed, 1);
+    }
 }
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
@@ -270,6 +278,27 @@ impl GraphFilter<SimpleGraphTypes> for SimpleGraphEngine<'_> {
             }
         }
         bindings
+    }
+
+    fn filter_elements<'e>(
+        &self,
+        binders: &[BindSpec<SimpleGraphTypes>],
+        elements: impl Iterator<Item = GraphElement<'e, SimpleGraphTypes>>,
+        spec: &ValueFilter,
+        ctx: &dyn EvalContext,
+    ) -> bool {
+        match spec {
+            ValueFilter::Always => true,
+            ValueFilter::Filter(exprs) => {
+                let resolver = self.binder.borrow();
+                let names = binders.iter().map(|b| resolver.resolve(&b.0));
+                let elements = elements.map(|elt| match elt {
+                    GraphElement::Node(node_id) => ElementRef::Node(*node_id),
+                    GraphElement::Edge(edge_id) => ElementRef::Edge(*edge_id),
+                });
+                self.filter_matches(exprs, names.zip(elements), ctx)
+            }
+        }
     }
 }
 

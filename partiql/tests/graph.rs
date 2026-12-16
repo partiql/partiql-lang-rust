@@ -1012,3 +1012,166 @@ fn a_node_and_an_edge_cannot_share_a_name() {
         "<< << 5 >> >>",
     );
 }
+
+/// The number of rows `query` gives over the GPML paper graph, the same in both modes.
+#[track_caller]
+fn gpml_count(query: &str) -> usize {
+    let permissive = run_graph_query(GPML, mode(false), query).expect("permissive");
+    let strict = run_graph_query(GPML, mode(true), query).expect("strict");
+    assert_eq!(permissive, strict, "`{query}` differs between modes");
+    match permissive {
+        Value::Bag(b) => b.len(),
+        other => panic!("`{query}` gave {other}"),
+    }
+}
+
+#[test]
+fn path_patterns_join_on_shared_variables() {
+    // §4.7.6: each path pattern is matched on its own, and the results are joined on the
+    // variables they share.
+    let path = "SELECT d.owner AS d, s.owner AS s FROM (g MATCH (d:Account) -[:Transfer]-> (f) -[:Transfer]-> (s))";
+    same_rows(
+        "SELECT d.owner AS d, s.owner AS s FROM (g MATCH (d:Account) -[:Transfer]-> (f), (f) -[:Transfer]-> (s))",
+        path,
+    );
+    assert_eq!(gpml_count(path), 11);
+    same_rows(
+        "SELECT r.d, r.s FROM GRAPH_TABLE (g MATCH (d:Account) -[:Transfer]-> (f), (f) -[:Transfer]-> (s) COLUMNS (d.owner AS d, s.owner AS s)) AS r",
+        "SELECT r.d, r.s FROM GRAPH_TABLE (g MATCH (d:Account) -[:Transfer]-> (f) -[:Transfer]-> (s) COLUMNS (d.owner AS d, s.owner AS s)) AS r",
+    );
+    // A shared edge variable: the same edge in both, so the same ends.
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a) -[e:Transfer]-> (b), (c) -[e]-> (d) WHERE a.owner = c.owner AND b.owner = d.owner)"),
+        8
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a) -[e:Transfer]-> (b), (c) -[e]-> (d))"),
+        8
+    );
+    // A variable in three path patterns, and a variable shared by two of them.
+    same_rows(
+        "SELECT a.owner AS a FROM (g MATCH (a) -[:Transfer]-> (b), (a) -[:isLocatedIn]-> (c), (a) -[:hasPhone]- (p), (b) -[:hasPhone]- (q))",
+        "SELECT a.owner AS a FROM (g MATCH (p) -[:hasPhone]- (a) -[:Transfer]-> (b) -[:hasPhone]- (q), (a) -[:isLocatedIn]-> (c))",
+    );
+    // Both labels apply to a shared node.
+    assert_rows(
+        gpml_rows("SELECT VALUE x.name FROM (g MATCH (x:City), (x:Country))"),
+        "<< 'Ankh-Morpork' >>",
+    );
+    same_rows(
+        "SELECT x.owner AS o FROM (g MATCH (x:Account), (x))",
+        "SELECT x.owner AS o FROM (g MATCH (x:Account))",
+    );
+}
+
+#[test]
+fn path_patterns_with_no_shared_variable_cross() {
+    // §4.7.6: with no shared variable, the result is the cross product.
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a:Account), (c:City))"),
+        6
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a:Account), (c:Country))"),
+        12
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a:Account), () -[:Transfer]-> ())"),
+        48
+    );
+}
+
+#[test]
+fn the_graph_pattern_where_sees_every_variable() {
+    // §10.4 GR 9b: the graph pattern's WHERE applies to the joined match.
+    assert_rows(
+        gpml_rows(
+            "SELECT r.a, r.c FROM GRAPH_TABLE (g MATCH (a:Account) -[:Transfer]-> (b), (b) -[:Transfer]-> (c), \
+             (c) -[:Transfer]-> (d) WHERE a.owner = d.owner COLUMNS (a.owner AS a, d.owner AS c)) AS r",
+        ),
+        "<< { 'a': 'Charles', 'c': 'Charles' }, { 'a': 'Scott', 'c': 'Scott' }, { 'a': 'Mike', 'c': 'Mike' } >>",
+    );
+    // Element functions across path patterns.
+    assert_eq!(
+        gpml_count("SELECT * FROM GRAPH_TABLE (g MATCH (a:Account), (b:Account) WHERE SAME(a, b) COLUMNS (a.owner AS a)) AS r"),
+        6
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM GRAPH_TABLE (g MATCH (a:Account), (b:Account) WHERE ALL_DIFFERENT(a, b) COLUMNS (a.owner AS a)) AS r"),
+        30
+    );
+}
+
+#[test]
+fn the_match_form_element_where_sees_only_its_element() {
+    // The (g MATCH ...) form runs no locality check: an element WHERE that names another path
+    // pattern's variable reads MISSING there, so nothing matches. SQL/PGQ §10.4 GR 9a would use
+    // the joined binding; the graph pattern's WHERE does that in both forms.
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account WHERE b.owner = a.owner))"),
+        0
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account) WHERE b.owner = a.owner)"),
+        1
+    );
+}
+
+#[test]
+fn a_lateral_graph_table_with_two_path_patterns() {
+    assert_rows(
+        gpml_rows(
+            "SELECT t.o, r.c FROM << {'o': 'Scott'}, {'o': 'Dave'} >> AS t, \
+             GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = t.o) -[:Transfer]-> (b), (b) -[:isLocatedIn]-> (c) \
+             COLUMNS (c.name AS c)) AS r",
+        ),
+        "<< { 'o': 'Scott', 'c': 'Zembla' }, { 'o': 'Dave', 'c': 'Zembla' }, { 'o': 'Dave', 'c': 'Zembla' } >>",
+    );
+}
+
+#[test]
+fn different_edges() {
+    // §10.4 GR 4 and 8, NOTE 123: no edge is bound at two positions of a match.
+    let transfers = 8;
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH DIFFERENT EDGES () -[e:Transfer]-> (), () -[e]-> ())"),
+        0
+    );
+    assert_eq!(
+        gpml_count(
+            "SELECT * FROM (g MATCH REPEATABLE ELEMENTS () -[e:Transfer]-> (), () -[e]-> ())"
+        ),
+        transfers
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH () -[e:Transfer]-> (), () -[e]-> ())"),
+        transfers
+    );
+    assert_eq!(
+        gpml_count(
+            "SELECT * FROM (g MATCH DIFFERENT EDGES () -[e:Transfer]-> (), () -[f:Transfer]-> ())"
+        ),
+        transfers * (transfers - 1)
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH () -[e:Transfer]-> (), () -[f:Transfer]-> ())"),
+        transfers * transfers
+    );
+    // Anonymous edges count too: an undirected path that goes back over its edge.
+    let back_and_forth = "(a:Account) -[:hasPhone]- (p) -[:hasPhone]- (b:Account)";
+    let all = gpml_count(&format!("SELECT * FROM (g MATCH {back_and_forth})"));
+    let different = gpml_count(&format!(
+        "SELECT * FROM (g MATCH DIFFERENT EDGES {back_and_forth})"
+    ));
+    assert_eq!(
+        all - different,
+        6,
+        "each account goes back over its own phone edge"
+    );
+    assert_eq!(
+        gpml_count(&format!(
+            "SELECT * FROM (g MATCH {back_and_forth} WHERE a.owner <> b.owner)"
+        )),
+        different
+    );
+}

@@ -1,7 +1,7 @@
 use crate::eval::graph::plan::{
     BindSpec, GraphPlanConvert, NodeMatch, TripleStepMatch, ValueFilter,
 };
-use crate::eval::graph::result::PathPatternNodes;
+use crate::eval::graph::result::{GraphElement, PathPatternNodes};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::graph::types::GraphTypes;
 use crate::eval::EvalContext;
@@ -45,6 +45,12 @@ pub trait GraphExpand<GT: GraphTypes> {
 
     /// Spends `units` units of work, for paths kept and join rows.
     fn charge(&self, units: usize) -> Result<(), Stop>;
+
+    /// Counts a row inserted into a join's hash table.
+    fn count_join_row_built(&self);
+
+    /// Counts a joined row probed against a join's hash table.
+    fn count_join_row_probed(&self);
 }
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
@@ -57,6 +63,18 @@ pub trait GraphFilter<GT: GraphTypes> {
         bindings: FxIndexSet<PathPatternNodes<GT>>,
         ctx: &dyn EvalContext,
     ) -> FxIndexSet<PathPatternNodes<GT>>;
+
+    /// Whether `spec` is true when each of `binders` binds the element at its position in
+    /// `elements`; the first element bound to a name wins.
+    fn filter_elements<'e>(
+        &self,
+        binders: &[BindSpec<GT>],
+        elements: impl Iterator<Item = GraphElement<'e, GT>>,
+        spec: &ValueFilter,
+        ctx: &dyn EvalContext,
+    ) -> bool
+    where
+        GT: 'e;
 }
 
 /// A trait to retrieve named nodes and edges for a graph.

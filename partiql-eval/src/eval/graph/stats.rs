@@ -13,6 +13,10 @@ pub(crate) struct MatchStats {
     pub(crate) steps_read: Cell<usize>,
     /// Paths kept, partial or finished, including paths of length 0.
     pub(crate) paths: Cell<usize>,
+    /// Rows inserted into the hash tables of joins.
+    pub(crate) join_rows_built: Cell<usize>,
+    /// Joined rows probed against a hash table.
+    pub(crate) join_rows_probed: Cell<usize>,
     /// Every unit above: the work the budget limits.
     pub(crate) work: Cell<usize>,
 }

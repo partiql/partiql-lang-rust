@@ -86,6 +86,11 @@ fn declared_variables(pattern: &PathPatternMatch<StringGraphTypes>, declared: &m
                 declared_variables(part, declared);
             }
         }
+        PathPatternMatch::Graph(g) => {
+            for part in &g.patterns {
+                declared_variables(part, declared);
+            }
+        }
     }
 }
 

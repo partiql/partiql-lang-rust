@@ -122,6 +122,11 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
     /// does not have, or a payload that is not a struct, gives `MISSING`. SQL/PGQ §6.5
     /// GR 2)b)i) gives the null value there; `MISSING` is a deliberate deviation that matches
     /// path access everywhere else in PartiQL.
+    ///
+    /// An element WHERE sees only its own element, so in the `(g MATCH ...)` form, which has no
+    /// locality check, a reference there to another path pattern's variable is `MISSING`.
+    /// SQL/PGQ §10.4 GR 9a would use the joined binding; `GRAPH_TABLE` rejects such a reference
+    /// (feature G041), and the graph pattern's WHERE sees every variable in both forms.
     fn get_val(&self, k: &BindingsName<'_>) -> Option<Cow<'x, Value>> {
         let matcher = k.matcher();
         match self.vars.iter().find(|(n, _)| matcher.matches(n)) {

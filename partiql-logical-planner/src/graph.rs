@@ -6,9 +6,9 @@ use partiql_ast_passes::error::AstTransformError;
 use partiql_ast_passes::graph::GraphAnalysis;
 use partiql_logical::graph::bind_name::FreshBinder;
 use partiql_logical::graph::{
-    BindSpec, DirectionFilter, EdgeFilter, EdgeMatch, LabelFilter, NodeFilter, NodeMatch, PathMode,
-    PathPattern, PathPatternMatch, StepFilter, TripleFilter, TripleMatch, TripleSeriesMatch,
-    ValueFilter,
+    BindSpec, DirectionFilter, EdgeFilter, EdgeMatch, GraphPatternMatch, LabelFilter, MatchMode,
+    NodeFilter, NodeMatch, PathMode, PathPattern, PathPatternMatch, StepFilter, TripleFilter,
+    TripleMatch, TripleSeriesMatch, ValueFilter,
 };
 use partiql_logical::ValueExpr;
 use std::mem::take;
@@ -209,40 +209,51 @@ where
             }
         }
 
-        let pattern = self.plan_graph_pattern(&graph_match.pattern)?;
-        let normalized = self.normalize(pattern)?;
-        let expanded = self.expand(normalized)?;
-        self.plan(expanded)
+        self.plan_graph_pattern(&graph_match.pattern)
     }
 
-    fn plan_graph_pattern(&mut self, pattern: &ast::GraphPattern) -> Result<Vec<MatchElement>> {
-        if pattern.match_mode.is_some() {
-            // The current graph engine is basically executing as though
-            // `pattern.match_mode` is `Some(GraphMatchMode::RepeatableElements)` currently
-            not_yet_implemented_result!("MATCH expression MATCH MODE is not yet supported.");
-        }
+    fn plan_graph_pattern(&mut self, pattern: &ast::GraphPattern) -> Result<PathPatternMatch> {
         if pattern.keep.is_some() {
             // TODO... this overrides mode and search prefixes
             not_yet_implemented_result!("MATCH expression KEEP is not yet supported.");
         }
+        let match_mode = match &pattern.match_mode {
+            None | Some(ast::GraphMatchMode::RepeatableElements) => MatchMode::RepeatableElements,
+            Some(ast::GraphMatchMode::DifferentEdges) => MatchMode::DifferentEdges,
+            Some(_) => not_yet_implemented_result!("Unsupported MATCH match mode"),
+        };
 
         let filter = self.filter(pattern.where_clause.as_deref())?;
+        let mode = plan_path_mode(None)?; // TODO replace with processing of `keep`
 
-        if pattern.patterns.len() != 1 {
-            not_yet_implemented_result!(
-                "MATCH expression with multiple patterns are not yet supported."
-            );
+        if let ([path], MatchMode::RepeatableElements) = (pattern.patterns.as_slice(), match_mode) {
+            // One path pattern in the default match mode: the graph pattern's WHERE is the
+            // path's own.
+            let planned = self.plan_graph_path_pattern(path)?;
+            return self.plan_path(vec![MatchElement::Pattern(planned, filter, mode)]);
         }
 
-        let first_pattern = &pattern.patterns[0];
-        let planned_first_pattern = self.plan_graph_path_pattern(first_pattern)?;
+        // Several path patterns, or an explicit match mode: each path pattern is planned on its
+        // own, and the graph pattern's WHERE applies after they are joined (§10.4 GR 9b).
+        let mut patterns = Vec::with_capacity(pattern.patterns.len());
+        for path in &pattern.patterns {
+            let planned = self.plan_graph_path_pattern(path)?;
+            patterns.push(self.plan_path(vec![MatchElement::Pattern(
+                planned,
+                ValueFilter::Always,
+                mode,
+            )])?);
+        }
+        Ok(PathPatternMatch::Graph(GraphPatternMatch::new(
+            patterns, filter, match_mode,
+        )))
+    }
 
-        let mode = plan_path_mode(None)?; // TODO replace with processing of `keep`
-        Ok(vec![MatchElement::Pattern(
-            planned_first_pattern,
-            filter,
-            mode,
-        )])
+    /// Plans the elements of one path pattern as one path.
+    fn plan_path(&mut self, elements: Vec<MatchElement>) -> Result<PathPatternMatch> {
+        let normalized = self.normalize(elements)?;
+        let expanded = self.expand(normalized)?;
+        self.plan(expanded)
     }
 
     fn plan_graph_path_pattern(
