@@ -377,6 +377,8 @@ impl<'c> PlanTyper<'c> {
                     Lit::Bag(_) => type_bag!(self.bld),
                     Lit::List(_) => type_array!(self.bld),
                     Lit::DateTime(_) => type_datetime!(self.bld),
+                    // partiql-types has no interval type yet.
+                    Lit::Interval(_) => type_dynamic!(self.bld),
                     _ => {
                         self.errors
                             .push(TypingError::NotYetImplemented("literal variant".into()));
@@ -950,6 +952,30 @@ mod tests {
                 TypingError::IllegalState(err2.to_string()),
             ],
         );
+    }
+
+    #[test]
+    fn datetime_and_interval_literals() {
+        let mut bld = PartiqlNoIdShapeBuilder::default();
+        let mut field_type = |query: &str| {
+            let schema = create_customer_schema(true, IndexSet::new(), &mut bld);
+            let entry = TypeEnvEntry::new("customers", &[], schema);
+            let shape = type_query(TypingMode::Strict, query, entry).expect(query);
+            let Static::Bag(bag) = shape.expect_static().expect("static").ty().clone() else {
+                panic!("{query}: not a bag");
+            };
+            let row = bag.element_type().expect_struct().expect("a struct");
+            let field = row.fields().next().expect("a field").clone();
+            field.ty().clone()
+        };
+        let date = field_type("SELECT DATE '2023-01-01' AS x FROM customers");
+        assert!(
+            matches!(&date, PartiqlShape::Static(s) if *s.ty() == Static::DateTime),
+            "{date:?}"
+        );
+        // partiql-types has no interval type: an interval literal is dynamic.
+        let interval = field_type("SELECT INTERVAL '1' DAY AS x FROM customers");
+        assert_eq!(interval, PartiqlShape::Dynamic);
     }
 
     fn assert_err(result: Result<(), TypeErr>, expected_errors: Vec<TypingError>) {

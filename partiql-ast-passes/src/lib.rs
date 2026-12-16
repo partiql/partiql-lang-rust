@@ -8,3 +8,4 @@
 //! This API is currently unstable and subject to change.
 
 pub mod error;
+pub mod graph;

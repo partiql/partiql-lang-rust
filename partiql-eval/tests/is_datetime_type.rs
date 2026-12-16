@@ -192,19 +192,14 @@ fn ion_operand() {
     both("`1 2` IS DATE", false.into());
 }
 
-// A written precision rounds the fraction; without one, all nine digits are kept.
+// A literal keeps nine digits of its fraction, a written precision or not (it is checked, not
+// applied), and digits past the ninth are cut, never rounded up.
 #[test]
-fn literal_precision() {
-    both("TIME (2) '01:23:45.678' = TIME '01:23:45.68'", true.into());
-    both(
-        "EXTRACT(SECOND FROM TIME (2) '01:23:45.678') = 45.68",
-        true.into(),
-    );
+fn literal_fraction() {
     both(
         "TIME '12:30:45.1234567' = TIME '12:30:45.1234568'",
         false.into(),
     );
-    // Digits past the ninth are cut before a precision rounds, so they never round up.
     for query in [
         "TIME '12:30:45.1234567895' = TIME '12:30:45.123456789'",
         "TIME (9) '12:30:45.1234567895' = TIME '12:30:45.123456789'",

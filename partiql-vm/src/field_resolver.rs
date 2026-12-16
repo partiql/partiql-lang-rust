@@ -165,6 +165,7 @@ impl<'a> ExprFieldExtractor<'a> {
             ValueExpr::ListExpr(l) => self.walk_all(&l.elements),
             ValueExpr::BagExpr(b) => self.walk_all(&b.elements),
             ValueExpr::BetweenExpr(b) => self.walk_all([&*b.value, &*b.from, &*b.to]),
+            ValueExpr::OverlapsExpr(o) => self.walk_all([&*o.lhs, &*o.rhs]),
             ValueExpr::PatternMatchExpr(m) => {
                 self.walk(&m.value);
                 match &m.pattern {

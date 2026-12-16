@@ -2,6 +2,7 @@ use crate::arena::{Arena, SlotId};
 use crate::cast;
 use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
+use crate::overlaps;
 use crate::value::{value_get_field_ref, variant, ValueOwned, ValueRef};
 use partiql_logical::{
     CallExpr, CallName, DBRef, Lit, PathComponent, SubQueryExpr, ValueExpr, VarRefType,
@@ -88,6 +89,8 @@ pub enum Expr {
     Coalesce(Vec<Expr>),
     /// `v BETWEEN lo AND hi`, each evaluated once.
     Between(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `p1 OVERLAPS p2` (see `overlaps`).
+    Overlaps(Box<Expr>, Box<Expr>),
 }
 
 impl Expr {
@@ -124,7 +127,7 @@ impl Expr {
             | Expr::IsMissing(e)
             | Expr::IsDatetime { expr: e, .. }
             | Expr::Cast(e, _) => e.for_each_subquery(f),
-            Expr::NullIf(a, b) => {
+            Expr::NullIf(a, b) | Expr::Overlaps(a, b) => {
                 a.for_each_subquery(f);
                 b.for_each_subquery(f);
             }
@@ -330,6 +333,14 @@ pub enum Inst {
         dst: u16,
         src: u16,
         to: Box<partiql_logical::Type>,
+        strict: bool,
+    },
+    /// `lhs OVERLAPS rhs`: a period that is no period gives MISSING, or in `strict` mode an
+    /// error.
+    Overlaps {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
         strict: bool,
     },
     // --- Concat ---
@@ -1613,6 +1624,21 @@ impl Program {
                     Err(_) => ValueRef::Missing,
                 };
             }
+            Inst::Overlaps {
+                dst,
+                lhs,
+                rhs,
+                strict,
+            } => {
+                regs[*dst as usize] =
+                    match overlaps::overlaps(regs[*lhs as usize], regs[*rhs as usize], arena) {
+                        Ok(v) => v,
+                        Err(why) if *strict => {
+                            return Err(EngineError::TypeError(format!("OVERLAPS: {why}")))
+                        }
+                        Err(_) => ValueRef::Missing,
+                    };
+            }
             Inst::NegNum { dst, src } => {
                 regs[*dst as usize] = match regs[*src as usize] {
                     ValueRef::I64(n) => ValueRef::I64(arithmetic(n.checked_neg())?),
@@ -2458,6 +2484,18 @@ impl ExprCompiler<'_> {
                 self.builder.insts.push(Inst::CollToScalar { dst, src });
                 Ok(dst)
             }
+            Expr::Overlaps(lhs, rhs) => {
+                let lhs = self.compile_expr(lhs)?;
+                let rhs = self.compile_expr(rhs)?;
+                let dst = self.builder.alloc_reg()?;
+                self.builder.insts.push(Inst::Overlaps {
+                    dst,
+                    lhs,
+                    rhs,
+                    strict: self.builder.strict,
+                });
+                Ok(dst)
+            }
         }
     }
 
@@ -2728,6 +2766,10 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 self.lower_expr(&between.from)?.into(),
                 self.lower_expr(&between.to)?.into(),
             )),
+            ValueExpr::OverlapsExpr(o) => Ok(Expr::Overlaps(
+                self.lower_expr(&o.lhs)?.into(),
+                self.lower_expr(&o.rhs)?.into(),
+            )),
             ValueExpr::PatternMatchExpr(pm) => {
                 let value = self.lower_expr(&pm.value)?;
                 match &pm.pattern {
@@ -2873,7 +2915,9 @@ pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
         Lit::Int32(v) => ValueOwned::I64((*v).into()),
         Lit::Decimal(d) => ValueOwned::Decimal(*d),
         Lit::Double(f) => ValueOwned::F64(*f),
-        Lit::DateTime(dt) => datetime_to_value(dt)?,
+        Lit::DateTime(dt) => datetime_value(dt)
+            .ok_or_else(|| EngineError::UnsupportedExpr(format!("the datetime {dt:?}")))?,
+        Lit::Interval(i) => ValueOwned::Interval(*i),
         // Kept as written and decoded where an operator reads it, but checked now
         Lit::Variant(bytes, type_name) => {
             variant::validate(bytes)?;
@@ -2883,89 +2927,63 @@ pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
     })
 }
 
-/// A datetime literal's value. The VM holds a fraction of a second to the microsecond: a literal
-/// with a finer fraction is unsupported, rather than rounded.
-fn datetime_to_value(dt: &partiql_value::DateTime) -> Result<ValueOwned> {
+/// A datetime literal's value in the VM's microseconds, its fraction of a second rounded to
+/// as many digits as it has (at most 6); `None` for one the VM can't hold (an offset with
+/// seconds).
+fn datetime_value(value: &partiql_value::DateTime) -> Option<ValueOwned> {
     use crate::value::{Date, Offset, Time, Timestamp, MAX_PRECISION};
     use partiql_value::DateTime as D;
-    let nanos = match dt {
-        D::Time(t) | D::TimeWithTz(t, _) => t.nanosecond(),
-        D::Timestamp(ts) => ts.nanosecond(),
-        D::TimestampWithTz(ts) => ts.nanosecond(),
-        _ => 0,
-    };
-    if nanos % 1_000 != 0 {
-        return Err(EngineError::UnsupportedExpr(format!(
-            "a datetime literal with a fraction of a second finer than microseconds: {dt:?}"
-        )));
-    }
-    // The precision is the number of fraction digits the value has, to the last one that is not
-    // zero (the plan's value carries no written precision; a written one has rounded the
-    // fraction already): `TIME (2) '01:23:45.678'` holds `.68`, precision 2, so EXTRACT(SECOND)
-    // gives `45.68`.
+    // The digits a fraction of `nanos` has, written without trailing zeros.
     let precision = |nanos: u32| {
-        // The six digits of the microseconds, less their trailing zeros.
-        let digits = format!("{:06}", nanos / 1_000);
-        let digits = digits.trim_end_matches('0').len();
-        u8::try_from(digits).expect("at most 6").min(MAX_PRECISION)
+        let digits = format!("{nanos:09}").trim_end_matches('0').len();
+        (digits as u8).min(MAX_PRECISION)
     };
-    // An offset with seconds is none the VM holds.
-    let offset = |minutes: i16, seconds: i8| match seconds {
-        0 => Offset::minutes(i32::from(minutes)),
+    let offset = |seconds: i32| match seconds % 60 {
+        0 => Offset::minutes(seconds / 60),
         _ => None,
     };
-    let timestamp = |(y, mo, d): (i32, u8, u8), hms: (u8, u8, u8), nanos: u32, offset: Offset| {
-        let date = Date::from_ymd(y, mo, d)?;
-        // Whole microseconds: nothing to round.
-        Timestamp::from_local_nano(date, hms, nanos, offset, precision(nanos))
-    };
-    let value = match dt {
-        D::Date(d) => Date::from_ymd(d.year(), u8::from(d.month()), d.day()).map(ValueOwned::Date),
-        D::Time(t) => Time::from_hms_nano(
-            t.hour(),
-            t.minute(),
-            t.second(),
-            t.nanosecond(),
-            Offset::NONE,
-            precision(t.nanosecond()),
-        )
-        .map(ValueOwned::Time),
-        D::TimeWithTz(t, o) => offset(o.whole_minutes(), o.seconds_past_minute())
-            .and_then(|o| {
-                Time::from_hms_nano(
-                    t.hour(),
-                    t.minute(),
-                    t.second(),
-                    t.nanosecond(),
-                    o,
-                    precision(t.nanosecond()),
-                )
-            })
-            .map(ValueOwned::Time),
-        D::Timestamp(ts) => timestamp(
-            (ts.year(), u8::from(ts.month()), ts.day()),
-            (ts.hour(), ts.minute(), ts.second()),
-            ts.nanosecond(),
-            Offset::NONE,
-        )
-        .map(ValueOwned::Timestamp),
-        D::TimestampWithTz(ts) => {
-            let o = ts.offset();
-            offset(o.whole_minutes(), o.seconds_past_minute())
-                .and_then(|o| {
-                    timestamp(
-                        (ts.year(), u8::from(ts.month()), ts.day()),
-                        (ts.hour(), ts.minute(), ts.second()),
-                        ts.nanosecond(),
-                        o,
-                    )
-                })
-                .map(ValueOwned::Timestamp)
+    Some(match value {
+        D::Date(d) => ValueOwned::Date(Date::from_ymd(d.year(), u8::from(d.month()), d.day())?),
+        D::Time(t) | D::TimeWithTz(t, _) => {
+            let offset = match value {
+                D::TimeWithTz(_, o) => offset(o.whole_seconds())?,
+                _ => Offset::NONE,
+            };
+            let nanos = t.nanosecond();
+            ValueOwned::Time(Time::from_hms_nano(
+                t.hour(),
+                t.minute(),
+                t.second(),
+                nanos,
+                offset,
+                precision(nanos),
+            )?)
         }
-        _ => None,
-    };
-    value.ok_or_else(|| {
-        EngineError::UnsupportedExpr(format!("a datetime the VM can't hold: {dt:?}"))
+        D::Timestamp(ts) => {
+            let date = Date::from_ymd(ts.year(), u8::from(ts.month()), ts.day())?;
+            let nanos = ts.nanosecond();
+            ValueOwned::Timestamp(Timestamp::from_local_nano(
+                date,
+                (ts.hour(), ts.minute(), ts.second()),
+                nanos,
+                Offset::NONE,
+                precision(nanos),
+            )?)
+        }
+        D::TimestampWithTz(ts) => {
+            let offset = offset(ts.offset().whole_seconds())?;
+            let date = Date::from_ymd(ts.year(), u8::from(ts.month()), ts.day())?;
+            let nanos = ts.nanosecond();
+            ValueOwned::Timestamp(Timestamp::from_local_nano(
+                date,
+                (ts.hour(), ts.minute(), ts.second()),
+                nanos,
+                offset,
+                precision(nanos),
+            )?)
+        }
+        #[allow(unreachable_patterns)]
+        _ => return None,
     })
 }
 
@@ -3063,6 +3081,7 @@ impl ValueOperands {
                 dst, base, index, ..
             } => ops(Some(dst), &[base, index]),
             Inst::LikeMatch { dst, value, .. } => ops(Some(dst), &[value]),
+            Inst::Overlaps { dst, lhs, rhs, .. } => ops(Some(dst), &[lhs, rhs]),
             Inst::LikeDynamicMatch {
                 dst,
                 value,

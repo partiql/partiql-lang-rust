@@ -1047,20 +1047,203 @@ fn test_aggregate_without_group_by_has_no_keys() {
     assert_eq!(group_by.aggregate_exprs.len(), 2);
 }
 
-// OVERLAPS parses but does not lower yet: lowering reports it, without panicking.
-#[test]
-fn test_plan_overlaps_not_yet_implemented() {
+/// The expression of a single-expression query (`SELECT VALUE`-less statement).
+fn lower_expr_query(statement: &str) -> std::result::Result<ValueExpr, Vec<AstTransformError>> {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    // operands that lower, so the OVERLAPS error is the only one
-    let statement = "(1, 2) OVERLAPS (3, 4)";
     let parsed = partiql_parser::Parser::default()
         .parse(statement)
         .expect("Expect successful parse");
-    let planner = LogicalPlanner::new(&catalog);
-    let errs = planner.lower(&parsed).expect_err("Expect errs").errors;
+    let plan = LogicalPlanner::new(&catalog)
+        .lower(&parsed)
+        .map_err(|e| e.errors)?;
+    Ok(plan
+        .operators()
+        .iter()
+        .find_map(|op| match op {
+            BindingsOp::ExprQuery(q) => Some(q.expr.clone()),
+            _ => None,
+        })
+        .expect("an expression query"))
+}
+
+// OVERLAPS lowers to an `OverlapsExpr` of its two periods, each lowered as a whole value.
+#[test]
+fn overlaps_lowers_to_an_overlaps_expression() {
+    use partiql_logical::{Lit, OverlapsExpr};
+    let expr = lower_expr_query("(1, 2) OVERLAPS [3, 4]").expect("lower");
+    let pair = |a, b| {
+        Box::new(ValueExpr::Lit(Box::new(Lit::List(vec![
+            Lit::Int64(a),
+            Lit::Int64(b),
+        ]))))
+    };
+    assert_eq!(
+        expr,
+        ValueExpr::OverlapsExpr(OverlapsExpr::new(pair(1, 2), pair(3, 4)))
+    );
+
+    // An operand that does not lower is reported.
+    let errs = lower_expr_query("(1, INTERVAL '100' DAY) OVERLAPS (3, 4)").expect_err("errs");
+    assert_matches!(errs.as_slice(), [AstTransformError::Literal { .. }]);
+}
+
+// Datetime and interval literals lower to their values; text that is no value is a literal error.
+#[test]
+fn datetime_and_interval_literals() {
+    use partiql_logical::Lit;
+    use partiql_value::{DateTime, Interval};
+    use std::num::NonZeroU8;
+    let lit = |s: &str| match lower_expr_query(s) {
+        Ok(ValueExpr::Lit(l)) => Ok(*l),
+        Ok(other) => panic!("not a literal: {other:?}"),
+        Err(errs) => Err(errs),
+    };
+    let lit_ok = |s: &str| lit(s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
+    assert_eq!(
+        lit_ok("DATE '2024-02-29'"),
+        (Lit::DateTime(DateTime::from_ymd(2024, NonZeroU8::new(2).unwrap(), 29)))
+    );
+    assert_eq!(
+        lit_ok("TIME WITH TIME ZONE '23:59:59.25+01:00'"),
+        (Lit::DateTime(DateTime::from_hms_nano_tz(
+            23,
+            59,
+            59,
+            250_000_000,
+            Some(1),
+            Some(0)
+        )))
+    );
+    assert_eq!(
+        lit_ok("TIMESTAMP(3) '2023-01-02 03:04:05'"),
+        (Lit::DateTime(DateTime::from_ymdhms_nano_offset_minutes(
+            2023,
+            NonZeroU8::new(1).unwrap(),
+            2,
+            3,
+            4,
+            5,
+            0,
+            None
+        )))
+    );
+    assert_eq!(
+        lit_ok("INTERVAL '-1-2' YEAR TO MONTH"),
+        (Lit::Interval(Interval::from_months(-14)))
+    );
+    assert_eq!(
+        lit_ok("INTERVAL '1 02' DAY TO HOUR"),
+        (Lit::Interval(Interval::from_nanos(26 * 3_600_000_000_000).unwrap()))
+    );
+    for bad in [
+        "DATE '2023-02-29'",
+        "TIME '24:00:00'",
+        "TIME WITHOUT TIME ZONE '12:00:00+01:00'",
+        "TIMESTAMP '2023-01-02T03:04:05'",
+        "DATE(3) '2023-01-01'",
+        "INTERVAL '1-2' DAY",
+        "INTERVAL '100' DAY",
+        "INTERVAL '1 24' DAY TO HOUR",
+        "INTERVAL '1' MONTH TO YEAR",
+        "INTERVAL '1' YEAR TO DAY",
+    ] {
+        assert_matches!(
+            lit(bad).as_ref().map_err(Vec::as_slice),
+            Err([AstTransformError::Literal { .. }]),
+            "{bad}"
+        );
+    }
+}
+
+/// The graph matches in a plan's operators and their expressions.
+fn graph_matches(plan: &LogicalPlan<BindingsOp>) -> Vec<partiql_logical::GraphMatchExpr> {
+    plan.operators()
+        .iter()
+        .filter_map(|op| match op {
+            BindingsOp::Scan(partiql_logical::Scan {
+                expr: ValueExpr::GraphMatch(graph_match),
+                ..
+            }) => Some((**graph_match).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn lower_graph_query(query: &str) -> LogicalPlan<BindingsOp> {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse(query)
+        .expect("Expect successful parse");
+    LogicalPlanner::new(&catalog)
+        .lower(&parsed)
+        .expect("Expect successful lowering")
+}
+
+// GRAPH_TABLE lowers its COLUMNS in order, and each element variable that roots a property
+// reference is marked as one. The (g MATCH ...) form keeps its payload rows.
+#[test]
+fn graph_table_columns() {
+    let plan = lower_graph_query(
+        "SELECT r.o FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) COLUMNS (x.owner AS o, e.amount)) AS r",
+    );
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    let partiql_logical::GraphMatchOutput::Columns(columns) = graph_match.output else {
+        panic!("COLUMNS output");
+    };
+    let names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["o", "amount"]);
     assert_matches!(
-        errs.as_slice(),
-        [AstTransformError::NotYetImplemented(msg)] if msg == "OVERLAPS predicate"
+        &columns[0].expr,
+        ValueExpr::Path(root, _) if matches!(
+            root.as_ref(),
+            ValueExpr::VarRef(BindingsName::CaseInsensitive(name), VarRefType::GraphElement) if name == "x"
+        )
+    );
+
+    let plan = lower_graph_query("SELECT m.x FROM (g MATCH (x)) AS m");
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    assert_eq!(
+        graph_match.output,
+        partiql_logical::GraphMatchOutput::Payloads
+    );
+}
+
+// Element functions lower to the declared variables by index, in declaration order; IS NOT
+// LABELED is a NOT around IS LABELED, and `%` is AnyLabel.
+#[test]
+fn graph_element_calls() {
+    use partiql_logical::graph::LabelFilter;
+    use partiql_logical::{GraphElementArg, GraphElementFn, UnaryOp};
+    let plan = lower_graph_query(
+        "SELECT r.i FROM GRAPH_TABLE (g MATCH (x) -[e]-> (Y) COLUMNS (ELEMENT_ID(e) AS i, \
+         SAME(y, X) AS s, x IS NOT LABELED % AS l)) AS r",
+    );
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    assert_eq!(graph_match.variables, vec!["x", "e", "Y"]);
+    let partiql_logical::GraphMatchOutput::Columns(columns) = graph_match.output else {
+        panic!("COLUMNS output");
+    };
+    let call = |expr: &ValueExpr| match expr {
+        ValueExpr::GraphElementCall(call) => call.as_ref().clone(),
+        other => panic!("not an element call: {other:?}"),
+    };
+    let id = call(&columns[0].expr);
+    assert_eq!(id.func, GraphElementFn::ElementId);
+    assert_eq!(id.args, vec![GraphElementArg::new("e".into(), 1)]);
+    let same = call(&columns[1].expr);
+    assert_eq!(
+        same.args,
+        vec![
+            GraphElementArg::new("Y".into(), 2),
+            GraphElementArg::new("x".into(), 0)
+        ]
+    );
+    let ValueExpr::UnExpr(UnaryOp::Not, inner) = &columns[2].expr else {
+        panic!("NOT");
+    };
+    assert_eq!(
+        call(inner).func,
+        GraphElementFn::IsLabeled(LabelFilter::AnyLabel)
     );
 }
 
@@ -1258,93 +1441,7 @@ fn ampersand_lowers_to_bitwise_and() {
     );
 }
 
-#[test]
-fn malformed_datetime_literal_error_quotes_a_clipped_escaped_text() {
-    let literal = |expr: &str| match lower_item(expr).expect_err(expr).as_slice() {
-        [AstTransformError::Literal { literal, .. }] => literal.clone(),
-        errs => panic!("{expr}: {errs:?}"),
-    };
-    assert_eq!(literal("DATE 'it''s'"), "'it''s'");
-    let long = "9".repeat(70);
-    assert_eq!(
-        literal(&format!("DATE '{long}'")),
-        format!("'{}'...", "9".repeat(64))
-    );
-    assert_eq!(literal("DATE '2021\n02'"), "'2021\\n02'");
-}
-
-// A written precision rounds the fraction, half up, carrying on.
-#[test]
-fn datetime_literal_precision_rounds_the_fraction() {
-    use partiql_value::DateTime;
-    let nz = |m| std::num::NonZeroU8::new(m).unwrap();
-    for (expr, value) in [
-        (
-            "TIME (2) '01:23:45.678'",
-            DateTime::from_hms_nano(1, 23, 45, 680_000_000),
-        ),
-        (
-            "TIME (2) WITH TIME ZONE '01:23:45.678-06:30'",
-            DateTime::from_hms_nano_tz(1, 23, 45, 680_000_000, Some(-6), Some(-30)),
-        ),
-        ("TIME (0) '12:30:45.4'", DateTime::from_hms(12, 30, 45)),
-        ("TIME (0) '12:59:59.5'", DateTime::from_hms(13, 0, 0)),
-        // Past midnight, a time of day wraps.
-        ("TIME (1) '23:59:59.96'", DateTime::from_hms(0, 0, 0)),
-        (
-            "TIME (9) '12:30:45.123456789'",
-            DateTime::from_hms_nano(12, 30, 45, 123_456_789),
-        ),
-        (
-            "TIMESTAMP (1) '2024-12-31 23:59:59.96'",
-            DateTime::from_ymdhms_nano_offset_minutes(2025, nz(1), 1, 0, 0, 0, 0, None),
-        ),
-        (
-            "TIMESTAMP (3) '2024-02-28 23:59:59.9999+01:00'",
-            DateTime::from_ymdhms_nano_offset_minutes(2024, nz(2), 29, 0, 0, 0, 0, Some(60)),
-        ),
-        // the end of a month, within a year
-        (
-            "TIMESTAMP (0) '2023-02-28 23:59:59.5'",
-            DateTime::from_ymdhms_nano_offset_minutes(2023, nz(3), 1, 0, 0, 0, 0, None),
-        ),
-    ] {
-        let lowered = lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
-        assert_eq!(
-            lowered,
-            ValueExpr::Lit(Box::new(logical::Lit::DateTime(value))),
-            "{expr}"
-        );
-    }
-    let errs = lower_item("TIMESTAMP (0) '9999-12-31 23:59:59.5'").expect_err("past 9999");
-    assert_matches!(errs.as_slice(), [AstTransformError::Literal { .. }]);
-}
-
-// A datetime literal type with a precision out of range, or a DATE with one, parses and is a
-// literal error.
-#[test]
-fn datetime_literal_type_forms() {
-    for (expr, why) in [
-        (
-            "TIME (10) '12:30:45'",
-            "a datetime type takes one precision, from 0 to 9",
-        ),
-        (
-            "DATE (3) '2021-02-28'",
-            "DATE takes no precision and no time zone",
-        ),
-    ] {
-        let errs = lower_item(expr).expect_err(expr);
-        assert_matches!(
-            errs.as_slice(),
-            [AstTransformError::Literal { error, .. }] if error == why,
-            "{expr}"
-        );
-    }
-}
-
-// The text's fraction is cut at its ninth digit before a written precision rounds it, so digits
-// past the ninth never round up.
+// The text's fraction is cut at its ninth digit: digits past the ninth never round up.
 #[test]
 fn datetime_literal_fraction_past_nine_digits_is_cut() {
     use partiql_value::DateTime;
@@ -1364,6 +1461,27 @@ fn datetime_literal_fraction_past_nine_digits_is_cut() {
                 h, m, s, nanos
             )))),
             "{expr}"
+        );
+    }
+}
+
+// A datetime literal's precision out of range is a literal error, and the error quotes the text as
+// written, a `'` doubled.
+#[test]
+fn datetime_literal_errors() {
+    for (expr, literal, error) in [
+        (
+            "TIME (10) '12:30:45'",
+            "TIME",
+            "the precision of a datetime literal is one integer from 0 to 9",
+        ),
+        ("DATE 'it''s'", "DATE 'it''s'", "not a DATE"),
+    ] {
+        let errs = lower_item(expr).expect_err(expr);
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::Literal { literal: l, error: e }] if l == literal && e == error,
+            "{expr}: {errs:?}"
         );
     }
 }

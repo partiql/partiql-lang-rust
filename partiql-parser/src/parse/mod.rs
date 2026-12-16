@@ -7,7 +7,7 @@ mod parser_state;
 
 use crate::error::{ParseError, UnexpectedTokenData};
 use crate::lexer;
-use crate::lexer::{CommentSkippingLexer, NullTreatmentLexer};
+use crate::lexer::{CommentSkippingLexer, KeywordJoinLexer};
 use crate::parse::parser_state::ParserState;
 use crate::preprocessor::{PreprocessingPartiqlLexer, BUILT_INS};
 use lalrpop_util as lpop;
@@ -68,7 +68,7 @@ fn parse_partiql_with_state<'input, Id: NodeIdGenerator>(
 ) -> AstResult<'input> {
     let mut offsets = LineOffsetTracker::default();
     let lexer = PreprocessingPartiqlLexer::new(s, &mut offsets, &BUILT_INS);
-    let lexer = NullTreatmentLexer::new(CommentSkippingLexer::new(lexer));
+    let lexer = KeywordJoinLexer::new(CommentSkippingLexer::new(lexer));
 
     let result: LalrpopResult<'_> = grammar::StatementParser::new().parse(s, &mut state, lexer);
 
@@ -106,7 +106,7 @@ fn parse_partiql_statements_with_state<'input, Id: NodeIdGenerator>(
 ) -> AstResult<'input> {
     let mut offsets = LineOffsetTracker::default();
     let lexer = PreprocessingPartiqlLexer::new(s, &mut offsets, &BUILT_INS);
-    let lexer = NullTreatmentLexer::new(CommentSkippingLexer::new(lexer));
+    let lexer = KeywordJoinLexer::new(CommentSkippingLexer::new(lexer));
 
     let result: LalrpopListResult<'_> =
         grammar::StatementListParser::new().parse(s, &mut state, lexer);
@@ -3467,6 +3467,275 @@ mod tests {
 
     mod graph {
         use super::*;
+
+        /// The correlation name of a `GRAPH_TABLE`, with or without `AS`.
+        #[test]
+        fn graph_table_correlation_name() {
+            fn alias(q: &str) -> Option<String> {
+                let parsed = parse_partiql(q).expect("parse");
+                let ast::Statement::Query(query) = &parsed.statements[0].node else {
+                    panic!("a query");
+                };
+                let ast::QuerySet::Select(select) = &query.query.node.set.node else {
+                    panic!("a SELECT");
+                };
+                let from = select.node.from.as_ref().expect("FROM");
+                let ast::FromSource::FromLet(from_let) = &from.node.source else {
+                    panic!("one FROM item");
+                };
+                assert_eq!(from_let.node.kind, ast::FromLetKind::GraphTable);
+                from_let.node.as_alias.as_ref().map(|a| a.value.clone())
+            }
+            let q = "SELECT r.a FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a AS a))";
+            assert_eq!(alias(&format!("{q} AS r")), Some("r".to_string()));
+            assert_eq!(alias(&format!("{q} r")), Some("r".to_string()));
+            assert_eq!(alias(q), None);
+            assert!(parse_partiql(&format!("{q} AS r AT i")).is_err());
+            parse!(
+                r#"SELECT r.a FROM GRAPH_TABLE (g MATCH (x) ONE ROW PER MATCH COLUMNS (x.a AS a)) AS r, t"#
+            );
+        }
+
+        /// The element call that `q`, a bare expression, parses to.
+        fn element_call(q: &str) -> ast::GraphElementCall {
+            match parse_expr(q) {
+                ast::Expr::GraphElementCall(call) => call.node,
+                other => panic!("{q}: not an element call: {other:?}"),
+            }
+        }
+
+        #[track_caller]
+        fn syntax_error(q: &str, message: &str) {
+            let err = parse_partiql(q).expect_err("a syntax error");
+            let text = format!("{err:?}");
+            assert!(text.contains(message), "{q}: {text}");
+        }
+
+        /// `ELEMENT_ID`, `SAME`, `ALL_DIFFERENT` and `PROPERTY_EXISTS` (SQL/PGQ §6.6, §8.5,
+        /// §8.6, §8.8) take expressions, which the graph analysis pass checks.
+        #[test]
+        fn element_functions() {
+            let call = element_call("ELEMENT_ID(x)");
+            assert_eq!(call.func, ast::GraphElementFn::ElementId);
+            assert_eq!(call.args.len(), 1);
+            let call = element_call("ELEMENT_ID(x.id)");
+            assert!(matches!(*call.args[0], ast::Expr::Path(_)));
+
+            assert_eq!(element_call("SAME(x, y)").func, ast::GraphElementFn::Same);
+            assert_eq!(element_call("SAME(x, e, y)").args.len(), 3);
+            assert_eq!(
+                element_call("all_different(a, b, c)").func,
+                ast::GraphElementFn::AllDifferent
+            );
+
+            let call = element_call("PROPERTY_EXISTS(x, name)");
+            let ast::GraphElementFn::PropertyExists(name) = call.func else {
+                panic!("PROPERTY_EXISTS");
+            };
+            assert_eq!(name.value, "name");
+            assert_eq!(name.case, ast::CaseSensitivity::CaseInsensitive);
+            let ast::GraphElementFn::PropertyExists(name) =
+                element_call(r#"PROPERTY_EXISTS(x, "Name")"#).func
+            else {
+                panic!("PROPERTY_EXISTS");
+            };
+            assert_eq!(name.value, "Name");
+            assert_eq!(name.case, ast::CaseSensitivity::CaseSensitive);
+
+            for q in [
+                "SELECT ELEMENT_ID(x) AS id FROM t",
+                "SELECT SAME(x, y), ALL_DIFFERENT(x, e, y) FROM t WHERE PROPERTY_EXISTS(x, \"p\")",
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        /// `SAME` and `ALL_DIFFERENT` take two or more element variables (§8.5, §8.6).
+        #[test]
+        fn element_functions_need_arguments() {
+            syntax_error("SAME()", "SAME needs at least two element variables");
+            syntax_error("SAME(x)", "SAME needs at least two element variables");
+            syntax_error(
+                "ALL_DIFFERENT(x)",
+                "ALL_DIFFERENT needs at least two element variables",
+            );
+            syntax_error("ELEMENT_ID()", r#"token: ")""#);
+            syntax_error("ELEMENT_ID(x, y)", r#"token: ",""#);
+            syntax_error("PROPERTY_EXISTS(x)", r#"token: ")""#);
+            syntax_error("PROPERTY_EXISTS(x, 'p')", r#"token: "<p:STRING>""#);
+        }
+
+        /// `x IS [NOT] LABELED <label expression>` (§8.3), with the label expression of a
+        /// pattern.
+        #[test]
+        fn is_labeled() {
+            let call = element_call("x IS LABELED Person");
+            let ast::GraphElementFn::IsLabeled { label, not } = call.func else {
+                panic!("IS LABELED");
+            };
+            assert!(!not);
+            assert!(matches!(label.node, ast::GraphMatchLabel::Name(_)));
+            assert!(matches!(&*call.args[0], ast::Expr::VarRef(_)));
+
+            let ast::GraphElementFn::IsLabeled { label, not } =
+                element_call("x is not labeled (A & !B) | %").func
+            else {
+                panic!("IS NOT LABELED");
+            };
+            assert!(not);
+            assert!(matches!(label.node, ast::GraphMatchLabel::Disjunction(_)));
+            assert!(matches!(
+                element_call("x IS LABELED !%").func,
+                ast::GraphElementFn::IsLabeled { label, .. }
+                    if matches!(label.node, ast::GraphMatchLabel::Negated(_))
+            ));
+
+            // A comment between the words, and a label that is not an alias.
+            assert_eq!(shape("x IS /* c */ LABELED A"), shape("x IS LABELED A"));
+            assert_eq!(
+                shape("x IS NOT -- c\n LABELED A"),
+                shape("x IS NOT LABELED A")
+            );
+            assert_eq!(
+                shape("SELECT x IS LABELED A FROM t"),
+                shape("SELECT (x IS LABELED A) FROM t")
+            );
+            assert_eq!(
+                shape("SELECT x IS LABELED A AS a FROM t"),
+                shape("SELECT (x IS LABELED A) AS a FROM t")
+            );
+            assert_eq!(
+                shape("SELECT * FROM t WHERE x IS LABELED A AND y IS NOT LABELED B"),
+                shape("SELECT * FROM t WHERE (x IS LABELED A) AND (y IS NOT LABELED B)")
+            );
+
+            // IS LABELED binds as the other IS tests do.
+            assert_eq!(shape("NOT x IS LABELED A"), shape("NOT (x IS LABELED A)"));
+            assert_eq!(
+                shape("x IS LABELED A IS NULL"),
+                shape("(x IS LABELED A) IS NULL")
+            );
+
+            for q in [
+                "SELECT x IS LABELED Person AS p FROM t",
+                "SELECT * FROM t WHERE x IS NOT LABELED (A & !B) | % AND y IS LABELED \"Q\"",
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        /// `e IS [NOT] DIRECTED` (§8.2), and `v IS [NOT] SOURCE OF e` and
+        /// `v IS [NOT] DESTINATION OF e` (§8.4).
+        #[test]
+        fn edge_predicates() {
+            let directed = element_call("e IS DIRECTED");
+            assert_eq!(
+                directed.func,
+                ast::GraphElementFn::IsDirected { not: false }
+            );
+            assert_eq!(directed.args.len(), 1);
+            assert_eq!(
+                element_call("e is not directed").func,
+                ast::GraphElementFn::IsDirected { not: true }
+            );
+            for (q, func) in [
+                (
+                    "v IS SOURCE OF e",
+                    ast::GraphElementFn::IsSourceOf { not: false },
+                ),
+                (
+                    "v IS NOT SOURCE OF e",
+                    ast::GraphElementFn::IsSourceOf { not: true },
+                ),
+                (
+                    "v is destination of e",
+                    ast::GraphElementFn::IsDestinationOf { not: false },
+                ),
+                (
+                    "v IS NOT DESTINATION OF e",
+                    ast::GraphElementFn::IsDestinationOf { not: true },
+                ),
+            ] {
+                let call = element_call(q);
+                assert_eq!(call.func, func, "{q}");
+                assert_eq!(call.args.len(), 2, "{q}");
+            }
+            // A comment between the words, and no alias.
+            assert_eq!(
+                shape("v IS /* c */ SOURCE -- c\n OF e"),
+                shape("v IS SOURCE OF e")
+            );
+            assert_eq!(
+                shape("e IS NOT /* c */ DIRECTED"),
+                shape("e IS NOT DIRECTED")
+            );
+            assert_eq!(
+                shape("SELECT e IS DIRECTED FROM t"),
+                shape("SELECT (e IS DIRECTED) FROM t")
+            );
+            assert_eq!(
+                shape("SELECT * FROM t WHERE v IS SOURCE OF e AND w IS DESTINATION OF e"),
+                shape("SELECT * FROM t WHERE (v IS SOURCE OF e) AND (w IS DESTINATION OF e)")
+            );
+            for q in [
+                "SELECT e IS DIRECTED AS d, v IS NOT SOURCE OF e AS s FROM t",
+                "SELECT * FROM t WHERE e IS NOT DIRECTED AND v IS DESTINATION OF e",
+            ] {
+                assert_round_trip(q);
+            }
+            // SOURCE and OF join only as unquoted words, and only together.
+            assert!(!matches!(
+                parse_expr("v IS source"),
+                ast::Expr::GraphElementCall(_)
+            ));
+            assert!(!matches!(
+                parse_expr(r#"v IS "SOURCE""#),
+                ast::Expr::GraphElementCall(_)
+            ));
+            parse!("SELECT source, of, destination FROM t");
+            parse!("SELECT * FROM (g MATCH (x:DIRECTED))");
+            // A label named DIRECTED in an element pattern needs the colon form now.
+            syntax_error(
+                "SELECT * FROM (g MATCH (x IS DIRECTED))",
+                r#"token: "IS DIRECTED""#,
+            );
+        }
+
+        /// The joins leave every other `IS` alone.
+        #[test]
+        fn is_without_labeled() {
+            for q in [
+                "x IS NOT NULL",
+                "x IS NOT MISSING",
+                "x IS NOT INT",
+                "x IS NOT MAP",
+                "x IS NULL",
+            ] {
+                assert!(
+                    !matches!(parse_expr(q), ast::Expr::GraphElementCall(_)),
+                    "{q}"
+                );
+            }
+            parse!("SELECT labeled, directed, x.labeled FROM t");
+            parse!("SELECT x IS labeled_count FROM t");
+            parse!(r#"SELECT x IS "LABELED" FROM t"#);
+            parse!("SELECT lag(x) IGNORE NULLS OVER (ORDER BY y) FROM t");
+            assert!(parse_partiql("SELECT * FROM t WHERE x IS").is_err());
+            assert!(parse_partiql("SELECT * FROM t WHERE x IS NOT").is_err());
+            assert!(parse_partiql("SELECT x IS LABELED FROM t").is_err());
+            assert!(parse_partiql("SELECT x IS NOT LABELED FROM t").is_err());
+            // A label named LABELED in an element pattern needs the colon form now.
+            syntax_error(
+                "SELECT * FROM (g MATCH (x IS LABELED))",
+                r#"token: "IS LABELED""#,
+            );
+            syntax_error(
+                "SELECT * FROM (g MATCH (x IS NOT LABELED))",
+                r#"token: "IS NOT LABELED""#,
+            );
+            parse!("SELECT * FROM (g MATCH (x:LABELED))");
+            parse!("SELECT * FROM (g MATCH (x IS Person))");
+        }
 
         #[test]
         fn no_labels() {

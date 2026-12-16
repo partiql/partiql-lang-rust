@@ -1858,6 +1858,7 @@ fn expr_refs<'e>(expr: &'e ValueExpr, out: &mut ExprRefs<'e>) {
         ValueExpr::ListExpr(l) => walk_all(&mut l.elements.iter()),
         ValueExpr::BagExpr(b) => walk_all(&mut b.elements.iter()),
         ValueExpr::BetweenExpr(b) => walk_all(&mut [&*b.value, &*b.from, &*b.to].into_iter()),
+        ValueExpr::OverlapsExpr(o) => walk_all(&mut [&*o.lhs, &*o.rhs].into_iter()),
         ValueExpr::PatternMatchExpr(m) => {
             walk_all(&mut std::iter::once(&*m.value));
             if let Pattern::LikeNonStringNonLiteral(p) = &m.pattern {

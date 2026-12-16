@@ -1,6 +1,6 @@
 use crate::{
-    Bag, BagIntoIterator, BindingsName, Graph, List, ListIntoIterator, PairsIntoIter, PairsIter,
-    Tuple, Value,
+    Bag, BagIntoIterator, BindingsName, GElemBinding, Graph, GraphVarIndex, List, ListIntoIterator,
+    PairsIntoIter, PairsIter, Tuple, Value,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -188,6 +188,14 @@ pub trait TupleDatum {
 pub trait RefTupleView<'a, DV: DatumValue<DV>>: TupleDatum + Debug {
     fn get_val(&self, k: &BindingsName<'_>) -> Option<Cow<'a, DV>>;
     fn tuple_fields_iter(&'a self) -> Box<dyn Iterator<Item = RefFieldView<'a, DV>> + 'a>;
+
+    /// What the element variable `var` of a graph match is bound to, for the graph element
+    /// functions (SQL/PGQ §6.6, §8.3, §8.5, §8.6, §8.8). Only the bindings of a match have
+    /// element variables; every other view has none. An element is never a value: it is
+    /// reached only through this borrow.
+    fn graph_element(&self, _var: GraphVarIndex) -> Option<GElemBinding<'a>> {
+        None
+    }
 }
 
 pub struct OwnedFieldView<D: Datum<D>> {
@@ -258,6 +266,13 @@ impl<'a> RefTupleView<'a, Value> for DatumTupleRef<'a> {
                 map.iter()
                     .find_map(|(k, &v)| m.matches(k).then_some(Cow::Borrowed(v)))
             }
+        }
+    }
+
+    fn graph_element(&self, var: GraphVarIndex) -> Option<GElemBinding<'a>> {
+        match self {
+            DatumTupleRef::Dynamic(dynamic) => dynamic.graph_element(var),
+            _ => None,
         }
     }
 

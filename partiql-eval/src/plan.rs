@@ -6,12 +6,13 @@ use crate::eval::evaluable::{
     EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, Max, Min, Sum,
 };
 use crate::eval::expr::{
-    is_cast_target, BindError, BindEvalExpr, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
+    is_cast_target, BindError, BindEvalExpr, ElementFn, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
     EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
-    EvalFnSubstring, EvalGraphMatch, EvalIsTypeExpr, EvalLikeMatch,
+    EvalFnSubstring, EvalGraphElementCall, EvalGraphMatch, EvalIsTypeExpr, EvalLikeMatch,
     EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary,
-    EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
+    EvalOverlapsExpr, EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr,
+    EvalVarRef,
 };
 use crate::eval::graph::plan::ValueFilter;
 use crate::eval::graph::string_graph::StringGraphTypes;
@@ -22,13 +23,13 @@ use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
 use partiql_extension_ion::boxed_ion::BoxedIonType;
 use partiql_logical as logical;
 use partiql_logical::{
-    AggFunc, BagOperator, BinaryOp, BindingsOp, CallName, GraphMatchExpr, GroupingStrategy,
-    IsTypeExpr, JoinKind, Lit, LogicalPlan, OpId, PathComponent, Pattern, PatternMatchExpr,
-    ProjectAllMode, SearchedCase, SetQuantifier, SortSpecNullOrder, SortSpecOrder, Type, UnaryOp,
-    ValueExpr, VarRefType,
+    AggFunc, BagOperator, BinaryOp, BindingsOp, CallName, GraphMatchExpr, GraphMatchOutput,
+    GroupingStrategy, IsTypeExpr, JoinKind, Lit, LogicalPlan, OpId, PathComponent, Pattern,
+    PatternMatchExpr, ProjectAllMode, SearchedCase, SetQuantifier, SortSpecNullOrder,
+    SortSpecOrder, Type, UnaryOp, ValueExpr, VarRefType,
 };
 use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
-use partiql_value::{Bag, List, Tuple, Value, Variant};
+use partiql_value::{Bag, GraphVarIndex, List, Tuple, Value, Variant};
 use petgraph::prelude::StableGraph;
 use rustc_hash::FxHashMap;
 use std::rc::Rc;
@@ -464,7 +465,7 @@ impl<'c> EvaluatorPlanner<'c> {
                 "var ref",
                 match var_ref_type {
                     VarRefType::Global => EvalVarRef::Global(name.clone()),
-                    VarRefType::Local => EvalVarRef::Local(name.clone()),
+                    VarRefType::Local | VarRefType::GraphElement => EvalVarRef::Local(name.clone()),
                     _ => return self.err_nyi("variable reference type"),
                 }
                 .bind::<{ STRICT }>(vec![]),
@@ -520,6 +521,14 @@ impl<'c> EvaluatorPlanner<'c> {
                 let args = plan_args(&[value, from, to]);
                 ("between", EvalBetweenExpr {}.bind::<{ STRICT }>(args))
             }
+            ValueExpr::OverlapsExpr(o) => (
+                "overlaps",
+                Ok(Box::new(EvalOverlapsExpr {
+                    lhs: self.plan_value::<{ STRICT }>(o.lhs.as_ref()),
+                    rhs: self.plan_value::<{ STRICT }>(o.rhs.as_ref()),
+                    strict: STRICT,
+                }) as Box<dyn EvalExpr>),
+            ),
             ValueExpr::PatternMatchExpr(PatternMatchExpr { value, pattern }) => {
                 let expr = match pattern {
                     Pattern::Like(logical::LikeMatch { pattern, escape }) => {
@@ -541,13 +550,59 @@ impl<'c> EvaluatorPlanner<'c> {
                 ("pattern expr", expr)
             }
             ValueExpr::GraphMatch(graph_match) => {
-                let GraphMatchExpr { value, pattern } = graph_match.as_ref();
+                let GraphMatchExpr {
+                    value,
+                    pattern,
+                    output,
+                    variables,
+                    ..
+                } = graph_match.as_ref();
                 let args = plan_args(&[value]);
-                let expr = match self.plan_graph_plan::<{ STRICT }>(pattern) {
-                    Ok(pattern) => EvalGraphMatch::new(pattern).bind::<{ STRICT }>(args),
-                    Err(e) => Ok(self.err(e) as Box<dyn EvalExpr>),
+                let expr = match (output, self.plan_graph_plan::<{ STRICT }>(pattern)) {
+                    (_, Err(e)) => Ok(self.err(e) as Box<dyn EvalExpr>),
+                    (GraphMatchOutput::Payloads, Ok(pattern)) => {
+                        EvalGraphMatch::new(pattern).bind::<{ STRICT }>(args)
+                    }
+                    (GraphMatchOutput::Columns(columns), Ok(pattern)) => {
+                        let columns = columns
+                            .iter()
+                            .map(|c| (c.name.clone(), self.plan_value::<{ STRICT }>(&c.expr)))
+                            .collect();
+                        EvalGraphMatch::with_columns(pattern, variables.clone(), columns)
+                            .bind::<{ STRICT }>(args)
+                    }
+                    _ => return self.err_nyi("graph match output"),
                 };
                 ("graphmatch expr", expr)
+            }
+            ValueExpr::GraphElementCall(call) => {
+                let args = call
+                    .args
+                    .iter()
+                    .map(|a| (a.name.clone(), GraphVarIndex(a.index)))
+                    .collect();
+                let func = match &call.func {
+                    logical::GraphElementFn::ElementId => ElementFn::ElementId,
+                    logical::GraphElementFn::Same => ElementFn::Same,
+                    logical::GraphElementFn::AllDifferent => ElementFn::AllDifferent,
+                    logical::GraphElementFn::PropertyExists(name) => {
+                        ElementFn::PropertyExists(name.clone())
+                    }
+                    logical::GraphElementFn::IsLabeled(label) => {
+                        match self.plan_label_filter::<{ STRICT }>(label) {
+                            Ok(label) => ElementFn::IsLabeled(label),
+                            Err(e) => return self.err(e),
+                        }
+                    }
+                    logical::GraphElementFn::IsDirected => ElementFn::IsDirected,
+                    logical::GraphElementFn::IsSourceOf => ElementFn::IsSourceOf,
+                    logical::GraphElementFn::IsDestinationOf => ElementFn::IsDestinationOf,
+                    _ => return self.err_nyi("graph element function"),
+                };
+                (
+                    "graph element function",
+                    Ok(Box::new(EvalGraphElementCall::new(func, args)) as Box<dyn EvalExpr>),
+                )
             }
             ValueExpr::SubQueryExpr(expr) => (
                 "subquery",
@@ -905,6 +960,7 @@ impl<'c> EvaluatorPlanner<'c> {
         Ok(match pattern {
             logical::graph::LabelFilter::Always => physical::LabelFilter::Always,
             logical::graph::LabelFilter::Never => physical::LabelFilter::Never,
+            logical::graph::LabelFilter::AnyLabel => physical::LabelFilter::AnyLabel,
             logical::graph::LabelFilter::Named(n) => physical::LabelFilter::Named(n.clone()),
             logical::graph::LabelFilter::Negated(inner) => physical::LabelFilter::Negated(
                 Box::new(self.plan_label_filter::<{ STRICT }>(inner)?),
@@ -1071,6 +1127,37 @@ impl<'c> EvaluatorPlanner<'c> {
                     .collect();
                 physical::PathPatternMatch::Concat(matches?, ValueFilter::Always, path_mode)
             }
+            logical::graph::PathPatternMatch::Graph(g) => {
+                let patterns: Result<Vec<_>, _> = g
+                    .patterns
+                    .iter()
+                    .map(|p| match p {
+                        // The logical planner never nests graph patterns; a plan built by hand
+                        // or deserialized can, and evaluating one would match nothing.
+                        logical::graph::PathPatternMatch::Graph(_) => {
+                            Err(PlanningError::IllegalState(
+                                "a graph pattern cannot hold another graph pattern".into(),
+                            ))
+                        }
+                        p => self.plan_path_pattern_match::<{ STRICT }>(p),
+                    })
+                    .collect();
+                let match_mode = match g.match_mode {
+                    logical::graph::MatchMode::RepeatableElements => {
+                        physical::MatchMode::RepeatableElements
+                    }
+                    logical::graph::MatchMode::DifferentEdges => {
+                        physical::MatchMode::DifferentEdges
+                    }
+                    _ => return Err(PlanningError::NotYetImplemented("graph match mode".into())),
+                };
+                physical::PathPatternMatch::Graph(physical::GraphPatternMatch {
+                    patterns: patterns?,
+                    filter: self.plan_value_filter::<{ STRICT }>(&g.filter)?,
+                    match_mode,
+                    join: g.join_plan(),
+                })
+            }
             _ => {
                 return Err(PlanningError::NotYetImplemented(
                     "graph path pattern".into(),
@@ -1105,7 +1192,8 @@ fn plan_lit(lit: &Lit) -> Result<Value, PlanningError> {
         Lit::Double(f) => Value::from(*f),
         Lit::Bool(b) => Value::from(*b),
         Lit::String(s) => Value::from(s.as_ref()),
-        Lit::DateTime(dt) => Value::DateTime(Box::new(dt.clone())),
+        Lit::DateTime(dt) => Value::from(dt.clone()),
+        Lit::Interval(i) => Value::from(*i),
         Lit::Variant(contents, _typ) => {
             let ion_typ = BoxedIonType::default().to_dyn_type_tag();
             let variant = Variant::new(contents.clone(), ion_typ)
@@ -1173,5 +1261,40 @@ mod tests {
         assert!(plan.is_err());
         let planning_errs = plan.expect_err("Expect errs").errors;
         assert_eq!(planning_errs.len(), 2);
+    }
+
+    #[test]
+    fn a_nested_graph_pattern_is_rejected() {
+        use logical::graph::{
+            BindSpec, GraphPatternMatch, LabelFilter, MatchMode, NodeFilter, NodeMatch,
+            PathPatternMatch, ValueFilter,
+        };
+        let node = PathPatternMatch::Node(NodeMatch {
+            binder: BindSpec("x".to_string()),
+            spec: NodeFilter {
+                label: LabelFilter::Always,
+                filter: ValueFilter::Always,
+            },
+        });
+        let inner = PathPatternMatch::Graph(GraphPatternMatch::new(
+            vec![node.clone()],
+            ValueFilter::Always,
+            MatchMode::RepeatableElements,
+        ));
+        let outer = PathPatternMatch::Graph(GraphPatternMatch::new(
+            vec![node, inner],
+            ValueFilter::Always,
+            MatchMode::RepeatableElements,
+        ));
+        let catalog = PartiqlCatalog::default().to_shared_catalog();
+        let mut planner = EvaluatorPlanner::new(EvaluationMode::Permissive, &catalog);
+        let err = planner
+            .plan_path_pattern_match::<false>(&outer)
+            .expect_err("a nested graph pattern");
+        assert_eq!(
+            err.to_string(),
+            PlanningError::IllegalState("a graph pattern cannot hold another graph pattern".into())
+                .to_string()
+        );
     }
 }
