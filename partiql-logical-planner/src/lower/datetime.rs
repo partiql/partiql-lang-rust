@@ -15,9 +15,10 @@
 //! digits (`TIME (2) '01:23:45.678'` is `01:23:45.68`), carrying into the seconds and on (a
 //! `TIME` past midnight wraps to `00:00:00`; a `TIMESTAMP` moves to the next day). Without one,
 //! the value keeps the fraction as written, its digits past the ninth dropped. The plan's value
-//! carries no precision. Text not of
-//! these forms, a date or time that does not exist (`2023-02-29`, `24:00:00`), an offset of
-//! `-00:00` and an offset beyond 18 hours are literal errors.
+//! carries no precision.
+//!
+//! Text not of these forms, a date or time that does not exist (`2023-02-29`, `24:00:00`), an
+//! offset of `-00:00` and an offset beyond 18 hours are literal errors.
 
 use partiql_ast::ast::{self, CustomTypeParam, CustomTypePart, Lit};
 use partiql_logical::Type;

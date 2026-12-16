@@ -839,7 +839,19 @@ fn strict_limit_offset_counts() {
 
 /// The error a query (over no tables) raises in strict mode.
 fn strict_error(query: &str) -> String {
-    error_in(query, EvaluationMode::Strict)
+    let parsed = Parser::default().parse(query).expect("parse failed");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
+    let logical = planner.lower(&parsed).expect("lower failed");
+    let context = CompilationContext::new();
+    let compiled = PlanCompiler::new(&context, EvaluationMode::Strict)
+        .compile(&logical)
+        .expect("compile failed");
+    let mut vm = PartiQLVM::new(compiled, &ExecutionContext::new()).expect("VM creation failed");
+    let ExecutionResult::Query(mut iter) = vm.execute().expect("execute failed");
+    // The error may follow rows (a set operator's right operand fails after its left's rows)
+    let err = iter.find_map(|row| row.err());
+    format!("{err:?}")
 }
 
 /// The error a query (over no tables) raises in `mode`, when compiled or when run.
