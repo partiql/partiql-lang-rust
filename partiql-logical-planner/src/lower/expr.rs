@@ -103,6 +103,7 @@ impl Lowerer<'_> {
             Expr::GraphMatch(graph_match) => {
                 self.lower_graph_match(&graph_match.node, cx, GraphForm::Match)?
             }
+            Expr::GraphElementCall(_) => return Err(nyi("graph element functions")),
             Expr::Query(query) => {
                 let subquery = self.lower_subquery(&query.node, cx.scope)?;
                 // A SQL-style `SELECT` (a list or `*`) in a single-value position is coerced to

@@ -432,6 +432,8 @@ pub enum Expr {
     WindowCall(AstNode<WindowCall>),
     /// <expr> MATCH <graph_pattern>
     GraphMatch(Box<AstNode<GraphMatch>>),
+    /// A graph element function or predicate, such as `ELEMENT_ID(x)` or `x IS LABELED L`
+    GraphElementCall(AstNode<GraphElementCall>),
 
     /// Query, e.g. `UNION` | `EXCEPT` | `INTERSECT` | `SELECT` and their parts.
     Query(AstNode<Query>),
@@ -463,6 +465,7 @@ impl IdAnnotated<NodeId> for Expr {
             Expr::CallAgg(c) => c.id(),
             Expr::WindowCall(w) => w.id(),
             Expr::GraphMatch(g) => g.id(),
+            Expr::GraphElementCall(g) => g.id(),
             Expr::Query(q) => q.id(),
             Expr::Error => unreachable!(),
         }

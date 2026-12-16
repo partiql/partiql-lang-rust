@@ -3496,6 +3496,75 @@ mod tests {
             );
         }
 
+        /// The element call that `q`, a bare expression, parses to.
+        fn element_call(q: &str) -> ast::GraphElementCall {
+            match parse_expr(q) {
+                ast::Expr::GraphElementCall(call) => call.node,
+                other => panic!("{q}: not an element call: {other:?}"),
+            }
+        }
+
+        #[track_caller]
+        fn syntax_error(q: &str, message: &str) {
+            let err = parse_partiql(q).expect_err("a syntax error");
+            let text = format!("{err:?}");
+            assert!(text.contains(message), "{q}: {text}");
+        }
+
+        /// `ELEMENT_ID`, `SAME`, `ALL_DIFFERENT` and `PROPERTY_EXISTS` (SQL/PGQ §6.6, §8.5,
+        /// §8.6, §8.8) take expressions, which the graph analysis pass checks.
+        #[test]
+        fn element_functions() {
+            let call = element_call("ELEMENT_ID(x)");
+            assert_eq!(call.func, ast::GraphElementFn::ElementId);
+            assert_eq!(call.args.len(), 1);
+            let call = element_call("ELEMENT_ID(x.id)");
+            assert!(matches!(*call.args[0], ast::Expr::Path(_)));
+
+            assert_eq!(element_call("SAME(x, y)").func, ast::GraphElementFn::Same);
+            assert_eq!(element_call("SAME(x, e, y)").args.len(), 3);
+            assert_eq!(
+                element_call("all_different(a, b, c)").func,
+                ast::GraphElementFn::AllDifferent
+            );
+
+            let call = element_call("PROPERTY_EXISTS(x, name)");
+            let ast::GraphElementFn::PropertyExists(name) = call.func else {
+                panic!("PROPERTY_EXISTS");
+            };
+            assert_eq!(name.value, "name");
+            assert_eq!(name.case, ast::CaseSensitivity::CaseInsensitive);
+            let ast::GraphElementFn::PropertyExists(name) =
+                element_call(r#"PROPERTY_EXISTS(x, "Name")"#).func
+            else {
+                panic!("PROPERTY_EXISTS");
+            };
+            assert_eq!(name.value, "Name");
+            assert_eq!(name.case, ast::CaseSensitivity::CaseSensitive);
+
+            for q in [
+                "SELECT ELEMENT_ID(x) AS id FROM t",
+                "SELECT SAME(x, y), ALL_DIFFERENT(x, e, y) FROM t WHERE PROPERTY_EXISTS(x, \"p\")",
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        /// `SAME` and `ALL_DIFFERENT` take two or more element variables (§8.5, §8.6).
+        #[test]
+        fn element_functions_need_arguments() {
+            syntax_error("SAME()", "SAME needs at least two element variables");
+            syntax_error("SAME(x)", "SAME needs at least two element variables");
+            syntax_error(
+                "ALL_DIFFERENT(x)",
+                "ALL_DIFFERENT needs at least two element variables",
+            );
+            assert!(parse_partiql("ELEMENT_ID()").is_err());
+            assert!(parse_partiql("ELEMENT_ID(x, y)").is_err());
+            assert!(parse_partiql("PROPERTY_EXISTS(x)").is_err());
+            assert!(parse_partiql("PROPERTY_EXISTS(x, 'p')").is_err());
+        }
+
         #[test]
         fn no_labels() {
             parse!(r#"SELECT 1 FROM GRAPH_TABLE (my_graph MATCH ())"#);

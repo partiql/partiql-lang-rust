@@ -1571,6 +1571,43 @@ WindowPartitionBy: Vec<Box<ast::Expr>> = {
 
 ExprTerm: Synth<ast::Expr> = {
     <s:SubQuery> => Synth::parenthesized(s),
+    // Graph element functions and predicates (SQL/PGQ §6.6, §8.5, §8.6, §8.8). The arguments
+    // are expressions so that the graph analysis pass can say what is wrong with one that is
+    // not an element variable.
+    <lo:@L> "ELEMENT_ID" "(" <arg:ExprQuery> ")" <hi:@R> =>
+        Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+            func: ast::GraphElementFn::ElementId,
+            args: vec![arg],
+        }, lo..hi))),
+    <lo:@L> "SAME" "(" <args:CommaSepStar<ExprQuery>> ")" <hi:@R> =>? {
+        if args.len() < 2 {
+            return Err(lpop::ParseError::User{ error: ParseError::SyntaxError(
+                "SAME needs at least two element variables".to_string()
+                    .to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            });
+        }
+        Ok(Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+            func: ast::GraphElementFn::Same,
+            args,
+        }, lo..hi))))
+    },
+    <lo:@L> "ALL_DIFFERENT" "(" <args:CommaSepStar<ExprQuery>> ")" <hi:@R> =>? {
+        if args.len() < 2 {
+            return Err(lpop::ParseError::User{ error: ParseError::SyntaxError(
+                "ALL_DIFFERENT needs at least two element variables".to_string()
+                    .to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            });
+        }
+        Ok(Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+            func: ast::GraphElementFn::AllDifferent,
+            args,
+        }, lo..hi))))
+    },
+    <lo:@L> "PROPERTY_EXISTS" "(" <arg:ExprQuery> "," <name:Identifier> ")" <hi:@R> =>
+        Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+            func: ast::GraphElementFn::PropertyExists(name),
+            args: vec![arg],
+        }, lo..hi))),
     <lo:@L> <lit:Literal> <hi:@R> => Synth::lit(ast::Expr::Lit( state.node(lit, lo..hi) )),
     <v:VarRefExpr> => Synth::empty(v),
     <m:ExprTermMap> => Synth::empty(m),
