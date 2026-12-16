@@ -1,0 +1,87 @@
+use crate::common::{eval_query, TestError};
+use partiql_eval::plan::EvaluationMode;
+use partiql_value::Value;
+
+mod common;
+mod overlaps_cases;
+
+#[track_caller]
+fn value(statement: &str, mode: EvaluationMode) -> Value {
+    match eval_query(statement, mode) {
+        Ok(evaluated) => evaluated.result,
+        Err(err) => panic!("`{statement}` failed: {err:?}"),
+    }
+}
+
+/// Each case of [`overlaps_cases::VALUES`] has its expected value in both modes.
+#[test]
+fn overlaps_cases() {
+    for (group, cases) in overlaps_cases::VALUES {
+        for (query, expected) in cases {
+            let want = value(expected, EvaluationMode::Permissive);
+            for (mode, name) in [
+                (EvaluationMode::Permissive, "permissive"),
+                (EvaluationMode::Strict, "strict"),
+            ] {
+                assert_eq!(value(query, mode), want, "{group}: `{query}` ({name})");
+            }
+        }
+    }
+}
+
+/// Each case of [`overlaps_cases::DATA_ERRORS`] is MISSING, and an error in strict mode.
+#[test]
+fn overlaps_data_errors() {
+    for (query, _) in overlaps_cases::DATA_ERRORS {
+        assert_eq!(
+            value(query, EvaluationMode::Permissive),
+            Value::Missing,
+            "`{query}`"
+        );
+        match eval_query(query, EvaluationMode::Strict) {
+            Err(TestError::Eval(err)) => {
+                let err = format!("{err:?}");
+                assert!(err.contains("OVERLAPS: "), "`{query}` (strict): {err}");
+            }
+            other => panic!("`{query}` (strict): expected an evaluation error, got {other:?}"),
+        }
+    }
+}
+
+/// An interval literal is a value of its own: displayed as a literal that reads back, and
+/// equal to another of the same kind and amount, as SQL compares intervals.
+#[test]
+fn interval_values() {
+    let v = |q| value(q, EvaluationMode::Permissive);
+    assert_eq!(
+        v("INTERVAL '-999:59:59.123456789' HOUR(3) TO SECOND(9)").to_string(),
+        "INTERVAL '-41 15:59:59.123456789' DAY TO SECOND(9)"
+    );
+    assert_eq!(v("INTERVAL '1' YEAR"), v("INTERVAL '12' MONTH"));
+    assert_eq!(
+        v("INTERVAL '1' DAY"),
+        v("INTERVAL '24:00' HOUR(2) TO MINUTE")
+    );
+    assert_ne!(v("INTERVAL '0' DAY"), v("INTERVAL '0' MONTH"));
+    assert_eq!(
+        v("INTERVAL '1' DAY < INTERVAL '25' HOUR"),
+        Value::Boolean(true)
+    );
+    // A year-month and a day-time interval do not compare.
+    assert_eq!(v("INTERVAL '1' DAY < INTERVAL '1' MONTH"), Value::Missing);
+    let printed = v("INTERVAL '2-6' YEAR TO MONTH").to_string();
+    assert_eq!(v(&printed), v("INTERVAL '2-6' YEAR TO MONTH"), "{printed}");
+}
+
+/// The legacy evaluator keeps nanoseconds, so a period ending a nanosecond after another
+/// starts overlaps it (the VM keeps microseconds).
+#[test]
+fn a_period_keeps_its_nanoseconds() {
+    assert_eq!(
+        value(
+            "(TIMESTAMP '2023-01-01 00:00:00', INTERVAL '0.000000001' SECOND(2, 9)) OVERLAPS (TIMESTAMP '2023-01-01 00:00:00.000000001', NULL)",
+            EvaluationMode::Permissive
+        ),
+        Value::Null
+    );
+}

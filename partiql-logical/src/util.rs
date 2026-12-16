@@ -19,9 +19,8 @@ impl From<Value> for Lit {
             Value::Blob(_bytes) => {
                 todo!("Value to Lit: Blob")
             }
-            Value::DateTime(_dt) => {
-                todo!("Value to Lit: DateTime")
-            }
+            Value::DateTime(dt) => Lit::DateTime(*dt),
+            Value::Interval(i) => Lit::Interval(*i),
             Value::List(list) => (*list).into(),
             Value::Bag(bag) => (*bag).into(),
             Value::Tuple(tuple) => (*tuple).into(),

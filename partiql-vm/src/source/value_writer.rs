@@ -115,6 +115,12 @@ impl<'w, 'a> RegisterWriter<'w, 'a> {
         self.write_to_slot(slot, ValueRef::Timestamp(value))
     }
 
+    /// Write an interval to the specified slot
+    #[inline]
+    pub fn write_interval(&mut self, slot: SlotId, value: partiql_value::Interval) -> Result<()> {
+        self.write_to_slot(slot, ValueRef::Interval(value))
+    }
+
     /// Internal helper for slot-targeted writes with bounds checking
     #[inline]
     fn write_to_slot(&mut self, slot: SlotId, value: ValueRef<'a>) -> Result<()> {
@@ -355,6 +361,12 @@ impl<'w, 'a> ValueWriter<'w, 'a> {
     #[inline]
     pub fn put_timestamp(&mut self, value: crate::value::Timestamp) -> Result<()> {
         self.put_scalar(ValueRef::Timestamp(value))
+    }
+
+    /// Put an interval
+    #[inline]
+    pub fn put_interval(&mut self, value: partiql_value::Interval) -> Result<()> {
+        self.put_scalar(ValueRef::Interval(value))
     }
 
     // =========================================================================

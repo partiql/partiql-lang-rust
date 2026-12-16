@@ -49,6 +49,8 @@ fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool) -> Ordering {
         (ValueRef::Date(a), ValueRef::Date(b)) => a.cmp(b),
         (ValueRef::Time(a), ValueRef::Time(b)) => a.key().cmp(&b.key()),
         (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => a.key().cmp(&b.key()),
+        // Year-month intervals before day-time ones, as in the legacy evaluator
+        (ValueRef::Interval(a), ValueRef::Interval(b)) => a.cmp(b),
         (ValueRef::List(_) | ValueRef::Tuple(_) | ValueRef::Bag(_), _) if same_type(a, b) => {
             // Nested values sort with the same NULL order; bags and tuples are put in a
             // canonical order first, which puts NULLs low
@@ -159,6 +161,10 @@ impl<'a> EqOperand<'a> {
             (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => {
                 ValueRef::Bool(a.compare(b) == Some(Ordering::Equal))
             }
+            // Intervals of the two kinds are never equal
+            (ValueRef::Interval(a), ValueRef::Interval(b)) => {
+                ValueRef::Bool(a.compare(&b) == Some(Ordering::Equal))
+            }
             // A list's or bag's key has its elements, so lengths that differ settle it
             (ValueRef::List(a), ValueRef::List(b)) | (ValueRef::Bag(a), ValueRef::Bag(b))
                 if a.len() != b.len() =>
@@ -194,6 +200,7 @@ pub(crate) fn type_name(value: &ValueRef<'_>) -> &'static str {
         ValueRef::Date(_) => "date",
         ValueRef::Time(_) => "time",
         ValueRef::Timestamp(_) => "timestamp",
+        ValueRef::Interval(_) => "interval",
         ValueRef::List(_) => "list",
         ValueRef::Bag(_) => "bag",
         ValueRef::Tuple(_) => "tuple",
@@ -247,6 +254,10 @@ pub(crate) fn order<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) ->
         }
         (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => {
             a.compare(b).map_or(Order::Incomparable, Order::Ordered)
+        }
+        // A year-month interval and a day-time one don't compare
+        (ValueRef::Interval(a), ValueRef::Interval(b)) => {
+            a.compare(&b).map_or(Order::Incomparable, Order::Ordered)
         }
         (ValueRef::List(_), ValueRef::List(_))
         | (ValueRef::Bag(_), ValueRef::Bag(_))
@@ -303,6 +314,7 @@ pub(crate) fn eqg_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
         (ValueRef::Date(a), ValueRef::Date(b)) => a.cmp(b),
         (ValueRef::Time(a), ValueRef::Time(b)) => a.key().cmp(&b.key()),
         (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => a.key().cmp(&b.key()),
+        (ValueRef::Interval(a), ValueRef::Interval(b)) => a.cmp(b),
         (ValueRef::Variant(a, a_type), ValueRef::Variant(b, b_type)) => {
             (a_type, a).cmp(&(b_type, b))
         }
@@ -421,6 +433,10 @@ fn write_key(key: &ValueRef<'_>, state: &mut impl Hasher) {
             state.write_u8(12);
             t.key().hash(state);
         }
+        ValueRef::Interval(i) => {
+            state.write_u8(13);
+            i.hash(state);
+        }
         ValueRef::Variant(bytes, type_name) => {
             state.write_u8(9);
             type_name.hash(state);
@@ -489,13 +505,14 @@ fn type_rank(v: &ValueRef<'_>) -> u8 {
         ValueRef::Date(_) => 3,
         ValueRef::Time(_) => 4,
         ValueRef::Timestamp(_) => 5,
-        ValueRef::Str(_) => 6,
-        ValueRef::Bytes(_) => 7,
-        ValueRef::List(_) => 8,
-        ValueRef::Tuple(_) => 9,
-        ValueRef::Bag(_) => 10,
+        ValueRef::Interval(_) => 6,
+        ValueRef::Str(_) => 7,
+        ValueRef::Bytes(_) => 8,
+        ValueRef::List(_) => 9,
+        ValueRef::Tuple(_) => 10,
+        ValueRef::Bag(_) => 11,
         // Not decoded: an Ion variant orders after every other type
-        ValueRef::Variant(_, _) => 11,
+        ValueRef::Variant(_, _) => 12,
     }
 }
 

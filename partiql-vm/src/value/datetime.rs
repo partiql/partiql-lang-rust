@@ -267,7 +267,8 @@ impl Timestamp {
         )
     }
 
-    /// The timestamp, if its local date is in the years -9999 to 9999.
+    /// The timestamp, if its local date is in range (`MIN_DAYS` to `MAX_DAYS`, about 290,000
+    /// years either side of 1970).
     fn new(micros: i64, offset: Offset, precision: u8) -> Option<Timestamp> {
         let local = micros.checked_add(offset.micros())?;
         let days = local.div_euclid(MICROS_PER_DAY);

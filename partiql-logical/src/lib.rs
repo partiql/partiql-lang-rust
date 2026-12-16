@@ -19,7 +19,7 @@ pub mod graph;
 
 use ordered_float::OrderedFloat;
 use partiql_common::catalog::ObjectId;
-use partiql_value::BindingsName;
+use partiql_value::{BindingsName, DateTime, Interval};
 /// # Examples
 /// ```
 /// use partiql_logical::{BinaryOp, BindingsOp, LogicalPlan, PathComponent, ProjectValue, Scan, ValueExpr, VarRefType};
@@ -520,6 +520,7 @@ pub enum ValueExpr {
     ListExpr(ListExpr),
     BagExpr(BagExpr),
     BetweenExpr(BetweenExpr),
+    OverlapsExpr(OverlapsExpr),
     PatternMatchExpr(PatternMatchExpr),
     SubQueryExpr(SubQueryExpr),
     SimpleCase(SimpleCase),
@@ -551,6 +552,10 @@ pub enum Lit {
     Struct(Vec<(String, Lit)>),
     Bag(Vec<Lit>),
     List(Vec<Lit>),
+    /// A `DATE`, `TIME [WITH TIME ZONE]` or `TIMESTAMP [WITH TIME ZONE]` literal.
+    DateTime(DateTime),
+    /// An `INTERVAL` literal.
+    Interval(Interval),
 }
 // TODO we should replace this enum with some identifier that can be looked up in a symtab/funcregistry?
 /// Represents logical plan's unary operators.
@@ -656,6 +661,24 @@ pub struct BetweenExpr {
     pub value: Box<ValueExpr>,
     pub from: Box<ValueExpr>,
     pub to: Box<ValueExpr>,
+}
+
+/// The `OVERLAPS` predicate, `lhs OVERLAPS rhs`, where each side is a period: a list or bag of
+/// two values, a start datetime and either an end datetime or an interval (SQL:2023 8.14).
+/// Built with [`OverlapsExpr::new`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct OverlapsExpr {
+    pub lhs: Box<ValueExpr>,
+    pub rhs: Box<ValueExpr>,
+}
+
+impl OverlapsExpr {
+    /// `lhs OVERLAPS rhs`.
+    pub fn new(lhs: Box<ValueExpr>, rhs: Box<ValueExpr>) -> Self {
+        OverlapsExpr { lhs, rhs }
+    }
 }
 
 /// Represents a `PartiQL` Pattern Match expression, e.g. `'foo' LIKE 'foo'`.

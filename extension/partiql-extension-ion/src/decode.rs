@@ -1,14 +1,17 @@
 use delegate::delegate;
 use ion_rs_old::{Decimal, Int, IonError, IonReader, IonType, StreamItem, Symbol};
 use once_cell::sync::Lazy;
-use partiql_value::{Bag, DateTime, EdgeSpec, Graph, List, SimpleGraph, Tuple, Value, Variant};
+use partiql_value::{
+    Bag, DateTime, EdgeSpec, Graph, Interval, List, SimpleGraph, Tuple, Value, Variant,
+};
 use regex::RegexSet;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::HashSet;
 
 use crate::boxed_ion::BoxedIonType;
 use crate::common::{
-    Encoding, BAG_ANNOT, BOXED_ION_ANNOT, DATE_ANNOT, GRAPH_ANNOT, MISSING_ANNOT,
+    Encoding, BAG_ANNOT, BOXED_ION_ANNOT, DATE_ANNOT, GRAPH_ANNOT, INTERVAL_DT_ANNOT,
+    INTERVAL_DT_KEYS, INTERVAL_SIGN_KEY, INTERVAL_YM_ANNOT, INTERVAL_YM_KEYS, MISSING_ANNOT,
     RE_SET_TIME_PARTS, TIME_ANNOT, TIME_PARTS_HOUR, TIME_PARTS_MINUTE, TIME_PARTS_SECOND,
     TIME_PARTS_TZ_HOUR, TIME_PARTS_TZ_MINUTE,
 };
@@ -353,6 +356,87 @@ where
     }
     reader.step_out()?;
     Ok(tuple.into())
+}
+
+/// An interval written as a struct of `keys` (`years`, `months`, or `days` to `nanos`) and an
+/// optional `sign` (`"+"` or `"-"`), each field optional, as partiql-tests writes them: an
+/// absent field is 0 and an absent sign `+`. A field's value is a non-negative integer; it need
+/// not be normalized (`{months: 14}` is a year and two months).
+fn decode_interval<R>(reader: &mut R, keys: &[&str]) -> IonDecodeResult
+where
+    R: IonReader<Item = StreamItem, Symbol = Symbol>,
+{
+    let err = |why: &str| IonDecodeError::ConversionError(format!("interval: {why}"));
+    let mut negative = None;
+    let mut values: Vec<Option<u64>> = vec![None; keys.len()];
+    reader.step_in()?;
+    loop {
+        let typ = match reader.next()? {
+            StreamItem::Value(typ) => typ,
+            StreamItem::Null(_) => return Err(err("a field is null")),
+            StreamItem::Nothing => break,
+        };
+        let name = reader.field_name()?;
+        let name = name.text_or_error()?;
+        if name == INTERVAL_SIGN_KEY {
+            if negative.is_some() || typ != IonType::String {
+                return Err(err("`sign` must be one string, \"+\" or \"-\""));
+            }
+            negative = Some(match reader.read_str()? {
+                "+" => false,
+                "-" => true,
+                _ => return Err(err("`sign` must be \"+\" or \"-\"")),
+            });
+            continue;
+        }
+        let slot = keys
+            .iter()
+            .position(|k| *k == name)
+            .and_then(|i| values.get_mut(i))
+            .filter(|v| v.is_none())
+            .ok_or_else(|| err(&format!("unexpected or repeated field `{name}`")))?;
+        let value = match typ {
+            IonType::Int => match reader.read_int()? {
+                Int::I64(i) => u64::try_from(i).ok(),
+                Int::BigInt(_) => None,
+            },
+            _ => None,
+        };
+        *slot =
+            Some(value.ok_or_else(|| err(&format!("`{name}` must be a non-negative integer")))?);
+    }
+    reader.step_out()?;
+
+    let values: Vec<u128> = values.iter().map(|v| u128::from(v.unwrap_or(0))).collect();
+    let overflow = || err("out of range");
+    let interval = if keys.len() == INTERVAL_YM_KEYS.len() {
+        let months = values[0]
+            .checked_mul(12)
+            .and_then(|m| m.checked_add(values[1]))
+            .and_then(|m| i64::try_from(m).ok())
+            .ok_or_else(overflow)?;
+        Interval::from_months(months)
+    } else {
+        let scales: [u128; 5] = [
+            86_400_000_000_000,
+            3_600_000_000_000,
+            60_000_000_000,
+            1_000_000_000,
+            1,
+        ];
+        values
+            .iter()
+            .zip(scales)
+            .try_fold(0u128, |sum, (v, s)| v.checked_mul(s)?.checked_add(sum))
+            .and_then(|n| i128::try_from(n).ok())
+            .and_then(Interval::from_nanos)
+            .ok_or_else(overflow)?
+    };
+    Ok(Value::from(if negative == Some(true) {
+        interval.checked_neg().ok_or_else(overflow)?
+    } else {
+        interval
+    }))
 }
 
 struct PartiqlEncodedIonValueDecoder {
@@ -802,6 +886,10 @@ where
             self.decode_time(reader)
         } else if has_annotation(reader, GRAPH_ANNOT) {
             self.decode_graph(reader)
+        } else if has_annotation(reader, INTERVAL_YM_ANNOT) {
+            decode_interval(reader, &INTERVAL_YM_KEYS)
+        } else if has_annotation(reader, INTERVAL_DT_ANNOT) {
+            decode_interval(reader, &INTERVAL_DT_KEYS)
         } else {
             decode_struct(self, reader)
         }

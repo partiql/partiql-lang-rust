@@ -7,6 +7,7 @@
 
 mod cast;
 mod expr;
+mod literal;
 mod scope;
 #[cfg(test)]
 mod tests;

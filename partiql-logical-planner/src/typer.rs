@@ -4,8 +4,8 @@ use partiql_ast::ast::{CaseSensitivity, SymbolPrimitive};
 use partiql_catalog::catalog::SharedCatalog;
 use partiql_logical::{BindingsOp, Lit, LogicalPlan, OpId, PathComponent, ValueExpr, VarRefType};
 use partiql_types::{
-    type_array, type_bag, type_bool, type_decimal, type_dynamic, type_float64, type_int,
-    type_string, type_struct, ArrayType, BagType, PartiqlShape, PartiqlShapeBuilder,
+    type_array, type_bag, type_bool, type_datetime, type_decimal, type_dynamic, type_float64,
+    type_int, type_string, type_struct, ArrayType, BagType, PartiqlShape, PartiqlShapeBuilder,
     ShapeResultError, Static, StructConstraint, StructField, StructType,
 };
 use partiql_value::BindingsName;
@@ -376,6 +376,7 @@ impl<'c> PlanTyper<'c> {
                     Lit::Struct(_) => type_struct!(self.bld),
                     Lit::Bag(_) => type_bag!(self.bld),
                     Lit::List(_) => type_array!(self.bld),
+                    Lit::DateTime(_) => type_datetime!(self.bld),
                     _ => {
                         self.errors
                             .push(TypingError::NotYetImplemented("literal variant".into()));
