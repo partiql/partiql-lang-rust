@@ -15,15 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: graph patterns stop after `EvalContext::max_graph_bindings` units of work, default 1,000,000, per evaluation of a graph match; the error is fatal, also in PERMISSIVE mode ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - *BREAKING* partiql-eval: an `EvalContext` whose `errors` returns a copy, rather than taking the errors, must override the new `EvalContext::has_fatal_error` ([#861](https://github.com/partiql/partiql-lang-rust/pull/861)).
 - *BREAKING* partiql-logical-planner: `(TRAIL (a)-[e]->(b))-[f]->(c)` is now an error; results changed in release builds, which applied or dropped the inner TRAIL ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
-- partiql-eval: graph paths expand through an adjacency index, reading only each node's own edges, instead of scanning every edge per step ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
-- partiql-ast-passes: the error for an element variable outside a property reference now also names element functions, such as `ELEMENT_ID(x)` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
-- *BREAKING* partiql-ast-passes: `GRAPH_TABLE` without `COLUMNS` (G905) is not supported. Add `COLUMNS (x.owner AS owner)`, or write `(g MATCH (x))` without it ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
+- *BREAKING* partiql-ast-passes: `GRAPH_TABLE` without `COLUMNS` is not supported. Add `COLUMNS (x.owner AS owner)`, or write `(g MATCH (x))` without it ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
 - *BREAKING* partiql-logical: `GraphMatchExpr` is `#[non_exhaustive]` with a new `output` field; build it with `GraphMatchExpr::new`. Serialized plans change shape ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
-- partiql-logical: `VarRefType::GraphElement` marks a reference to a `GRAPH_TABLE` element variable ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
-- partiql-logical-planner: with dynamic name resolution, an unqualified name in a graph WHERE now also finds earlier FROM items ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
-- partiql-ast: visitors now visit the expressions of a graph match's `COLUMNS` ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
 - *BREAKING* partiql-value: a node and an edge in one graph can no longer share an id (SQL/PGQ §6.6). Ion `$graph::` literals that do this now fail to decode with an error naming the id. Give the edge its own id ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 - *BREAKING* partiql-value: `GElem` gains an `id` field and `GElem::new(value, labels)` becomes `GElem::new(id, value, labels)`. Build graphs with `GraphBuilder` or `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
+- partiql-eval: graph paths expand through an adjacency index, reading only each node's own edges, instead of scanning every edge per step ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- partiql-ast-passes: the error for an element variable outside a property reference now also names element functions, such as `ELEMENT_ID(x)` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
+- partiql-logical-planner: with dynamic name resolution, an unqualified name in a graph WHERE now also finds earlier FROM items ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
+- partiql-ast: visitors now visit the expressions of a graph match's `COLUMNS` ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
 - partiql-vm, pqlite: a result row leaves out an attribute whose value is MISSING (`{x: MISSING}` is now `{}`), so CTAS and INSERT store `{}`; tables written by an earlier build keep `x: MISSING` ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
 - partiql-irgen (EXPERIMENTAL): an interval literal whose string does not match its qualifier (`INTERVAL '1-2' DAY`) is now reported as `INTERNAL_ERROR`, as the reference typing results do, where it was `NOT_IMPLEMENTED` ([#768](https://github.com/partiql/partiql-lang-rust/issues/768)).
 - *BREAKING* partiql-ast: `ast::List` and `ast::ListLit` gain a `kind: ListKind` field (`Array` for `[a, b]`, `Row` for `(a, b)`). Code that builds either with a struct literal must set it; a serialized AST without the field reads as `Array`.
@@ -59,12 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-logical: `VarRefType::GraphElement` marks a reference to a `GRAPH_TABLE` element variable ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
+- partiql-eval: `EvalContext::has_fatal_error`, whether a recorded error is fatal ([#861](https://github.com/partiql/partiql-lang-rust/pull/861)).
 - partiql-parser: `ELEMENT_ID`, `SAME`, `ALL_DIFFERENT`, `PROPERTY_EXISTS` and `x IS [NOT] LABELED <label>` parse into `ast::Expr::GraphElementCall` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
 - partiql-logical-planner, partiql-eval: those five graph element functions and predicates work inside `GRAPH_TABLE`, in `COLUMNS` and pattern WHERE clauses. `ELEMENT_ID` returns the element's id as a string ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
 - partiql-logical-planner, partiql-eval: several path patterns in one MATCH, joined on shared variables, and the match modes `REPEATABLE ELEMENTS` and `DIFFERENT EDGES` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - partiql-parser, partiql-eval: `IS [NOT] DIRECTED`, `IS [NOT] SOURCE OF` and `IS [NOT] DESTINATION OF` in `GRAPH_TABLE` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - partiql-logical: `PathPatternMatch::Graph` with `GraphPatternMatch`, `MatchMode` and `GraphPatternMatch::join_plan` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
-- partiql-eval: `EvalContext::max_graph_bindings`, `DEFAULT_MAX_GRAPH_BINDINGS`, `BasicContext::with_max_graph_bindings` and `GraphLimitContext`; `EvaluationError::is_fatal` and `EvalContext::has_fatal_error` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- partiql-eval: `EvalContext::max_graph_bindings`, `DEFAULT_MAX_GRAPH_BINDINGS`, `BasicContext::with_max_graph_bindings` and `GraphLimitContext`; `EvaluationError::is_fatal` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - partiql-value: `GraphIndex`, per-node adjacency and edge ends, and `GElemBinding::edge_ends` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - partiql-ast-passes: errors for an element function argument that is not a single element variable, and for an element function outside `GRAPH_TABLE` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
 - partiql-logical: `ValueExpr::GraphElementCall`, `LabelFilter::AnyLabel`, and `GraphMatchExpr::variables` with `GraphMatchExpr::with_variables` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).

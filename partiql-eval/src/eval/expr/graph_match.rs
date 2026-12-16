@@ -130,8 +130,9 @@ struct BoundGraphMatch<const STRICT: bool> {
 ///
 /// It lives here, outside the graph value, because interior mutability inside `Value` would
 /// make every map keyed by `Value` a mutable key. It holds the graph weakly: while it does,
-/// `Rc::get_mut` on the graph fails and `Rc::make_mut` clones it, so the index never goes
-/// stale.
+/// `Rc::get_mut` on the graph fails, and `Rc::make_mut` either clones it or, for the only
+/// strong reference, disassociates the weak one. Either way the index never goes stale: a
+/// disassociated weak reference no longer upgrades, so the index is rebuilt.
 #[derive(Debug, Default)]
 struct IndexCache {
     last: RefCell<Option<(Weak<SimpleGraph>, Rc<GraphIndex>)>>,

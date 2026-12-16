@@ -390,7 +390,7 @@ fn graph_table_errors() {
         ),
         (
             r#"SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.owner AS o, x.isBlocked AS "O")) AS r"#,
-            "COLUMNS has two columns named `O`: rename one with AS",
+            "COLUMNS has two columns named `o` and `O`: rename one with AS",
         ),
         // COLUMNS belongs to GRAPH_TABLE.
         (

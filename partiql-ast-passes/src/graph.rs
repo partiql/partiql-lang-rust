@@ -102,25 +102,28 @@ pub fn analyze_graph_match(
 
     let columns = match (form, &shape.cols) {
         (GraphForm::Match, None) => {
-            if !errors.is_empty() {
-                return Err(errors);
-            }
             let mut find = FindElementCall(None);
             graph_match.pattern.visit(&mut find);
-            return match find.0 {
-                Some(func) => Err(vec![element_call_outside_graph_table(func)]),
-                None => Ok(analysis),
+            if let Some(func) = find.0 {
+                errors.push(element_call_outside_graph_table(func));
+            }
+            return if errors.is_empty() {
+                Ok(analysis)
+            } else {
+                Err(errors)
             };
         }
         (GraphForm::Match, Some(_)) => {
-            return Err(vec![invalid(
+            errors.push(invalid(
                 "COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`",
-            )])
+            ));
+            return Err(errors);
         }
         (GraphForm::GraphTable, None) => {
-            return Err(vec![AstTransformError::NotYetImplemented(
+            errors.push(AstTransformError::NotYetImplemented(
                 "GRAPH_TABLE without COLUMNS (SQL/PGQ feature G905); add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE".into(),
-            )])
+            ));
+            return Err(errors);
         }
         (GraphForm::GraphTable, Some(cols)) => &cols.node.columns,
     };
@@ -152,10 +155,14 @@ pub fn analyze_graph_match(
         }
     }
     for (i, name) in analysis.columns.iter().enumerate() {
-        if analysis.columns[..i].iter().any(|n| names_clash(n, name)) {
+        if let Some(earlier) = analysis.columns[..i].iter().find(|n| names_clash(n, name)) {
+            let names = if earlier.value == name.value {
+                format!("`{}`", name.value)
+            } else {
+                format!("`{}` and `{}`", earlier.value, name.value)
+            };
             errors.push(invalid(format!(
-                "COLUMNS has two columns named `{}`: rename one with AS",
-                name.value
+                "COLUMNS has two columns named {names}: rename one with AS"
             )));
         }
     }
@@ -878,22 +885,23 @@ mod tests {
     #[test]
     fn duplicate_columns() {
         let dup =
-            |name: &str| format!("COLUMNS has two columns named `{name}`: rename one with AS");
+            |names: &str| format!("COLUMNS has two columns named {names}: rename one with AS");
+        // A regular name clashes with any spelling of it; both spellings are shown.
         fails_with(
             r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a AS a, x.b AS "A"))"#,
-            &dup("A"),
+            &dup("`a` and `A`"),
         );
         fails_with(
             r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a AS a, x.b AS "a"))"#,
-            &dup("a"),
+            &dup("`a`"),
         );
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (x.id, y.id))",
-            &dup("id"),
+            &dup("`id`"),
         );
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (x.id, y.name AS ID))",
-            &dup("ID"),
+            &dup("`id` and `ID`"),
         );
         assert_eq!(
             columns(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a AS "a", x.b AS "A"))"#),
@@ -1012,6 +1020,28 @@ mod tests {
                 );
             }
         }
+        // The other errors of the match are reported with it.
+        let no_columns = "Not yet implemented: GRAPH_TABLE without COLUMNS (SQL/PGQ feature G905); add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE";
+        assert_eq!(
+            table("SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -[x]-> (y))").expect_err("an error"),
+            vec![clash("x"), no_columns.to_string()]
+        );
+        assert_eq!(
+            analyze("(g MATCH (x) -[x]-> (y) COLUMNS (x.a AS a))", GraphForm::Match)
+                .expect_err("an error"),
+            vec![
+                clash("x"),
+                "COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`".to_string()
+            ]
+        );
+        assert_eq!(
+            analyze("(g MATCH (x) -[x]-> (y WHERE ELEMENT_ID(y) = 'a'))", GraphForm::Match)
+                .expect_err("an error"),
+            vec![
+                clash("x"),
+                "ELEMENT_ID needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`".to_string()
+            ]
+        );
         // One kind, several declarations, is fine.
         assert!(table(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y), (y) -[e]-> (x) COLUMNS (1 AS c))"
