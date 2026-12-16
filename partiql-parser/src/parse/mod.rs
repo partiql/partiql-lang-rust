@@ -2314,6 +2314,8 @@ mod tests {
                 "3, a, -1.5",
                 "-9223372036854775808",
                 "- /* c */ 9223372036854775808",
+                "-9223372036854775807",
+                "+9223372036854775808",
             ] {
                 for ty in ["VARCHAR", "CHAR VARYING", "CHAR"] {
                     for q in [
@@ -2348,10 +2350,14 @@ mod tests {
                 "`3`",
                 "CAST(1 AS INT)",
                 "VARCHAR(3)",
-                // non-reserved keywords are no names here
+                // one sign only
                 "- -9223372036854775808",
                 "+ -9223372036854775808",
                 "- - /* 7 */ 9223372036854775808",
+                "+ + 3",
+                "- + 3",
+                "+ - 3",
+                // non-reserved keywords are no names here
                 "edge",
                 "to",
                 "over",
