@@ -760,6 +760,35 @@ fn a_zero_character_string_length_is_an_invalid_type() {
             "{sql}: {problems:?}"
         );
     }
+    // in a MAP key or value type too, as an invalid interval qualifier is
+    for (sql, message) in [
+        (
+            "5 IS MAP<VARCHAR(0), INT>",
+            "the length of VARCHAR must be from 1 to 2147483647",
+        ),
+        (
+            "CAST(5 AS MAP<STRING, MAP<CHAR(0), INT>>)",
+            "the length of CHAR must be from 1 to 2147483647",
+        ),
+    ] {
+        let problems = plan_messages(sql);
+        assert_eq!(
+            problems.first(),
+            Some(&(ProblemCode::InvalidType, message.to_string())),
+            "{sql}: {problems:?}"
+        );
+    }
+    // a call with a type argument is not planned yet, so a 0 there is reported with it as not
+    // implemented (pinned until such calls are planned)
+    for sql in [
+        "CAN_CAST(5 AS VARCHAR(0))",
+        "CAN_LOSSLESS_CAST(5 AS CHAR(0))",
+        "TRY_CAST(5 AS VARCHAR(0))",
+        "f(t: CHARACTER(0))",
+    ] {
+        let codes: Vec<_> = plan_messages(sql).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(codes, [ProblemCode::NotImplemented], "{sql}");
+    }
     let codes: Vec<_> = plan_messages("no_such_fn(1) IS VARCHAR(0)")
         .into_iter()
         .map(|(c, _)| c)

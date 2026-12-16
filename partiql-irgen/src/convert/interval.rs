@@ -195,6 +195,18 @@ fn check(first: Vec<Node<'_>>) -> Result<(), IntervalError> {
     while let Some(node) = pending.pop() {
         match node {
             Node::Type(ast::Type::IntervalType(q)) => check_qualifier(q)?,
+            // A character string length of 0 parses, and is an invalid type, here too (in a
+            // `MAP` key or value type or a custom type parameter), as in a `CAST` target.
+            Node::Type(ast::Type::CharacterType(Some(0))) => {
+                return Err(IntervalError::Invalid(super::types::length_out_of_range(
+                    "CHAR",
+                )))
+            }
+            Node::Type(ast::Type::CharacterVaryingType(Some(0))) => {
+                return Err(IntervalError::Invalid(super::types::length_out_of_range(
+                    "VARCHAR",
+                )))
+            }
             // Pushed in reverse, so that the key is checked before the value.
             Node::Type(ast::Type::MapType(k, v)) => pending.extend([Node::Type(v), Node::Type(k)]),
             Node::Type(ast::Type::CustomType(c)) => {

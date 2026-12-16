@@ -449,6 +449,9 @@ impl Converter<'_> {
                 )),
                 args,
             ),
+            // TODO: a character string length of 0 in a type argument (`CAN_CAST(x AS VARCHAR(0))`,
+            // `TRY_CAST`, `CAN_LOSSLESS_CAST`, `f(t: CHAR(0))`) is reported as not implemented
+            // with the call, not as an invalid type, until such calls are planned.
             None => self.not_implemented("named or type arguments of a function call"),
         }
     }

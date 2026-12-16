@@ -29,8 +29,8 @@ fn test_plan_non_existent_fns() {
 }
 
 // A character string length of 0 parses (it is one unsigned integer) and is a lowering error in
-// a CAST target; in the positions with no lowering yet (IS, MAP, CAN_CAST, ...) lowering fails
-// too.
+// a CAST target; the positions with no lowering yet (IS, MAP, CAN_CAST, ...) report not
+// implemented.
 #[test]
 fn zero_character_string_length_is_a_lowering_error() {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
@@ -68,9 +68,14 @@ fn zero_character_string_length_is_a_lowering_error() {
         let parsed = partiql_parser::Parser::default()
             .parse(text)
             .unwrap_or_else(|e| panic!("{text} must parse: {:?}", e.errors));
+        let errs = LogicalPlanner::new(&catalog)
+            .lower(&parsed)
+            .expect_err(text)
+            .errors;
         assert!(
-            LogicalPlanner::new(&catalog).lower(&parsed).is_err(),
-            "{text}"
+            errs.iter()
+                .any(|e| matches!(e, AstTransformError::NotYetImplemented(_))),
+            "{text}: {errs:?}"
         );
     }
     // a valid length still lowers
