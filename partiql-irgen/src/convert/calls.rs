@@ -214,8 +214,16 @@ impl Converter<'_> {
     pub(super) fn is_type_node(&mut self, t: &ast::IsType) -> Rex {
         use ast::Type as T;
         let (name, params): (&str, Vec<Option<i64>>) = match &t.ty {
-            T::CharacterType(n) => ("CHAR", vec![n.map(i64::from)]),
-            T::CharacterVaryingType(n) => ("VARCHAR", vec![n.map(i64::from)]),
+            // An invalid length is reported with the operand planned, as for an invalid
+            // `TIME(p)` below.
+            T::CharacterType(n) => match char_test_params("CHAR", n) {
+                Ok(params) => ("CHAR", params),
+                Err(why) => return self.invalid_type(why, &t.value),
+            },
+            T::CharacterVaryingType(n) => match char_test_params("VARCHAR", n) {
+                Ok(params) => ("VARCHAR", params),
+                Err(why) => return self.invalid_type(why, &t.value),
+            },
             T::BooleanType => ("BOOLEAN", vec![]),
             T::Integer2Type => ("SMALLINT", vec![]),
             T::Integer4Type => ("INTEGER", vec![]),
@@ -441,7 +449,15 @@ impl Converter<'_> {
                 )),
                 args,
             ),
-            None => self.not_implemented("named or type arguments of a function call"),
+            // A type argument with an invalid character string length is an invalid type
+            // (`CAN_CAST(x AS VARCHAR(0))`, `f(t: CHAR(1.5))`).
+            None => match super::interval::invalid_char_length_in_call(c) {
+                Some(why) => {
+                    self.report(Problem::new(ProblemCode::InvalidType, why));
+                    Rex::Error
+                }
+                None => self.not_implemented("named or type arguments of a function call"),
+            },
         }
     }
 
@@ -783,4 +799,14 @@ fn is_array_constructor(e: &ast::Expr) -> bool {
 /// Whether `e` is a query that is a SELECT list or `SELECT *`.
 fn is_sql_select_expr(e: &ast::Expr) -> bool {
     matches!(e, ast::Expr::Query(q) if is_sql_select(&q.node))
+}
+
+/// The parameters of a type test of the character string type `name` with the length `n`, if
+/// one is written: the length, or why it is invalid.
+fn char_test_params(name: &str, n: &Option<ast::CharLength>) -> Result<Vec<Option<i64>>, String> {
+    let length = n
+        .as_ref()
+        .map(|n| types::char_length(name, n))
+        .transpose()?;
+    Ok(vec![length.and_then(|n| i64::try_from(n).ok())])
 }

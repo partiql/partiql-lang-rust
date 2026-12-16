@@ -28,6 +28,111 @@ fn test_plan_non_existent_fns() {
     );
 }
 
+// A character string length that is not one unsigned integer from 1 to 2147483647 parses and is
+// a lowering error, in every position a type is written in, nested in a MAP too.
+#[test]
+fn invalid_character_string_length_is_a_lowering_error() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lower = |text: &str| {
+        let parsed = partiql_parser::Parser::default()
+            .parse(text)
+            .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        LogicalPlanner::new(&catalog)
+            .lower(&parsed)
+            .map(|_| ())
+            .map_err(|e| e.errors)
+    };
+    let range = |name: &str, n: &str| {
+        format!("the length of {name} must be from 1 to 2147483647, not `{n}`")
+    };
+    let integer = |name: &str, n: &str| {
+        format!("the length of {name} must be an unsigned integer, not `{n}`")
+    };
+    let one = |name: &str, n: &str| format!("{name} takes one length, not `{n}`");
+    let huge = "9".repeat(28);
+    for (text, message) in [
+        (
+            "CAST(5 AS VARCHAR(1.5))".to_string(),
+            integer("VARCHAR", "1.5"),
+        ),
+        ("CAST(5 AS VARCHAR(0))".to_string(), range("VARCHAR", "0")),
+        (
+            "CAST(5 AS VARCHAR(3, 4))".to_string(),
+            one("VARCHAR", "3, 4"),
+        ),
+        ("CAST(5 AS VARCHAR(a))".to_string(), integer("VARCHAR", "a")),
+        ("CAST(5 AS CHAR(-1))".to_string(), integer("CHAR", "-1")),
+        (
+            "CAST(5 AS CHARACTER(+3))".to_string(),
+            integer("CHAR", "+3"),
+        ),
+        (
+            "CAST(5 AS CHAR VARYING(1e2))".to_string(),
+            integer("VARCHAR", "1e2"),
+        ),
+        (
+            "CAST(5 AS CHARACTER VARYING(2147483648))".to_string(),
+            range("VARCHAR", "2147483648"),
+        ),
+        (
+            "CAST(5 AS VARCHAR(18446744073709551616))".to_string(),
+            range("VARCHAR", "18446744073709551616"),
+        ),
+        (
+            format!("CAST(5 AS VARCHAR({huge}))"),
+            range("VARCHAR", &huge),
+        ),
+        (
+            "CAST(5 AS MAP<STRING, CHAR(0)>)".to_string(),
+            range("CHAR", "0"),
+        ),
+        (
+            "CAST(5 AS MAP<STRING, MAP<VARCHAR(1.5), INT>>)".to_string(),
+            integer("VARCHAR", "1.5"),
+        ),
+        ("5 IS VARCHAR(0)".to_string(), range("VARCHAR", "0")),
+        ("5 IS NOT CHAR(1.5)".to_string(), integer("CHAR", "1.5")),
+        (
+            "5 IS MAP<CHAR VARYING(3, 4), INT>".to_string(),
+            one("VARCHAR", "3, 4"),
+        ),
+        (
+            "CAN_CAST(5 AS VARCHAR(0))".to_string(),
+            range("VARCHAR", "0"),
+        ),
+        (
+            "CAN_LOSSLESS_CAST(5 AS CHAR(a))".to_string(),
+            integer("CHAR", "a"),
+        ),
+        (
+            "TRY_CAST(5 AS VARCHAR(-1))".to_string(),
+            integer("VARCHAR", "-1"),
+        ),
+        ("f(t: CHARACTER(1e2))".to_string(), integer("CHAR", "1e2")),
+    ] {
+        let errs = lower(&text).expect_err(&text);
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, AstTransformError::Unknown(m) if *m == message)),
+            "{text}: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.to_string() == format!("Lowering error: {message}")),
+            "{text}: {errs:?}"
+        );
+    }
+    // a valid length still lowers, leading zeros and the largest length included
+    for text in [
+        "CAST('a' AS VARCHAR(03))",
+        "CAST('a' AS CHAR(2147483647))",
+        "CAST('a' AS CHARACTER VARYING(1))",
+    ] {
+        let lowered = lower(text);
+        assert!(lowered.is_ok(), "{text}: {lowered:?}");
+    }
+}
+
 // A CAST to a type that has no plan yet, and any other call with a type argument, is not
 // implemented yet: lowering reports that, naming the type or the call, after lowering the other
 // arguments (so errors inside the operand are reported too), and goes on to report later errors.

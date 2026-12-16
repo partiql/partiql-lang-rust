@@ -83,10 +83,8 @@ pub(crate) fn of_type(t: &ast::Type) -> Result<PartiqlShape, TypeError> {
         T::RealType => named("REAL", &[]),
         T::DoublePrecisionType => Ok(PartiqlShape::of(Static::Float64)),
         T::TimestampType => named("TIMESTAMP", &[]),
-        T::CharacterType(n) => named("CHAR", &n.map(u64::from).into_iter().collect::<Vec<_>>()),
-        T::CharacterVaryingType(n) => {
-            named("VARCHAR", &n.map(u64::from).into_iter().collect::<Vec<_>>())
-        }
+        T::CharacterType(n) => named("CHAR", &written_length("CHAR", n)?),
+        T::CharacterVaryingType(n) => named("VARCHAR", &written_length("VARCHAR", n)?),
         T::StringType => named("STRING", &[]),
         T::BlobType => named("BLOB", &[]),
         T::ClobType => named("CLOB", &[]),
@@ -325,6 +323,45 @@ fn time_precision_out_of_range() -> TypeError {
 
 fn with_params(ty: Static, params: TypeParams) -> PartiqlShape {
     builder().new_static_with_params(ty, params)
+}
+
+/// The length of a character string type, if one is written, as its one parameter.
+fn written_length(name: &str, n: &Option<ast::CharLength>) -> Result<Vec<u64>, TypeError> {
+    Ok(match n {
+        None => vec![],
+        Some(n) => vec![char_length(name, n).map_err(TypeError::Invalid)?],
+    })
+}
+
+/// The length of the character string type `name` (`CHAR` or `VARCHAR`) written as `length`:
+/// one unsigned integer from 1 to 2147483647. `Err` says why it is not one, an invalid type.
+pub(super) fn char_length(name: &str, length: &ast::CharLength) -> Result<u64, String> {
+    let written = || crate::typer::clip(&length.params.join(", "));
+    match length.params.as_slice() {
+        [p] if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            let digits = p.trim_start_matches('0');
+            // more than 10 digits is out of range, and is not parsed, so that no length overflows
+            let n = if digits.len() > 10 {
+                None
+            } else if digits.is_empty() {
+                Some(0)
+            } else {
+                digits.parse::<u64>().ok()
+            };
+            match n {
+                Some(n) if (1..=MAX_LENGTH).contains(&n) => Ok(n),
+                _ => Err(format!(
+                    "the length of {name} must be from 1 to {MAX_LENGTH}, not `{}`",
+                    written()
+                )),
+            }
+        }
+        [_] => Err(format!(
+            "the length of {name} must be an unsigned integer, not `{}`",
+            written()
+        )),
+        _ => Err(format!("{name} takes one length, not `{}`", written())),
+    }
 }
 
 /// A literal type parameter: a non-negative integer.

@@ -5,16 +5,109 @@
 //! `TIMESTAMP WITH TIME ZONE`).
 
 use partiql_ast::ast::{self, CallArg, CustomTypePart, Expr};
+use partiql_ast_passes::error::AstTransformError;
 use partiql_logical::Type;
 
-/// The target of `CAST(x AS <target>)`, given as the call's second argument; `Err` names a
+/// The target of `CAST(x AS <target>)`, given as the call's second argument; `Err` is a lowering
+/// error for an invalid character string length in it (see [`invalid_char_length`]), or names a
 /// target that has no plan yet.
-pub(super) fn target(arg: &CallArg) -> Result<Type, String> {
+pub(super) fn target(arg: &CallArg) -> Result<Type, AstTransformError> {
     match arg {
-        CallArg::Named(n) => of_expr(&n.value),
-        CallArg::NamedType(n) => of_type(&n.ty),
-        _ => Err("this CAST form".to_string()),
+        CallArg::Named(n) => of_expr(&n.value).map_err(AstTransformError::NotYetImplemented),
+        CallArg::NamedType(n) => {
+            if let Some(why) = invalid_char_length(&n.ty) {
+                return Err(AstTransformError::Unknown(why));
+            }
+            of_type(&n.ty).map_err(AstTransformError::NotYetImplemented)
+        }
+        _ => Err(AstTransformError::NotYetImplemented(
+            "this CAST form".to_string(),
+        )),
     }
+}
+
+/// The largest length of a character string type.
+const MAX_CHAR_LENGTH: u64 = i32::MAX as u64;
+
+/// The length of the character string type `name` (`CHAR` or `VARCHAR`) written as `length`:
+/// one unsigned integer from 1 to 2147483647. `Err` says why it is not one.
+fn char_length(name: &str, length: &ast::CharLength) -> Result<u32, String> {
+    let written = || clip(&length.params.join(", "));
+    match length.params.as_slice() {
+        [p] if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            let digits = p.trim_start_matches('0');
+            // more than 10 digits is out of range, and is not parsed, so that no length overflows
+            let n = if digits.len() > 10 {
+                None
+            } else if digits.is_empty() {
+                Some(0)
+            } else {
+                digits.parse::<u64>().ok()
+            };
+            match n {
+                Some(n) if (1..=MAX_CHAR_LENGTH).contains(&n) => Ok(n as u32),
+                _ => Err(format!(
+                    "the length of {name} must be from 1 to {MAX_CHAR_LENGTH}, not `{}`",
+                    written()
+                )),
+            }
+        }
+        [_] => Err(format!(
+            "the length of {name} must be an unsigned integer, not `{}`",
+            written()
+        )),
+        _ => Err(format!("{name} takes one length, not `{}`", written())),
+    }
+}
+
+/// `text`, cut to its first 32 characters (with `...`) when longer.
+fn clip(text: &str) -> String {
+    const MAX: usize = 32;
+    match text.char_indices().nth(MAX) {
+        Some((i, _)) => format!("{}...", &text[..i]),
+        None => text.to_string(),
+    }
+}
+
+/// Why the written type `t` is invalid, if a character string length in it is not one unsigned
+/// integer from 1 to 2147483647: its own, or one in a `MAP`'s key or value type or in a custom
+/// type's type parameters, the first in written order. The walk keeps its own stack rather than
+/// recursing, as types nest as deep as the text does.
+pub(super) fn invalid_char_length(t: &ast::Type) -> Option<String> {
+    let mut pending = vec![t];
+    while let Some(t) = pending.pop() {
+        match t {
+            ast::Type::CharacterType(Some(n)) => {
+                if let Err(why) = char_length("CHAR", n) {
+                    return Some(why);
+                }
+            }
+            ast::Type::CharacterVaryingType(Some(n)) => {
+                if let Err(why) = char_length("VARCHAR", n) {
+                    return Some(why);
+                }
+            }
+            // pushed in reverse, so that the key is checked before the value
+            ast::Type::MapType(k, v) => pending.extend([&**v, &**k]),
+            ast::Type::CustomType(c) => {
+                let params: Vec<&ast::Type> = c
+                    .parts
+                    .iter()
+                    .flat_map(|p| match p {
+                        CustomTypePart::Parameterized(_, ps) => ps.as_slice(),
+                        _ => &[],
+                    })
+                    .filter_map(|p| match p {
+                        ast::CustomTypeParam::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                pending.extend(params.into_iter().rev());
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether `arg` is the `AS <target>` argument of a `CAST`.
@@ -58,8 +151,9 @@ fn of_type(t: &ast::Type) -> Result<Type, String> {
         T::DoublePrecisionType => Type::DoublePrecisionType,
         T::TimestampType => Type::TimestampType,
         T::ZonedTimestampType => Type::ZonedTimestampType,
-        T::CharacterType(n) => Type::CharacterType(*n),
-        T::CharacterVaryingType(n) => Type::CharacterVaryingType(*n),
+        // a length is valid here: `target` checks it first
+        T::CharacterType(n) => Type::CharacterType(valid_length("CHAR", n)?),
+        T::CharacterVaryingType(n) => Type::CharacterVaryingType(valid_length("VARCHAR", n)?),
         T::StringType => Type::StringType,
         T::DateType => Type::DateType,
         T::TimeType => Type::TimeType,
@@ -76,6 +170,11 @@ fn of_type(t: &ast::Type) -> Result<Type, String> {
         T::ClobType => return Err("CAST to CLOB".to_string()),
         _ => return Err("CAST to this type".to_string()),
     })
+}
+
+/// A character string length, if one is written, of a type [`invalid_char_length`] accepts.
+fn valid_length(name: &str, n: &Option<ast::CharLength>) -> Result<Option<u32>, String> {
+    n.as_ref().map(|n| char_length(name, n)).transpose()
 }
 
 /// A type written as words: one name (`DATE`), or `TIME` or `TIMESTAMP` with `WITHOUT TIME ZONE`,

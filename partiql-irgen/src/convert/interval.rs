@@ -132,28 +132,38 @@ pub(super) fn check_qualifier(q: &ast::IntervalQualifier) -> Result<(), Interval
     fields(q).map(|_| ())
 }
 
-/// Checks the interval qualifiers in a written type, a `MAP`'s key and value types and a custom
-/// type's type parameters included; the error of the first one not accepted, in written order.
-pub(super) fn check_type(t: &ast::Type) -> Result<(), IntervalError> {
-    check(vec![Node::Type(t)])
-}
-
-/// Checks the interval qualifiers in the arguments of a type written as a call
-/// (`foo(INT, INTERVAL YEAR TO DAY)`): its type arguments, positional or named, and those of a
-/// call among its arguments (`foo(bar(INTERVAL YEAR TO DAY))`); the error of the first one not
+/// Checks the interval qualifiers and character string lengths in a written type, a `MAP`'s key
+/// and value types and a custom type's type parameters included; the error of the first one not
 /// accepted, in written order.
-pub(super) fn check_type_call(c: &ast::Call) -> Result<(), IntervalError> {
-    check(args(c).collect())
+pub(super) fn check_type(t: &ast::Type) -> Result<(), IntervalError> {
+    check(vec![Node::Type(t)], true)
 }
 
-/// Why a written type is invalid, if one of its interval qualifiers is (see [`check_type`]);
+/// Checks the interval qualifiers and character string lengths in the arguments of a type
+/// written as a call (`foo(INT, INTERVAL YEAR TO DAY)`): its type arguments, positional or named,
+/// and those of a call among its arguments (`foo(bar(INTERVAL YEAR TO DAY))`); the error of the
+/// first one not accepted, in written order.
+pub(super) fn check_type_call(c: &ast::Call) -> Result<(), IntervalError> {
+    check(args(c).collect(), true)
+}
+
+/// Why a call is invalid, if a character string length in its type arguments is (as in
+/// [`check_type_call`], interval qualifiers aside): e.g. `CAN_CAST(x AS VARCHAR(0))` or
+/// `f(t: CHAR(1.5))`.
+pub(super) fn invalid_char_length_in_call(c: &ast::Call) -> Option<String> {
+    invalid(check(args(c).collect(), false))
+}
+
+/// Why a written type is invalid, if one of its interval qualifiers or character string lengths
+/// is (see [`check_type`]);
 /// the planners report this as an invalid type. A qualifier this planner does not know is not
 /// an invalid one, and is left to the caller's own handling of the type.
 pub(super) fn invalid_in_type(t: &ast::Type) -> Option<String> {
     invalid(check_type(t))
 }
 
-/// Why a type written as a call is invalid, if an interval qualifier in its arguments is (see
+/// Why a type written as a call is invalid, if an interval qualifier or a character string
+/// length in its arguments is (see
 /// [`check_type_call`] and [`invalid_in_type`]).
 pub(super) fn invalid_in_type_call(c: &ast::Call) -> Option<String> {
     invalid(check_type_call(c))
@@ -187,14 +197,22 @@ fn args(c: &ast::Call) -> impl DoubleEndedIterator<Item = Node<'_>> {
     })
 }
 
-/// Checks the qualifiers under `first` (in order). The walk keeps its own stack rather than
-/// recursing, as types and calls nest as deep as the text does.
-fn check(first: Vec<Node<'_>>) -> Result<(), IntervalError> {
+/// Checks the character string lengths under `first` (in order), and the interval qualifiers
+/// when `qualifiers` is set. The walk keeps its own stack rather than recursing, as types and
+/// calls nest as deep as the text does.
+fn check(first: Vec<Node<'_>>, qualifiers: bool) -> Result<(), IntervalError> {
+    let length = |name: &str, n: &ast::CharLength| {
+        super::types::char_length(name, n)
+            .map(|_| ())
+            .map_err(IntervalError::Invalid)
+    };
     // The stack's top is the next node in written order.
     let mut pending: Vec<Node<'_>> = first.into_iter().rev().collect();
     while let Some(node) = pending.pop() {
         match node {
-            Node::Type(ast::Type::IntervalType(q)) => check_qualifier(q)?,
+            Node::Type(ast::Type::IntervalType(q)) if qualifiers => check_qualifier(q)?,
+            Node::Type(ast::Type::CharacterType(Some(n))) => length("CHAR", n)?,
+            Node::Type(ast::Type::CharacterVaryingType(Some(n))) => length("VARCHAR", n)?,
             // Pushed in reverse, so that the key is checked before the value.
             Node::Type(ast::Type::MapType(k, v)) => pending.extend([Node::Type(v), Node::Type(k)]),
             Node::Type(ast::Type::CustomType(c)) => {

@@ -1704,11 +1704,11 @@ mod tests {
             for (query, expected) in [
                 (
                     "CAST('abc' AS character varying(5))",
-                    "CharacterVaryingType(Some(5))",
+                    "CharacterVaryingType(Some(CharLength { params: [\"5\"] }))",
                 ),
                 (
                     "CAST('abc' AS CHAR VARYING(5))",
-                    "CharacterVaryingType(Some(5))",
+                    "CharacterVaryingType(Some(CharLength { params: [\"5\"] }))",
                 ),
             ] {
                 assert_eq!(words(&cast_type(query)), expected, "{query}");
@@ -1722,7 +1722,10 @@ mod tests {
             }
             match cast_type("CAST(x AS MAP<VARCHAR(3), MAP<STRING, BIGINT>>)") {
                 ast::Type::MapType(k, v) => {
-                    assert_eq!(words(&k), "CharacterVaryingType(Some(3))");
+                    assert_eq!(
+                        words(&k),
+                        "CharacterVaryingType(Some(CharLength { params: [\"3\"] }))"
+                    );
                     assert!(matches!(*v, ast::Type::MapType(_, _)));
                 }
                 other => panic!("{other:?}"),
@@ -1747,8 +1750,10 @@ mod tests {
             // Other pairs of words are not types.
             assert!(parse_partiql("CAST(1 AS DOUBLE VARYING)").is_err());
             assert!(parse_partiql("CAST(1 AS DOUBLE PRECISION(3))").is_err());
-            assert!(parse_partiql("CAST(x AS CHAR VARYING(5, 6))").is_err());
+            // a type is no length, in every position
             assert!(parse_partiql("CAST(x AS CHARACTER VARYING(DATE))").is_err());
+            assert!(parse_partiql("CAST(x AS VARCHAR(DATE))").is_err());
+            assert!(parse_partiql("CAST(x AS MAP<VARCHAR(DATE), INT>)").is_err());
             assert!(parse_partiql("CAST(1 AS MAP<STRING>)").is_err());
         }
 
@@ -2003,6 +2008,26 @@ mod tests {
         use super::*;
         use ast::Type::{CharacterType, CharacterVaryingType};
 
+        /// A length written as the one integer `n`.
+        fn len(n: u32) -> Option<ast::CharLength> {
+            Some(n.into())
+        }
+
+        /// A length written as the parameters `params`.
+        fn written(params: &[&str]) -> Option<ast::CharLength> {
+            Some(ast::CharLength {
+                params: params.iter().map(|p| p.to_string()).collect(),
+            })
+        }
+
+        /// The error messages of `q`, which must not parse.
+        fn errors(q: &str) -> String {
+            format!("{:?}", parse_partiql(q).unwrap_err().errors)
+        }
+
+        const EMPTY: &str =
+            "a character string length must be written as one or more values between the parentheses";
+
         /// The type of `CAST(... AS <type>)`, the named type argument `AS`.
         fn cast_type(q: &str) -> ast::Type {
             match parse_expr(q) {
@@ -2020,19 +2045,16 @@ mod tests {
         fn one_shape_for_every_spelling() {
             for (ty, expected) in [
                 ("VARCHAR", CharacterVaryingType(None)),
-                ("varchar(3)", CharacterVaryingType(Some(3))),
+                ("varchar(3)", CharacterVaryingType(len(3))),
                 ("CHAR VARYING", CharacterVaryingType(None)),
-                ("CHAR VARYING(3)", CharacterVaryingType(Some(3))),
+                ("CHAR VARYING(3)", CharacterVaryingType(len(3))),
                 ("CHARACTER VARYING", CharacterVaryingType(None)),
-                ("character varying(3)", CharacterVaryingType(Some(3))),
+                ("character varying(3)", CharacterVaryingType(len(3))),
                 ("CHAR", CharacterType(None)),
-                ("CHAR(2)", CharacterType(Some(2))),
+                ("CHAR(2)", CharacterType(len(2))),
                 ("CHARACTER", CharacterType(None)),
-                ("Character(2)", CharacterType(Some(2))),
-                (
-                    "VARCHAR(2147483647)",
-                    CharacterVaryingType(Some(2147483647)),
-                ),
+                ("Character(2)", CharacterType(len(2))),
+                ("VARCHAR(2147483647)", CharacterVaryingType(len(2147483647))),
             ] {
                 // a CAST target
                 assert_eq!(
@@ -2049,35 +2071,88 @@ mod tests {
             }
         }
 
-        // A length is one integer from 1 to 2147483647, in every position.
+        // A length is kept as written, valid or not, in every position: which lengths are
+        // valid (one integer from 1 to 2147483647) is checked in planning.
         #[test]
-        fn length_errors() {
+        fn any_length_parses() {
+            for (len, expected) in [
+                ("0", vec!["0"]),
+                ("2147483648", vec!["2147483648"]),
+                ("99999999999999999999", vec!["99999999999999999999"]),
+                ("03", vec!["03"]),
+                ("3, 4", vec!["3", "4"]),
+                ("a", vec!["a"]),
+                ("1.5", vec!["1.5"]),
+                ("1e2", vec!["1e2"]),
+                ("-1", vec!["-1"]),
+                ("+3", vec!["+3"]),
+            ] {
+                let length = written(&expected);
+                for (ty, shape) in [
+                    ("VARCHAR", CharacterVaryingType(length.clone())),
+                    ("CHAR VARYING", CharacterVaryingType(length.clone())),
+                    ("CHARACTER VARYING", CharacterVaryingType(length.clone())),
+                    ("CHAR", CharacterType(length.clone())),
+                    ("character", CharacterType(length.clone())),
+                ] {
+                    let ty = format!("{ty}({len})");
+                    assert_eq!(cast_type(&format!("CAST(x AS {ty})")), shape, "CAST {ty}");
+                    let map = |k, v| ast::Type::MapType(Box::new(k), Box::new(v));
+                    assert_eq!(
+                        cast_type(&format!("CAST(x AS MAP<{ty}, {ty}>)")),
+                        map(shape.clone(), shape.clone()),
+                        "MAP {ty}"
+                    );
+                    assert_eq!(
+                        cast_type(&format!("TRY_CAST(x AS {ty})")),
+                        shape,
+                        "TRY_CAST {ty}"
+                    );
+                    assert_round_trip(&format!("CAST(x AS {ty})"));
+                    assert_round_trip(&format!("CAST(x AS MAP<STRING, {ty}>)"));
+                }
+            }
+        }
+
+        // An empty length is no length: a syntax error, in every position.
+        #[test]
+        fn empty_length_is_a_syntax_error() {
             for ty in [
-                "VARCHAR(0)",
-                "VARCHAR(2147483648)",
-                "VARCHAR(3, 4)",
-                "VARCHAR(a)",
-                "VARCHAR(1.5)",
-                "CHAR(0)",
-                "CHARACTER VARYING(0)",
-                "CHAR VARYING(2147483648)",
+                "VARCHAR()",
+                "CHAR()",
+                "CHARACTER()",
+                "CHAR VARYING()",
+                "CHARACTER VARYING()",
             ] {
                 for q in [
                     format!("CAST(x AS {ty})"),
                     format!("CAST(x AS MAP<STRING, {ty}>)"),
+                    format!("CAN_CAST(x AS {ty})"),
+                    format!("f(t: {ty})"),
                 ] {
-                    let errors = format!("{:?}", parse_partiql(&q).unwrap_err().errors);
-                    // in a MAP type, a parameter that is a name is a syntax error first
-                    if ty == "VARCHAR(a)" && q.contains("MAP") {
-                        continue;
-                    }
-                    assert!(
-                        errors.contains(
-                            "a character string length must be an integer from 1 to 2147483647"
-                        ),
-                        "{q}: {errors}"
-                    );
+                    assert!(parse_partiql(&q).is_err(), "{q}");
                 }
+            }
+            for q in ["x IS VARCHAR()", "x IS NOT CHAR()", "CAST(x AS VARCHAR())"] {
+                assert!(errors(q).contains(EMPTY), "{q}");
+            }
+            // a length that is no list of values
+            for q in ["CAST(x AS VARCHAR(*))", "CAST(x AS VARCHAR(n: 3))"] {
+                assert!(parse_partiql(q).is_err(), "{q}");
+            }
+        }
+
+        // A length beyond the range of a numeric literal is the literal's own error, as anywhere
+        // else: no panic and no overflow.
+        #[test]
+        fn huge_length() {
+            let digits = "9".repeat(40);
+            for q in [
+                format!("CAST(x AS VARCHAR({digits}))"),
+                format!("CAST(x AS MAP<STRING, CHAR VARYING({digits})>)"),
+                format!("x IS CHAR({digits})"),
+            ] {
+                assert!(errors(&q).contains("invalid literal"), "{q}");
             }
         }
 
@@ -2102,6 +2177,13 @@ mod tests {
             }
         }
 
+        // A length that is no valid length parses, to be rejected in planning.
+        #[test]
+        fn decimal_length_parses() {
+            let parsed = parse_partiql("CAST(5 AS VARCHAR(1.5))");
+            assert!(parsed.is_ok(), "{parsed:?}");
+        }
+
         // The CAST special form keeps the spelling of `AS` and of the name CAST, so `as` in
         // any case and a quoted `"CAST"` make the same type, and the same length errors.
         #[test]
@@ -2114,20 +2196,14 @@ mod tests {
                 // a parenthesized target too
                 "CAST(x AS (VARCHAR(3)))",
             ] {
-                assert_eq!(cast_type(q), CharacterVaryingType(Some(3)), "{q}");
+                assert_eq!(cast_type(q), CharacterVaryingType(len(3)), "{q}");
             }
-            for q in [
-                "cast(x as varchar(0))",
-                "cast(x as varchar(a))",
-                r#""CAST"(x AS VARCHAR(0))"#,
+            for (q, length) in [
+                ("cast(x as varchar(0))", written(&["0"])),
+                ("cast(x as varchar(a))", written(&["a"])),
+                (r#""CAST"(x AS VARCHAR(0))"#, written(&["0"])),
             ] {
-                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
-                assert!(
-                    errors.contains(
-                        "a character string length must be an integer from 1 to 2147483647"
-                    ),
-                    "{q}: {errors}"
-                );
+                assert_eq!(cast_type(q), CharacterVaryingType(length), "{q}");
             }
         }
 
@@ -2151,14 +2227,14 @@ mod tests {
         fn is_char_string_type() {
             for (q, not, ty) in [
                 ("x IS VARCHAR", false, CharacterVaryingType(None)),
-                ("x IS varchar(3)", false, CharacterVaryingType(Some(3))),
-                ("x IS NOT CHAR(2)", true, CharacterType(Some(2))),
+                ("x IS varchar(3)", false, CharacterVaryingType(len(3))),
+                ("x IS NOT CHAR(2)", true, CharacterType(len(2))),
                 ("x IS CHARACTER", false, CharacterType(None)),
                 (
                     "x IS MAP<VARCHAR(3), CHAR>",
                     false,
                     ast::Type::MapType(
-                        Box::new(CharacterVaryingType(Some(3))),
+                        Box::new(CharacterVaryingType(len(3))),
                         Box::new(CharacterType(None)),
                     ),
                 ),
@@ -2172,12 +2248,27 @@ mod tests {
                 }
                 assert_round_trip(q);
             }
-            let errors = format!("{:?}", parse_partiql("x IS VARCHAR(0)").unwrap_err().errors);
-            assert!(
-                errors
-                    .contains("a character string length must be an integer from 1 to 2147483647"),
-                "{errors}"
-            );
+            for (q, length) in [
+                ("x IS VARCHAR(0)", written(&["0"])),
+                ("x IS NOT CHAR(1e2)", written(&["1e2"])),
+                ("x IS CHARACTER(3, 4)", written(&["3", "4"])),
+                ("x IS VARCHAR(+3)", written(&["+3"])),
+            ] {
+                match parse_expr(q) {
+                    ast::Expr::IsType(i) => {
+                        assert_eq!(
+                            i.node.ty.clone(),
+                            match q.contains("VARCHAR") {
+                                true => CharacterVaryingType(length),
+                                false => CharacterType(length),
+                            },
+                            "{q}"
+                        );
+                    }
+                    other => panic!("{q}: {other:?}"),
+                }
+                assert_round_trip(q);
+            }
             // a quoted name is still `IS <expr>`
             assert!(matches!(
                 parse_expr(r#"x IS "VARCHAR""#),
@@ -2194,54 +2285,25 @@ mod tests {
                 "can_lossless_cast(x as varchar(3))",
                 "TRY_CAST(x AS CHAR VARYING(3))",
             ] {
-                assert_eq!(cast_type(q), CharacterVaryingType(Some(3)), "{q}");
+                assert_eq!(cast_type(q), CharacterVaryingType(len(3)), "{q}");
             }
-            for q in ["CAN_CAST(x AS VARCHAR(0))", "TRY_CAST(x AS CHAR(0))"] {
-                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
-                assert!(
-                    errors.contains(
-                        "a character string length must be an integer from 1 to 2147483647"
-                    ),
-                    "{q}: {errors}"
-                );
-            }
+            assert_eq!(
+                cast_type("CAN_CAST(x AS VARCHAR(0))"),
+                CharacterVaryingType(written(&["0"]))
+            );
+            assert_eq!(
+                cast_type("CAN_LOSSLESS_CAST(x AS CHAR(1.5))"),
+                CharacterType(written(&["1.5"]))
+            );
         }
 
-        // A negative length is the same length error in every position.
-        #[test]
-        fn negative_length() {
-            for q in [
-                "CAST(x AS VARCHAR(-1))",
-                "CAST(x AS MAP<STRING, VARCHAR(-1)>)",
-                "CAST(x AS CHAR VARYING(-1))",
-                "CAST(x AS MAP<CHARACTER VARYING(-3), INT>)",
-            ] {
-                let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
-                assert!(
-                    errors.contains(
-                        "a character string length must be an integer from 1 to 2147483647"
-                    ),
-                    "{q}: {errors}"
-                );
-            }
-        }
-
-        // A length error is located at the type, not at the whole call or expression, in every
-        // position.
+        // An empty length's error is located at the type, not at the whole call or expression.
         #[test]
         fn length_error_location() {
             for (q, at) in [
-                ("CAST(some_long_operand AS VARCHAR(0))", "VARCHAR(0)"),
-                ("some_long_operand IS NOT VARCHAR(0)", "VARCHAR(0)"),
-                (r#"f(some_long_operand, "to": VARCHAR(0))"#, "VARCHAR(0)"),
-                (
-                    "CAST(some_long_operand AS MAP<STRING, VARCHAR(0)>)",
-                    "VARCHAR(0)",
-                ),
-                (
-                    "CAST(some_long_operand AS CHAR VARYING(0))",
-                    "CHAR VARYING(0)",
-                ),
+                ("CAST(some_long_operand AS VARCHAR())", "VARCHAR()"),
+                ("some_long_operand IS NOT VARCHAR()", "VARCHAR()"),
+                (r#"f(some_long_operand, "to": VARCHAR())"#, "VARCHAR()"),
             ] {
                 let err = parse_partiql(q).unwrap_err();
                 let loc = match err.errors.as_slice() {
@@ -2250,6 +2312,25 @@ mod tests {
                 };
                 let (start, end) = (loc.start.0 .0 as usize, loc.end.0 .0 as usize);
                 assert_eq!(&q[start..end], at, "{q}: {loc:?}");
+            }
+        }
+
+        // The text of each parameter is what is written for it, without the space and comments
+        // around it.
+        #[test]
+        fn length_text() {
+            for (q, length) in [
+                ("CAST(x AS VARCHAR( 3 ,4 ))", written(&["3", "4"])),
+                ("CAST(x AS VARCHAR(/* c */ 3))", written(&["3"])),
+                ("CAST(x AS MAP<VARCHAR( 3 ,4 ), INT>)", None),
+                ("CAST(x AS VARCHAR(- 1))", written(&["- 1"])),
+            ] {
+                match (cast_type(q), length) {
+                    (ast::Type::MapType(k, _), None) => {
+                        assert_eq!(*k, CharacterVaryingType(written(&["3", "4"])), "{q}")
+                    }
+                    (ty, length) => assert_eq!(ty, CharacterVaryingType(length), "{q}"),
+                }
             }
         }
 
@@ -2263,28 +2344,21 @@ mod tests {
                 other => panic!("{q}: {other:?}"),
             };
             for (q, ty) in [
-                (r#"f(x, "to": VARCHAR(3))"#, CharacterVaryingType(Some(3))),
-                (r#"f(x, "to": char(2))"#, CharacterType(Some(2))),
+                (r#"f(x, "to": VARCHAR(3))"#, CharacterVaryingType(len(3))),
+                (r#"f(x, "to": char(2))"#, CharacterType(len(2))),
                 (r#"f(x, "to": varchar)"#, CharacterVaryingType(None)),
                 ("f(x, to: CHARACTER)", CharacterType(None)),
                 (
                     r#"f(x, "to": CHAR VARYING(3))"#,
-                    CharacterVaryingType(Some(3)),
+                    CharacterVaryingType(len(3)),
                 ),
             ] {
                 assert_eq!(named_type(q), ty, "{q}");
                 assert_round_trip(q);
             }
-            let errors = format!(
-                "{:?}",
-                parse_partiql(r#"f(x, "to": VARCHAR(0))"#)
-                    .unwrap_err()
-                    .errors
-            );
-            assert!(
-                errors
-                    .contains("a character string length must be an integer from 1 to 2147483647"),
-                "{errors}"
+            assert_eq!(
+                named_type(r#"f(x, "to": VARCHAR(0))"#),
+                CharacterVaryingType(written(&["0"]))
             );
             // a quoted name stays an expression
             match parse_expr(r#"f(x, "to": "VARCHAR")"#) {
@@ -2330,16 +2404,17 @@ mod tests {
             // a cast form's target is still a type
             assert_eq!(
                 cast_type("CAST(char AS VARCHAR(3))"),
-                CharacterVaryingType(Some(3))
+                CharacterVaryingType(len(3))
             );
             assert_eq!(
                 cast_type("try_cast(x as varchar(3))"),
-                CharacterVaryingType(Some(3))
+                CharacterVaryingType(len(3))
             );
         }
 
         // A negative parameter: a quoted name is a user-defined name, so its message is the
-        // generic one, as for any other type name; a non-character two-word pair reports the `-`.
+        // generic one, as for any other type name; a non-character two-word pair with parameters
+        // reports its second word.
         #[test]
         fn negative_parameter_messages() {
             for (q, msg) in [
@@ -2361,7 +2436,8 @@ mod tests {
                 [ParseError::UnexpectedToken(t)] => {
                     let (start, end) =
                         (t.location.start.0 .0 as usize, t.location.end.0 .0 as usize);
-                    assert_eq!(&q[start..end], "-", "{t:?}");
+                    // the second word, as for `DOUBLE PRECISION(3)`
+                    assert_eq!(&q[start..end], "PRECISION", "{t:?}");
                 }
                 other => panic!("{q}: {other:?}"),
             }

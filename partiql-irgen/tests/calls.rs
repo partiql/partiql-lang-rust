@@ -727,6 +727,79 @@ fn unwritten_type_parameters_take_defaults_marked_unspecified() {
     assert!(st.params().is_default());
 }
 
+/// A character string length that is not one unsigned integer from 1 to 2147483647 parses, and
+/// is an invalid type in every position a type is written in, nested in a `MAP` too; the message
+/// says which rule the written length breaks.
+#[test]
+fn character_string_lengths_are_checked() {
+    let range = |name: &str, n: &str| {
+        format!("the length of {name} must be from 1 to 2147483647, not `{n}`")
+    };
+    let integer = |name: &str, n: &str| {
+        format!("the length of {name} must be an unsigned integer, not `{n}`")
+    };
+    let one = |name: &str, n: &str| format!("{name} takes one length, not `{n}`");
+    let past_64_bits = "18446744073709551616";
+    for (sql, message) in [
+        ("CAST(5 AS VARCHAR(1.5))", integer("VARCHAR", "1.5")),
+        ("CAST(5 AS VARCHAR(0))", range("VARCHAR", "0")),
+        ("CAST(5 AS VARCHAR(3, 4))", one("VARCHAR", "3, 4")),
+        ("CAST(5 AS CHAR(-1))", integer("CHAR", "-1")),
+        ("CAST(5 AS CHARACTER(+3))", integer("CHAR", "+3")),
+        ("CAST(5 AS CHAR VARYING(a))", integer("VARCHAR", "a")),
+        (
+            "CAST(5 AS CHARACTER VARYING(1e2))",
+            integer("VARCHAR", "1e2"),
+        ),
+        (
+            "CAST(5 AS VARCHAR(2147483648))",
+            range("VARCHAR", "2147483648"),
+        ),
+        (
+            &format!("CAST(5 AS VARCHAR({past_64_bits}))"),
+            range("VARCHAR", past_64_bits),
+        ),
+        (
+            "CAST(5 AS VARCHAR(00000000000000000000))",
+            range("VARCHAR", "00000000000000000000"),
+        ),
+        ("CAST(5 AS MAP<VARCHAR(0), INT>)", range("VARCHAR", "0")),
+        (
+            "CAST(5 AS MAP<STRING, MAP<STRING, CHAR(1.5)>>)",
+            integer("CHAR", "1.5"),
+        ),
+        ("5 IS VARCHAR(0)", range("VARCHAR", "0")),
+        ("5 IS NOT CHAR(3, 4)", one("CHAR", "3, 4")),
+        (
+            "5 IS MAP<STRING, CHARACTER VARYING(+3)>",
+            integer("VARCHAR", "+3"),
+        ),
+        ("CAN_CAST(5 AS VARCHAR(0))", range("VARCHAR", "0")),
+        ("CAN_LOSSLESS_CAST(5 AS CHAR(1.5))", integer("CHAR", "1.5")),
+        (
+            "TRY_CAST(5 AS MAP<VARCHAR(-1), INT>)",
+            integer("VARCHAR", "-1"),
+        ),
+        ("f(t: CHAR VARYING(3, 4))", one("VARCHAR", "3, 4")),
+    ] {
+        let problems = plan_messages(sql);
+        assert_eq!(
+            problems.first(),
+            Some(&(ProblemCode::InvalidType, message.clone())),
+            "{sql}: {problems:?}"
+        );
+    }
+    // a valid length still plans, leading zeros and the largest length included
+    for sql in [
+        "CAST('a' AS VARCHAR(03))",
+        "CAST('a' AS CHAR(2147483647))",
+        "CAST('a' AS CHARACTER VARYING(1))",
+    ] {
+        let (_, problems) = plan(sql);
+        assert_eq!(problems, [], "{sql}");
+    }
+}
+
 #[test]
 fn type_parameters_out_of_range_are_reported() {
     for sql in [
