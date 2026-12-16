@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797377671902,
+  "lastUpdate": 1797447476056,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -67963,6 +67963,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15320,
             "range": "± 50",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "122423248+XuechunHHH@users.noreply.github.com",
+            "name": "Xuechun Hua",
+            "username": "XuechunHHH"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9505fcadd15f797f771ce6bcaf4ed81c7f9b1de2",
+          "message": "fix(value): hash lists, bags and tuples consistently with eqg (#848)\n\n* fix(value): hash lists, bags and tuples consistently with eqg\n\nList, Bag and Tuple compared their elements with eqg but hashed them with\nthe derived Value hash, so equal values such as {'a': 1} and {'a': 1e0}\nhashed differently and DISTINCT, GROUP BY and the set operators could keep\nboth. Nested values now use one total order (eqg, NULL and MISSING apart,\nnumbers by exact value, NaN equal to NaN) with a hash that agrees with it.\n\nFixes #847\n\n* fix(value): address review round 1\n\n- Round decimals to floats correctly (through their text) in the canonical\n  order, so the order stays total across decimal scales; test it.\n- Document that Ord on List, Bag and Tuple is the order of <, not of Eq,\n  and pin the difference in a test.\n- Note where the other definition of nested eqg (=) lives, and the\n  top-level Value gap, with TODOs; pin today's top-level result.\n- Run the DISTINCT tests in both modes and assert GROUP BY counts.\n- Add CHANGELOG entries.\n\n* fix(value): address review round 2\n\n- Compare and hash a nested Variant as the value it lowers to, so Eq and\n  Hash agree for boxed Ion (Ion 1 and 1e0 are one value).\n- Convert each element to its canonical number once per sort, not once\n  per comparison.\n- State how a fractional float maps to a decimal, and pin 0.1e0 against\n  0.1 and against 0.1's 28-digit binary value.\n- Test that hashing a bag or tuple with a huge float and a decimal does\n  not panic, and add a CHANGELOG line for it; fix the list layout.",
+          "timestamp": "2026-12-16T10:43:37-08:00",
+          "tree_id": "eb3f9197155ed6ff3d2c98539923db4d73c381eb",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/9505fcadd15f797f771ce6bcaf4ed81c7f9b1de2"
+        },
+        "date": 1797447474059,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 508378,
+            "range": "± 2924",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 784092,
+            "range": "± 3419",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 756044,
+            "range": "± 4251",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 774390,
+            "range": "± 4255",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 773472,
+            "range": "± 6346",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 795240,
+            "range": "± 10971",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 776420,
+            "range": "± 3741",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 802566,
+            "range": "± 9771",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 765161,
+            "range": "± 3367",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 791336,
+            "range": "± 5149",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1041204,
+            "range": "± 7772",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1330424,
+            "range": "± 8183",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1845306,
+            "range": "± 10916",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1163637,
+            "range": "± 9858",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1482289,
+            "range": "± 9442",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2009419,
+            "range": "± 11959",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3818,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 36075,
+            "range": "± 153",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 70668,
+            "range": "± 315",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1102,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15091,
+            "range": "± 66",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 30771,
+            "range": "± 231",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 45395,
+            "range": "± 299",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 727422,
+            "range": "± 3758",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1474363,
+            "range": "± 6632",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12556237,
+            "range": "± 220008",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 79490704,
+            "range": "± 685795",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 155558861,
+            "range": "± 628182",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 537167804,
+            "range": "± 7225309",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 407043162,
+            "range": "± 5883503",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7962,
+            "range": "± 89",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2376,
+            "range": "± 25",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 287,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 592,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1860,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5362,
+            "range": "± 55",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13871,
+            "range": "± 146",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 20404,
+            "range": "± 229",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17215,
+            "range": "± 166",
             "unit": "ns/iter"
           }
         ]
