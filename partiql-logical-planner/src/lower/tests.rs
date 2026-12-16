@@ -1047,21 +1047,112 @@ fn test_aggregate_without_group_by_has_no_keys() {
     assert_eq!(group_by.aggregate_exprs.len(), 2);
 }
 
-// OVERLAPS parses but does not lower yet: lowering reports it, without panicking.
-#[test]
-fn test_plan_overlaps_not_yet_implemented() {
+/// The expression of a single-expression query (`SELECT VALUE`-less statement).
+fn lower_expr_query(statement: &str) -> std::result::Result<ValueExpr, Vec<AstTransformError>> {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    // operands that lower, so the OVERLAPS error is the only one
-    let statement = "(1, 2) OVERLAPS (3, 4)";
     let parsed = partiql_parser::Parser::default()
         .parse(statement)
         .expect("Expect successful parse");
-    let planner = LogicalPlanner::new(&catalog);
-    let errs = planner.lower(&parsed).expect_err("Expect errs").errors;
-    assert_matches!(
-        errs.as_slice(),
-        [AstTransformError::NotYetImplemented(msg)] if msg == "OVERLAPS predicate"
+    let plan = LogicalPlanner::new(&catalog)
+        .lower(&parsed)
+        .map_err(|e| e.errors)?;
+    Ok(plan
+        .operators()
+        .iter()
+        .find_map(|op| match op {
+            BindingsOp::ExprQuery(q) => Some(q.expr.clone()),
+            _ => None,
+        })
+        .expect("an expression query"))
+}
+
+// OVERLAPS lowers to an `OverlapsExpr` of its two periods, each lowered as a whole value.
+#[test]
+fn overlaps_lowers_to_an_overlaps_expression() {
+    use partiql_logical::{Lit, OverlapsExpr};
+    let expr = lower_expr_query("(1, 2) OVERLAPS [3, 4]").expect("lower");
+    let pair = |a, b| {
+        Box::new(ValueExpr::Lit(Box::new(Lit::List(vec![
+            Lit::Int64(a),
+            Lit::Int64(b),
+        ]))))
+    };
+    assert_eq!(
+        expr,
+        ValueExpr::OverlapsExpr(OverlapsExpr::new(pair(1, 2), pair(3, 4)))
     );
+
+    // An operand that does not lower is reported.
+    let errs = lower_expr_query("(1, INTERVAL '100' DAY) OVERLAPS (3, 4)").expect_err("errs");
+    assert_matches!(errs.as_slice(), [AstTransformError::Literal { .. }]);
+}
+
+// Datetime and interval literals lower to their values; text that is no value is a literal error.
+#[test]
+fn datetime_and_interval_literals() {
+    use partiql_logical::Lit;
+    use partiql_value::{DateTime, Interval};
+    use std::num::NonZeroU8;
+    let lit = |s: &str| match lower_expr_query(s) {
+        Ok(ValueExpr::Lit(l)) => Ok(*l),
+        Ok(other) => panic!("not a literal: {other:?}"),
+        Err(errs) => Err(errs),
+    };
+    let lit_ok = |s: &str| lit(s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
+    assert_eq!(
+        lit_ok("DATE '2024-02-29'"),
+        (Lit::DateTime(DateTime::from_ymd(2024, NonZeroU8::new(2).unwrap(), 29)))
+    );
+    assert_eq!(
+        lit_ok("TIME WITH TIME ZONE '23:59:59.25+01:00'"),
+        (Lit::DateTime(DateTime::from_hms_nano_tz(
+            23,
+            59,
+            59,
+            250_000_000,
+            Some(1),
+            Some(0)
+        )))
+    );
+    assert_eq!(
+        lit_ok("TIMESTAMP(3) '2023-01-02 03:04:05'"),
+        (Lit::DateTime(DateTime::from_ymdhms_nano_offset_minutes(
+            2023,
+            NonZeroU8::new(1).unwrap(),
+            2,
+            3,
+            4,
+            5,
+            0,
+            None
+        )))
+    );
+    assert_eq!(
+        lit_ok("INTERVAL '-1-2' YEAR TO MONTH"),
+        (Lit::Interval(Interval::from_months(-14)))
+    );
+    assert_eq!(
+        lit_ok("INTERVAL '1 02' DAY TO HOUR"),
+        (Lit::Interval(Interval::from_nanos(26 * 3_600_000_000_000).unwrap()))
+    );
+    for bad in [
+        "DATE '2023-02-29'",
+        "TIME '24:00:00'",
+        "TIME WITHOUT TIME ZONE '12:00:00+01:00'",
+        "TIMESTAMP '2023-01-02T03:04:05'",
+        "DATE(3) '2023-01-01'",
+        "INTERVAL '1-2' DAY",
+        "INTERVAL '100' DAY",
+        "INTERVAL '1 24' DAY TO HOUR",
+        "INTERVAL '1' MONTH TO YEAR",
+        "INTERVAL '1' YEAR TO DAY",
+    ] {
+        assert_matches!(
+            lit(bad).as_ref().map_err(Vec::as_slice),
+            Err([AstTransformError::Literal { .. }]),
+            "{bad}"
+        );
+    }
 }
 
 /// The graph matches in a plan's operators and their expressions.
@@ -1069,10 +1160,10 @@ fn graph_matches(plan: &LogicalPlan<BindingsOp>) -> Vec<partiql_logical::GraphMa
     plan.operators()
         .iter()
         .filter_map(|op| match op {
-            BindingsOp::Scan(partiql_logical::Scan { expr, .. }) => match expr {
-                ValueExpr::GraphMatch(graph_match) => Some((**graph_match).clone()),
-                _ => None,
-            },
+            BindingsOp::Scan(partiql_logical::Scan {
+                expr: ValueExpr::GraphMatch(graph_match),
+                ..
+            }) => Some((**graph_match).clone()),
             _ => None,
         })
         .collect()

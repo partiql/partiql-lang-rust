@@ -4,12 +4,13 @@ use ion_rs_old::element::reader::ElementReader;
 use ion_rs_old::element::writer::ElementWriter;
 use ion_rs_old::{IonError, IonType, IonWriter};
 use ordered_float::OrderedFloat;
-use partiql_value::{Bag, DateTime, List, Tuple, Value, Variant};
+use partiql_value::{Bag, DateTime, Interval, IntervalKind, List, Tuple, Value, Variant};
 use rust_decimal::Decimal;
 
 use crate::boxed_ion::{dynvar_to_boxed_ion, BoxedIonType};
 use crate::common::{
-    BAG_ANNOT, BOXED_ION_ANNOT, DATE_ANNOT, MISSING_ANNOT, TIME_ANNOT, TIME_PART_HOUR_KEY,
+    BAG_ANNOT, BOXED_ION_ANNOT, DATE_ANNOT, INTERVAL_DT_ANNOT, INTERVAL_DT_KEYS, INTERVAL_SIGN_KEY,
+    INTERVAL_YM_ANNOT, INTERVAL_YM_KEYS, MISSING_ANNOT, TIME_ANNOT, TIME_PART_HOUR_KEY,
     TIME_PART_MINUTE_KEY, TIME_PART_SECOND_KEY, TIME_PART_TZ_HOUR_KEY, TIME_PART_TZ_MINUTE_KEY,
 };
 use crate::Encoding;
@@ -132,6 +133,7 @@ where
             Value::String(s) => self.encode_string(s.as_ref()),
             Value::Blob(b) => self.encode_blob(b.as_ref()),
             Value::DateTime(dt) => self.encode_datetime(dt.as_ref()),
+            Value::Interval(i) => self.encode_interval(i.as_ref()),
             Value::List(l) => self.encode_list(l.as_ref()),
             Value::Bag(b) => self.encode_bag(b.as_ref()),
             Value::Tuple(t) => self.encode_tuple(t.as_ref()),
@@ -150,6 +152,7 @@ where
     fn encode_string(&mut self, val: &str) -> IonEncodeResult;
     fn encode_blob(&mut self, val: &[u8]) -> IonEncodeResult;
     fn encode_datetime(&mut self, val: &DateTime) -> IonEncodeResult;
+    fn encode_interval(&mut self, val: &Interval) -> IonEncodeResult;
     fn encode_list(&mut self, val: &List) -> IonEncodeResult;
     fn encode_bag(&mut self, val: &Bag) -> IonEncodeResult;
     fn encode_tuple(&mut self, val: &Tuple) -> IonEncodeResult;
@@ -275,6 +278,11 @@ where
                 "unsupported date time variant",
             )),
         }
+    }
+
+    fn encode_interval(&mut self, _val: &Interval) -> IonEncodeResult {
+        // Ion has no interval type.
+        Err(IonEncodeError::UnsupportedType("interval"))
     }
 
     fn encode_list(&mut self, val: &List) -> IonEncodeResult {
@@ -405,6 +413,42 @@ where
             DateTime::TimeWithTz(time, offset) => self.write_timestamp(time, Some(offset)),
             _ => self.inner.encode_datetime(val),
         }
+    }
+
+    fn encode_interval(&mut self, val: &Interval) -> IonEncodeResult {
+        let to_i64 = |n: u128| {
+            i64::try_from(n).map_err(|_| IonEncodeError::UnsupportedType("interval out of range"))
+        };
+        let (annot, keys, values): (_, &[&str], Vec<i64>) = match val.kind() {
+            IntervalKind::YearMonth => (
+                INTERVAL_YM_ANNOT,
+                &INTERVAL_YM_KEYS,
+                vec![to_i64(val.years().into())?, to_i64(val.months().into())?],
+            ),
+            IntervalKind::DayTime => (
+                INTERVAL_DT_ANNOT,
+                &INTERVAL_DT_KEYS,
+                vec![
+                    to_i64(val.days().into())?,
+                    to_i64(val.hours().into())?,
+                    to_i64(val.minutes().into())?,
+                    to_i64(val.seconds().into())?,
+                    to_i64(val.nanos().into())?,
+                ],
+            ),
+            _ => return Err(IonEncodeError::UnsupportedType("interval kind")),
+        };
+        let writer = &mut self.inner.writer;
+        writer.set_annotations(std::iter::once(annot));
+        writer.step_in(IonType::Struct)?;
+        writer.set_field_name(INTERVAL_SIGN_KEY);
+        writer.write_string(if val.is_negative() { "-" } else { "+" })?;
+        for (key, value) in keys.iter().zip(values) {
+            writer.set_field_name(key);
+            writer.write_i64(value)?;
+        }
+        writer.step_out()?;
+        Ok(())
     }
 
     fn encode_list(&mut self, val: &List) -> IonEncodeResult {

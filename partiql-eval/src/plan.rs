@@ -11,7 +11,8 @@ use crate::eval::expr::{
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
     EvalFnSubstring, EvalGraphElementCall, EvalGraphMatch, EvalIsTypeExpr, EvalLikeMatch,
     EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary,
-    EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
+    EvalOverlapsExpr, EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr,
+    EvalVarRef,
 };
 use crate::eval::graph::plan::ValueFilter;
 use crate::eval::graph::string_graph::StringGraphTypes;
@@ -519,6 +520,14 @@ impl<'c> EvaluatorPlanner<'c> {
                 let args = plan_args(&[value, from, to]);
                 ("between", EvalBetweenExpr {}.bind::<{ STRICT }>(args))
             }
+            ValueExpr::OverlapsExpr(o) => (
+                "overlaps",
+                Ok(Box::new(EvalOverlapsExpr {
+                    lhs: self.plan_value::<{ STRICT }>(o.lhs.as_ref()),
+                    rhs: self.plan_value::<{ STRICT }>(o.rhs.as_ref()),
+                    strict: STRICT,
+                }) as Box<dyn EvalExpr>),
+            ),
             ValueExpr::PatternMatchExpr(PatternMatchExpr { value, pattern }) => {
                 let expr = match pattern {
                     Pattern::Like(logical::LikeMatch { pattern, escape }) => {
@@ -1182,6 +1191,8 @@ fn plan_lit(lit: &Lit) -> Result<Value, PlanningError> {
         Lit::Double(f) => Value::from(*f),
         Lit::Bool(b) => Value::from(*b),
         Lit::String(s) => Value::from(s.as_ref()),
+        Lit::DateTime(dt) => Value::from(dt.clone()),
+        Lit::Interval(i) => Value::from(*i),
         Lit::Variant(contents, _typ) => {
             let ion_typ = BoxedIonType::default().to_dyn_type_tag();
             let variant = Variant::new(contents.clone(), ion_typ)

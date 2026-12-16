@@ -242,6 +242,16 @@ fn write_value_from_view(
 ) -> Result<(), SerializeError> {
     check_encode_depth(depth)?;
     match view.get_type() {
+        // The row format has no tag for an interval; storing one is refused, not approximated.
+        ValueType::Interval => {
+            let prefix = match field_name {
+                Some(name) => format!("field '{name}'"),
+                None => "top-level value".to_string(),
+            };
+            return Err(SerializeError::Unsupported(format!(
+                "{prefix}: an interval value cannot be stored"
+            )));
+        }
         ValueType::Null => {
             buf.push(TAG_NULL);
         }

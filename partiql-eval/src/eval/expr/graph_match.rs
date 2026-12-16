@@ -248,6 +248,7 @@ fn value_kind(value: &Value) -> &'static str {
         Value::String(_) => "STRING",
         Value::Blob(_) => "BLOB",
         Value::DateTime(_) => "DATETIME",
+        Value::Interval(_) => "INTERVAL",
         Value::List(_) => "LIST",
         Value::Bag(_) => "BAG",
         Value::Tuple(_) => "STRUCT",

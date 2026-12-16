@@ -2,6 +2,7 @@ use crate::arena::{Arena, SlotId};
 use crate::cast;
 use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
+use crate::overlaps;
 use crate::value::{value_get_field_ref, variant, ValueOwned, ValueRef};
 use partiql_logical::{
     CallExpr, CallName, DBRef, Lit, PathComponent, SubQueryExpr, ValueExpr, VarRefType,
@@ -80,6 +81,8 @@ pub enum Expr {
     Coalesce(Vec<Expr>),
     /// `v BETWEEN lo AND hi`, each evaluated once.
     Between(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `p1 OVERLAPS p2` (see `overlaps`).
+    Overlaps(Box<Expr>, Box<Expr>),
 }
 
 impl Expr {
@@ -114,7 +117,7 @@ impl Expr {
             | Expr::IsNull(e)
             | Expr::IsMissing(e)
             | Expr::Cast(e, _) => e.for_each_subquery(f),
-            Expr::NullIf(a, b) => {
+            Expr::NullIf(a, b) | Expr::Overlaps(a, b) => {
                 a.for_each_subquery(f);
                 b.for_each_subquery(f);
             }
@@ -320,6 +323,14 @@ pub enum Inst {
         dst: u16,
         src: u16,
         to: Box<partiql_logical::Type>,
+        strict: bool,
+    },
+    /// `lhs OVERLAPS rhs`: a period that is no period gives MISSING, or in `strict` mode an
+    /// error.
+    Overlaps {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
         strict: bool,
     },
     // --- Concat ---
@@ -1525,6 +1536,21 @@ impl Program {
                     Err(_) => ValueRef::Missing,
                 };
             }
+            Inst::Overlaps {
+                dst,
+                lhs,
+                rhs,
+                strict,
+            } => {
+                regs[*dst as usize] =
+                    match overlaps::overlaps(regs[*lhs as usize], regs[*rhs as usize], arena) {
+                        Ok(v) => v,
+                        Err(why) if *strict => {
+                            return Err(EngineError::TypeError(format!("OVERLAPS: {why}")))
+                        }
+                        Err(_) => ValueRef::Missing,
+                    };
+            }
             Inst::NegNum { dst, src } => {
                 regs[*dst as usize] = match regs[*src as usize] {
                     ValueRef::I64(n) => ValueRef::I64(arithmetic(n.checked_neg())?),
@@ -2349,6 +2375,18 @@ impl ExprCompiler<'_> {
                 self.builder.insts.push(Inst::CollToScalar { dst, src });
                 Ok(dst)
             }
+            Expr::Overlaps(lhs, rhs) => {
+                let lhs = self.compile_expr(lhs)?;
+                let rhs = self.compile_expr(rhs)?;
+                let dst = self.builder.alloc_reg()?;
+                self.builder.insts.push(Inst::Overlaps {
+                    dst,
+                    lhs,
+                    rhs,
+                    strict: self.builder.strict,
+                });
+                Ok(dst)
+            }
         }
     }
 
@@ -2616,6 +2654,10 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 self.lower_expr(&between.from)?.into(),
                 self.lower_expr(&between.to)?.into(),
             )),
+            ValueExpr::OverlapsExpr(o) => Ok(Expr::Overlaps(
+                self.lower_expr(&o.lhs)?.into(),
+                self.lower_expr(&o.rhs)?.into(),
+            )),
             ValueExpr::PatternMatchExpr(pm) => {
                 let value = self.lower_expr(&pm.value)?;
                 match &pm.pattern {
@@ -2746,12 +2788,75 @@ pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
         Lit::Int32(v) => ValueOwned::I64((*v).into()),
         Lit::Decimal(d) => ValueOwned::Decimal(*d),
         Lit::Double(f) => ValueOwned::F64(*f),
+        Lit::DateTime(dt) => datetime_value(dt)
+            .ok_or_else(|| EngineError::UnsupportedExpr(format!("the datetime {dt:?}")))?,
+        Lit::Interval(i) => ValueOwned::Interval(*i),
         // Kept as written and decoded where an operator reads it, but checked now
         Lit::Variant(bytes, type_name) => {
             variant::validate(bytes)?;
             ValueOwned::Variant(bytes.clone(), type_name.clone())
         }
         other => return Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
+    })
+}
+
+/// A datetime literal's value in the VM's microseconds, its fraction of a second rounded to
+/// as many digits as it has (at most 6); `None` for one the VM can't hold (an offset with
+/// seconds).
+fn datetime_value(value: &partiql_value::DateTime) -> Option<ValueOwned> {
+    use crate::value::{Date, Offset, Time, Timestamp, MAX_PRECISION};
+    use partiql_value::DateTime as D;
+    // The digits a fraction of `nanos` has, written without trailing zeros.
+    let precision = |nanos: u32| {
+        let digits = format!("{nanos:09}").trim_end_matches('0').len();
+        (digits as u8).min(MAX_PRECISION)
+    };
+    let offset = |seconds: i32| match seconds % 60 {
+        0 => Offset::minutes(seconds / 60),
+        _ => None,
+    };
+    Some(match value {
+        D::Date(d) => ValueOwned::Date(Date::from_ymd(d.year(), u8::from(d.month()), d.day())?),
+        D::Time(t) | D::TimeWithTz(t, _) => {
+            let offset = match value {
+                D::TimeWithTz(_, o) => offset(o.whole_seconds())?,
+                _ => Offset::NONE,
+            };
+            let nanos = t.nanosecond();
+            ValueOwned::Time(Time::from_hms_nano(
+                t.hour(),
+                t.minute(),
+                t.second(),
+                nanos,
+                offset,
+                precision(nanos),
+            )?)
+        }
+        D::Timestamp(ts) => {
+            let date = Date::from_ymd(ts.year(), u8::from(ts.month()), ts.day())?;
+            let nanos = ts.nanosecond();
+            ValueOwned::Timestamp(Timestamp::from_local_nano(
+                date,
+                (ts.hour(), ts.minute(), ts.second()),
+                nanos,
+                Offset::NONE,
+                precision(nanos),
+            )?)
+        }
+        D::TimestampWithTz(ts) => {
+            let offset = offset(ts.offset().whole_seconds())?;
+            let date = Date::from_ymd(ts.year(), u8::from(ts.month()), ts.day())?;
+            let nanos = ts.nanosecond();
+            ValueOwned::Timestamp(Timestamp::from_local_nano(
+                date,
+                (ts.hour(), ts.minute(), ts.second()),
+                nanos,
+                offset,
+                precision(nanos),
+            )?)
+        }
+        #[allow(unreachable_patterns)]
+        _ => return None,
     })
 }
 
@@ -2847,6 +2952,7 @@ impl ValueOperands {
                 dst, base, index, ..
             } => ops(Some(dst), &[base, index]),
             Inst::LikeMatch { dst, value, .. } => ops(Some(dst), &[value]),
+            Inst::Overlaps { dst, lhs, rhs, .. } => ops(Some(dst), &[lhs, rhs]),
             Inst::LikeDynamicMatch {
                 dst,
                 value,

@@ -13,8 +13,8 @@ use partiql_logical::AggFunc::{AggAny, AggAvg, AggCount, AggEvery, AggMax, AggMi
 use partiql_logical::{
     AggregateExpression, BagExpr, BetweenExpr, CastExpr, GraphColumn, GraphElementArg,
     GraphElementCallExpr, GraphMatchExpr, GraphMatchOutput, IsTypeExpr, LikeMatch,
-    LikeNonStringNonLiteralMatch, ListExpr, PathComponent, Pattern, PatternMatchExpr, TupleExpr,
-    ValueExpr, VarRefType,
+    LikeNonStringNonLiteralMatch, ListExpr, OverlapsExpr, PathComponent, Pattern, PatternMatchExpr,
+    TupleExpr, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
 use std::borrow::Cow;
@@ -68,13 +68,12 @@ impl Lowerer<'_> {
                 })
             }
             Expr::Overlaps(overlaps) => {
-                // Each side is a period, not a single value. Lowering is not implemented yet;
-                // the operands are lowered first, so an operand error takes precedence over
-                // the not-implemented error.
+                // Each side is a period, a collection of two values, not a single value.
                 let cx = cx.coerce(false);
-                self.lower_expr(&overlaps.node.lhs, cx)?;
-                self.lower_expr(&overlaps.node.rhs, cx)?;
-                return Err(nyi("OVERLAPS predicate"));
+                ValueExpr::OverlapsExpr(OverlapsExpr::new(
+                    Box::new(self.lower_expr(&overlaps.node.lhs, cx)?),
+                    Box::new(self.lower_expr(&overlaps.node.rhs, cx)?),
+                ))
             }
             Expr::In(in_expr) => {
                 // The right side is a collection; neither side is coerced.
@@ -596,7 +595,7 @@ pub(super) fn lit_to_lit(lit: &Lit) -> Result<logical::Lit> {
             let tuple: Result<_> = s.node.fields.iter().filter_map(tuple_pair).collect();
             logical::Lit::Struct(tuple?)
         }
-        Lit::TypedLit(_, _) => return Err(nyi("Lit::TypedLit")),
+        Lit::TypedLit(text, ty) => super::literal::typed_lit(text, ty)?,
         _ => return Err(nyi("literal variant")),
     };
     Ok(val)
