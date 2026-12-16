@@ -9,7 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-logical-planner, partiql-eval: the label wildcard `%` no longer matches an element with no labels (SQL/PGQ §9.4 NOTE 58). To match any element, leave out the label.
-- *BREAKING* partiql-parser: `IS LABELED` and `IS NOT LABELED` now start the labeled predicate, so `(x IS LABELED)` in a pattern and `x IS labeled` in an expression are syntax errors. Write `(x:LABELED)` for a label named LABELED, or quote the name (`x IS "labeled"`).
+- *BREAKING* partiql-parser: `(x IS LABELED)` and `x IS labeled` are now syntax errors; write `(x:LABELED)` or quote the name.
+- *BREAKING* partiql-parser: `(x IS DIRECTED)` is now a syntax error. Write `(x:DIRECTED)`.
+- *BREAKING* partiql-ast-passes: a node and an edge can no longer share a variable name, as in `(x)-[x]->(y)`, in `GRAPH_TABLE` and `(g MATCH ...)`; rename one.
+- *BREAKING* partiql-eval: graph patterns stop after `EvalContext::max_graph_bindings` units of work, default 1,000,000; the error is fatal, also in PERMISSIVE mode.
+- *BREAKING* partiql-logical-planner: `(TRAIL (a)-[e]->(b))-[f]->(c)` is now an error; results changed in release builds, which applied or dropped the inner TRAIL.
+- partiql-eval: graph paths expand through an adjacency index, reading only each node's own edges, instead of scanning every edge per step.
 - partiql-ast-passes: the error for an element variable outside a property reference now also names element functions, such as `ELEMENT_ID(x)`.
 - *BREAKING* partiql-ast-passes: `GRAPH_TABLE` without `COLUMNS` (G905) is not supported. Add `COLUMNS (x.owner AS owner)`, or write `(g MATCH (x))` without it.
 - *BREAKING* partiql-logical: `GraphMatchExpr` is `#[non_exhaustive]` with a new `output` field; build it with `GraphMatchExpr::new`. Serialized plans change shape.
@@ -53,7 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - partiql-parser: `ELEMENT_ID`, `SAME`, `ALL_DIFFERENT`, `PROPERTY_EXISTS` and `x IS [NOT] LABELED <label>` parse into `ast::Expr::GraphElementCall`.
-- partiql-logical-planner, partiql-eval: those five graph element functions and predicates work inside `GRAPH_TABLE`, in `COLUMNS` and pattern WHERE clauses (SQL/PGQ §6.6, §8.3, §8.5, §8.6, §8.8). `ELEMENT_ID` returns the caller's id as a string.
+- partiql-logical-planner, partiql-eval: those five graph element functions and predicates work inside `GRAPH_TABLE`, in `COLUMNS` and pattern WHERE clauses. `ELEMENT_ID` returns the caller's id as a string.
+- partiql-logical-planner, partiql-eval: several path patterns in one MATCH, joined on shared variables, and the match modes `REPEATABLE ELEMENTS` and `DIFFERENT EDGES`.
+- partiql-parser, partiql-eval: `IS [NOT] DIRECTED`, `IS [NOT] SOURCE OF` and `IS [NOT] DESTINATION OF` in `GRAPH_TABLE`.
+- partiql-logical: `PathPatternMatch::Graph` with `GraphPatternMatch`, `MatchMode` and `GraphPatternMatch::join_plan`.
+- partiql-eval: `BasicContext::with_max_graph_bindings` and `GraphLimitContext`; `EvaluationError::is_fatal`.
+- partiql-value: `GraphIndex`, per-node adjacency and edge ends, and `GElemBinding::edge_ends`.
 - partiql-ast-passes: errors for an element function argument that is not a single element variable, and for an element function outside `GRAPH_TABLE`.
 - partiql-logical: `ValueExpr::GraphElementCall`, `LabelFilter::AnyLabel`, and `GraphMatchExpr::variables` with `GraphMatchExpr::with_variables`.
 - partiql-value: `RefTupleView::graph_element`, which returns a `GElemBinding`; also `GElemRef` and `GraphVarIndex`.
@@ -123,6 +133,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec`.
 
 ### Fixed
+- partiql-logical-planner: `(a)-[e]->((b)-[f]->(c))` and a filtered parenthesized path with several parts dropped a part in release builds; results change.
+- partiql-logical-planner: `(a)()`, `(a)(a)` and `-[e]->-[f]->` now run; debug builds panicked on them.
 - partiql-eval, partiql-logical-planner: graph WHERE clauses can read earlier FROM items, as in `FROM t, (g MATCH (x WHERE x.owner = t.o))`; they returned no rows.
 - partiql-eval: in strict mode, a graph `MATCH` over a value that is not a graph reports the value's type (``expected a graph, found `STRING` ``), where it named `MISSING`.
 - partiql-value: graph `==`, hashing, ordering, serde and pretty-printing no longer panic, nor does ordering a float beyond the decimal range against a decimal.
