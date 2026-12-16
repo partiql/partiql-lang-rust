@@ -345,11 +345,11 @@ fn graph_table_errors() {
         // G905 is not supported: COLUMNS is required.
         (
             "SELECT * FROM GRAPH_TABLE (g MATCH (x))",
-            "GRAPH_TABLE needs a COLUMNS clause: add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
+            "Not yet implemented: GRAPH_TABLE without COLUMNS (SQL/PGQ feature G905); add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
         ),
         (
             "SELECT x.owner FROM GRAPH_TABLE (g MATCH (x))",
-            "GRAPH_TABLE needs a COLUMNS clause: add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
+            "Not yet implemented: GRAPH_TABLE without COLUMNS (SQL/PGQ feature G905); add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
         ),
         // §6.5: an element variable is not a value.
         ("SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x AS v)) AS r", e2),
@@ -401,7 +401,12 @@ fn graph_table_errors() {
         // G041 is not supported: an element WHERE sees only its own element.
         (
             "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e.amount > a.cap]-> (b) COLUMNS (e.amount AS a)) AS r",
-            "this WHERE clause can only reference variables declared in its own pattern, and `a` is declared outside it; move the condition to the WHERE after the whole pattern",
+            "Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern",
+        ),
+        // G051 is not supported: a parenthesized pattern's WHERE sees only its own variables.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) ((b) -> (c) WHERE b.amount > a.cap) COLUMNS (b.owner AS o)) AS r",
+            "Not yet implemented: a WHERE clause of a parenthesized path pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G051); move the condition to the WHERE after the whole pattern",
         ),
         // Other rows clauses and EXPORT are not supported, in either form.
         (

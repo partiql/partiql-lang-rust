@@ -98,8 +98,8 @@ pub fn analyze_graph_match(
             )])
         }
         (GraphForm::GraphTable, None) => {
-            return Err(vec![invalid(
-                "GRAPH_TABLE needs a COLUMNS clause: add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
+            return Err(vec![AstTransformError::NotYetImplemented(
+                "GRAPH_TABLE without COLUMNS (SQL/PGQ feature G905); add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE".into(),
             )])
         }
         (GraphForm::GraphTable, Some(cols)) => &cols.node.columns,
@@ -210,7 +210,19 @@ struct Declared {
 #[derive(Debug)]
 enum Locals {
     All,
-    Only(Vec<usize>),
+    /// Only these variables. A reference to another one needs the optional feature this
+    /// describes, which is not supported yet.
+    Only(Vec<usize>, NonLocal),
+}
+
+/// The WHERE clauses whose references to variables declared outside them are an optional
+/// SQL/PGQ feature.
+#[derive(Debug, Clone, Copy)]
+enum NonLocal {
+    /// The WHERE of a node or edge pattern (feature G041).
+    Element,
+    /// The WHERE of a parenthesized path pattern (feature G051).
+    Parenthesized,
 }
 
 /// A WHERE clause inside a pattern, with the quantifiers that enclose it.
@@ -278,7 +290,7 @@ impl<'a> Collector<'a> {
             self.wheres.push(WhereSite {
                 expr: Some(expr),
                 scopes: self.scopes.clone(),
-                locals: Locals::Only(idx.into_iter().collect()),
+                locals: Locals::Only(idx.into_iter().collect(), NonLocal::Element),
             });
         }
     }
@@ -306,7 +318,7 @@ impl<'a> Collector<'a> {
                     self.wheres.push(WhereSite {
                         expr: Some(expr),
                         scopes: self.scopes.clone(),
-                        locals: Locals::Only(declared),
+                        locals: Locals::Only(declared, NonLocal::Parenthesized),
                     });
                 }
             }
@@ -434,10 +446,14 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
             ));
             return Traverse::Continue;
         }
-        if let Locals::Only(locals) = &self.site.locals {
+        if let Locals::Only(locals, non_local) = &self.site.locals {
             if !locals.contains(&variable) {
-                self.errors.push(invalid(format!(
-                    "this WHERE clause can only reference variables declared in its own pattern, and `{name}` is declared outside it; move the condition to the WHERE after the whole pattern"
+                let (clause, feature) = match non_local {
+                    NonLocal::Element => ("an element pattern", "G041"),
+                    NonLocal::Parenthesized => ("a parenthesized path pattern", "G051"),
+                };
+                self.errors.push(AstTransformError::NotYetImplemented(format!(
+                    "a WHERE clause of {clause} that references a variable declared outside it, here `{name}` (SQL/PGQ feature {feature}); move the condition to the WHERE after the whole pattern"
                 )));
                 return Traverse::Continue;
             }
@@ -627,7 +643,7 @@ mod tests {
     fn columns_clause_by_form() {
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x))",
-            "GRAPH_TABLE needs a COLUMNS clause: add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
+            "Not yet implemented: GRAPH_TABLE without COLUMNS (SQL/PGQ feature G905); add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
         );
         let errors =
             analyze("(g MATCH (x) COLUMNS (x.a AS a))", GraphForm::Match).expect_err("an error");
@@ -642,14 +658,13 @@ mod tests {
 
     #[test]
     fn non_local_predicates() {
-        let message = "this WHERE clause can only reference variables declared in its own pattern, and `a` is declared outside it; move the condition to the WHERE after the whole pattern";
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e.x = a.x]-> (b) COLUMNS (e.x AS x))",
-            message,
+            "Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern",
         );
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) ((b) -> (c) WHERE b.x = a.x) COLUMNS (b.x AS x))",
-            message,
+            "Not yet implemented: a WHERE clause of a parenthesized path pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G051); move the condition to the WHERE after the whole pattern",
         );
         // The WHERE after the pattern sees every variable, and names the pattern does not
         // declare are left to name resolution.
