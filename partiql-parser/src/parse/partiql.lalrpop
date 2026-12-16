@@ -2225,10 +2225,10 @@ TwoWordTypeName: ast::Type = {
 // A parameter of a type name in a type position: a type parameter, or what else a character
 // string length may be written as, a signed number or a name, with where it is written
 WrittenTypeParam: TypeArg = {
-    <lo:@L> <p:TypeParam> <hi:@R> => TypeArg { param: Some(p), negative: false, lo, hi },
-    <lo:@L> "-" <n:LiteralNumber> <hi:@R> => TypeArg { param: None, negative: true, lo, hi },
-    <lo:@L> "+" <n:LiteralNumber> <hi:@R> => TypeArg { param: None, negative: false, lo, hi },
-    <lo:@L> <id:"UnquotedIdent"> <hi:@R> => TypeArg { param: None, negative: false, lo, hi },
+    <lo:@L> <p:TypeParam> <hi:@R> => TypeArg { param: Some(p), sign: None, lo, hi },
+    "-" <lo:@L> <n:LiteralNumber> <hi:@R> => TypeArg { param: None, sign: Some('-'), lo, hi },
+    "+" <lo:@L> <n:LiteralNumber> <hi:@R> => TypeArg { param: None, sign: Some('+'), lo, hi },
+    <lo:@L> <id:"UnquotedIdent"> <hi:@R> => TypeArg { param: None, sign: None, lo, hi },
 }
 
 #[inline]

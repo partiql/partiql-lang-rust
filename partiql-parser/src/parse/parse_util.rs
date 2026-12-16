@@ -492,10 +492,21 @@ fn text_at(input: &str, lo: ByteOffset, hi: ByteOffset) -> Option<String> {
 pub(crate) struct TypeArg {
     /// The type parameter, or `None` for a signed number or a name.
     pub(crate) param: Option<ast::CustomTypeParam>,
-    /// Whether it is a number with a minus sign.
-    pub(crate) negative: bool,
+    /// The sign written before a number, `-` or `+`.
+    pub(crate) sign: Option<char>,
+    /// Where it is written, after the sign.
     pub(crate) lo: ByteOffset,
     pub(crate) hi: ByteOffset,
+}
+
+/// The text of a parameter: its sign, if any, then its text in `input` from `lo` to `hi`, so
+/// that space or a comment between the sign and the number is left out.
+fn param_text(input: &str, sign: Option<char>, lo: ByteOffset, hi: ByteOffset) -> Option<String> {
+    let text = text_at(input, lo, hi)?;
+    Some(match sign {
+        Some(sign) => format!("{sign}{text}"),
+        None => text,
+    })
 }
 
 /// The length of a character string type written as `args`, as written in `input`; an error
@@ -503,7 +514,7 @@ pub(crate) struct TypeArg {
 fn char_length_of_args(input: &str, args: &[TypeArg]) -> Result<ast::CharLength, String> {
     let param = |a: &TypeArg| match a.param {
         Some(ast::CustomTypeParam::Type(_)) => None,
-        _ => text_at(input, a.lo, a.hi),
+        _ => param_text(input, a.sign, a.lo, a.hi),
     };
     let params: Option<Vec<String>> = args.iter().map(param).collect();
     match params {
@@ -521,7 +532,7 @@ fn type_params(
     args.into_iter()
         .map(|a| match a.param {
             Some(p) => Ok(p),
-            None if a.negative => Err(format!(
+            None if a.sign == Some('-') => Err(format!(
                 "a parameter of the type `{}` must not be negative",
                 name.value
             )),
@@ -562,10 +573,11 @@ pub(crate) fn two_word_type(
 /// right side of IS), as a character string type when it is one:
 /// the unquoted name `CHAR`, `CHARACTER` or `VARCHAR` (any case), alone or called with a length
 /// (`VARCHAR(3)`), is the `Type` that every spelling of the type has. The length is each
-/// argument's text in `input` (at its location in `locations`), whatever it is (`VARCHAR(0)`,
+/// argument's text in `input` (at its location in `locations`), written as a length may be in a
+/// type position, a literal, a signed number or a name, valid or not (`VARCHAR(0)`,
 /// `VARCHAR(a)`, `VARCHAR(3, 4)`): which lengths are valid is checked in planning. `None` for any
 /// other expression, which stays an expression; an error for no arguments, or for an argument
-/// that is not a positional value.
+/// that is written otherwise.
 pub(crate) fn cast_char_type(
     expr: &Expr,
     input: &str,
@@ -581,12 +593,50 @@ pub(crate) fn cast_char_type(
         Expr::Call(c) if unquoted(&c.node.func_name) => {
             // a call of another name is not a type
             let ty = char_type_of_name(&c.node.func_name.value)?;
-            let param = |arg: &ast::AstNode<ast::CallArg>| match &arg.node {
-                ast::CallArg::Positional(e) => {
-                    let loc = locations.get(&e.id())?;
-                    text_at(input, loc.start.0, loc.end.0)
+            let loc = |id: &NodeId| locations.get(id);
+            // the text of a node, at its location
+            let at = |id: &NodeId, sign: Option<char>| {
+                let l = loc(id)?;
+                param_text(input, sign, l.start.0, l.end.0)
+            };
+            // A length is written as in a type position (see [`TypeArg`]): a literal number,
+            // string or boolean, a signed number or an unquoted name, not in parentheses (the
+            // argument spans just it); anything else (`a.b`, `1 + 2`, `NULL`, `(3)`, a syntax
+            // error) is not a length.
+            let param = |arg: &ast::AstNode<ast::CallArg>| {
+                let ast::CallArg::Positional(e) = &arg.node else {
+                    return None;
+                };
+                let whole = loc(&arg.id)?;
+                let spans_arg = |id: &NodeId| loc(id) == Some(whole);
+                match e.as_ref() {
+                    Expr::Lit(l) if is_length_lit(&l.node) && spans_arg(&l.id) => at(&l.id, None),
+                    Expr::UniOp(u) if spans_arg(&u.id) => {
+                        let sign = match u.node.kind {
+                            ast::UniOpKind::Neg => '-',
+                            ast::UniOpKind::Pos => '+',
+                            _ => return None,
+                        };
+                        match u.node.expr.as_ref() {
+                            // the number ends where the argument does: it is not in parentheses
+                            Expr::Lit(l)
+                                if is_number_lit(&l.node)
+                                    && loc(&l.id).map(|l| &l.end) == Some(&whole.end) =>
+                            {
+                                at(&l.id, Some(sign))
+                            }
+                            _ => None,
+                        }
+                    }
+                    Expr::VarRef(v)
+                        if unquoted(&v.node.name)
+                            && v.node.qualifier == ast::ScopeQualifier::Unqualified
+                            && spans_arg(&v.id) =>
+                    {
+                        at(&v.id, None)
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
             let params: Option<Vec<String>> = c.node.args.iter().map(param).collect();
             let length = match params {
@@ -597,6 +647,17 @@ pub(crate) fn cast_char_type(
         }
         _ => None,
     }
+}
+
+/// Whether `l` is a number literal, as the grammar's numbers are: an integer, a decimal or one
+/// with an exponent.
+fn is_number_lit(l: &Lit) -> bool {
+    matches!(l, Lit::Int64Lit(_) | Lit::DecimalLit(_) | Lit::DoubleLit(_))
+}
+
+/// Whether `l` is a literal a type parameter may be: a number, a string or a boolean.
+fn is_length_lit(l: &Lit) -> bool {
+    is_number_lit(l) || matches!(l, Lit::CharStringLit(_) | Lit::BoolLit(_))
 }
 
 /// The arguments of a call, with each named argument whose value is a character string type

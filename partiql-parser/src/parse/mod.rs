@@ -2297,6 +2297,78 @@ mod tests {
             );
         }
 
+        // A length is written as in a type position, a literal, a signed number or an unquoted
+        // name, in every position; anything else (and a syntax error inside it) is a syntax
+        // error, not a panic, and each length that parses prints back to the same tree.
+        #[test]
+        fn what_a_length_may_be() {
+            for len in [
+                "3",
+                "'a'",
+                "TRUE",
+                "1.5",
+                "1e2",
+                "-1",
+                "+3",
+                "a",
+                "3, a, -1.5",
+            ] {
+                for ty in ["VARCHAR", "CHAR VARYING", "CHAR"] {
+                    for q in [
+                        format!("CAST(x AS {ty}({len}))"),
+                        format!("CAST(x AS MAP<STRING, {ty}({len})>)"),
+                        format!("TRY_CAST(x AS MAP<{ty}({len}), INT>)"),
+                        format!("f(t: {ty}({len}))"),
+                    ] {
+                        assert!(parse_partiql(&q).is_ok(), "{q}");
+                        assert_round_trip(&q);
+                    }
+                }
+                for q in [
+                    format!("x IS VARCHAR({len})"),
+                    format!("x IS NOT CHAR({len})"),
+                ] {
+                    assert!(parse_partiql(&q).is_ok(), "{q}");
+                    assert_round_trip(&q);
+                }
+            }
+            for len in [
+                "?",
+                "1 2",
+                "a b c",
+                "3, ?",
+                "a AS b",
+                "a.b",
+                "1 + 2",
+                "\"a\"",
+                "NULL",
+                "-a",
+                "`3`",
+                "CAST(1 AS INT)",
+                "VARCHAR(3)",
+                "(3)",
+                "-(3)",
+                "@a",
+                "- - 1",
+            ] {
+                for ty in ["VARCHAR", "CHAR VARYING", "CHARACTER"] {
+                    for q in [
+                        format!("CAST(x AS {ty}({len}))"),
+                        format!("CAST(x AS MAP<STRING, {ty}({len})>)"),
+                        format!("f(t: {ty}({len}))"),
+                        format!("SELECT x FROM t WHERE x IS NOT {ty}({len})"),
+                    ] {
+                        // a two-word spelling after IS reads as a type and an alias
+                        if q.contains("IS NOT CHAR VARYING") {
+                            continue;
+                        }
+                        let parsed = std::panic::catch_unwind(|| parse_partiql(&q).is_err());
+                        assert_eq!(parsed.ok(), Some(true), "{q}");
+                    }
+                }
+            }
+        }
+
         // An empty length's error is located at the type, not at the whole call or expression.
         #[test]
         fn length_error_location() {
@@ -2323,7 +2395,10 @@ mod tests {
                 ("CAST(x AS VARCHAR( 3 ,4 ))", written(&["3", "4"])),
                 ("CAST(x AS VARCHAR(/* c */ 3))", written(&["3"])),
                 ("CAST(x AS MAP<VARCHAR( 3 ,4 ), INT>)", None),
-                ("CAST(x AS VARCHAR(- 1))", written(&["- 1"])),
+                // a sign and its number, without what is between them
+                ("CAST(x AS VARCHAR(- 1))", written(&["-1"])),
+                ("CAST(x AS VARCHAR(- /* c */ 1))", written(&["-1"])),
+                ("CAST(x AS VARCHAR(+\n3))", written(&["+3"])),
             ] {
                 match (cast_type(q), length) {
                     (ast::Type::MapType(k, _), None) => {
