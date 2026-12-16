@@ -732,63 +732,49 @@ fn unwritten_type_parameters_take_defaults_marked_unspecified() {
 /// says which rule the written length breaks.
 #[test]
 fn character_string_lengths_are_checked() {
-    let range = |_: &str, n: &str| {
-        format!("a character string length must be from 1 to 2147483647, not `{n}`")
-    };
-    let integer = |_: &str, n: &str| {
-        format!("a character string length must be an unsigned integer, not `{n}`")
-    };
-    let one = |_: &str, n: &str| format!("a character string type takes one length, not `{n}`");
+    let range =
+        |n: &str| format!("a character string length must be from 1 to 2147483647, not `{n}`");
+    let integer =
+        |n: &str| format!("a character string length must be an unsigned integer, not `{n}`");
+    let one = |n: &str| format!("a character string type takes one length, not `{n}`");
     let past_64_bits = "18446744073709551616";
     for (sql, message) in [
-        ("CAST(5 AS VARCHAR(1.5))", integer("VARCHAR", "1.5")),
-        ("CAST(5 AS VARCHAR(0))", range("VARCHAR", "0")),
-        ("CAST(5 AS VARCHAR(3, 4))", one("VARCHAR", "3, 4")),
-        ("CAST(5 AS CHAR(-1))", integer("CHAR", "-1")),
-        ("CAST(5 AS CHARACTER(+3))", integer("CHAR", "+3")),
-        ("CAST(5 AS CHAR VARYING(a))", integer("VARCHAR", "a")),
-        (
-            "CAST(5 AS CHARACTER VARYING(1e2))",
-            integer("VARCHAR", "1e2"),
-        ),
-        (
-            "CAST(5 AS VARCHAR(2147483648))",
-            range("VARCHAR", "2147483648"),
-        ),
+        ("CAST(5 AS VARCHAR(1.5))", integer("1.5")),
+        ("CAST(5 AS VARCHAR(0))", range("0")),
+        ("CAST(5 AS VARCHAR(3, 4))", one("3, 4")),
+        ("CAST(5 AS CHAR(-1))", integer("-1")),
+        ("CAST(5 AS CHARACTER(+3))", integer("+3")),
+        ("CAST(5 AS CHAR VARYING(a))", integer("a")),
+        ("CAST(5 AS CHARACTER VARYING(1e2))", integer("1e2")),
+        ("CAST(5 AS VARCHAR(2147483648))", range("2147483648")),
         (
             &format!("CAST(5 AS VARCHAR({past_64_bits}))"),
-            range("VARCHAR", past_64_bits),
+            range(past_64_bits),
         ),
         (
             "CAST(5 AS VARCHAR(00000000000000000000))",
-            range("VARCHAR", "00000000000000000000"),
+            range("00000000000000000000"),
         ),
-        ("CAST(5 AS MAP<VARCHAR(0), INT>)", range("VARCHAR", "0")),
+        ("CAST(5 AS MAP<VARCHAR(0), INT>)", range("0")),
         (
             "CAST(5 AS MAP<STRING, MAP<STRING, CHAR(1.5)>>)",
-            integer("CHAR", "1.5"),
+            integer("1.5"),
         ),
-        ("5 IS VARCHAR(0)", range("VARCHAR", "0")),
-        ("5 IS NOT CHAR(3, 4)", one("CHAR", "3, 4")),
-        (
-            "5 IS MAP<STRING, CHARACTER VARYING(+3)>",
-            integer("VARCHAR", "+3"),
-        ),
-        ("CAN_CAST(5 AS VARCHAR(0))", range("VARCHAR", "0")),
-        ("CAN_LOSSLESS_CAST(5 AS CHAR(1.5))", integer("CHAR", "1.5")),
-        (
-            "TRY_CAST(5 AS MAP<VARCHAR(-1), INT>)",
-            integer("VARCHAR", "-1"),
-        ),
-        ("f(t: CHAR VARYING(3, 4))", one("VARCHAR", "3, 4")),
+        ("5 IS VARCHAR(0)", range("0")),
+        ("5 IS NOT CHAR(3, 4)", one("3, 4")),
+        ("5 IS MAP<STRING, CHARACTER VARYING(+3)>", integer("+3")),
+        ("CAN_CAST(5 AS VARCHAR(0))", range("0")),
+        ("CAN_LOSSLESS_CAST(5 AS CHAR(1.5))", integer("1.5")),
+        ("TRY_CAST(5 AS MAP<VARCHAR(-1), INT>)", integer("-1")),
+        ("f(t: CHAR VARYING(3, 4))", one("3, 4")),
         // a length past 32 characters is clipped, as in the other planner
         (
             "CAST(5 AS VARCHAR(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12))",
-            one("VARCHAR", "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1..."),
+            one("1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1..."),
         ),
         (
             "CAST(5 AS CHARACTER VARYING(a_very_long_name_that_goes_past_32_chars))",
-            integer("VARCHAR", "a_very_long_name_that_goes_past_..."),
+            integer("a_very_long_name_that_goes_past_..."),
         ),
     ] {
         let problems = plan_messages(sql);

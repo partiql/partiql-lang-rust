@@ -42,81 +42,49 @@ fn invalid_character_string_length_is_a_lowering_error() {
             .map(|_| ())
             .map_err(|e| e.errors)
     };
-    let range = |_: &str, n: &str| {
-        format!("a character string length must be from 1 to 2147483647, not `{n}`")
-    };
-    let integer = |_: &str, n: &str| {
-        format!("a character string length must be an unsigned integer, not `{n}`")
-    };
-    let one = |_: &str, n: &str| format!("a character string type takes one length, not `{n}`");
+    let range =
+        |n: &str| format!("a character string length must be from 1 to 2147483647, not `{n}`");
+    let integer =
+        |n: &str| format!("a character string length must be an unsigned integer, not `{n}`");
+    let one = |n: &str| format!("a character string type takes one length, not `{n}`");
     let huge = "9".repeat(28);
     for (text, message) in [
-        (
-            "CAST(5 AS VARCHAR(1.5))".to_string(),
-            integer("VARCHAR", "1.5"),
-        ),
-        ("CAST(5 AS VARCHAR(0))".to_string(), range("VARCHAR", "0")),
-        (
-            "CAST(5 AS VARCHAR(3, 4))".to_string(),
-            one("VARCHAR", "3, 4"),
-        ),
-        ("CAST(5 AS VARCHAR(a))".to_string(), integer("VARCHAR", "a")),
-        ("CAST(5 AS CHAR(-1))".to_string(), integer("CHAR", "-1")),
-        (
-            "CAST(5 AS CHARACTER(+3))".to_string(),
-            integer("CHAR", "+3"),
-        ),
-        (
-            "CAST(5 AS CHAR VARYING(1e2))".to_string(),
-            integer("VARCHAR", "1e2"),
-        ),
+        ("CAST(5 AS VARCHAR(1.5))".to_string(), integer("1.5")),
+        ("CAST(5 AS VARCHAR(0))".to_string(), range("0")),
+        ("CAST(5 AS VARCHAR(3, 4))".to_string(), one("3, 4")),
+        ("CAST(5 AS VARCHAR(a))".to_string(), integer("a")),
+        ("CAST(5 AS CHAR(-1))".to_string(), integer("-1")),
+        ("CAST(5 AS CHARACTER(+3))".to_string(), integer("+3")),
+        ("CAST(5 AS CHAR VARYING(1e2))".to_string(), integer("1e2")),
         (
             "CAST(5 AS CHARACTER VARYING(2147483648))".to_string(),
-            range("VARCHAR", "2147483648"),
+            range("2147483648"),
         ),
         (
             "CAST(5 AS VARCHAR(18446744073709551616))".to_string(),
-            range("VARCHAR", "18446744073709551616"),
+            range("18446744073709551616"),
         ),
-        (
-            format!("CAST(5 AS VARCHAR({huge}))"),
-            range("VARCHAR", &huge),
-        ),
-        (
-            "CAST(5 AS MAP<STRING, CHAR(0)>)".to_string(),
-            range("CHAR", "0"),
-        ),
+        (format!("CAST(5 AS VARCHAR({huge}))"), range(&huge)),
+        ("CAST(5 AS MAP<STRING, CHAR(0)>)".to_string(), range("0")),
         (
             "CAST(5 AS MAP<STRING, MAP<VARCHAR(1.5), INT>>)".to_string(),
-            integer("VARCHAR", "1.5"),
+            integer("1.5"),
         ),
-        ("5 IS VARCHAR(0)".to_string(), range("VARCHAR", "0")),
-        ("5 IS NOT CHAR(1.5)".to_string(), integer("CHAR", "1.5")),
-        (
-            "5 IS MAP<CHAR VARYING(3, 4), INT>".to_string(),
-            one("VARCHAR", "3, 4"),
-        ),
-        (
-            "CAN_CAST(5 AS VARCHAR(0))".to_string(),
-            range("VARCHAR", "0"),
-        ),
-        (
-            "CAN_LOSSLESS_CAST(5 AS CHAR(a))".to_string(),
-            integer("CHAR", "a"),
-        ),
-        (
-            "TRY_CAST(5 AS VARCHAR(-1))".to_string(),
-            integer("VARCHAR", "-1"),
-        ),
-        ("f(t: CHARACTER(1e2))".to_string(), integer("CHAR", "1e2")),
+        ("5 IS VARCHAR(0)".to_string(), range("0")),
+        ("5 IS NOT CHAR(1.5)".to_string(), integer("1.5")),
+        ("5 IS MAP<CHAR VARYING(3, 4), INT>".to_string(), one("3, 4")),
+        ("CAN_CAST(5 AS VARCHAR(0))".to_string(), range("0")),
+        ("CAN_LOSSLESS_CAST(5 AS CHAR(a))".to_string(), integer("a")),
+        ("TRY_CAST(5 AS VARCHAR(-1))".to_string(), integer("-1")),
+        ("f(t: CHARACTER(1e2))".to_string(), integer("1e2")),
         // a length past 32 characters is clipped, as in the other planner
         (
             "CAST(5 AS VARCHAR(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12))".to_string(),
-            one("VARCHAR", "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1..."),
+            one("1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1..."),
         ),
         (
             "CAST(5 AS CHARACTER VARYING(a_very_long_name_that_goes_past_32_chars))".to_string(),
-            integer("VARCHAR", "a_very_long_name_that_goes_past_..."),
+            integer("a_very_long_name_that_goes_past_..."),
         ),
     ] {
         let errs = lower(&text).expect_err(&text);

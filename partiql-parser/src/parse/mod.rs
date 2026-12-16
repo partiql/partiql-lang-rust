@@ -2429,6 +2429,14 @@ mod tests {
                 ("CAST(some_long_operand AS VARCHAR())", "VARCHAR()"),
                 ("some_long_operand IS NOT VARCHAR()", "VARCHAR()"),
                 (r#"f(some_long_operand, "to": VARCHAR())"#, "VARCHAR()"),
+                (
+                    "CAST(some_long_operand AS MAP<STRING, VARCHAR()>)",
+                    "VARCHAR()",
+                ),
+                (
+                    "CAST(some_long_operand AS CHAR VARYING())",
+                    "CHAR VARYING()",
+                ),
             ] {
                 let err = parse_partiql(q).unwrap_err();
                 let loc = match err.errors.as_slice() {
