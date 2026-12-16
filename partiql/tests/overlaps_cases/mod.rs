@@ -5,7 +5,8 @@
 //! and rows.
 //!
 //! Each `(query, expected)`: the query evaluates, in both modes, to what the expression
-//! `expected` evaluates to; in [`DATA_ERRORS`] it is MISSING, and an error in strict mode.
+//! `expected` evaluates to; in [`DATA_ERRORS`] it is MISSING, and an error in strict mode; in
+//! [`MESSAGES`] `expected` is part of the strict-mode error.
 
 pub type Cases = &'static [(&'static str, &'static str)];
 
@@ -230,5 +231,10 @@ pub const MESSAGES: Cases = &[
     (
         "(TIME '10:00:00', NULL) OVERLAPS (TIME WITH TIME ZONE '10:00:00+00:00', NULL)",
         "a TIME does not compare with a TIME WITH TIME ZONE",
+    ),
+    // The interval's display may differ between the evaluators, so only the start is checked.
+    (
+        "(DATE '9999-12-31', INTERVAL '1' DAY) OVERLAPS (DATE '2023-01-01', NULL)",
+        "OVERLAPS: a DATE plus ",
     ),
 ];
