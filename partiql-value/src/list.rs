@@ -52,6 +52,10 @@ impl List {
         self.0.into_iter().nth(idx as usize)
     }
 
+    pub(crate) fn values_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        self.0.iter_mut()
+    }
+
     #[inline]
     #[must_use]
     pub fn iter(&self) -> ListIter<'_> {

@@ -111,6 +111,10 @@ impl Tuple {
         self.vals.iter()
     }
 
+    pub(crate) fn values_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        self.vals.iter_mut()
+    }
+
     #[inline]
     pub fn into_values(self) -> impl Iterator<Item = Value> {
         self.vals.into_iter()

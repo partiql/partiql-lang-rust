@@ -36,6 +36,10 @@ impl Bag {
         self.len() == 0
     }
 
+    pub(crate) fn values_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        self.0.iter_mut()
+    }
+
     #[inline]
     #[must_use]
     pub fn iter(&self) -> BagIter<'_> {

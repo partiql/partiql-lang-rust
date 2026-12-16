@@ -1103,7 +1103,20 @@ mod tests {
             state.0.split_off(size_of::<usize>())
         };
         // An Ion list lowers to a list of Ion values, so each element hashes as a variant:
-        // its rank and tag, then the value it lowers to, at every depth.
+        // its rank and tag, then the value it lowers to, at every depth. The bytes for Ion
+        // `[1]`: the variant's rank (12) and lowered tag (0), the list's rank (8) and length,
+        // then the element's rank and tag, and the integer's rank (3) and canonical form.
+        let mut expected = vec![12u8, 0, 8];
+        expected.extend(1usize.to_ne_bytes());
+        expected.extend([12, 0, 3, 0]);
+        expected.extend(1i128.to_ne_bytes());
+        expected.extend(0u32.to_ne_bytes());
+        assert_eq!(written(ion("[1]")), expected);
+        // `$0` has no text, so it fails to lower: the element hashes with the other tag (1).
+        let mut unlowered = vec![12u8, 0, 8];
+        unlowered.extend(1usize.to_ne_bytes());
+        unlowered.extend([12, 1]);
+        assert!(written(ion("[$0]")).starts_with(&unlowered));
         for (outer, inner) in [
             ("[1]", "1"),
             ("[[1]]", "[1]"),
@@ -1130,11 +1143,34 @@ mod tests {
     }
 
     #[test]
+    fn deep_ion_values_compare_and_hash() {
+        // Ion's reader, and `Value`'s and Ion's `Drop`, recurse, so this runs on a big stack.
+        // Comparing and hashing doesn't: `Lowered` lowers each nested Ion value in place,
+        // without recursion, and keeps one copy of each level.
+        std::thread::Builder::new()
+            .stack_size(512 << 20)
+            .spawn(|| {
+                let depth = 3_000;
+                let nested = |leaf: &str| {
+                    let v = ion(&format!("{}{leaf}{}", "[".repeat(depth), "]".repeat(depth)));
+                    partiql_value::list![v]
+                };
+                let (a, b, c) = (nested("1"), nested("1e0"), nested("2"));
+                assert_same(&a, &b);
+                assert_ne!(a, c);
+            })
+            .expect("spawn")
+            .join()
+            .expect("deep Ion values compare and hash");
+    }
+
+    #[test]
     fn an_ion_value_is_not_the_partiql_value_it_lowers_to() {
         use partiql_value::{bag, list, tuple};
         assert_ne!(list![ion("1")], list![1]);
         assert_ne!(tuple![("a", ion("1"))], tuple![("a", 1)]);
         assert_ne!(bag![ion("[1]")], bag![list![1]]);
         assert_ne!(list![ion("[[1]]")], list![list![ion("[1]")]]);
+        assert_same(&list![ion("[$0]")], &list![ion("[$0]")]);
     }
 }
