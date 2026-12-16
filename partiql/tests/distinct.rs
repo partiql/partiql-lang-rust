@@ -129,3 +129,21 @@ fn distinct_tuples_with_ion_numbers() {
     assert_rows("SELECT DISTINCT t.a FROM <<{'a': `1`}, {'a': `2`}>> t", 2);
     assert_rows("SELECT DISTINCT t.a FROM <<{'a': `1`}, {'a': 1}>> t", 2);
 }
+
+/// An Ion container lowers to a list or tuple whose elements are Ion values again; each is
+/// lowered once, all the way down.
+#[test]
+fn distinct_tuples_with_nested_ion_containers() {
+    assert_rows(
+        "SELECT DISTINCT t.a FROM <<{'a': `[1]`}, {'a': `[1e0]`}, {'a': `[1.00]`}>> t",
+        1,
+    );
+    assert_rows(
+        "SELECT DISTINCT t.a FROM <<{'a': `{b: [1, {c: 2}]}`}, {'a': `{b: [1e0, {c: 2.0}]}`}>> t",
+        1,
+    );
+    assert_rows(
+        "SELECT DISTINCT t.a FROM <<{'a': `[1]`}, {'a': `[2]`}>> t",
+        2,
+    );
+}
