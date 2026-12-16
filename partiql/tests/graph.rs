@@ -559,3 +559,19 @@ fn graph_table_null_property_and_payload() {
         assert_rows(rows.to_string(), "<< { 'p': NULL, 'q': 1 }, {  } >>");
     }
 }
+
+#[test]
+fn variables_differing_only_in_case_are_one_variable() {
+    // Unquoted names ignore case, so `(x) -> (X)` declares `x` once and needs a self loop.
+    assert_rows(
+        gpml_rows("SELECT * FROM GRAPH_TABLE (g MATCH (x) -> (X) COLUMNS (x.owner AS o)) AS r"),
+        "<<  >>",
+    );
+    // Two variables match edges, so the empty result above comes from the join.
+    assert_ne!(
+        gpml_rows("SELECT * FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (x.owner AS o)) AS r"),
+        "<<  >>"
+    );
+    // The same holds in the `(g MATCH ...)` form.
+    assert_rows(gpml_rows("SELECT * FROM (g MATCH (x) -> (X))"), "<<  >>");
+}

@@ -76,6 +76,16 @@ pub struct GraphAnalysis {
     pub references: HashMap<NodeId, ElementReference>,
 }
 
+impl GraphAnalysis {
+    /// The index in [`Self::variables`] of the variable that `name`, written in the pattern or
+    /// in a reference, names: exactly if `name` is quoted, ignoring case otherwise.
+    pub fn variable_named(&self, name: &SymbolPrimitive) -> Option<usize> {
+        self.variables
+            .iter()
+            .position(|v| refers_to(name, &v.name.value))
+    }
+}
+
 /// Analyzes a graph match written in `form`. Every error found is returned.
 pub fn analyze_graph_match(
     graph_match: &ast::GraphMatch,
@@ -260,7 +270,13 @@ impl<'a> Collector<'a> {
     }
 
     fn declare(&mut self, name: &SymbolPrimitive, kind: GraphElementKind) -> usize {
-        let idx = match self.vars.iter().position(|d| d.var.name == *name) {
+        // A later declaration finds an earlier one as a reference would, so `(x) -> (X)` is
+        // one variable.
+        let idx = match self
+            .vars
+            .iter()
+            .position(|d| refers_to(name, &d.var.name.value))
+        {
             Some(idx) => idx,
             None => {
                 self.vars.push(Declared {
@@ -636,6 +652,30 @@ mod tests {
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (COUNT(x.a) AS c))",
             "Not yet implemented: aggregate functions in GRAPH_TABLE COLUMNS",
+        );
+    }
+
+    #[test]
+    fn declarations_find_each_other_as_references_do() {
+        let names = |query: &str| -> Vec<String> {
+            table(query)
+                .expect("ok")
+                .variables
+                .into_iter()
+                .map(|v| v.name.value)
+                .collect()
+        };
+        assert_eq!(
+            names("SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> (X) COLUMNS (X.a AS a))"),
+            vec!["x"]
+        );
+        assert_eq!(
+            names(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH ("x") -> (X) COLUMNS (x.a AS a))"#),
+            vec!["x"]
+        );
+        assert_eq!(
+            names(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> ("X") COLUMNS (x.a AS a))"#),
+            vec!["x", "X"]
         );
     }
 

@@ -472,7 +472,7 @@ impl Lowerer<'_> {
             self.graph_element_refs
                 .extend(analysis.references.keys().copied());
         }
-        let pattern = GraphToLogical::new(|expr: &Expr| {
+        let pattern = GraphToLogical::new(&analysis, |expr: &Expr| {
             self.lower_expr(expr, Cx::new(&pattern_scope, Clause::Graph))
         })
         .plan_graph_match(graph_match)?;
