@@ -94,8 +94,5 @@ Developer notes for `pqlite`, including its end-to-end test harness, live in
 
 ## Conventions
 
-Public enums are marked `#[non_exhaustive]` so that new variants can be added without
-requiring every consumer to update its matches. Matches in other crates, including
-other crates in this workspace, must handle unrecognized variants with a catch-all
-arm. Choose fallback behavior appropriate to the operation, such as returning an
-unsupported-operation error.
+Library conventions, such as marking public enums `#[non_exhaustive]`, are in
+[CONTRIBUTING](CONTRIBUTING.md#public-enum-compatibility).

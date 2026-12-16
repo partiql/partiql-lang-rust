@@ -3,6 +3,11 @@
 
 mod subquery_tests;
 
+// Compile and run the README's Rust code blocks as doctests, so the quick start can't silently break.
+#[doc = include_str!("../../README.md")]
+#[cfg(doctest)]
+pub struct ReadmeDoctests;
+
 #[cfg(test)]
 mod tests {
     use partiql_ast_passes::error::AstTransformationError;

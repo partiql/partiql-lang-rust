@@ -31,27 +31,37 @@ implementation is its own crate, and you can use them however you like: embed th
 pipeline in an application, use only the parser to build tooling, or put your own planner,
 storage, or execution engine on top of them.
 
+Each crate name links to its API documentation on docs.rs.
+
 | Crate | What it does |
 |---|---|
-| [`partiql-parser`](https://crates.io/crates/partiql-parser) | Parses PartiQL text into an AST |
-| [`partiql-ast`](https://crates.io/crates/partiql-ast) | AST data structures and visitors |
-| [`partiql-logical-planner`](https://crates.io/crates/partiql-logical-planner) | Lowers an AST to a logical plan |
-| [`partiql-logical`](https://crates.io/crates/partiql-logical) | Logical plan model |
-| [`partiql-eval`](https://crates.io/crates/partiql-eval) | Evaluates logical plans |
-| [`partiql-value`](https://crates.io/crates/partiql-value) | Runtime values: bags, lists, tuples, date/time, … |
-| [`partiql-types`](https://crates.io/crates/partiql-types) | Static type definitions |
-| [`partiql-catalog`](https://crates.io/crates/partiql-catalog) | Catalog of tables and functions, used for name resolution |
+| [`partiql-parser`](https://docs.rs/partiql-parser) | Parses PartiQL text into an AST |
+| [`partiql-ast`](https://docs.rs/partiql-ast) | AST data structures and visitors |
+| [`partiql-logical-planner`](https://docs.rs/partiql-logical-planner) | Lowers an AST to a logical plan |
+| [`partiql-logical`](https://docs.rs/partiql-logical) | Logical plan model |
+| [`partiql-eval`](https://docs.rs/partiql-eval) | Evaluates logical plans |
+| [`partiql-value`](https://docs.rs/partiql-value) | Runtime values: bags, lists, tuples, date/time, … |
+| [`partiql-types`](https://docs.rs/partiql-types) | Static type definitions |
+| [`partiql-catalog`](https://docs.rs/partiql-catalog) | Catalog of tables and functions, used for name resolution |
 | `partiql-extension-*` | Optional extensions: Ion and CSV data, DDL, extra functions, plan visualization |
 
 `pqlite` is one implementation of PartiQL built from these crates. It is a demonstration and a
-handy tool, not the only way to use them.
+handy tool, not the only way to use them. It runs queries on `partiql-vm`, an experimental bytecode
+engine that is not yet published to crates.io, rather than on `partiql-eval`, so its results can
+differ from the library example below. pqlite, including its database file format, may change
+between builds.
 
 ## Installation
 
 ### pqlite
 
 `pqlite` is an interactive PartiQL shell and one-shot query runner, with an optional on-disk
-database. You need a Rust toolchain ([rustup](https://rustup.rs/)) version 1.86.0 or newer.
+database. It isn't published to crates.io; both options below build the latest development
+version from the `main` branch. To build it you need:
+
+- a Rust toolchain ([rustup](https://rustup.rs/)), version 1.86.0 or newer
+- a C compiler, because the LMDB storage library is compiled from source (on Windows, the MSVC
+  build tools)
 
 Install it straight from GitHub:
 
@@ -67,7 +77,9 @@ cd partiql-lang-rust
 cargo install --path partiql-tools --bin pqlite
 ```
 
-Either way, `pqlite` is installed into `~/.cargo/bin`, which needs to be on your `PATH`.
+Either way, `pqlite` is installed into `~/.cargo/bin`, which needs to be on your `PATH`. When you
+report a bug, include the commit you installed from (`cargo install --list` shows it for `--git`
+installs).
 
 Run a query:
 
@@ -88,10 +100,11 @@ shell completions and more.
 
 ### Rust libraries
 
-Add the crates you need to your project:
+Add the crates you need to your project. The example below targets the 0.15 release; `main` has
+unreleased breaking changes, listed in the [CHANGELOG](CHANGELOG.md).
 
 ```bash
-cargo add partiql-parser partiql-catalog partiql-logical-planner partiql-eval partiql-value
+cargo add partiql-parser@0.15 partiql-catalog@0.15 partiql-logical-planner@0.15 partiql-eval@0.15 partiql-value@0.15
 ```
 
 Then parse, plan, and evaluate a query:
@@ -127,8 +140,6 @@ fn main() {
     println!("{:?}", result.result); // <<{ 'name': 'alice' }>>
 }
 ```
-
-API documentation for each crate is on [docs.rs](https://docs.rs/partiql-parser).
 
 ## Getting help
 
