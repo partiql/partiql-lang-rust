@@ -6,14 +6,13 @@ use crate::eval::evaluable::{
     EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, Max, Min, Sum,
 };
 use crate::eval::expr::{
-    is_cast_target, BindError, BindEvalExpr, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
+    is_cast_target, BindError, BindEvalExpr, ElementFn, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
     EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
-    EvalFnSubstring, EvalGraphMatch, EvalIsTypeExpr, EvalLikeMatch,
+    EvalFnSubstring, EvalGraphElementCall, EvalGraphMatch, EvalIsTypeExpr, EvalLikeMatch,
     EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary,
     EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
 };
-use crate::eval::expr::{ElementFn, EvalGraphElementCall};
 use crate::eval::graph::plan::ValueFilter;
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalPlan;

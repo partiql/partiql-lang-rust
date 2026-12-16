@@ -699,6 +699,16 @@ fn is_labeled() {
         "<< 'Zembla', 'Ankh-Morpork' >>",
     );
     assert_rows(labeled("Nope"), "<< >>");
+    // Label names compare as in a pattern.
+    for label in ["city", "\"City\"", "\"city\""] {
+        assert_eq!(
+            labeled(label),
+            gpml_rows(&format!(
+                "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH (x:{label}) COLUMNS (x.name AS n)) AS r"
+            )),
+            "{label}"
+        );
+    }
     assert_rows(
         gpml_rows(
             "SELECT r.n, r.city, r.not_city, r.ip FROM GRAPH_TABLE (g MATCH (x:Country) \
@@ -727,7 +737,7 @@ fn is_labeled() {
 
 #[test]
 fn same_and_all_different() {
-    // §8.5 and §8.6. Under REPEATABLE ELEMENTS (D3) a match may revisit an element; names are
+    // §8.5 and §8.6. Under REPEATABLE ELEMENTS, the default match mode, a match may revisit an element; names are
     // unique, so comparing them is the oracle. A node is never the same element as an edge.
     let pattern = "(x) -[e]- (y) -[f]- (z)";
     let pairs = [
@@ -792,25 +802,25 @@ fn property_exists() {
 
 #[test]
 fn element_function_errors() {
-    let e9 = |name: &str| {
+    let outside_graph_table = |name: &str| {
         format!("{name} needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`")
     };
     let cases = [
-        // D2: the (g MATCH ...) form binds payloads.
+        // The (g MATCH ...) form binds payloads, not elements.
         (
             "SELECT * FROM (g MATCH (x WHERE ELEMENT_ID(x) = 'a1'))".to_string(),
-            e9("ELEMENT_ID"),
+            outside_graph_table("ELEMENT_ID"),
         ),
         (
             "SELECT * FROM (g MATCH (x) -> (y) WHERE x IS LABELED Account)".to_string(),
-            e9("IS LABELED"),
+            outside_graph_table("IS LABELED"),
         ),
         // Outside any graph match.
-        ("SELECT ELEMENT_ID(t) FROM << 1 >> AS t".to_string(), e9("ELEMENT_ID")),
-        ("SELECT SAME(a, b) FROM << 1 >> AS a, << 2 >> AS b".to_string(), e9("SAME")),
+        ("SELECT ELEMENT_ID(t) FROM << 1 >> AS t".to_string(), outside_graph_table("ELEMENT_ID")),
+        ("SELECT SAME(a, b) FROM << 1 >> AS a, << 2 >> AS b".to_string(), outside_graph_table("SAME")),
         (
             "SELECT * FROM << {'x': 1} >> AS t WHERE t IS LABELED A".to_string(),
-            e9("IS LABELED"),
+            outside_graph_table("IS LABELED"),
         ),
         // §10.10: an argument is an element variable.
         (

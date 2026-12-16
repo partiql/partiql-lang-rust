@@ -7,7 +7,7 @@ mod parser_state;
 
 use crate::error::{ParseError, UnexpectedTokenData};
 use crate::lexer;
-use crate::lexer::{CommentSkippingLexer, NullTreatmentLexer};
+use crate::lexer::{CommentSkippingLexer, KeywordJoinLexer};
 use crate::parse::parser_state::ParserState;
 use crate::preprocessor::{PreprocessingPartiqlLexer, BUILT_INS};
 use lalrpop_util as lpop;
@@ -68,7 +68,7 @@ fn parse_partiql_with_state<'input, Id: NodeIdGenerator>(
 ) -> AstResult<'input> {
     let mut offsets = LineOffsetTracker::default();
     let lexer = PreprocessingPartiqlLexer::new(s, &mut offsets, &BUILT_INS);
-    let lexer = NullTreatmentLexer::new(CommentSkippingLexer::new(lexer));
+    let lexer = KeywordJoinLexer::new(CommentSkippingLexer::new(lexer));
 
     let result: LalrpopResult<'_> = grammar::StatementParser::new().parse(s, &mut state, lexer);
 
@@ -106,7 +106,7 @@ fn parse_partiql_statements_with_state<'input, Id: NodeIdGenerator>(
 ) -> AstResult<'input> {
     let mut offsets = LineOffsetTracker::default();
     let lexer = PreprocessingPartiqlLexer::new(s, &mut offsets, &BUILT_INS);
-    let lexer = NullTreatmentLexer::new(CommentSkippingLexer::new(lexer));
+    let lexer = KeywordJoinLexer::new(CommentSkippingLexer::new(lexer));
 
     let result: LalrpopListResult<'_> =
         grammar::StatementListParser::new().parse(s, &mut state, lexer);
@@ -3559,10 +3559,10 @@ mod tests {
                 "ALL_DIFFERENT(x)",
                 "ALL_DIFFERENT needs at least two element variables",
             );
-            assert!(parse_partiql("ELEMENT_ID()").is_err());
-            assert!(parse_partiql("ELEMENT_ID(x, y)").is_err());
-            assert!(parse_partiql("PROPERTY_EXISTS(x)").is_err());
-            assert!(parse_partiql("PROPERTY_EXISTS(x, 'p')").is_err());
+            syntax_error("ELEMENT_ID()", r#"token: ")""#);
+            syntax_error("ELEMENT_ID(x, y)", r#"token: ",""#);
+            syntax_error("PROPERTY_EXISTS(x)", r#"token: ")""#);
+            syntax_error("PROPERTY_EXISTS(x, 'p')", r#"token: "<p:STRING>""#);
         }
 
         /// `x IS [NOT] LABELED <label expression>` (§8.3), with the label expression of a
@@ -3609,6 +3609,13 @@ mod tests {
                 shape("SELECT * FROM t WHERE (x IS LABELED A) AND (y IS NOT LABELED B)")
             );
 
+            // IS LABELED binds as the other IS tests do.
+            assert_eq!(shape("NOT x IS LABELED A"), shape("NOT (x IS LABELED A)"));
+            assert_eq!(
+                shape("x IS LABELED A IS NULL"),
+                shape("(x IS LABELED A) IS NULL")
+            );
+
             for q in [
                 "SELECT x IS LABELED Person AS p FROM t",
                 "SELECT * FROM t WHERE x IS NOT LABELED (A & !B) | % AND y IS LABELED \"Q\"",
@@ -3639,6 +3646,7 @@ mod tests {
             assert!(parse_partiql("SELECT * FROM t WHERE x IS").is_err());
             assert!(parse_partiql("SELECT * FROM t WHERE x IS NOT").is_err());
             assert!(parse_partiql("SELECT x IS LABELED FROM t").is_err());
+            assert!(parse_partiql("SELECT x IS NOT LABELED FROM t").is_err());
             // A label named LABELED in an element pattern needs the colon form now.
             syntax_error(
                 "SELECT * FROM (g MATCH (x IS LABELED))",

@@ -27,7 +27,7 @@ use partiql_logical::{
     SortSpecOrder, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 
 use crate::builtins::{FnSymTab, FN_SYM_TAB};
@@ -62,8 +62,6 @@ pub(crate) struct Lowerer<'a> {
     aggs: Vec<AggregateExpression>,
     /// Errors that do not stop lowering, so several can be reported together.
     errors: Vec<AstTransformError>,
-    /// The `VarRef`s that reference an element variable of a `GRAPH_TABLE`.
-    graph_element_refs: FxHashSet<NodeId>,
     /// For each `VarRef` that references an element variable of a `GRAPH_TABLE`, the variable's
     /// name as declared and its position among the pattern's variables.
     graph_element_vars: FxHashMap<NodeId, (String, usize)>,
@@ -80,7 +78,6 @@ impl<'a> Lowerer<'a> {
             agg_ids: 0,
             aggs: vec![],
             errors: vec![],
-            graph_element_refs: FxHashSet::default(),
             graph_element_vars: FxHashMap::default(),
         }
     }

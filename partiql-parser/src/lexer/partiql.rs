@@ -576,12 +576,12 @@ pub enum Token<'input> {
     #[regex("(?i:Partition)", |lex| lex.slice())]
     Partition(&'input str),
     // `IGNORE NULLS` and `RESPECT NULLS`, a window function's null treatment. `IGNORE` and
-    // `RESPECT` lex as identifiers; [`crate::lexer::NullTreatmentLexer`] joins one with a
+    // `RESPECT` lex as identifiers; [`crate::lexer::KeywordJoinLexer`] joins one with a
     // following `NULLS` into these tokens.
     IgnoreNulls,
     RespectNulls,
     // `IS LABELED` and `IS NOT LABELED`, the labeled predicate (SQL/PGQ §8.3). `LABELED` is not
-    // reserved; [`crate::lexer::NullTreatmentLexer`] joins it with the `IS` (and `NOT`) before
+    // reserved; [`crate::lexer::KeywordJoinLexer`] joins it with the `IS` (and `NOT`) before
     // it, so that `x IS LABELED A` is not read as `x IS LABELED` with the alias `A`.
     IsLabeled,
     IsNotLabeled,

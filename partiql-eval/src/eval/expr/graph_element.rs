@@ -18,7 +18,8 @@ pub(crate) enum ElementFn {
     ///
     /// SQL/PGQ leaves the type of `ELEMENT_ID` to the implementation (IV120), as long as it
     /// can be compared for equality and grouped (§6.6 SR 2). PartiQL uses STRING: the id
-    /// from the graph's builder or its Ion literal.
+    /// from the graph's builder or its Ion literal. Ids are unique within one graph, so they
+    /// identify an element only among the elements of the same graph.
     ElementId,
     Same,
     AllDifferent,
@@ -48,24 +49,19 @@ fn no_binding<'o>(ctx: &dyn EvalContext, name: &str) -> Cow<'o, Value> {
     Cow::Owned(Value::Missing)
 }
 
-/// A key that orders elements: nodes before edges, then by index.
-fn order_key(elem: GElemRef) -> (u8, usize) {
-    match elem {
-        GElemRef::Node(id) => (0, id.0),
-        GElemRef::Edge(id) => (1, id.0),
-        _ => (2, 0),
-    }
-}
+/// The number of arguments kept inline, without allocating. Up to this many, comparing every
+/// pair is cheaper than sorting.
+const INLINE_ARGS: usize = 8;
 
 /// Whether no two of `elems` are the same element.
 fn all_different(elems: &mut [GElemRef]) -> bool {
-    if elems.len() <= 8 {
+    if elems.len() <= INLINE_ARGS {
         elems
             .iter()
             .enumerate()
             .all(|(i, a)| elems[i + 1..].iter().all(|b| a != b))
     } else {
-        elems.sort_unstable_by_key(|e| order_key(*e));
+        elems.sort_unstable();
         elems.windows(2).all(|w| w[0] != w[1])
     }
 }
@@ -80,7 +76,7 @@ impl EvalExpr for EvalGraphElementCall {
         'c: 'a,
         'a: 'o,
     {
-        let mut found: SmallVec<[GElemBinding<'a>; 8]> = SmallVec::new();
+        let mut found: SmallVec<[GElemBinding<'a>; INLINE_ARGS]> = SmallVec::new();
         for (name, var) in &self.args {
             match bindings.graph_element(*var) {
                 Some(binding) => found.push(binding),
@@ -94,9 +90,10 @@ impl EvalExpr for EvalGraphElementCall {
         let value = match &self.func {
             // An unbound variable gives the null value (§6.6 GR 2)a), §8.3 GR 2)a),
             // §8.8 GR 2)a)).
-            ElementFn::ElementId => match first.id() {
-                Some(id) => Value::from(id),
-                None => Value::Null,
+            ElementFn::ElementId => match (first.elem(), first.id()) {
+                (Some(_), Some(id)) => Value::from(id),
+                (Some(_), None) => return no_binding(ctx, &self.args[0].0),
+                (None, _) => Value::Null,
             },
             ElementFn::IsLabeled(label) => match first.elem() {
                 Some(_) => Value::Boolean(label_filter_matches(
@@ -106,7 +103,9 @@ impl EvalExpr for EvalGraphElementCall {
                 )),
                 None => Value::Null,
             },
-            // The element has the property, whatever its value (§8.8 GR 2)b)).
+            // The element has the property, whatever its value (§8.8 GR 2)b)): an attribute
+            // whose value is MISSING is present. A payload built by PartiQL never holds one, as
+            // tuple construction drops it; one built by a caller may.
             ElementFn::PropertyExists(name) => match first.elem() {
                 Some(_) => Value::Boolean(match first.payload() {
                     Some(Value::Tuple(tuple)) => tuple.get(name).is_some(),
@@ -115,8 +114,10 @@ impl EvalExpr for EvalGraphElementCall {
                 None => Value::Null,
             },
             // The arguments are unconditional singletons (§8.5, §8.6 SR 1), so each is bound.
+            // Planning rejects `?` and path unions, the only sources of conditional singletons;
+            // when they are planned, the graph pass must reject SAME and ALL_DIFFERENT on them.
             ElementFn::Same | ElementFn::AllDifferent => {
-                let mut elems: SmallVec<[GElemRef; 8]> = SmallVec::new();
+                let mut elems: SmallVec<[GElemRef; INLINE_ARGS]> = SmallVec::new();
                 for ((name, _), binding) in self.args.iter().zip(&found) {
                     match binding.elem() {
                         Some(elem) => elems.push(elem),

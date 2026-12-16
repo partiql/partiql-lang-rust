@@ -44,11 +44,11 @@ impl From<SimpleGraph> for Graph {
 }
 
 /// The id of a node in the graph: its index in [`SimpleGraph::nodes`].
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GNodeId(pub usize);
 
 /// The id of an edge in the graph: its index in [`SimpleGraph::edges`].
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GEdgeId(pub usize);
 
 /// A label; backed by a [`Rodeo`] interner.
@@ -85,8 +85,8 @@ impl GElem {
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GraphVarIndex(pub usize);
 
-/// A node or an edge of a [`SimpleGraph`].
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+/// A node or an edge of a [`SimpleGraph`]. Nodes order before edges.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum GElemRef {
     Node(GNodeId),
@@ -123,15 +123,6 @@ impl<'a> GElemBinding<'a> {
     /// The id the caller gave the element.
     pub fn id(&self) -> Option<&'a str> {
         self.gelem().map(|e| e.id.as_str())
-    }
-
-    /// The element's labels, in no particular order.
-    pub fn labels(&self) -> impl Iterator<Item = &'a str> + 'a {
-        let graph = self.graph;
-        self.gelem()
-            .into_iter()
-            .flat_map(|e| e.labels.0.iter())
-            .filter_map(move |l| graph.labels.try_resolve(&l.0))
     }
 
     /// Whether the element has the label `name`. Labels compare exactly.

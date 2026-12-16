@@ -77,21 +77,6 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
         }
     }
 
-    /// The element `name` binds to, if it is a declared variable bound here. This is how
-    /// functions of elements (identity, id, labels) will reach the element behind a variable.
-    // Only tests call this until those functions are added.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn element(&self, name: &BindingsName<'_>) -> Option<ElementRef> {
-        let matcher = name.matcher();
-        self.vars
-            .iter()
-            .find(|(n, _)| matcher.matches(n))
-            .and_then(|(_, binding)| match binding {
-                VarBinding::One(element) => Some(*element),
-                VarBinding::Unbound => None,
-            })
-    }
-
     fn payload(&self, element: ElementRef) -> Option<&'g Value> {
         let graph = self.graph;
         match element {
@@ -249,7 +234,6 @@ mod tests {
         assert!(x.has_label("A"));
         assert!(!x.has_label("a"));
         assert!(x.has_any_label());
-        assert_eq!(x.labels().collect::<Vec<_>>(), vec!["A"]);
         assert_eq!(x.payload(), Some(&Value::from(tuple![("p", 1)])));
         // Declared but unbound here.
         let y = at(1).expect("y");
@@ -274,23 +258,15 @@ mod tests {
     }
 
     #[test]
-    fn element_gives_the_bound_element() {
+    fn the_first_binding_of_a_name_wins() {
         let g = graph();
-        let declared = vec!["x".to_string(), "y".to_string(), "e".to_string()];
+        let declared = vec!["x".to_string()];
         let outer = DatumTupleRef::Empty;
         let mut mb = MatchBindings::new(&g, &declared, &outer);
         mb.bind("x", ElementRef::Node(GNodeId(0)));
-        mb.bind("e", ElementRef::Edge(GEdgeId(0)));
-        // The first binding of a name wins.
         mb.bind("x", ElementRef::Node(GNodeId(1)));
-
-        assert_eq!(mb.element(&name("x")), Some(ElementRef::Node(GNodeId(0))));
-        assert_eq!(mb.element(&name("E")), Some(ElementRef::Edge(GEdgeId(0))));
-        assert_eq!(mb.element(&name("y")), None);
-        assert_eq!(mb.element(&name("z")), None);
-        let ElementRef::Node(id) = mb.element(&name("x")).expect("x") else {
-            panic!("x is a node")
-        };
-        assert_eq!(g.nodes[id.0].id, "n1");
+        let x = RefTupleView::graph_element(&mb, GraphVarIndex(0)).expect("x");
+        assert_eq!(x.elem(), Some(GElemRef::Node(GNodeId(0))));
+        assert_eq!(x.id(), Some("n1"));
     }
 }

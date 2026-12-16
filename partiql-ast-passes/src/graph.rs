@@ -669,8 +669,14 @@ mod tests {
         // Names find variables as references do.
         table("SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (ELEMENT_ID(X) AS id))")
             .expect("no errors");
+        table(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (ELEMENT_ID("x") AS id))"#)
+            .expect("no errors");
+        fails_with(
+            r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (ELEMENT_ID("X") AS id))"#,
+            "argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is `X`, which the pattern does not declare",
+        );
 
-        let e10 = |kind: &str| {
+        let not_an_element_variable = |kind: &str| {
             format!("argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is {kind}")
         };
         for (arg, kind) in [
@@ -689,7 +695,7 @@ mod tests {
                 &format!(
                     "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (ELEMENT_ID({arg}) AS i))"
                 ),
-                &e10(kind),
+                &not_an_element_variable(kind),
             );
         }
         fails_with(
@@ -719,14 +725,14 @@ mod tests {
     /// An element function takes a single element, even inside an aggregate.
     #[test]
     fn element_function_needs_a_singleton() {
-        let e12 = "argument 1 of ELEMENT_ID must be a single element, but `e` is declared under a quantifier and binds a list here";
+        let not_a_singleton = "argument 1 of ELEMENT_ID must be a single element, but `e` is declared under a quantifier and binds a list here";
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) COLUMNS (ELEMENT_ID(e) AS i))",
-            e12,
+            not_a_singleton,
         );
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) COLUMNS (COUNT(ELEMENT_ID(e)) AS n))",
-            e12,
+            not_a_singleton,
         );
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) WHERE e IS LABELED T COLUMNS (a.x AS x))",
@@ -739,25 +745,25 @@ mod tests {
         .is_ok());
     }
 
-    /// The `(g MATCH ...)` form binds payloads, so element functions are an error there (D2).
+    /// The `(g MATCH ...)` form binds payloads, so element functions are an error there.
     #[test]
     fn element_function_in_the_match_form() {
-        let e9 = |q: &str, name: &str| {
+        let outside_graph_table = |q: &str, name: &str| {
             let errors = analyze(q, GraphForm::Match).expect_err("an error");
             assert_eq!(
                 errors,
                 vec![format!("{name} needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`")]
             );
         };
-        e9(
+        outside_graph_table(
             "SELECT * FROM (g MATCH (x WHERE ELEMENT_ID(x) = 'a'))",
             "ELEMENT_ID",
         );
-        e9(
+        outside_graph_table(
             "SELECT * FROM (g MATCH (x) -> (y) WHERE SAME(x, y))",
             "SAME",
         );
-        e9(
+        outside_graph_table(
             "SELECT * FROM (g MATCH (x WHERE x IS LABELED A))",
             "IS LABELED",
         );

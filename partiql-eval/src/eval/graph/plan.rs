@@ -52,21 +52,22 @@ pub enum LabelFilter<GT: GraphTypes> {
     Never,
 }
 
-/// Whether an element whose labels `has` tests, and that has a label at all when `any`, satisfies
-/// `filter` (SQL/PGQ §9.4).
+/// Whether an element satisfies `filter` (SQL/PGQ §9.4), given whether it has any label and a
+/// test for each named label.
 pub(crate) fn label_filter_matches<GT: GraphTypes>(
     filter: &LabelFilter<GT>,
-    any: bool,
-    has: &impl Fn(&GT::Label) -> bool,
+    has_any_label: bool,
+    has_label: &impl Fn(&GT::Label) -> bool,
 ) -> bool {
+    let matches = |f: &LabelFilter<GT>| label_filter_matches(f, has_any_label, has_label);
     match filter {
         LabelFilter::Always => true,
         LabelFilter::Never => false,
-        LabelFilter::AnyLabel => any,
-        LabelFilter::Named(l) => has(l),
-        LabelFilter::Negated(inner) => !label_filter_matches(inner, any, has),
-        LabelFilter::Disjunction(inner) => inner.iter().any(|l| label_filter_matches(l, any, has)),
-        LabelFilter::Conjunction(inner) => inner.iter().all(|l| label_filter_matches(l, any, has)),
+        LabelFilter::AnyLabel => has_any_label,
+        LabelFilter::Named(l) => has_label(l),
+        LabelFilter::Negated(inner) => !matches(inner),
+        LabelFilter::Disjunction(inner) => inner.iter().any(matches),
+        LabelFilter::Conjunction(inner) => inner.iter().all(matches),
     }
 }
 

@@ -80,7 +80,7 @@ where
 ///
 /// `LABELED` is not reserved either. Without the join, `SELECT x IS LABELED A FROM t` would
 /// parse two ways: as a label test, or as `x IS LABELED` with the alias `A`.
-pub(crate) struct NullTreatmentLexer<'input, L>
+pub(crate) struct KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
 {
@@ -88,11 +88,11 @@ where
     buffered: std::collections::VecDeque<LexResult<'input>>,
 }
 
-impl<'input, L> NullTreatmentLexer<'input, L>
+impl<'input, L> KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
 {
-    /// Creates a new `NullTreatmentLexer` wrapping `lexer`
+    /// Creates a new `KeywordJoinLexer` wrapping `lexer`
     #[inline]
     pub fn new(lexer: L) -> Self {
         Self {
@@ -111,7 +111,7 @@ where
     }
 }
 
-impl<'input, L> NullTreatmentLexer<'input, L>
+impl<'input, L> KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
 {
@@ -141,7 +141,7 @@ where
     }
 }
 
-impl<'input, L> Iterator for NullTreatmentLexer<'input, L>
+impl<'input, L> Iterator for KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
 {

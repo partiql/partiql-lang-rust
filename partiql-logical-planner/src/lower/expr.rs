@@ -40,10 +40,12 @@ impl Lowerer<'_> {
                 ValueExpr::Lit(Box::new(lit))
             }
             // A reference to an element variable of a GRAPH_TABLE reads the current match.
-            Expr::VarRef(var) if self.graph_element_refs.contains(&var.id) => ValueExpr::VarRef(
-                symprim_to_binding(&var.node.name)?,
-                VarRefType::GraphElement,
-            ),
+            Expr::VarRef(var) if self.graph_element_vars.contains_key(&var.id) => {
+                ValueExpr::VarRef(
+                    symprim_to_binding(&var.node.name)?,
+                    VarRefType::GraphElement,
+                )
+            }
             Expr::VarRef(var) => self.resolve_var(&var.node, &cx)?,
             Expr::BinOp(bin_op) => self.lower_bin_op(&bin_op.node, cx)?,
             Expr::UniOp(uni_op) => {
@@ -471,8 +473,6 @@ impl Lowerer<'_> {
             pattern_scope.bind(variable.name.clone(), false, kind);
         }
         if form == GraphForm::GraphTable {
-            self.graph_element_refs
-                .extend(analysis.references.keys().copied());
             for (id, reference) in &analysis.references {
                 let name = analysis.variables[reference.variable].name.value.clone();
                 self.graph_element_vars
