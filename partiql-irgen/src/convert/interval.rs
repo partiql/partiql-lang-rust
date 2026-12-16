@@ -165,16 +165,14 @@ pub(super) fn invalid_char_length_in_call(c: &ast::Call) -> Option<String> {
 }
 
 /// Why a written type is invalid, if one of its interval qualifiers or character string lengths
-/// is (see [`check_type`]);
-/// the planners report this as an invalid type. A qualifier this planner does not know is not
-/// an invalid one, and is left to the caller's own handling of the type.
+/// is (see [`check_type`]); the planners report this as an invalid type. A qualifier this planner
+/// does not know is not an invalid one, and is left to the caller's own handling of the type.
 pub(super) fn invalid_in_type(t: &ast::Type) -> Option<String> {
     invalid(check_type(t))
 }
 
 /// Why a type written as a call is invalid, if an interval qualifier or a character string
-/// length in its arguments is (see
-/// [`check_type_call`] and [`invalid_in_type`]).
+/// length in its arguments is (see [`check_type_call`] and [`invalid_in_type`]).
 pub(super) fn invalid_in_type_call(c: &ast::Call) -> Option<String> {
     invalid(check_type_call(c))
 }
@@ -215,8 +213,8 @@ fn args(c: &ast::Call) -> impl DoubleEndedIterator<Item = Node<'_>> {
 }
 
 /// Checks the character string lengths under `first` (in order), and the interval qualifiers
-/// too when `qualifiers` is [`Qualifiers::Checked`]. The walk keeps its own stack rather than recursing, as types and
-/// calls nest as deep as the text does.
+/// too when `qualifiers` is [`Qualifiers::Checked`]. The walk keeps its own stack rather than
+/// recursing, as types and calls nest as deep as the text does.
 fn check(first: Vec<Node<'_>>, qualifiers: Qualifiers) -> Result<(), IntervalError> {
     let length = |n: &ast::CharLength| {
         super::types::char_length(n)

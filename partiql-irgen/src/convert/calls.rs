@@ -818,5 +818,5 @@ fn is_sql_select_expr(e: &ast::Expr) -> bool {
 /// one is written: the length, or why it is invalid.
 fn char_test_params(n: &Option<ast::CharLength>) -> Result<Vec<Option<i64>>, String> {
     let length = n.as_ref().map(types::char_length).transpose()?;
-    Ok(vec![length.and_then(|n| i64::try_from(n).ok())])
+    Ok(vec![length.map(i64::from)])
 }

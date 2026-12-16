@@ -329,14 +329,14 @@ fn with_params(ty: Static, params: TypeParams) -> PartiqlShape {
 fn written_length(n: &Option<ast::CharLength>) -> Result<Vec<u64>, TypeError> {
     Ok(match n {
         None => vec![],
-        Some(n) => vec![char_length(n).map_err(TypeError::Invalid)?],
+        Some(n) => vec![u64::from(char_length(n).map_err(TypeError::Invalid)?)],
     })
 }
 
 /// The length of a character string type written as `length`: one unsigned integer from 1 to
 /// 2147483647. `Err` says why it is not one, an invalid type; the messages name no type, as the
 /// spelling written is not kept, and are the other planner's.
-pub(super) fn char_length(length: &ast::CharLength) -> Result<u64, String> {
+pub(super) fn char_length(length: &ast::CharLength) -> Result<u32, String> {
     let written = || clip_length(&length.params.join(", "));
     match length.params.as_slice() {
         [p] if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
@@ -351,7 +351,8 @@ pub(super) fn char_length(length: &ast::CharLength) -> Result<u64, String> {
                 digits.parse::<u64>().ok()
             };
             match n {
-                Some(n) if (1..=MAX_LENGTH).contains(&n) => Ok(n),
+                // in range, so it fits a `u32`
+                Some(n) if (1..=MAX_LENGTH).contains(&n) => Ok(n as u32),
                 _ => Err(format!(
                     "a character string length must be from 1 to {MAX_LENGTH}, not `{}`",
                     written()

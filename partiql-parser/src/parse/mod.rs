@@ -2452,25 +2452,27 @@ mod tests {
         // around it.
         #[test]
         fn length_text() {
-            for (q, length) in [
-                ("CAST(x AS VARCHAR( 3 ,4 ))", written(&["3", "4"])),
-                ("CAST(x AS VARCHAR(/* c */ 3))", written(&["3"])),
-                ("CAST(x AS MAP<VARCHAR( 3 ,4 ), INT>)", None),
-                // a sign and its number, without what is between them
-                ("CAST(x AS VARCHAR(- 1))", written(&["-1"])),
-                ("CAST(x AS VARCHAR(- /* c */ 1))", written(&["-1"])),
-                ("CAST(x AS VARCHAR(+\n3))", written(&["+3"])),
+            // the length of the cast target, or of a MAP's key type
+            let length = |q: &str| match cast_type(q) {
+                ast::Type::MapType(k, _) => *k,
+                ty => ty,
+            };
+            for (q, expected) in [
+                ("CAST(x AS VARCHAR( 3 ,4 ))", &["3", "4"][..]),
+                ("CAST(x AS VARCHAR(/* c */ 3))", &["3"]),
+                ("CAST(x AS MAP<VARCHAR( 3 ,4 ), INT>)", &["3", "4"]),
+                // a sign and its number, without what is between them, in both kinds of position
+                ("CAST(x AS VARCHAR(- 1))", &["-1"]),
+                ("CAST(x AS VARCHAR(- /* c */ 1))", &["-1"]),
+                ("CAST(x AS MAP<VARCHAR(- /* c */ 1), INT>)", &["-1"]),
+                ("CAST(x AS MAP<CHAR VARYING(+\n3), INT>)", &["+3"]),
+                ("CAST(x AS VARCHAR(+\n3))", &["+3"]),
                 (
                     "CAST(x AS VARCHAR(- /* c */ 9223372036854775808))",
-                    written(&["-9223372036854775808"]),
+                    &["-9223372036854775808"],
                 ),
             ] {
-                match (cast_type(q), length) {
-                    (ast::Type::MapType(k, _), None) => {
-                        assert_eq!(*k, CharacterVaryingType(written(&["3", "4"])), "{q}")
-                    }
-                    (ty, length) => assert_eq!(ty, CharacterVaryingType(length), "{q}"),
-                }
+                assert_eq!(length(q), CharacterVaryingType(written(expected)), "{q}");
             }
         }
 
