@@ -1327,3 +1327,28 @@ fn datetime_literal_type_forms() {
         );
     }
 }
+
+// The text's fraction is cut at its ninth digit before a written precision rounds it, so digits
+// past the ninth never round up.
+#[test]
+fn datetime_literal_fraction_past_nine_digits_is_cut() {
+    use partiql_value::DateTime;
+    for (expr, nanos) in [
+        ("TIME '12:30:45.1234567895'", 123_456_789),
+        ("TIME (9) '12:30:45.1234567895'", 123_456_789),
+        ("TIME (9) '00:00:00.9999999995'", 999_999_999),
+    ] {
+        let (h, m, s) = if nanos == 999_999_999 {
+            (0, 0, 0)
+        } else {
+            (12, 30, 45)
+        };
+        assert_eq!(
+            lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}")),
+            ValueExpr::Lit(Box::new(logical::Lit::DateTime(DateTime::from_hms_nano(
+                h, m, s, nanos
+            )))),
+            "{expr}"
+        );
+    }
+}

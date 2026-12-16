@@ -303,7 +303,9 @@ fn time(b: &[u8]) -> Option<Time> {
         if n == 0 {
             return None;
         }
-        // The first nine digits, padded: later digits are dropped.
+        // The first nine digits, padded: later digits are dropped, as the reference results read
+        // the text; a written precision rounds this nine-digit fraction afterwards, so
+        // `TIME (9) '00:00:00.9999999995'` is `00:00:00.999999999`.
         for i in 0..9 {
             let d = after
                 .get(i)

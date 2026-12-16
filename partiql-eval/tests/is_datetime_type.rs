@@ -197,4 +197,12 @@ fn literal_precision() {
         "TIME '12:30:45.1234567' = TIME '12:30:45.1234568'",
         false.into(),
     );
+    // Digits past the ninth are cut before a precision rounds, so they never round up.
+    for query in [
+        "TIME '12:30:45.1234567895' = TIME '12:30:45.123456789'",
+        "TIME (9) '12:30:45.1234567895' = TIME '12:30:45.123456789'",
+        "TIME (9) '00:00:00.9999999995' = TIME '00:00:00.999999999'",
+    ] {
+        both(query, true.into());
+    }
 }
