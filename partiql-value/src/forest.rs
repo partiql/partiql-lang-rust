@@ -26,7 +26,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Scalar,
     List,
     Bag,
@@ -46,6 +46,48 @@ fn is_scalar(v: &Value) -> bool {
     kind(v) == Kind::Scalar
 }
 
+/// The order a bag's elements, or a tuple's attributes after their names, are sorted in.
+pub(crate) trait Canon {
+    fn order(&self, kind: Kind, l: &Value, r: &Value) -> Ordering;
+}
+
+/// One order for bags and tuples.
+impl<F: Fn(&Value, &Value) -> Ordering> Canon for F {
+    fn order(&self, _: Kind, l: &Value, r: &Value) -> Ordering {
+        self(l, r)
+    }
+}
+
+/// One order for bags and another for tuples.
+pub(crate) struct ByKind<B, T> {
+    bag: B,
+    tuple: T,
+}
+
+impl<B, T> Canon for ByKind<B, T>
+where
+    B: Fn(&Value, &Value) -> Ordering,
+    T: Fn(&Value, &Value) -> Ordering,
+{
+    fn order(&self, kind: Kind, l: &Value, r: &Value) -> Ordering {
+        match kind {
+            Kind::Tuple => (self.tuple)(l, r),
+            _ => (self.bag)(l, r),
+        }
+    }
+}
+
+type Order = fn(&Value, &Value) -> Ordering;
+
+/// The orders `eqg` sorted in before: a bag with `NullSortedValue<false>`, and a tuple's
+/// attributes with `Value`'s `Ord`.
+pub(crate) fn eqg_canon() -> ByKind<Order, Order> {
+    ByKind {
+        bag: null_sorted_leaf::<false>,
+        tuple: Value::cmp,
+    }
+}
+
 /// A child of a node: the attribute name (empty for a list or bag element) and the node.
 type Child<'a> = (&'a str, usize);
 
@@ -63,7 +105,7 @@ struct Forest<'a> {
 }
 
 impl<'a> Forest<'a> {
-    fn of_value<C: Fn(&Value, &Value) -> Ordering>(v: &'a Value, canon: &C) -> Self {
+    fn of_value<C: Canon>(v: &'a Value, canon: &C) -> Self {
         let mut forest = Forest {
             nodes: vec![Node {
                 value: Some(v),
@@ -77,7 +119,7 @@ impl<'a> Forest<'a> {
         forest
     }
 
-    fn of_root<C: Fn(&Value, &Value) -> Ordering>(
+    fn of_root<C: Canon>(
         root: Kind,
         children: impl Iterator<Item = (&'a str, &'a Value)>,
         canon: &C,
@@ -97,11 +139,7 @@ impl<'a> Forest<'a> {
 
     /// Adds the values in `pending` (a stack: the last is next) and everything nested in
     /// them, then sorts every bag and tuple.
-    fn build<C: Fn(&Value, &Value) -> Ordering>(
-        &mut self,
-        mut pending: Vec<(usize, &'a str, &'a Value)>,
-        canon: &C,
-    ) {
+    fn build<C: Canon>(&mut self, mut pending: Vec<(usize, &'a str, &'a Value)>, canon: &C) {
         // Lay out the nodes top-down, parents before their children.
         while let Some((parent, name, v)) = pending.pop() {
             let idx = self.nodes.len();
@@ -120,8 +158,10 @@ impl<'a> Forest<'a> {
                 continue;
             }
             let mut children = std::mem::take(&mut self.nodes[idx].children);
+            let order = |a: &Value, b: &Value| canon.order(kind, a, b);
             children.sort_by(|(ln, l), (rn, r)| {
-                ln.cmp(rn).then_with(|| node_cmp(self, *l, self, *r, canon))
+                ln.cmp(rn)
+                    .then_with(|| node_cmp(self, *l, self, *r, &order))
             });
             self.nodes[idx].children = children;
         }
@@ -239,7 +279,7 @@ fn node_cmp<F: Fn(&Value, &Value) -> Ordering>(
 fn elem_cmp<F, C>(a: &Value, b: &Value, leaf: &F, canon: &C) -> Ordering
 where
     F: Fn(&Value, &Value) -> Ordering,
-    C: Fn(&Value, &Value) -> Ordering,
+    C: Canon,
 {
     if !is_scalar(a) && kind(a) == kind(b) {
         Forest::of_value(a, canon).cmp(&Forest::of_value(b, canon), leaf)
@@ -269,12 +309,13 @@ fn seq_cmp<'v, F: Fn(&Value, &Value) -> Ordering>(
 }
 
 /// Sorted (name, value) pairs of scalars.
-fn sorted_scalars<'v, C: Fn(&Value, &Value) -> Ordering>(
+fn sorted_scalars<'v, C: Canon>(
+    kind: Kind,
     items: impl Iterator<Item = (&'v str, &'v Value)>,
     canon: &C,
 ) -> Vec<(&'v str, &'v Value)> {
     let mut items: Vec<_> = items.collect();
-    items.sort_by(|(ln, lv), (rn, rv)| ln.cmp(rn).then_with(|| canon(lv, rv)));
+    items.sort_by(|(ln, lv), (rn, rv)| ln.cmp(rn).then_with(|| canon.order(kind, lv, rv)));
     items
 }
 
@@ -289,7 +330,7 @@ fn tuple_items(t: &Tuple) -> impl Iterator<Item = (&str, &Value)> + Clone {
 pub(crate) fn list_cmp<F, C>(l: &List, r: &List, leaf: &F, canon: &C) -> Ordering
 where
     F: Fn(&Value, &Value) -> Ordering,
-    C: Fn(&Value, &Value) -> Ordering,
+    C: Canon,
 {
     let mut li = l.iter();
     let mut ri = r.iter();
@@ -310,11 +351,15 @@ where
 fn unordered_cmp<'v, F, C, I>(root: Kind, l: I, r: I, leaf: &F, canon: &C) -> Ordering
 where
     F: Fn(&Value, &Value) -> Ordering,
-    C: Fn(&Value, &Value) -> Ordering,
+    C: Canon,
     I: Iterator<Item = (&'v str, &'v Value)> + Clone,
 {
     if l.clone().all(|(_, v)| is_scalar(v)) && r.clone().all(|(_, v)| is_scalar(v)) {
-        seq_cmp(sorted_scalars(l, canon), sorted_scalars(r, canon), leaf)
+        seq_cmp(
+            sorted_scalars(root, l, canon),
+            sorted_scalars(root, r, canon),
+            leaf,
+        )
     } else {
         Forest::of_root(root, l, canon).cmp(&Forest::of_root(root, r, canon), leaf)
     }
@@ -323,7 +368,7 @@ where
 pub(crate) fn bag_cmp<F, C>(l: &Bag, r: &Bag, leaf: &F, canon: &C) -> Ordering
 where
     F: Fn(&Value, &Value) -> Ordering,
-    C: Fn(&Value, &Value) -> Ordering,
+    C: Canon,
 {
     unordered_cmp(Kind::Bag, bag_items(l), bag_items(r), leaf, canon)
 }
@@ -331,7 +376,7 @@ where
 pub(crate) fn tuple_cmp<F, C>(l: &Tuple, r: &Tuple, leaf: &F, canon: &C) -> Ordering
 where
     F: Fn(&Value, &Value) -> Ordering,
-    C: Fn(&Value, &Value) -> Ordering,
+    C: Canon,
 {
     unordered_cmp(Kind::Tuple, tuple_items(l), tuple_items(r), leaf, canon)
 }
@@ -357,7 +402,7 @@ where
     I: Iterator<Item = (&'v str, &'v Value)> + Clone,
 {
     if items.clone().all(|(_, v)| is_scalar(v)) {
-        for (name, v) in sorted_scalars(items, &Value::cmp) {
+        for (name, v) in sorted_scalars(root, items, &Value::cmp) {
             if root == Kind::Tuple {
                 name.hash(state);
             }
@@ -734,7 +779,7 @@ mod tests {
         let (Value::Bag(a), Value::Bag(c)) = (&av, &cv) else {
             unreachable!()
         };
-        // Lists, bags and tuples in each value, and scalars at the leaves.
+        // Bags in each value, and scalars at the leaves.
         let nodes = (1usize << (depth + 2)) - 1;
         let calls = Cell::new(0usize);
         let leaf = |l: &Value, r: &Value| {

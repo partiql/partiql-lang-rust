@@ -227,9 +227,9 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
         if self.0.vals.len() != other.0.vals.len() {
             return Value::Boolean(false);
         }
-        // Sorted with `NullSortedValue<false>`, as a bag compared with `eqg` was.
+        // Sorted as before: bags with `NullSortedValue<false>`, tuples with `Value::cmp`.
         let leaf = forest::eqg_leaf::<NAN_EQUAL>;
-        let canon = forest::null_sorted_leaf::<false>;
+        let canon = forest::eqg_canon();
         let eq = forest::tuple_cmp(self.0, other.0, &leaf, &canon) == Ordering::Equal;
         Value::Boolean(eq)
     }

@@ -190,7 +190,7 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
             return Value::Boolean(false);
         }
         let leaf = forest::eqg_leaf::<NAN_EQUAL>;
-        let canon = forest::null_sorted_leaf::<false>;
+        let canon = forest::eqg_canon();
         let eq = forest::list_cmp(self.0, other.0, &leaf, &canon) == Ordering::Equal;
         Value::Boolean(eq)
     }
