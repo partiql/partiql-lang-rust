@@ -41,6 +41,7 @@ assert_matches = "1"
 regex = "1"
 regex-syntax = "0.8"
 rustc-hash = "2"
+smallvec = "1.13"
 delegate = "0.13"
 
 serde = { version = "1", features = ["derive"], optional = true }

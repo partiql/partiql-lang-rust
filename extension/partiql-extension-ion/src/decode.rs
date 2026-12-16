@@ -582,9 +582,9 @@ impl PartiqlEncodedIonValueDecoder {
                 _ => Err(err()),
             })
             .collect::<Result<Vec<EdgeSpec>, _>>()?;
-        Ok(Value::Graph(Box::new(Graph::Simple(Rc::new(
-            SimpleGraph::from_spec(nodes, (ids, labels, edge_specs, payloads)),
-        )))))
+        let graph = SimpleGraph::try_from_spec(nodes, (ids, labels, edge_specs, payloads))
+            .map_err(|e| IonDecodeError::ConversionError(e.to_string()))?;
+        Ok(Value::Graph(Box::new(Graph::Simple(Rc::new(graph)))))
     }
 
     fn decode_nodes<R>(&self, reader: &mut R) -> Result<GNodes, IonDecodeError>

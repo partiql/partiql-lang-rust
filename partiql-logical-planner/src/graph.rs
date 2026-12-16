@@ -1,14 +1,14 @@
 use num::Integer;
 use partiql_ast::ast;
 
-use itertools::Itertools;
 use partiql_ast::ast::GraphPathPrefix;
 use partiql_ast_passes::error::AstTransformError;
+use partiql_ast_passes::graph::GraphAnalysis;
 use partiql_logical::graph::bind_name::FreshBinder;
 use partiql_logical::graph::{
-    BindSpec, DirectionFilter, EdgeFilter, EdgeMatch, LabelFilter, NodeFilter, NodeMatch, PathMode,
-    PathPattern, PathPatternMatch, StepFilter, TripleFilter, TripleMatch, TripleSeriesMatch,
-    ValueFilter,
+    BindSpec, DirectionFilter, EdgeFilter, EdgeMatch, GraphPatternMatch, LabelFilter, MatchMode,
+    NodeFilter, NodeMatch, PathMode, PathPattern, PathPatternMatch, StepFilter, TripleFilter,
+    TripleMatch, TripleSeriesMatch, ValueFilter,
 };
 use partiql_logical::ValueExpr;
 use std::mem::take;
@@ -26,19 +26,32 @@ fn nyi(msg: &str) -> AstTransformError {
 }
 
 /// Plans a graph `MATCH`; `lower_expr` lowers the predicates in the pattern.
-pub(crate) struct GraphToLogical<F> {
+pub(crate) struct GraphToLogical<'a, F> {
     id_generator: FreshBinder,
     lower_expr: F,
+    analysis: &'a GraphAnalysis,
 }
 
-impl<F> GraphToLogical<F>
+impl<'a, F> GraphToLogical<'a, F>
 where
     F: FnMut(&ast::Expr) -> Result<ValueExpr>,
 {
-    pub fn new(lower_expr: F) -> Self {
+    /// `analysis` is the shared analysis of the match; each declaration of a variable is
+    /// planned under the name it was first declared with.
+    pub fn new(analysis: &'a GraphAnalysis, lower_expr: F) -> Self {
         Self {
             id_generator: Default::default(),
             lower_expr,
+            analysis,
+        }
+    }
+
+    /// The binder of a declared variable: the name of its first declaration, so that `(x)` and
+    /// `(X)` bind one variable.
+    fn binder(&self, variable: &ast::SymbolPrimitive) -> String {
+        match self.analysis.variable_named(variable) {
+            Some(idx) => self.analysis.variables[idx].name.value.clone(),
+            None => variable.value.clone(),
         }
     }
 
@@ -124,41 +137,45 @@ impl<'a> Normalize<'a> {
 
         for elt in elements {
             match elt {
-                MatchElement::Node(n) => {
-                    if self.head.is_none() {
-                        self.head = Some(n);
-                    } else {
-                        match self.tail.last_mut() {
-                            Some((_td, _te, tn)) => {
-                                if tn.is_none() {
-                                    *tn = Some(n);
-                                } else {
-                                    todo!("Deal with adjacent nodes")
-                                }
-                            }
-                            None => {
-                                todo!("Deal with adjacent nodes")
-                            }
-                        }
-                    }
-                }
+                MatchElement::Node(n) => match (&mut self.head, self.tail.last_mut()) {
+                    (None, _) => self.head = Some(n),
+                    (Some(_), Some((_, _, end @ None))) => *end = Some(n),
+                    // Two consecutive node patterns bind one node (§4.7.3 NOTE 17).
+                    (Some(_), Some((_, _, Some(end)))) => merge_adjacent(end, n)?,
+                    (Some(head), None) => merge_adjacent(head, n)?,
+                },
                 MatchElement::Edge(d, e) => {
                     if self.head.is_none() {
                         self.head = Some(self.fresh_node());
+                    }
+                    // Two consecutive edge patterns have a node between them (§4.7.3 NOTE 17,
+                    // feature G047).
+                    if matches!(self.tail.last(), Some((_, _, None))) {
+                        let fresh = self.fresh_node();
+                        if let Some((_, _, end)) = self.tail.last_mut() {
+                            *end = Some(fresh);
+                        }
                     }
                     self.tail.push((d, e, None));
                 }
                 MatchElement::Pattern(p, filter, pattern_mode) => {
                     path_patterns.extend(self.flush(normalize_mode));
-                    let mut normalized_pattern = self.do_normalize(p, pattern_mode)?;
+                    let normalized_pattern = self.do_normalize(p, pattern_mode)?;
                     match filter {
                         ValueFilter::Always => {
                             path_patterns.extend(normalized_pattern);
                         }
                         filter @ ValueFilter::Filter(_) => {
-                            debug_assert!(normalized_pattern.len() == 1);
-                            let mut normalized_pattern = normalized_pattern.remove(0);
-                            normalized_pattern.filter = filter;
+                            // The WHERE of a parenthesized path applies to all of it, so its
+                            // parts become one path first.
+                            let mut merged = merge_parts(normalized_pattern)?;
+                            if merged.len() != 1 {
+                                return Err(AstTransformError::IllegalState(
+                                    "a parenthesized path pattern did not plan as one path".into(),
+                                ));
+                            }
+                            let mut normalized_pattern = merged.remove(0);
+                            normalized_pattern.filter.extend(filter);
                             path_patterns.push(normalized_pattern);
                         }
                         _ => return Err(nyi("Unsupported MATCH value filter")),
@@ -173,7 +190,7 @@ impl<'a> Normalize<'a> {
     }
 }
 
-impl<F> GraphToLogical<F>
+impl<F> GraphToLogical<'_, F>
 where
     F: FnMut(&ast::Expr) -> Result<ValueExpr>,
 {
@@ -181,50 +198,62 @@ where
         mut self,
         graph_match: &ast::GraphMatch,
     ) -> Result<PathPatternMatch> {
-        if graph_match.shape.cols.is_some() {
-            not_yet_implemented_result!("MATCH expression COLUMNS are not yet supported.");
-        }
+        // COLUMNS is checked by the graph analysis pass, and lowered by the caller.
         if graph_match.shape.export.is_some() {
             not_yet_implemented_result!("MATCH expression EXPORT are not yet supported.");
         }
-        if graph_match.shape.rows.is_some() {
-            not_yet_implemented_result!("MATCH expression ROWS are not yet supported.");
+        match graph_match.shape.rows.as_ref().map(|rows| &rows.node) {
+            None | Some(ast::GraphTableRows::OneRowPerMatch) => {}
+            Some(_) => {
+                not_yet_implemented_result!("MATCH expression ROWS are not yet supported.");
+            }
         }
 
-        let pattern = self.plan_graph_pattern(&graph_match.pattern)?;
-        let normalized = self.normalize(pattern)?;
-        let expanded = self.expand(normalized)?;
-        self.plan(expanded)
+        self.plan_graph_pattern(&graph_match.pattern)
     }
 
-    fn plan_graph_pattern(&mut self, pattern: &ast::GraphPattern) -> Result<Vec<MatchElement>> {
-        if pattern.match_mode.is_some() {
-            // The current graph engine is basically executing as though
-            // `pattern.match_mode` is `Some(GraphMatchMode::RepeatableElements)` currently
-            not_yet_implemented_result!("MATCH expression MATCH MODE is not yet supported.");
-        }
+    fn plan_graph_pattern(&mut self, pattern: &ast::GraphPattern) -> Result<PathPatternMatch> {
         if pattern.keep.is_some() {
             // TODO... this overrides mode and search prefixes
             not_yet_implemented_result!("MATCH expression KEEP is not yet supported.");
         }
+        let match_mode = match &pattern.match_mode {
+            None | Some(ast::GraphMatchMode::RepeatableElements) => MatchMode::RepeatableElements,
+            Some(ast::GraphMatchMode::DifferentEdges) => MatchMode::DifferentEdges,
+            Some(_) => not_yet_implemented_result!("Unsupported MATCH match mode"),
+        };
 
         let filter = self.filter(pattern.where_clause.as_deref())?;
+        let mode = plan_path_mode(None)?; // TODO replace with processing of `keep`
 
-        if pattern.patterns.len() != 1 {
-            not_yet_implemented_result!(
-                "MATCH expression with multiple patterns are not yet supported."
-            );
+        if let ([path], MatchMode::RepeatableElements) = (pattern.patterns.as_slice(), match_mode) {
+            // One path pattern in the default match mode: the graph pattern's WHERE is the
+            // path's own.
+            let planned = self.plan_graph_path_pattern(path)?;
+            return self.plan_path(vec![MatchElement::Pattern(planned, filter, mode)]);
         }
 
-        let first_pattern = &pattern.patterns[0];
-        let planned_first_pattern = self.plan_graph_path_pattern(first_pattern)?;
+        // Several path patterns, or an explicit match mode: each path pattern is planned on its
+        // own, and the graph pattern's WHERE applies after they are joined (§10.4 GR 9b).
+        let mut patterns = Vec::with_capacity(pattern.patterns.len());
+        for path in &pattern.patterns {
+            let planned = self.plan_graph_path_pattern(path)?;
+            patterns.push(self.plan_path(vec![MatchElement::Pattern(
+                planned,
+                ValueFilter::Always,
+                mode,
+            )])?);
+        }
+        Ok(PathPatternMatch::Graph(GraphPatternMatch::new(
+            patterns, filter, match_mode,
+        )))
+    }
 
-        let mode = plan_path_mode(None)?; // TODO replace with processing of `keep`
-        Ok(vec![MatchElement::Pattern(
-            planned_first_pattern,
-            filter,
-            mode,
-        )])
+    /// Plans the elements of one path pattern as one path.
+    fn plan_path(&mut self, elements: Vec<MatchElement>) -> Result<PathPatternMatch> {
+        let normalized = self.normalize(elements)?;
+        let expanded = self.expand(normalized)?;
+        self.plan(expanded)
     }
 
     fn plan_graph_path_pattern(
@@ -313,7 +342,7 @@ where
     ) -> Result<Vec<MatchElement>> {
         let binder = match &node.variable {
             None => self.id_generator.node(),
-            Some(v) => v.value.clone(),
+            Some(v) => self.binder(v),
         };
         let label = plan_graph_pattern_label(node.label.as_deref())?;
         let filter = self.filter(node.where_clause.as_deref())?;
@@ -340,7 +369,7 @@ where
         };
         let binder = match &edge.variable {
             None => self.id_generator.edge(),
-            Some(v) => v.value.clone(),
+            Some(v) => self.binder(v),
         };
         let label = plan_graph_pattern_label(edge.label.as_deref())?;
         let filter = self.filter(edge.where_clause.as_deref())?;
@@ -365,35 +394,18 @@ where
         // second, fix iterations for quantifiers
         // TODO
 
-        // third, clean-up; delete duplicated anonymous edges and merge
-        let paths = paths.into_iter();
-        #[allow(clippy::result_large_err)]
-        let path_patterns = paths
-            .coalesce(|mut previous, current| {
-                if current.head.binder.is_anon() {
-                    // if the head of this path has an anonymous binder, it was synthetically inserted;
-                    //   Drop the head and merge its tail into the previous path.
-                    let PathPattern {
-                        head: _,
-                        tail,
-                        filter,
-                        mode,
-                    } = current;
-                    previous.tail.extend(tail);
-                    previous.filter.extend(filter);
-                    debug_assert_eq!(previous.mode, mode);
-                    Ok(previous)
-                } else {
-                    Err((previous, current))
-                }
-            })
-            .collect::<Vec<_>>();
-
+        // third, the parts of the path pattern become one path: each part starts at the node
+        //   where the one before it ends.
+        let path_patterns = merge_parts(paths)?;
         Ok(path_patterns)
     }
 
     fn plan(&mut self, mut paths: Vec<PathPattern>) -> Result<PathPatternMatch> {
-        debug_assert!(paths.len() == 1);
+        if paths.len() != 1 {
+            return Err(AstTransformError::IllegalState(
+                "a path pattern did not plan as one path".into(),
+            ));
+        }
         let path_pattern = paths.remove(0);
         // pattern at this point should be a node, or a series of node-[edge-node]+
         debug_assert!((1 + (2 * path_pattern.tail.len())).is_odd());
@@ -441,6 +453,55 @@ where
     }
 }
 
+/// Joins the consecutive parts of one path pattern into one path. Each part starts at the
+/// node where the one before it ends, so those two nodes are one (§4.7.3 NOTE 17).
+fn merge_parts(parts: Vec<PathPattern>) -> Result<Vec<PathPattern>> {
+    let mut merged: Vec<PathPattern> = Vec::with_capacity(1);
+    for part in parts {
+        let Some(previous) = merged.last_mut() else {
+            merged.push(part);
+            continue;
+        };
+        if previous.mode != part.mode {
+            return Err(nyi(
+                "a path mode on part of a path pattern (SQL/PGQ feature G049); write the path mode before the whole path pattern",
+            ));
+        }
+        let PathPattern {
+            head, tail, filter, ..
+        } = part;
+        let end = match previous.tail.last_mut() {
+            Some((_, _, end)) => end,
+            None => &mut previous.head,
+        };
+        merge_adjacent(end, head)?;
+        previous.tail.extend(tail);
+        previous.filter.extend(filter);
+    }
+    Ok(merged)
+}
+
+/// Merges the node pattern `next` into `node`, the node pattern just before it: two
+/// consecutive node patterns bind one node (§4.7.3 NOTE 17). Their labels and WHERE clauses
+/// both apply. They may name at most one variable.
+fn merge_adjacent(node: &mut NodeMatch, next: NodeMatch) -> Result<()> {
+    if !next.binder.is_anon() && !node.binder.is_anon() && next.binder != node.binder {
+        return Err(nyi(&format!(
+            "two node patterns next to each other, here `{}` and `{}` (SQL/PGQ feature G046); put an edge pattern between them, or use one variable",
+            node.binder.0, next.binder.0
+        )));
+    }
+    if node.binder.is_anon() {
+        node.binder = next.binder;
+    }
+    node.spec.label = match (take(&mut node.spec.label), next.spec.label) {
+        (LabelFilter::Always, label) | (label, LabelFilter::Always) => label,
+        (a, b) => LabelFilter::Conjunction(vec![a, b]),
+    };
+    node.spec.filter.extend(next.spec.filter);
+    Ok(())
+}
+
 fn plan_path_mode(mode: Option<&ast::GraphPathMode>) -> Result<PathMode> {
     Ok(match mode {
         None => PathMode::Walk,
@@ -452,11 +513,15 @@ fn plan_path_mode(mode: Option<&ast::GraphPathMode>) -> Result<PathMode> {
     })
 }
 
-fn plan_graph_pattern_label(label: Option<&ast::GraphMatchLabel>) -> Result<LabelFilter> {
+pub(crate) fn plan_graph_pattern_label(
+    label: Option<&ast::GraphMatchLabel>,
+) -> Result<LabelFilter> {
     if let Some(label) = label {
         match label {
             ast::GraphMatchLabel::Name(n) => Ok(LabelFilter::Named(n.value.clone())),
-            ast::GraphMatchLabel::Wildcard => Ok(LabelFilter::Always),
+            // `%` needs a label (SQL/PGQ §9.4 SR 2)b), NOTE 58); no label expression matches
+            // every element.
+            ast::GraphMatchLabel::Wildcard => Ok(LabelFilter::AnyLabel),
             ast::GraphMatchLabel::Negated(l) => {
                 let inner = plan_graph_pattern_label(Some(l.as_ref()))?;
                 Ok(LabelFilter::Negated(Box::new(inner)))

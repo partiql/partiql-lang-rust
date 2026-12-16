@@ -47,6 +47,10 @@ pub enum AstTransformError {
     #[error("Lowering error: {0}")]
     Unknown(String),
 
+    /// Indicates a `GRAPH_TABLE` or graph match that breaks a rule of SQL/PGQ.
+    #[error("{0}")]
+    InvalidGraphTable(String),
+
     /// Indicates that a `HAVING` clause was provided without a `GROUP BY`
     #[error("HAVING clause provided without GROUP BY")]
     HavingWithoutGroupBy,

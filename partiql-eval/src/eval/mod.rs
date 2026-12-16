@@ -129,8 +129,11 @@ impl EvalPlan {
                     .ok_or_else(|| err_illegal_state("Error in retrieving node input"))?;
                 result = Some(src.evaluate(input, ctx));
 
-                // return on first evaluation error
-                if ctx.has_errors() && self.mode == EvaluationMode::Strict {
+                // Return on the first evaluation error in STRICT mode, and on a fatal one in
+                // either mode.
+                if ctx.has_errors()
+                    && (self.mode == EvaluationMode::Strict || ctx.has_fatal_error())
+                {
                     return Err(EvalErr {
                         errors: ctx.errors(),
                     });
@@ -175,10 +178,48 @@ pub struct Evaluated {
 
 /// Represents an evaluation context that is used during evaluation of a plan.
 pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
+    /// Records an evaluation error.
     fn add_error(&self, error: EvaluationError);
+    /// Whether any error is recorded.
     fn has_errors(&self) -> bool;
+    /// The recorded errors, in the order they were added.
     fn errors(&self) -> Vec<EvaluationError>;
+
+    /// Whether a recorded error is fatal ([`EvaluationError::is_fatal`]). The evaluator checks
+    /// this after each plan operator, and a graph match before each evaluation.
+    ///
+    /// The default takes the errors with [`EvalContext::errors`] and adds them back with
+    /// [`EvalContext::add_error`], so it is right only for a context whose `errors` removes
+    /// what it returns. A context whose `errors` returns a copy must override it.
+    fn has_fatal_error(&self) -> bool {
+        if !self.has_errors() {
+            return false;
+        }
+        let errors = self.errors();
+        let fatal = errors.iter().any(EvaluationError::is_fatal);
+        for error in errors {
+            self.add_error(error);
+        }
+        fatal
+    }
+
+    /// The most work one evaluation of a graph pattern may do before it stops with
+    /// [`EvaluationError::GraphBindingLimitExceeded`]. Work is counted in units: nodes tested,
+    /// edges read, paths kept, element WHERE clauses evaluated, and join rows built and probed
+    /// (a joined row costs one unit per path pattern in it). A node scan, as in `MATCH (x)`,
+    /// costs up to 2 units per node: one to test it and one to keep it.
+    ///
+    /// The budget is per evaluation of a graph match, not per query: a graph match evaluated
+    /// once per row of an enclosing query, as in `FROM t, GRAPH_TABLE (t.g MATCH ...)`, gets
+    /// the whole budget for each row. `usize::MAX` is in effect no limit, for trusted callers
+    /// only; `0` allows no work.
+    fn max_graph_bindings(&self) -> usize {
+        DEFAULT_MAX_GRAPH_BINDINGS
+    }
 }
+
+/// The default of [`EvalContext::max_graph_bindings`].
+pub const DEFAULT_MAX_GRAPH_BINDINGS: usize = 1_000_000;
 
 #[derive(Debug)]
 pub struct BasicContext<'u> {
@@ -199,6 +240,70 @@ impl BasicContext<'_> {
             user: Default::default(),
             errors: RefCell::new(vec![]),
         }
+    }
+}
+
+impl<'u> BasicContext<'u> {
+    /// This context with [`EvalContext::max_graph_bindings`] set to `limit`.
+    #[must_use]
+    pub fn with_max_graph_bindings(self, limit: usize) -> GraphLimitContext<BasicContext<'u>> {
+        GraphLimitContext {
+            inner: self,
+            max_graph_bindings: limit,
+        }
+    }
+}
+
+/// A context that is `C` with its own [`EvalContext::max_graph_bindings`]. Build one with
+/// [`BasicContext::with_max_graph_bindings`].
+#[derive(Debug)]
+pub struct GraphLimitContext<C> {
+    inner: C,
+    max_graph_bindings: usize,
+}
+
+impl<C> GraphLimitContext<C> {
+    /// `inner` with `max_graph_bindings` as its limit.
+    pub fn new(inner: C, max_graph_bindings: usize) -> Self {
+        GraphLimitContext {
+            inner,
+            max_graph_bindings,
+        }
+    }
+
+    /// The wrapped context.
+    pub fn inner(&self) -> &C {
+        &self.inner
+    }
+}
+
+impl<C: SessionContext> SessionContext for GraphLimitContext<C> {
+    delegate! {
+        to self.inner {
+            fn system_context(&self) -> &SystemContext;
+            fn user_context(&self, name: &str) -> Option<&dyn Any>;
+        }
+    }
+}
+
+impl<C: Bindings<Value>> Bindings<Value> for GraphLimitContext<C> {
+    fn get<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>> {
+        self.inner.get(name)
+    }
+}
+
+impl<C: EvalContext> EvalContext for GraphLimitContext<C> {
+    delegate! {
+        to self.inner {
+            fn add_error(&self, error: EvaluationError);
+            fn has_errors(&self) -> bool;
+            fn errors(&self) -> Vec<EvaluationError>;
+            fn has_fatal_error(&self) -> bool;
+        }
+    }
+
+    fn max_graph_bindings(&self) -> usize {
+        self.max_graph_bindings
     }
 }
 
@@ -230,6 +335,10 @@ impl EvalContext for BasicContext<'_> {
 
     fn errors(&self) -> Vec<EvaluationError> {
         self.errors.take()
+    }
+
+    fn has_fatal_error(&self) -> bool {
+        self.errors.borrow().iter().any(EvaluationError::is_fatal)
     }
 }
 
@@ -269,6 +378,8 @@ impl EvalContext for NestedContext<'_> {
             fn add_error(&self, error: EvaluationError);
             fn has_errors(&self) -> bool;
             fn errors(&self) -> Vec<EvaluationError>;
+            fn has_fatal_error(&self) -> bool;
+            fn max_graph_bindings(&self) -> usize;
         }
     }
 }

@@ -459,6 +459,7 @@ impl PrettyDoc for Expr {
             Expr::CallAgg(inner) => inner.pretty_doc(arena),
             Expr::WindowCall(inner) => inner.pretty_doc(arena),
             Expr::GraphMatch(inner) => inner.pretty_doc(arena),
+            Expr::GraphElementCall(inner) => inner.pretty_doc(arena),
             Expr::Query(inner) => {
                 let inner = inner.pretty_doc(arena).group();
                 arena

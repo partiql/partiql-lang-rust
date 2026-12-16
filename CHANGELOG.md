@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-logical-planner, partiql-eval: the label wildcard `%` no longer matches an element with no labels (SQL/PGQ §9.4 NOTE 58). To match any element, leave out the label ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
+- *BREAKING* partiql-parser: `(x IS LABELED)` and `x IS labeled` are now syntax errors; write `(x:LABELED)` or quote the name ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
+- *BREAKING* partiql-parser: `(x IS DIRECTED)` is now a syntax error. Write `(x:DIRECTED)` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- *BREAKING* partiql-ast-passes: a node and an edge can no longer share a variable name, as in `(x)-[x]->(y)`, in `GRAPH_TABLE` and `(g MATCH ...)`; rename one ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- *BREAKING* partiql-eval: graph patterns stop after `EvalContext::max_graph_bindings` units of work, default 1,000,000, per evaluation of a graph match; the error is fatal, also in PERMISSIVE mode ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- *BREAKING* partiql-eval: an `EvalContext` whose `errors` returns a copy, rather than taking the errors, must override the new `EvalContext::has_fatal_error` ([#861](https://github.com/partiql/partiql-lang-rust/pull/861)).
+- *BREAKING* partiql-logical-planner: `(TRAIL (a)-[e]->(b))-[f]->(c)` is now an error; results changed in release builds, which applied or dropped the inner TRAIL ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- *BREAKING* partiql-ast-passes: `GRAPH_TABLE` without `COLUMNS` is not supported. Add `COLUMNS (x.owner AS owner)`, or write `(g MATCH (x))` without it ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
+- *BREAKING* partiql-logical: `GraphMatchExpr` is `#[non_exhaustive]` with a new `output` field; build it with `GraphMatchExpr::new`. Serialized plans change shape ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
+- *BREAKING* partiql-value: a node and an edge in one graph can no longer share an id (SQL/PGQ §6.6). Ion `$graph::` literals that do this now fail to decode with an error naming the id. Give the edge its own id ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
+- *BREAKING* partiql-value: `GElem` gains an `id` field and `GElem::new(value, labels)` becomes `GElem::new(id, value, labels)`. Build graphs with `GraphBuilder` or `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
+- partiql-eval: graph paths expand through an adjacency index, reading only each node's own edges, instead of scanning every edge per step ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- partiql-ast-passes: the error for an element variable outside a property reference now also names element functions, such as `ELEMENT_ID(x)` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
+- partiql-logical-planner: with dynamic name resolution, an unqualified name in a graph WHERE now also finds earlier FROM items ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
+- partiql-ast: visitors now visit the expressions of a graph match's `COLUMNS` ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
 - partiql-vm, pqlite: a result row leaves out an attribute whose value is MISSING (`{x: MISSING}` is now `{}`), so CTAS and INSERT store `{}`; tables written by an earlier build keep `x: MISSING` ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
 - partiql-irgen (EXPERIMENTAL): an interval literal whose string does not match its qualifier (`INTERVAL '1-2' DAY`) is now reported as `INTERNAL_ERROR`, as the reference typing results do, where it was `NOT_IMPLEMENTED` ([#768](https://github.com/partiql/partiql-lang-rust/issues/768)).
 - *BREAKING* partiql-ast: `ast::List` and `ast::ListLit` gain a `kind: ListKind` field (`Array` for `[a, b]`, `Row` for `(a, b)`). Code that builds either with a struct literal must set it; a serialized AST without the field reads as `Array`.
@@ -43,6 +58,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-logical: `VarRefType::GraphElement` marks a reference to a `GRAPH_TABLE` element variable ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
+- partiql-eval: `EvalContext::has_fatal_error`, whether a recorded error is fatal ([#861](https://github.com/partiql/partiql-lang-rust/pull/861)).
+- partiql-parser: `ELEMENT_ID`, `SAME`, `ALL_DIFFERENT`, `PROPERTY_EXISTS` and `x IS [NOT] LABELED <label>` parse into `ast::Expr::GraphElementCall` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
+- partiql-logical-planner, partiql-eval: those five graph element functions and predicates work inside `GRAPH_TABLE`, in `COLUMNS` and pattern WHERE clauses. `ELEMENT_ID` returns the element's id as a string ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
+- partiql-logical-planner, partiql-eval: several path patterns in one MATCH, joined on shared variables, and the match modes `REPEATABLE ELEMENTS` and `DIFFERENT EDGES` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- partiql-parser, partiql-eval: `IS [NOT] DIRECTED`, `IS [NOT] SOURCE OF` and `IS [NOT] DESTINATION OF` in `GRAPH_TABLE` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- partiql-logical: `PathPatternMatch::Graph` with `GraphPatternMatch`, `MatchMode` and `GraphPatternMatch::join_plan` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- partiql-eval: `EvalContext::max_graph_bindings`, `DEFAULT_MAX_GRAPH_BINDINGS`, `BasicContext::with_max_graph_bindings` and `GraphLimitContext`; `EvaluationError::is_fatal` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- partiql-value: `GraphIndex`, per-node adjacency and edge ends, and `GElemBinding::edge_ends` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- partiql-ast-passes: errors for an element function argument that is not a single element variable, and for an element function outside `GRAPH_TABLE` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
+- partiql-logical: `ValueExpr::GraphElementCall`, `LabelFilter::AnyLabel`, and `GraphMatchExpr::variables` with `GraphMatchExpr::with_variables` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
+- partiql-value: `RefTupleView::graph_element`, which returns a `GElemBinding`; also `GElemRef` and `GraphVarIndex` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
+- partiql-parser, partiql-logical-planner, partiql-eval: `GRAPH_TABLE (g MATCH ... COLUMNS (...)) [AS] r` (SQL/PGQ §7.1). An absent property `x.p` is MISSING ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
+- partiql-value: `GraphBuilder`, `SimpleGraph::try_from_spec`, `GraphBuildError` and `EdgeDirection`. Graphs keep element ids and compare, hash, order and serialize structurally ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 - partiql-vm: index paths, `a[0]` and `a[expr]`, on lists; a missing element is MISSING, or an error in strict mode ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
 - partiql-vm: `FROM ... AT i`, each row's position in a list source ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `CAST(x AS <type>)` is lowered and evaluated by both evaluators for the scalar, text, datetime and collection types ([#787](https://github.com/partiql/partiql-lang-rust/issues/787)). A value that does not convert is MISSING, or in strict mode an evaluation error; a zoned datetime cast to text keeps its offset. Other targets, and `CAN_CAST`, `CAN_LOSSLESS_CAST` and `TRY_CAST`, still report `NotYetImplemented`.
@@ -97,14 +126,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-catalog: `ReadOnlyCatalog::type_entry_name`, a defaulted method that reports the name a type entry was registered under; `PartiqlCatalog` and `PartiqlSharedCatalog` implement it. Other existing catalog APIs are unchanged.
 - partiql-extension-ddl: DDL output for `CHAR(n)`, `VARCHAR(n)` and the new kinds except `Variant`; parameters flagged as unspecified are omitted (also for `DECIMAL(p, s)`), and `TIME` is bare only for the default precision 0. Known limits: `Variant` has no DDL form yet (no syntax is agreed); `String`, `DateTime` and `Decimal` print `VARCHAR`, `TIMESTAMP` and `DECIMAL`, the same text as their unspecified parameterized forms; rows print as `STRUCT<...>`.
 - partiql-ir: a typed plan beside `partiql-logical`'s `LogicalPlan`: `Rex` (an expression and its `PartiqlShape`), `Rel` (a relational operator and its schema) and `Plan`, with 26 expression and 18 relational-operator kinds including window, EXCLUDE and WITH. Set operations carry an `outer` flag (`Rel::outer_union`, `outer_intersect`, `outer_except`). Nodes are immutable and refer to catalog objects by name and resolved signature. Includes a `Visitor`, a fold-style `Rewriter`, an EXPERIMENTAL tree view and printer (`tree`, `Plan::dump`) and `validate`, which checks a typed planner's output, including that each node's type has the kind its operator fixes (a spread with an argument that is not a struct may be `DYNAMIC`; see its docs for the rules). An `Exclusion` is built from a variable and a non-empty path (`Exclusion::new` returns `Result`). Not yet produced by any planner. Known limits:
-  - `==` on a plan that holds a graph literal panics (partiql-value does not implement graph equality yet).
   - `validate` rejects plans nested deeper than `MAX_DEPTH` (128) and `Plan::dump` prints a notice for them; `validate_with_max_depth` / `dump_with_max_depth` raise it. `tree`, the walks and the derived `Clone`/`==`/`Debug`/`Drop` are not bounded.
   - `validate` and `Plan::dump` take time linear in the plan's size, also for deeply nested rows; `==` on shapes is not linear (it is quadratic in nesting depth).
   - `validate` does not yet check variable scopes.
   - The dump is order-preserving, not canonical.
   - Plans are not `Send`/`Sync`.
 
+### Deprecated
+- partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
+
 ### Fixed
+- partiql-logical-planner: `(a)-[e]->((b)-[f]->(c))` and a filtered parenthesized path with several parts dropped a part in release builds; results change ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- partiql-logical-planner: `(a)()`, `(a)(a)` and `-[e]->-[f]->` now run; debug builds panicked on them ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- partiql-eval, partiql-logical-planner: graph WHERE clauses can read earlier FROM items, as in `FROM t, (g MATCH (x WHERE x.owner = t.o))`; they returned no rows ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
+- partiql-eval: in strict mode, a graph `MATCH` over a value that is not a graph reports the value's type (``expected a graph, found `STRING` ``), where it named `MISSING` ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
+- partiql-value: graph `==`, hashing, ordering, serde and pretty-printing no longer panic, nor does ordering a float beyond the decimal range against a decimal ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
+- partiql-extension-ion: a malformed `$graph::` literal is a decode error instead of a panic, and encoding a graph returns `IonEncodeError::UnsupportedType` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 - partiql-value: comparing or hashing nested bags and tuples sorts each one once, so the cost no longer grows 4x per nesting level, and deep lists, bags and tuples no longer overflow the stack in `==`, `cmp` or `hash` ([#846](https://github.com/partiql/partiql-lang-rust/issues/846)).
 - partiql-value: equal numbers nested in a tuple, bag or list (`1`, `1e0`, `1.00`) now hash alike, so DISTINCT, GROUP BY and the set operators keep one ([#847](https://github.com/partiql/partiql-lang-rust/issues/847)).
 - partiql-value: hashing a bag or tuple that holds both a float outside the decimal range and a decimal (DISTINCT or GROUP BY over `<<1e300, 1.5>>`) no longer panics.

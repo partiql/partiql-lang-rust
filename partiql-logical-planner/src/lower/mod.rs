@@ -18,7 +18,9 @@ use partiql_ast::ast::{
     SymbolPrimitive,
 };
 use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
+use partiql_ast_passes::graph::GraphForm;
 use partiql_catalog::catalog::SharedCatalog;
+use partiql_common::node::NodeId;
 use partiql_logical as logical;
 use partiql_logical::{
     AggregateExpression, BindingsOp, LogicalPlan, OpId, PathComponent, ProjectAllMode,
@@ -60,6 +62,9 @@ pub(crate) struct Lowerer<'a> {
     aggs: Vec<AggregateExpression>,
     /// Errors that do not stop lowering, so several can be reported together.
     errors: Vec<AstTransformError>,
+    /// For each `VarRef` that references an element variable of a `GRAPH_TABLE`, the variable's
+    /// name as declared and its position among the pattern's variables.
+    graph_element_vars: FxHashMap<NodeId, (String, usize)>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -73,6 +78,7 @@ impl<'a> Lowerer<'a> {
             agg_ids: 0,
             aggs: vec![],
             errors: vec![],
+            graph_element_vars: FxHashMap::default(),
         }
     }
 
@@ -349,9 +355,19 @@ impl<'a> Lowerer<'a> {
         scope: &mut Scope<'_>,
     ) -> Result<(OpId, ProjectAllMode)> {
         // The source sees the items before this one, not this item's own names.
-        let expr = match &*from_let.expr {
-            Expr::Query(query) => self.lower_subquery(&query.node, scope)?,
-            expr => self.lower_expr(expr, Cx::new(scope, Clause::From))?,
+        let expr = match (&from_let.kind, &*from_let.expr) {
+            (FromLetKind::GraphTable, Expr::GraphMatch(graph_match)) => self.lower_graph_match(
+                &graph_match.node,
+                Cx::new(scope, Clause::From),
+                GraphForm::GraphTable,
+            )?,
+            (FromLetKind::GraphTable, _) => {
+                return Err(AstTransformError::IllegalState(
+                    "GRAPH_TABLE over an expression that is not a graph match".into(),
+                ))
+            }
+            (_, Expr::Query(query)) => self.lower_subquery(&query.node, scope)?,
+            (_, expr) => self.lower_expr(expr, Cx::new(scope, Clause::From))?,
         };
 
         let (as_key, generated) = match from_let.as_alias.clone().or_else(|| infer_id(&expr)) {
