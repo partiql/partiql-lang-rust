@@ -1798,7 +1798,17 @@ fn bitwise_and() {
     }
     assert_vm_eval("'a' & 3", &[], "$missing::null");
     let err = strict_error("'a' & 3");
-    assert!(err.contains("no number"), "{err}");
+    assert!(err.contains("`&` expects integer operands"), "{err}");
+    // A value that is no number beside NULL or MISSING is a type mismatch too, as in the
+    // tree-walking evaluator: MISSING, or in strict mode an error.
+    for query in ["NULL & 'a'", "MISSING & 'a'", "'a' & NULL"] {
+        assert_vm_eval(query, &[], "$missing::null");
+        let err = strict_error(query);
+        assert!(
+            err.contains("`&` expects integer operands"),
+            "{query}: {err}"
+        );
+    }
     // The coercion of other numbers to BIGINT is not implemented: an error in strict mode,
     // MISSING in permissive mode, as in the tree-walking evaluator.
     for query in ["1.5 & 3", "3 & 2e0", "99999999999999999999 & 1"] {

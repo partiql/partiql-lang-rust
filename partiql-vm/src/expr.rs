@@ -414,8 +414,9 @@ pub enum Inst {
         ty: DatetimeType,
         not: bool,
     },
-    /// `a & b` of two integers. NULL and MISSING pass on (MISSING over NULL); a value that is
-    /// no number gives MISSING, or in `strict` mode an error.
+    /// `a & b` of two integers. A value that is no number gives MISSING, or in `strict` mode an
+    /// error, even beside NULL or MISSING; otherwise NULL and MISSING pass on (MISSING over
+    /// NULL).
     BitwiseAnd {
         dst: u16,
         a: u16,
@@ -1582,9 +1583,20 @@ impl Program {
                         ValueRef::I64(_) | ValueRef::F64(_) | ValueRef::Decimal(_)
                     )
                 };
-                // As for the other arithmetic operators, an unknown operand makes the result
-                // unknown: MISSING over NULL.
+                // A value that is no number makes a type mismatch, even beside NULL or MISSING,
+                // as in the tree-walking evaluator and the reference results: MISSING, or in
+                // strict mode an error. Otherwise an unknown operand makes the result unknown,
+                // MISSING over NULL.
+                let mismatch = |v: &ValueRef<'_>| !(is_null_or_missing(*v) || number(v));
                 regs[*dst as usize] = match (av, bv) {
+                    _ if (mismatch(&av) || mismatch(&bv)) && *strict => {
+                        return Err(EngineError::TypeError(format!(
+                            "`&` expects integer operands, found {} and {}",
+                            compare::type_name(&av),
+                            compare::type_name(&bv)
+                        )))
+                    }
+                    _ if mismatch(&av) || mismatch(&bv) => ValueRef::Missing,
                     _ if is_missing(av) || is_missing(bv) => ValueRef::Missing,
                     _ if is_null_or_missing(av) || is_null_or_missing(bv) => ValueRef::Null,
                     (ValueRef::I64(x), ValueRef::I64(y)) => ValueRef::I64(x & y),
@@ -1595,14 +1607,6 @@ impl Program {
                         return Err(EngineError::UnsupportedExpr(
                             "`&` of a DECIMAL, REAL or DOUBLE PRECISION operand".to_string(),
                         ))
-                    }
-                    _ if number(&av) && number(&bv) => ValueRef::Missing,
-                    _ if *strict => {
-                        return Err(EngineError::TypeError(format!(
-                            "& of a value that is no number: {} and {}",
-                            compare::type_name(&av),
-                            compare::type_name(&bv)
-                        )))
                     }
                     _ => ValueRef::Missing,
                 };

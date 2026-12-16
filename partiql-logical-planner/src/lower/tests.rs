@@ -1445,16 +1445,11 @@ fn ampersand_lowers_to_bitwise_and() {
 #[test]
 fn datetime_literal_fraction_past_nine_digits_is_cut() {
     use partiql_value::DateTime;
-    for (expr, nanos) in [
-        ("TIME '12:30:45.1234567895'", 123_456_789),
-        ("TIME (9) '12:30:45.1234567895'", 123_456_789),
-        ("TIME (9) '00:00:00.9999999995'", 999_999_999),
+    for (expr, (h, m, s, nanos)) in [
+        ("TIME '12:30:45.1234567895'", (12, 30, 45, 123_456_789)),
+        ("TIME (9) '12:30:45.1234567895'", (12, 30, 45, 123_456_789)),
+        ("TIME (9) '00:00:00.9999999995'", (0, 0, 0, 999_999_999)),
     ] {
-        let (h, m, s) = if nanos == 999_999_999 {
-            (0, 0, 0)
-        } else {
-            (12, 30, 45)
-        };
         assert_eq!(
             lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}")),
             ValueExpr::Lit(Box::new(logical::Lit::DateTime(DateTime::from_hms_nano(
@@ -1465,8 +1460,8 @@ fn datetime_literal_fraction_past_nine_digits_is_cut() {
     }
 }
 
-// A datetime literal's precision out of range is a literal error, and the error quotes the text as
-// written, a `'` doubled.
+// A datetime literal's precision out of range is a literal error that names only the type word;
+// a text that is no value is one that quotes the text as written, a `'` doubled.
 #[test]
 fn datetime_literal_errors() {
     for (expr, literal, error) in [

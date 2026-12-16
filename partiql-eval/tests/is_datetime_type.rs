@@ -170,6 +170,13 @@ fn bitwise_and() {
     assert_eq!(eval("'a' & 3", false), Ok(Value::Missing));
     let err = eval("'a' & 3", true).expect_err("'a' & 3");
     assert!(err.contains("expected `("), "{err}");
+    // A value that is no number beside NULL or MISSING is a type mismatch too: MISSING, or in
+    // strict mode an error.
+    for query in ["NULL & 'a'", "MISSING & 'a'", "'a' & NULL"] {
+        assert_eq!(eval(query, false), Ok(Value::Missing), "{query}");
+        let err = eval(query, true).expect_err(query);
+        assert!(err.contains("expected `("), "{query}: {err}");
+    }
     // The coercion of other numbers to BIGINT is not implemented: an error, which permissive
     // mode drops, as it drops every evaluation error, giving MISSING.
     for query in ["1.5 & 3", "3 & 2e0", "99999999999999999999 & 1"] {
