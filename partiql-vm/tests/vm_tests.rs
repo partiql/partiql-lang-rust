@@ -1645,9 +1645,17 @@ fn datetime_literal_with_an_offset_has_a_time_zone() {
 fn bitwise_and() {
     assert_vm_both("5 & 3", "1");
     assert_vm_both("-1 & 12", "12");
-    assert_vm_both("NULL & 3", "null");
-    assert_vm_both("3 & MISSING", "$missing::null");
-    assert_vm_both("NULL & MISSING", "$missing::null");
+    // An unknown operand makes the result unknown, MISSING over NULL; the same cases as the
+    // tree-walking evaluator's test.
+    for (query, expected) in [
+        ("NULL & 3", "null"),
+        ("3 & NULL", "null"),
+        ("MISSING & 3", "$missing::null"),
+        ("3 & MISSING", "$missing::null"),
+        ("NULL & MISSING", "$missing::null"),
+    ] {
+        assert_vm_both(query, expected);
+    }
     assert_vm_eval("'a' & 3", &[], "$missing::null");
     let err = strict_error("'a' & 3");
     assert!(err.contains("no number"), "{err}");

@@ -156,10 +156,17 @@ fn literal_with_an_offset_has_a_time_zone() {
 fn bitwise_and() {
     both("5 & 3", 1.into());
     both("-1 & 12", 12.into());
-    both("NULL & 3", Value::Null);
-    both("MISSING & 3", Value::Missing);
-    both("3 & NULL", Value::Null);
-    both("NULL & MISSING", Value::Missing);
+    // An unknown operand makes the result unknown, MISSING over NULL; the same cases as the
+    // partiql-vm test.
+    for (query, expected) in [
+        ("NULL & 3", Value::Null),
+        ("3 & NULL", Value::Null),
+        ("MISSING & 3", Value::Missing),
+        ("3 & MISSING", Value::Missing),
+        ("NULL & MISSING", Value::Missing),
+    ] {
+        both(query, expected);
+    }
     assert_eq!(eval("'a' & 3", false), Ok(Value::Missing));
     let err = eval("'a' & 3", true).expect_err("'a' & 3");
     assert!(err.contains("expected `("), "{err}");
