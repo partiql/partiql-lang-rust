@@ -2899,7 +2899,22 @@ fn datetime_to_value(dt: &partiql_value::DateTime) -> Result<ValueOwned> {
             "a datetime literal with a fraction of a second finer than microseconds: {dt:?}"
         )));
     }
-    let precision = |nanos: u32| if nanos == 0 { 0 } else { MAX_PRECISION };
+    // The precision is the number of fraction digits the value has, to the last one that is not
+    // zero (the plan's value carries no written precision; a written one has rounded the
+    // fraction already): `TIME (2) '01:23:45.678'` holds `.68`, precision 2, so EXTRACT(SECOND)
+    // gives `45.68`.
+    let precision = |nanos: u32| {
+        let mut micros = nanos / 1_000;
+        let mut digits = MAX_PRECISION;
+        if micros == 0 {
+            return 0;
+        }
+        while micros % 10 == 0 {
+            micros /= 10;
+            digits -= 1;
+        }
+        digits
+    };
     // An offset with seconds is none the VM holds.
     let offset = |minutes: i16, seconds: i8| match seconds {
         0 => Offset::minutes(i32::from(minutes)),

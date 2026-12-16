@@ -43,8 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] DATE | TIME | TIMESTAMP` lowers and evaluates; `IS .. WITH TIME ZONE` and a precision report `NotYetImplemented` ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).
-- partiql-logical-planner, partiql-eval, partiql-vm: the typed literals `DATE '..'`, `TIME [(p)] [WITH | WITHOUT TIME ZONE] '..'` and `TIMESTAMP [(p)] [WITH | WITHOUT TIME ZONE] '..'` lower to datetime values (new `partiql_logical::Lit::DateTime`).
-- partiql-logical-planner, partiql-eval, partiql-vm: `&` is the bitwise AND of two integers (new `partiql_logical::BinaryOp::BitwiseAnd`).
+- partiql-logical-planner, partiql-eval, partiql-vm: the typed literals `DATE '..'`, `TIME [(p)] [WITH | WITHOUT TIME ZONE] '..'` and `TIMESTAMP [(p)] [WITH | WITHOUT TIME ZONE] '..'` lower to datetime values (new `partiql_logical::Lit::DateTime`) ([#855](https://github.com/partiql/partiql-lang-rust/pull/855)).
+- partiql-logical-planner, partiql-eval, partiql-vm: `&` is the bitwise AND of two integers (new `partiql_logical::BinaryOp::BitwiseAnd`) ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).
 - partiql-vm: index paths, `a[0]` and `a[expr]`, on lists; a missing element is MISSING, or an error in strict mode ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
 - partiql-vm: `FROM ... AT i`, each row's position in a list source ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `CAST(x AS <type>)` is lowered and evaluated by both evaluators for the scalar, text, datetime and collection types ([#787](https://github.com/partiql/partiql-lang-rust/issues/787)). A value that does not convert is MISSING, or in strict mode an evaluation error; a zoned datetime cast to text keeps its offset. Other targets, and `CAN_CAST`, `CAN_LOSSLESS_CAST` and `TRY_CAST`, still report `NotYetImplemented`.

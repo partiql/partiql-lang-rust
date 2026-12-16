@@ -1122,6 +1122,14 @@ fn is_zoned_or_precise_datetime_type_is_not_yet_implemented() {
         ),
         ("z IS TIME (3)", "IS TIME (<precision>)"),
         ("z IS TIMESTAMP (6)", "IS TIMESTAMP (<precision>)"),
+        (
+            "z IS CHAR",
+            "IS <type> for a type other than DATE, TIME or TIMESTAMP",
+        ),
+        (
+            "z IS MAP<INT, INT>",
+            "IS <type> for a type other than DATE, TIME or TIMESTAMP",
+        ),
     ] {
         assert_eq!(nyi_message(expr), msg, "{expr}");
     }
@@ -1295,4 +1303,27 @@ fn datetime_literal_precision_rounds_the_fraction() {
     }
     let errs = lower_item("TIMESTAMP (0) '9999-12-31 23:59:59.5'").expect_err("past 9999");
     assert_matches!(errs.as_slice(), [AstTransformError::Literal { .. }]);
+}
+
+// A datetime literal type with a precision out of range, or a DATE with one, parses and is a
+// literal error.
+#[test]
+fn datetime_literal_type_forms() {
+    for (expr, why) in [
+        (
+            "TIME (10) '12:30:45'",
+            "a datetime type takes one precision, from 0 to 9",
+        ),
+        (
+            "DATE (3) '2021-02-28'",
+            "DATE takes no precision and no time zone",
+        ),
+    ] {
+        let errs = lower_item(expr).expect_err(expr);
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::Literal { error, .. }] if error == why,
+            "{expr}"
+        );
+    }
 }

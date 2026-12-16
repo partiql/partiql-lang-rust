@@ -1690,3 +1690,22 @@ fn datetime_literal_fractions() {
         "true",
     );
 }
+
+/// A datetime literal's precision is its fraction's digits, so EXTRACT(SECOND) has that scale.
+#[test]
+fn datetime_literal_second_scale() {
+    for (query, expected) in [
+        ("EXTRACT(SECOND FROM TIME (2) '01:23:45.678')", "45.68"),
+        ("EXTRACT(SECOND FROM TIME '01:23:45.5')", "45.5"),
+        ("EXTRACT(SECOND FROM TIME '01:23:45')", "45"),
+        (
+            "EXTRACT(SECOND FROM TIMESTAMP '2021-02-28 01:23:45.123456')",
+            "45.123456",
+        ),
+    ] {
+        match eval_vm(query, &[]) {
+            Value::Decimal(d) => assert_eq!(d.to_string(), expected, "{query}"),
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+}
