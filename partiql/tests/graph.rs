@@ -5,7 +5,7 @@ use partiql_extension_ion::decode::{IonDecodeResult, IonDecoderBuilder, IonDecod
 
 use crate::common::{compile, evaluate, lower, parse};
 use partiql_extension_ion::Encoding;
-use partiql_value::{tuple, Graph, GraphBuilder, Value};
+use partiql_value::{tuple, Bag, Graph, GraphBuilder, Value};
 
 mod common;
 
@@ -195,7 +195,20 @@ fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Val
         .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
     let res = evaluate(plan, bindings.into())
         .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
-    Ok(res.result)
+    Ok(sorted(res.result))
+}
+
+/// `value` with the elements of a bag in `Value`'s total order. Graph matches have no order
+/// (SQL/PGQ §9.1), so tests and snapshots see each bag in one fixed order.
+fn sorted(value: Value) -> Value {
+    match value {
+        Value::Bag(bag) => {
+            let mut elements: Vec<Value> = bag.into_iter().collect();
+            elements.sort();
+            Value::from(Bag::from(elements))
+        }
+        other => other,
+    }
 }
 
 #[track_caller]
@@ -443,11 +456,14 @@ fn graph_table_errors() {
 
 const GPML: &str = include_str!("resources/gpml-paper-example.ion");
 
-/// Asserts that `actual` prints as `expected`, ignoring line breaks and indentation.
+/// Asserts that `actual` prints as the PartiQL literal `expected`, as bags: the order of a
+/// bag's elements in `expected` does not matter. Line breaks and indentation are ignored.
 #[track_caller]
 fn assert_rows(actual: String, expected: &str) {
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(flat(&actual), flat(expected));
+    let expected = run_query_over(Value::Missing, mode(true), expected)
+        .unwrap_or_else(|e| panic!("expected rows `{expected}` do not evaluate: {e:?}"));
+    assert_eq!(flat(&actual), flat(&expected.to_string()));
 }
 
 /// The rows of `query` over the GPML paper graph, the same in both modes.
@@ -847,4 +863,547 @@ fn element_function_errors() {
             graph_error(GPML, mode(strict), query, message);
         }
     }
+}
+
+/// Asserts that `query` and `oracle` give the same rows over the GPML paper graph, in both
+/// modes.
+#[track_caller]
+fn same_rows(query: &str, oracle: &str) {
+    assert_eq!(
+        gpml_rows(query),
+        gpml_rows(oracle),
+        "`{query}` vs `{oracle}`"
+    );
+}
+
+#[test]
+fn consecutive_node_patterns_bind_one_node() {
+    // §4.7.3 NOTE 17: two consecutive node patterns bind the same node, with both labels and
+    // both WHERE clauses. Before, these panicked.
+    let one = "SELECT x.owner AS o FROM (g MATCH (x:Account) -[e:Transfer]-> (y))";
+    same_rows(
+        "SELECT x.owner AS o FROM (g MATCH (x:Account)() -[e:Transfer]-> (y))",
+        one,
+    );
+    same_rows(
+        "SELECT x.owner AS o FROM (g MATCH ()(x:Account) -[e:Transfer]-> (y))",
+        one,
+    );
+    same_rows(
+        "SELECT x.owner AS o FROM (g MATCH (x)(x:Account) -[e:Transfer]-> (y))",
+        one,
+    );
+    same_rows(
+        "SELECT x.owner AS o FROM (g MATCH (x:Account) -[e:Transfer]-> (y)(WHERE y.owner = 'Mike'))",
+        "SELECT x.owner AS o FROM (g MATCH (x:Account) -[e:Transfer]-> (y WHERE y.owner = 'Mike'))",
+    );
+    assert_rows(
+        gpml_rows("SELECT VALUE x.name FROM (g MATCH (x:Country)(:City))"),
+        "<< 'Ankh-Morpork' >>",
+    );
+}
+
+#[test]
+fn consecutive_edge_patterns_have_a_node_between() {
+    // §4.7.3 NOTE 17, G047: an implicit node between two edge patterns. Before, this panicked.
+    same_rows(
+        "SELECT x.owner AS a, z.owner AS b FROM (g MATCH (x) -[:Transfer]-> -[:Transfer]-> (z))",
+        "SELECT x.owner AS a, z.owner AS b FROM (g MATCH (x) -[:Transfer]-> () -[:Transfer]-> (z))",
+    );
+}
+
+#[test]
+fn parenthesized_paths_join_their_neighbors() {
+    // A parenthesized path after an edge starts at that edge's end. Before, debug builds
+    // panicked and release builds dropped the parenthesized part.
+    let path = "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x) -[e:Transfer]-> (y) -[f:Transfer]-> (z) WHERE x.owner = 'Scott')";
+    same_rows(
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x) -[e:Transfer]-> ((y) -[f:Transfer]-> (z)) WHERE x.owner = 'Scott')",
+        path,
+    );
+    same_rows(
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x)(() -[e:Transfer]-> (y2) -[f:Transfer]-> (z)) WHERE x.owner = 'Scott')",
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x) -[e:Transfer]-> (y2) -[f:Transfer]-> (z) WHERE x.owner = 'Scott')",
+    )
+}
+
+#[test]
+fn a_filtered_parenthesized_path_keeps_every_part() {
+    // The WHERE of a parenthesized path applies to all of it. Before, release builds dropped
+    // all but its first part.
+    same_rows(
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH ((x) -[e:Transfer]-> ((y) -[f:Transfer]-> (z)) WHERE x.owner = 'Scott'))",
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x) -[e:Transfer]-> (y) -[f:Transfer]-> (z) WHERE x.owner = 'Scott')",
+    );
+    // Its own inner WHERE is kept too.
+    same_rows(
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (((x) -[e:Transfer]-> (y) WHERE y.owner = 'Mike') -[f:Transfer]-> (z) WHERE x.owner = 'Scott'))",
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x) -[e:Transfer]-> (y) -[f:Transfer]-> (z) WHERE x.owner = 'Scott' AND y.owner = 'Mike')",
+    );
+}
+
+#[test]
+fn path_shape_errors() {
+    let adjacent = |a: &str, b: &str| {
+        format!("Not yet implemented: two node patterns next to each other, here `{a}` and `{b}` (SQL/PGQ feature G046); put an edge pattern between them, or use one variable")
+    };
+    let mode_part = "Not yet implemented: a path mode on part of a path pattern (SQL/PGQ feature G049); write the path mode before the whole path pattern";
+    let cases = [
+        ("SELECT * FROM (g MATCH (a)(b))", adjacent("a", "b")),
+        (
+            "SELECT * FROM (g MATCH (a) -[e]-> (b)(c))",
+            adjacent("b", "c"),
+        ),
+        (
+            "SELECT * FROM (g MATCH (a)((b) -[f]-> (c)))",
+            adjacent("a", "b"),
+        ),
+        (
+            "SELECT * FROM (g MATCH ((a)((b) -[f]-> (c)) WHERE a.owner = 'Scott'))",
+            adjacent("a", "b"),
+        ),
+        (
+            "SELECT * FROM (g MATCH (TRAIL (a) -[e]-> (b)) -[f]-> (c))",
+            mode_part.to_string(),
+        ),
+        (
+            "SELECT * FROM (g MATCH (a) -[e]-> (TRAIL (b) -[f]-> (c)))",
+            mode_part.to_string(),
+        ),
+    ];
+    for strict in [false, true] {
+        for (query, message) in &cases {
+            graph_error(GPML, mode(strict), query, message);
+        }
+    }
+}
+
+#[test]
+fn a_node_and_an_edge_cannot_share_a_name() {
+    // §10.4 SR 5, in both forms. Before, `(x) -[x]-> (y)` returned rows binding `x` to a node.
+    let clash = "variable `x` is declared as a node and as an edge: give the node variable and the edge variable different names";
+    for strict in [false, true] {
+        graph_error(
+            GPML,
+            mode(strict),
+            "SELECT * FROM (g MATCH (x) -[x]-> (y))",
+            clash,
+        );
+        graph_error(
+            GPML,
+            mode(strict),
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[x]-> (y) COLUMNS (y.owner AS o)) AS r",
+            clash,
+        );
+    }
+    // Another graph pattern, at another depth, may use the name for the other kind.
+    assert_rows(
+        gpml_rows(
+            "SELECT r.c FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.owner = 'Scott') COLUMNS (x.owner AS c)) AS r, \
+             GRAPH_TABLE (g MATCH () -[x:isLocatedIn]-> () COLUMNS (1 AS d)) AS s",
+        ),
+        "<< { 'c': 'Scott' }, { 'c': 'Scott' }, { 'c': 'Scott' }, { 'c': 'Scott' }, { 'c': 'Scott' } >>",
+    );
+    assert_rows(
+        gpml_rows(
+            "SELECT VALUE r.c FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.owner = 'Scott') \
+             COLUMNS ((SELECT VALUE COUNT(*) FROM GRAPH_TABLE (g MATCH () -[x:isLocatedIn]-> () COLUMNS (1 AS d)) AS s) AS c)) AS r",
+        ),
+        "<< << 5 >> >>",
+    );
+}
+
+/// The number of rows `query` gives over the GPML paper graph, the same in both modes.
+#[track_caller]
+fn gpml_count(query: &str) -> usize {
+    let permissive = run_graph_query(GPML, mode(false), query).expect("permissive");
+    let strict = run_graph_query(GPML, mode(true), query).expect("strict");
+    assert_eq!(permissive, strict, "`{query}` differs between modes");
+    match permissive {
+        Value::Bag(b) => b.len(),
+        other => panic!("`{query}` gave {other}"),
+    }
+}
+
+#[test]
+fn path_patterns_join_on_shared_variables() {
+    // §4.7.6: each path pattern is matched on its own, and the results are joined on the
+    // variables they share.
+    let path = "SELECT d.owner AS d, s.owner AS s FROM (g MATCH (d:Account) -[:Transfer]-> (f) -[:Transfer]-> (s))";
+    same_rows(
+        "SELECT d.owner AS d, s.owner AS s FROM (g MATCH (d:Account) -[:Transfer]-> (f), (f) -[:Transfer]-> (s))",
+        path,
+    );
+    assert_eq!(gpml_count(path), 11);
+    same_rows(
+        "SELECT r.d, r.s FROM GRAPH_TABLE (g MATCH (d:Account) -[:Transfer]-> (f), (f) -[:Transfer]-> (s) COLUMNS (d.owner AS d, s.owner AS s)) AS r",
+        "SELECT r.d, r.s FROM GRAPH_TABLE (g MATCH (d:Account) -[:Transfer]-> (f) -[:Transfer]-> (s) COLUMNS (d.owner AS d, s.owner AS s)) AS r",
+    );
+    // A shared edge variable: the same edge in both, so the same ends.
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a) -[e:Transfer]-> (b), (c) -[e]-> (d) WHERE a.owner = c.owner AND b.owner = d.owner)"),
+        8
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a) -[e:Transfer]-> (b), (c) -[e]-> (d))"),
+        8
+    );
+    // A variable in three path patterns, and a variable shared by two of them.
+    same_rows(
+        "SELECT a.owner AS a FROM (g MATCH (a) -[:Transfer]-> (b), (a) -[:isLocatedIn]-> (c), (a) -[:hasPhone]- (p), (b) -[:hasPhone]- (q))",
+        "SELECT a.owner AS a FROM (g MATCH (p) -[:hasPhone]- (a) -[:Transfer]-> (b) -[:hasPhone]- (q), (a) -[:isLocatedIn]-> (c))",
+    );
+    // Both labels apply to a shared node.
+    assert_rows(
+        gpml_rows("SELECT VALUE x.name FROM (g MATCH (x:City), (x:Country))"),
+        "<< 'Ankh-Morpork' >>",
+    );
+    same_rows(
+        "SELECT x.owner AS o FROM (g MATCH (x:Account), (x))",
+        "SELECT x.owner AS o FROM (g MATCH (x:Account))",
+    );
+}
+
+#[test]
+fn path_patterns_with_no_shared_variable_cross() {
+    // §4.7.6: with no shared variable, the result is the cross product.
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a:Account), (c:City))"),
+        6
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a:Account), (c:Country))"),
+        12
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a:Account), () -[:Transfer]-> ())"),
+        48
+    );
+}
+
+#[test]
+fn the_graph_pattern_where_sees_every_variable() {
+    // §10.4 GR 9b: the graph pattern's WHERE applies to the joined match.
+    assert_rows(
+        gpml_rows(
+            "SELECT r.a, r.c FROM GRAPH_TABLE (g MATCH (a:Account) -[:Transfer]-> (b), (b) -[:Transfer]-> (c), \
+             (c) -[:Transfer]-> (d) WHERE a.owner = d.owner COLUMNS (a.owner AS a, d.owner AS c)) AS r",
+        ),
+        "<< { 'a': 'Charles', 'c': 'Charles' }, { 'a': 'Scott', 'c': 'Scott' }, { 'a': 'Mike', 'c': 'Mike' } >>",
+    );
+    // Element functions across path patterns.
+    assert_eq!(
+        gpml_count("SELECT * FROM GRAPH_TABLE (g MATCH (a:Account), (b:Account) WHERE SAME(a, b) COLUMNS (a.owner AS a)) AS r"),
+        6
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM GRAPH_TABLE (g MATCH (a:Account), (b:Account) WHERE ALL_DIFFERENT(a, b) COLUMNS (a.owner AS a)) AS r"),
+        30
+    );
+}
+
+#[test]
+fn the_match_form_element_where_sees_only_its_element() {
+    // The (g MATCH ...) form runs no locality check: an element WHERE that names another path
+    // pattern's variable reads MISSING there, so nothing matches. SQL/PGQ §10.4 GR 9a would use
+    // the joined binding; the graph pattern's WHERE does that in both forms.
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account WHERE b.owner = a.owner))"),
+        0
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account) WHERE b.owner = a.owner)"),
+        1
+    );
+}
+
+#[test]
+fn a_lateral_graph_table_with_two_path_patterns() {
+    assert_rows(
+        gpml_rows(
+            "SELECT t.o, r.c FROM << {'o': 'Scott'}, {'o': 'Dave'} >> AS t, \
+             GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = t.o) -[:Transfer]-> (b), (b) -[:isLocatedIn]-> (c) \
+             COLUMNS (c.name AS c)) AS r",
+        ),
+        "<< { 'o': 'Scott', 'c': 'Zembla' }, { 'o': 'Dave', 'c': 'Zembla' }, { 'o': 'Dave', 'c': 'Zembla' } >>",
+    );
+}
+
+#[test]
+fn different_edges() {
+    // §10.4 GR 4 and 8, NOTE 123: no edge is bound at two positions of a match.
+    let transfers = 8;
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH DIFFERENT EDGES () -[e:Transfer]-> (), () -[e]-> ())"),
+        0
+    );
+    assert_eq!(
+        gpml_count(
+            "SELECT * FROM (g MATCH REPEATABLE ELEMENTS () -[e:Transfer]-> (), () -[e]-> ())"
+        ),
+        transfers
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH () -[e:Transfer]-> (), () -[e]-> ())"),
+        transfers
+    );
+    assert_eq!(
+        gpml_count(
+            "SELECT * FROM (g MATCH DIFFERENT EDGES () -[e:Transfer]-> (), () -[f:Transfer]-> ())"
+        ),
+        transfers * (transfers - 1)
+    );
+    assert_eq!(
+        gpml_count("SELECT * FROM (g MATCH () -[e:Transfer]-> (), () -[f:Transfer]-> ())"),
+        transfers * transfers
+    );
+    // Anonymous edges count too: an undirected path that goes back over its edge.
+    let back_and_forth = "(a:Account) -[:hasPhone]- (p) -[:hasPhone]- (b:Account)";
+    let all = gpml_count(&format!("SELECT * FROM (g MATCH {back_and_forth})"));
+    let different = gpml_count(&format!(
+        "SELECT * FROM (g MATCH DIFFERENT EDGES {back_and_forth})"
+    ));
+    assert_eq!(
+        all - different,
+        6,
+        "each account goes back over its own phone edge"
+    );
+    assert_eq!(
+        gpml_count(&format!(
+            "SELECT * FROM (g MATCH {back_and_forth} WHERE a.owner <> b.owner)"
+        )),
+        different
+    );
+}
+
+/// Runs `query` over the GPML paper graph with `max_graph_bindings` set to `limit`.
+fn run_with_limit(mode: EvaluationMode, query: &str, limit: usize) -> Result<Value, Vec<String>> {
+    use partiql_catalog::context::SystemContext;
+    use partiql_eval::eval::BasicContext;
+    use partiql_value::DateTime;
+    let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+    let errors = |e: &dyn std::fmt::Debug| vec![format!("{e:?}")];
+    let parsed = parse(query).map_err(|e| errors(&e.errors))?;
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).map_err(|e| errors(&e.errors))?;
+    let plan = compile(mode, &catalog, lowered).map_err(|e| errors(&e.errors))?;
+    let sys = SystemContext {
+        now: DateTime::from_system_now_utc(),
+    };
+    let ctx = BasicContext::new(tuple![("g", graph)].into(), sys).with_max_graph_bindings(limit);
+    plan.execute(&ctx)
+        .map(|r| r.result)
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect())
+}
+
+#[test]
+fn the_graph_binding_limit_is_fatal_in_both_modes() {
+    // D5: past max_graph_bindings, the query stops with an error, also in PERMISSIVE mode. Each
+    // of the three path patterns costs 14 nodes tested and 6 paths, the cross product of the
+    // first two 36 rows of width 3, past a limit of 80, and all of it 60 + 108 + 648 = 816.
+    let query = "SELECT * FROM (g MATCH (a:Account), (b:Account), (c:Account))";
+    let limited = |pattern: usize, limit: usize| {
+        vec![format!("path pattern {pattern} of 3 exceeded the limit of {limit} graph bindings (max_graph_bindings)")]
+    };
+    for strict in [false, true] {
+        assert_eq!(run_with_limit(mode(strict), query, 80), Err(limited(2, 80)));
+        assert_eq!(run_with_limit(mode(strict), query, 50), Err(limited(3, 50)));
+        let rows = run_with_limit(mode(strict), query, 816).expect("within the limit");
+        assert!(matches!(rows, Value::Bag(b) if b.len() == 216));
+        // 0 turns the limit off.
+        assert!(run_with_limit(mode(strict), query, 0).is_ok());
+    }
+    // Inside a subquery, through the subquery's own context.
+    assert_eq!(
+        run_with_limit(
+            mode(false),
+            "SELECT VALUE (SELECT VALUE COUNT(*) FROM (g MATCH (a:Account), (b:Account), (c:Account))) FROM << 1 >>",
+            80,
+        ),
+        Err(limited(2, 80))
+    );
+    // A lateral match spends the budget again for each outer row: each costs 2 * 20 for its
+    // patterns and 36 rows of width 2.
+    let lateral = "SELECT * FROM << 1, 2, 3 >> AS t, (g MATCH (a:Account), (b:Account))";
+    assert!(run_with_limit(mode(false), lateral, 112).is_ok());
+    assert!(run_with_limit(mode(false), lateral, 111).is_err());
+    // Path expansion and hash joins stop partway in PERMISSIVE mode too.
+    for (query, pattern, patterns) in [
+        (
+            "SELECT * FROM (g MATCH (a) -[:Transfer]-> (b) -[:Transfer]-> (c))",
+            1,
+            1,
+        ),
+        (
+            "SELECT * FROM (g MATCH (a) -[:Transfer]-> (b), (b) -[:Transfer]-> (c))",
+            2,
+            2,
+        ),
+    ] {
+        assert_eq!(
+            run_with_limit(mode(false), query, 45),
+            Err(vec![format!("path pattern {pattern} of {patterns} exceeded the limit of 45 graph bindings (max_graph_bindings)")]),
+            "{query}"
+        );
+    }
+}
+
+/// A graph with a directed edge, an undirected edge, and a directed and an undirected
+/// self-loop, all with ids for names.
+fn edge_kinds() -> partiql_value::SimpleGraph {
+    use partiql_value::EdgeDirection::{Directed, Undirected};
+    let none = Vec::<String>::new;
+    let id = |s: &str| Some(Value::from(tuple![("id", s)]));
+    GraphBuilder::new()
+        .node("a", none(), id("a"))
+        .node("b", none(), id("b"))
+        .edge("ab", "a", "b", none(), id("ab"), Directed)
+        .edge("ba", "b", "a", none(), id("ba"), Undirected)
+        .edge("aa", "a", "a", none(), id("aa"), Directed)
+        .edge("bb", "b", "b", none(), id("bb"), Undirected)
+        .build()
+        .expect("graph")
+}
+
+/// The rows of `query` over the graph `graph` builds, the same in both modes.
+#[track_caller]
+fn rows_over(graph: impl Fn() -> partiql_value::SimpleGraph, query: &str) -> String {
+    let value = || Value::from(Graph::from(graph()));
+    let permissive = run_query_over(value(), mode(false), query).expect("permissive");
+    let strict = run_query_over(value(), mode(true), query).expect("strict");
+    assert_eq!(permissive, strict, "`{query}` differs between modes");
+    permissive.to_string()
+}
+
+#[test]
+fn is_directed_is_source_of_is_destination_of() {
+    // §8.2 and §8.4, on a directed edge, an undirected edge and self-loops of each kind, in
+    // COLUMNS. An undirected edge has no source or destination; a directed self-loop has its
+    // node as both (NOTE 14).
+    let g = edge_kinds;
+    let columns = "e IS DIRECTED AS d, e IS NOT DIRECTED AS nd, x IS SOURCE OF e AS s, \
+                   x IS NOT SOURCE OF e AS ns, x IS DESTINATION OF e AS t, y IS DESTINATION OF e AS yt";
+    assert_rows(
+        rows_over(
+            g,
+            &format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) COLUMNS (e.id AS e, {columns})) AS r"),
+        ),
+        "<< { 'e': 'ab', 'd': true, 'nd': false, 's': true, 'ns': false, 't': false, 'yt': true }, \
+            { 'e': 'aa', 'd': true, 'nd': false, 's': true, 'ns': false, 't': true, 'yt': true } >>",
+    );
+    assert_rows(
+        rows_over(
+            g,
+            &format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x) ~[e]~ (y) COLUMNS (e.id AS e, {columns})) AS r"),
+        ),
+        "<< { 'e': 'ba', 'd': false, 'nd': true, 's': false, 'ns': true, 't': false, 'yt': false }, \
+            { 'e': 'ba', 'd': false, 'nd': true, 's': false, 'ns': true, 't': false, 'yt': false }, \
+            { 'e': 'bb', 'd': false, 'nd': true, 's': false, 'ns': true, 't': false, 'yt': false } >>",
+    );
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) COLUMNS (e.id AS e, x IS NOT DESTINATION OF e AS nt)) AS r",
+        ),
+        "<< { 'e': 'ab', 'nt': true }, { 'e': 'aa', 'nt': false } >>",
+    );
+    // In a pattern WHERE.
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE r.e FROM GRAPH_TABLE (g MATCH (x) -[e WHERE e IS DIRECTED]- (y) WHERE x IS DESTINATION OF e COLUMNS (e.id AS e)) AS r",
+        ),
+        "<< 'ab', 'aa' >>",
+    );
+}
+
+#[test]
+fn edge_predicates_on_an_edge_with_no_ends() {
+    // A graph edited by hand so that an edge has no triple: the predicates give NULL, an
+    // implementation choice, since SQL/PGQ graphs are always well formed.
+    let g = || {
+        let mut g = edge_kinds();
+        // Give edge `ab` a second, undirected triple, so it has two and no ends.
+        let ab = g.g_dir[0];
+        g.g_undir.push(ab);
+        g
+    };
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x WHERE x.id = 'a') -[e WHERE e.id = 'ab']-> (y) \
+             COLUMNS (e IS DIRECTED AS d, e IS NOT DIRECTED AS nd, x IS SOURCE OF e AS s, \
+             x IS NOT DESTINATION OF e AS nt)) AS r",
+        ),
+        "<< { 'd': NULL, 'nd': NULL, 's': NULL, 'nt': NULL } >>",
+    );
+}
+
+#[test]
+fn edge_predicate_errors() {
+    let cases = [
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]-> (b) COLUMNS (a IS DIRECTED AS d)) AS r",
+            "argument 1 of IS DIRECTED must be an edge variable, but `a` is a node variable",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]-> (b) COLUMNS (e IS SOURCE OF e AS s)) AS r",
+            "argument 1 of IS SOURCE OF must be a node variable, but `e` is an edge variable",
+        ),
+        (
+            "SELECT * FROM (g MATCH (a) -[e]-> (b) WHERE a IS DESTINATION OF e)",
+            "IS DESTINATION OF needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`",
+        ),
+    ];
+    for strict in [false, true] {
+        for (query, message) in cases {
+            graph_error(GPML, mode(strict), query, message);
+        }
+    }
+}
+
+#[test]
+fn a_plan_runs_again_after_it_passed_the_limit() {
+    // The limit belongs to one evaluation: the same plan, run again with a higher limit,
+    // gives its rows.
+    use partiql_catalog::context::SystemContext;
+    use partiql_eval::eval::BasicContext;
+    use partiql_value::DateTime;
+    let query = "SELECT * FROM (g MATCH (a:Account), (b:Account), (c:Account))";
+    let parsed = parse(query).expect("parse");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(mode(false), &catalog, lowered).expect("compile");
+    let run = |limit: usize| {
+        let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+        let sys = SystemContext {
+            now: DateTime::from_system_now_utc(),
+        };
+        let ctx =
+            BasicContext::new(tuple![("g", graph)].into(), sys).with_max_graph_bindings(limit);
+        plan.execute(&ctx)
+            .map(|r| r.result)
+            .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+    };
+    assert!(run(80).is_err());
+    assert!(matches!(run(1_000), Ok(Value::Bag(b)) if b.len() == 216));
+    assert!(run(80).is_err());
+}
+
+#[test]
+fn path_modes_on_one_edge() {
+    // §4.7.7: on a single edge, ACYCLIC drops a self-loop, which repeats its node; SIMPLE
+    // keeps it, as its first and last node; TRAIL keeps it, as it repeats no edge.
+    let count = |prefix: &str| {
+        let rows = rows_over(
+            edge_kinds,
+            &format!("SELECT VALUE e.id FROM (g MATCH {prefix} (x) -[e]-> (y))"),
+        );
+        rows.matches('\'').count() / 2
+    };
+    assert_eq!(count(""), 2);
+    assert_eq!(count("WALK"), 2);
+    assert_eq!(count("TRAIL"), 2);
+    assert_eq!(count("SIMPLE"), 2);
+    assert_eq!(count("ACYCLIC"), 1);
 }

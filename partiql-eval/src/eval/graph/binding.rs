@@ -3,7 +3,8 @@
 
 use partiql_value::datum::{RefFieldView, RefTupleView, TupleDatum};
 use partiql_value::{
-    BindingsName, GEdgeId, GElemBinding, GElemRef, GNodeId, GraphVarIndex, SimpleGraph, Value,
+    BindingsName, GEdgeId, GElemBinding, GElemRef, GNodeId, GraphIndex, GraphVarIndex, SimpleGraph,
+    Value,
 };
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -43,6 +44,7 @@ pub(crate) enum VarBinding {
 /// borrowed, so nothing is copied per match.
 pub(crate) struct MatchBindings<'g, 'o: 'g> {
     graph: &'g SimpleGraph,
+    index: Option<&'g GraphIndex>,
     vars: SmallVec<[(&'g str, VarBinding); 8]>,
     outer: &'o dyn RefTupleView<'o, Value>,
 }
@@ -56,12 +58,20 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
     ) -> Self {
         MatchBindings {
             graph,
+            index: None,
             vars: declared
                 .iter()
                 .map(|name| (name.as_str(), VarBinding::Unbound))
                 .collect(),
             outer,
         }
+    }
+
+    /// These bindings with the graph's index, which element functions use to find an edge's
+    /// ends.
+    pub(crate) fn with_index(mut self, index: &'g GraphIndex) -> Self {
+        self.index = Some(index);
+        self
     }
 
     /// Binds `name` to `element`. A name the pattern did not declare (an anonymous element)
@@ -112,6 +122,11 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
     /// does not have, or a payload that is not a struct, gives `MISSING`. SQL/PGQ §6.5
     /// GR 2)b)i) gives the null value there; `MISSING` is a deliberate deviation that matches
     /// path access everywhere else in PartiQL.
+    ///
+    /// An element WHERE sees only its own element, so in the `(g MATCH ...)` form, which has no
+    /// locality check, a reference there to another path pattern's variable is `MISSING`.
+    /// SQL/PGQ §10.4 GR 9a would use the joined binding; `GRAPH_TABLE` rejects such a reference
+    /// (feature G041), and the graph pattern's WHERE sees every variable in both forms.
     fn get_val(&self, k: &BindingsName<'_>) -> Option<Cow<'x, Value>> {
         let matcher = k.matcher();
         match self.vars.iter().find(|(n, _)| matcher.matches(n)) {
@@ -132,7 +147,10 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
             VarBinding::One(element) => Some((*element).into()),
             VarBinding::Unbound => None,
         };
-        Some(GElemBinding::new(self.graph, elem))
+        Some(match self.index {
+            Some(index) => GElemBinding::with_index(self.graph, index, elem),
+            None => GElemBinding::new(self.graph, elem),
+        })
     }
 
     /// The bound variables and their payloads. The enclosing row's fields are not listed: an

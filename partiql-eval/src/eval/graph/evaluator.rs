@@ -1,18 +1,21 @@
-use crate::eval::graph::engine::GraphEngine;
-use crate::eval::graph::result::{
-    GraphElement, NodeBinding, PathBinding, PathPatternBinding, PathPatternNodes, Triple,
-};
+use crate::eval::graph::engine::{GraphEngine, Stop};
+use crate::eval::graph::result::{GraphElement, PathPatternBinding, PathPatternNodes};
 use partiql_logical::graph::bind_name::BindNameExt;
 
-use itertools::Itertools;
-
-use crate::eval::graph::plan::{BindSpec, NodeMatch, PathMode, PathPatternMatch, TripleStepMatch};
+use crate::eval::graph::plan::{
+    BindSpec, GraphPatternMatch, MatchMode, NodeMatch, PathMode, PathPatternMatch, TripleStepMatch,
+    ValueFilter,
+};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::graph::types::GraphTypes;
 use crate::eval::EvalContext;
+use indexmap::IndexSet;
 use partiql_value::{Bag, Tuple, Value};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use smallvec::{smallvec, SmallVec};
 use std::marker::PhantomData;
+
+type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
 /// An evaluator for [`PathPatternMatch`]s over a graph.
 pub struct GraphEvaluator<GT: GraphTypes, G: GraphEngine<GT>> {
@@ -66,203 +69,800 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     {
         // encode plan
         let matcher = self.graph.convert_pathpattern_match(matcher);
-        // query for triple bindings
-        let bindings = self.eval_path_pattern(matcher, ctx);
+        // query for the matches
+        let Ok(matches) = self.eval_matches(matcher, ctx) else {
+            // The engine has recorded why it stopped.
+            return Value::Missing;
+        };
 
-        // decode binders to tuple keys for result tuples
-        let keys: Vec<BindSpec<StringGraphTypes>> = bindings
-            .binders
-            .into_iter()
-            .map(|b| self.graph.convert_binder(&b))
+        // decode binders to tuple keys for result tuples, path pattern by path pattern
+        let keys: Vec<Vec<BindSpec<StringGraphTypes>>> = matches
+            .paths
+            .iter()
+            .map(|p| {
+                p.binders
+                    .iter()
+                    .map(|b| self.graph.convert_binder(b))
+                    .collect()
+            })
             .collect();
 
-        let mut results = Vec::with_capacity(bindings.bindings.len());
-        for path in &bindings.bindings {
-            debug_assert_eq!(keys.len(), path.len());
-            let mut named: Vec<(&str, GraphElement<'_, GT>)> = Vec::with_capacity(keys.len());
-            for (key, elt) in keys.iter().zip(path.iter()) {
-                // remove anonymous bindings, and keep only the first of each binding name
-                if !key.0.is_anon() && named.iter().all(|(name, _)| *name != key.0) {
-                    named.push((key.0.as_str(), elt));
+        // Each named variable once, at its first position: (path pattern, position, name).
+        // Computed once, so each row costs its width, not its width squared.
+        let mut firsts: Vec<(usize, usize, &str)> = vec![];
+        for (p, keys) in keys.iter().enumerate() {
+            for (pos, key) in keys.iter().enumerate() {
+                if !key.0.is_anon() && firsts.iter().all(|(_, _, name)| *name != key.0) {
+                    firsts.push((p, pos, key.0.as_str()));
                 }
             }
+        }
+
+        let mut results = Vec::with_capacity(matches.rows.len());
+        let mut elements: Vec<Vec<GraphElement<'_, GT>>> = vec![vec![]; matches.paths.len()];
+        for match_row in &matches.rows {
+            for (p, ((path, row), elements)) in matches
+                .paths
+                .iter()
+                .zip(match_row)
+                .zip(&mut elements)
+                .enumerate()
+            {
+                elements.clear();
+                if let Some(nodes) = path.bindings.get_index(*row as usize) {
+                    debug_assert_eq!(keys[p].len(), nodes.len());
+                    elements.extend(nodes.iter());
+                }
+            }
+            let named: Vec<(&str, GraphElement<'_, GT>)> = firsts
+                .iter()
+                .filter_map(|(p, pos, name)| elements[*p].get(*pos).map(|e| (*name, e.clone())))
+                .collect();
             results.push(row(&named));
         }
 
         Value::from(Bag::from(results))
     }
 
-    #[inline]
-    fn eval_triple_step(
+    /// `i` as the index of a path in a join's rows.
+    fn row_index(&self, i: usize) -> Result<u32, Stop> {
+        u32::try_from(i).map_err(|_| self.graph.too_large())
+    }
+
+    /// The matches of `matcher`: for one path pattern, each of its paths; for several, each
+    /// joined row of their paths.
+    fn eval_matches(
         &self,
-        matcher: TripleStepMatch<GT>,
+        matcher: PathPatternMatch<GT>,
         ctx: &dyn EvalContext,
-    ) -> PathBinding<GT> {
-        let bindings = self.graph.scan(&matcher, ctx);
-        PathBinding { matcher, bindings }
+    ) -> Result<Matches<GT>, Stop> {
+        match matcher {
+            PathPatternMatch::Graph(g) => self.eval_graph_pattern(g, ctx),
+            other => {
+                self.graph.set_pattern(0, 1);
+                let path = self.eval_path_pattern(other, ctx)?;
+                let rows = (0..path.bindings.len())
+                    .map(|i| Ok(smallvec![self.row_index(i)?]))
+                    .collect::<Result<_, Stop>>()?;
+                Ok(Matches {
+                    paths: vec![path],
+                    rows,
+                })
+            }
+        }
     }
 
-    #[inline]
-    fn eval_node(&self, matcher: NodeMatch<GT>, ctx: &dyn EvalContext) -> NodeBinding<GT> {
-        let binding = self.graph.get(&matcher, ctx);
-        NodeBinding { matcher, binding }
+    /// Matches each path pattern of `g` on its own, then joins them on the variables they
+    /// share with a hash join, or crosses them when they share none (SQL/PGQ §4.7.6, §10.4
+    /// GR 6 and 7). Then the match mode and the graph pattern's WHERE reduce the rows.
+    fn eval_graph_pattern(
+        &self,
+        g: GraphPatternMatch<GT>,
+        ctx: &dyn EvalContext,
+    ) -> Result<Matches<GT>, Stop> {
+        let GraphPatternMatch {
+            patterns,
+            filter,
+            match_mode,
+            join,
+        } = g;
+        let count = patterns.len();
+        let mut paths = Vec::with_capacity(count);
+        for (i, pattern) in patterns.into_iter().enumerate() {
+            self.graph.set_pattern(i, count);
+            paths.push(self.eval_path_pattern(pattern, ctx)?);
+        }
+
+        // A row holds, for each path pattern in written order, the index of its path.
+        let unset = u32::MAX;
+        let mut rows: Vec<MatchRow> = vec![];
+        for (n, step) in join.iter().enumerate() {
+            self.graph.set_pattern(step.pattern, count);
+            let added = &paths[step.pattern];
+            let size = self.row_index(added.bindings.len())?;
+            if n == 0 {
+                rows = (0..size)
+                    .map(|i| {
+                        let mut row: MatchRow = smallvec![unset; count];
+                        row[step.pattern] = i;
+                        row
+                    })
+                    .collect();
+                continue;
+            }
+            let mut joined = vec![];
+            if step.keys.is_empty() {
+                // No shared variable: the cross product, checked against the budget before
+                // it is built.
+                self.graph
+                    .reserve_product(rows.len(), (size as usize).saturating_mul(count))?;
+                for row in &rows {
+                    for i in 0..size {
+                        self.graph.charge(count)?;
+                        let mut row = row.clone();
+                        row[step.pattern] = i;
+                        joined.push(row);
+                    }
+                }
+            } else {
+                // Finding a key's elements reads each path up to the key's position.
+                let insert_cost = step
+                    .keys
+                    .iter()
+                    .fold(0usize, |c, k| c.saturating_add(k.added).saturating_add(1));
+                let probe_cost = step.keys.iter().fold(0usize, |c, k| {
+                    c.saturating_add(k.joined.1).saturating_add(1)
+                });
+                let mut table: FxHashMap<JoinKeyValue<'_, GT>, SmallVec<[u32; 1]>> =
+                    FxHashMap::default();
+                for (i, path) in added.bindings.iter().enumerate() {
+                    self.graph.charge(insert_cost)?;
+                    self.graph.count_join_row_built();
+                    let key = step
+                        .keys
+                        .iter()
+                        .map(|k| path.iter().nth(k.added))
+                        .collect::<Option<JoinKeyValue<'_, GT>>>();
+                    if let Some(key) = key {
+                        table.entry(key).or_default().push(self.row_index(i)?);
+                    }
+                }
+                for row in &rows {
+                    self.graph.charge(probe_cost)?;
+                    self.graph.count_join_row_probed();
+                    let key = step
+                        .keys
+                        .iter()
+                        .map(|k| {
+                            let (pattern, position) = k.joined;
+                            paths[pattern]
+                                .bindings
+                                .get_index(row[pattern] as usize)
+                                .and_then(|p| p.iter().nth(position))
+                        })
+                        .collect::<Option<JoinKeyValue<'_, GT>>>();
+                    let Some(matched) = key.as_ref().and_then(|k| table.get(k)) else {
+                        continue;
+                    };
+                    for i in matched {
+                        self.graph.charge(count)?;
+                        let mut row = row.clone();
+                        row[step.pattern] = *i;
+                        joined.push(row);
+                    }
+                }
+            }
+            rows = joined;
+        }
+
+        let path_of = |row: &MatchRow, p: usize| paths[p].bindings.get_index(row[p] as usize);
+        if match_mode == MatchMode::DifferentEdges {
+            // §10.4 GR 4 and 8: no edge is bound at two positions.
+            rows.retain(|row| {
+                let mut edges: SmallVec<[&GT::EdgeId; 8]> = SmallVec::new();
+                for p in 0..count {
+                    if let Some(path) = path_of(row, p) {
+                        edges.extend(path.tail.iter().map(|(e, _)| e));
+                    }
+                }
+                if edges.len() <= 8 {
+                    (1..edges.len()).all(|i| !edges[..i].contains(&edges[i]))
+                } else {
+                    let mut seen = FxHashSet::default();
+                    edges.iter().all(|e| seen.insert(*e))
+                }
+            });
+        }
+        if let ValueFilter::Filter(_) = filter {
+            // §10.4 GR 9b: the graph pattern's WHERE sees every variable of the match.
+            let binders: Vec<BindSpec<GT>> = paths
+                .iter()
+                .flat_map(|p| p.binders.iter().cloned())
+                .collect();
+            rows.retain(|row| {
+                let elements = (0..count)
+                    .filter_map(|p| path_of(row, p))
+                    .flat_map(|path| path.iter());
+                self.graph.filter_elements(&binders, elements, &filter, ctx)
+            });
+        }
+        Ok(Matches { paths, rows })
     }
 
-    #[inline]
+    /// The bindings of a path pattern: a node, or a series of steps.
     fn eval_path_pattern(
         &self,
         matcher: PathPatternMatch<GT>,
         ctx: &dyn EvalContext,
-    ) -> PathPatternBinding<GT> {
+    ) -> Result<PathPatternBinding<GT>, Stop> {
         match matcher {
-            PathPatternMatch::Node(n) => self.eval_node(n, ctx).into(),
+            PathPatternMatch::Node(n) => {
+                let binding = self.graph.heads(&n, ctx)?;
+                Ok(PathPatternBinding {
+                    binders: vec![n.binder],
+                    bindings: binding
+                        .into_iter()
+                        .map(|head| PathPatternNodes { head, tail: vec![] })
+                        .collect(),
+                })
+            }
             PathPatternMatch::Match(m) => {
-                let PathBinding {
-                    matcher,
-                    mut bindings,
-                } = self.eval_triple_step(m, ctx);
+                let mode = m.path_mode;
+                self.eval_series(vec![m], vec![], mode, ctx)
+            }
+            PathPatternMatch::Concat(parts, filter, path_mode) => {
+                // Each part is a series of steps that starts where the one before it ends;
+                // together they are one path.
+                let mut steps = vec![];
+                let mut filters = vec![filter];
+                flatten_series(parts, &mut steps, &mut filters);
+                self.eval_series(steps, filters, path_mode, ctx)
+            }
+            // The planner never nests graph patterns.
+            PathPatternMatch::Graph(_) => Ok(PathPatternBinding {
+                binders: vec![],
+                bindings: Default::default(),
+            }),
+        }
+    }
 
-                // if edge is cyclic, assure identity for identical binder names; for longer paths this is handled by `join_bindings`
-                let (n1, _, n2) = &matcher.binders;
-                if n1 == n2 {
-                    bindings.retain(|Triple { lhs, e: _, rhs }| lhs == rhs)
+    /// Matches a path of `steps`, each starting at the node the one before it ends at. The
+    /// path starts at every node that matches the first step's left-hand node, and each step
+    /// extends every path so far from its last node, through the graph's adjacency index.
+    /// `filters` then apply to each whole path.
+    fn eval_series(
+        &self,
+        steps: Vec<TripleStepMatch<GT>>,
+        filters: Vec<ValueFilter>,
+        path_mode: PathMode,
+        ctx: &dyn EvalContext,
+    ) -> Result<PathPatternBinding<GT>, Stop> {
+        let Some(first) = steps.first() else {
+            return Ok(PathPatternBinding {
+                binders: vec![],
+                bindings: Default::default(),
+            });
+        };
+        let head = NodeMatch {
+            binder: first.binders.0.clone(),
+            spec: first.spec.triple.lhs.clone(),
+        };
+        let mut binders = vec![head.binder.clone()];
+        for step in &steps {
+            binders.push(step.binders.1.clone());
+            binders.push(step.binders.2.clone());
+        }
+        // For each position, the first earlier position with the same named binder: a variable
+        // declared twice binds one element.
+        let earlier: Vec<Option<usize>> = binders
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                // Anonymous binders are fresh names, so they never repeat.
+                binders[..i].iter().position(|x| x == b)
+            })
+            .collect();
+
+        let mut paths: Vec<PathPatternNodes<GT>> = self
+            .graph
+            .heads(&head, ctx)?
+            .into_iter()
+            .map(|head| PathPatternNodes { head, tail: vec![] })
+            .collect();
+        let last_step = steps.len() - 1;
+        for (k, step) in steps.iter().enumerate() {
+            let (edge_pos, node_pos) = (2 * k + 1, 2 * k + 2);
+            let mut extended = vec![];
+            for path in &paths {
+                let from = path.tail.last().map(|(_, n)| n).unwrap_or(&path.head);
+                for (e, n) in self.graph.expand(from, step, ctx)? {
+                    let elements = || path.iter();
+                    let same = |pos: Option<usize>, elt: GraphElement<'_, GT>| match pos {
+                        Some(p) => elements().nth(p).is_some_and(|x| x == elt),
+                        None => true,
+                    };
+                    if !same(earlier[edge_pos], GraphElement::Edge(&e))
+                        || !same(earlier[node_pos], GraphElement::Node(&n))
+                    {
+                        continue;
+                    }
+                    let allowed = match path_mode {
+                        PathMode::Walk => true,
+                        // No repeated edges.
+                        PathMode::Trail => path.tail.iter().all(|(pe, _)| *pe != e),
+                        // No repeated nodes.
+                        PathMode::Acyclic => !path.nodes().any(|pn| *pn == n),
+                        // No repeated nodes, except that the last may be the first.
+                        PathMode::Simple => {
+                            !path.nodes().any(|pn| *pn == n)
+                                || (k == last_step
+                                    && path.head == n
+                                    && !path.tail.iter().any(|(_, tn)| *tn == n))
+                        }
+                    };
+                    if !allowed {
+                        continue;
+                    }
+                    // A kept path costs its length, as it is copied.
+                    self.graph.charge(path.tail.len().saturating_add(1))?;
+                    let mut tail = path.tail.clone();
+                    tail.push((e, n));
+                    extended.push(PathPatternNodes {
+                        head: path.head.clone(),
+                        tail,
+                    });
                 }
-
-                PathBinding { matcher, bindings }.into()
             }
-            PathPatternMatch::Concat(ms, filter, path_mode) => {
-                let PathPatternBinding { binders, bindings } = ms
-                    .into_iter()
-                    .map(|p| self.eval_path_pattern(p, ctx))
-                    .tree_reduce(|l, r| join_bindings(l, r, path_mode))
-                    .unwrap();
+            paths = extended;
+        }
 
-                let bindings = self
-                    .graph
-                    .filter_path_nodes(&binders, &filter, bindings, ctx);
+        let mut bindings: FxIndexSet<PathPatternNodes<GT>> = paths.into_iter().collect();
+        for filter in &filters {
+            bindings = self
+                .graph
+                .filter_path_nodes(&binders, filter, bindings, ctx);
+        }
+        Ok(PathPatternBinding { binders, bindings })
+    }
+}
 
-                PathPatternBinding { binders, bindings }
+/// The paths of each path pattern of a graph pattern, and its matches as rows of path indexes.
+struct Matches<GT: GraphTypes> {
+    paths: Vec<PathPatternBinding<GT>>,
+    rows: Vec<MatchRow>,
+}
+
+/// One match of a graph pattern: for each path pattern, in written order, the index of its path.
+type MatchRow = SmallVec<[u32; 4]>;
+
+/// The elements a join compares, one per shared variable.
+type JoinKeyValue<'a, GT> = SmallVec<[GraphElement<'a, GT>; 2]>;
+
+/// Appends the steps of `parts`, each a step or a series of steps, to `steps`, and their
+/// series filters to `filters`.
+fn flatten_series<GT: GraphTypes>(
+    parts: Vec<PathPatternMatch<GT>>,
+    steps: &mut Vec<TripleStepMatch<GT>>,
+    filters: &mut Vec<ValueFilter>,
+) {
+    for part in parts {
+        match part {
+            PathPatternMatch::Match(m) => steps.push(m),
+            PathPatternMatch::Concat(inner, filter, _) => {
+                filters.push(filter);
+                flatten_series(inner, steps, filters);
             }
+            // A node part adds no step: the series already starts or ends at a node. The planner
+            // never puts a graph pattern in a path.
+            PathPatternMatch::Node(_) | PathPatternMatch::Graph(_) => {}
         }
     }
 }
 
-// 'join' adjacent [`PathPatternBindings`] with an equi-join on identical binder names
-fn join_bindings<GT: GraphTypes>(
-    l: PathPatternBinding<GT>,
-    r: PathPatternBinding<GT>,
-    path_mode: PathMode,
-) -> PathPatternBinding<GT> {
-    debug_assert!(l.binders.len() >= 3);
-    debug_assert!(r.binders.len() >= 3);
-    debug_assert_eq!(l.binders.last().unwrap(), r.binders.first().unwrap());
+impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
+    /// The engine, which knows why matching stopped and how much work it did.
+    pub(crate) fn engine(&self) -> &G {
+        &self.graph
+    }
+}
 
-    let lcount = l.binders.len();
-    // map l binders to integers and dedup
-    //  e.g., (a) -[b]-> (c) - (a) - (z) will result in something like [(a, 0), (b,1), (c,2), (z, 4)]
-    let lidx = l
-        .binders
-        .iter()
-        .enumerate()
-        .dedup_by(|(_, x), (_, y)| x == y);
+/// Counts of the work matching does, not timings: expansion reads only a node's own edges.
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+    use crate::eval::graph::plan::{
+        DirectionFilter, EdgeFilter, LabelFilter, NodeFilter, TripleFilter, TripleStepFilter,
+    };
+    use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
+    use crate::eval::{BasicContext, MapBindings};
+    use partiql_catalog::context::SystemContext;
+    use partiql_value::datum::DatumTupleRef;
+    use partiql_value::{DateTime, EdgeDirection, GraphBuilder, GraphIndex, SimpleGraph};
+    use std::rc::Rc;
 
-    // map r binders to integers and dedup, starting at 1+ highest lidx
-    //  e.g., (q) -[r]-> (s) - (q) - (z) will result in something like [(q, 5), (r,6), (s,7), (z, 9)]
-    let ridx = r
-        .binders
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (i + lcount, e))
-        .dedup_by(|(_, x), (_, y)| x == y);
+    pub(crate) fn context() -> BasicContext<'static> {
+        let sys = SystemContext {
+            now: DateTime::from_system_now_utc(),
+        };
+        BasicContext::new(MapBindings::default(), sys)
+    }
 
-    // collect the integers corresponding to matching binders on which to join from lidx & ridx.
-    // e.g., In the above examples, both l & r mention `z` (at `4` and `9`, respectively): vec![(4, 9)]
-    let join_on: Vec<_> = lidx
-        .cartesian_product(ridx)
-        .filter_map(|((li, le), (ri, re))| (le == re).then_some((li, ri)))
-        .collect();
+    pub(crate) fn node(label: Option<&str>) -> NodeFilter<StringGraphTypes> {
+        NodeFilter {
+            label: label.map_or(LabelFilter::Always, |l| LabelFilter::Named(l.to_string())),
+            filter: ValueFilter::Always,
+        }
+    }
 
-    // cartesian product of all bindings in l with all bindings in r (cross join)
-    let lbindings = l.bindings.iter();
-    let rbindings = r.bindings.iter();
-    let bindings = lbindings.cartesian_product(rbindings);
+    pub(crate) fn step(
+        binders: (&str, &str, &str),
+        lhs: Option<&str>,
+        edge: Option<&str>,
+    ) -> TripleStepMatch<StringGraphTypes> {
+        let b = |s: &str| BindSpec(s.to_string());
+        TripleStepMatch {
+            binders: (b(binders.0), b(binders.1), b(binders.2)),
+            spec: TripleStepFilter {
+                dir: DirectionFilter::R,
+                triple: TripleFilter {
+                    lhs: node(lhs),
+                    e: EdgeFilter {
+                        label: edge
+                            .map_or(LabelFilter::Always, |l| LabelFilter::Named(l.to_string())),
+                        filter: ValueFilter::Always,
+                    },
+                    rhs: node(None),
+                },
+            },
+            filter: ValueFilter::Always,
+            path_mode: PathMode::Walk,
+        }
+    }
 
-    let bindings = bindings
-        .filter_map(|(l, r)| {
-            let elts = l.iter().chain(r.iter()).collect::<Vec<_>>();
-            // for all pairs that are expected to match, filter out those that do not
-            for (i, j) in &join_on {
-                if elts[*i] != elts[*j] {
-                    return None;
-                }
-            }
+    /// A hub `h` with `spokes` edges labeled `SPOKE` and `others` labeled `OTHER` to spoke
+    /// nodes, each spoke with one edge onward, and `noise` unrelated edges in a chain.
+    pub(crate) fn hub(spokes: usize, others: usize, noise: usize) -> SimpleGraph {
+        let none = Vec::<String>::new;
+        let mut g = GraphBuilder::new().node("h", ["Hub"], None);
+        for i in 0..spokes + others {
+            g = g
+                .node(format!("s{i}"), none(), None)
+                .node(format!("t{i}"), none(), None);
+            let label = if i < spokes { "SPOKE" } else { "OTHER" };
+            g = g
+                .edge(
+                    format!("hs{i}"),
+                    "h",
+                    format!("s{i}"),
+                    [label],
+                    None,
+                    EdgeDirection::Directed,
+                )
+                .edge(
+                    format!("st{i}"),
+                    format!("s{i}"),
+                    format!("t{i}"),
+                    none(),
+                    None,
+                    EdgeDirection::Directed,
+                );
+        }
+        for i in 0..=noise {
+            g = g.node(format!("n{i}"), none(), None);
+        }
+        for i in 0..noise {
+            g = g.edge(
+                format!("nn{i}"),
+                format!("n{i}"),
+                format!("n{}", i + 1),
+                none(),
+                None,
+                EdgeDirection::Directed,
+            );
+        }
+        g.build().expect("graph")
+    }
 
-            // Filter according to path_mode
-            let path_elts = l.iter().chain(r.iter().skip(1));
-            match path_mode {
-                PathMode::Walk => (),
-                PathMode::Trail => {
-                    // No duplicate edges allowed
-                    if path_elts
-                        .filter(|elt| matches!(elt, GraphElement::Edge(_)))
-                        .duplicates()
-                        .any(|_| true)
-                    {
-                        return None;
-                    }
-                }
-                PathMode::Acyclic => {
-                    // No duplicate nodes allowed
-                    if path_elts
-                        .filter(|elt| matches!(elt, GraphElement::Node(_)))
-                        .duplicates()
-                        .any(|_| true)
-                    {
-                        return None;
-                    }
-                }
-                PathMode::Simple => {
-                    // No duplicate nodes allowed except that first&last nodes in the pattern may match each other
-                    let path_elts: Vec<&GT::NodeId> = path_elts
-                        .filter_map(|elt| match elt {
-                            GraphElement::Node(e) => Some(e),
-                            _ => None,
-                        })
-                        .collect_vec();
-                    let mut seen: FxHashMap<&GT::NodeId, usize> = FxHashMap::default();
-                    for i in 0..path_elts.len() {
-                        let last_seen = seen.get(&path_elts[i]);
-                        if let Some(last_seen) = last_seen {
-                            if *last_seen == 0 && i == path_elts.len() - 1 {
-                                // first and last are allowed to be the same
-                            } else {
-                                return None;
-                            }
-                        }
-                        seen.insert(path_elts[i], i);
-                    }
-                }
-            }
+    /// Matches `matcher` over `graph` and returns the number of rows and the engine's counts.
+    pub(crate) fn run(
+        graph: SimpleGraph,
+        matcher: PathPatternMatch<StringGraphTypes>,
+    ) -> (usize, crate::eval::graph::stats::MatchStats) {
+        let (rows, stats, error) = run_with_limit(graph, matcher, 0);
+        assert!(error.is_none(), "{error:?}");
+        (rows.expect("rows"), stats)
+    }
 
-            // join condition has succeeded; join l & r at l.tail.last() == r.head()
-            Some(PathPatternNodes {
-                head: l.head.clone(),
-                tail: l
-                    .tail
-                    .iter()
-                    .cloned()
-                    .chain(r.tail.iter().cloned())
-                    .collect(),
+    /// Matches `matcher` over `graph` with at most `limit` units of work, and returns the
+    /// number of rows (`None` when it stopped), the engine's counts and the error.
+    pub(crate) fn run_with_limit(
+        graph: SimpleGraph,
+        matcher: PathPatternMatch<StringGraphTypes>,
+        limit: usize,
+    ) -> (
+        Option<usize>,
+        crate::eval::graph::stats::MatchStats,
+        Option<String>,
+    ) {
+        let graph = Rc::new(graph);
+        let index = Rc::new(GraphIndex::build(&graph));
+        let outer = partiql_value::Tuple::new();
+        let outer = DatumTupleRef::Tuple(&outer);
+        let declared = vec![];
+        let engine = SimpleGraphEngine::new(graph, index, &declared, &outer).with_limit(limit);
+        let evaluator = GraphEvaluator::new(engine);
+        let ctx = context();
+        let rows = match evaluator.eval(&matcher, &ctx) {
+            Value::Bag(b) => Some(b.len()),
+            _ => None,
+        };
+        let error = evaluator.engine().stop_error().map(|e| e.to_string());
+        (rows, evaluator.engine().stats.clone(), error)
+    }
+
+    #[test]
+    fn expansion_reads_only_a_nodes_own_edges() {
+        // (h:Hub) -> (s) -> (t), with 100 spokes and 1,000 unrelated edges among 1,001 nodes.
+        let matcher = PathPatternMatch::Concat(
+            vec![PathPatternMatch::Concat(
+                vec![
+                    PathPatternMatch::Match(step(("h", "e", "s"), Some("Hub"), None)),
+                    PathPatternMatch::Match(step(("s", "f", "t"), None, None)),
+                ],
+                ValueFilter::Always,
+                PathMode::Walk,
+            )],
+            ValueFilter::Always,
+            PathMode::Walk,
+        );
+        let (rows, stats) = run(hub(100, 0, 1_000), matcher);
+        assert_eq!(rows, 100);
+        assert_eq!(stats.nodes_tested.get(), 1 + 200 + 1_001);
+        // 100 steps from the hub and one from each spoke; a scan of every edge per step would
+        // read 2 * 1,200.
+        assert_eq!(stats.steps_read.get(), 200);
+    }
+
+    #[test]
+    fn a_label_reads_only_its_edges() {
+        // (h:Hub) -[:SPOKE]-> (s), with 100 SPOKE and 900 OTHER edges at the hub.
+        let matcher = PathPatternMatch::Match(step(("h", "e", "s"), Some("Hub"), Some("SPOKE")));
+        let (rows, stats) = run(hub(100, 900, 0), matcher);
+        assert_eq!(rows, 100);
+        assert_eq!(stats.steps_read.get(), 100);
+    }
+
+    /// Two path patterns of `n` paths each, every path of one sharing `f` with one path of
+    /// the other.
+    fn chains(n: usize) -> SimpleGraph {
+        let none = Vec::<String>::new;
+        let mut g = GraphBuilder::new();
+        for i in 0..n {
+            g = g
+                .node(format!("d{i}"), none(), None)
+                .node(format!("f{i}"), none(), None)
+                .node(format!("s{i}"), none(), None)
+                .edge(
+                    format!("x{i}"),
+                    format!("d{i}"),
+                    format!("f{i}"),
+                    ["X"],
+                    None,
+                    EdgeDirection::Directed,
+                )
+                .edge(
+                    format!("y{i}"),
+                    format!("f{i}"),
+                    format!("s{i}"),
+                    ["Y"],
+                    None,
+                    EdgeDirection::Directed,
+                );
+        }
+        g.build().expect("graph")
+    }
+
+    #[test]
+    fn a_join_probes_once_per_row() {
+        // (d) -[:X]-> (f), (f) -[:Y]-> (s): 1,000 paths each, joined on f.
+        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode};
+        use partiql_logical::graph::{JoinKey, JoinStep};
+        let matcher = PathPatternMatch::Graph(GraphPatternMatch {
+            patterns: vec![
+                PathPatternMatch::Match(step(("d", "x", "f"), None, Some("X"))),
+                PathPatternMatch::Match(step(("f", "y", "s"), None, Some("Y"))),
+            ],
+            filter: ValueFilter::Always,
+            match_mode: MatchMode::RepeatableElements,
+            join: vec![
+                JoinStep::new(0, vec![]),
+                JoinStep::new(1, vec![JoinKey::new((0, 2), 0)]),
+            ],
+        });
+        let (rows, stats) = run(chains(1_000), matcher);
+        assert_eq!(rows, 1_000);
+        // A cartesian product would compare 1,000,000 pairs.
+        assert_eq!(
+            stats.join_rows_built.get() + stats.join_rows_probed.get(),
+            2_000
+        );
+    }
+
+    fn path(steps: Vec<TripleStepMatch<StringGraphTypes>>) -> PathPatternMatch<StringGraphTypes> {
+        PathPatternMatch::Concat(
+            vec![PathPatternMatch::Concat(
+                steps.into_iter().map(PathPatternMatch::Match).collect(),
+                ValueFilter::Always,
+                PathMode::Walk,
+            )],
+            ValueFilter::Always,
+            PathMode::Walk,
+        )
+    }
+
+    #[test]
+    fn the_budget_counts_work_with_no_output() {
+        // (s:Src) -> (h) -> (t:Nope), with a hub of 100,000 out-edges and no node labeled Nope:
+        // no path survives, but reading the hub's edges is work, and it stops partway.
+        let none = Vec::<String>::new;
+        let mut g = GraphBuilder::new()
+            .node("s", ["Src"], None)
+            .node("h", none(), None)
+            .edge("sh", "s", "h", none(), None, EdgeDirection::Directed);
+        for i in 0..100_000 {
+            g = g.node(format!("t{i}"), none(), None).edge(
+                format!("ht{i}"),
+                "h",
+                format!("t{i}"),
+                none(),
+                None,
+                EdgeDirection::Directed,
+            );
+        }
+        let mut last = step(("h", "e", "t"), None, None);
+        last.spec.triple.rhs = node(Some("Nope"));
+        let matcher = path(vec![step(("s", "d", "h"), Some("Src"), None), last]);
+        let (rows, stats, error) = run_with_limit(g.build().expect("graph"), matcher, 150_000);
+        assert_eq!(rows, None);
+        assert_eq!(
+            error.as_deref(),
+            Some("path pattern 1 of 1 exceeded the limit of 150000 graph bindings (max_graph_bindings)")
+        );
+        // The node scan spent 100,002 units, then the hub's list ran out the budget.
+        assert_eq!(stats.nodes_tested.get(), 100_002);
+        assert!(
+            stats.steps_read.get() > 1 && stats.steps_read.get() < 50_000,
+            "{stats:?}"
+        );
+        assert_eq!(stats.work.get(), 150_001);
+    }
+
+    #[test]
+    fn a_cross_product_is_checked_before_it_is_built() {
+        // (a), (b) on 2,000 nodes: each pattern costs 2,000 nodes tested and 2,000 paths, and
+        // the 4,000,000-row product is refused before any row is built.
+        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode, NodeMatch};
+        use crate::eval::DEFAULT_MAX_GRAPH_BINDINGS;
+        use partiql_logical::graph::JoinStep;
+        let mut g = GraphBuilder::new();
+        for i in 0..2_000 {
+            g = g.node(format!("n{i}"), Vec::<String>::new(), None);
+        }
+        let any = |b: &str| {
+            PathPatternMatch::Node(NodeMatch {
+                binder: BindSpec(b.to_string()),
+                spec: node(None),
             })
-        })
-        .collect();
+        };
+        let matcher = PathPatternMatch::Graph(GraphPatternMatch {
+            patterns: vec![any("a"), any("b")],
+            filter: ValueFilter::Always,
+            match_mode: MatchMode::RepeatableElements,
+            join: vec![JoinStep::new(0, vec![]), JoinStep::new(1, vec![])],
+        });
+        let (rows, stats, error) = run_with_limit(
+            g.build().expect("graph"),
+            matcher,
+            DEFAULT_MAX_GRAPH_BINDINGS,
+        );
+        assert_eq!(rows, None);
+        assert_eq!(
+            error.as_deref(),
+            Some("path pattern 2 of 2 exceeded the limit of 1000000 graph bindings (max_graph_bindings)")
+        );
+        assert_eq!(stats.work.get(), 8_000);
+    }
 
-    // l binders followed by r tail binders (l.last() and r.first() are expected to be identical)
-    let binders: Vec<_> = l
-        .binders
-        .into_iter()
-        .chain(r.binders.into_iter().skip(1))
-        .collect();
+    #[test]
+    fn a_hot_join_key_stops_partway() {
+        // (d) -[:X]-> (f), (f) -[:Y]-> (s), where all 2,000 paths of each meet at one f: the
+        // join would emit 4,000,000 rows, and stops as each is emitted.
+        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode};
+        use crate::eval::DEFAULT_MAX_GRAPH_BINDINGS;
+        use partiql_logical::graph::{JoinKey, JoinStep};
+        let none = Vec::<String>::new;
+        let mut g = GraphBuilder::new().node("f", none(), None);
+        for i in 0..2_000 {
+            g = g
+                .node(format!("d{i}"), none(), None)
+                .node(format!("s{i}"), none(), None)
+                .edge(
+                    format!("x{i}"),
+                    format!("d{i}"),
+                    "f",
+                    ["X"],
+                    None,
+                    EdgeDirection::Directed,
+                )
+                .edge(
+                    format!("y{i}"),
+                    "f",
+                    format!("s{i}"),
+                    ["Y"],
+                    None,
+                    EdgeDirection::Directed,
+                );
+        }
+        let matcher = PathPatternMatch::Graph(GraphPatternMatch {
+            patterns: vec![
+                PathPatternMatch::Match(step(("d", "x", "f"), None, Some("X"))),
+                PathPatternMatch::Match(step(("f", "y", "s"), None, Some("Y"))),
+            ],
+            filter: ValueFilter::Always,
+            match_mode: MatchMode::RepeatableElements,
+            join: vec![
+                JoinStep::new(0, vec![]),
+                JoinStep::new(1, vec![JoinKey::new((0, 2), 0)]),
+            ],
+        });
+        let (rows, stats, error) = run_with_limit(
+            g.build().expect("graph"),
+            matcher,
+            DEFAULT_MAX_GRAPH_BINDINGS,
+        );
+        assert_eq!(rows, None);
+        assert_eq!(
+            error.as_deref(),
+            Some("path pattern 2 of 2 exceeded the limit of 1000000 graph bindings (max_graph_bindings)")
+        );
+        // It stopped partway through the probes, on the row that passed the limit.
+        assert!(stats.join_rows_probed.get() < 2_000, "{stats:?}");
+        // Each joined row costs its width, 2.
+        assert!(stats.work.get() > DEFAULT_MAX_GRAPH_BINDINGS, "{stats:?}");
+        assert!(
+            stats.work.get() <= DEFAULT_MAX_GRAPH_BINDINGS + 2,
+            "{stats:?}"
+        );
+    }
 
-    PathPatternBinding { binders, bindings }
+    #[test]
+    fn a_row_costs_its_width() {
+        // (a), (b), (c) on 10 nodes: each pattern costs 10 nodes tested and 10 paths; the
+        // first cross product builds 100 rows of width 3, and the second 1,000.
+        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode, NodeMatch};
+        use partiql_logical::graph::JoinStep;
+        let mut g = GraphBuilder::new();
+        for i in 0..10 {
+            g = g.node(format!("n{i}"), Vec::<String>::new(), None);
+        }
+        let any = |b: &str| {
+            PathPatternMatch::Node(NodeMatch {
+                binder: BindSpec(b.to_string()),
+                spec: node(None),
+            })
+        };
+        let matcher = PathPatternMatch::Graph(GraphPatternMatch {
+            patterns: vec![any("a"), any("b"), any("c")],
+            filter: ValueFilter::Always,
+            match_mode: MatchMode::RepeatableElements,
+            join: vec![
+                JoinStep::new(0, vec![]),
+                JoinStep::new(1, vec![]),
+                JoinStep::new(2, vec![]),
+            ],
+        });
+        let (rows, stats) = run(g.build().expect("graph"), matcher);
+        assert_eq!(rows, 1_000);
+        assert_eq!(stats.work.get(), 3 * 20 + 100 * 3 + 1_000 * 3);
+    }
 }

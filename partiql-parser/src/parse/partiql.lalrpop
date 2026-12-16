@@ -1194,6 +1194,38 @@ ExprPrecedence12: Synth<ast::Expr> = {
            func: ast::GraphElementFn::IsLabeled { label, not: true },
            args: vec![Box::new(l.data)],
        }, lo..hi))),
+    // `e IS [NOT] DIRECTED` (SQL/PGQ §8.2), and `v IS [NOT] SOURCE OF e` and
+    // `v IS [NOT] DESTINATION OF e` (§8.4). The lexer joins the keywords.
+    <lo:@L> <l:ExprPrecedence12> "IS_DIRECTED" <hi:@R> =>
+       Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+           func: ast::GraphElementFn::IsDirected { not: false },
+           args: vec![Box::new(l.data)],
+       }, lo..hi))),
+    <lo:@L> <l:ExprPrecedence12> "IS_NOT_DIRECTED" <hi:@R> =>
+       Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+           func: ast::GraphElementFn::IsDirected { not: true },
+           args: vec![Box::new(l.data)],
+       }, lo..hi))),
+    <lo:@L> <l:ExprPrecedence12> "IS_SOURCE_OF" <r:ExprPrecedence11> <hi:@R> =>
+       Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+           func: ast::GraphElementFn::IsSourceOf { not: false },
+           args: vec![Box::new(l.data), Box::new(r.data)],
+       }, lo..hi))),
+    <lo:@L> <l:ExprPrecedence12> "IS_NOT_SOURCE_OF" <r:ExprPrecedence11> <hi:@R> =>
+       Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+           func: ast::GraphElementFn::IsSourceOf { not: true },
+           args: vec![Box::new(l.data), Box::new(r.data)],
+       }, lo..hi))),
+    <lo:@L> <l:ExprPrecedence12> "IS_DESTINATION_OF" <r:ExprPrecedence11> <hi:@R> =>
+       Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+           func: ast::GraphElementFn::IsDestinationOf { not: false },
+           args: vec![Box::new(l.data), Box::new(r.data)],
+       }, lo..hi))),
+    <lo:@L> <l:ExprPrecedence12> "IS_NOT_DESTINATION_OF" <r:ExprPrecedence11> <hi:@R> =>
+       Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+           func: ast::GraphElementFn::IsDestinationOf { not: true },
+           args: vec![Box::new(l.data), Box::new(r.data)],
+       }, lo..hi))),
     // a character string type after IS is a type test, as for the other types IS tests
     <lo:@L> <l:ExprPrecedence12> "IS" <r:ExprPrecedence11> <hi:@R> =>? {
        match is_char_type_test(l.data, r.data, false) {
@@ -2681,6 +2713,12 @@ extern {
         "RESPECT_NULLS" => lexer::Token::RespectNulls,
         "IS_LABELED" => lexer::Token::IsLabeled,
         "IS_NOT_LABELED" => lexer::Token::IsNotLabeled,
+        "IS_DIRECTED" => lexer::Token::IsDirected,
+        "IS_NOT_DIRECTED" => lexer::Token::IsNotDirected,
+        "IS_SOURCE_OF" => lexer::Token::IsSourceOf,
+        "IS_NOT_SOURCE_OF" => lexer::Token::IsNotSourceOf,
+        "IS_DESTINATION_OF" => lexer::Token::IsDestinationOf,
+        "IS_NOT_DESTINATION_OF" => lexer::Token::IsNotDestinationOf,
         "TRUE" => lexer::Token::True,
         "UNION" => lexer::Token::Union,
         "UNPIVOT" => lexer::Token::Unpivot,

@@ -3624,6 +3624,83 @@ mod tests {
             }
         }
 
+        /// `e IS [NOT] DIRECTED` (§8.2), and `v IS [NOT] SOURCE OF e` and
+        /// `v IS [NOT] DESTINATION OF e` (§8.4).
+        #[test]
+        fn edge_predicates() {
+            let directed = element_call("e IS DIRECTED");
+            assert_eq!(
+                directed.func,
+                ast::GraphElementFn::IsDirected { not: false }
+            );
+            assert_eq!(directed.args.len(), 1);
+            assert_eq!(
+                element_call("e is not directed").func,
+                ast::GraphElementFn::IsDirected { not: true }
+            );
+            for (q, func) in [
+                (
+                    "v IS SOURCE OF e",
+                    ast::GraphElementFn::IsSourceOf { not: false },
+                ),
+                (
+                    "v IS NOT SOURCE OF e",
+                    ast::GraphElementFn::IsSourceOf { not: true },
+                ),
+                (
+                    "v is destination of e",
+                    ast::GraphElementFn::IsDestinationOf { not: false },
+                ),
+                (
+                    "v IS NOT DESTINATION OF e",
+                    ast::GraphElementFn::IsDestinationOf { not: true },
+                ),
+            ] {
+                let call = element_call(q);
+                assert_eq!(call.func, func, "{q}");
+                assert_eq!(call.args.len(), 2, "{q}");
+            }
+            // A comment between the words, and no alias.
+            assert_eq!(
+                shape("v IS /* c */ SOURCE -- c\n OF e"),
+                shape("v IS SOURCE OF e")
+            );
+            assert_eq!(
+                shape("e IS NOT /* c */ DIRECTED"),
+                shape("e IS NOT DIRECTED")
+            );
+            assert_eq!(
+                shape("SELECT e IS DIRECTED FROM t"),
+                shape("SELECT (e IS DIRECTED) FROM t")
+            );
+            assert_eq!(
+                shape("SELECT * FROM t WHERE v IS SOURCE OF e AND w IS DESTINATION OF e"),
+                shape("SELECT * FROM t WHERE (v IS SOURCE OF e) AND (w IS DESTINATION OF e)")
+            );
+            for q in [
+                "SELECT e IS DIRECTED AS d, v IS NOT SOURCE OF e AS s FROM t",
+                "SELECT * FROM t WHERE e IS NOT DIRECTED AND v IS DESTINATION OF e",
+            ] {
+                assert_round_trip(q);
+            }
+            // SOURCE and OF join only as unquoted words, and only together.
+            assert!(!matches!(
+                parse_expr("v IS source"),
+                ast::Expr::GraphElementCall(_)
+            ));
+            assert!(!matches!(
+                parse_expr(r#"v IS "SOURCE""#),
+                ast::Expr::GraphElementCall(_)
+            ));
+            parse!("SELECT source, of, destination FROM t");
+            parse!("SELECT * FROM (g MATCH (x:DIRECTED))");
+            // A label named DIRECTED in an element pattern needs the colon form now.
+            syntax_error(
+                "SELECT * FROM (g MATCH (x IS DIRECTED))",
+                r#"token: "IS DIRECTED""#,
+            );
+        }
+
         /// The joins leave every other `IS` alone.
         #[test]
         fn is_without_labeled() {

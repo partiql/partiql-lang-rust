@@ -132,6 +132,30 @@ pub enum PathPatternMatch<GT: GraphTypes> {
     Node(NodeMatch<GT>),
     Match(TripleStepMatch<GT>),
     Concat(Vec<PathPatternMatch<GT>>, ValueFilter, PathMode),
+    /// Several path patterns, joined on the variables they share.
+    Graph(GraphPatternMatch<GT>),
+}
+
+/// How a graph pattern may bind edges (SQL/PGQ §4.7.9).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum MatchMode {
+    /// No restriction.
+    RepeatableElements,
+    /// No edge is bound at two positions of a match.
+    DifferentEdges,
+}
+
+/// A plan specification for a graph pattern of several path patterns.
+#[derive(Debug, Clone)]
+pub struct GraphPatternMatch<GT: GraphTypes> {
+    /// One per path pattern, in the order written.
+    pub patterns: Vec<PathPatternMatch<GT>>,
+    /// The graph pattern's WHERE clause, on each joined match.
+    pub filter: ValueFilter,
+    pub match_mode: MatchMode,
+    /// The order of the join and its keys.
+    pub join: Vec<partiql_logical::graph::JoinStep>,
 }
 
 /// A trait for converting between plans parameterized by different [`GraphTypes`]
@@ -147,6 +171,16 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
                 filter.clone(),
                 *path_mode,
             ),
+            PathPatternMatch::Graph(g) => PathPatternMatch::Graph(GraphPatternMatch {
+                patterns: g
+                    .patterns
+                    .iter()
+                    .map(|m| self.convert_pathpattern_match(m))
+                    .collect(),
+                filter: g.filter.clone(),
+                match_mode: g.match_mode,
+                join: g.join.clone(),
+            }),
         }
     }
     fn convert_path_match(&self, matcher: &TripleStepMatch<In>) -> TripleStepMatch<Out> {

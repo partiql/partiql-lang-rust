@@ -740,6 +740,7 @@ impl GraphMatchExpr {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct GraphElementCallExpr {
+    /// Which function or predicate it is, with what it takes besides the element variables.
     pub func: GraphElementFn,
     /// The element variables it is applied to, in order.
     pub args: Vec<GraphElementArg>,
@@ -786,6 +787,14 @@ pub enum GraphElementFn {
     PropertyExists(BindingsName<'static>),
     /// `x IS LABELED <label>` (§8.3); `IS NOT LABELED` is a `NOT` around it
     IsLabeled(graph::LabelFilter),
+    /// `e IS DIRECTED` (§8.2); `IS NOT DIRECTED` is a `NOT` around it
+    IsDirected,
+    /// `v IS SOURCE OF e` (§8.4), with the node then the edge; the `NOT` form is a `NOT`
+    /// around it
+    IsSourceOf,
+    /// `v IS DESTINATION OF e` (§8.4), with the node then the edge; the `NOT` form is a `NOT`
+    /// around it
+    IsDestinationOf,
 }
 
 /// How a [`GraphMatchExpr`] turns each match into a result row.

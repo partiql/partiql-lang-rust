@@ -584,6 +584,9 @@ impl<'c> EvaluatorPlanner<'c> {
                             Err(e) => return self.err(e),
                         }
                     }
+                    logical::GraphElementFn::IsDirected => ElementFn::IsDirected,
+                    logical::GraphElementFn::IsSourceOf => ElementFn::IsSourceOf,
+                    logical::GraphElementFn::IsDestinationOf => ElementFn::IsDestinationOf,
                     _ => return self.err_nyi("graph element function"),
                 };
                 (
@@ -1113,6 +1116,28 @@ impl<'c> EvaluatorPlanner<'c> {
                     })
                     .collect();
                 physical::PathPatternMatch::Concat(matches?, ValueFilter::Always, path_mode)
+            }
+            logical::graph::PathPatternMatch::Graph(g) => {
+                let patterns: Result<Vec<_>, _> = g
+                    .patterns
+                    .iter()
+                    .map(|p| self.plan_path_pattern_match::<{ STRICT }>(p))
+                    .collect();
+                let match_mode = match g.match_mode {
+                    logical::graph::MatchMode::RepeatableElements => {
+                        physical::MatchMode::RepeatableElements
+                    }
+                    logical::graph::MatchMode::DifferentEdges => {
+                        physical::MatchMode::DifferentEdges
+                    }
+                    _ => return Err(PlanningError::NotYetImplemented("graph match mode".into())),
+                };
+                physical::PathPatternMatch::Graph(physical::GraphPatternMatch {
+                    patterns: patterns?,
+                    filter: self.plan_value_filter::<{ STRICT }>(&g.filter)?,
+                    match_mode,
+                    join: g.join_plan(),
+                })
             }
             _ => {
                 return Err(PlanningError::NotYetImplemented(

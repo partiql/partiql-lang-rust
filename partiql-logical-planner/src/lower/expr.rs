@@ -535,6 +535,11 @@ impl Lowerer<'_> {
                 logical::GraphElementFn::IsLabeled(plan_graph_pattern_label(Some(&label.node))?),
                 *not,
             ),
+            ast::GraphElementFn::IsDirected { not } => (logical::GraphElementFn::IsDirected, *not),
+            ast::GraphElementFn::IsSourceOf { not } => (logical::GraphElementFn::IsSourceOf, *not),
+            ast::GraphElementFn::IsDestinationOf { not } => {
+                (logical::GraphElementFn::IsDestinationOf, *not)
+            }
             _ => return Err(nyi("graph element function")),
         };
         let call = ValueExpr::GraphElementCall(Box::new(GraphElementCallExpr::new(func, args)));
