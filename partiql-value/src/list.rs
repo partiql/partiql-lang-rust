@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use std::{slice, vec};
 
+use crate::canonical;
 use crate::forest;
 use crate::sort::NullSortedValue;
 use crate::{Bag, EqualityValue, NullableEq, Value};
@@ -49,6 +50,10 @@ impl List {
     #[must_use]
     pub fn take_val(self, idx: i64) -> Option<Value> {
         self.0.into_iter().nth(idx as usize)
+    }
+
+    pub(crate) fn values_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        self.0.iter_mut()
     }
 
     #[inline]
@@ -174,10 +179,11 @@ impl Debug for List {
     }
 }
 
+/// Lists are equal when their elements are, in order, under the canonical order of nested
+/// values: `eqg` with `NULL` and `MISSING` apart and `NaN` equal to `NaN`. `Hash` agrees.
 impl PartialEq for List {
     fn eq(&self, other: &Self) -> bool {
-        let wrap = EqualityValue::<true, false, _>;
-        NullableEq::eq(&wrap(self), &wrap(other)) == Value::Boolean(true)
+        self.len() == other.len() && canonical::list_cmp(self, other) == Ordering::Equal
     }
 }
 
@@ -189,6 +195,8 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
         if self.0.len() != other.0.len() {
             return Value::Boolean(false);
         }
+        // Nested bags and tuples sort as before: bags with `NullSortedValue<false>`, tuples
+        // with `Value::cmp`.
         let leaf = forest::eqg_leaf::<NAN_EQUAL>;
         let canon = forest::eqg_canon();
         let eq = forest::list_cmp(self.0, other.0, &leaf, &canon) == Ordering::Equal;
@@ -215,6 +223,9 @@ impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, List> {
     }
 }
 
+/// The order `<` and `ORDER BY` use, not the order of `Eq`: it puts a nested `NULL` with a
+/// nested `MISSING` and compares an integer with a float as floats, so `cmp` can be `Equal`
+/// for two values that are not `==`.
 impl Ord for List {
     fn cmp(&self, other: &Self) -> Ordering {
         forest::list_cmp(self, other, &Value::cmp, &Value::cmp)
@@ -223,6 +234,6 @@ impl Ord for List {
 
 impl Hash for List {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        forest::list_hash(self, state);
+        canonical::list_hash(self, state);
     }
 }

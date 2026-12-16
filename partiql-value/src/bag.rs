@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 
 use std::{slice, vec};
 
+use crate::canonical;
 use crate::forest;
 use crate::sort::NullSortedValue;
 use crate::{EqualityValue, List, NullableEq, Value};
@@ -33,6 +34,10 @@ impl Bag {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn values_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        self.0.iter_mut()
     }
 
     #[inline]
@@ -175,10 +180,11 @@ impl Debug for Bag {
     }
 }
 
+/// Bags are equal when their elements are, in any order, under the canonical order of nested
+/// values: `eqg` with `NULL` and `MISSING` apart and `NaN` equal to `NaN`. `Hash` agrees.
 impl PartialEq for Bag {
     fn eq(&self, other: &Self) -> bool {
-        let wrap = EqualityValue::<true, false, _>;
-        NullableEq::eq(&wrap(self), &wrap(other)) == Value::Boolean(true)
+        self.len() == other.len() && canonical::bag_cmp(self, other) == Ordering::Equal
     }
 }
 
@@ -218,6 +224,9 @@ impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Bag> {
     }
 }
 
+/// The order `<` and `ORDER BY` use, not the order of `Eq`: it puts a nested `NULL` with a
+/// nested `MISSING` and compares an integer with a float as floats, so `cmp` can be `Equal`
+/// for two values that are not `==`.
 impl Ord for Bag {
     fn cmp(&self, other: &Self) -> Ordering {
         forest::bag_cmp(self, other, &Value::cmp, &Value::cmp)
@@ -226,6 +235,6 @@ impl Ord for Bag {
 
 impl Hash for Bag {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        forest::bag_hash(self, state);
+        canonical::bag_hash(self, state);
     }
 }

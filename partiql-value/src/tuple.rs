@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::iter::{zip, Zip};
 use std::vec;
 
+use crate::canonical;
 use crate::forest;
 use crate::sort::NullSortedValue;
 use crate::{BindingsName, EqualityValue, NullableEq, Value};
@@ -108,6 +109,10 @@ impl Tuple {
     #[inline]
     pub fn values(&self) -> impl Iterator<Item = &Value> + Clone {
         self.vals.iter()
+    }
+
+    pub(crate) fn values_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        self.vals.iter_mut()
     }
 
     #[inline]
@@ -212,10 +217,12 @@ impl Iterator for Tuple {
     }
 }
 
+/// Tuples are equal when they have the same attributes, in any order, with values equal under
+/// the canonical order of nested values: `eqg` with `NULL` and `MISSING` apart and `NaN` equal
+/// to `NaN`. `Hash` agrees.
 impl PartialEq for Tuple {
     fn eq(&self, other: &Self) -> bool {
-        let wrap = EqualityValue::<true, false, _>;
-        NullableEq::eq(&wrap(self), &wrap(other)) == Value::Boolean(true)
+        self.len() == other.len() && canonical::tuple_cmp(self, other) == Ordering::Equal
     }
 }
 
@@ -249,7 +256,7 @@ impl PartialOrd for Tuple {
 
 impl Hash for Tuple {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        forest::tuple_hash(self, state);
+        canonical::tuple_hash(self, state);
     }
 }
 
@@ -275,6 +282,9 @@ impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Tuple> {
     }
 }
 
+/// The order `<` and `ORDER BY` use, not the order of `Eq`: it puts a nested `NULL` with a
+/// nested `MISSING` and compares an integer with a float as floats, so `cmp` can be `Equal`
+/// for two values that are not `==`.
 impl Ord for Tuple {
     fn cmp(&self, other: &Self) -> Ordering {
         forest::tuple_cmp(self, other, &Value::cmp, &Value::cmp)
