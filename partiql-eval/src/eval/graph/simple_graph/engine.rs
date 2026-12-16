@@ -344,6 +344,27 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
         self.stop(StopReason::InvalidPlan(what))
     }
 
+    fn check_node(
+        &self,
+        spec: &NodeMatch<SimpleGraphTypes>,
+        node: &GNodeId,
+        ctx: &dyn EvalContext,
+    ) -> Result<bool, Stop> {
+        MatchStats::add(&self.stats.node_checks, 1);
+        self.charge(1)?;
+        Ok(self.node_matches(&spec.binder, &spec.spec, node, ctx))
+    }
+
+    fn count_stored(&self, entries: usize) {
+        MatchStats::add(&self.stats.entries_stored, entries);
+    }
+
+    fn note_depth(&self, depth: usize) {
+        if depth > self.stats.max_depth.get() {
+            self.stats.max_depth.set(depth);
+        }
+    }
+
     fn count_join_row_built(&self) {
         MatchStats::add(&self.stats.join_rows_built, 1);
     }
@@ -380,25 +401,52 @@ impl GraphFilter<SimpleGraphTypes> for SimpleGraphEngine<'_> {
         bindings
     }
 
-    fn filter_elements<'e>(
+    fn filter_bound<'e>(
         &self,
-        binders: &[BindSpec<SimpleGraphTypes>],
-        elements: impl Iterator<Item = GraphElement<'e, SimpleGraphTypes>>,
+        singles: &[(
+            &BindSpec<SimpleGraphTypes>,
+            GraphElement<'e, SimpleGraphTypes>,
+        )],
+        groups: &[(
+            &BindSpec<SimpleGraphTypes>,
+            Vec<GraphElement<'e, SimpleGraphTypes>>,
+        )],
         spec: &ValueFilter,
         ctx: &dyn EvalContext,
-    ) -> bool {
-        match spec {
-            ValueFilter::Always => true,
-            ValueFilter::Filter(exprs) => {
-                let resolver = self.binder.borrow();
-                let names = binders.iter().map(|b| resolver.resolve(&b.0));
-                let elements = elements.map(|elt| match elt {
-                    GraphElement::Node(node_id) => ElementRef::Node(*node_id),
-                    GraphElement::Edge(edge_id) => ElementRef::Edge(*edge_id),
-                });
-                self.filter_matches(exprs, names.zip(elements), ctx)
-            }
+    ) -> bool
+    where
+        SimpleGraphTypes: 'e,
+    {
+        let ValueFilter::Filter(exprs) = spec else {
+            return true;
+        };
+        // Evaluating a WHERE binds every declared variable, so it costs one unit for each.
+        if self.charge(self.declared.len().max(1)).is_err() {
+            return false;
         }
+        let resolver = self.binder.borrow();
+        let lists: Vec<Vec<ElementRef>> = groups
+            .iter()
+            .map(|(_, elements)| elements.iter().map(element_ref).collect())
+            .collect();
+        let mut bindings =
+            MatchBindings::new(&self.graph, self.declared, self.outer).with_index(&self.index);
+        for (binder, element) in singles {
+            bindings.bind(resolver.resolve(&binder.0), element_ref(element));
+        }
+        for ((binder, _), list) in groups.iter().zip(&lists) {
+            bindings.bind_group(resolver.resolve(&binder.0), list);
+        }
+        exprs
+            .iter()
+            .all(|expr| matches!(expr.evaluate(&bindings, ctx).as_ref(), Value::Boolean(true)))
+    }
+}
+
+fn element_ref(element: &GraphElement<'_, SimpleGraphTypes>) -> ElementRef {
+    match element {
+        GraphElement::Node(id) => ElementRef::Node(**id),
+        GraphElement::Edge(id) => ElementRef::Edge(**id),
     }
 }
 

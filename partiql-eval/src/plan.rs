@@ -19,6 +19,7 @@ use crate::eval::EvalPlan;
 use eval::graph::plan as physical;
 use itertools::Itertools;
 use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
+use partiql_common::MAX_GRAPH_QUANTIFIER_BOUND;
 use partiql_extension_ion::boxed_ion::BoxedIonType;
 use partiql_logical as logical;
 use partiql_logical::{
@@ -932,7 +933,78 @@ impl<'c> EvaluatorPlanner<'c> {
         &mut self,
         pattern: &logical::graph::PathPatternMatch,
     ) -> Result<eval::graph::plan::PathPatternMatch<StringGraphTypes>, PlanningError> {
+        // A group runs a search that relies on the planner's checks; a plan built or edited
+        // another way is checked again here, and refused rather than searched.
+        let check = |group: &logical::graph::PathGroup, different_edges: bool| {
+            group
+                .check(MAX_GRAPH_QUANTIFIER_BOUND, different_edges)
+                .map_err(|what| {
+                    PlanningError::IllegalState(format!("invalid graph path plan: {what}"))
+                })
+        };
+        match pattern {
+            logical::graph::PathPatternMatch::Group(group) => check(group, false)?,
+            logical::graph::PathPatternMatch::Graph(g) => {
+                let different_edges = g.match_mode == logical::graph::MatchMode::DifferentEdges;
+                for p in &g.patterns {
+                    if let logical::graph::PathPatternMatch::Group(group) = p {
+                        check(group, different_edges)?;
+                    }
+                }
+            }
+            _ => {}
+        }
         self.plan_path_pattern_match::<{ STRICT }>(pattern)
+    }
+
+    fn plan_path_group<const STRICT: bool>(
+        &mut self,
+        group: &logical::graph::PathGroup,
+    ) -> Result<physical::PathGroup<StringGraphTypes>, PlanningError> {
+        let mut elements = Vec::with_capacity(group.elements.len());
+        for element in &group.elements {
+            elements.push(match element {
+                logical::graph::PathElement::Node(n) => {
+                    physical::PathElement::Node(self.plan_node_match::<{ STRICT }>(n)?)
+                }
+                logical::graph::PathElement::Edge(dir, e) => {
+                    let step =
+                        self.plan_step_filter::<{ STRICT }>(&logical::graph::StepFilter {
+                            dir: dir.clone(),
+                            triple: logical::graph::TripleFilter {
+                                lhs: logical::graph::NodeFilter {
+                                    label: logical::graph::LabelFilter::Always,
+                                    filter: logical::graph::ValueFilter::Always,
+                                },
+                                e: e.spec.clone(),
+                                rhs: logical::graph::NodeFilter {
+                                    label: logical::graph::LabelFilter::Always,
+                                    filter: logical::graph::ValueFilter::Always,
+                                },
+                            },
+                        })?;
+                    physical::PathElement::Edge(physical::EdgeStep {
+                        binder: self.plan_bind_spec::<{ STRICT }>(&e.binder)?,
+                        dir: step.dir,
+                        edge: step.triple.e,
+                    })
+                }
+                logical::graph::PathElement::Group(g) => {
+                    physical::PathElement::Group(Box::new(self.plan_path_group::<{ STRICT }>(g)?))
+                }
+                _ => {
+                    return Err(PlanningError::NotYetImplemented(
+                        "graph path element".into(),
+                    ))
+                }
+            });
+        }
+        Ok(physical::PathGroup {
+            elements,
+            mode: plan_path_mode(&group.mode)?,
+            filter: self.plan_value_filter::<{ STRICT }>(&group.filter)?,
+            quantifier: group.quantifier.map(|q| (q.lower, q.upper)),
+        })
     }
 
     fn plan_bind_spec<const STRICT: bool>(
@@ -1138,6 +1210,9 @@ impl<'c> EvaluatorPlanner<'c> {
                     match_mode,
                     join: g.join_plan(),
                 })
+            }
+            logical::graph::PathPatternMatch::Group(g) => {
+                physical::PathPatternMatch::Group(self.plan_path_group::<{ STRICT }>(g)?)
             }
             _ => {
                 return Err(PlanningError::NotYetImplemented(

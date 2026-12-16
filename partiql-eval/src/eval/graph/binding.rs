@@ -30,11 +30,14 @@ impl From<ElementRef> for GElemRef {
 /// What a declared variable binds to where an expression is evaluated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub(crate) enum VarBinding {
+pub(crate) enum VarBinding<'g> {
     /// The variable is declared in the pattern, but not bound where this expression is
     /// evaluated (an element WHERE clause sees only its own element).
     Unbound,
     One(ElementRef),
+    /// A variable declared under a quantifier, seen from outside it: the elements it binds,
+    /// in path order (SQL/PGQ §4.7.5).
+    Group(&'g [ElementRef]),
 }
 
 /// One match: every variable the pattern declares, then the row of the enclosing query.
@@ -45,7 +48,7 @@ pub(crate) enum VarBinding {
 pub(crate) struct MatchBindings<'g, 'o: 'g> {
     graph: &'g SimpleGraph,
     index: Option<&'g GraphIndex>,
-    vars: SmallVec<[(&'g str, VarBinding); 8]>,
+    vars: SmallVec<[(&'g str, VarBinding<'g>); 8]>,
     outer: &'o dyn RefTupleView<'o, Value>,
 }
 
@@ -84,6 +87,14 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
                 }
             }
             None => self.vars.push((name, VarBinding::One(element))),
+        }
+    }
+
+    /// Binds `name` to the list `elements`, for a variable declared under a quantifier.
+    pub(crate) fn bind_group(&mut self, name: &'g str, elements: &'g [ElementRef]) {
+        match self.vars.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, binding)) => *binding = VarBinding::Group(elements),
+            None => self.vars.push((name, VarBinding::Group(elements))),
         }
     }
 
@@ -135,6 +146,18 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
                 None => Cow::Owned(Value::Missing),
             }),
             Some((_, VarBinding::Unbound)) => Some(Cow::Owned(Value::Missing)),
+            // A group variable reads as the list of its payloads, NULL for an element with no
+            // payload. In GRAPH_TABLE the analysis pass allows it only inside an aggregate,
+            // which reads it through `graph_group` instead.
+            Some((_, VarBinding::Group(elements))) => Some(Cow::Owned(Value::from(
+                elements
+                    .iter()
+                    .map(|e| match self.payload(*e) {
+                        Some(Value::Missing) | None => Value::Null,
+                        Some(payload) => payload.clone(),
+                    })
+                    .collect::<partiql_value::List>(),
+            ))),
             None => self.outer.get_val(k),
         }
     }
@@ -146,6 +169,8 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
         let elem = match binding {
             VarBinding::One(element) => Some((*element).into()),
             VarBinding::Unbound => None,
+            // An element function takes a single element; the analysis pass rejects a group.
+            VarBinding::Group(_) => return None,
         };
         Some(match self.index {
             Some(index) => GElemBinding::with_index(self.graph, index, elem),
@@ -166,8 +191,24 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
                             value: Cow::Borrowed(payload),
                         })
                     }
-                    VarBinding::Unbound => None,
+                    VarBinding::Unbound | VarBinding::Group(_) => None,
                 }),
+        )
+    }
+
+    /// The elements the `var`th declared variable binds as a group, in path order.
+    fn graph_group(&self, var: GraphVarIndex) -> Option<Vec<GElemBinding<'x>>> {
+        let (_, VarBinding::Group(elements)) = self.vars.get(var.0)? else {
+            return None;
+        };
+        Some(
+            elements
+                .iter()
+                .map(|e| match self.index {
+                    Some(index) => GElemBinding::with_index(self.graph, index, Some((*e).into())),
+                    None => GElemBinding::new(self.graph, Some((*e).into())),
+                })
+                .collect(),
         )
     }
 }

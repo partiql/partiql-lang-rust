@@ -196,6 +196,13 @@ pub trait RefTupleView<'a, DV: DatumValue<DV>>: TupleDatum + Debug {
     fn graph_element(&self, _var: GraphVarIndex) -> Option<GElemBinding<'a>> {
         None
     }
+
+    /// The elements the element variable `var` of a graph match binds as a group, in path
+    /// order: a variable declared under a quantifier, seen from outside it (SQL/PGQ §4.7.5).
+    /// Only the bindings of a match have them; every other view has none.
+    fn graph_group(&self, _var: GraphVarIndex) -> Option<Vec<GElemBinding<'a>>> {
+        None
+    }
 }
 
 pub struct OwnedFieldView<D: Datum<D>> {
@@ -272,6 +279,13 @@ impl<'a> RefTupleView<'a, Value> for DatumTupleRef<'a> {
     fn graph_element(&self, var: GraphVarIndex) -> Option<GElemBinding<'a>> {
         match self {
             DatumTupleRef::Dynamic(dynamic) => dynamic.graph_element(var),
+            _ => None,
+        }
+    }
+
+    fn graph_group(&self, var: GraphVarIndex) -> Option<Vec<GElemBinding<'a>>> {
+        match self {
+            DatumTupleRef::Dynamic(dynamic) => dynamic.graph_group(var),
             _ => None,
         }
     }

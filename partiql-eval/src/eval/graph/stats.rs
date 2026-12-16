@@ -17,6 +17,12 @@ pub(crate) struct MatchStats {
     pub(crate) join_rows_built: Cell<usize>,
     /// Joined rows probed against a hash table.
     pub(crate) join_rows_probed: Cell<usize>,
+    /// Nodes tested in place by a search, with no move: the node patterns after the first.
+    pub(crate) node_checks: Cell<usize>,
+    /// Entries of the paths a search stored: each node and edge.
+    pub(crate) entries_stored: Cell<usize>,
+    /// The deepest stack of choices a search held.
+    pub(crate) max_depth: Cell<usize>,
     /// Every unit above: the work the budget limits.
     pub(crate) work: Cell<usize>,
 }

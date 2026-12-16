@@ -18,6 +18,11 @@ pub struct Triple<GT: GraphTypes> {
 pub struct PathPatternNodes<GT: GraphTypes> {
     pub head: GT::NodeId,
     pub tail: Vec<(GT::EdgeId, GT::NodeId)>,
+    /// For a path found by a search (a path pattern with quantifiers or inner path modes), the
+    /// named variables it binds: each position of the path, from 0, and the slot of a variable
+    /// bound there, in path order. A position can bind several, or none. Empty for other paths,
+    /// whose binders are fixed by position.
+    pub names: Vec<(u32, u16)>,
 }
 
 /// A graph 'element'; either a node or an edge.
@@ -51,11 +56,88 @@ impl<GT: GraphTypes> PathPatternNodes<GT> {
     pub fn nodes(&self) -> impl Iterator<Item = &GT::NodeId> {
         std::iter::once(&self.head).chain(self.tail.iter().map(|(_, n)| n))
     }
+
+    /// The element at `position`: the head at 0, then each edge and the node after it.
+    pub fn element(&self, position: usize) -> Option<GraphElement<'_, GT>> {
+        match position {
+            0 => Some(GraphElement::Node(&self.head)),
+            p if p % 2 == 1 => self.tail.get(p / 2).map(|(e, _)| GraphElement::Edge(e)),
+            p => self.tail.get(p / 2 - 1).map(|(_, n)| GraphElement::Node(n)),
+        }
+    }
+}
+
+/// The variables of the paths of a searched path pattern: each slot's binder, and whether it is
+/// a group variable, which binds a list, where the whole path is seen.
+#[derive(Debug, Clone)]
+pub struct PathSlots {
+    pub group: Vec<bool>,
 }
 
 /// A result of matching against a [`PathPatternMatch`]
 #[derive(Debug, Clone)]
 pub struct PathPatternBinding<GT: GraphTypes> {
+    /// The binder at each position of a path; for a searched path pattern, the binder of each
+    /// slot.
     pub binders: Vec<BindSpec<GT>>,
     pub bindings: FxIndexSet<PathPatternNodes<GT>>,
+    /// For a searched path pattern, its slots; `None` when binders are fixed by position.
+    pub slots: Option<PathSlots>,
+}
+
+impl<GT: GraphTypes> PathPatternBinding<GT> {
+    /// The element of `path` that binder `index` binds first: by position for a fixed path
+    /// pattern, by slot for a searched one.
+    pub fn first_element<'p>(
+        &self,
+        path: &'p PathPatternNodes<GT>,
+        index: usize,
+    ) -> Option<GraphElement<'p, GT>> {
+        match self.slots {
+            None => path.element(index),
+            Some(_) => path
+                .names
+                .iter()
+                .find(|(_, slot)| usize::from(*slot) == index)
+                .and_then(|(pos, _)| path.element(*pos as usize)),
+        }
+    }
+
+    /// The singleton and the group variables `path` binds, by the index of their binder: each
+    /// named binder with its first element, and each group binder with all of its elements in
+    /// path order. A fixed path pattern binds every position, anonymous ones included; a later
+    /// position with the same name is a join and binds the same element.
+    pub fn bound<'p>(
+        &self,
+        path: &'p PathPatternNodes<GT>,
+        singles: &mut Vec<(usize, GraphElement<'p, GT>)>,
+        groups: &mut Vec<(usize, Vec<GraphElement<'p, GT>>)>,
+    ) {
+        match &self.slots {
+            None => singles.extend(path.iter().enumerate()),
+            Some(slots) => {
+                let first_group = groups.len();
+                for (slot, group) in slots.group.iter().enumerate() {
+                    if *group {
+                        groups.push((slot, vec![]));
+                    }
+                }
+                for (pos, slot) in &path.names {
+                    let slot = usize::from(*slot);
+                    let Some(element) = path.element(*pos as usize) else {
+                        continue;
+                    };
+                    if slots.group.get(slot).copied().unwrap_or(false) {
+                        if let Some((_, elements)) =
+                            groups[first_group..].iter_mut().find(|(s, _)| *s == slot)
+                        {
+                            elements.push(element);
+                        }
+                    } else if singles.iter().all(|(s, _)| *s != slot) {
+                        singles.push((slot, element));
+                    }
+                }
+            }
+        }
+    }
 }

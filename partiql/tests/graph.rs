@@ -947,8 +947,6 @@ fn path_shape_errors() {
     let adjacent = |a: &str, b: &str| {
         format!("Not yet implemented: two node patterns next to each other, here `{a}` and `{b}` (SQL/PGQ feature G046); put an edge pattern between them, or use one variable")
     };
-    // A path mode on part of a path plans as a group, which evaluation does not run yet.
-    let mode_part = "Not yet implemented: graph path pattern";
     let cases = [
         ("SELECT * FROM (g MATCH (a)(b))", adjacent("a", "b")),
         (
@@ -962,14 +960,6 @@ fn path_shape_errors() {
         (
             "SELECT * FROM (g MATCH ((a)((b) -[f]-> (c)) WHERE a.owner = 'Scott'))",
             adjacent("a", "b"),
-        ),
-        (
-            "SELECT * FROM (g MATCH (TRAIL (a) -[e]-> (b)) -[f]-> (c))",
-            mode_part.to_string(),
-        ),
-        (
-            "SELECT * FROM (g MATCH (a) -[e]-> (TRAIL (b) -[f]-> (c)))",
-            mode_part.to_string(),
         ),
     ];
     for strict in [false, true] {
@@ -1451,4 +1441,350 @@ fn path_modes_on_one_edge() {
     assert_eq!(count("TRAIL"), 2);
     assert_eq!(count("SIMPLE"), 2);
     assert_eq!(count("ACYCLIC"), 1);
+}
+
+/// A graph of `nodes` and directed `edges` `(id, from, to)`, each element with the payload
+/// `{'id': id}`, and no labels.
+fn graph_of(nodes: &[&str], edges: &[(&str, &str, &str)]) -> partiql_value::SimpleGraph {
+    let none = Vec::<String>::new;
+    let id = |s: &str| Some(Value::from(tuple![("id", s)]));
+    let mut g = GraphBuilder::new();
+    for n in nodes {
+        g = g.node(*n, none(), id(n));
+    }
+    for (e, from, to) in edges {
+        g = g.edge(
+            *e,
+            *from,
+            *to,
+            none(),
+            id(e),
+            partiql_value::EdgeDirection::Directed,
+        );
+    }
+    g.build().expect("graph")
+}
+
+/// The ids of `b` for each match of `pattern` over the GPML paper graph, from Scott's account.
+fn transfers_from_scott(pattern: &str) -> String {
+    gpml_rows(&format!(
+        "SELECT VALUE ELEMENT_ID_b FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (ELEMENT_ID(b) AS ELEMENT_ID_b)) AS r"
+    ))
+}
+
+#[test]
+fn a_path_mode_on_a_part_applies_to_that_part() {
+    // §4.7.7, G049: on one edge, TRAIL restricts nothing, so the path with an inner TRAIL has
+    // the matches of the path without it.
+    let plain = gpml_rows("SELECT * FROM (g MATCH (a) -[e]-> (b) -[f]-> (c))");
+    for pattern in [
+        "(TRAIL (a) -[e]-> (b)) -[f]-> (c)",
+        "(a) -[e]-> (TRAIL (b) -[f]-> (c))",
+    ] {
+        assert_eq!(
+            gpml_rows(&format!("SELECT * FROM (g MATCH {pattern})")),
+            plain,
+            "`{pattern}`"
+        );
+    }
+}
+
+#[test]
+fn quantified_edges() {
+    // §10.7, G036: a quantified edge repeats `(() -[e]-> ())`; neighboring repetitions share a
+    // node. From Scott (a1): t1 to a3, then t2 to a2 or t7 to a5, then t3 to a4 or t8 to a1.
+    let scott = "(a WHERE a.owner = 'Scott')";
+    let cases = [
+        ("-[e:Transfer]->{1,3}", "<<'a1', 'a2', 'a3', 'a4', 'a5'>>"),
+        ("-[e:Transfer]->{2}", "<<'a2', 'a5'>>"),
+        // `{,n}` is `{0,n}`: zero repetitions bind `a` and `b` to one node.
+        ("-[e:Transfer]->{,1}", "<<'a1', 'a3'>>"),
+        ("-[:Transfer]->{1,1}", "<<'a3'>>"),
+    ];
+    for (edge, expected) in cases {
+        assert_rows(
+            transfers_from_scott(&format!("{scott} {edge} (b)")),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn zero_repetitions_join_the_nodes_around_a_quantifier() {
+    // §9.6 GR 16b: with no edge between them, the nodes on both sides of a quantifier are one
+    // node, so both node patterns' labels apply to it.
+    let none = Vec::<String>::new;
+    let g = || {
+        GraphBuilder::new()
+            .node("x", ["A", "B"], None)
+            .node("y", ["A"], None)
+            .edge(
+                "xy",
+                "x",
+                "y",
+                none(),
+                None,
+                partiql_value::EdgeDirection::Directed,
+            )
+            .build()
+            .expect("graph")
+    };
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE [ELEMENT_ID_a, ELEMENT_ID_b] FROM GRAPH_TABLE (g MATCH (a:A) -[e]->{0,1} (b:B) COLUMNS (ELEMENT_ID(a) AS ELEMENT_ID_a, ELEMENT_ID(b) AS ELEMENT_ID_b)) AS r",
+        ),
+        "<<['x', 'x']>>",
+    );
+}
+
+#[test]
+fn quantified_parenthesized_paths() {
+    // G035: a parenthesized path repeats with its WHERE checked on each repetition.
+    assert_rows(
+        transfers_from_scott(
+            "(a WHERE a.owner = 'Scott') ((x) -[t:Transfer]-> (y) WHERE t.amount > 7000000){1,3} (b)",
+        ),
+        "<<'a2', 'a3', 'a4'>>",
+    );
+    // A variable declared twice in one repetition joins within it: each repetition is a
+    // round trip.
+    let g = || {
+        graph_of(
+            &["n1", "n2", "n3"],
+            &[
+                ("e12", "n1", "n2"),
+                ("e21", "n2", "n1"),
+                ("e23", "n2", "n3"),
+            ],
+        )
+    };
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE ELEMENT_ID_b FROM GRAPH_TABLE (g MATCH (a WHERE a.id = 'n1') ((x) -[]-> (y) -[]-> (x)){1,2} (b) COLUMNS (ELEMENT_ID(b) AS ELEMENT_ID_b)) AS r",
+        ),
+        "<<'n1', 'n1'>>",
+    );
+}
+
+#[test]
+fn path_modes_on_quantified_paths() {
+    // §4.7.7 NOTE 30: on two nodes and one undirected edge, SIMPLE finds the path that goes
+    // there and back, as its first and last node; TRAIL does not, as it repeats the edge.
+    let undirected = || {
+        let none = Vec::<String>::new;
+        GraphBuilder::new()
+            .node("u", none(), None)
+            .node("v", none(), None)
+            .edge(
+                "uv",
+                "u",
+                "v",
+                none(),
+                None,
+                partiql_value::EdgeDirection::Undirected,
+            )
+            .build()
+            .expect("graph")
+    };
+    let count = |mode: &str, quant: &str| {
+        let rows = rows_over(
+            undirected,
+            &format!("SELECT VALUE 1 FROM (g MATCH {mode} (a) -[e]-{quant} (c))"),
+        );
+        rows.matches('1').count()
+    };
+    assert_eq!(count("SIMPLE", "{2}"), 2);
+    assert_eq!(count("TRAIL", "{2}"), 0);
+    assert_eq!(count("WALK", "{2}"), 2);
+    assert_eq!(count("ACYCLIC", "{2}"), 0);
+    // Under `*`, SIMPLE stops at the first repetition of the first node.
+    assert_eq!(count("SIMPLE", "*"), 6);
+    assert_eq!(count("TRAIL", "*"), 4);
+    // NOTE 120: a repeated variable in an ACYCLIC path repeats a node, so `x` to `x` finds
+    // nothing, even over a self-loop; WALK finds the self-loop.
+    let looped = || graph_of(&["s"], &[("ss", "s", "s")]);
+    let loops = |mode: &str| {
+        rows_over(
+            looped,
+            &format!("SELECT VALUE 1 FROM (g MATCH {mode} (x) -[e]->{{1}} (x))"),
+        )
+        .matches('1')
+        .count()
+    };
+    assert_eq!(loops("ACYCLIC"), 0);
+    assert_eq!(loops("WALK"), 1);
+    // A path mode on a part applies to that part: the inner ACYCLIC part may not revisit a
+    // node, and the first edge outside it may.
+    let cycle = || graph_of(&["p", "q"], &[("pq", "p", "q"), ("qp", "q", "p")]);
+    assert_rows(
+        rows_over(
+            cycle,
+            "SELECT VALUE [ELEMENT_ID_a, ELEMENT_ID_c] FROM GRAPH_TABLE (g MATCH (a) -[]-> (ACYCLIC (b) -[]->{1,3} (c)) COLUMNS (ELEMENT_ID(a) AS ELEMENT_ID_a, ELEMENT_ID(c) AS ELEMENT_ID_c)) AS r",
+        ),
+        "<<['p', 'p'], ['q', 'q']>>",
+    );
+    // §9.6 GR 16d: a path mode on a quantified part applies to each repetition. Each
+    // repetition of two edges on the 2-cycle repeats no edge, but two repetitions do.
+    let repetitions = |pattern: &str| {
+        rows_over(cycle, &format!("SELECT VALUE 1 FROM (g MATCH {pattern})"))
+            .matches('1')
+            .count()
+    };
+    assert_eq!(repetitions("(x) (TRAIL () -[e]-> () -[f]-> ()){2} (y)"), 2);
+    assert_eq!(repetitions("TRAIL (x) (() -[e]-> () -[f]-> ()){2} (y)"), 0);
+}
+
+#[test]
+fn unbounded_quantifiers() {
+    // G061, under a restrictive path mode or DIFFERENT EDGES (§10.4 SR 14). From Scott back to
+    // Scott: no transfer, t1 t7 t8, and two longer trails.
+    let scott = "(a WHERE a.owner = 'Scott')";
+    let back = "(b WHERE b.owner = 'Scott')";
+    let count = |pattern: &str| {
+        gpml_rows(&format!("SELECT VALUE 1 FROM (g MATCH {pattern})"))
+            .matches('1')
+            .count()
+    };
+    assert_eq!(count(&format!("TRAIL {scott} -[e:Transfer]->* {back}")), 4);
+    assert_eq!(count(&format!("TRAIL {scott} -[e:Transfer]->+ {back}")), 3);
+    assert_eq!(
+        count(&format!("TRAIL {scott} -[e:Transfer]->{{4,}} {back}")),
+        2
+    );
+    assert_eq!(
+        count(&format!("TRAIL {scott} -[e:Transfer]->{{,}} {back}")),
+        4
+    );
+    assert_eq!(
+        count(&format!("DIFFERENT EDGES {scott} -[e:Transfer]->* {back}")),
+        4
+    );
+    assert_eq!(
+        count(&format!("ACYCLIC {scott} -[e:Transfer]->* {back}")),
+        1
+    );
+    assert_eq!(count(&format!("SIMPLE {scott} -[e:Transfer]->* {back}")), 3);
+}
+
+#[test]
+fn reduced_matches_are_a_set() {
+    // §4.7.6: a match is reduced and kept once, so a one-edge path that either quantifier
+    // could take is one match, and a node with no edge taken is one match per node.
+    let g = || graph_of(&["a", "b"], &[("ab", "a", "b")]);
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE [ELEMENT_ID_x, ELEMENT_ID_y] FROM GRAPH_TABLE (g MATCH (x) -[]->{0,1} () -[]->{0,1} (y) COLUMNS (ELEMENT_ID(x) AS ELEMENT_ID_x, ELEMENT_ID(y) AS ELEMENT_ID_y)) AS r",
+        ),
+        "<<['a', 'a'], ['a', 'b'], ['b', 'b']>>",
+    );
+    // A directed self-loop under `<->` is one step.
+    let looped = || graph_of(&["s"], &[("ss", "s", "s")]);
+    assert_eq!(
+        rows_over(looped, "SELECT VALUE 1 FROM (g MATCH (x) <-[e]->{1,2} (y))")
+            .matches('1')
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_group_variable_is_a_list_of_payloads() {
+    // RFC-0033: in the (g MATCH ...) form, a group variable's attribute lists its elements'
+    // payloads in path order, NULL for an element with none, and is empty for no repetition.
+    let none = Vec::<String>::new;
+    let id = |s: &str| Some(Value::from(tuple![("id", s)]));
+    let g = || {
+        GraphBuilder::new()
+            .node("n0", none(), id("n0"))
+            .node("n1", none(), id("n1"))
+            .node("n2", none(), id("n2"))
+            .edge(
+                "e1",
+                "n0",
+                "n1",
+                none(),
+                id("e1"),
+                partiql_value::EdgeDirection::Directed,
+            )
+            .edge(
+                "e2",
+                "n1",
+                "n2",
+                none(),
+                None,
+                partiql_value::EdgeDirection::Directed,
+            )
+            .build()
+            .expect("graph")
+    };
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE m.e FROM (g MATCH (a WHERE a.id = 'n0') -[e]->{0,2} (b)) AS m",
+        ),
+        "<<[], [{'id': 'e1'}], [{'id': 'e1'}, NULL]>>",
+    );
+    // Across nested repetitions, in path order.
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE m.y FROM (g MATCH (a WHERE a.id = 'n0') ((x) -[]-> (y)){2} (b)) AS m",
+        ),
+        "<<[{'id': 'n1'}, {'id': 'n2'}]>>",
+    );
+}
+
+#[test]
+fn quantified_path_patterns_join() {
+    // A searched path pattern joins another one on a shared single variable.
+    assert_rows(
+        gpml_rows(
+            "SELECT VALUE ELEMENT_ID_c FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') -[:Transfer]->{2} (b), (b) -[:isLocatedIn]-> (c) COLUMNS (ELEMENT_ID(c) AS ELEMENT_ID_c)) AS r",
+        ),
+        "<<'c1', 'c2'>>",
+    );
+}
+
+#[test]
+fn quantifier_errors_in_both_forms() {
+    let unbounded = "the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}`";
+    let cases = [
+        (
+            "(a) -[e]->{1,1001} (b)",
+            "the graph pattern quantifier bound 1001 is above the limit of 1000",
+        ),
+        ("(a) -[e]->* (b)", unbounded),
+        (
+            "(a) -[e]->{1,2} (b) -[e]-> (c)",
+            "variable `e` is declared under a quantifier and again elsewhere in path pattern 1; a variable under a quantifier binds a list and cannot join, so rename one",
+        ),
+        (
+            "->*",
+            "path pattern 1 can match an empty path: give its quantifier a lower bound of at least 1, or add a node pattern outside the quantifier",
+        ),
+        (
+            "TRAIL (x) ((a))*",
+            "the unbounded quantifier `*` repeats a path that can match no edge, so it could repeat without end: put an edge in it, or give an upper bound",
+        ),
+        ("(a) (b)? (c)", "Not yet implemented: questioned paths `?` (SQL/PGQ feature G037)"),
+    ];
+    for strict in [false, true] {
+        for (pattern, message) in cases {
+            graph_error(
+                GPML,
+                mode(strict),
+                &format!("SELECT * FROM (g MATCH {pattern})"),
+                message,
+            );
+            graph_error(
+                GPML,
+                mode(strict),
+                &format!("SELECT * FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS c)) AS r"),
+                message,
+            );
+        }
+    }
 }
