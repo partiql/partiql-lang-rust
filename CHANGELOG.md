@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - *BREAKING* partiql-value: a node and an edge in one graph can no longer share an id (SQL/PGQ §6.6). Ion `$graph::` literals that do this now fail to decode with an error naming the id. Give the edge its own id.
 - *BREAKING* partiql-value: `GElem` gains an `id` field and `GElem::new(value, labels)` becomes `GElem::new(id, value, labels)`. Build graphs with `GraphBuilder` or `SimpleGraph::try_from_spec`.
+- partiql-vm, pqlite: a result row leaves out an attribute whose value is MISSING (`{x: MISSING}` is now `{}`), so CTAS and INSERT store `{}`; tables written by an earlier build keep `x: MISSING` ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
 - partiql-irgen (EXPERIMENTAL): an interval literal whose string does not match its qualifier (`INTERVAL '1-2' DAY`) is now reported as `INTERNAL_ERROR`, as the reference typing results do, where it was `NOT_IMPLEMENTED` ([#768](https://github.com/partiql/partiql-lang-rust/issues/768)).
 - *BREAKING* partiql-ast: `ast::List` and `ast::ListLit` gain a `kind: ListKind` field (`Array` for `[a, b]`, `Row` for `(a, b)`). Code that builds either with a struct literal must set it; a serialized AST without the field reads as `Array`.
 - partiql-ast: the pretty printer writes a row value as a row, `(a, b)` (a row of one value as `(a,)`), no longer as `[a, b]`.
@@ -44,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - partiql-value: `GraphBuilder`, `SimpleGraph::try_from_spec`, `GraphBuildError` and `EdgeDirection`. Graphs keep element ids and compare, hash, order and serialize structurally.
+- partiql-vm: index paths, `a[0]` and `a[expr]`, on lists; a missing element is MISSING, or an error in strict mode ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
+- partiql-vm: `FROM ... AT i`, each row's position in a list source ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `CAST(x AS <type>)` is lowered and evaluated by both evaluators for the scalar, text, datetime and collection types ([#787](https://github.com/partiql/partiql-lang-rust/issues/787)). A value that does not convert is MISSING, or in strict mode an evaluation error; a zoned datetime cast to text keeps its offset. Other targets, and `CAN_CAST`, `CAN_LOSSLESS_CAST` and `TRY_CAST`, still report `NotYetImplemented`.
 - partiql-conformance-typing (new, not published): reference typed plans for the PartiQL typing cases, a plan comparator, a runner for the shared `partiql-tests-typing` cases, and ratchet ledgers.
 - partiql-types (EXPERIMENTAL): `PartiqlShape::of(Static)`, a nullable static shape without a node id (as `PartiqlNoIdShapeBuilder` builds it), `PartiqlShape::element_type()`, the element of an `ARRAY` or `BAG`, and `StructType::constraints()`, the constraints a struct was built with (read-only).
