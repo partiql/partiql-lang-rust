@@ -30,7 +30,7 @@ pub struct SimpleGraphEngine<'o> {
     pub(crate) index: Rc<GraphIndex>,
     /// The work done so far.
     pub(crate) stats: MatchStats,
-    /// The most work allowed; `0` means no limit.
+    /// The most work allowed.
     limit: usize,
     /// The path pattern being matched or joined, from 0, and the number of path patterns.
     pattern: Cell<(usize, usize)>,
@@ -55,7 +55,7 @@ impl<'o> SimpleGraphEngine<'o> {
             graph: g,
             index,
             stats: MatchStats::default(),
-            limit: 0,
+            limit: usize::MAX,
             pattern: Cell::new((0, 1)),
             stopped: Cell::new(None),
             binder: Rodeo::default().into(),
@@ -64,7 +64,7 @@ impl<'o> SimpleGraphEngine<'o> {
         }
     }
 
-    /// This engine with `limit` as its most work; `0` means no limit.
+    /// This engine with `limit` as its most work.
     pub fn with_limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
@@ -291,7 +291,7 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
             return Err(Stop);
         }
         MatchStats::add(&self.stats.work, units);
-        if self.limit != 0 && self.stats.work.get() > self.limit {
+        if self.stats.work.get() > self.limit {
             return Err(self.over_limit());
         }
         Ok(())
@@ -302,7 +302,7 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
     }
 
     fn reserve_product(&self, a: usize, b: usize) -> Result<(), Stop> {
-        if self.limit != 0 && product_exceeds(self.stats.work.get(), a, b, self.limit) {
+        if product_exceeds(self.stats.work.get(), a, b, self.limit) {
             return Err(self.over_limit());
         }
         Ok(())

@@ -183,7 +183,8 @@ mod tests {
     }
 
     /// `func` on each variable of a graph whose nodes have a struct payload with `p`, no
-    /// payload, an integer payload, and a struct whose `p` is MISSING.
+    /// payload, an integer payload, and a struct whose `p` is MISSING. Its edges are `e`,
+    /// `n1 -> n2`; `f`, `n2 - n3`, undirected; and `g`, `n3 -> n3`, a self-loop. `u` is unbound.
     fn run(func: fn() -> ElementFn, vars: &[usize]) -> (Value, usize) {
         let mut missing = Tuple::new();
         missing.insert("p", Value::Missing);
@@ -204,9 +205,25 @@ mod tests {
                 None,
                 EdgeDirection::Directed,
             )
+            .edge(
+                "e2",
+                "n2",
+                "n3",
+                Vec::<String>::new(),
+                None,
+                EdgeDirection::Undirected,
+            )
+            .edge(
+                "e3",
+                "n3",
+                "n3",
+                Vec::<String>::new(),
+                None,
+                EdgeDirection::Directed,
+            )
             .build()
             .expect("graph");
-        let declared: Vec<String> = ["a", "b", "c", "d", "e", "u"]
+        let declared: Vec<String> = ["a", "b", "c", "d", "e", "u", "f", "g"]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -217,6 +234,8 @@ mod tests {
         mb.bind("c", ElementRef::Node(GNodeId(2)));
         mb.bind("d", ElementRef::Node(GNodeId(3)));
         mb.bind("e", ElementRef::Edge(GEdgeId(0)));
+        mb.bind("f", ElementRef::Edge(GEdgeId(1)));
+        mb.bind("g", ElementRef::Edge(GEdgeId(2)));
         let args = vars
             .iter()
             .map(|i| {
@@ -267,6 +286,39 @@ mod tests {
         // Only a bug in the pass leaves SAME's argument unbound, or names no variable.
         assert_eq!(run(|| ElementFn::Same, &[0, 5]), (Value::Missing, 1));
         assert_eq!(run(|| ElementFn::ElementId, &[9]), (Value::Missing, 1));
+    }
+
+    #[test]
+    fn edge_predicates_by_binding() {
+        let (a, b, c, e, u, f, g) = (0, 1, 2, 4, 5, 6, 7);
+        let t = (Value::Boolean(true), 0);
+        let no = (Value::Boolean(false), 0);
+        let null = (Value::Null, 0);
+        let directed = || ElementFn::IsDirected;
+        let source = || ElementFn::IsSourceOf;
+        let destination = || ElementFn::IsDestinationOf;
+        assert_eq!(run(directed, &[e]), t);
+        assert_eq!(run(directed, &[f]), no);
+        assert_eq!(run(directed, &[g]), t);
+        assert_eq!(run(directed, &[u]), null);
+        // A directed edge.
+        assert_eq!(run(source, &[a, e]), t);
+        assert_eq!(run(source, &[b, e]), no);
+        assert_eq!(run(destination, &[b, e]), t);
+        assert_eq!(run(destination, &[a, e]), no);
+        // An undirected edge has no source or destination (§8.4 GR 2)b)i)).
+        for node in [b, c] {
+            assert_eq!(run(source, &[node, f]), no);
+            assert_eq!(run(destination, &[node, f]), no);
+        }
+        // A self-loop's node is both.
+        assert_eq!(run(source, &[c, g]), t);
+        assert_eq!(run(destination, &[c, g]), t);
+        // An unbound node or edge gives the null value (§8.4 GR 2)a)).
+        assert_eq!(run(source, &[u, e]), null);
+        assert_eq!(run(source, &[a, u]), null);
+        assert_eq!(run(destination, &[u, e]), null);
+        assert_eq!(run(destination, &[a, u]), null);
     }
 
     #[test]

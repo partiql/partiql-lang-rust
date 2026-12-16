@@ -1198,20 +1198,21 @@ fn run_with_limit(mode: EvaluationMode, query: &str, limit: usize) -> Result<Val
 
 #[test]
 fn the_graph_binding_limit_is_fatal_in_both_modes() {
-    // D5: past max_graph_bindings, the query stops with an error, also in PERMISSIVE mode. Each
+    // Past max_graph_bindings, the query stops with an error, also in PERMISSIVE mode. Each
     // of the three path patterns costs 14 nodes tested and 6 paths, the cross product of the
     // first two 36 rows of width 3, past a limit of 80, and all of it 60 + 108 + 648 = 816.
     let query = "SELECT * FROM (g MATCH (a:Account), (b:Account), (c:Account))";
     let limited = |pattern: usize, limit: usize| {
-        vec![format!("path pattern {pattern} of 3 exceeded the limit of {limit} graph bindings (max_graph_bindings)")]
+        vec![format!("path pattern {pattern} of 3 used more than {limit} units of graph matching work (max_graph_bindings)")]
     };
     for strict in [false, true] {
         assert_eq!(run_with_limit(mode(strict), query, 80), Err(limited(2, 80)));
         assert_eq!(run_with_limit(mode(strict), query, 50), Err(limited(3, 50)));
         let rows = run_with_limit(mode(strict), query, 816).expect("within the limit");
         assert!(matches!(rows, Value::Bag(b) if b.len() == 216));
-        // 0 turns the limit off.
-        assert!(run_with_limit(mode(strict), query, 0).is_ok());
+        // `usize::MAX` is in effect no limit; `0` allows no work.
+        assert!(run_with_limit(mode(strict), query, usize::MAX).is_ok());
+        assert_eq!(run_with_limit(mode(strict), query, 0), Err(limited(1, 0)));
     }
     // Inside a subquery, through the subquery's own context.
     assert_eq!(
@@ -1242,7 +1243,7 @@ fn the_graph_binding_limit_is_fatal_in_both_modes() {
     ] {
         assert_eq!(
             run_with_limit(mode(false), query, 45),
-            Err(vec![format!("path pattern {pattern} of {patterns} exceeded the limit of 45 graph bindings (max_graph_bindings)")]),
+            Err(vec![format!("path pattern {pattern} of {patterns} used more than 45 units of graph matching work (max_graph_bindings)")]),
             "{query}"
         );
     }

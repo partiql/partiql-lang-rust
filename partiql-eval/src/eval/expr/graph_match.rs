@@ -125,21 +125,6 @@ struct BoundGraphMatch<const STRICT: bool> {
     index: IndexCache,
 }
 
-/// Whether `ctx` holds a fatal error, such as a graph pattern that spent its budget. The
-/// evaluation then stops when the current plan operator ends, so later rows of an enclosing
-/// query need no more matching. It takes the errors and puts them back, as `execute` does.
-fn has_fatal_error(ctx: &dyn EvalContext) -> bool {
-    if !ctx.has_errors() {
-        return false;
-    }
-    let errors = ctx.errors();
-    let fatal = errors.iter().any(EvaluationError::is_fatal);
-    for error in errors {
-        ctx.add_error(error);
-    }
-    fatal
-}
-
 /// The adjacency index of the last graph matched, so that a match evaluated once per row of
 /// an enclosing query over one graph builds it once.
 ///
@@ -178,7 +163,7 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
         'c: 'a,
         'a: 'o,
     {
-        if has_fatal_error(ctx) {
+        if ctx.has_fatal_error() {
             return Cow::Owned(Value::Missing);
         }
         let value = self.graph.evaluate(bindings, ctx);

@@ -678,3 +678,82 @@ mod serde {
         assert!(err(g).contains("node index 9"));
     }
 }
+
+/// `[[…[0, last]…, [i, [i, NULL]]], …]`, `depth` lists deep, built without recursion.
+fn deep_list(depth: usize, last: i64) -> Value {
+    let pair = |a: Value, b: Value| Value::from(List::from(vec![a, b]));
+    let mut v = pair(Value::from(0), Value::from(last));
+    for i in 0..depth {
+        let i = Value::from(i as i64);
+        v = pair(v, pair(i.clone(), pair(i, Value::Null)));
+    }
+    v
+}
+
+/// `<<t, t>>` nested `depth` times over `<<0, last>>`: a full binary tree of bags.
+fn bag_tree(depth: usize, last: i64) -> Value {
+    let mut v = Value::from(crate::Bag::from(vec![Value::from(0), Value::from(last)]));
+    for _ in 0..depth {
+        v = Value::from(crate::Bag::from(vec![v.clone(), v]));
+    }
+    v
+}
+
+/// Takes a one-node graph apart without recursion: `Value`'s own `Drop` recurses.
+fn dismantle(g: Graph) {
+    let Graph::Simple(g) = g;
+    let mut stack: Vec<Value> = match Rc::try_unwrap(g) {
+        Ok(mut g) => g.nodes.iter_mut().filter_map(|n| n.value.take()).collect(),
+        Err(_) => panic!("the graph is shared"),
+    };
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Bag(b) => stack.extend(b.to_vec()),
+            Value::List(l) => stack.extend(l.to_vec()),
+            Value::Tuple(t) => stack.extend(t.into_values()),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn deep_payloads_do_not_overflow_the_stack() {
+    // A stack overflow aborts the whole test process rather than panicking, so a regression
+    // here shows up as an abort.
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let depth = 20_000;
+            let a = one_node(Some(deep_list(depth, 1)));
+            let b = one_node(Some(deep_list(depth, 1)));
+            let c = one_node(Some(deep_list(depth, 2)));
+            let results = (
+                a == b,
+                a == c,
+                a.cmp(&b),
+                a.cmp(&c) == c.cmp(&a).reverse(),
+                hash_of(&a) == hash_of(&b),
+            );
+            [a, b, c].into_iter().for_each(dismantle);
+            // Compared only after the graphs are gone, so that a failure doesn't print (and
+            // recurse through) them.
+            assert_eq!(results, (true, false, Ordering::Equal, true, true));
+        })
+        .expect("spawn")
+        .join()
+        .expect("the comparisons agree");
+}
+
+#[test]
+fn nested_bag_payloads_sort_once_per_level() {
+    // Sorting each bag again at every level made this grow four times per level: at 16
+    // levels, billions of comparisons.
+    let depth = 16;
+    let (a, b, c) = (
+        one_node(Some(bag_tree(depth, 1))),
+        one_node(Some(bag_tree(depth, 1))),
+        one_node(Some(bag_tree(depth, 2))),
+    );
+    assert_equal(&a, &b);
+    assert_unequal(&a, &c);
+}

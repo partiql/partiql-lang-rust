@@ -130,18 +130,13 @@ impl EvalPlan {
                 result = Some(src.evaluate(input, ctx));
 
                 // Return on the first evaluation error in STRICT mode, and on a fatal one in
-                // either mode. The errors are taken from the context and checked here, so that
-                // every context stops on a fatal error.
-                if ctx.has_errors() {
-                    let errors = ctx.errors();
-                    if self.mode == EvaluationMode::Strict
-                        || errors.iter().any(EvaluationError::is_fatal)
-                    {
-                        return Err(EvalErr { errors });
-                    }
-                    for error in errors {
-                        ctx.add_error(error);
-                    }
+                // either mode.
+                if ctx.has_errors()
+                    && (self.mode == EvaluationMode::Strict || ctx.has_fatal_error())
+                {
+                    return Err(EvalErr {
+                        errors: ctx.errors(),
+                    });
                 }
 
                 let num_destinations = destinations.len();
@@ -187,14 +182,37 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
     fn add_error(&self, error: EvaluationError);
     /// Whether any error is recorded.
     fn has_errors(&self) -> bool;
-    /// Takes the recorded errors, in the order they were added, leaving none. The evaluator
-    /// takes them after each plan operator to check for a fatal error, and adds back the
-    /// others, so an implementation must remove what it returns.
+    /// The recorded errors, in the order they were added.
     fn errors(&self) -> Vec<EvaluationError>;
 
+    /// Whether a recorded error is fatal ([`EvaluationError::is_fatal`]). The evaluator checks
+    /// this after each plan operator, and a graph match before each evaluation.
+    ///
+    /// The default takes the errors with [`EvalContext::errors`] and adds them back with
+    /// [`EvalContext::add_error`], so it is right only for a context whose `errors` removes
+    /// what it returns. A context whose `errors` returns a copy must override it.
+    fn has_fatal_error(&self) -> bool {
+        if !self.has_errors() {
+            return false;
+        }
+        let errors = self.errors();
+        let fatal = errors.iter().any(EvaluationError::is_fatal);
+        for error in errors {
+            self.add_error(error);
+        }
+        fatal
+    }
+
     /// The most work one evaluation of a graph pattern may do before it stops with
-    /// [`EvaluationError::GraphBindingLimitExceeded`]: nodes tested, edges read, paths kept and
-    /// join rows, together. `0` means no limit, for trusted callers only.
+    /// [`EvaluationError::GraphBindingLimitExceeded`]. Work is counted in units: nodes tested,
+    /// edges read, paths kept, element WHERE clauses evaluated, and join rows built and probed
+    /// (a joined row costs one unit per path pattern in it). A node scan, as in `MATCH (x)`,
+    /// costs up to 2 units per node: one to test it and one to keep it.
+    ///
+    /// The budget is per evaluation of a graph match, not per query: a graph match evaluated
+    /// once per row of an enclosing query, as in `FROM t, GRAPH_TABLE (t.g MATCH ...)`, gets
+    /// the whole budget for each row. `usize::MAX` is in effect no limit, for trusted callers
+    /// only; `0` allows no work.
     fn max_graph_bindings(&self) -> usize {
         DEFAULT_MAX_GRAPH_BINDINGS
     }
@@ -280,6 +298,7 @@ impl<C: EvalContext> EvalContext for GraphLimitContext<C> {
             fn add_error(&self, error: EvaluationError);
             fn has_errors(&self) -> bool;
             fn errors(&self) -> Vec<EvaluationError>;
+            fn has_fatal_error(&self) -> bool;
         }
     }
 
@@ -316,6 +335,10 @@ impl EvalContext for BasicContext<'_> {
 
     fn errors(&self) -> Vec<EvaluationError> {
         self.errors.take()
+    }
+
+    fn has_fatal_error(&self) -> bool {
+        self.errors.borrow().iter().any(EvaluationError::is_fatal)
     }
 }
 
@@ -355,6 +378,7 @@ impl EvalContext for NestedContext<'_> {
             fn add_error(&self, error: EvaluationError);
             fn has_errors(&self) -> bool;
             fn errors(&self) -> Vec<EvaluationError>;
+            fn has_fatal_error(&self) -> bool;
             fn max_graph_bindings(&self) -> usize;
         }
     }

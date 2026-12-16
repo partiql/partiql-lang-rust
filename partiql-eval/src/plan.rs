@@ -1121,7 +1121,16 @@ impl<'c> EvaluatorPlanner<'c> {
                 let patterns: Result<Vec<_>, _> = g
                     .patterns
                     .iter()
-                    .map(|p| self.plan_path_pattern_match::<{ STRICT }>(p))
+                    .map(|p| match p {
+                        // The logical planner never nests graph patterns; a plan built by hand
+                        // or deserialized can, and evaluating one would match nothing.
+                        logical::graph::PathPatternMatch::Graph(_) => {
+                            Err(PlanningError::IllegalState(
+                                "a graph pattern cannot hold another graph pattern".into(),
+                            ))
+                        }
+                        p => self.plan_path_pattern_match::<{ STRICT }>(p),
+                    })
                     .collect();
                 let match_mode = match g.match_mode {
                     logical::graph::MatchMode::RepeatableElements => {
@@ -1240,5 +1249,40 @@ mod tests {
         assert!(plan.is_err());
         let planning_errs = plan.expect_err("Expect errs").errors;
         assert_eq!(planning_errs.len(), 2);
+    }
+
+    #[test]
+    fn a_nested_graph_pattern_is_rejected() {
+        use logical::graph::{
+            BindSpec, GraphPatternMatch, LabelFilter, MatchMode, NodeFilter, NodeMatch,
+            PathPatternMatch, ValueFilter,
+        };
+        let node = PathPatternMatch::Node(NodeMatch {
+            binder: BindSpec("x".to_string()),
+            spec: NodeFilter {
+                label: LabelFilter::Always,
+                filter: ValueFilter::Always,
+            },
+        });
+        let inner = PathPatternMatch::Graph(GraphPatternMatch::new(
+            vec![node.clone()],
+            ValueFilter::Always,
+            MatchMode::RepeatableElements,
+        ));
+        let outer = PathPatternMatch::Graph(GraphPatternMatch::new(
+            vec![node, inner],
+            ValueFilter::Always,
+            MatchMode::RepeatableElements,
+        ));
+        let catalog = PartiqlCatalog::default().to_shared_catalog();
+        let mut planner = EvaluatorPlanner::new(EvaluationMode::Permissive, &catalog);
+        let err = planner
+            .plan_path_pattern_match::<false>(&outer)
+            .expect_err("a nested graph pattern");
+        assert_eq!(
+            err.to_string(),
+            PlanningError::IllegalState("a graph pattern cannot hold another graph pattern".into())
+                .to_string()
+        );
     }
 }
