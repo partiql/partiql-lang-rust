@@ -137,7 +137,8 @@ fn main() {
         SystemContext { now: DateTime::from_system_now_utc() },
     );
     let result = plan.execute(&ctx).expect("evaluate");
-    println!("{:?}", result.result); // <<{ 'name': 'alice' }>>
+    println!("{:?}", result.result);
+    assert_eq!(format!("{:?}", result.result), "<<{ 'name': 'alice' }>>");
 }
 ```
 

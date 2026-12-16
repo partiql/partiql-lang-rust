@@ -87,6 +87,12 @@ cargo test --package partiql-conformance-tests --features "conformance_test"
 More details on running individual tests can be found in the `partiql-conformance-tests` crate
 [README](partiql-conformance-tests/README.md).
 
+### README quick start
+
+The README's Rust example runs as a doctest of the `partiql` crate (`cargo test -p partiql --doc`), so it builds
+against the workspace, i.e. `main`. The README pins its `cargo add` line to the latest release (`@0.15`). At each
+release, bump those pins and the "targets the 0.15 release" sentence together.
+
 ### pqlite
 
 Developer notes for `pqlite`, including its end-to-end test harness, live in
