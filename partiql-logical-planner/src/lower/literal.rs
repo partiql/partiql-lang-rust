@@ -160,20 +160,16 @@ fn form(parts: &[ast::CustomTypePart]) -> Result<((Form, Zone), String)> {
         if form == Form::Date {
             return Err(literal_error(written, "a DATE literal takes no precision"));
         }
-        match params {
-            [ast::CustomTypeParam::Lit(l)] => match precision(l) {
-                // TODO: once `DateTime` carries a precision, round or cut the fraction to `p`
-                // digits (SQL gives the value `p` fractional digits), in partiql-irgen too,
-                // which keeps the fraction as written today.
-                Some(p) => written.push_str(&format!("({p})")),
-                None => {
-                    return Err(literal_error(
-                        written,
-                        "the precision of a datetime literal is one integer from 0 to 9",
-                    ))
-                }
-            },
-            _ => {
+        let p = match params {
+            [ast::CustomTypeParam::Lit(l)] => precision(l),
+            _ => None,
+        };
+        match p {
+            // TODO: once `DateTime` carries a precision, round or cut the fraction to `p`
+            // digits (SQL gives the value `p` fractional digits), in partiql-irgen too, which
+            // keeps the fraction as written today.
+            Some(p) => written.push_str(&format!("({p})")),
+            None => {
                 return Err(literal_error(
                     written,
                     "the precision of a datetime literal is one integer from 0 to 9",
@@ -183,10 +179,7 @@ fn form(parts: &[ast::CustomTypePart]) -> Result<((Form, Zone), String)> {
     }
     match zone {
         Zone::Unwritten => {}
-        Zone::With if form == Form::Date => {
-            return Err(literal_error(written, "a DATE literal has no time zone"))
-        }
-        Zone::Without if form == Form::Date => {
+        Zone::With | Zone::Without if form == Form::Date => {
             return Err(literal_error(written, "a DATE literal has no time zone"))
         }
         Zone::With => written.push_str(" WITH TIME ZONE"),
