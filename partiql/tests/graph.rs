@@ -864,3 +864,116 @@ fn element_function_errors() {
         }
     }
 }
+
+/// Asserts that `query` and `oracle` give the same rows over the GPML paper graph, in both
+/// modes.
+#[track_caller]
+fn same_rows(query: &str, oracle: &str) {
+    assert_eq!(
+        gpml_rows(query),
+        gpml_rows(oracle),
+        "`{query}` vs `{oracle}`"
+    );
+}
+
+#[test]
+fn consecutive_node_patterns_bind_one_node() {
+    // §4.7.3 NOTE 17: two consecutive node patterns bind the same node, with both labels and
+    // both WHERE clauses. Before, these panicked.
+    let one = "SELECT x.owner AS o FROM (g MATCH (x:Account) -[e:Transfer]-> (y))";
+    same_rows(
+        "SELECT x.owner AS o FROM (g MATCH (x:Account)() -[e:Transfer]-> (y))",
+        one,
+    );
+    same_rows(
+        "SELECT x.owner AS o FROM (g MATCH ()(x:Account) -[e:Transfer]-> (y))",
+        one,
+    );
+    same_rows(
+        "SELECT x.owner AS o FROM (g MATCH (x)(x:Account) -[e:Transfer]-> (y))",
+        one,
+    );
+    same_rows(
+        "SELECT x.owner AS o FROM (g MATCH (x:Account) -[e:Transfer]-> (y)(WHERE y.owner = 'Mike'))",
+        "SELECT x.owner AS o FROM (g MATCH (x:Account) -[e:Transfer]-> (y WHERE y.owner = 'Mike'))",
+    );
+    assert_rows(
+        gpml_rows("SELECT VALUE x.name FROM (g MATCH (x:Country)(:City))"),
+        "<< 'Ankh-Morpork' >>",
+    );
+}
+
+#[test]
+fn consecutive_edge_patterns_have_a_node_between() {
+    // §4.7.3 NOTE 17, G047: an implicit node between two edge patterns. Before, this panicked.
+    same_rows(
+        "SELECT x.owner AS a, z.owner AS b FROM (g MATCH (x) -[:Transfer]-> -[:Transfer]-> (z))",
+        "SELECT x.owner AS a, z.owner AS b FROM (g MATCH (x) -[:Transfer]-> () -[:Transfer]-> (z))",
+    );
+}
+
+#[test]
+fn parenthesized_paths_join_their_neighbors() {
+    // A parenthesized path after an edge starts at that edge's end. Before, debug builds
+    // panicked and release builds dropped the parenthesized part.
+    let path = "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x) -[e:Transfer]-> (y) -[f:Transfer]-> (z) WHERE x.owner = 'Scott')";
+    same_rows(
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x) -[e:Transfer]-> ((y) -[f:Transfer]-> (z)) WHERE x.owner = 'Scott')",
+        path,
+    );
+    same_rows(
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x)(() -[e:Transfer]-> (y2) -[f:Transfer]-> (z)) WHERE x.owner = 'Scott')",
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x) -[e:Transfer]-> (y2) -[f:Transfer]-> (z) WHERE x.owner = 'Scott')",
+    )
+}
+
+#[test]
+fn a_filtered_parenthesized_path_keeps_every_part() {
+    // The WHERE of a parenthesized path applies to all of it. Before, release builds dropped
+    // all but its first part.
+    same_rows(
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH ((x) -[e:Transfer]-> ((y) -[f:Transfer]-> (z)) WHERE x.owner = 'Scott'))",
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x) -[e:Transfer]-> (y) -[f:Transfer]-> (z) WHERE x.owner = 'Scott')",
+    );
+    // Its own inner WHERE is kept too.
+    same_rows(
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (((x) -[e:Transfer]-> (y) WHERE y.owner = 'Mike') -[f:Transfer]-> (z) WHERE x.owner = 'Scott'))",
+        "SELECT x.owner AS a, z.owner AS c FROM (g MATCH (x) -[e:Transfer]-> (y) -[f:Transfer]-> (z) WHERE x.owner = 'Scott' AND y.owner = 'Mike')",
+    );
+}
+
+#[test]
+fn path_shape_errors() {
+    let adjacent = |a: &str, b: &str| {
+        format!("Not yet implemented: two node patterns next to each other, here `{a}` and `{b}` (SQL/PGQ feature G046); put an edge pattern between them, or use one variable")
+    };
+    let mode_part = "Not yet implemented: a path mode on part of a path pattern (SQL/PGQ feature G049); write the path mode before the whole path pattern";
+    let cases = [
+        ("SELECT * FROM (g MATCH (a)(b))", adjacent("a", "b")),
+        (
+            "SELECT * FROM (g MATCH (a) -[e]-> (b)(c))",
+            adjacent("b", "c"),
+        ),
+        (
+            "SELECT * FROM (g MATCH (a)((b) -[f]-> (c)))",
+            adjacent("a", "b"),
+        ),
+        (
+            "SELECT * FROM (g MATCH ((a)((b) -[f]-> (c)) WHERE a.owner = 'Scott'))",
+            adjacent("a", "b"),
+        ),
+        (
+            "SELECT * FROM (g MATCH (TRAIL (a) -[e]-> (b)) -[f]-> (c))",
+            mode_part.to_string(),
+        ),
+        (
+            "SELECT * FROM (g MATCH (a) -[e]-> (TRAIL (b) -[f]-> (c)))",
+            mode_part.to_string(),
+        ),
+    ];
+    for strict in [false, true] {
+        for (query, message) in &cases {
+            graph_error(GPML, mode(strict), query, message);
+        }
+    }
+}

@@ -1,7 +1,6 @@
 use num::Integer;
 use partiql_ast::ast;
 
-use itertools::Itertools;
 use partiql_ast::ast::GraphPathPrefix;
 use partiql_ast_passes::error::AstTransformError;
 use partiql_ast_passes::graph::GraphAnalysis;
@@ -138,41 +137,45 @@ impl<'a> Normalize<'a> {
 
         for elt in elements {
             match elt {
-                MatchElement::Node(n) => {
-                    if self.head.is_none() {
-                        self.head = Some(n);
-                    } else {
-                        match self.tail.last_mut() {
-                            Some((_td, _te, tn)) => {
-                                if tn.is_none() {
-                                    *tn = Some(n);
-                                } else {
-                                    todo!("Deal with adjacent nodes")
-                                }
-                            }
-                            None => {
-                                todo!("Deal with adjacent nodes")
-                            }
-                        }
-                    }
-                }
+                MatchElement::Node(n) => match (&mut self.head, self.tail.last_mut()) {
+                    (None, _) => self.head = Some(n),
+                    (Some(_), Some((_, _, end @ None))) => *end = Some(n),
+                    // Two consecutive node patterns bind one node (§4.7.3 NOTE 17).
+                    (Some(_), Some((_, _, Some(end)))) => merge_adjacent(end, n)?,
+                    (Some(head), None) => merge_adjacent(head, n)?,
+                },
                 MatchElement::Edge(d, e) => {
                     if self.head.is_none() {
                         self.head = Some(self.fresh_node());
+                    }
+                    // Two consecutive edge patterns have a node between them (§4.7.3 NOTE 17,
+                    // feature G047).
+                    if matches!(self.tail.last(), Some((_, _, None))) {
+                        let fresh = self.fresh_node();
+                        if let Some((_, _, end)) = self.tail.last_mut() {
+                            *end = Some(fresh);
+                        }
                     }
                     self.tail.push((d, e, None));
                 }
                 MatchElement::Pattern(p, filter, pattern_mode) => {
                     path_patterns.extend(self.flush(normalize_mode));
-                    let mut normalized_pattern = self.do_normalize(p, pattern_mode)?;
+                    let normalized_pattern = self.do_normalize(p, pattern_mode)?;
                     match filter {
                         ValueFilter::Always => {
                             path_patterns.extend(normalized_pattern);
                         }
                         filter @ ValueFilter::Filter(_) => {
-                            debug_assert!(normalized_pattern.len() == 1);
-                            let mut normalized_pattern = normalized_pattern.remove(0);
-                            normalized_pattern.filter = filter;
+                            // The WHERE of a parenthesized path applies to all of it, so its
+                            // parts become one path first.
+                            let mut merged = merge_parts(normalized_pattern)?;
+                            if merged.len() != 1 {
+                                return Err(AstTransformError::IllegalState(
+                                    "a parenthesized path pattern did not plan as one path".into(),
+                                ));
+                            }
+                            let mut normalized_pattern = merged.remove(0);
+                            normalized_pattern.filter.extend(filter);
                             path_patterns.push(normalized_pattern);
                         }
                         _ => return Err(nyi("Unsupported MATCH value filter")),
@@ -380,35 +383,18 @@ where
         // second, fix iterations for quantifiers
         // TODO
 
-        // third, clean-up; delete duplicated anonymous edges and merge
-        let paths = paths.into_iter();
-        #[allow(clippy::result_large_err)]
-        let path_patterns = paths
-            .coalesce(|mut previous, current| {
-                if current.head.binder.is_anon() {
-                    // if the head of this path has an anonymous binder, it was synthetically inserted;
-                    //   Drop the head and merge its tail into the previous path.
-                    let PathPattern {
-                        head: _,
-                        tail,
-                        filter,
-                        mode,
-                    } = current;
-                    previous.tail.extend(tail);
-                    previous.filter.extend(filter);
-                    debug_assert_eq!(previous.mode, mode);
-                    Ok(previous)
-                } else {
-                    Err((previous, current))
-                }
-            })
-            .collect::<Vec<_>>();
-
+        // third, the parts of the path pattern become one path: each part starts at the node
+        //   where the one before it ends.
+        let path_patterns = merge_parts(paths)?;
         Ok(path_patterns)
     }
 
     fn plan(&mut self, mut paths: Vec<PathPattern>) -> Result<PathPatternMatch> {
-        debug_assert!(paths.len() == 1);
+        if paths.len() != 1 {
+            return Err(AstTransformError::IllegalState(
+                "a path pattern did not plan as one path".into(),
+            ));
+        }
         let path_pattern = paths.remove(0);
         // pattern at this point should be a node, or a series of node-[edge-node]+
         debug_assert!((1 + (2 * path_pattern.tail.len())).is_odd());
@@ -454,6 +440,55 @@ where
             }
         }
     }
+}
+
+/// Joins the consecutive parts of one path pattern into one path. Each part starts at the
+/// node where the one before it ends, so those two nodes are one (§4.7.3 NOTE 17).
+fn merge_parts(parts: Vec<PathPattern>) -> Result<Vec<PathPattern>> {
+    let mut merged: Vec<PathPattern> = Vec::with_capacity(1);
+    for part in parts {
+        let Some(previous) = merged.last_mut() else {
+            merged.push(part);
+            continue;
+        };
+        if previous.mode != part.mode {
+            return Err(nyi(
+                "a path mode on part of a path pattern (SQL/PGQ feature G049); write the path mode before the whole path pattern",
+            ));
+        }
+        let PathPattern {
+            head, tail, filter, ..
+        } = part;
+        let end = match previous.tail.last_mut() {
+            Some((_, _, end)) => end,
+            None => &mut previous.head,
+        };
+        merge_adjacent(end, head)?;
+        previous.tail.extend(tail);
+        previous.filter.extend(filter);
+    }
+    Ok(merged)
+}
+
+/// Merges the node pattern `next` into `node`, the node pattern just before it: two
+/// consecutive node patterns bind one node (§4.7.3 NOTE 17). Their labels and WHERE clauses
+/// both apply. They may name at most one variable.
+fn merge_adjacent(node: &mut NodeMatch, next: NodeMatch) -> Result<()> {
+    if !next.binder.is_anon() && !node.binder.is_anon() && next.binder != node.binder {
+        return Err(nyi(&format!(
+            "two node patterns next to each other, here `{}` and `{}` (SQL/PGQ feature G046); put an edge pattern between them, or use one variable",
+            node.binder.0, next.binder.0
+        )));
+    }
+    if node.binder.is_anon() {
+        node.binder = next.binder;
+    }
+    node.spec.label = match (take(&mut node.spec.label), next.spec.label) {
+        (LabelFilter::Always, label) | (label, LabelFilter::Always) => label,
+        (a, b) => LabelFilter::Conjunction(vec![a, b]),
+    };
+    node.spec.filter.extend(next.spec.filter);
+    Ok(())
 }
 
 fn plan_path_mode(mode: Option<&ast::GraphPathMode>) -> Result<PathMode> {
