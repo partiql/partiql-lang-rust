@@ -200,14 +200,17 @@ fn value_kind(value: &Value) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use crate::eval::expr::{BindEvalExpr, EvalGlobalVarRef, EvalGraphMatch};
+    use crate::eval::expr::{
+        BindEvalExpr, EvalExpr, EvalGlobalVarRef, EvalGraphMatch, EvalLocalVarRef, EvalPath,
+        EvalPathComponent,
+    };
     use crate::eval::graph::plan::{
         BindSpec, DirectionFilter, EdgeFilter, LabelFilter, NodeFilter, NodeMatch, PathMode,
         PathPatternMatch, TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
     };
     use crate::eval::graph::string_graph::StringGraphTypes;
     use crate::eval::graph::types::GraphTypes;
-    use crate::eval::{BasicContext, MapBindings};
+    use crate::eval::{BasicContext, EvalContext, MapBindings};
     use crate::test_value::TestValue;
     use partiql_catalog::context::SystemContext;
     use partiql_common::pretty::ToPretty;
@@ -320,6 +323,38 @@ mod tests {
         let pretty = |v: &Value| v.to_pretty_string(80).unwrap();
 
         assert_eq!(pretty(&expected), pretty(res.as_ref()));
+    }
+
+    #[test]
+    fn column_property_of_a_payload_that_is_not_a_struct() {
+        // Query: GRAPH_TABLE (graph MATCH (x:a) COLUMNS (x.p AS p)). The payloads are integers,
+        // so `x.p` is MISSING and the column is left out, with no error in either mode.
+        fn run<const STRICT: bool>() {
+            let matcher = NodeMatch {
+                binder: BindSpec("x".to_string()),
+                spec: NodeFilter::labeled("a".to_string()),
+            };
+            let property: Box<dyn EvalExpr> = Box::new(EvalPath {
+                expr: Box::new(EvalLocalVarRef {
+                    name: BindingsName::CaseInsensitive("x".to_string().into()),
+                }),
+                components: vec![EvalPathComponent::Key(BindingsName::CaseInsensitive(
+                    "p".to_string().into(),
+                ))],
+            });
+            let eval = EvalGraphMatch::with_columns(matcher.into(), vec![("p".into(), property)])
+                .bind::<STRICT>(vec![graph_reference()])
+                .expect("graph match bind");
+            let bindings = tuple![("graph", graph())];
+            let bindings = DatumTupleRef::Tuple(&bindings);
+            let ctx = context();
+            let res = eval.evaluate(&bindings, &ctx);
+            let expected = crate::test_value::parse_partiql_value_str("<< {}, {} >>");
+            assert_eq!(&expected, res.as_ref(), "strict: {STRICT}");
+            assert!(!ctx.has_errors(), "strict: {STRICT}: {:?}", ctx.errors());
+        }
+        run::<false>();
+        run::<true>();
     }
 
     #[test]

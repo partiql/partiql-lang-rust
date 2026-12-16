@@ -68,7 +68,8 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
 
     /// The element `name` binds to, if it is a declared variable bound here. This is how
     /// functions of elements (identity, id, labels) will reach the element behind a variable.
-    #[allow(dead_code)]
+    // Only tests call this until those functions are added.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn element(&self, name: &BindingsName<'_>) -> Option<ElementRef> {
         let matcher = name.matcher();
         self.vars
@@ -110,6 +111,11 @@ impl TupleDatum for MatchBindings<'_, '_> {
 impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
     /// A declared variable gives its element's payload, or `MISSING` when the element has none
     /// or the variable is not bound here. Any other name is looked up in the enclosing row.
+    ///
+    /// A property reference `x.name` is a path step on this payload, so a property the payload
+    /// does not have, or a payload that is not a struct, gives `MISSING`. SQL/PGQ §6.5
+    /// GR 2)b)i) gives the null value there; `MISSING` is a deliberate deviation that matches
+    /// path access everywhere else in PartiQL.
     fn get_val(&self, k: &BindingsName<'_>) -> Option<Cow<'x, Value>> {
         let matcher = k.matcher();
         match self.vars.iter().find(|(n, _)| matcher.matches(n)) {

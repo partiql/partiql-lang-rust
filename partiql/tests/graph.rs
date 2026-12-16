@@ -481,7 +481,8 @@ fn graph_table_columns_values() {
         ),
         "<< { 'owner': 'Jay', 'amount': 10000000.00, 'dest': 'Dave', 'hop': 'Jay>Dave' } >>"
     );
-    // §6.5: an absent property is MISSING, so the column is left out of the row.
+    // An absent property is MISSING, so the column is left out of the row. SQL/PGQ §6.5
+    // GR 2)b)i) gives NULL; MISSING is a deliberate deviation that matches PartiQL path access.
     assert_rows(
         gpml_rows(
             "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Jay') COLUMNS (a.owner AS o, a.nope AS n)) AS r"
@@ -537,7 +538,8 @@ fn graph_table_reads_earlier_from_items() {
 
 #[test]
 fn graph_table_null_property_and_payload() {
-    // §6.5: a NULL property stays NULL; a NULL payload has no properties, so they are MISSING.
+    // A NULL property stays NULL. A NULL payload has no properties, so they are MISSING, a
+    // deliberate deviation from the NULL of SQL/PGQ §6.5 GR 2)b)i).
     let graph = Value::from(Graph::from(
         GraphBuilder::new()
             .node(
@@ -557,6 +559,34 @@ fn graph_table_null_property_and_payload() {
         )
         .expect("query");
         assert_rows(rows.to_string(), "<< { 'p': NULL, 'q': 1 }, {  } >>");
+    }
+}
+
+#[test]
+fn graph_table_property_of_a_payload_that_is_not_a_struct() {
+    // A payload that is not a struct has no properties: `x.p` is MISSING, with no error even in
+    // strict mode, as path access on a non-struct is elsewhere in PartiQL.
+    let graph = Value::from(Graph::from(
+        GraphBuilder::new()
+            .node("d", ["A"], Some(Value::Integer(4)))
+            .build()
+            .expect("graph"),
+    ));
+    for strict in [false, true] {
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:A) COLUMNS (x.p AS p)) AS r",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< {  } >>");
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:A WHERE x.p IS MISSING) COLUMNS (x.p AS p)) AS r",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< {  } >>");
     }
 }
 
