@@ -118,3 +118,14 @@ fn distinct_tuples_with_nan() {
         2,
     );
 }
+
+/// An Ion value compares as the value it lowers to, after every other kind.
+#[test]
+fn distinct_tuples_with_ion_numbers() {
+    assert_rows(
+        "SELECT DISTINCT t.a FROM <<{'a': `1`}, {'a': `1e0`}, {'a': `1.00`}>> t",
+        1,
+    );
+    assert_rows("SELECT DISTINCT t.a FROM <<{'a': `1`}, {'a': `2`}>> t", 2);
+    assert_rows("SELECT DISTINCT t.a FROM <<{'a': `1`}, {'a': 1}>> t", 2);
+}

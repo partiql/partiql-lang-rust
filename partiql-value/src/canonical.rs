@@ -6,10 +6,19 @@
 //!
 //! [`value_cmp`] is `PartiQL`'s `eqg` (spec section 7.1.1) as a total order:
 //! - `NULL` equals `NULL` and `MISSING` equals `MISSING`, but not each other;
-//! - numbers are equal by exact value, whatever their type, so `1`, `1.0e0` and `1.00` are
-//!   equal, but an integer past 2^53 is not equal to the float it rounds to;
+//! - numbers are equal by value, whatever their type, so `1`, `1.0e0` and `1.00` are equal,
+//!   but an integer past 2^53 is not equal to the float it rounds to. An integral float maps
+//!   to its exact value. A fractional float maps to the decimal that `Decimal::from_f64`
+//!   gives for it (the short form: `0.1e0` maps to `0.1`), when that decimal rounds back to
+//!   the same float, so `0.1e0` equals `0.1`; else it stays a float, equal only to itself;
 //! - `NaN` equals `NaN`, which `Eq` needs;
-//! - a bag's elements and a tuple's attributes compare in any order.
+//! - a bag's elements and a tuple's attributes compare in any order;
+//! - a `Variant` (such as a boxed Ion value) compares and hashes as the value it lowers to,
+//!   after every other kind, so Ion `1` equals Ion `1e0`, but not the integer `1`.
+//!
+//! Each comparison of two bags or tuples sorts them, and so the bags and tuples nested in
+//! them, again: the cost grows with depth (#846). Each element's number is converted once per
+//! sort, but a fractional float converts through a string (see [`nearest_f64`]).
 //!
 //! A top-level [`Value`] keeps its derived `PartialEq` and `Hash`, so `DISTINCT VALUE` and
 //! `GROUP BY` over bare `1` and `1e0` still keep two values. TODO: spec section 7.1.1 applies
@@ -25,6 +34,7 @@
 //! and compares an integer with a float as floats. So `cmp` can return `Equal` for two values
 //! that are not `==`.
 
+use crate::datum::DatumLower;
 use crate::util::coerce_f64_to_decimal;
 use crate::{Bag, DateTime, Graph, List, Tuple, Value, Variant};
 use rust_decimal::Decimal;
@@ -200,16 +210,41 @@ fn seq_cmp<'a>(l: impl Iterator<Item = &'a Value>, r: impl Iterator<Item = &'a V
     }
 }
 
+/// A variant as the value it lowers to; one that fails to lower by its own order, after
+/// those that lower.
+fn variant_cmp(a: &Variant, b: &Variant) -> Ordering {
+    match (a.lower(), b.lower()) {
+        (Ok(a), Ok(b)) => value_cmp(&a, &b),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+fn variant_hash<H: Hasher>(x: &Variant, state: &mut H) {
+    match x.lower() {
+        Ok(v) => {
+            0u8.hash(state);
+            value_hash(&v, state);
+        }
+        Err(_) => {
+            1u8.hash(state);
+            x.hash(state);
+        }
+    }
+}
+
+/// The values sorted, each converted to a [`View`] once.
 fn sorted<'a>(vs: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
-    let mut vs: Vec<_> = vs.collect();
-    vs.sort_by(|a, b| value_cmp(a, b));
-    vs
+    let mut vs: Vec<_> = vs.map(|v| (View::of(v), v)).collect();
+    vs.sort_by(|(a, _), (b, _)| view_cmp(a, b));
+    vs.into_iter().map(|(_, v)| v).collect()
 }
 
 fn sorted_pairs(t: &Tuple) -> Vec<(&String, &Value)> {
-    let mut ps: Vec<_> = t.pairs().collect();
-    ps.sort_by(|(lk, lv), (rk, rv)| lk.cmp(rk).then_with(|| value_cmp(lv, rv)));
-    ps
+    let mut ps: Vec<_> = t.pairs().map(|(k, v)| (k, View::of(v), v)).collect();
+    ps.sort_by(|(lk, lv, _), (rk, rv, _)| lk.cmp(rk).then_with(|| view_cmp(lv, rv)));
+    ps.into_iter().map(|(k, _, v)| (k, v)).collect()
 }
 
 pub(crate) fn list_cmp(a: &List, b: &List) -> Ordering {
@@ -233,8 +268,11 @@ pub(crate) fn tuple_cmp(a: &Tuple, b: &Tuple) -> Ordering {
 
 /// The canonical order of two nested values: `eqg` as a total order (see the module docs).
 pub(crate) fn value_cmp(l: &Value, r: &Value) -> Ordering {
-    let (lv, rv) = (View::of(l), View::of(r));
-    match (&lv, &rv) {
+    view_cmp(&View::of(l), &View::of(r))
+}
+
+fn view_cmp(lv: &View<'_>, rv: &View<'_>) -> Ordering {
+    match (lv, rv) {
         (View::Boolean(a), View::Boolean(b)) => a.cmp(b),
         (View::Num(a), View::Num(b)) => num_cmp(*a, *b),
         (View::DateTime(a), View::DateTime(b)) => datetime_cmp(a, b),
@@ -244,7 +282,7 @@ pub(crate) fn value_cmp(l: &Value, r: &Value) -> Ordering {
         (View::Bag(a), View::Bag(b)) => bag_cmp(a, b),
         (View::Tuple(a), View::Tuple(b)) => tuple_cmp(a, b),
         (View::Graph(a), View::Graph(b)) => a.cmp(b),
-        (View::Variant(a), View::Variant(b)) => a.cmp(b),
+        (View::Variant(a), View::Variant(b)) => variant_cmp(a, b),
         _ => lv.rank().cmp(&rv.rank()),
     }
 }
@@ -287,7 +325,7 @@ pub(crate) fn value_hash<H: Hasher>(v: &Value, state: &mut H) {
         View::Bag(b) => bag_hash(b, state),
         View::Tuple(t) => tuple_hash(t, state),
         View::Graph(g) => g.hash(state),
-        View::Variant(x) => x.hash(state),
+        View::Variant(x) => variant_hash(x, state),
     }
 }
 
@@ -472,5 +510,23 @@ mod tests {
                 assert_eq!(value_cmp(b, a), value_cmp(a, b).reverse(), "{a:?} {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn fractional_floats_map_to_short_decimals() {
+        assert_same(&list![0.1], &list![dec!(0.1)]);
+        assert_same(&bag![0.5, 0.25], &bag![dec!(0.25), dec!(0.50)]);
+        // The 28-digit decimal nearest 0.1's binary value is a different number.
+        assert_ne!(list![0.1], list![dec!(0.1000000000000000055511151231)]);
+    }
+
+    #[test]
+    fn hashing_a_huge_float_next_to_a_decimal_does_not_panic() {
+        // `Value::cmp` reaches `todo!()` for these, which `Hash` used to sort with.
+        assert_same(&bag![1e300, dec!(1.0)], &bag![dec!(1), 1e300]);
+        assert_same(
+            &tuple![("a", 1e300), ("a", dec!(1.0))],
+            &tuple![("a", dec!(1)), ("a", 1e300)],
+        );
     }
 }
