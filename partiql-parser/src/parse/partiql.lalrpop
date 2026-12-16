@@ -1183,6 +1183,17 @@ ExprPrecedence13: Synth<ast::Expr> = {
 }
 
 ExprPrecedence12: Synth<ast::Expr> = {
+    // `x IS [NOT] LABELED <label expression>` (SQL/PGQ §8.3). The lexer joins the keywords.
+    <lo:@L> <l:ExprPrecedence12> "IS_LABELED" <label:GraphLabelExpr> <hi:@R> =>
+       Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+           func: ast::GraphElementFn::IsLabeled { label, not: false },
+           args: vec![Box::new(l.data)],
+       }, lo..hi))),
+    <lo:@L> <l:ExprPrecedence12> "IS_NOT_LABELED" <label:GraphLabelExpr> <hi:@R> =>
+       Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+           func: ast::GraphElementFn::IsLabeled { label, not: true },
+           args: vec![Box::new(l.data)],
+       }, lo..hi))),
     // a character string type after IS is a type test, as for the other types IS tests
     <lo:@L> <l:ExprPrecedence12> "IS" <r:ExprPrecedence11> <hi:@R> =>? {
        match is_char_type_test(l.data, r.data, false) {
@@ -2668,6 +2679,8 @@ extern {
         "PARTITION" => lexer::Token::Partition(<&'input str>),
         "IGNORE_NULLS" => lexer::Token::IgnoreNulls,
         "RESPECT_NULLS" => lexer::Token::RespectNulls,
+        "IS_LABELED" => lexer::Token::IsLabeled,
+        "IS_NOT_LABELED" => lexer::Token::IsNotLabeled,
         "TRUE" => lexer::Token::True,
         "UNION" => lexer::Token::Union,
         "UNPIVOT" => lexer::Token::Unpivot,

@@ -580,6 +580,11 @@ pub enum Token<'input> {
     // following `NULLS` into these tokens.
     IgnoreNulls,
     RespectNulls,
+    // `IS LABELED` and `IS NOT LABELED`, the labeled predicate (SQL/PGQ §8.3). `LABELED` is not
+    // reserved; [`crate::lexer::NullTreatmentLexer`] joins it with the `IS` (and `NOT`) before
+    // it, so that `x IS LABELED A` is not read as `x IS LABELED` with the alias `A`.
+    IsLabeled,
+    IsNotLabeled,
     // `INTERVAL` is reserved: `INTERVAL -'1' DAY` must not read as a
     // subtraction from a variable named `interval`
     #[regex("(?i:Interval)")]
@@ -924,6 +929,8 @@ impl fmt::Display for Token<'_> {
             Token::EmbeddedDoc(txt) => write!(f, "<```{txt}```:DOC>"),
             Token::IgnoreNulls => write!(f, "IGNORE NULLS"),
             Token::RespectNulls => write!(f, "RESPECT NULLS"),
+            Token::IsLabeled => write!(f, "IS LABELED"),
+            Token::IsNotLabeled => write!(f, "IS NOT LABELED"),
             Token::EmptyEmbeddedDocQuote => write!(f, "<``:DOC>"),
             // keywords
             _ => {

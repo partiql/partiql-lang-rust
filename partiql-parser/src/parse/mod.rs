@@ -3565,6 +3565,93 @@ mod tests {
             assert!(parse_partiql("PROPERTY_EXISTS(x, 'p')").is_err());
         }
 
+        /// `x IS [NOT] LABELED <label expression>` (§8.3), with the label expression of a
+        /// pattern.
+        #[test]
+        fn is_labeled() {
+            let call = element_call("x IS LABELED Person");
+            let ast::GraphElementFn::IsLabeled { label, not } = call.func else {
+                panic!("IS LABELED");
+            };
+            assert!(!not);
+            assert!(matches!(label.node, ast::GraphMatchLabel::Name(_)));
+            assert!(matches!(&*call.args[0], ast::Expr::VarRef(_)));
+
+            let ast::GraphElementFn::IsLabeled { label, not } =
+                element_call("x is not labeled (A & !B) | %").func
+            else {
+                panic!("IS NOT LABELED");
+            };
+            assert!(not);
+            assert!(matches!(label.node, ast::GraphMatchLabel::Disjunction(_)));
+            assert!(matches!(
+                element_call("x IS LABELED !%").func,
+                ast::GraphElementFn::IsLabeled { label, .. }
+                    if matches!(label.node, ast::GraphMatchLabel::Negated(_))
+            ));
+
+            // A comment between the words, and a label that is not an alias.
+            assert_eq!(shape("x IS /* c */ LABELED A"), shape("x IS LABELED A"));
+            assert_eq!(
+                shape("x IS NOT -- c\n LABELED A"),
+                shape("x IS NOT LABELED A")
+            );
+            assert_eq!(
+                shape("SELECT x IS LABELED A FROM t"),
+                shape("SELECT (x IS LABELED A) FROM t")
+            );
+            assert_eq!(
+                shape("SELECT x IS LABELED A AS a FROM t"),
+                shape("SELECT (x IS LABELED A) AS a FROM t")
+            );
+            assert_eq!(
+                shape("SELECT * FROM t WHERE x IS LABELED A AND y IS NOT LABELED B"),
+                shape("SELECT * FROM t WHERE (x IS LABELED A) AND (y IS NOT LABELED B)")
+            );
+
+            for q in [
+                "SELECT x IS LABELED Person AS p FROM t",
+                "SELECT * FROM t WHERE x IS NOT LABELED (A & !B) | % AND y IS LABELED \"Q\"",
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        /// The joins leave every other `IS` alone.
+        #[test]
+        fn is_without_labeled() {
+            for q in [
+                "x IS NOT NULL",
+                "x IS NOT MISSING",
+                "x IS NOT INT",
+                "x IS NOT MAP",
+                "x IS NULL",
+            ] {
+                assert!(
+                    !matches!(parse_expr(q), ast::Expr::GraphElementCall(_)),
+                    "{q}"
+                );
+            }
+            parse!("SELECT labeled, directed, x.labeled FROM t");
+            parse!("SELECT x IS labeled_count FROM t");
+            parse!(r#"SELECT x IS "LABELED" FROM t"#);
+            parse!("SELECT lag(x) IGNORE NULLS OVER (ORDER BY y) FROM t");
+            assert!(parse_partiql("SELECT * FROM t WHERE x IS").is_err());
+            assert!(parse_partiql("SELECT * FROM t WHERE x IS NOT").is_err());
+            assert!(parse_partiql("SELECT x IS LABELED FROM t").is_err());
+            // A label named LABELED in an element pattern needs the colon form now.
+            syntax_error(
+                "SELECT * FROM (g MATCH (x IS LABELED))",
+                r#"token: "IS LABELED""#,
+            );
+            syntax_error(
+                "SELECT * FROM (g MATCH (x IS NOT LABELED))",
+                r#"token: "IS NOT LABELED""#,
+            );
+            parse!("SELECT * FROM (g MATCH (x:LABELED))");
+            parse!("SELECT * FROM (g MATCH (x IS Person))");
+        }
+
         #[test]
         fn no_labels() {
             parse!(r#"SELECT 1 FROM GRAPH_TABLE (my_graph MATCH ())"#);
