@@ -244,7 +244,7 @@ fn unsupported_path_variable_is_an_error() {
             contents,
             mode,
             "SELECT * FROM (g MATCH p = (x))",
-            "Not yet implemented: MATCH pattern path variables are not yet supported.",
+            "Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))`",
         );
     }
 }
