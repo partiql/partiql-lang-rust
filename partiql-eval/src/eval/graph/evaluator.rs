@@ -401,7 +401,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     .map_err(|what| self.graph.invalid_plan(what))?;
                 self.eval_series(steps, filters, path_mode, ctx)
             }
-            // The planner never nests graph patterns.
+            // Planning rejects a graph pattern nested in another (see `plan.rs`), so only a
+            // hand-built eval plan reaches this.
             PathPatternMatch::Graph(_) => Err(self
                 .graph
                 .invalid_plan("a graph pattern inside a path pattern")),
@@ -665,7 +666,7 @@ pub(crate) mod count_tests {
         graph: SimpleGraph,
         matcher: PathPatternMatch<StringGraphTypes>,
     ) -> (usize, crate::eval::graph::stats::MatchStats) {
-        let (rows, stats, error) = run_with_limit(graph, matcher, 0);
+        let (rows, stats, error) = run_with_limit(graph, matcher, usize::MAX);
         assert!(error.is_none(), "{error:?}");
         (rows.expect("rows"), stats)
     }
@@ -826,7 +827,7 @@ pub(crate) mod count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 1 of 1 exceeded the limit of 150000 graph bindings (max_graph_bindings)")
+            Some("path pattern 1 of 1 used more than 150000 units of graph matching work (max_graph_bindings)")
         );
         // The node scan spent 100,002 units, then the hub's list ran out the budget: each
         // step read costs one unit, and its WHERE one more.
@@ -874,9 +875,44 @@ pub(crate) mod count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 2 of 2 exceeded the limit of 1000000 graph bindings (max_graph_bindings)")
+            Some("path pattern 2 of 2 used more than 1000000 units of graph matching work (max_graph_bindings)")
         );
         assert_eq!(stats.work.get(), 8_000);
+    }
+
+    #[test]
+    fn a_node_scan_costs_two_units_per_matching_node() {
+        // (x) on 1,000 nodes: one unit to test each node and one to keep it.
+        use crate::eval::graph::plan::NodeMatch;
+        let scan = || {
+            let mut g = GraphBuilder::new();
+            for i in 0..1_000 {
+                g = g.node(format!("n{i}"), Vec::<String>::new(), None);
+            }
+            let matcher = PathPatternMatch::Node(NodeMatch {
+                binder: BindSpec("x".to_string()),
+                spec: node(None),
+            });
+            (g.build().expect("graph"), matcher)
+        };
+        let (g, matcher) = scan();
+        let (rows, stats, error) = run_with_limit(g, matcher, 2_000);
+        assert_eq!((rows, error), (Some(1_000), None));
+        assert_eq!(stats.work.get(), 2_000);
+
+        let (g, matcher) = scan();
+        let (rows, _, error) = run_with_limit(g, matcher, 1_999);
+        assert_eq!(rows, None);
+        assert_eq!(
+            error.as_deref(),
+            Some("path pattern 1 of 1 used more than 1999 units of graph matching work (max_graph_bindings)")
+        );
+
+        // `0` allows no work; it is not "no limit".
+        let (g, matcher) = scan();
+        let (rows, stats, _) = run_with_limit(g, matcher, 0);
+        assert_eq!(rows, None);
+        assert_eq!(stats.work.get(), 1);
     }
 
     #[test]
@@ -929,7 +965,7 @@ pub(crate) mod count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 2 of 2 exceeded the limit of 1000000 graph bindings (max_graph_bindings)")
+            Some("path pattern 2 of 2 used more than 1000000 units of graph matching work (max_graph_bindings)")
         );
         // It stopped partway through the probes, on the row that passed the limit.
         assert!(stats.join_rows_probed.get() < 2_000, "{stats:?}");
@@ -1116,7 +1152,7 @@ mod search_count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 1 of 1 exceeded the limit of 1000000 graph bindings (max_graph_bindings)")
+            Some("path pattern 1 of 1 used more than 1000000 units of graph matching work (max_graph_bindings)")
         );
     }
 
@@ -1160,7 +1196,7 @@ mod search_count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 1 of 1 exceeded the limit of 3000000 graph bindings (max_graph_bindings)")
+            Some("path pattern 1 of 1 used more than 3000000 units of graph matching work (max_graph_bindings)")
         );
         // One open choice per step, the other of its two edges, so the stack is as deep as the
         // path is long when it reaches its upper bound of 1,000 repetitions.

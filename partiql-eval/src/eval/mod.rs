@@ -145,18 +145,13 @@ impl EvalPlan {
                 result = Some(src.evaluate(input, ctx));
 
                 // Return on the first evaluation error in STRICT mode, and on a fatal one in
-                // either mode. The errors are taken from the context and checked here, so that
-                // every context stops on a fatal error.
-                if ctx.has_errors() {
-                    let errors = ctx.errors();
-                    if self.mode == EvaluationMode::Strict
-                        || errors.iter().any(EvaluationError::is_fatal)
-                    {
-                        return Err(EvalErr { errors });
-                    }
-                    for error in errors {
-                        ctx.add_error(error);
-                    }
+                // either mode.
+                if ctx.has_errors()
+                    && (self.mode == EvaluationMode::Strict || ctx.has_fatal_error())
+                {
+                    return Err(EvalErr {
+                        errors: ctx.errors(),
+                    });
                 }
 
                 let num_destinations = destinations.len();
@@ -202,16 +197,36 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
     fn add_error(&self, error: EvaluationError);
     /// Whether any error is recorded.
     fn has_errors(&self) -> bool;
-    /// Takes the recorded errors, in the order they were added, leaving none. The evaluator
-    /// takes them after each plan operator to check for a fatal error, and adds back the
-    /// others, so an implementation must remove what it returns.
+    /// The recorded errors, in the order they were added.
     fn errors(&self) -> Vec<EvaluationError>;
 
+    /// Whether a recorded error is fatal ([`EvaluationError::is_fatal`]). The evaluator checks
+    /// this after each plan operator, and a graph match before each evaluation.
+    ///
+    /// The default takes the errors with [`EvalContext::errors`] and adds them back with
+    /// [`EvalContext::add_error`], so it is right only for a context whose `errors` removes
+    /// what it returns. A context whose `errors` returns a copy must override it.
+    fn has_fatal_error(&self) -> bool {
+        if !self.has_errors() {
+            return false;
+        }
+        let errors = self.errors();
+        let fatal = errors.iter().any(EvaluationError::is_fatal);
+        for error in errors {
+            self.add_error(error);
+        }
+        fatal
+    }
+
     /// The most work the graph patterns of one query may do, together, before it stops with
-    /// [`EvaluationError::GraphBindingLimitExceeded`]. Work is weighted by width: a node tested
-    /// or an edge read costs one unit, a path kept costs its length, a joined row its number of
-    /// path patterns, a join key the positions it reads, and each WHERE evaluated the number of
-    /// variables the pattern declares. `0` means no limit, for trusted callers only.
+    /// [`EvaluationError::GraphBindingLimitExceeded`]. Work is counted in units: nodes tested,
+    /// edges read, paths kept (a path costs its length), element WHERE clauses evaluated, and
+    /// join rows built and probed (a joined row costs one unit per path pattern in it). A node
+    /// scan, as in `MATCH (x)`, costs up to 2 units per node: one to test it and one to keep it.
+    ///
+    /// The budget is per query: graph matches in subqueries and lateral items, as in
+    /// `FROM t, GRAPH_TABLE (t.g MATCH ...)`, share it through [`EvalContext::graph_work`].
+    /// `usize::MAX` is in effect no limit, for trusted callers only; `0` allows no work.
     fn max_graph_bindings(&self) -> usize {
         DEFAULT_MAX_GRAPH_BINDINGS
     }
@@ -233,7 +248,8 @@ pub struct GraphWork {
 }
 
 impl GraphWork {
-    /// A counter with `limit` as its most work; `0` means no limit.
+    /// A counter with `limit` as its most work: `usize::MAX` is in effect no limit, and `0`
+    /// allows no work.
     pub fn new(limit: usize) -> Self {
         GraphWork {
             used: Cell::new(0),
@@ -247,18 +263,18 @@ impl GraphWork {
         match self.used.get().checked_add(units) {
             Some(total) => {
                 self.used.set(total);
-                self.limit == 0 || total <= self.limit
+                total <= self.limit
             }
             None => {
                 self.used.set(usize::MAX);
-                self.limit == 0
+                self.limit == usize::MAX
             }
         }
     }
 
     /// Whether the work has passed the limit.
     pub fn exceeded(&self) -> bool {
-        self.limit != 0 && self.used.get() > self.limit
+        self.used.get() > self.limit
     }
 
     /// The work spent so far.
@@ -266,7 +282,7 @@ impl GraphWork {
         self.used.get()
     }
 
-    /// The most work allowed; `0` means no limit.
+    /// The most work allowed.
     pub fn limit(&self) -> usize {
         self.limit
     }
@@ -392,6 +408,7 @@ impl<C: EvalContext> EvalContext for GraphLimitContext<C> {
             fn has_errors(&self) -> bool;
             fn errors(&self) -> Vec<EvaluationError>;
             fn graph_work(&self) -> Option<&GraphWork>;
+            fn has_fatal_error(&self) -> bool;
         }
     }
 
@@ -428,6 +445,10 @@ impl EvalContext for BasicContext<'_> {
 
     fn errors(&self) -> Vec<EvaluationError> {
         self.errors.take()
+    }
+
+    fn has_fatal_error(&self) -> bool {
+        self.errors.borrow().iter().any(EvaluationError::is_fatal)
     }
 }
 
@@ -467,6 +488,7 @@ impl EvalContext for NestedContext<'_> {
             fn add_error(&self, error: EvaluationError);
             fn has_errors(&self) -> bool;
             fn errors(&self) -> Vec<EvaluationError>;
+            fn has_fatal_error(&self) -> bool;
             fn max_graph_bindings(&self) -> usize;
             fn graph_work(&self) -> Option<&GraphWork>;
         }
@@ -484,14 +506,18 @@ mod graph_work_tests {
         assert!(work.charge(6));
         assert!(!work.charge(1));
         assert_eq!(work.used(), 11);
-        // A total that does not fit counts as past the limit, and never wraps.
+        // A total that does not fit never wraps; under the largest limit, in effect none, it
+        // stays within it.
         let work = GraphWork::new(usize::MAX);
         assert!(work.charge(usize::MAX));
-        assert!(!work.charge(1));
-        assert_eq!(work.used(), usize::MAX);
-        // 0 means no limit.
-        let work = GraphWork::new(0);
-        assert!(work.charge(usize::MAX));
         assert!(work.charge(1));
+        assert_eq!(work.used(), usize::MAX);
+        let work = GraphWork::new(usize::MAX - 1);
+        assert!(work.charge(usize::MAX - 1));
+        assert!(!work.charge(2));
+        // 0 allows no work.
+        let work = GraphWork::new(0);
+        assert!(work.charge(0));
+        assert!(!work.charge(1));
     }
 }

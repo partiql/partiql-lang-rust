@@ -30,7 +30,7 @@ pub struct SimpleGraphEngine<'o> {
     pub(crate) index: Rc<GraphIndex>,
     /// The work done so far.
     pub(crate) stats: MatchStats,
-    /// The most work allowed; `0` means no limit.
+    /// The most work allowed.
     limit: usize,
     /// The work counter of the whole query, when the engine runs inside one: its limit then
     /// applies to the work of every graph match of the query together.
@@ -58,7 +58,7 @@ impl<'o> SimpleGraphEngine<'o> {
             graph: g,
             index,
             stats: MatchStats::default(),
-            limit: 0,
+            limit: usize::MAX,
             shared: None,
             pattern: Cell::new((0, 1)),
             stopped: Cell::new(None),
@@ -68,7 +68,7 @@ impl<'o> SimpleGraphEngine<'o> {
         }
     }
 
-    /// This engine with `limit` as its most work; `0` means no limit.
+    /// This engine with `limit` as its most work.
     pub fn with_limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
@@ -316,7 +316,7 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
         MatchStats::add(&self.stats.work, units);
         let over = match self.shared {
             Some(work) => !work.charge(units),
-            None => self.limit != 0 && self.stats.work.get() > self.limit,
+            None => self.stats.work.get() > self.limit,
         };
         if over {
             return Err(self.over_limit());
@@ -329,7 +329,7 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
     }
 
     fn reserve_product(&self, a: usize, b: usize) -> Result<(), Stop> {
-        if self.limit != 0 && product_exceeds(self.used(), a, b, self.limit) {
+        if product_exceeds(self.used(), a, b, self.limit) {
             return Err(self.over_limit());
         }
         Ok(())

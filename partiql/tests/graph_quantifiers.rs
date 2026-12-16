@@ -166,8 +166,8 @@ fn rows(graph: &Value, query: &str, strict: bool) -> Vec<Value> {
     let sys = SystemContext {
         now: DateTime::from_system_now_utc(),
     };
-    let ctx =
-        BasicContext::new(tuple![("g", graph.clone())].into(), sys).with_max_graph_bindings(0);
+    let ctx = BasicContext::new(tuple![("g", graph.clone())].into(), sys)
+        .with_max_graph_bindings(usize::MAX);
     let result = plan
         .execute(&ctx)
         .unwrap_or_else(|e| panic!("`{query}`: {:?}", e.errors));
@@ -353,7 +353,7 @@ fn a_limited_search_succeeds_or_stops_with_the_limit() {
             Err(e) => {
                 assert_eq!(
                     e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
-                    vec![format!("path pattern 1 of 1 exceeded the limit of {limit} graph bindings (max_graph_bindings)")]
+                    vec![format!("path pattern 1 of 1 used more than {limit} units of graph matching work (max_graph_bindings)")]
                 );
                 // It stops on the charge that passes the limit: no charge here is above 64
                 // units, the size of a stored path of 10 edges and its names.
