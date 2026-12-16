@@ -94,10 +94,13 @@ fn written(parts: &[CustomTypePart]) -> Result<Option<Written>, DatetimeError> {
     }))
 }
 
-/// The type `ty` tests in `<expr> IS [NOT] <ty>`, for `DATE`, `TIME` and `TIMESTAMP`
-/// (`WITHOUT TIME ZONE` is the same as the bare type). In the plan, [`Type::TimeType`] and
-/// [`Type::TimestampType`] in an `IS` match a value with or without a time zone, as in the
-/// reference results. `Err` names a type that has no plan yet.
+/// The type `ty` tests in `<expr> IS [NOT] <ty>`, for `DATE`, `TIME` and `TIMESTAMP`. In the
+/// plan, [`Type::TimeType`] and [`Type::TimestampType`] in an `IS` match a value with or without
+/// a time zone, as in the reference results. `Err` names a type that has no plan yet.
+///
+/// An explicit `WITHOUT TIME ZONE` on the tested type is the same as the bare type, so it too
+/// matches a value with a time zone: the reference results plan `IS TIME WITHOUT TIME ZONE` as
+/// the same test as `IS TIME`. No shared case covers that form yet.
 pub(super) fn is_type(ty: &ast::Type) -> Result<Type, DatetimeError> {
     let nyi = |what: &str| Err(DatetimeError::NotYetImplemented(what.to_string()));
     let ast::Type::CustomType(custom) = ty else {
