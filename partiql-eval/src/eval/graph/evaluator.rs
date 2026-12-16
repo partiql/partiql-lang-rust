@@ -309,13 +309,20 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
         let path_of = |row: &MatchRow, p: usize| paths[p].bindings.get_index(row[p] as usize);
         if match_mode == MatchMode::DifferentEdges {
-            // §10.4 GR 4 and 8: no edge is bound at two positions.
+            // §10.4 GR 4 and 8: no edge is bound at two positions, among every edge of the
+            // match: named, anonymous and the elements of group variables. Each edge read costs
+            // one unit.
+            let mut stopped = false;
             rows.retain(|row| {
                 let mut edges: SmallVec<[&GT::EdgeId; 8]> = SmallVec::new();
                 for p in 0..count {
                     if let Some(path) = path_of(row, p) {
                         edges.extend(path.tail.iter().map(|(e, _)| e));
                     }
+                }
+                if stopped || self.graph.charge(edges.len()).is_err() {
+                    stopped = true;
+                    return false;
                 }
                 if edges.len() <= 8 {
                     (1..edges.len()).all(|i| !edges[..i].contains(&edges[i]))
@@ -324,6 +331,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     edges.iter().all(|e| seen.insert(*e))
                 }
             });
+            if stopped {
+                return Err(Stop);
+            }
         }
         if let ValueFilter::Filter(_) = filter {
             // §10.4 GR 9b: the graph pattern's WHERE sees every variable of the match.

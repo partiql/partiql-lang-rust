@@ -1897,3 +1897,43 @@ fn aggregate_errors() {
         }
     }
 }
+
+#[test]
+fn different_edges_over_groups() {
+    // §10.4 GR 4: DIFFERENT EDGES compares every edge of a match, those a group variable binds
+    // included. Each row pairs a path of one or two transfers from Scott with one transfer
+    // that is not on it.
+    let scott = "(a WHERE a.owner = 'Scott')";
+    let count = |mode: &str| {
+        gpml_rows(&format!(
+            "SELECT VALUE 1 FROM (g MATCH {mode} {scott} -[e:Transfer]->{{1,2}} (b), (c) -[f:Transfer]-> (d))"
+        ))
+        .matches('1')
+        .count()
+    };
+    // Three paths (t1; t1 t2; t1 t7) and 8 transfers: 24 pairs, of which 5 reuse an edge.
+    assert_eq!(count("REPEATABLE ELEMENTS"), 24);
+    assert_eq!(count("DIFFERENT EDGES"), 19);
+    // The check costs one unit per edge of each joined row: 8 rows with 2 edges and 16 with 3,
+    // 64 in all. The 5 rows it drops hold 9 elements of `e` that no longer need listing, so
+    // the match costs 55 more than without the check.
+    let least = |mode_name: &str| {
+        let query = format!(
+            "SELECT VALUE 1 FROM (g MATCH {mode_name} {scott} -[e:Transfer]->{{1,2}} (b), (c) -[f:Transfer]-> (d))"
+        );
+        let (mut lo, mut hi) = (1usize, 100_000usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if run_with_limit(mode(false), &query, mid).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+    assert_eq!(
+        least("DIFFERENT EDGES"),
+        least("REPEATABLE ELEMENTS") + 64 - 9
+    );
+}
