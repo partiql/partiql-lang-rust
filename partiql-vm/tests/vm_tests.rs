@@ -897,16 +897,19 @@ fn strict_aggregate_inputs() {
 /// time zone of a timestamp without one), is an error (permissive mode gives MISSING).
 #[test]
 fn strict_extract_of_no_datetime() {
-    for query in ["EXTRACT(YEAR FROM 1)", "EXTRACT(HOUR FROM 'a')"] {
+    for (query, name) in [
+        ("EXTRACT(YEAR FROM 1)", "no datetime: INT\""),
+        ("EXTRACT(HOUR FROM 'a')", "no datetime: STRING\""),
+    ] {
         let err = strict_error(query);
-        assert!(err.contains("no datetime"), "{query}: {err}");
+        assert!(err.contains(name), "{query}: {err}");
     }
     for query in [
         "EXTRACT(TIMEZONE_HOUR FROM `2000T`)",
         "EXTRACT(TIMEZONE_MINUTE FROM `2000-01-01T00:00-00:00`)",
     ] {
         let err = strict_error(query);
-        assert!(err.contains("without it"), "{query}: {err}");
+        assert!(err.contains("without it: TIMESTAMP\""), "{query}: {err}");
     }
     assert_eq!(strict_error("EXTRACT(YEAR FROM `2000T`)"), "None");
 }
