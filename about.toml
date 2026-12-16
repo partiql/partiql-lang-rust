@@ -20,6 +20,9 @@ accepted = [
     "CC0-1.0",
     "ISC",
     "Zlib",
-    "Unicode-3.0",
-    "CDLA-Permissive-2.0"
+    "Unicode-3.0"
 ]
+
+# Per-crate additions to `accepted`, matching the `exceptions` in `deny.toml`
+[webpki-root-certs]
+accepted = ["CDLA-Permissive-2.0"]

@@ -48,8 +48,11 @@ thiserror = "1.0"
 nu-ansi-term = "0.50"
 reedline = "0.48.0"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
-# `curl()`: rustls (aws-lc-rs provider) with the OS trust store rather than the
-# bundled, CDLA-licensed webpki roots.
+# `curl()`: rustls with the OS trust store (`platform-verifier`) rather than the
+# bundled, CDLA-licensed webpki roots. The crypto provider is aws-lc-rs, which builds
+# C code: `_aws-lc-rs` is ureq's own (underscore-private) feature for it, as its
+# `rustls` feature uses. ureq 3.6 dropped its ring feature, and rustls deprecates
+# `ring::default_provider` (no post-quantum key exchange), so ring isn't an option.
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "_aws-lc-rs", "platform-verifier"] }
 
 [dev-dependencies]
