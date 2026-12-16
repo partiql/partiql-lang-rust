@@ -18,11 +18,6 @@
 //! range (`INTERVAL '1 24' DAY TO HOUR`) is of the form and is not checked here: the
 //! partiql-tests conformance cases have such literals fail at evaluation. A qualifier of a kind
 //! this module does not know (the AST's enums are non-exhaustive) is not implemented.
-//!
-//! The walk over a written type ([`check_type`], [`check_type_call`]) also checks its character
-//! string lengths ([`super::types::char_length`]), as an invalid type like a qualifier out of
-//! order, so that one walk visits every `MAP` key and value and custom type parameter; a length
-//! error comes back as [`IntervalError::Invalid`], the invalid-type case.
 
 use partiql_ast::ast;
 
@@ -137,42 +132,29 @@ pub(super) fn check_qualifier(q: &ast::IntervalQualifier) -> Result<(), Interval
     fields(q).map(|_| ())
 }
 
-/// Checks the interval qualifiers and character string lengths in a written type, a `MAP`'s key
-/// and value types and a custom type's type parameters included; the error of the first one not
-/// accepted, in written order.
+/// Checks the interval qualifiers in a written type, a `MAP`'s key and value types and a custom
+/// type's type parameters included; the error of the first one not accepted, in written order.
 pub(super) fn check_type(t: &ast::Type) -> Result<(), IntervalError> {
-    check(vec![Node::Type(t)], Qualifiers::Checked)
+    check(vec![Node::Type(t)])
 }
 
-/// Checks the interval qualifiers and character string lengths in the arguments of a type
-/// written as a call (`foo(INT, INTERVAL YEAR TO DAY)`): its type arguments, positional or named,
-/// and those of a call among its arguments (`foo(bar(INTERVAL YEAR TO DAY))`); the error of the
-/// first one not accepted, in written order.
+/// Checks the interval qualifiers in the arguments of a type written as a call
+/// (`foo(INT, INTERVAL YEAR TO DAY)`): its type arguments, positional or named, and those of a
+/// call among its arguments (`foo(bar(INTERVAL YEAR TO DAY))`); the error of the first one not
+/// accepted, in written order.
 pub(super) fn check_type_call(c: &ast::Call) -> Result<(), IntervalError> {
-    check(args(c).collect(), Qualifiers::Checked)
+    check(args(c).collect())
 }
 
-/// Why a call is invalid, if a character string length in its own type arguments is, interval
-/// qualifiers aside: e.g. `CAN_CAST(x AS VARCHAR(0))` or `f(t: CHAR(1.5))`. Calls among its
-/// arguments are not looked into: each reports its own when it is planned.
-pub(super) fn invalid_char_length_in_call(c: &ast::Call) -> Option<String> {
-    let own = c.args.iter().filter_map(|a| match &a.node {
-        ast::CallArg::PositionalType(t) => Some(Node::Type(t)),
-        ast::CallArg::NamedType(n) => Some(Node::Type(&n.ty)),
-        _ => None,
-    });
-    invalid(check(own.collect(), Qualifiers::Skipped))
-}
-
-/// Why a written type is invalid, if one of its interval qualifiers or character string lengths
-/// is (see [`check_type`]); the planners report this as an invalid type. A qualifier this planner
-/// does not know is not an invalid one, and is left to the caller's own handling of the type.
+/// Why a written type is invalid, if one of its interval qualifiers is (see [`check_type`]);
+/// the planners report this as an invalid type. A qualifier this planner does not know is not
+/// an invalid one, and is left to the caller's own handling of the type.
 pub(super) fn invalid_in_type(t: &ast::Type) -> Option<String> {
     invalid(check_type(t))
 }
 
-/// Why a type written as a call is invalid, if an interval qualifier or a character string
-/// length in its arguments is (see [`check_type_call`] and [`invalid_in_type`]).
+/// Why a type written as a call is invalid, if an interval qualifier in its arguments is (see
+/// [`check_type_call`] and [`invalid_in_type`]).
 pub(super) fn invalid_in_type_call(c: &ast::Call) -> Option<String> {
     invalid(check_type_call(c))
 }
@@ -182,13 +164,6 @@ fn invalid(r: Result<(), IntervalError>) -> Option<String> {
         Err(IntervalError::Invalid(why)) => Some(why),
         _ => None,
     }
-}
-
-/// Whether a walk checks interval qualifiers as well as character string lengths.
-#[derive(Clone, Copy, PartialEq)]
-enum Qualifiers {
-    Checked,
-    Skipped,
 }
 
 /// A node the check visits: a type, or a call written where a type is.
@@ -212,25 +187,14 @@ fn args(c: &ast::Call) -> impl DoubleEndedIterator<Item = Node<'_>> {
     })
 }
 
-/// Checks the character string lengths under `first` (in order), and the interval qualifiers
-/// too when `qualifiers` is [`Qualifiers::Checked`]. The walk keeps its own stack rather than
+/// Checks the qualifiers under `first` (in order). The walk keeps its own stack rather than
 /// recursing, as types and calls nest as deep as the text does.
-fn check(first: Vec<Node<'_>>, qualifiers: Qualifiers) -> Result<(), IntervalError> {
-    let length = |n: &ast::CharLength| {
-        super::types::char_length(n)
-            .map(|_| ())
-            .map_err(IntervalError::Invalid)
-    };
+fn check(first: Vec<Node<'_>>) -> Result<(), IntervalError> {
     // The stack's top is the next node in written order.
     let mut pending: Vec<Node<'_>> = first.into_iter().rev().collect();
     while let Some(node) = pending.pop() {
         match node {
-            Node::Type(ast::Type::IntervalType(q)) if qualifiers == Qualifiers::Checked => {
-                check_qualifier(q)?
-            }
-            Node::Type(
-                ast::Type::CharacterType(Some(n)) | ast::Type::CharacterVaryingType(Some(n)),
-            ) => length(n)?,
+            Node::Type(ast::Type::IntervalType(q)) => check_qualifier(q)?,
             // Pushed in reverse, so that the key is checked before the value.
             Node::Type(ast::Type::MapType(k, v)) => pending.extend([Node::Type(v), Node::Type(k)]),
             Node::Type(ast::Type::CustomType(c)) => {

@@ -242,11 +242,9 @@ fn type_to_str(ty: &ast::Type) -> String {
             .collect::<Vec<_>>()
             .join(" "),
         Type::CharacterType(None) => "CHAR".to_string(),
-        Type::CharacterType(Some(n)) => format!("CHAR({})", n.params.join(", ")),
+        Type::CharacterType(Some(n)) => format!("CHAR({n})"),
         Type::CharacterVaryingType(None) => "CHARACTER VARYING".to_string(),
-        Type::CharacterVaryingType(Some(n)) => {
-            format!("CHARACTER VARYING({})", n.params.join(", "))
-        }
+        Type::CharacterVaryingType(Some(n)) => format!("CHARACTER VARYING({n})"),
         _ => format!("{ty:?}"),
     }
 }

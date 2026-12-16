@@ -83,8 +83,10 @@ pub(crate) fn of_type(t: &ast::Type) -> Result<PartiqlShape, TypeError> {
         T::RealType => named("REAL", &[]),
         T::DoublePrecisionType => Ok(PartiqlShape::of(Static::Float64)),
         T::TimestampType => named("TIMESTAMP", &[]),
-        T::CharacterType(n) => named("CHAR", &written_length(n)?),
-        T::CharacterVaryingType(n) => named("VARCHAR", &written_length(n)?),
+        T::CharacterType(n) => named("CHAR", &n.map(u64::from).into_iter().collect::<Vec<_>>()),
+        T::CharacterVaryingType(n) => {
+            named("VARCHAR", &n.map(u64::from).into_iter().collect::<Vec<_>>())
+        }
         T::StringType => named("STRING", &[]),
         T::BlobType => named("BLOB", &[]),
         T::ClobType => named("CLOB", &[]),
@@ -323,64 +325,6 @@ fn time_precision_out_of_range() -> TypeError {
 
 fn with_params(ty: Static, params: TypeParams) -> PartiqlShape {
     builder().new_static_with_params(ty, params)
-}
-
-/// The length of a character string type, if one is written, as its one parameter.
-fn written_length(n: &Option<ast::CharLength>) -> Result<Vec<u64>, TypeError> {
-    Ok(match n {
-        None => vec![],
-        Some(n) => vec![u64::from(char_length(n).map_err(TypeError::Invalid)?)],
-    })
-}
-
-/// The length of a character string type written as `length`: one unsigned integer from 1 to
-/// 2147483647. `Err` says why it is not one, an invalid type; the messages name no type, as the
-/// spelling written is not kept, and are the other planner's.
-pub(super) fn char_length(length: &ast::CharLength) -> Result<u32, String> {
-    let written = || clip_length(&length.params.join(", "));
-    match length.params.as_slice() {
-        [p] if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-            let digits = p.trim_start_matches('0');
-            // a length of more digits than the largest has is out of range, and is not parsed,
-            // so that no length overflows
-            let n = if digits.len() > MAX_DIGITS {
-                None
-            } else if digits.is_empty() {
-                Some(0)
-            } else {
-                digits.parse::<u64>().ok()
-            };
-            match n {
-                // in range, so it fits a `u32`
-                Some(n) if (1..=MAX_LENGTH).contains(&n) => Ok(n as u32),
-                _ => Err(format!(
-                    "a character string length must be from 1 to {MAX_LENGTH}, not `{}`",
-                    written()
-                )),
-            }
-        }
-        [_] => Err(format!(
-            "a character string length must be an unsigned integer, not `{}`",
-            written()
-        )),
-        _ => Err(format!(
-            "a character string type takes one length, not `{}`",
-            written()
-        )),
-    }
-}
-
-/// The number of digits of the largest length, 2147483647.
-const MAX_DIGITS: usize = (MAX_LENGTH.ilog10() + 1) as usize;
-
-/// The text of a length in a message, cut to its first 32 characters (with `...`) when longer;
-/// the same in both planners, so that they give the same messages.
-fn clip_length(text: &str) -> String {
-    const CLIP: usize = 32;
-    match text.char_indices().nth(CLIP) {
-        Some((i, _)) => format!("{}...", &text[..i]),
-        None => text.to_string(),
-    }
 }
 
 /// A literal type parameter: a non-negative integer.

@@ -28,133 +28,19 @@ fn test_plan_non_existent_fns() {
     );
 }
 
-// A character string length that is not one unsigned integer from 1 to 2147483647 parses and is
-// a lowering error, in every position a type is written in, nested in a MAP too.
+// A character string length of 0 parses (it is one unsigned integer) and is a lowering error in
+// a CAST target; in the positions with no lowering yet (IS, MAP, CAN_CAST, ...) lowering fails
+// too.
 #[test]
-fn invalid_character_string_length_is_a_lowering_error() {
+fn zero_character_string_length_is_a_lowering_error() {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let lower = |text: &str| {
-        let parsed = partiql_parser::Parser::default()
-            .parse(text)
-            .unwrap_or_else(|e| panic!("{text}: {e:?}"));
-        LogicalPlanner::new(&catalog)
-            .lower(&parsed)
-            .map(|_| ())
-            .map_err(|e| e.errors)
-    };
-    let range =
-        |n: &str| format!("a character string length must be from 1 to 2147483647, not `{n}`");
-    let integer =
-        |n: &str| format!("a character string length must be an unsigned integer, not `{n}`");
-    let one = |n: &str| format!("a character string type takes one length, not `{n}`");
-    let huge = "9".repeat(28);
-    for (text, message) in [
-        ("CAST(5 AS VARCHAR(1.5))".to_string(), integer("1.5")),
-        ("CAST(5 AS VARCHAR(0))".to_string(), range("0")),
-        ("CAST(5 AS VARCHAR(3, 4))".to_string(), one("3, 4")),
-        ("CAST(5 AS VARCHAR(a))".to_string(), integer("a")),
-        ("CAST(5 AS CHAR(-1))".to_string(), integer("-1")),
-        ("CAST(5 AS CHARACTER(+3))".to_string(), integer("+3")),
-        ("CAST(5 AS CHAR VARYING(1e2))".to_string(), integer("1e2")),
-        (
-            "CAST(5 AS CHARACTER VARYING(2147483648))".to_string(),
-            range("2147483648"),
-        ),
-        (
-            "CAST(5 AS VARCHAR(18446744073709551616))".to_string(),
-            range("18446744073709551616"),
-        ),
-        (format!("CAST(5 AS VARCHAR({huge}))"), range(&huge)),
-        ("CAST(5 AS MAP<STRING, CHAR(0)>)".to_string(), range("0")),
-        (
-            "CAST(5 AS MAP<STRING, MAP<VARCHAR(1.5), INT>>)".to_string(),
-            integer("1.5"),
-        ),
-        ("5 IS VARCHAR(0)".to_string(), range("0")),
-        ("5 IS NOT CHAR(1.5)".to_string(), integer("1.5")),
-        ("5 IS MAP<CHAR VARYING(3, 4), INT>".to_string(), one("3, 4")),
-        ("CAN_CAST(5 AS VARCHAR(0))".to_string(), range("0")),
-        ("CAN_LOSSLESS_CAST(5 AS CHAR(a))".to_string(), integer("a")),
-        ("TRY_CAST(5 AS VARCHAR(-1))".to_string(), integer("-1")),
-        ("f(t: CHARACTER(1e2))".to_string(), integer("1e2")),
-        // a length past 32 characters is clipped, as in the other planner
-        (
-            "CAST(5 AS VARCHAR(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12))".to_string(),
-            one("1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1..."),
-        ),
-        (
-            "CAST(5 AS CHARACTER VARYING(a_very_long_name_that_goes_past_32_chars))".to_string(),
-            integer("a_very_long_name_that_goes_past_..."),
-        ),
-    ] {
-        let errs = lower(&text).expect_err(&text);
-        assert!(
-            errs.iter()
-                .any(|e| matches!(e, AstTransformError::Unknown(m) if *m == message)),
-            "{text}: {errs:?}"
-        );
-        assert!(
-            errs.iter()
-                .any(|e| e.to_string() == format!("Lowering error: {message}")),
-            "{text}: {errs:?}"
-        );
-    }
-    // a valid length still lowers, leading zeros and the largest length included
+    let message = "a character string length must be from 1 to 2147483647";
     for text in [
-        "CAST('a' AS VARCHAR(03))",
-        "CAST('a' AS CHAR(2147483647))",
-        "CAST('a' AS CHARACTER VARYING(1))",
+        "CAST(5 AS VARCHAR(0))",
+        "CAST(5 AS CHAR(0))",
+        "CAST(5 AS CHARACTER VARYING(0))",
+        "cast(5 as char varying(0))",
     ] {
-        let lowered = lower(text);
-        assert!(lowered.is_ok(), "{text}: {lowered:?}");
-    }
-}
-
-// Every statement shape of the partiql-tests character string StaticAnalysisFail cases (each
-// spelling, each position, each kind of invalid length) parses, and then fails in lowering with
-// the length error, not at parse: the generated conformance tests cannot show the stage, as they
-// also pass when a statement does not parse.
-#[test]
-fn invalid_character_string_lengths_fail_in_lowering_not_at_parse() {
-    let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let lengths = [
-        "-1",
-        "+3",
-        "a",
-        "1.5",
-        "1e2",
-        "3, 4",
-        "0",
-        "2147483648",
-        "18446744073709551616",
-        "99999999999999999999",
-    ];
-    let one_word = ["CHAR", "CHARACTER", "VARCHAR", "char", "varchar"];
-    let two_word = ["CHAR VARYING", "CHARACTER VARYING", "character varying"];
-    let mut statements = vec![];
-    for len in lengths {
-        for ty in one_word.iter().chain(&two_word) {
-            let ty = format!("{ty}({len})");
-            statements.extend([
-                format!("CAST(5 AS {ty})"),
-                format!("CAST(5 AS MAP<{ty}, INT>)"),
-                format!("CAST(5 AS MAP<STRING, {ty}>)"),
-                format!("5 IS MAP<{ty}, INT>"),
-                format!("5 IS MAP<STRING, {ty}>"),
-                format!("CAN_CAST(5 AS {ty})"),
-                format!("CAN_LOSSLESS_CAST(5 AS {ty})"),
-                format!("TRY_CAST(5 AS {ty})"),
-                format!("CAN_CAST(5 AS MAP<{ty}, INT>)"),
-                format!("f(t: {ty})"),
-            ]);
-        }
-        for ty in one_word {
-            statements.push(format!("5 IS {ty}({len})"));
-            statements.push(format!("5 IS NOT {ty}({len})"));
-        }
-    }
-    assert_eq!(statements.len(), 10 * (8 * 10 + 5 * 2));
-    for text in &statements {
         let parsed = partiql_parser::Parser::default()
             .parse(text)
             .unwrap_or_else(|e| panic!("{text} must parse: {:?}", e.errors));
@@ -164,12 +50,31 @@ fn invalid_character_string_lengths_fail_in_lowering_not_at_parse() {
             .errors;
         assert!(
             errs.iter()
-                .any(|e| matches!(e, AstTransformError::Unknown(m)
-                if m.starts_with("a character string length must be ")
-                    || m.starts_with("a character string type takes one length"))),
+                .any(|e| matches!(e, AstTransformError::Unknown(m) if m == message)),
             "{text}: {errs:?}"
         );
     }
+    for text in [
+        "5 IS VARCHAR(0)",
+        "5 IS NOT CHAR(0)",
+        "CAST(5 AS MAP<VARCHAR(0), INT>)",
+        "CAN_CAST(5 AS VARCHAR(0))",
+        "TRY_CAST(5 AS CHAR(0))",
+        "f(t: CHARACTER(0))",
+    ] {
+        let parsed = partiql_parser::Parser::default()
+            .parse(text)
+            .unwrap_or_else(|e| panic!("{text} must parse: {:?}", e.errors));
+        assert!(
+            LogicalPlanner::new(&catalog).lower(&parsed).is_err(),
+            "{text}"
+        );
+    }
+    // a valid length still lowers
+    let parsed = partiql_parser::Parser::default()
+        .parse("CAST('a' AS VARCHAR(1))")
+        .unwrap();
+    assert!(LogicalPlanner::new(&catalog).lower(&parsed).is_ok());
 }
 
 // A CAST to a type that has no plan yet, and any other call with a type argument, is not

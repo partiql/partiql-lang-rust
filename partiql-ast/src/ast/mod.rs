@@ -1185,19 +1185,18 @@ pub enum Type {
     RealType,
     DoublePrecisionType,
     TimestampType,
-    /// `CHAR [(<length>)]` or `CHARACTER [(<length>)]`; `None` when no length is written. The
-    /// length is kept as written, valid or not (see [`CharLength`]). It pretty-prints as
-    /// `CHAR [(<length>)]`, which parses back to it as a cast form's target, a named argument of
-    /// any call, after IS and as a MAP key or value type, the positions the parser builds it in.
-    CharacterType(Option<CharLength>),
+    /// `CHAR [(<length>)]` or `CHARACTER [(<length>)]`; `None` when no length is written. It
+    /// pretty-prints as `CHAR [(<length>)]`, which parses back to it as a cast form's target, a
+    /// named argument of any call, after IS and as a MAP key or value type, the positions the
+    /// parser builds it in.
+    CharacterType(Option<u32>),
     /// `VARCHAR [(<length>)]`, `CHAR VARYING [(<length>)]` or `CHARACTER VARYING [(<length>)]`,
-    /// one shape for every spelling; `None` when no length is written. The length is kept as
-    /// written, valid or not (see [`CharLength`]). It pretty-prints as
+    /// one shape for every spelling; `None` when no length is written. It pretty-prints as
     /// `CHARACTER VARYING [(<length>)]`, which parses back to it as a cast form's target, a named
     /// argument of any call and a MAP key or value type, and as `VARCHAR [(<length>)]` after IS, where
     /// two words read as a type and an alias. (A positional type argument takes no two-word
     /// type.)
-    CharacterVaryingType(Option<CharLength>),
+    CharacterVaryingType(Option<u32>),
     MissingType,
     StringType,
     SymbolType,
@@ -1217,28 +1216,6 @@ pub enum Type {
     MapType(Box<Type>, Box<Type>),
 
     CustomType(CustomType),
-}
-
-/// The length of a character string type as written, `<length>` in `CHAR(<length>)` or
-/// `VARCHAR(<length>)`: the source text of each comma-separated parameter, e.g. `["3"]` for
-/// `VARCHAR(3)` and `["3", "4"]` for `VARCHAR(3, 4)`. The parser keeps any length that is written
-/// as parameters (an empty `()` is a syntax error); a valid length, one unsigned integer from 1
-/// to 2147483647, is checked in planning, so `VARCHAR(0)`, `VARCHAR(1.5)` or `VARCHAR(a)` parse
-/// and fail there.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct CharLength {
-    /// The text of each parameter, as written.
-    pub params: Vec<String>,
-}
-
-impl From<u32> for CharLength {
-    /// The length written as the one unsigned integer `n`.
-    fn from(n: u32) -> Self {
-        CharLength {
-            params: vec![n.to_string()],
-        }
-    }
 }
 
 /// The `<interval qualifier>` of an interval type or literal (SQL:2023 10.1),

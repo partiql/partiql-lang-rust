@@ -121,14 +121,6 @@ impl Lowerer<'_> {
                     "error node in expression".into(),
                 ))
             }
-            // `x IS [NOT] <type>` has no lowering yet; an invalid character string length in the
-            // type is reported as that.
-            Expr::IsType(t) => {
-                return Err(match cast::invalid_char_length(&t.node.ty) {
-                    Some(why) => AstTransformError::Unknown(why),
-                    None => nyi("Unsupported expression"),
-                })
-            }
             _ => return Err(nyi("Unsupported expression")),
         })
     }
@@ -325,18 +317,10 @@ impl Lowerer<'_> {
                     _ => {}
                 }
             }
-            // A type argument with an invalid character string length is reported as that.
-            let invalid = call.args.iter().find_map(|a| match &a.node {
-                CallArg::PositionalType(t) => cast::invalid_char_length(t),
-                CallArg::NamedType(n) => cast::invalid_char_length(&n.ty),
-                _ => None,
-            });
-            self.errors.push(match invalid {
-                Some(why) => AstTransformError::Unknown(why),
-                None => {
-                    AstTransformError::NotYetImplemented(format!("`{name}` with a type argument"))
-                }
-            });
+            self.errors
+                .push(AstTransformError::NotYetImplemented(format!(
+                    "`{name}` with a type argument"
+                )));
             return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
         }
         // Call arguments may be collections (`EXISTS`, `CARDINALITY`), so are not coerced.
@@ -361,16 +345,21 @@ impl Lowerer<'_> {
     }
 
     /// Lowers `CAST(operand AS target)`. A target with no plan yet is reported as not
-    /// implemented, and one with an invalid character string length as a lowering error, after
-    /// lowering the operand (so that its errors are reported too), and
+    /// implemented, after lowering the operand (so that its errors are reported too), and
     /// lowering goes on, to report further errors.
     fn lower_cast(&mut self, operand: &Expr, target: &CallArg, cx: Cx<'_>) -> Result<ValueExpr> {
         // As a scalar position, a SQL `SELECT` subquery operand is coerced to its single value.
         let expr = self.lower_expr(operand, cx.coerce(true))?;
+        // a length of 0 is a lowering error (`Unknown`: no variant is added to the public
+        // `AstTransformError` for it)
+        if let Some(why) = cast::invalid_char_length(target) {
+            self.errors.push(AstTransformError::Unknown(why));
+            return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
+        }
         Ok(match cast::target(target) {
             Ok(as_type) => ValueExpr::CastExpr(CastExpr::new(Box::new(expr), as_type)),
-            Err(err) => {
-                self.errors.push(err);
+            Err(what) => {
+                self.errors.push(AstTransformError::NotYetImplemented(what));
                 ValueExpr::Lit(Box::new(logical::Lit::Missing))
             }
         })

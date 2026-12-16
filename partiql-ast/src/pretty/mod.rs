@@ -610,13 +610,11 @@ impl PrettyDoc for Type {
             Type::DoublePrecisionType => arena.text("DOUBLE PRECISION"),
             Type::TimestampType => arena.text("TIMESTAMP"),
             Type::CharacterType(None) => arena.text("CHAR"),
-            Type::CharacterType(Some(n)) => arena.text(format!("CHAR({})", n.params.join(", "))),
+            Type::CharacterType(Some(n)) => arena.text(format!("CHAR({n})")),
             // the two-word spelling, which cannot be read as an expression, so it parses back as
             // the type wherever a type is written (IsType prints `VARCHAR` instead, see there)
             Type::CharacterVaryingType(None) => arena.text("CHARACTER VARYING"),
-            Type::CharacterVaryingType(Some(n)) => {
-                arena.text(format!("CHARACTER VARYING({})", n.params.join(", ")))
-            }
+            Type::CharacterVaryingType(Some(n)) => arena.text(format!("CHARACTER VARYING({n})")),
             Type::MissingType => arena.text("MISSING"),
             Type::StringType => arena.text("STRING"),
             Type::SymbolType => arena.text("SYMBOL"),
@@ -1095,9 +1093,7 @@ impl PrettyDoc for IsType {
         // a type and an alias
         let ty_doc = match ty {
             Type::CharacterVaryingType(None) => arena.text("VARCHAR"),
-            Type::CharacterVaryingType(Some(n)) => {
-                arena.text(format!("VARCHAR({})", n.params.join(", ")))
-            }
+            Type::CharacterVaryingType(Some(n)) => arena.text(format!("VARCHAR({n})")),
             ty => ty.pretty_doc(arena),
         };
         let expr = arena

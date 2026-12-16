@@ -727,115 +727,47 @@ fn unwritten_type_parameters_take_defaults_marked_unspecified() {
     assert!(st.params().is_default());
 }
 
-/// A character string length that is not one unsigned integer from 1 to 2147483647 parses, and
-/// is an invalid type in every position a type is written in, nested in a `MAP` too; the message
-/// says which rule the written length breaks.
+/// A character string length of 0 parses and is an invalid type, in a `CAST` target and after
+/// `IS`, with the operand still planned.
 #[test]
-fn character_string_lengths_are_checked() {
-    let range =
-        |n: &str| format!("a character string length must be from 1 to 2147483647, not `{n}`");
-    let integer =
-        |n: &str| format!("a character string length must be an unsigned integer, not `{n}`");
-    let one = |n: &str| format!("a character string type takes one length, not `{n}`");
-    let past_64_bits = "18446744073709551616";
+fn a_zero_character_string_length_is_an_invalid_type() {
     for (sql, message) in [
-        ("CAST(5 AS VARCHAR(1.5))", integer("1.5")),
-        ("CAST(5 AS VARCHAR(0))", range("0")),
-        ("CAST(5 AS VARCHAR(3, 4))", one("3, 4")),
-        ("CAST(5 AS CHAR(-1))", integer("-1")),
-        ("CAST(5 AS CHARACTER(+3))", integer("+3")),
-        ("CAST(5 AS CHAR VARYING(a))", integer("a")),
-        ("CAST(5 AS CHARACTER VARYING(1e2))", integer("1e2")),
-        ("CAST(5 AS VARCHAR(2147483648))", range("2147483648")),
         (
-            &format!("CAST(5 AS VARCHAR({past_64_bits}))"),
-            range(past_64_bits),
+            "CAST(5 AS VARCHAR(0))",
+            "the length of VARCHAR must be from 1 to 2147483647",
         ),
         (
-            "CAST(5 AS VARCHAR(00000000000000000000))",
-            range("00000000000000000000"),
-        ),
-        ("CAST(5 AS MAP<VARCHAR(0), INT>)", range("0")),
-        (
-            "CAST(5 AS MAP<STRING, MAP<STRING, CHAR(1.5)>>)",
-            integer("1.5"),
-        ),
-        ("5 IS VARCHAR(0)", range("0")),
-        ("5 IS NOT CHAR(3, 4)", one("3, 4")),
-        ("5 IS MAP<STRING, CHARACTER VARYING(+3)>", integer("+3")),
-        ("CAN_CAST(5 AS VARCHAR(0))", range("0")),
-        ("CAN_LOSSLESS_CAST(5 AS CHAR(1.5))", integer("1.5")),
-        ("TRY_CAST(5 AS MAP<VARCHAR(-1), INT>)", integer("-1")),
-        ("f(t: CHAR VARYING(3, 4))", one("3, 4")),
-        // a length past 32 characters is clipped, as in the other planner
-        (
-            "CAST(5 AS VARCHAR(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12))",
-            one("1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1..."),
+            "CAST(5 AS CHAR VARYING(0))",
+            "the length of VARCHAR must be from 1 to 2147483647",
         ),
         (
-            "CAST(5 AS CHARACTER VARYING(a_very_long_name_that_goes_past_32_chars))",
-            integer("a_very_long_name_that_goes_past_..."),
+            "CAST(5 AS CHAR(0))",
+            "the length of CHAR must be from 1 to 2147483647",
+        ),
+        (
+            "5 IS VARCHAR(0)",
+            "the length of VARCHAR must be from 1 to 2147483647",
+        ),
+        (
+            "5 IS NOT CHAR(0)",
+            "the length of CHAR must be from 1 to 2147483647",
         ),
     ] {
         let problems = plan_messages(sql);
         assert_eq!(
             problems.first(),
-            Some(&(ProblemCode::InvalidType, message.clone())),
+            Some(&(ProblemCode::InvalidType, message.to_string())),
             "{sql}: {problems:?}"
         );
     }
-    // the other arguments are still planned, so that their own problems are reported too, in
-    // every position
-    for sql in [
-        "CAST(no_such_fn(1) AS VARCHAR(0))",
-        "no_such_fn(1) IS VARCHAR(0)",
-        "CAN_CAST(no_such_fn(1) AS VARCHAR(0))",
-        "CAN_LOSSLESS_CAST(no_such_fn(1) AS CHAR(1.5))",
-        "TRY_CAST(no_such_fn(1) AS VARCHAR(a))",
-        "f(no_such_fn(1), t: VARCHAR(0))",
-    ] {
-        let codes: Vec<_> = plan_messages(sql).into_iter().map(|(c, _)| c).collect();
-        assert_eq!(
-            codes,
-            [ProblemCode::InvalidType, ProblemCode::FunctionNotFound],
-            "{sql}"
-        );
-    }
-    // a length inside a nested call is reported once, by that call, and the outer call keeps its
-    // own problems; a target written as an expression is not planned as a value
-    for (sql, expected) in [
-        (
-            "upper(CAST(1 AS VARCHAR(0)))",
-            vec![ProblemCode::InvalidType],
-        ),
-        (
-            "upper(TRY_CAST(1 AS VARCHAR(0)))",
-            vec![ProblemCode::InvalidType],
-        ),
-        (
-            "f(1, g(t: VARCHAR(0)))",
-            vec![ProblemCode::InvalidType, ProblemCode::FunctionNotFound],
-        ),
-        // the outer TRY_CAST, with no invalid length of its own, is not implemented yet
-        (
-            "TRY_CAST(CAST(1 AS VARCHAR(0)) AS INT)",
-            vec![ProblemCode::InvalidType, ProblemCode::NotImplemented],
-        ),
-        ("CAN_CAST(5 AS VARCHAR(0))", vec![ProblemCode::InvalidType]),
-        ("f(t: VARCHAR(0), u: INT)", vec![ProblemCode::InvalidType]),
-    ] {
-        let codes: Vec<_> = plan_messages(sql).into_iter().map(|(c, _)| c).collect();
-        assert_eq!(codes, expected, "{sql}");
-    }
-    // a valid length still plans, leading zeros and the largest length included
-    for sql in [
-        "CAST('a' AS VARCHAR(03))",
-        "CAST('a' AS CHAR(2147483647))",
-        "CAST('a' AS CHARACTER VARYING(1))",
-    ] {
-        let (_, problems) = plan(sql);
-        assert_eq!(problems, [], "{sql}");
-    }
+    let codes: Vec<_> = plan_messages("no_such_fn(1) IS VARCHAR(0)")
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    assert_eq!(
+        codes,
+        [ProblemCode::InvalidType, ProblemCode::FunctionNotFound]
+    );
 }
 
 #[test]

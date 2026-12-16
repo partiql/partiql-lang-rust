@@ -27,7 +27,7 @@
 use partiql_ast::ast;
 
 use super::{int_lit, is_regular, is_sql_select, part, types, Converter, Position};
-use crate::internal::{builtin, not, Callee, CollKind, LitType, Rex};
+use crate::internal::{builtin, not, Callee, LitType, Rex};
 use crate::problems::{Problem, ProblemCode};
 use partiql_value::Value;
 
@@ -214,16 +214,20 @@ impl Converter<'_> {
     pub(super) fn is_type_node(&mut self, t: &ast::IsType) -> Rex {
         use ast::Type as T;
         let (name, params): (&str, Vec<Option<i64>>) = match &t.ty {
-            // An invalid length is reported with the operand planned, as for an invalid
-            // `TIME(p)` below.
-            T::CharacterType(n) => match char_test_params(n) {
-                Ok(params) => ("CHAR", params),
-                Err(why) => return self.invalid_type(why, &t.value),
-            },
-            T::CharacterVaryingType(n) => match char_test_params(n) {
-                Ok(params) => ("VARCHAR", params),
-                Err(why) => return self.invalid_type(why, &t.value),
-            },
+            // a length of 0 parses, and is an invalid type with the message a `CAST` target
+            // has, reported with the operand planned
+            T::CharacterType(Some(0)) | T::CharacterVaryingType(Some(0)) => {
+                let name = match t.ty {
+                    T::CharacterType(_) => "CHAR",
+                    _ => "VARCHAR",
+                };
+                return self.invalid_type(
+                    format!("the length of {name} must be from 1 to {}", i32::MAX),
+                    &t.value,
+                );
+            }
+            T::CharacterType(n) => ("CHAR", vec![n.map(i64::from)]),
+            T::CharacterVaryingType(n) => ("VARCHAR", vec![n.map(i64::from)]),
             T::BooleanType => ("BOOLEAN", vec![]),
             T::Integer2Type => ("SMALLINT", vec![]),
             T::Integer4Type => ("INTEGER", vec![]),
@@ -427,27 +431,6 @@ impl Converter<'_> {
     /// A call of the routine its name names, with positional arguments. The arguments of
     /// `SIZE` and `EXISTS` are not coerced to scalars (a query is the collection itself).
     fn routine(&mut self, c: &ast::Call) -> Rex {
-        // A type argument of its own with an invalid character string length is an invalid type
-        // (`CAN_CAST(x AS VARCHAR(0))`, `f(t: CHAR(1.5))`), reported with the positional
-        // arguments still planned, so that their own problems are reported too, as for `CAST`
-        // and `IS`. A named value is not planned: it may be a type written as an expression
-        // (`TRY_CAST(x AS INT)`). The callee is not resolved, as for a valid length: a call with
-        // a type argument has no routine here yet (it reports NOT_IMPLEMENTED, never
-        // FUNCTION_NOT_FOUND), so the invalid type is its own one problem; a nested call is
-        // planned as an argument and reports its own.
-        if let Some(why) = super::interval::invalid_char_length_in_call(c) {
-            self.report(Problem::new(ProblemCode::InvalidType, why));
-            let values = c
-                .args
-                .iter()
-                .filter_map(|a| match &a.node {
-                    ast::CallArg::Positional(e) => Some(&**e),
-                    _ => None,
-                })
-                .map(|e| self.expr(e))
-                .collect();
-            return Rex::Failed(Box::new(Rex::Collection(CollKind::Array, values)));
-        }
         let name = part(&c.func_name);
         let args = if name.matches("SIZE") || name.matches("EXISTS") {
             let exprs: Option<Vec<&ast::Expr>> = c
@@ -812,11 +795,4 @@ fn is_array_constructor(e: &ast::Expr) -> bool {
 /// Whether `e` is a query that is a SELECT list or `SELECT *`.
 fn is_sql_select_expr(e: &ast::Expr) -> bool {
     matches!(e, ast::Expr::Query(q) if is_sql_select(&q.node))
-}
-
-/// The parameters of a type test of a character string type with the length `n`, if
-/// one is written: the length, or why it is invalid.
-fn char_test_params(n: &Option<ast::CharLength>) -> Result<Vec<Option<i64>>, String> {
-    let length = n.as_ref().map(types::char_length).transpose()?;
-    Ok(vec![length.map(i64::from)])
 }
