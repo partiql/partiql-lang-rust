@@ -93,6 +93,9 @@ jobs:
         run: cargo build --verbose --workspace
       - name: Cargo Test excluding conformance tests
         run: cargo test --verbose --workspace
+      # The report tools (behind `report_tool`) are left out of the workspace test run; their unit tests run here.
+      - name: Cargo Test of the conformance report tools
+        run: cargo test --verbose -p partiql-conformance-tests --features report_tool --bins
       - name: Cargo Test of partiql-value with serde
         run: cargo test --verbose -p partiql-value --features serde
       - name: Cargo Test of experimental features (partiql-catalog typed module)
@@ -271,6 +274,7 @@ jobs:
                 -e '/:interrobang:/,$d' \
                 -e '/previously failing but now pass/,$d' \
                 -e '/but are missing from/,$d' \
+                -e '/are new in .* and fail/,$d' \
                 -e 's/Base (/Legacy (/g' \
                 "$VM_COMPARISON_REPORT_NAME"
           } > vm-comment-section.md

@@ -66,10 +66,10 @@ fn main() -> miette::Result<()> {
 /// [`EXTENDED_MODULES`]), so generating more of it later does not rename them.
 ///
 /// Six of these tests fail with both evaluators: the strict-mode tests of the
-/// `is_datetime_absent_field` namespace (`is_datetime_absent_field::strict_*`). The conformance
-/// report gives them only as part of its failing count, never by name. They expect an error for
-/// strict navigation to an absent attribute (`{'a': 1}.b`), and both evaluators give MISSING
-/// there instead, as in the failing `strict_tuple_navigation_missing_attribute_*` tests of the
+/// `is_datetime_absent_field` namespace (`is_datetime_absent_field::strict_*`). The comparison
+/// report names them as new and failing on the PR that adds them; after that they count among the
+/// tests failing in both. They expect an error for strict navigation to an absent attribute
+/// (`{'a': 1}.b`), and both evaluators give MISSING there instead, as in the failing `strict_tuple_navigation_missing_attribute_*` tests of the
 /// main suite. Issue #736 reports that cause for partiql-vm; it does not list these tests. When
 /// strict absent-attribute navigation is fixed and these tests pass, remove this note.
 ///

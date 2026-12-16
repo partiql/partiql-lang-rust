@@ -6,9 +6,10 @@ use std::iter::FromIterator;
 use std::process::exit;
 use std::{env, fs};
 
-/// The most missing tests the comparison report lists by name. A run that did not complete can
-/// miss thousands of tests, and the report is posted as a PR comment, which has a size limit.
-const MAX_LISTED_MISSING: usize = 50;
+/// The most tests the comparison report lists by name in its missing and new-and-failing
+/// sections. A run that did not complete can miss thousands of tests, and the report is posted as
+/// a PR comment, which has a size limit.
+const MAX_LISTED: usize = 50;
 
 #[derive(Serialize, Deserialize, Debug)]
 struct CTSReport {
@@ -30,7 +31,10 @@ struct CTSReport {
 ///   - also lists out these tests
 /// - number of tests passing in the first report but missing from the second report (removed,
 ///   renamed, not generated, e.g. after a test generation failure, or not run)
-///   - also lists out up to [`MAX_LISTED_MISSING`] of these tests and gives a warning
+///   - also lists out up to [`MAX_LISTED`] of these tests and gives a warning
+/// - number of tests that are new in the second report (in none of the first report's sets) and
+///   fail there
+///   - also lists out up to [`MAX_LISTED`] of these tests
 ///
 /// Requires the 3 following arguments
 /// 1. path to first conformance report (will most commonly refer to the target branch's report)
@@ -69,6 +73,8 @@ fn main() {
     let failure_orig_passing_new: Vec<&String> = orig_failing.intersection(&new_passing).collect();
     let passing_orig_missing_new =
         missing_tests(&orig_passing, &new_passing, &new_failing, &new_ignored);
+    let new_and_failing =
+        new_failing_tests(&orig_passing, &orig_failing, &orig_ignored, &new_failing);
 
     let mut comparison_report_file =
         File::create(output_comparison_report_path).expect("File create");
@@ -128,7 +134,8 @@ fn main() {
 Number failing in both: {}\n
 Number passing in Base ({}) but now fail: {}\n
 Number failing in Base ({}) but now pass: {}\n
-Number passing in Base ({}) but now missing: {}
+Number passing in Base ({}) but now missing: {}\n
+Number new in {} and failing: {}
 ",
                 passing_in_both.count(),
                 failing_in_both.count(),
@@ -137,7 +144,9 @@ Number passing in Base ({}) but now missing: {}
                 orig_report.commit_hash,
                 failure_orig_passing_new.len(),
                 orig_report.commit_hash,
-                passing_orig_missing_new.len()
+                passing_orig_missing_new.len(),
+                new_report.commit_hash,
+                new_and_failing.len()
             )
             .as_bytes(),
         )
@@ -183,6 +192,30 @@ Number passing in Base ({}) but now missing: {}
             )
             .expect("write passing_orig_missing_new section");
     }
+
+    if !new_and_failing.is_empty() {
+        comparison_report_file
+            .write_all(new_failing_section(&new_report.commit_hash, &new_and_failing).as_bytes())
+            .expect("write new_and_failing section");
+    }
+}
+
+/// The tests that fail in `new_failing` and are in none of the first run's sets, sorted: tests
+/// this run adds that fail, such as newly generated cases.
+fn new_failing_tests<'a>(
+    orig_passing: &HashSet<String>,
+    orig_failing: &HashSet<String>,
+    orig_ignored: &HashSet<String>,
+    new_failing: &'a HashSet<String>,
+) -> Vec<&'a String> {
+    let mut new: Vec<&String> = new_failing
+        .iter()
+        .filter(|t| {
+            !orig_passing.contains(*t) && !orig_failing.contains(*t) && !orig_ignored.contains(*t)
+        })
+        .collect();
+    new.sort();
+    new
 }
 
 /// The tests that pass in `orig_passing` and are in none of the new run's sets (removed,
@@ -204,19 +237,32 @@ fn missing_tests<'a>(
     missing
 }
 
-/// The report section listing `missing` tests, at most [`MAX_LISTED_MISSING`] of them by name.
+/// The report section listing `missing` tests, at most [`MAX_LISTED`] of them by name.
 fn missing_section(orig_commit: &str, new_commit: &str, missing: &[&String]) -> String {
-    let mut section = format!(
-        "\n:warning: The following test(s) passed in Base ({orig_commit}) but are missing from {new_commit} (removed, renamed, not generated, or not run). Before merging, confirm they are meant to be gone:\n<details><summary>Click here to see</summary>\n\n"
-    );
-    for test_name in missing.iter().take(MAX_LISTED_MISSING) {
+    listed_section(
+        &format!(":warning: The following test(s) passed in Base ({orig_commit}) but are missing from {new_commit} (removed, renamed, not generated, or not run). Before merging, confirm they are meant to be gone:"),
+        missing,
+    )
+}
+
+/// The report section listing tests that are new in `new_commit` and fail, at most
+/// [`MAX_LISTED`] of them by name.
+fn new_failing_section(new_commit: &str, new: &[&String]) -> String {
+    listed_section(
+        &format!("The following test(s) are new in {new_commit} and fail. Before merging, confirm they are expected to fail:"),
+        new,
+    )
+}
+
+/// A heading and a collapsed list of `names`, at most [`MAX_LISTED`] of them, then a count of
+/// the rest.
+fn listed_section(heading: &str, names: &[&String]) -> String {
+    let mut section = format!("\n{heading}\n<details><summary>Click here to see</summary>\n\n");
+    for test_name in names.iter().take(MAX_LISTED) {
         section.push_str(&format!("- {test_name}\n"));
     }
-    if missing.len() > MAX_LISTED_MISSING {
-        section.push_str(&format!(
-            "- and {} more\n",
-            missing.len() - MAX_LISTED_MISSING
-        ));
+    if names.len() > MAX_LISTED {
+        section.push_str(&format!("- and {} more\n", names.len() - MAX_LISTED));
     }
     section.push_str("\n</details>");
     section
@@ -255,6 +301,33 @@ mod tests {
     }
 
     #[test]
+    fn new_failing_test_is_listed() {
+        let new = set(&[
+            "a::added_fails",
+            "a::old_fails",
+            "a::was_passing",
+            "a::was_ignored",
+        ]);
+        let listed = new_failing_tests(
+            &set(&["a::was_passing"]),
+            &set(&["a::old_fails"]),
+            &set(&["a::was_ignored"]),
+            &new,
+        );
+        assert_eq!(listed, vec!["a::added_fails"]);
+    }
+
+    #[test]
+    fn new_failing_section_counts_the_rest() {
+        let names: Vec<String> = (0..MAX_LISTED + 2).map(|i| format!("t{i:03}")).collect();
+        let new: Vec<&String> = names.iter().collect();
+        let section = new_failing_section("head", &new);
+        assert!(section.starts_with("\nThe following test(s) are new in head and fail."));
+        assert_eq!(section.matches("\n- t").count(), MAX_LISTED);
+        assert!(section.contains("\n- and 2 more\n"));
+    }
+
+    #[test]
     fn missing_tests_are_sorted() {
         let orig = set(&["b", "c", "a"]);
         let missing = missing_tests(&orig, &set(&[]), &set(&[]), &set(&[]));
@@ -263,24 +336,20 @@ mod tests {
 
     #[test]
     fn section_lists_up_to_the_cap() {
-        let names: Vec<String> = (0..MAX_LISTED_MISSING)
-            .map(|i| format!("t{i:03}"))
-            .collect();
+        let names: Vec<String> = (0..MAX_LISTED).map(|i| format!("t{i:03}")).collect();
         let missing: Vec<&String> = names.iter().collect();
         let section = missing_section("base", "new", &missing);
-        assert_eq!(section.matches("\n- t").count(), MAX_LISTED_MISSING);
+        assert_eq!(section.matches("\n- t").count(), MAX_LISTED);
         assert!(!section.contains("more"));
         assert!(section.contains("passed in Base (base) but are missing from new"));
     }
 
     #[test]
     fn section_over_the_cap_counts_the_rest() {
-        let names: Vec<String> = (0..MAX_LISTED_MISSING + 7)
-            .map(|i| format!("t{i:03}"))
-            .collect();
+        let names: Vec<String> = (0..MAX_LISTED + 7).map(|i| format!("t{i:03}")).collect();
         let missing: Vec<&String> = names.iter().collect();
         let section = missing_section("base", "new", &missing);
-        assert_eq!(section.matches("\n- t").count(), MAX_LISTED_MISSING);
+        assert_eq!(section.matches("\n- t").count(), MAX_LISTED);
         assert!(section.contains("\n- and 7 more\n"));
         assert!(section.ends_with("</details>"));
     }
