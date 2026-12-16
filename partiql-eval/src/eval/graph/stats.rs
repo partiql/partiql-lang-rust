@@ -27,3 +27,63 @@ impl MatchStats {
         counter.set(counter.get().saturating_add(units));
     }
 }
+
+/// Why matching stopped early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    /// The work passed the limit while matching or joining path pattern `pattern` (from 0) of
+    /// `patterns`.
+    Limit { pattern: usize, patterns: usize },
+    /// Path pattern `pattern` (from 0) of `patterns` has more paths than a join can index.
+    TooLarge { pattern: usize, patterns: usize },
+}
+
+/// A count that can be added and multiplied without wrapping.
+pub(crate) trait Count: Copy + PartialOrd {
+    fn checked_add(self, other: Self) -> Option<Self>;
+    fn checked_mul(self, other: Self) -> Option<Self>;
+}
+
+impl Count for usize {
+    fn checked_add(self, other: Self) -> Option<Self> {
+        usize::checked_add(self, other)
+    }
+    fn checked_mul(self, other: Self) -> Option<Self> {
+        usize::checked_mul(self, other)
+    }
+}
+
+impl Count for u32 {
+    fn checked_add(self, other: Self) -> Option<Self> {
+        u32::checked_add(self, other)
+    }
+    fn checked_mul(self, other: Self) -> Option<Self> {
+        u32::checked_mul(self, other)
+    }
+}
+
+/// Whether `used` plus the `a * b` rows of a cross product passes `limit`. A sum or product
+/// that does not fit counts as passing it.
+pub(crate) fn product_exceeds<T: Count>(used: T, a: T, b: T, limit: T) -> bool {
+    match a.checked_mul(b).and_then(|rows| used.checked_add(rows)) {
+        Some(total) => total > limit,
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn product_check_never_wraps() {
+        assert!(!product_exceeds(10usize, 30, 30, 1_000));
+        assert!(product_exceeds(101usize, 30, 30, 1_000));
+        // With 32-bit counts, as `usize` is on wasm32: 70,000 * 70,000 does not fit, so it
+        // counts as over the limit instead of wrapping to a small number.
+        assert!(70_000u32.checked_mul(70_000).is_none());
+        assert!(product_exceeds(0u32, 70_000, 70_000, u32::MAX));
+        assert!(product_exceeds(u32::MAX, 1, 1, u32::MAX));
+        assert!(product_exceeds(usize::MAX, 1, 1, usize::MAX));
+    }
+}

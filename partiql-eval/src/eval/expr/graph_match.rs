@@ -110,6 +110,7 @@ impl BindEvalExpr for EvalGraphMatch {
             declared: self.declared,
             output: self.output,
             index: IndexCache::default(),
+            tripped: Cell::new(false),
         }))
     }
 }
@@ -123,6 +124,9 @@ struct BoundGraphMatch<const STRICT: bool> {
     declared: Vec<String>,
     output: GraphOutput,
     index: IndexCache,
+    /// Whether a match stopped with a fatal error. Evaluation then stops, so later rows of an
+    /// enclosing query give MISSING with no work.
+    tripped: Cell<bool>,
 }
 
 /// The adjacency index of the last graph matched, so that a match evaluated once per row of
@@ -163,6 +167,9 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
         'c: 'a,
         'a: 'o,
     {
+        if self.tripped.get() {
+            return Cow::Owned(Value::Missing);
+        }
         let value = self.graph.evaluate(bindings, ctx);
         let result = match value.as_ref() {
             Value::Missing => Value::Missing,
@@ -171,9 +178,10 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                 Graph::Simple(g) => {
                     let index = self.index.index(g);
                     let engine =
-                        SimpleGraphEngine::new(g.clone(), index.clone(), &self.declared, bindings);
+                        SimpleGraphEngine::new(g.clone(), index.clone(), &self.declared, bindings)
+                            .with_limit(ctx.max_graph_bindings());
                     let evaluator = GraphEvaluator::new(engine);
-                    match &self.output {
+                    let rows = match &self.output {
                         GraphOutput::Payloads => evaluator.eval(&self.pattern, ctx),
                         GraphOutput::Columns(columns) => {
                             evaluator.eval_rows(&self.pattern, ctx, |named| {
@@ -194,6 +202,14 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                                 Value::from(row)
                             })
                         }
+                    };
+                    match evaluator.engine().stop_error() {
+                        Some(error) => {
+                            self.tripped.set(true);
+                            ctx.add_error(error);
+                            Value::Missing
+                        }
+                        None => rows,
                     }
                 }
                 _ => {
@@ -427,6 +443,7 @@ mod tests {
             declared: vec![],
             output: super::GraphOutput::Payloads,
             index: super::IndexCache::default(),
+            tripped: std::cell::Cell::new(false),
         };
         let bindings = tuple![("graph", graph())];
         let bindings = DatumTupleRef::Tuple(&bindings);

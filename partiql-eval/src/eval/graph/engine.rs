@@ -46,6 +46,16 @@ pub trait GraphExpand<GT: GraphTypes> {
     /// Spends `units` units of work, for paths kept and join rows.
     fn charge(&self, units: usize) -> Result<(), Stop>;
 
+    /// Notes that matching or joining is now at path pattern `pattern` (from 0) of `patterns`,
+    /// for the error if it stops.
+    fn set_pattern(&self, pattern: usize, patterns: usize);
+
+    /// Checks that a cross product of `a` by `b` rows fits in the budget, before it is built.
+    fn reserve_product(&self, a: usize, b: usize) -> Result<(), Stop>;
+
+    /// Stops because the current path pattern has more paths than a join can index.
+    fn too_large(&self) -> Stop;
+
     /// Counts a row inserted into a join's hash table.
     fn count_join_row_built(&self);
 

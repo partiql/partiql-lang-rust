@@ -1,8 +1,9 @@
+use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::graph::binding::{ElementRef, MatchBindings};
 use crate::eval::graph::engine::{GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop};
 use crate::eval::graph::result::{GraphElement, PathPatternNodes, Triple};
-use crate::eval::graph::stats::MatchStats;
+use crate::eval::graph::stats::{product_exceeds, MatchStats, StopReason};
 
 use crate::eval::graph::plan::{
     label_filter_matches, BindSpec, DirectionFilter, EdgeFilter, GraphPlanConvert, LabelFilter,
@@ -17,7 +18,7 @@ use lasso::Rodeo;
 use partiql_value::datum::RefTupleView;
 use partiql_value::{Adjacent, GEdgeId, GLabelId, GNodeId, GraphIndex, SimpleGraph, Value};
 use rustc_hash::FxBuildHasher;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// [`GraphEngine`] for [`SimpleGraph`]
@@ -29,6 +30,12 @@ pub struct SimpleGraphEngine<'o> {
     pub(crate) index: Rc<GraphIndex>,
     /// The work done so far.
     pub(crate) stats: MatchStats,
+    /// The most work allowed; `0` means no limit.
+    limit: usize,
+    /// The path pattern being matched or joined, from 0, and the number of path patterns.
+    pattern: Cell<(usize, usize)>,
+    /// Why matching stopped, if it did.
+    stopped: Cell<Option<StopReason>>,
     /// A string interner for turning string labels into interned labels.
     pub binder: RefCell<Rodeo>,
     /// The variables the pattern declares.
@@ -48,10 +55,46 @@ impl<'o> SimpleGraphEngine<'o> {
             graph: g,
             index,
             stats: MatchStats::default(),
+            limit: 0,
+            pattern: Cell::new((0, 1)),
+            stopped: Cell::new(None),
             binder: Rodeo::default().into(),
             declared,
             outer,
         }
+    }
+
+    /// This engine with `limit` as its most work; `0` means no limit.
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// The error that stopped matching, if any.
+    pub(crate) fn stop_error(&self) -> Option<EvaluationError> {
+        Some(match self.stopped.get()? {
+            StopReason::Limit { pattern, patterns } => EvaluationError::GraphBindingLimitExceeded {
+                limit: self.limit,
+                pattern: pattern + 1,
+                patterns,
+            },
+            StopReason::TooLarge { pattern, patterns } => EvaluationError::GraphTooLarge {
+                pattern: pattern + 1,
+                patterns,
+            },
+        })
+    }
+
+    fn stop(&self, reason: StopReason) -> Stop {
+        if self.stopped.get().is_none() {
+            self.stopped.set(Some(reason));
+        }
+        Stop
+    }
+
+    fn over_limit(&self) -> Stop {
+        let (pattern, patterns) = self.pattern.get();
+        self.stop(StopReason::Limit { pattern, patterns })
     }
 
     /// Whether every expression of a WHERE clause is true for the elements in `bound`.
@@ -240,8 +283,30 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
     }
 
     fn charge(&self, units: usize) -> Result<(), Stop> {
+        if self.stopped.get().is_some() {
+            return Err(Stop);
+        }
         MatchStats::add(&self.stats.work, units);
+        if self.limit != 0 && self.stats.work.get() > self.limit {
+            return Err(self.over_limit());
+        }
         Ok(())
+    }
+
+    fn set_pattern(&self, pattern: usize, patterns: usize) {
+        self.pattern.set((pattern, patterns));
+    }
+
+    fn reserve_product(&self, a: usize, b: usize) -> Result<(), Stop> {
+        if self.limit != 0 && product_exceeds(self.stats.work.get(), a, b, self.limit) {
+            return Err(self.over_limit());
+        }
+        Ok(())
+    }
+
+    fn too_large(&self) -> Stop {
+        let (pattern, patterns) = self.pattern.get();
+        self.stop(StopReason::TooLarge { pattern, patterns })
     }
 
     fn count_join_row_built(&self) {

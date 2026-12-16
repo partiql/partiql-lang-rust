@@ -1175,3 +1175,54 @@ fn different_edges() {
         different
     );
 }
+
+/// Runs `query` over the GPML paper graph with `max_graph_bindings` set to `limit`.
+fn run_with_limit(mode: EvaluationMode, query: &str, limit: usize) -> Result<Value, Vec<String>> {
+    use partiql_catalog::context::SystemContext;
+    use partiql_eval::eval::BasicContext;
+    use partiql_value::DateTime;
+    let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+    let errors = |e: &dyn std::fmt::Debug| vec![format!("{e:?}")];
+    let parsed = parse(query).map_err(|e| errors(&e.errors))?;
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).map_err(|e| errors(&e.errors))?;
+    let plan = compile(mode, &catalog, lowered).map_err(|e| errors(&e.errors))?;
+    let sys = SystemContext {
+        now: DateTime::from_system_now_utc(),
+    };
+    let ctx = BasicContext::new(tuple![("g", graph)].into(), sys).with_max_graph_bindings(limit);
+    plan.execute(&ctx)
+        .map(|r| r.result)
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect())
+}
+
+#[test]
+fn the_graph_binding_limit_is_fatal_in_both_modes() {
+    // D5: past max_graph_bindings, the query stops with an error, also in PERMISSIVE mode. Each
+    // of the three path patterns costs 14 nodes tested and 6 paths, and the cross product of
+    // the first two needs 36 more, past a limit of 80.
+    let query = "SELECT * FROM (g MATCH (a:Account), (b:Account), (c:Account))";
+    let limited = |pattern: usize, limit: usize| {
+        vec![format!("path pattern {pattern} of 3 exceeded the limit of {limit} graph bindings (max_graph_bindings)")]
+    };
+    for strict in [false, true] {
+        assert_eq!(run_with_limit(mode(strict), query, 80), Err(limited(2, 80)));
+        assert_eq!(run_with_limit(mode(strict), query, 50), Err(limited(3, 50)));
+        let rows = run_with_limit(mode(strict), query, 1_000).expect("within the limit");
+        assert!(matches!(rows, Value::Bag(b) if b.len() == 216));
+        // 0 turns the limit off.
+        assert!(run_with_limit(mode(strict), query, 0).is_ok());
+    }
+    // Inside a subquery, through the subquery's own context.
+    assert_eq!(
+        run_with_limit(
+            mode(false),
+            "SELECT VALUE (SELECT VALUE COUNT(*) FROM (g MATCH (a:Account), (b:Account), (c:Account))) FROM << 1 >>",
+            80,
+        ),
+        Err(limited(2, 80))
+    );
+    // A lateral match spends the budget again for each outer row.
+    let lateral = "SELECT * FROM << 1, 2, 3 >> AS t, (g MATCH (a:Account), (b:Account))";
+    assert!(run_with_limit(mode(false), lateral, 80).is_ok());
+}

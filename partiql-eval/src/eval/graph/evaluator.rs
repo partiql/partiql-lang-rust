@@ -108,6 +108,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         Value::from(Bag::from(results))
     }
 
+    /// `i` as the index of a path in a join's rows.
+    fn row_index(&self, i: usize) -> Result<u32, Stop> {
+        u32::try_from(i).map_err(|_| self.graph.too_large())
+    }
+
     /// The matches of `matcher`: for one path pattern, each of its paths; for several, each
     /// joined row of their paths.
     fn eval_matches(
@@ -118,9 +123,10 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         match matcher {
             PathPatternMatch::Graph(g) => self.eval_graph_pattern(g, ctx),
             other => {
+                self.graph.set_pattern(0, 1);
                 let path = self.eval_path_pattern(other, ctx)?;
                 let rows = (0..path.bindings.len())
-                    .map(|i| Ok(smallvec![row_index(i)?]))
+                    .map(|i| Ok(smallvec![self.row_index(i)?]))
                     .collect::<Result<_, Stop>>()?;
                 Ok(Matches {
                     paths: vec![path],
@@ -146,7 +152,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         } = g;
         let count = patterns.len();
         let mut paths = Vec::with_capacity(count);
-        for pattern in patterns {
+        for (i, pattern) in patterns.into_iter().enumerate() {
+            self.graph.set_pattern(i, count);
             paths.push(self.eval_path_pattern(pattern, ctx)?);
         }
 
@@ -154,8 +161,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let unset = u32::MAX;
         let mut rows: Vec<MatchRow> = vec![];
         for (n, step) in join.iter().enumerate() {
+            self.graph.set_pattern(step.pattern, count);
             let added = &paths[step.pattern];
-            let size = row_index(added.bindings.len())?;
+            let size = self.row_index(added.bindings.len())?;
             if n == 0 {
                 rows = (0..size)
                     .map(|i| {
@@ -168,7 +176,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             }
             let mut joined = vec![];
             if step.keys.is_empty() {
-                // No shared variable: the cross product.
+                // No shared variable: the cross product, checked against the budget before
+                // it is built.
+                self.graph.reserve_product(rows.len(), size as usize)?;
                 for row in &rows {
                     for i in 0..size {
                         self.graph.charge(1)?;
@@ -189,7 +199,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         .map(|k| path.iter().nth(k.added))
                         .collect::<Option<JoinKeyValue<'_, GT>>>();
                     if let Some(key) = key {
-                        table.entry(key).or_default().push(row_index(i)?);
+                        table.entry(key).or_default().push(self.row_index(i)?);
                     }
                 }
                 for row in &rows {
@@ -401,11 +411,6 @@ type MatchRow = SmallVec<[u32; 4]>;
 /// The elements a join compares, one per shared variable.
 type JoinKeyValue<'a, GT> = SmallVec<[GraphElement<'a, GT>; 2]>;
 
-/// `i` as the index of a row of a join.
-fn row_index(i: usize) -> Result<u32, Stop> {
-    u32::try_from(i).map_err(|_| Stop)
-}
-
 /// Appends the steps of `parts`, each a step or a series of steps, to `steps`, and their
 /// series filters to `filters`.
 fn flatten_series<GT: GraphTypes>(
@@ -428,8 +433,7 @@ fn flatten_series<GT: GraphTypes>(
 }
 
 impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
-    /// The engine, whose counts tests read.
-    #[cfg(test)]
+    /// The engine, which knows why matching stopped and how much work it did.
     pub(crate) fn engine(&self) -> &G {
         &self.graph
     }
@@ -537,19 +541,36 @@ mod count_tests {
         graph: SimpleGraph,
         matcher: PathPatternMatch<StringGraphTypes>,
     ) -> (usize, crate::eval::graph::stats::MatchStats) {
+        let (rows, stats, error) = run_with_limit(graph, matcher, 0);
+        assert!(error.is_none(), "{error:?}");
+        (rows.expect("rows"), stats)
+    }
+
+    /// Matches `matcher` over `graph` with at most `limit` units of work, and returns the
+    /// number of rows (`None` when it stopped), the engine's counts and the error.
+    pub(crate) fn run_with_limit(
+        graph: SimpleGraph,
+        matcher: PathPatternMatch<StringGraphTypes>,
+        limit: usize,
+    ) -> (
+        Option<usize>,
+        crate::eval::graph::stats::MatchStats,
+        Option<String>,
+    ) {
         let graph = Rc::new(graph);
         let index = Rc::new(GraphIndex::build(&graph));
         let outer = partiql_value::Tuple::new();
         let outer = DatumTupleRef::Tuple(&outer);
         let declared = vec![];
-        let engine = SimpleGraphEngine::new(graph, index, &declared, &outer);
+        let engine = SimpleGraphEngine::new(graph, index, &declared, &outer).with_limit(limit);
         let evaluator = GraphEvaluator::new(engine);
         let ctx = context();
         let rows = match evaluator.eval(&matcher, &ctx) {
-            Value::Bag(b) => b.len(),
-            other => panic!("expected a bag, got {other:?}"),
+            Value::Bag(b) => Some(b.len()),
+            _ => None,
         };
-        (rows, evaluator.engine().stats.clone())
+        let error = evaluator.engine().stop_error().map(|e| e.to_string());
+        (rows, evaluator.engine().stats.clone(), error)
     }
 
     #[test]
@@ -638,5 +659,147 @@ mod count_tests {
             stats.join_rows_built.get() + stats.join_rows_probed.get(),
             2_000
         );
+    }
+
+    fn path(steps: Vec<TripleStepMatch<StringGraphTypes>>) -> PathPatternMatch<StringGraphTypes> {
+        PathPatternMatch::Concat(
+            vec![PathPatternMatch::Concat(
+                steps.into_iter().map(PathPatternMatch::Match).collect(),
+                ValueFilter::Always,
+                PathMode::Walk,
+            )],
+            ValueFilter::Always,
+            PathMode::Walk,
+        )
+    }
+
+    #[test]
+    fn the_budget_counts_work_with_no_output() {
+        // (s:Src) -> (h) -> (t:Nope), with a hub of 100,000 out-edges and no node labeled Nope:
+        // no path survives, but reading the hub's edges is work, and it stops partway.
+        let none = Vec::<String>::new;
+        let mut g = GraphBuilder::new()
+            .node("s", ["Src"], None)
+            .node("h", none(), None)
+            .edge("sh", "s", "h", none(), None, EdgeDirection::Directed);
+        for i in 0..100_000 {
+            g = g.node(format!("t{i}"), none(), None).edge(
+                format!("ht{i}"),
+                "h",
+                format!("t{i}"),
+                none(),
+                None,
+                EdgeDirection::Directed,
+            );
+        }
+        let mut last = step(("h", "e", "t"), None, None);
+        last.spec.triple.rhs = node(Some("Nope"));
+        let matcher = path(vec![step(("s", "d", "h"), Some("Src"), None), last]);
+        let (rows, stats, error) = run_with_limit(g.build().expect("graph"), matcher, 150_000);
+        assert_eq!(rows, None);
+        assert_eq!(
+            error.as_deref(),
+            Some("path pattern 1 of 1 exceeded the limit of 150000 graph bindings (max_graph_bindings)")
+        );
+        // The node scan spent 100,002 units, then the hub's list ran out the budget.
+        assert_eq!(stats.nodes_tested.get(), 100_002);
+        assert!(
+            stats.steps_read.get() > 1 && stats.steps_read.get() < 50_000,
+            "{stats:?}"
+        );
+        assert_eq!(stats.work.get(), 150_001);
+    }
+
+    #[test]
+    fn a_cross_product_is_checked_before_it_is_built() {
+        // (a), (b) on 2,000 nodes: each pattern costs 2,000 nodes tested and 2,000 paths, and
+        // the 4,000,000-row product is refused before any row is built.
+        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode, NodeMatch};
+        use crate::eval::DEFAULT_MAX_GRAPH_BINDINGS;
+        use partiql_logical::graph::JoinStep;
+        let mut g = GraphBuilder::new();
+        for i in 0..2_000 {
+            g = g.node(format!("n{i}"), Vec::<String>::new(), None);
+        }
+        let any = |b: &str| {
+            PathPatternMatch::Node(NodeMatch {
+                binder: BindSpec(b.to_string()),
+                spec: node(None),
+            })
+        };
+        let matcher = PathPatternMatch::Graph(GraphPatternMatch {
+            patterns: vec![any("a"), any("b")],
+            filter: ValueFilter::Always,
+            match_mode: MatchMode::RepeatableElements,
+            join: vec![JoinStep::new(0, vec![]), JoinStep::new(1, vec![])],
+        });
+        let (rows, stats, error) = run_with_limit(
+            g.build().expect("graph"),
+            matcher,
+            DEFAULT_MAX_GRAPH_BINDINGS,
+        );
+        assert_eq!(rows, None);
+        assert_eq!(
+            error.as_deref(),
+            Some("path pattern 2 of 2 exceeded the limit of 1000000 graph bindings (max_graph_bindings)")
+        );
+        assert_eq!(stats.work.get(), 8_000);
+    }
+
+    #[test]
+    fn a_hot_join_key_stops_partway() {
+        // (d) -[:X]-> (f), (f) -[:Y]-> (s), where all 2,000 paths of each meet at one f: the
+        // join would emit 4,000,000 rows, and stops as each is emitted.
+        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode};
+        use crate::eval::DEFAULT_MAX_GRAPH_BINDINGS;
+        use partiql_logical::graph::{JoinKey, JoinStep};
+        let none = Vec::<String>::new;
+        let mut g = GraphBuilder::new().node("f", none(), None);
+        for i in 0..2_000 {
+            g = g
+                .node(format!("d{i}"), none(), None)
+                .node(format!("s{i}"), none(), None)
+                .edge(
+                    format!("x{i}"),
+                    format!("d{i}"),
+                    "f",
+                    ["X"],
+                    None,
+                    EdgeDirection::Directed,
+                )
+                .edge(
+                    format!("y{i}"),
+                    "f",
+                    format!("s{i}"),
+                    ["Y"],
+                    None,
+                    EdgeDirection::Directed,
+                );
+        }
+        let matcher = PathPatternMatch::Graph(GraphPatternMatch {
+            patterns: vec![
+                PathPatternMatch::Match(step(("d", "x", "f"), None, Some("X"))),
+                PathPatternMatch::Match(step(("f", "y", "s"), None, Some("Y"))),
+            ],
+            filter: ValueFilter::Always,
+            match_mode: MatchMode::RepeatableElements,
+            join: vec![
+                JoinStep::new(0, vec![]),
+                JoinStep::new(1, vec![JoinKey::new((0, 2), 0)]),
+            ],
+        });
+        let (rows, stats, error) = run_with_limit(
+            g.build().expect("graph"),
+            matcher,
+            DEFAULT_MAX_GRAPH_BINDINGS,
+        );
+        assert_eq!(rows, None);
+        assert_eq!(
+            error.as_deref(),
+            Some("path pattern 2 of 2 exceeded the limit of 1000000 graph bindings (max_graph_bindings)")
+        );
+        // It stopped partway through the probes, on the row that passed the limit.
+        assert!(stats.join_rows_probed.get() < 2_000, "{stats:?}");
+        assert_eq!(stats.work.get(), DEFAULT_MAX_GRAPH_BINDINGS + 1);
     }
 }
