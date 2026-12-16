@@ -10,8 +10,9 @@ FROM GRAPH_TABLE (g MATCH (a:Person) -[:Knows]-> (b:Person)
                   COLUMNS (a.name AS who, b.name AS knows)) AS r
 ```
 
-Graph queries run on `partiql-eval`. They are on the `main` branch and not yet in a crates.io
-release. `pqlite` does not run them.
+Graph queries run on `partiql-eval`. `pqlite` does not run them. This page describes the
+`main` branch: `GRAPH_TABLE` evaluation and the APIs shown here are listed under Unreleased in
+the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
 
 - [Graph values](#graph-values)
 - [Build a graph](#build-a-graph)
@@ -35,7 +36,9 @@ edge has:
 
 - an id, a string that is unique across all nodes and edges of the graph;
 - a set of labels, which may be empty;
-- an optional payload, any PartiQL value. A tuple payload holds the element's properties.
+- an optional payload, any PartiQL value. A tuple payload holds the element's properties. With
+  no payload, a `NULL` payload or a payload that is not a tuple, every property is `MISSING`,
+  with no error in either mode.
 
 An edge also has two end nodes. It is directed, from a source to a destination, or undirected.
 
@@ -254,7 +257,10 @@ A label expression after `:` or `IS` filters elements by their labels (SQL/PGQ Â
 Each row comes from `SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH <pattern> COLUMNS (x.name AS n)) AS r`.
 Group label expressions with parentheses, as in `(x:(Admin | City) & !Person)`.
 
-Labels compare by their exact text, case included. `(x:person)` matches no node of this graph.
+Labels compare by their exact text, case included, whether quoted or not. This differs from
+variable and property names, where an unquoted name ignores case. So `(x:person)` matches no
+node of this graph, and `(x:"Person")` matches the same nodes as `(x:Person)`. This rule may
+change in a later release.
 
 The wildcard `%` matches an element with at least one label, and `!%` matches an element with
 none. Edge `v1` has no label:
@@ -630,10 +636,13 @@ How it differs from `GRAPH_TABLE`:
 - It returns payloads, not columns. You cannot write `COLUMNS`.
 - Its variables are payloads, not elements, so the element functions and predicates are not
   allowed. Use `GRAPH_TABLE` for them.
-- Patterns, labels, directions, `WHERE`, several path patterns, match modes and the work budget
-  work the same way.
-- An element `WHERE` that names another path pattern's variable reads `MISSING` there, so it
-  matches nothing. Put such a condition in the `WHERE` after the whole pattern.
+- Patterns, labels, directions, several path patterns, match modes and the work budget work the
+  same way.
+- An element `WHERE` that names any variable other than its own reads `MISSING` for it, so it
+  matches nothing, with no error. For example,
+  `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. Put such a condition in
+  the `WHERE` after the whole pattern: `(g MATCH (a) -[k]-> (b) WHERE k.since > a.age)` returns
+  Alice and Bob, as `GRAPH_TABLE` does.
 
 ## Common errors
 
@@ -648,7 +657,7 @@ All but the last error come from planning (`LogicalPlanner::lower`), before the 
 | `(g MATCH (p WHERE ELEMENT_ID(p) = 'alice'))` | ``ELEMENT_ID needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Use `GRAPH_TABLE`. |
 | `(g MATCH (p:Person) COLUMNS (p.name AS name))` | ``COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Add `GRAPH_TABLE`, or drop `COLUMNS`. |
 | `MATCH (x) -[x]-> (y)` | ``variable `x` is declared as a node and as an edge: give the node variable and the edge variable different names `` | Rename the edge, as in `-[e]->`. |
-| `MATCH (a) -[k WHERE k.since > a.age]-> (b)` | ``Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern `` | Write `MATCH (a) -[k]-> (b) WHERE k.since > a.age`. |
+| `GRAPH_TABLE (g MATCH (a) -[k WHERE k.since > a.age]-> (b) ...)` | ``Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern `` | Write `MATCH (a) -[k]-> (b) WHERE k.since > a.age`. |
 | `COLUMNS (a IS DIRECTED AS d)`, with `a` a node | ``argument 1 of IS DIRECTED must be an edge variable, but `a` is a node variable `` | Pass an edge variable. |
 | `COLUMNS (ELEMENT_ID(p.name) AS i)` | ``argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is a path `` | Pass the variable, `ELEMENT_ID(p)`. |
 | `COLUMNS (COUNT(p.name) AS n)` | `Not yet implemented: aggregate functions in GRAPH_TABLE COLUMNS` | Aggregate in the outer `SELECT`. |
@@ -662,5 +671,5 @@ Two more things to check when a query returns fewer rows than you expect:
 
 ## Coming soon
 
-Quantifiers such as `->{1,3}`, path modes such as `TRAIL`, and path variables such as
-`p = (a) -> (b)` are not supported yet.
+Quantifiers such as `->{1,3}`, path modes over quantified patterns, and path variables such as
+`p = (a) -> (b)` are coming soon.
