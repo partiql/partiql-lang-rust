@@ -2349,6 +2349,9 @@ mod tests {
                 "CAST(1 AS INT)",
                 "VARCHAR(3)",
                 // non-reserved keywords are no names here
+                "- -9223372036854775808",
+                "+ -9223372036854775808",
+                "- - /* 7 */ 9223372036854775808",
                 "edge",
                 "to",
                 "over",

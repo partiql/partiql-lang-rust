@@ -626,8 +626,10 @@ pub(crate) fn cast_char_type(
                         };
                         match u.node.expr.as_ref() {
                             // the number ends where the argument does: it is not in parentheses
+                            // one sign: not the folded `-9223372036854775808`, which has its own
                             Expr::Lit(l)
                                 if is_number_lit(&l.node)
+                                    && l.node != Lit::Int64Lit(i64::MIN)
                                     && loc(&l.id).map(|l| &l.end) == Some(&whole.end) =>
                             {
                                 at(&l.id, Some(sign))
