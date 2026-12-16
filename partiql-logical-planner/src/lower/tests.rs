@@ -1177,6 +1177,8 @@ fn datetime_literals_lower_to_values() {
     let nz = |m| std::num::NonZeroU8::new(m).unwrap();
     for (expr, value) in [
         ("DATE '2021-02-28'", DateTime::from_ymd(2021, nz(2), 28)),
+        // a year divisible by 400 is a leap year
+        ("DATE '2000-02-29'", DateTime::from_ymd(2000, nz(2), 29)),
         ("TIME '12:30:45'", DateTime::from_hms(12, 30, 45)),
         (
             "TIME WITHOUT TIME ZONE '12:30:45.5'",
@@ -1222,6 +1224,8 @@ fn datetime_literals_lower_to_values() {
 fn malformed_datetime_literals_are_literal_errors() {
     for expr in [
         "DATE '2023-02-29'",
+        // a year divisible by 100 but not by 400 is not a leap year
+        "DATE '1900-02-29'",
         "DATE '2021-2-28'",
         "TIME '24:00:00'",
         "TIME '12:30:45-00:00'",
@@ -1298,6 +1302,11 @@ fn datetime_literal_precision_rounds_the_fraction() {
         (
             "TIMESTAMP (3) '2024-02-28 23:59:59.9999+01:00'",
             DateTime::from_ymdhms_nano_offset_minutes(2024, nz(2), 29, 0, 0, 0, 0, Some(60)),
+        ),
+        // the end of a month, within a year
+        (
+            "TIMESTAMP (0) '2023-02-28 23:59:59.5'",
+            DateTime::from_ymdhms_nano_offset_minutes(2023, nz(3), 1, 0, 0, 0, 0, None),
         ),
     ] {
         let lowered = lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
