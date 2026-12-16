@@ -18,7 +18,7 @@ pub(super) fn target(arg: &CallArg) -> Result<Type, String> {
 }
 
 /// Why the target `arg` is invalid, if it is a character string type whose length is outside 1 to
-/// 2147483647: a 0, which the parser takes as of the form for planning to reject, or one past the
+/// [`MAX_CHAR_LENGTH`]: a 0, which the parser takes as of the form for planning to reject, or one past the
 /// largest, in a syntax tree built by hand; the other planner rejects the same range. The message
 /// is the other planner's: the type is named `CHAR` or `VARCHAR`, whatever spelling was written,
 /// as the syntax tree keeps no spelling.
@@ -32,14 +32,16 @@ pub(super) fn invalid_char_length(arg: &CallArg) -> Option<String> {
         _ => return None,
     };
     Some(format!(
-        "the length of {name} must be from 1 to {}",
-        i32::MAX
+        "the length of {name} must be from 1 to {MAX_CHAR_LENGTH}"
     ))
 }
 
-/// Whether `n` is a valid character string length, 1 to 2147483647.
+/// The largest length of a character string type, 2147483647.
+const MAX_CHAR_LENGTH: u32 = i32::MAX as u32;
+
+/// Whether `n` is a valid character string length, 1 to [`MAX_CHAR_LENGTH`].
 fn is_valid_length(n: u32) -> bool {
-    (1..=i32::MAX as u32).contains(&n)
+    (1..=MAX_CHAR_LENGTH).contains(&n)
 }
 
 /// Whether `arg` is the `AS <target>` argument of a `CAST`.

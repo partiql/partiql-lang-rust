@@ -303,6 +303,9 @@ impl Lowerer<'_> {
         // Any other call with a type argument (e.g. `CAN_CAST(x AS INT)`) has no lowering yet.
         // Lower its other arguments, so that errors in them are reported, then report the call
         // as not implemented and keep lowering, to report further errors too.
+        // TODO: once CAN_CAST, TRY_CAST, CAN_LOSSLESS_CAST and type arguments of other calls are
+        // lowered, a character string length of 0 there must be the lowering error it is in a
+        // CAST target (`cast::invalid_char_length`), as partiql-irgen's type walk reports it.
         if call
             .args
             .iter()
@@ -352,6 +355,8 @@ impl Lowerer<'_> {
         let expr = self.lower_expr(operand, cx.coerce(true))?;
         // a length outside 1 to 2147483647 is a lowering error (`Unknown`: no variant is added
         // to the public `AstTransformError` for it)
+        // TODO: once MAP key and value types are lowered (`cast::target` reports them as not
+        // implemented), a character string length of 0 in them must be this lowering error too.
         if let Some(why) = cast::invalid_char_length(target) {
             self.errors.push(AstTransformError::Unknown(why));
             return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
