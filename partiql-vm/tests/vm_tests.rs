@@ -839,12 +839,17 @@ fn strict_limit_offset_counts() {
 
 /// The error a query (over no tables) raises in strict mode.
 fn strict_error(query: &str) -> String {
+    error_in(query, EvaluationMode::Strict)
+}
+
+/// The error a query (over no tables) raises in `mode`.
+fn error_in(query: &str, mode: EvaluationMode) -> String {
     let parsed = Parser::default().parse(query).expect("parse failed");
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
     let logical = planner.lower(&parsed).expect("lower failed");
     let context = CompilationContext::new();
-    let compiled = PlanCompiler::new(&context, EvaluationMode::Strict)
+    let compiled = PlanCompiler::new(&context, mode)
         .compile(&logical)
         .expect("compile failed");
     let mut vm = PartiQLVM::new(compiled, &ExecutionContext::new()).expect("VM creation failed");
@@ -1633,9 +1638,22 @@ fn bitwise_and() {
     assert_vm_eval("'a' & 3", &[], "$missing::null");
     let err = strict_error("'a' & 3");
     assert!(err.contains("no number"), "{err}");
-    // The coercion of other numbers to BIGINT is not implemented.
+    // The coercion of other numbers to BIGINT is not implemented: an error in both modes.
     for query in ["1.5 & 3", "3 & 2e0"] {
-        let err = strict_error(query);
-        assert!(err.contains("UnsupportedExpr") && err.contains("DECIMAL"), "{query}: {err}");
+        for mode in [EvaluationMode::Strict, EvaluationMode::Permissive] {
+            let err = error_in(query, mode);
+            assert!(
+                err.contains("UnsupportedExpr") && err.contains("DECIMAL"),
+                "{query}: {err}"
+            );
+        }
     }
+}
+
+/// An Ion value is tested as the value it decodes to.
+#[test]
+fn is_datetime_type_of_ion_values() {
+    assert_vm_both("`2021-02-28T12:30:45Z` IS TIMESTAMP", "true");
+    assert_vm_both("`2021-02-28T12:30:45Z` IS NOT TIMESTAMP", "false");
+    assert_vm_both("`2021-02-28T12:30:45Z` IS DATE", "false");
 }

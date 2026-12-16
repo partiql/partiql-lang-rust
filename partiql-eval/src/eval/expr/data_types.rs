@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::fmt::Debug;
 
 use partiql_logical::Type;
-use partiql_value::datum::{DatumCategory, DatumCategoryRef, RefTupleView};
+use partiql_value::datum::{DatumCategory, DatumCategoryRef, DatumLower, RefTupleView};
 use std::ops::Not;
 
 /// Represents an evaluation operator for Tuple expressions such as `{t1.a: t1.b * 2}` in
@@ -131,7 +131,14 @@ impl EvalExpr for EvalIsTypeExpr {
                 DatumCategoryRef::Null => Value::Null,
                 DatumCategoryRef::Missing if self.invert => Value::Null,
                 DatumCategoryRef::Missing => Value::Missing,
-                _ => (datetime.matches(expr.as_ref()) != self.invert).into(),
+                // An Ion value is tested as the value it decodes to.
+                _ => match expr.as_ref().lower() {
+                    Ok(value) => (datetime.matches(value.as_ref()) != self.invert).into(),
+                    Err(e) => {
+                        ctx.add_error(EvaluationError::IllegalState(e.to_string()));
+                        Value::Missing
+                    }
+                },
             });
         }
         let result = match (&self.is_type, expr.category()) {
@@ -177,7 +184,10 @@ impl DatetimeTest {
         matches!(
             (self, dt.as_ref()),
             (DatetimeTest::Date, DateTime::Date(_))
-                | (DatetimeTest::Time, DateTime::Time(_) | DateTime::TimeWithTz(..))
+                | (
+                    DatetimeTest::Time,
+                    DateTime::Time(_) | DateTime::TimeWithTz(..)
+                )
                 | (
                     DatetimeTest::Timestamp,
                     DateTime::Timestamp(_) | DateTime::TimestampWithTz(_)

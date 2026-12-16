@@ -1068,12 +1068,16 @@ fn test_plan_overlaps_not_yet_implemented() {
 
 /// The plan of `expr`, the one item of a SELECT list.
 fn lower_item(expr: &str) -> std::result::Result<ValueExpr, Vec<AstTransformError>> {
-    let plan = lower_static(&format!("SELECT {expr} AS r FROM <<1>> AS z")).map_err(|e| e.errors)?;
+    let plan =
+        lower_static(&format!("SELECT {expr} AS r FROM <<1>> AS z")).map_err(|e| e.errors)?;
     Ok(project_exprs(&plan)[0].1.clone())
 }
 
 fn nyi_message(expr: &str) -> String {
-    match lower_item(expr).expect_err("not yet implemented").as_slice() {
+    match lower_item(expr)
+        .expect_err("not yet implemented")
+        .as_slice()
+    {
         [AstTransformError::NotYetImplemented(msg)] => msg.clone(),
         errs => panic!("{expr}: {errs:?}"),
     }
@@ -1085,7 +1089,11 @@ fn is_datetime_type_lowers_to_a_type_test() {
         ("z IS DATE", false, logical::Type::DateType),
         ("z IS NOT DATE", true, logical::Type::DateType),
         ("z IS TIME", false, logical::Type::TimeType),
-        ("z IS TIME WITHOUT TIME ZONE", false, logical::Type::TimeType),
+        (
+            "z IS TIME WITHOUT TIME ZONE",
+            false,
+            logical::Type::TimeType,
+        ),
         ("z IS NOT TIMESTAMP", true, logical::Type::TimestampType),
         (
             "z IS TIMESTAMP WITHOUT TIME ZONE",
@@ -1185,7 +1193,11 @@ fn malformed_datetime_literals_are_literal_errors() {
         "TIMESTAMP '2021-02-28T12:30:45'",
     ] {
         let errs = lower_item(expr).expect_err(expr);
-        assert_matches!(errs.as_slice(), [AstTransformError::Literal { .. }], "{expr}");
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::Literal { .. }],
+            "{expr}"
+        );
     }
 }
 

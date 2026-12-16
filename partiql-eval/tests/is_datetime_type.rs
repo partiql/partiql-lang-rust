@@ -39,7 +39,11 @@ fn eval(query: &str, strict: bool) -> Result<Value, String> {
 #[track_caller]
 fn both(query: &str, expected: Value) {
     for strict in [false, true] {
-        assert_eq!(eval(query, strict), Ok(expected.clone()), "{query} (strict: {strict})");
+        assert_eq!(
+            eval(query, strict),
+            Ok(expected.clone()),
+            "{query} (strict: {strict})"
+        );
     }
 }
 
@@ -118,8 +122,14 @@ fn unknown_operands() {
         both(&format!("MISSING IS {ty}"), Value::Missing);
         both(&format!("MISSING IS NOT {ty}"), Value::Null);
         let permissive = |q: &str| eval(q, false);
-        assert_eq!(permissive(&format!("{{'a': 1}}.b IS {ty}")), Ok(Value::Missing));
-        assert_eq!(permissive(&format!("{{'a': 1}}.b IS NOT {ty}")), Ok(Value::Null));
+        assert_eq!(
+            permissive(&format!("{{'a': 1}}.b IS {ty}")),
+            Ok(Value::Missing)
+        );
+        assert_eq!(
+            permissive(&format!("{{'a': 1}}.b IS NOT {ty}")),
+            Ok(Value::Null)
+        );
     }
 }
 
@@ -149,6 +159,7 @@ fn bitwise_and() {
     both("NULL & 3", Value::Null);
     both("MISSING & 3", Value::Missing);
     both("3 & NULL", Value::Null);
+    both("NULL & MISSING", Value::Missing);
     assert_eq!(eval("'a' & 3", false), Ok(Value::Missing));
     assert!(eval("'a' & 3", true).is_err());
     // The coercion of other numbers to BIGINT is not implemented: an error, which permissive
@@ -158,4 +169,13 @@ fn bitwise_and() {
         assert!(err.contains("NotYetImplemented"), "{query}: {err}");
         assert_eq!(eval(query, false), Ok(Value::Missing), "{query}");
     }
+}
+
+// An Ion value is tested as the value it decodes to.
+#[test]
+fn ion_operand() {
+    both("`2021-02-28T12:30:45Z` IS TIMESTAMP", true.into());
+    both("`2021-02-28T12:30:45Z` IS NOT TIMESTAMP", false.into());
+    both("`2021-02-28T12:30:45Z` IS DATE", false.into());
+    both("`null` IS TIME", Value::Null);
 }

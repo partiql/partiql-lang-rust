@@ -142,7 +142,9 @@ pub(super) fn literal(
     };
     let invalid = |why: &str| DatetimeError::Invalid(why.to_string());
     let offset = |t: &Time| match (t.offset, w.zone) {
-        (None, Zone::With) => Err(invalid("WITH TIME ZONE needs an offset in the literal text")),
+        (None, Zone::With) => Err(invalid(
+            "WITH TIME ZONE needs an offset in the literal text",
+        )),
         (Some(_), Zone::Without) => Err(invalid(
             "WITHOUT TIME ZONE takes no offset in the literal text",
         )),
@@ -180,6 +182,17 @@ pub(super) fn literal(
             )
         }
     }))
+}
+
+/// The literal text for a message, quoted as in the query (a `'` written `''`) and cut to its
+/// first 64 characters.
+pub(super) fn quoted(text: &str) -> String {
+    const MAX: usize = 64;
+    let mut clipped: String = text.chars().take(MAX).collect();
+    if text.chars().nth(MAX).is_some() {
+        clipped.push_str("...");
+    }
+    format!("'{}'", clipped.replace('\'', "''"))
 }
 
 /// A time's fields and its offset in minutes.

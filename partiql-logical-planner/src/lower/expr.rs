@@ -541,7 +541,7 @@ pub(super) fn lit_to_lit(lit: &Lit) -> Result<logical::Lit> {
                 Err(DatetimeError::NotYetImplemented(what)) => return Err(nyi(&what)),
                 Err(DatetimeError::Invalid(error)) => {
                     return Err(AstTransformError::Literal {
-                        literal: format!("'{}'", text.replace('\'', "''")),
+                        literal: datetime::quoted(text),
                         error,
                     })
                 }

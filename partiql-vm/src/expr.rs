@@ -1566,7 +1566,10 @@ impl Program {
             Inst::BitwiseAnd { dst, a, b, strict } => {
                 let (av, bv) = (regs[*a as usize], regs[*b as usize]);
                 let number = |v: &ValueRef<'_>| {
-                    matches!(v, ValueRef::I64(_) | ValueRef::F64(_) | ValueRef::Decimal(_))
+                    matches!(
+                        v,
+                        ValueRef::I64(_) | ValueRef::F64(_) | ValueRef::Decimal(_)
+                    )
                 };
                 // As for the other arithmetic operators, an unknown operand makes the result
                 // unknown: MISSING over NULL.
@@ -2904,9 +2907,7 @@ fn datetime_to_value(dt: &partiql_value::DateTime) -> Result<ValueOwned> {
         }
     };
     let value = match dt {
-        D::Date(d) => {
-            Date::from_ymd(d.year(), u8::from(d.month()), d.day()).map(ValueOwned::Date)
-        }
+        D::Date(d) => Date::from_ymd(d.year(), u8::from(d.month()), d.day()).map(ValueOwned::Date),
         D::Time(t) => Time::from_hms_nano(
             t.hour(),
             t.minute(),
@@ -2950,7 +2951,9 @@ fn datetime_to_value(dt: &partiql_value::DateTime) -> Result<ValueOwned> {
         }
         _ => None,
     };
-    value.ok_or_else(|| EngineError::UnsupportedExpr(format!("a datetime the VM can't hold: {dt:?}")))
+    value.ok_or_else(|| {
+        EngineError::UnsupportedExpr(format!("a datetime the VM can't hold: {dt:?}"))
+    })
 }
 
 /// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
