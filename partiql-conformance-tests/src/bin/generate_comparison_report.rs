@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write;
 use std::iter::FromIterator;
@@ -73,6 +74,8 @@ fn main() {
     let failure_orig_passing_new: Vec<&String> = orig_failing.intersection(&new_passing).collect();
     let passing_orig_missing_new =
         missing_tests(&orig_passing, &new_passing, &new_failing, &new_ignored);
+    let failing_orig_missing_new =
+        missing_tests(&orig_failing, &new_passing, &new_failing, &new_ignored);
     let new_and_failing =
         new_failing_tests(&orig_passing, &orig_failing, &orig_ignored, &new_failing);
 
@@ -135,6 +138,7 @@ Number failing in both: {}\n
 Number passing in Base ({}) but now fail: {}\n
 Number failing in Base ({}) but now pass: {}\n
 Number passing in Base ({}) but now missing: {}\n
+Number failing in Base ({}) but now missing: {}\n
 Number new in {} and failing: {}
 ",
                 passing_in_both.count(),
@@ -145,6 +149,8 @@ Number new in {} and failing: {}
                 failure_orig_passing_new.len(),
                 orig_report.commit_hash,
                 passing_orig_missing_new.len(),
+                orig_report.commit_hash,
+                failing_orig_missing_new.len(),
                 new_report.commit_hash,
                 new_and_failing.len()
             )
@@ -184,6 +190,7 @@ Number new in {} and failing: {}
         comparison_report_file
             .write_all(
                 missing_section(
+                    "passed",
                     &orig_report.commit_hash,
                     &new_report.commit_hash,
                     &passing_orig_missing_new,
@@ -191,6 +198,20 @@ Number new in {} and failing: {}
                 .as_bytes(),
             )
             .expect("write passing_orig_missing_new section");
+    }
+
+    if !failing_orig_missing_new.is_empty() {
+        comparison_report_file
+            .write_all(
+                missing_section(
+                    "failed",
+                    &orig_report.commit_hash,
+                    &new_report.commit_hash,
+                    &failing_orig_missing_new,
+                )
+                .as_bytes(),
+            )
+            .expect("write failing_orig_missing_new section");
     }
 
     if !new_and_failing.is_empty() {
@@ -218,16 +239,18 @@ fn new_failing_tests<'a>(
     new
 }
 
-/// The tests that pass in `orig_passing` and are in none of the new run's sets (removed,
-/// renamed, not generated, or not run), sorted. A test that now fails or is ignored is not
-/// missing.
+/// The tests of `orig` (the base run's passing or failing tests) that are in none of the new run's
+/// sets (removed, renamed, not generated, or not run), sorted. A test that now fails is not
+/// missing: it shows as a regression or among the tests failing in both. A test that is now
+/// ignored is not missing either: it still exists, and the table's Ignored row counts it (the
+/// test generator marks no test ignored, so a change there stands out).
 fn missing_tests<'a>(
-    orig_passing: &'a HashSet<String>,
+    orig: &'a HashSet<String>,
     new_passing: &HashSet<String>,
     new_failing: &HashSet<String>,
     new_ignored: &HashSet<String>,
 ) -> Vec<&'a String> {
-    let mut missing: Vec<&String> = orig_passing
+    let mut missing: Vec<&String> = orig
         .iter()
         .filter(|t| {
             !new_passing.contains(*t) && !new_failing.contains(*t) && !new_ignored.contains(*t)
@@ -237,16 +260,26 @@ fn missing_tests<'a>(
     missing
 }
 
-/// The report section listing `missing` tests, at most [`MAX_LISTED`] of them by name.
-fn missing_section(orig_commit: &str, new_commit: &str, missing: &[&String]) -> String {
+/// The report section listing `missing` tests, which `outcome` ("passed" or "failed") in the base
+/// run, at most [`MAX_LISTED`] of them by name. The partiql-vm step of
+/// `.github/workflows/ci_build_test.yml` cuts this section out of the PR comment by matching
+/// "but are missing from"; keep the two in step.
+fn missing_section(
+    outcome: &str,
+    orig_commit: &str,
+    new_commit: &str,
+    missing: &[&String],
+) -> String {
     listed_section(
-        &format!(":warning: The following test(s) passed in Base ({orig_commit}) but are missing from {new_commit} (removed, renamed, not generated, or not run). Before merging, confirm they are meant to be gone:"),
+        &format!(":warning: The following test(s) {outcome} in Base ({orig_commit}) but are missing from {new_commit} (removed, renamed, not generated, or not run). Before merging, confirm they are meant to be gone:"),
         missing,
     )
 }
 
 /// The report section listing tests that are new in `new_commit` and fail, at most
-/// [`MAX_LISTED`] of them by name.
+/// [`MAX_LISTED`] of them by name. The partiql-vm step of `.github/workflows/ci_build_test.yml`
+/// cuts this section out of the PR comment by matching "are new in .. and fail"; keep the two in
+/// step.
 fn new_failing_section(new_commit: &str, new: &[&String]) -> String {
     listed_section(
         &format!("The following test(s) are new in {new_commit} and fail. Before merging, confirm they are expected to fail:"),
@@ -259,10 +292,10 @@ fn new_failing_section(new_commit: &str, new: &[&String]) -> String {
 fn listed_section(heading: &str, names: &[&String]) -> String {
     let mut section = format!("\n{heading}\n<details><summary>Click here to see</summary>\n\n");
     for test_name in names.iter().take(MAX_LISTED) {
-        section.push_str(&format!("- {test_name}\n"));
+        let _ = writeln!(section, "- {test_name}");
     }
     if names.len() > MAX_LISTED {
-        section.push_str(&format!("- and {} more\n", names.len() - MAX_LISTED));
+        let _ = writeln!(section, "- and {} more", names.len() - MAX_LISTED);
     }
     section.push_str("\n</details>");
     section
@@ -298,6 +331,21 @@ mod tests {
             &set(&["a::ignored_now"]),
         );
         assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn failing_test_that_vanished_is_missing() {
+        let orig_failing = set(&["a::failed_gone", "a::failed_still"]);
+        let missing = missing_tests(
+            &orig_failing,
+            &set(&[]),
+            &set(&["a::failed_still"]),
+            &set(&[]),
+        );
+        assert_eq!(missing, vec!["a::failed_gone"]);
+        let names = [String::from("a::failed_gone")];
+        let section = missing_section("failed", "base", "new", &names.iter().collect::<Vec<_>>());
+        assert!(section.contains("failed in Base (base) but are missing from new"));
     }
 
     #[test]
@@ -338,7 +386,7 @@ mod tests {
     fn section_lists_up_to_the_cap() {
         let names: Vec<String> = (0..MAX_LISTED).map(|i| format!("t{i:03}")).collect();
         let missing: Vec<&String> = names.iter().collect();
-        let section = missing_section("base", "new", &missing);
+        let section = missing_section("passed", "base", "new", &missing);
         assert_eq!(section.matches("\n- t").count(), MAX_LISTED);
         assert!(!section.contains("more"));
         assert!(section.contains("passed in Base (base) but are missing from new"));
@@ -348,7 +396,7 @@ mod tests {
     fn section_over_the_cap_counts_the_rest() {
         let names: Vec<String> = (0..MAX_LISTED + 7).map(|i| format!("t{i:03}")).collect();
         let missing: Vec<&String> = names.iter().collect();
-        let section = missing_section("base", "new", &missing);
+        let section = missing_section("passed", "base", "new", &missing);
         assert_eq!(section.matches("\n- t").count(), MAX_LISTED);
         assert!(section.contains("\n- and 7 more\n"));
         assert!(section.ends_with("</details>"));

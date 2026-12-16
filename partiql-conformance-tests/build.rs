@@ -69,9 +69,10 @@ fn main() -> miette::Result<()> {
 /// `is_datetime_absent_field` namespace (`is_datetime_absent_field::strict_*`). The comparison
 /// report names them as new and failing on the PR that adds them; after that they count among the
 /// tests failing in both. They expect an error for strict navigation to an absent attribute
-/// (`{'a': 1}.b`), and both evaluators give MISSING there instead, as in the failing `strict_tuple_navigation_missing_attribute_*` tests of the
-/// main suite. Issue #736 reports that cause for partiql-vm; it does not list these tests. When
-/// strict absent-attribute navigation is fixed and these tests pass, remove this note.
+/// (`{'a': 1}.b`), and both evaluators give MISSING there instead, as in the failing
+/// `strict_tuple_navigation_missing_attribute_*` tests of the main suite. Issue #736 reports that
+/// cause for partiql-vm; it does not list these tests. When strict absent-attribute navigation is
+/// fixed and these tests pass, remove this note.
 ///
 /// When generation fails (an error or a panic of the generator, for example on a file it cannot
 /// read, or a directory with no test files), the build goes on, so the main suite still runs: this
@@ -88,8 +89,8 @@ fn generate_extended() {
     let result = if !std::path::Path::new(&collapsed).is_file() {
         Err(miette::miette!(
             "the main suite has no {collapsed}: the generator's layout or the main suite's data \
-             changed, so EXTENDED_MODULES in build.rs may no longer give the tests their whole-suite \
-             names"
+             changed, so EXTENDED_MODULES in build.rs may no longer give the tests their \
+             whole-suite names"
         ))
     } else {
         Ok(())
@@ -123,10 +124,12 @@ fn generate_extended() {
         let contents = format!(
             "{HEADER}#[test]\nfn generation_failed() {{\n    panic!(\"{{}}\", {message:?});\n}}\n"
         );
+        // `tests/mod.rs` declares this module, so without the file nothing in the test target
+        // compiles; stop here, at the real cause.
         if let Err(e) = std::fs::create_dir_all(GENERATED_EXTENDED)
             .and_then(|()| std::fs::write(format!("{GENERATED_EXTENDED}/mod.rs"), contents))
         {
-            println!("cargo:warning=writing {GENERATED_EXTENDED}/mod.rs failed: {e}");
+            panic!("writing {GENERATED_EXTENDED}/mod.rs failed: {e} (after: {message})");
         }
     }
 }
