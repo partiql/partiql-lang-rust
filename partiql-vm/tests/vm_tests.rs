@@ -1414,6 +1414,10 @@ fn overlaps_cases() {
         let err = strict_error(query);
         assert!(err.contains("OVERLAPS: "), "`{query}` (strict): {err}");
     }
+    for (query, message) in overlaps_cases::MESSAGES {
+        let err = strict_error(query);
+        assert!(err.contains(message), "`{query}` (strict): {err}");
+    }
 }
 
 /// Below a microsecond the VM's datetimes round, so its results differ from the tree-walking

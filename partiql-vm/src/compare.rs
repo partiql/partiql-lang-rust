@@ -739,6 +739,8 @@ mod tests {
     /// A value's type has the name of its cast target, so that errors name a type one way.
     #[test]
     fn type_names() {
+        let arena = Arena::default();
+        let tuple = ValueRef::Tuple(arena.alloc_tuple_ref(TupleRef { fields: &[] }));
         let utc = Offset::minutes(0).unwrap();
         let date = Date::from_ymd(2000, 1, 1).unwrap();
         let time = |offset| Time::from_hms_micro(0, 0, 0, 0, offset, 0).unwrap();
@@ -761,6 +763,7 @@ mod tests {
             ),
             (ValueRef::List(&[]), Type::ListType),
             (ValueRef::Bag(&[]), Type::BagType),
+            (tuple, Type::StructType),
         ] {
             assert_eq!(type_name(&value), cast::type_name(&target), "{value:?}");
         }

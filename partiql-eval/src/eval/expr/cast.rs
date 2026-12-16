@@ -672,7 +672,7 @@ fn digit_run(s: &str, base: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use partiql_value::{bag, list, tuple, Interval};
+    use partiql_value::{bag, list, tuple, GraphBuilder, Interval};
     use std::num::NonZeroU8;
 
     /// A value's type has the name of its cast target, so that errors name a type one way.
@@ -710,6 +710,10 @@ mod tests {
             (Value::Blob(Box::new(vec![1])), "BLOB"),
             (Value::from(zoned_time), "TIME WITH TIME ZONE"),
             (Value::from(Interval::from_months(1)), "INTERVAL"),
+            (
+                Value::Graph(Box::new(GraphBuilder::new().build().unwrap().into())),
+                "GRAPH",
+            ),
         ] {
             assert_eq!(value_type_name(&value), name, "{value:?}");
         }
