@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use std::{slice, vec};
 
+use crate::canonical;
 use crate::sort::NullSortedValue;
 use crate::{Bag, EqualityValue, NullableEq, Value};
 #[cfg(feature = "serde")]
@@ -173,10 +174,11 @@ impl Debug for List {
     }
 }
 
+/// Lists are equal when their elements are, in order, under the canonical order of nested
+/// values: `eqg` with `NULL` and `MISSING` apart and `NaN` equal to `NaN`. `Hash` agrees.
 impl PartialEq for List {
     fn eq(&self, other: &Self) -> bool {
-        let wrap = EqualityValue::<true, false, _>;
-        NullableEq::eq(&wrap(self), &wrap(other)) == Value::Boolean(true)
+        self.len() == other.len() && canonical::list_cmp(self, other) == Ordering::Equal
     }
 }
 
@@ -232,6 +234,9 @@ impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, List> {
     }
 }
 
+/// The order `<` and `ORDER BY` use, not the order of `Eq`: it puts a nested `NULL` with a
+/// nested `MISSING` and compares an integer with a float as floats, so `cmp` can be `Equal`
+/// for two values that are not `==`.
 impl Ord for List {
     fn cmp(&self, other: &Self) -> Ordering {
         let mut l = self.0.iter();
@@ -254,8 +259,6 @@ impl Ord for List {
 
 impl Hash for List {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for v in &self.0 {
-            v.hash(state);
-        }
+        canonical::list_hash(self, state);
     }
 }
