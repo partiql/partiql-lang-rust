@@ -18,8 +18,8 @@ pub(super) fn target(arg: &CallArg) -> Result<Type, String> {
 }
 
 /// Why the target `arg` is invalid, if it is a character string type whose length is outside 1 to
-/// [`MAX_CHAR_LENGTH`]: a 0, which the parser takes as of the form for planning to reject, or one past the
-/// largest, in a syntax tree built by hand; the other planner rejects the same range. The message
+/// [`MAX_CHAR_LENGTH`]: a 0, which parses and is rejected here, or one past the largest, which
+/// only a hand-built syntax tree can hold; the other planner rejects the same range. The message
 /// is the other planner's: the type is named `CHAR` or `VARCHAR`, whatever spelling was written,
 /// as the syntax tree keeps no spelling.
 pub(super) fn invalid_char_length(arg: &CallArg) -> Option<String> {

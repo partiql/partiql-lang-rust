@@ -524,8 +524,8 @@ pub(crate) fn two_word_type(
 /// right side of IS), as a character string type when it is one:
 /// the unquoted name `CHAR`, `CHARACTER` or `VARCHAR` (any case), alone or called with one length
 /// (`VARCHAR(3)`), is the `Type` that every spelling of the type has. `None` for any other
-/// expression, which stays an expression; an error for a length that is not one unsigned integer up
-/// to [`MAX_CHAR_LENGTH`].
+/// expression, which stays an expression; an error for a length that is not one unsigned integer
+/// up to [`MAX_CHAR_LENGTH`].
 pub(crate) fn cast_char_type(expr: &Expr) -> Option<Result<ast::Type, String>> {
     let unquoted = |name: &ast::SymbolPrimitive| name.case == ast::CaseSensitivity::CaseInsensitive;
     match expr {
@@ -659,8 +659,9 @@ pub(crate) fn is_datetime_type(ty: &ast::Type) -> bool {
 
 /// A type written as a name with optional parenthesized parameters, e.g. `DYNAMIC` or
 /// `VARCHAR(3)`. An unquoted `CHAR`, `CHARACTER` or `VARCHAR` is the character string type with
-/// its length (an error for a length that is not one unsigned integer up to [`MAX_CHAR_LENGTH`]); any other
-/// name is a one-part [`ast::Type::CustomType`], whose meaning is left to planning.
+/// its length (an error for a length that is not one unsigned integer up to
+/// [`MAX_CHAR_LENGTH`]); any other name is a one-part [`ast::Type::CustomType`], whose meaning is
+/// left to planning.
 pub(crate) fn named_type(
     name: ast::SymbolPrimitive,
     args: Option<Vec<ast::CustomTypeParam>>,
