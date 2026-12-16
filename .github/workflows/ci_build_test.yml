@@ -130,12 +130,15 @@ jobs:
           # `CODECOV_TOKEN` is unavailable to fork PRs; don't fail those on a (tokenless) upload error.
           fail_ci_if_error: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
-  # Generates the conformance report for this commit and uploads it as an artifact (consumed by later PRs targeting this
-  # branch). On `pull_request`, additionally compares it against the base commit's report and the `partiql-vm` report,
-  # and posts the result as a PR comment.
+  # Generates the legacy and `partiql-vm` conformance reports for this commit. Uploads the legacy report as an artifact
+  # (consumed by later PRs targeting this branch) and README badge files for both (published by `conformance-badges`).
+  # On `pull_request`, additionally compares the legacy report against the base commit's report and the `partiql-vm`
+  # report, and posts the result as a PR comment.
   conformance-report:
     name: Conformance report
     runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
+    outputs:
+      badges: ${{ steps.badges.outputs.generated }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -148,12 +151,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
-      # Run the conformance tests (i.e. `cargo test`) and save to a json file. This uses the "format" unstable compile
-      # option to save as json. In the future, may want to use the `cargo_metadata` crate (https://crates.io/crates/cargo_metadata)
-      # to format and use the output.
+      # Run the conformance tests (i.e. `cargo test`) and save to a json file. `--test mod` selects the conformance test
+      # target only, so the reports and badges never mix in the crate's other tests. This uses the "format" unstable
+      # compile option to save as json. In the future, may want to use the `cargo_metadata` crate
+      # (https://crates.io/crates/cargo_metadata) to format and use the output.
       - name: Cargo Test of the conformance tests (can fail) and save to json file
         continue-on-error: true
-        run: cargo test --verbose --package partiql-conformance-tests --features "conformance_test, experimental" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
+        run: cargo test --verbose --package partiql-conformance-tests --test mod --features "conformance_test, experimental" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
       # Create a conformance report from the `cargo test` json file
       - run: cargo run --features report_tool --bin generate_cts_report ${{ env.CARGO_TEST_RESULT_NAME }} ${GITHUB_SHA} ${{ env.CONFORMANCE_REPORT_NAME }}
       # Upload conformance report for comparison with future runs
@@ -162,18 +166,43 @@ jobs:
         with:
           path: ${{ env.CONFORMANCE_REPORT_NAME }}
 
-      # Everything below is `pull_request` only.
-
-      # (Informational) Run the conformance tests against the `partiql-vm` evaluator. These steps never fail the job;
-      # the result is reported in the PR comment alongside the legacy comparison.
+      # (Informational) Run the conformance tests against the `partiql-vm` evaluator on PRs and pushes to `main`. These
+      # steps never fail the job. On PRs, the report is compared in the PR comment alongside the legacy comparison; on
+      # `main`, the raw results feed the README badge.
       - name: (Informational) Cargo Test of the conformance tests against partiql-vm and save to json file
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         continue-on-error: true
-        run: cargo test --verbose --package partiql-conformance-tests --features "conformance_test, eval_vm, experimental" --release -- -Z unstable-options --format json > ${{ env.VM_CARGO_TEST_RESULT_NAME }}
+        run: cargo test --verbose --package partiql-conformance-tests --test mod --features "conformance_test, eval_vm, experimental" --release -- -Z unstable-options --format json > ${{ env.VM_CARGO_TEST_RESULT_NAME }}
       - name: (Informational) Create partiql-vm conformance report
         if: github.event_name == 'pull_request'
         continue-on-error: true
         run: cargo run --features report_tool --bin generate_cts_report ${{ env.VM_CARGO_TEST_RESULT_NAME }} partiql-vm ${{ env.VM_CONFORMANCE_REPORT_NAME }}
+      # (Informational) README badges (shields.io endpoint JSON), published to GitHub Pages by `conformance-badges` on
+      # pushes to `main`. `generate_badge` reads the raw `cargo test` output and refuses to write a badge for a run that
+      # did not complete (compile failure, abort partway through), so such a run leaves the published badge unchanged
+      # rather than replacing it with a partial or empty result. Each badge is generated independently.
+      - name: (Informational) Generate conformance badges
+        id: badges
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: |
+          mkdir -p badges
+          cargo build --features report_tool --bin generate_badge
+          ./target/debug/generate_badge "$CARGO_TEST_RESULT_NAME" "conformance (partiql-eval)" badges/partiql-eval.json || true
+          ./target/debug/generate_badge "$VM_CARGO_TEST_RESULT_NAME" "conformance (partiql-vm, experimental)" badges/partiql-vm.json || true
+          if compgen -G "badges/*.json" > /dev/null; then
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: (Informational) Upload conformance badges
+        if: steps.badges.outputs.generated == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-badges
+          path: badges/
+
+      # Everything below is `pull_request` only.
+
       # Download conformance report from target branch to create comparison report. If target branch has no conformance
       # report, pull down target branch and rebuild conformance report.
       - name: Download conformance report from target branch
@@ -197,7 +226,7 @@ jobs:
         continue-on-error: true
         run: |
           cd ${{ github.event.pull_request.base.sha }}
-          cargo test --verbose --package partiql-conformance-tests --features "conformance_test" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
+          cargo test --verbose --package partiql-conformance-tests --test mod --features "conformance_test" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
       - name: (If download of target branch conformance report fails) Generate conformance test report for target branch
         if: github.event_name == 'pull_request' && steps.download-report.outcome == 'failure'
         continue-on-error: true
@@ -268,3 +297,60 @@ jobs:
           issue-number: ${{ github.event.pull_request.number }}
           body-file: ${{ env.COMPARISON_REPORT_NAME }}
           edit-mode: replace
+
+  # Publishes the conformance badges to `conformance/` on the `gh-pages` branch (served at
+  # https://partiql.org/partiql-lang-rust/conformance/), where the README badges read them. This is the only job with
+  # write access to contents, and it runs no code from the repository. Runs for different commits can finish out of
+  # order, so only the run for the current tip of `main` publishes. The benchmark workflow also pushes to `gh-pages`,
+  # so the push is retried on top of any concurrent update.
+  conformance-badges:
+    name: Publish conformance badges
+    needs: conformance-report
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.conformance-report.outputs.badges == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: conformance-badges
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-badges
+          path: badges
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: gh-pages
+      - name: Commit and push badges
+        working-directory: gh-pages
+        run: |
+          tip=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved on to $tip; leaving the badges to that commit's run."
+            exit 0
+          fi
+          mkdir -p conformance
+          cp ../badges/*.json conformance/
+          git add conformance
+          if git diff --cached --quiet; then
+            echo "Badges unchanged."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Update conformance badges for ${GITHUB_SHA}"
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD:gh-pages; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              break
+            fi
+            sleep $((attempt * 5))
+            # Only this job writes `conformance/`, so the rebase can't conflict; if it fails anyway, `bash -e` fails the
+            # step here rather than retrying.
+            git pull --rebase origin gh-pages
+          done
+          echo "Failed to push the badges after $attempt attempts."
+          exit 1
