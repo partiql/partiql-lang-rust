@@ -187,6 +187,9 @@ pub enum PathPatternMatch {
     /// Several path patterns, joined on the variables they share, or one path pattern with an
     /// explicit match mode (SQL/PGQ §10.4).
     Graph(GraphPatternMatch),
+    /// A path pattern with a quantifier, or with a path mode on a parenthesized part of it
+    /// (SQL/PGQ §10.6, §10.7). Its path mode, WHERE and quantifier are those of the root group.
+    Group(PathGroup),
 }
 
 impl PathPatternMatch {
@@ -208,7 +211,153 @@ impl PathPatternMatch {
                 binders
             }
             PathPatternMatch::Graph(g) => g.patterns.iter().flat_map(|p| p.binders()).collect(),
+            PathPatternMatch::Group(g) => {
+                let mut binders = vec![];
+                g.collect_binders(&mut binders);
+                binders
+            }
         }
+    }
+}
+
+/// A part of a [`PathGroup`]: a node pattern, an edge pattern, or a parenthesized path.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum PathElement {
+    Node(NodeMatch),
+    Edge(DirectionFilter, EdgeMatch),
+    Group(Box<PathGroup>),
+}
+
+/// How often a [`PathGroup`] repeats: from `lower` to `upper` times, with no upper bound when
+/// `upper` is `None` (SQL/PGQ §10.7).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct Quantifier {
+    pub lower: u32,
+    pub upper: Option<u32>,
+}
+
+impl Quantifier {
+    /// A quantifier from `lower` to `upper` repetitions.
+    pub fn new(lower: u32, upper: Option<u32>) -> Self {
+        Quantifier { lower, upper }
+    }
+}
+
+/// A path pattern, or a parenthesized path inside one, as a tree: its parts in order, its path
+/// mode, its WHERE clause and how often it repeats. Every edge has a node pattern on each side,
+/// and a root path pattern starts and ends with a node pattern. A node pattern next to a group
+/// binds the same vertex as the group's first or last node (§9.6 GR 16b).
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct PathGroup {
+    /// The parts, in order.
+    pub elements: Vec<PathElement>,
+    /// The path mode of each instance of the group; `Walk` restricts nothing.
+    pub mode: PathMode,
+    /// The parenthesized WHERE, evaluated as each instance of the group ends. For a root path
+    /// pattern, the graph pattern's WHERE.
+    pub filter: ValueFilter,
+    /// How often the group repeats; `None` for exactly once.
+    pub quantifier: Option<Quantifier>,
+}
+
+impl PathGroup {
+    /// A group of `elements` with path mode `mode`, WHERE clause `filter` and `quantifier`.
+    pub fn new(
+        elements: Vec<PathElement>,
+        mode: PathMode,
+        filter: ValueFilter,
+        quantifier: Option<Quantifier>,
+    ) -> Self {
+        PathGroup {
+            elements,
+            mode,
+            filter,
+            quantifier,
+        }
+    }
+
+    /// Appends each binder of the group to `binders` once, in the order it first appears.
+    fn collect_binders<'a>(&'a self, binders: &mut Vec<&'a BindSpec>) {
+        for element in &self.elements {
+            let binder = match element {
+                PathElement::Node(n) => &n.binder,
+                PathElement::Edge(_, e) => &e.binder,
+                PathElement::Group(g) => {
+                    g.collect_binders(binders);
+                    continue;
+                }
+            };
+            if !binders.contains(&binder) {
+                binders.push(binder);
+            }
+        }
+    }
+
+    /// The fewest edges one instance of the group matches, without its own quantifier.
+    pub fn min_edges(&self) -> u64 {
+        self.elements.iter().fold(0u64, |n, element| {
+            n.saturating_add(match element {
+                PathElement::Node(_) => 0,
+                PathElement::Edge(..) => 1,
+                PathElement::Group(g) => {
+                    let lower = g.quantifier.map_or(1, |q| q.lower);
+                    u64::from(lower).saturating_mul(g.min_edges())
+                }
+            })
+        })
+    }
+
+    /// Checks the rules every search of a root group relies on: each quantifier bound is at
+    /// most `max_bound`, an upper bound is at least the lower one, an unbounded quantifier sits
+    /// in a restrictive path mode (or `different_edges` holds) and repeats at least one edge,
+    /// and every group has parts, with the root's first and last parts node patterns. The
+    /// graph analysis pass checks the same rules; a plan built another way is checked here.
+    pub fn check(&self, max_bound: u32, different_edges: bool) -> Result<(), &'static str> {
+        if !matches!(self.elements.first(), Some(PathElement::Node(_)))
+            || !matches!(self.elements.last(), Some(PathElement::Node(_)))
+        {
+            return Err("a path pattern that does not start and end with a node pattern");
+        }
+        self.check_group(max_bound, different_edges, self.mode != PathMode::Walk)
+    }
+
+    fn check_group(
+        &self,
+        max_bound: u32,
+        different_edges: bool,
+        restrictive: bool,
+    ) -> Result<(), &'static str> {
+        if self.elements.is_empty() {
+            return Err("an empty group");
+        }
+        let restrictive = restrictive || self.mode != PathMode::Walk;
+        for element in &self.elements {
+            if let PathElement::Group(g) = element {
+                if let Some(q) = g.quantifier {
+                    if q.lower > max_bound || q.upper.is_some_and(|u| u > max_bound || u < q.lower)
+                    {
+                        return Err("a quantifier with a bound out of range");
+                    }
+                    if q.upper.is_none() {
+                        // The group's own mode applies to one repetition, not to all of them.
+                        if !restrictive && !different_edges {
+                            return Err("an unbounded quantifier outside a restrictive path mode");
+                        }
+                        if g.min_edges() == 0 {
+                            return Err("an unbounded quantifier that can repeat no edge");
+                        }
+                    }
+                }
+                g.check_group(max_bound, different_edges, restrictive)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -344,6 +493,81 @@ impl JoinKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plan built without the planner fails the search check unless it follows its rules.
+    #[test]
+    fn group_check() {
+        let edge = |e: &str| {
+            PathElement::Edge(
+                DirectionFilter::R,
+                EdgeMatch {
+                    binder: BindSpec(e.into()),
+                    spec: EdgeFilter {
+                        label: LabelFilter::Always,
+                        filter: ValueFilter::Always,
+                    },
+                },
+            )
+        };
+        let n = |name: &str| PathElement::Node(node(name));
+        let body = |q: Quantifier, mode: PathMode| {
+            PathElement::Group(Box::new(PathGroup::new(
+                vec![n("x"), edge("e"), n("y")],
+                mode,
+                ValueFilter::Always,
+                Some(q),
+            )))
+        };
+        let root = |inner: PathElement, mode: PathMode| {
+            PathGroup::new(vec![n("a"), inner, n("b")], mode, ValueFilter::Always, None)
+        };
+        let unbounded = Quantifier::new(0, None);
+        assert_eq!(
+            root(
+                body(Quantifier::new(1, Some(3)), PathMode::Walk),
+                PathMode::Walk
+            )
+            .check(1000, false),
+            Ok(())
+        );
+        assert_eq!(
+            root(body(unbounded, PathMode::Walk), PathMode::Trail).check(1000, false),
+            Ok(())
+        );
+        assert_eq!(
+            root(body(unbounded, PathMode::Walk), PathMode::Walk).check(1000, true),
+            Ok(())
+        );
+        assert!(root(body(unbounded, PathMode::Walk), PathMode::Walk)
+            .check(1000, false)
+            .is_err());
+        // The group's own mode bounds one repetition, not all of them.
+        assert!(root(body(unbounded, PathMode::Trail), PathMode::Walk)
+            .check(1000, false)
+            .is_err());
+        assert!(root(
+            body(Quantifier::new(1, Some(1001)), PathMode::Walk),
+            PathMode::Walk
+        )
+        .check(1000, false)
+        .is_err());
+        let empty = PathElement::Group(Box::new(PathGroup::new(
+            vec![],
+            PathMode::Walk,
+            ValueFilter::Always,
+            Some(Quantifier::new(1, Some(2))),
+        )));
+        assert!(root(empty, PathMode::Walk).check(1000, false).is_err());
+        let no_edge = PathElement::Group(Box::new(PathGroup::new(
+            vec![n("x")],
+            PathMode::Walk,
+            ValueFilter::Always,
+            Some(unbounded),
+        )));
+        assert!(root(no_edge, PathMode::Trail).check(1000, false).is_err());
+        let headless = PathGroup::new(vec![edge("e")], PathMode::Walk, ValueFilter::Always, None);
+        assert!(headless.check(1000, false).is_err());
+    }
 
     fn node(name: &str) -> NodeMatch {
         NodeMatch {

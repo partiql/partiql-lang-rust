@@ -458,6 +458,11 @@ impl Lowerer<'_> {
                 return Err(first);
             }
         };
+        if !analysis.aggregates.is_empty() {
+            return Err(AstTransformError::NotYetImplemented(
+                "aggregates over group variables in a graph pattern".into(),
+            ));
+        }
         let value = Box::new(self.lower_expr(&graph_match.expr, cx)?);
         let mut pattern_scope = Scope::graph(cx.scope);
         let kind = match form {

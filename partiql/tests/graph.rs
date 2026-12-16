@@ -947,7 +947,8 @@ fn path_shape_errors() {
     let adjacent = |a: &str, b: &str| {
         format!("Not yet implemented: two node patterns next to each other, here `{a}` and `{b}` (SQL/PGQ feature G046); put an edge pattern between them, or use one variable")
     };
-    let mode_part = "Not yet implemented: a path mode on part of a path pattern (SQL/PGQ feature G049); write the path mode before the whole path pattern";
+    // A path mode on part of a path plans as a group, which evaluation does not run yet.
+    let mode_part = "Not yet implemented: graph path pattern";
     let cases = [
         ("SELECT * FROM (g MATCH (a)(b))", adjacent("a", "b")),
         (
