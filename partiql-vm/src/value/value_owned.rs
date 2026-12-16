@@ -37,6 +37,7 @@ pub(crate) enum ValueOwned {
     Date(Date),
     Time(Time),
     Timestamp(Timestamp),
+    Interval(partiql_value::Interval),
     /// Ion variant literal: (raw_bytes, type_name)
     Variant(Vec<u8>, String),
 }
@@ -85,6 +86,7 @@ impl fmt::Display for ValueOwned {
             ValueOwned::Date(d) => write!(f, "{d:?}"),
             ValueOwned::Time(t) => write!(f, "{t:?}"),
             ValueOwned::Timestamp(t) => write!(f, "{t:?}"),
+            ValueOwned::Interval(i) => write!(f, "{i}"),
             ValueOwned::Variant(bytes, type_name) => {
                 let text = std::str::from_utf8(bytes).unwrap_or("<invalid utf8>");
                 write!(f, "Variant({type_name}::{text})")

@@ -111,6 +111,7 @@ fn value_view_to_value(
                 timestamp_to_value(ts).ok_or_else(|| out_of_range(&ts))?,
             ))
         }
+        ValueType::Interval => Value::from(view.get_interval().map_err(scalar_err)?),
         ValueType::Variant => {
             use partiql_extension_ion::boxed_ion::BoxedIonType;
             use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;

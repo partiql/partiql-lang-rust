@@ -597,3 +597,68 @@ impl PrettyDoc for GraphMatchQuantifier {
         }
     }
 }
+
+impl PrettyDoc for GraphElementCall {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let GraphElementCall { func, args } = self;
+        let call = |extra: Option<&'b SymbolPrimitive>| {
+            let args = args
+                .iter()
+                .map(|arg| arg.pretty_doc(arena))
+                .chain(extra.map(|name| graph_name(name, arena)));
+            arena
+                .text(func.name())
+                .append(arena.text("("))
+                .append(arena.intersperse(args, arena.text(", ")))
+                .append(arena.text(")"))
+                .group()
+        };
+        match func {
+            GraphElementFn::ElementId | GraphElementFn::Same | GraphElementFn::AllDifferent => {
+                call(None)
+            }
+            GraphElementFn::PropertyExists(name) => call(Some(name)),
+            GraphElementFn::IsLabeled { label, not } => {
+                let value = match args.first() {
+                    Some(arg) => arg.pretty_doc(arena),
+                    None => arena.nil(),
+                };
+                let keyword = if *not { "IS NOT LABELED" } else { "IS LABELED" };
+                let expr = arena
+                    .intersperse(
+                        [value, arena.text(keyword), label.pretty_doc(arena)],
+                        arena.space(),
+                    )
+                    .group();
+                pretty_parenthesized_doc(expr, arena).group()
+            }
+            GraphElementFn::IsDirected { not }
+            | GraphElementFn::IsSourceOf { not }
+            | GraphElementFn::IsDestinationOf { not } => {
+                let keyword = match (func, *not) {
+                    (GraphElementFn::IsDirected { .. }, false) => "IS DIRECTED",
+                    (GraphElementFn::IsDirected { .. }, true) => "IS NOT DIRECTED",
+                    (GraphElementFn::IsSourceOf { .. }, false) => "IS SOURCE OF",
+                    (GraphElementFn::IsSourceOf { .. }, true) => "IS NOT SOURCE OF",
+                    (_, false) => "IS DESTINATION OF",
+                    (_, true) => "IS NOT DESTINATION OF",
+                };
+                let mut parts: Vec<_> = vec![];
+                if let Some(arg) = args.first() {
+                    parts.push(arg.pretty_doc(arena));
+                }
+                parts.push(arena.text(keyword));
+                if let Some(arg) = args.get(1) {
+                    parts.push(arg.pretty_doc(arena));
+                }
+                let expr = arena.intersperse(parts, arena.space()).group();
+                pretty_parenthesized_doc(expr, arena).group()
+            }
+        }
+    }
+}

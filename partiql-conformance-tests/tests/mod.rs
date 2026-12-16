@@ -131,9 +131,9 @@ pub(crate) fn pass_syntax(statement: &str) -> Parsed<'_> {
 
 /// Passes when the statement does not parse, or when lowering fails for any reason, not only
 /// for the failure the test names. So a test can pass on an unrelated limitation, and fail once
-/// that limitation is lifted: `set op static analysis UNION INT and DATE` passed only while
-/// lowering rejected the `DATE` literal, and fails now that it lowers, since lowering does not
-/// check a set operation's schemas.
+/// that is lifted: `set op static analysis UNION INT and DATE` passed while lowering rejected
+/// the `DATE` literal, and fails now that typed literals lower, as lowering does not check the
+/// schemas of a set operation's sides.
 #[track_caller]
 #[inline]
 #[allow(dead_code)]

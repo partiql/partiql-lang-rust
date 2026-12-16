@@ -40,13 +40,35 @@ pub struct BindSpec<GT: GraphTypes>(pub GT::Binder);
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub enum LabelFilter<GT: GraphTypes> {
+    /// No label expression: every element matches, labeled or not.
     #[default]
     Always,
+    /// The wildcard label `%`: an element with at least one label matches.
+    AnyLabel,
     Named(GT::Label),
     Negated(Box<LabelFilter<GT>>),
     Disjunction(Vec<LabelFilter<GT>>),
     Conjunction(Vec<LabelFilter<GT>>),
     Never,
+}
+
+/// Whether an element satisfies `filter` (SQL/PGQ §9.4), given whether it has any label and a
+/// test for each named label.
+pub(crate) fn label_filter_matches<GT: GraphTypes>(
+    filter: &LabelFilter<GT>,
+    has_any_label: bool,
+    has_label: &impl Fn(&GT::Label) -> bool,
+) -> bool {
+    let matches = |f: &LabelFilter<GT>| label_filter_matches(f, has_any_label, has_label);
+    match filter {
+        LabelFilter::Always => true,
+        LabelFilter::Never => false,
+        LabelFilter::AnyLabel => has_any_label,
+        LabelFilter::Named(l) => has_label(l),
+        LabelFilter::Negated(inner) => !matches(inner),
+        LabelFilter::Disjunction(inner) => inner.iter().any(matches),
+        LabelFilter::Conjunction(inner) => inner.iter().all(matches),
+    }
 }
 
 /// A plan specification for value filtering.
@@ -110,6 +132,30 @@ pub enum PathPatternMatch<GT: GraphTypes> {
     Node(NodeMatch<GT>),
     Match(TripleStepMatch<GT>),
     Concat(Vec<PathPatternMatch<GT>>, ValueFilter, PathMode),
+    /// Several path patterns, joined on the variables they share.
+    Graph(GraphPatternMatch<GT>),
+}
+
+/// How a graph pattern may bind edges (SQL/PGQ §4.7.9).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum MatchMode {
+    /// No restriction.
+    RepeatableElements,
+    /// No edge is bound at two positions of a match.
+    DifferentEdges,
+}
+
+/// A plan specification for a graph pattern of several path patterns.
+#[derive(Debug, Clone)]
+pub struct GraphPatternMatch<GT: GraphTypes> {
+    /// One per path pattern, in the order written.
+    pub patterns: Vec<PathPatternMatch<GT>>,
+    /// The graph pattern's WHERE clause, on each joined match.
+    pub filter: ValueFilter,
+    pub match_mode: MatchMode,
+    /// The order of the join and its keys.
+    pub join: Vec<partiql_logical::graph::JoinStep>,
 }
 
 /// A trait for converting between plans parameterized by different [`GraphTypes`]
@@ -125,6 +171,16 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
                 filter.clone(),
                 *path_mode,
             ),
+            PathPatternMatch::Graph(g) => PathPatternMatch::Graph(GraphPatternMatch {
+                patterns: g
+                    .patterns
+                    .iter()
+                    .map(|m| self.convert_pathpattern_match(m))
+                    .collect(),
+                filter: g.filter.clone(),
+                match_mode: g.match_mode,
+                join: g.join.clone(),
+            }),
         }
     }
     fn convert_path_match(&self, matcher: &TripleStepMatch<In>) -> TripleStepMatch<Out> {
@@ -175,4 +231,32 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
 
     fn convert_label_filter(&self, node: &LabelFilter<In>) -> LabelFilter<Out>;
     fn convert_binder(&self, binder: &BindSpec<In>) -> BindSpec<Out>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::graph::string_graph::StringGraphTypes;
+
+    #[test]
+    fn label_filters() {
+        type F = LabelFilter<StringGraphTypes>;
+        let labels = ["A".to_string(), "B".to_string()];
+        let has = |l: &String| labels.contains(l);
+        let named = |l: &str| F::Named(l.to_string());
+        let matches = |f: &F, any: bool| label_filter_matches(f, any, &has);
+        assert!(matches(&F::Always, false));
+        assert!(!matches(&F::Never, true));
+        assert!(matches(&F::AnyLabel, true));
+        assert!(!matches(&F::AnyLabel, false));
+        assert!(matches(&F::Negated(Box::new(F::AnyLabel)), false));
+        assert!(matches(&named("A"), true));
+        assert!(!matches(&named("a"), true));
+        assert!(matches(&F::Conjunction(vec![named("A"), named("B")]), true));
+        assert!(!matches(
+            &F::Conjunction(vec![named("A"), named("C")]),
+            true
+        ));
+        assert!(matches(&F::Disjunction(vec![named("C"), named("B")]), true));
+    }
 }

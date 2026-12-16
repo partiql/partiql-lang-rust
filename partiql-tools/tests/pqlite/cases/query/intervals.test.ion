@@ -1,0 +1,32 @@
+// Interval literals and OVERLAPS. An interval is shown in PartiQL-encoded Ion, as partiql-tests
+// writes one.
+{
+  sql: '''
+    [INTERVAL '-1-2' YEAR TO MONTH, INTERVAL '999' HOUR(3), INTERVAL '1' YEAR = INTERVAL '12' MONTH]
+  ''',
+  expect: { rows: [
+    $interval_ym::{ sign: "-", years: 1, months: 2 },
+    $interval_dt::{ sign: "+", days: 41, hours: 15, minutes: 0, seconds: 0, nanos: 0 },
+    true
+  ] }
+}
+
+// A period with an interval ends that long after it starts; periods that only touch do not
+// overlap; a NULL in a period can leave the result unknown, even with equal starts.
+{
+  sql: '''
+    SELECT VALUE p OVERLAPS (DATE '2023-01-31', INTERVAL '1' DAY)
+    FROM << (DATE '2023-01-01', INTERVAL '31' DAY), (DATE '2023-01-01', INTERVAL '30' DAY), (NULL, DATE '2023-01-31'), (NULL, DATE '2023-01-30') >> AS p
+  ''',
+  expect: $bag::[true, false, null, null]
+}
+
+// A table holds no interval: its row format has none.
+"CREATE TABLE t"
+
+{
+  sql: '''
+    INSERT INTO t SELECT * FROM << {'i': INTERVAL '1' DAY} >>
+  ''',
+  expect: { error: "an interval value cannot be stored" }
+}

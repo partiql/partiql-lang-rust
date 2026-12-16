@@ -36,6 +36,8 @@ pub(crate) enum ValueRef<'a> {
     Date(Date),
     Time(Time),
     Timestamp(Timestamp),
+    /// A year-month or day-time interval.
+    Interval(partiql_value::Interval),
     /// Ion variant literal: (raw_bytes, type_name)
     Variant(&'a [u8], &'a str),
 }
@@ -90,6 +92,7 @@ impl<'a> ValueRef<'a> {
             ValueOwned::Date(d) => ValueRef::Date(*d),
             ValueOwned::Time(t) => ValueRef::Time(*t),
             ValueOwned::Timestamp(t) => ValueRef::Timestamp(*t),
+            ValueOwned::Interval(i) => ValueRef::Interval(*i),
             ValueOwned::Variant(bytes, type_name) => {
                 ValueRef::Variant(bytes.as_slice(), type_name.as_str())
             }
@@ -170,8 +173,25 @@ pub(crate) fn value_ref_to_owned(value: ValueRef<'_>) -> ValueOwned {
         ValueRef::Date(d) => ValueOwned::Date(d),
         ValueRef::Time(t) => ValueOwned::Time(t),
         ValueRef::Timestamp(t) => ValueOwned::Timestamp(t),
+        ValueRef::Interval(i) => ValueOwned::Interval(i),
         ValueRef::Variant(bytes, type_name) => {
             ValueOwned::Variant(bytes.to_vec(), type_name.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::ValueRef;
+    use crate::value::ValueOwned;
+
+    /// An interval (16 bytes) is smaller than an Ion variant's two slices, so a register is
+    /// as large as before intervals, and as aligned.
+    #[test]
+    fn values_stay_small() {
+        assert_eq!(std::mem::size_of::<partiql_value::Interval>(), 16);
+        assert_eq!(std::mem::size_of::<ValueRef<'_>>(), 40);
+        assert_eq!(std::mem::align_of::<ValueRef<'_>>(), 8);
+        assert_eq!(std::mem::size_of::<ValueOwned>(), 48);
     }
 }
