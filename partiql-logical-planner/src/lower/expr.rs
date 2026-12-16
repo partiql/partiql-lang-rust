@@ -12,9 +12,9 @@ use partiql_logical as logical;
 use partiql_logical::AggFunc::{AggAny, AggAvg, AggCount, AggEvery, AggMax, AggMin, AggSum};
 use partiql_logical::{
     AggregateExpression, BagExpr, BetweenExpr, CastExpr, GraphColumn, GraphElementArg,
-    GraphElementCallExpr, GraphMatchExpr, GraphMatchOutput, IsTypeExpr, LikeMatch,
-    LikeNonStringNonLiteralMatch, ListExpr, PathComponent, Pattern, PatternMatchExpr, TupleExpr,
-    ValueExpr, VarRefType,
+    GraphElementCallExpr, GraphMatchExpr, GraphMatchOutput, GraphPathVariable, IsTypeExpr,
+    LikeMatch, LikeNonStringNonLiteralMatch, ListExpr, PathComponent, Pattern, PatternMatchExpr,
+    TupleExpr, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
 use std::borrow::Cow;
@@ -516,11 +516,21 @@ impl Lowerer<'_> {
         for variable in &analysis.variables {
             pattern_scope.bind(variable.name.clone(), false, kind);
         }
+        // A path variable hides an outer name with the same name, as an element variable does.
+        for path in &analysis.paths {
+            pattern_scope.bind(path.name.clone(), false, kind);
+        }
+        // Path variables follow the element variables in `GraphMatchExpr::variables`.
+        let elements = analysis.variables.len();
         if form == GraphForm::GraphTable {
             for (id, reference) in &analysis.references {
                 let name = analysis.variables[reference.variable].name.value.clone();
                 self.graph_element_vars
                     .insert(*id, (name, reference.variable));
+            }
+            for (id, path) in &analysis.path_references {
+                let name = analysis.paths[*path].name.value.clone();
+                self.graph_path_vars.insert(*id, (name, elements + path));
             }
         }
         let pattern = GraphToLogical::new(&analysis, |expr: &Expr| {
@@ -548,19 +558,34 @@ impl Lowerer<'_> {
             .variables
             .iter()
             .map(|v| v.name.value.clone())
+            .chain(analysis.paths.iter().map(|p| p.name.value.clone()))
+            .collect();
+        let paths = analysis
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| GraphPathVariable::new(elements + i, p.pattern))
             .collect();
         Ok(ValueExpr::GraphMatch(Box::new(
-            GraphMatchExpr::new(value, pattern, output).with_variables(variables),
+            GraphMatchExpr::new(value, pattern, output)
+                .with_variables(variables)
+                .with_paths(paths),
         )))
     }
 
     /// A graph element function or predicate. The graph pass has checked its arguments inside
-    /// a `GRAPH_TABLE`, so an argument that is not an element variable is one outside it.
+    /// a `GRAPH_TABLE`, so an argument that is not an element variable, or for `PATH_LENGTH` a
+    /// path variable, is one outside it.
     fn lower_graph_element_call(&mut self, call: &ast::GraphElementCall) -> Result<ValueExpr> {
+        let vars = if call.func == ast::GraphElementFn::PathLength {
+            &self.graph_path_vars
+        } else {
+            &self.graph_element_vars
+        };
         let mut args = Vec::with_capacity(call.args.len());
         for arg in &call.args {
             match &**arg {
-                Expr::VarRef(var) => match self.graph_element_vars.get(&var.id) {
+                Expr::VarRef(var) => match vars.get(&var.id) {
                     Some((name, index)) => args.push(GraphElementArg::new(name.clone(), *index)),
                     None => return Err(element_call_outside_graph_table(&call.func)),
                 },
@@ -584,6 +609,7 @@ impl Lowerer<'_> {
             ast::GraphElementFn::IsDestinationOf { not } => {
                 (logical::GraphElementFn::IsDestinationOf, *not)
             }
+            ast::GraphElementFn::PathLength => (logical::GraphElementFn::PathLength, false),
             _ => return Err(nyi("graph element function")),
         };
         let call = ValueExpr::GraphElementCall(Box::new(GraphElementCallExpr::new(func, args)));

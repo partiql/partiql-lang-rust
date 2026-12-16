@@ -65,6 +65,10 @@ pub(crate) struct Lowerer<'a> {
     /// For each `VarRef` that references an element variable of a `GRAPH_TABLE`, the variable's
     /// name as declared and its position among the pattern's variables.
     graph_element_vars: FxHashMap<NodeId, (String, usize)>,
+    /// For each `VarRef` that references a path variable of a `GRAPH_TABLE`, the variable's
+    /// name as declared and its position among the match's variables, after the element
+    /// variables.
+    graph_path_vars: FxHashMap<NodeId, (String, usize)>,
     /// The aggregates over group variables of graph matches, by the id of their `CallAgg`:
     /// each variable's name and index.
     graph_aggregates: FxHashMap<NodeId, (String, usize)>,
@@ -82,6 +86,7 @@ impl<'a> Lowerer<'a> {
             aggs: vec![],
             errors: vec![],
             graph_element_vars: FxHashMap::default(),
+            graph_path_vars: FxHashMap::default(),
             graph_aggregates: FxHashMap::default(),
         }
     }

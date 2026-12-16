@@ -1157,6 +1157,40 @@ fn graph_element_calls() {
     );
 }
 
+// Path variables follow the element variables, each with its path pattern; PATH_LENGTH
+// lowers to its path variable by index, and the pattern's plan does not change.
+#[test]
+fn graph_path_variables() {
+    use partiql_logical::{GraphElementArg, GraphElementFn, GraphPathVariable};
+    let plan = lower_graph_query(
+        "SELECT r.n FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y), q = TRAIL (y) -[f]->{1,3} (z) \
+         COLUMNS (PATH_LENGTH(Q) AS n, x.a AS a)) AS r",
+    );
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    assert_eq!(graph_match.variables, vec!["x", "e", "y", "f", "z", "q"]);
+    assert_eq!(graph_match.paths, vec![GraphPathVariable::new(5, 1)]);
+    let partiql_logical::GraphMatchOutput::Columns(columns) = &graph_match.output else {
+        panic!("COLUMNS output");
+    };
+    let ValueExpr::GraphElementCall(call) = &columns[0].expr else {
+        panic!("not a graph call: {:?}", columns[0].expr);
+    };
+    assert_eq!(call.func, GraphElementFn::PathLength);
+    assert_eq!(call.args, vec![GraphElementArg::new("q".into(), 5)]);
+
+    let with = lower_graph_query(
+        "SELECT r.a FROM GRAPH_TABLE (g MATCH p = TRAIL (x) -[e]->{1,3} (y) COLUMNS (x.a AS a)) AS r",
+    );
+    let without = lower_graph_query(
+        "SELECT r.a FROM GRAPH_TABLE (g MATCH TRAIL (x) -[e]->{1,3} (y) COLUMNS (x.a AS a)) AS r",
+    );
+    let [with] = graph_matches(&with).try_into().expect("one graph match");
+    let [without] = graph_matches(&without).try_into().expect("one graph match");
+    assert_eq!(with.pattern, without.pattern);
+    assert_eq!(with.paths, vec![GraphPathVariable::new(3, 0)]);
+    assert!(without.paths.is_empty());
+}
+
 /// The root group of the one path pattern of a query's graph match.
 fn root_group(query: &str) -> partiql_logical::graph::PathGroup {
     let plan = lower_graph_query(query);
