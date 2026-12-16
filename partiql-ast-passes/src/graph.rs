@@ -92,9 +92,9 @@ pub fn analyze_graph_match(
     form: GraphForm,
 ) -> Result<GraphAnalysis, Vec<AstTransformError>> {
     let shape = &graph_match.shape;
-    let mut errors = vec![];
     let mut collector = Collector::default();
     collector.pattern(&graph_match.pattern.node);
+    let mut errors = std::mem::take(&mut collector.errors);
     let mut analysis = GraphAnalysis {
         variables: collector.vars.iter().map(|d| d.var.clone()).collect(),
         ..GraphAnalysis::default()
@@ -102,6 +102,9 @@ pub fn analyze_graph_match(
 
     let columns = match (form, &shape.cols) {
         (GraphForm::Match, None) => {
+            if !errors.is_empty() {
+                return Err(errors);
+            }
             let mut find = FindElementCall(None);
             graph_match.pattern.visit(&mut find);
             return match find.0 {
@@ -267,6 +270,10 @@ fn key_name(index: &Expr) -> Option<SymbolPrimitive> {
 struct Declared {
     var: GraphVariable,
     quantifier: Option<u32>,
+    /// The path patterns that declare the variable, from 0, in order, without repeats.
+    paths: Vec<usize>,
+    /// A path pattern that declares the variable under a quantifier.
+    quantified_in: Option<usize>,
 }
 
 /// The element variables a WHERE clause may reference.
@@ -306,12 +313,34 @@ struct Collector<'a> {
     /// The variables declared while walking each enclosing parenthesized path.
     declaring: Vec<Vec<usize>>,
     wheres: Vec<WhereSite<'a>>,
+    /// The path pattern being walked, from 0.
+    path: usize,
+    /// Declarations that break a rule of the pattern (§10.4 SR 3, SR 5).
+    errors: Vec<AstTransformError>,
+    /// The variables declared both as a node and as an edge, each reported once.
+    kind_clashes: Vec<usize>,
 }
 
 impl<'a> Collector<'a> {
     fn pattern(&mut self, pattern: &'a ast::GraphPattern) {
-        for path in &pattern.patterns {
+        for (i, path) in pattern.patterns.iter().enumerate() {
+            self.path = i;
             self.path(&path.node.path.node);
+        }
+        // §10.4 SR 3: a variable that two path patterns declare joins them, so it must be an
+        // unconditional singleton in each.
+        for declared in &self.vars {
+            if let ([first, second, ..], Some(quantified)) =
+                (declared.paths.as_slice(), declared.quantified_in)
+            {
+                self.errors.push(invalid(format!(
+                    "variable `{}` joins path patterns {} and {}, so it must be a single element in each, but path pattern {} declares it under a quantifier",
+                    declared.var.name.value,
+                    first + 1,
+                    second + 1,
+                    quantified + 1
+                )));
+            }
         }
         if let Some(expr) = &pattern.where_clause {
             self.wheres.push(WhereSite {
@@ -330,7 +359,18 @@ impl<'a> Collector<'a> {
             .iter()
             .position(|d| refers_to(name, &d.var.name.value))
         {
-            Some(idx) => idx,
+            Some(idx) => {
+                // §10.4 SR 5: a node variable and an edge variable cannot share a name.
+                let declared = &self.vars[idx].var;
+                if declared.kind != kind && !self.kind_clashes.contains(&idx) {
+                    self.kind_clashes.push(idx);
+                    self.errors.push(invalid(format!(
+                        "variable `{}` is declared as a node and as an edge: give the node variable and the edge variable different names",
+                        declared.name.value
+                    )));
+                }
+                idx
+            }
             None => {
                 self.vars.push(Declared {
                     var: GraphVariable {
@@ -338,10 +378,20 @@ impl<'a> Collector<'a> {
                         kind,
                     },
                     quantifier: self.scopes.last().copied(),
+                    paths: vec![],
+                    quantified_in: None,
                 });
                 self.vars.len() - 1
             }
         };
+        let path = self.path;
+        let declared = &mut self.vars[idx];
+        if declared.paths.last() != Some(&path) {
+            declared.paths.push(path);
+        }
+        if !self.scopes.is_empty() && declared.quantified_in.is_none() {
+            declared.quantified_in = Some(path);
+        }
         for declared in &mut self.declaring {
             declared.push(idx);
         }
@@ -865,6 +915,55 @@ mod tests {
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> (y) WHERE COUNT(x.a) > 1 COLUMNS (x.a AS a))",
             "Not yet implemented: aggregate functions in a graph pattern WHERE clause",
         );
+    }
+
+    /// §10.4 SR 5: a node variable and an edge variable cannot share a name, in either form,
+    /// within one path pattern or across several.
+    #[test]
+    fn a_node_and_an_edge_cannot_share_a_name() {
+        let clash = |name: &str| {
+            format!("variable `{name}` is declared as a node and as an edge: give the node variable and the edge variable different names")
+        };
+        for (pattern, name) in [
+            ("(x) -[x]-> (y)", "x"),
+            ("(x) -[e]-> (y), () -[X]-> ()", "x"),
+            ("() -[e]-> (), (e)", "e"),
+        ] {
+            for query in [
+                format!("SELECT 1 FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS c))"),
+                format!("SELECT 1 FROM (g MATCH {pattern})"),
+            ] {
+                let form = if query.contains("GRAPH_TABLE") {
+                    GraphForm::GraphTable
+                } else {
+                    GraphForm::Match
+                };
+                assert_eq!(
+                    analyze(&query, form).expect_err("an error"),
+                    vec![clash(name)],
+                    "{query}"
+                );
+            }
+        }
+        // One kind, several declarations, is fine.
+        assert!(table(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y), (y) -[e]-> (x) COLUMNS (1 AS c))"
+        )
+        .is_ok());
+    }
+
+    /// §10.4 SR 3: a variable that joins path patterns is a single element in each.
+    #[test]
+    fn a_shared_variable_is_a_singleton() {
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b), (c) -[e]-> (d) COLUMNS (1 AS c))",
+            "variable `e` joins path patterns 1 and 2, so it must be a single element in each, but path pattern 1 declares it under a quantifier",
+        );
+        // A variable declared in one path pattern only, under a quantifier, is not shared.
+        assert!(table(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b), (c) COLUMNS (1 AS c))"
+        )
+        .is_ok());
     }
 
     #[test]

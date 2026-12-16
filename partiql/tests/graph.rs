@@ -977,3 +977,38 @@ fn path_shape_errors() {
         }
     }
 }
+
+#[test]
+fn a_node_and_an_edge_cannot_share_a_name() {
+    // §10.4 SR 5, in both forms. Before, `(x) -[x]-> (y)` returned rows binding `x` to a node.
+    let clash = "variable `x` is declared as a node and as an edge: give the node variable and the edge variable different names";
+    for strict in [false, true] {
+        graph_error(
+            GPML,
+            mode(strict),
+            "SELECT * FROM (g MATCH (x) -[x]-> (y))",
+            clash,
+        );
+        graph_error(
+            GPML,
+            mode(strict),
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[x]-> (y) COLUMNS (y.owner AS o)) AS r",
+            clash,
+        );
+    }
+    // Another graph pattern, at another depth, may use the name for the other kind.
+    assert_rows(
+        gpml_rows(
+            "SELECT r.c FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.owner = 'Scott') COLUMNS (x.owner AS c)) AS r, \
+             GRAPH_TABLE (g MATCH () -[x:isLocatedIn]-> () COLUMNS (1 AS d)) AS s",
+        ),
+        "<< { 'c': 'Scott' }, { 'c': 'Scott' }, { 'c': 'Scott' }, { 'c': 'Scott' }, { 'c': 'Scott' } >>",
+    );
+    assert_rows(
+        gpml_rows(
+            "SELECT VALUE r.c FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.owner = 'Scott') \
+             COLUMNS ((SELECT VALUE COUNT(*) FROM GRAPH_TABLE (g MATCH () -[x:isLocatedIn]-> () COLUMNS (1 AS d)) AS s) AS c)) AS r",
+        ),
+        "<< << 5 >> >>",
+    );
+}
