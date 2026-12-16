@@ -1915,8 +1915,9 @@ fn different_edges_over_groups() {
     assert_eq!(count("REPEATABLE ELEMENTS"), 24);
     assert_eq!(count("DIFFERENT EDGES"), 19);
     // The check costs one unit per edge of each joined row: 8 rows with 2 edges and 16 with 3,
-    // 64 in all. The 5 rows it drops hold 9 elements of `e` that no longer need listing, so
-    // the match costs 55 more than without the check.
+    // 64 in all. The 5 rows it drops no longer need building: 9 elements of `e` to list,
+    // and 44 names and slots to read (8 for the row with one edge, 9 for each of the four with
+    // two), so the match costs 11 more than without the check.
     let least = |mode_name: &str| {
         let query = format!(
             "SELECT VALUE 1 FROM (g MATCH {mode_name} {scott} -[e:Transfer]->{{1,2}} (b), (c) -[f:Transfer]-> (d))"
@@ -1934,7 +1935,7 @@ fn different_edges_over_groups() {
     };
     assert_eq!(
         least("DIFFERENT EDGES"),
-        least("REPEATABLE ELEMENTS") + 64 - 9
+        least("REPEATABLE ELEMENTS") + 64 - 9 - 44
     );
 }
 

@@ -1,4 +1,5 @@
 use crate::eval::graph::plan::BindSpec;
+use crate::eval::graph::search::Slot;
 use crate::eval::graph::types::GraphTypes;
 use indexmap::IndexSet;
 use rustc_hash::FxBuildHasher;
@@ -22,7 +23,7 @@ pub struct PathPatternNodes<GT: GraphTypes> {
     /// named variables it binds: each position of the path, from 0, and the slot of a variable
     /// bound there, in path order. A position can bind several, or none. Empty for other paths,
     /// whose binders are fixed by position.
-    pub names: Vec<(u32, u16)>,
+    pub names: Vec<(u32, Slot)>,
     /// For a searched path, the first position each slot binds, if any.
     pub firsts: Vec<Option<u32>>,
 }
@@ -113,32 +114,37 @@ impl<GT: GraphTypes> PathPatternBinding<GT> {
         path: &'p PathPatternNodes<GT>,
         singles: &mut Vec<(usize, GraphElement<'p, GT>)>,
         groups: &mut Vec<(usize, Vec<GraphElement<'p, GT>>)>,
-    ) {
-        match &self.slots {
-            None => singles.extend(path.iter().enumerate()),
-            Some(slots) => {
-                let first_group = groups.len();
-                for (slot, group) in slots.group.iter().enumerate() {
-                    if *group {
-                        groups.push((slot, vec![]));
-                    }
-                }
-                for (pos, slot) in &path.names {
-                    let slot = usize::from(*slot);
-                    let Some(element) = path.element(*pos as usize) else {
-                        continue;
-                    };
-                    if slots.group.get(slot).copied().unwrap_or(false) {
-                        if let Some((_, elements)) =
-                            groups[first_group..].iter_mut().find(|(s, _)| *s == slot)
-                        {
-                            elements.push(element);
-                        }
-                    } else if singles.iter().all(|(s, _)| *s != slot) {
+    ) -> Result<(), &'static str> {
+        let Some(slots) = &self.slots else {
+            singles.extend(path.iter().enumerate());
+            return Ok(());
+        };
+        // Each slot's place among `groups`, or whether a single slot is bound yet: one step
+        // per name.
+        let mut group_at: Vec<Option<usize>> = vec![None; slots.group.len()];
+        let mut single_seen = vec![false; slots.group.len()];
+        for (slot, group) in slots.group.iter().enumerate() {
+            if *group {
+                group_at[slot] = Some(groups.len());
+                groups.push((slot, vec![]));
+            }
+        }
+        for (pos, slot) in &path.names {
+            let slot = usize::from(*slot);
+            let element = path
+                .element(*pos as usize)
+                .ok_or("a variable bound at a position the path does not have")?;
+            match group_at.get(slot) {
+                Some(Some(at)) => groups[*at].1.push(element),
+                Some(None) => {
+                    if !single_seen[slot] {
+                        single_seen[slot] = true;
                         singles.push((slot, element));
                     }
                 }
+                None => return Err("a variable with a slot the program does not have"),
             }
         }
+        Ok(())
     }
 }

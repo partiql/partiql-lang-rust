@@ -124,7 +124,19 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     };
                     singles.clear();
                     groups.clear();
-                    path.bound(nodes, &mut singles, &mut groups);
+                    // Sorting the path's names into variables reads each one: charged first.
+                    self.graph.set_pattern(p, matches.paths.len());
+                    let reading = nodes
+                        .names
+                        .len()
+                        .saturating_add(path.slots.as_ref().map_or(0, |s| s.group.len()));
+                    if self.graph.charge(reading).is_err() {
+                        return Value::Missing;
+                    }
+                    if let Err(what) = path.bound(nodes, &mut singles, &mut groups) {
+                        let _ = self.graph.invalid_plan(what);
+                        return Value::Missing;
+                    }
                     for (index, element) in singles.drain(..) {
                         let name = keys[p][index].0.as_str();
                         if !name.is_anon() && named.iter().all(|(n, _)| *n != name) {
@@ -339,6 +351,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             // §10.4 GR 9b: the graph pattern's WHERE sees every variable of the match.
             let mut singles_at = vec![];
             let mut groups_at = vec![];
+            let mut stopped = false;
             rows.retain(|row| {
                 let mut singles: Vec<(&BindSpec<GT>, GraphElement<'_, GT>)> = vec![];
                 let mut groups: Vec<(&BindSpec<GT>, Vec<GraphElement<'_, GT>>)> = vec![];
@@ -348,12 +361,27 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     };
                     singles_at.clear();
                     groups_at.clear();
-                    binding.bound(path, &mut singles_at, &mut groups_at);
+                    let reading = path
+                        .names
+                        .len()
+                        .saturating_add(binding.slots.as_ref().map_or(0, |s| s.group.len()));
+                    if stopped || self.graph.charge(reading).is_err() {
+                        stopped = true;
+                        return false;
+                    }
+                    if let Err(what) = binding.bound(path, &mut singles_at, &mut groups_at) {
+                        let _ = self.graph.invalid_plan(what);
+                        stopped = true;
+                        return false;
+                    }
                     singles.extend(singles_at.drain(..).map(|(i, e)| (&binding.binders[i], e)));
                     groups.extend(groups_at.drain(..).map(|(i, e)| (&binding.binders[i], e)));
                 }
                 self.graph.filter_bound(&singles, &groups, &filter, ctx)
             });
+            if stopped {
+                return Err(Stop);
+            }
         }
         Ok(Matches { paths, rows })
     }

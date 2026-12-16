@@ -243,7 +243,6 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
 
 /// The work the graph patterns of one query have done, against one limit.
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct GraphWork {
     used: Cell<usize>,
     limit: usize,
