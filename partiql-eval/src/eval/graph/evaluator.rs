@@ -131,6 +131,17 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                             named.push((name, element));
                         }
                     }
+                    // Each list of a group variable is read once per row, to aggregate it or
+                    // list its payloads, so it costs its length.
+                    let entries = groups
+                        .iter()
+                        .fold(0usize, |n, (_, e)| n.saturating_add(e.len()));
+                    if entries > 0 {
+                        self.graph.set_pattern(p, matches.paths.len());
+                        if self.graph.charge(entries).is_err() {
+                            return Value::Missing;
+                        }
+                    }
                     for (index, elements) in groups.drain(..) {
                         grouped.push((keys[p][index].0.as_str(), elements));
                     }

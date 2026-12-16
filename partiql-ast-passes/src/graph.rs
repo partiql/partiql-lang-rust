@@ -119,10 +119,18 @@ pub fn analyze_graph_match(
             }
             let mut find = FindElementCall(None);
             graph_match.pattern.visit(&mut find);
-            return match find.0 {
-                Some(func) => Err(vec![element_call_outside_graph_table(func)]),
-                None => Ok(analysis),
-            };
+            if let Some(func) = find.0 {
+                return Err(vec![element_call_outside_graph_table(func)]);
+            }
+            // Its variables are payloads, with no group bindings to aggregate.
+            let mut aggregates = FindAggregate::default();
+            graph_match.pattern.visit(&mut aggregates);
+            if aggregates.found {
+                return Err(vec![AstTransformError::NotYetImplemented(
+                    "aggregates in a WHERE clause of (g MATCH ...); write GRAPH_TABLE (g MATCH ... COLUMNS (...))".into(),
+                )]);
+            }
+            return Ok(analysis);
         }
         (GraphForm::Match, Some(_)) => {
             return Err(vec![invalid(
@@ -237,6 +245,30 @@ struct FindElementCall<'ast>(Option<&'ast ast::GraphElementFn>);
 impl<'ast> Visitor<'ast> for FindElementCall<'ast> {
     fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
         self.0.get_or_insert(&call.func);
+        Traverse::Continue
+    }
+}
+
+/// Finds an aggregate outside any subquery.
+#[derive(Default)]
+struct FindAggregate {
+    subqueries: u32,
+    found: bool,
+}
+
+impl<'ast> Visitor<'ast> for FindAggregate {
+    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+        self.subqueries += 1;
+        Traverse::Continue
+    }
+
+    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+        self.subqueries -= 1;
+        Traverse::Continue
+    }
+
+    fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
+        self.found |= self.subqueries == 0;
         Traverse::Continue
     }
 }

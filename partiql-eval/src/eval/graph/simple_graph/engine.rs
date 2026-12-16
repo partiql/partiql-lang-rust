@@ -420,8 +420,12 @@ impl GraphFilter<SimpleGraphTypes> for SimpleGraphEngine<'_> {
         let ValueFilter::Filter(exprs) = spec else {
             return true;
         };
-        // Evaluating a WHERE binds every declared variable, so it costs one unit for each.
-        if self.charge(self.declared.len().max(1)).is_err() {
+        // Evaluating a WHERE binds every declared variable, so it costs one unit for each, and
+        // each element of a group's list one more.
+        let entries = groups.iter().fold(self.declared.len().max(1), |n, (_, e)| {
+            n.saturating_add(e.len())
+        });
+        if self.charge(entries).is_err() {
             return false;
         }
         let resolver = self.binder.borrow();

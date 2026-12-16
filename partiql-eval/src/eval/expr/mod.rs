@@ -20,6 +20,8 @@ pub(crate) use pattern_match::*;
 mod graph_element;
 mod graph_match;
 pub(crate) use graph_element::*;
+mod graph_group;
+pub(crate) use graph_group::*;
 pub(crate) use graph_match::*;
 mod functions;
 mod operators;

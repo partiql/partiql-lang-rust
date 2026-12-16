@@ -9,9 +9,10 @@ use crate::eval::expr::{
     is_cast_target, BindError, BindEvalExpr, ElementFn, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
     EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
-    EvalFnSubstring, EvalGraphElementCall, EvalGraphMatch, EvalIsTypeExpr, EvalLikeMatch,
-    EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary,
-    EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
+    EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch, EvalIsTypeExpr,
+    EvalLikeMatch, EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary,
+    EvalOpUnary, EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr,
+    EvalVarRef,
 };
 use crate::eval::graph::plan::ValueFilter;
 use crate::eval::graph::string_graph::StringGraphTypes;
@@ -593,6 +594,17 @@ impl<'c> EvaluatorPlanner<'c> {
                 (
                     "graph element function",
                     Ok(Box::new(EvalGraphElementCall::new(func, args)) as Box<dyn EvalExpr>),
+                )
+            }
+            ValueExpr::GraphGroup(group) => {
+                let element = self.plan_value::<{ STRICT }>(&group.element);
+                (
+                    "graph group",
+                    Ok(Box::new(EvalGraphGroup::new(
+                        group.variable.name.clone(),
+                        GraphVarIndex(group.variable.index),
+                        element,
+                    )) as Box<dyn EvalExpr>),
                 )
             }
             ValueExpr::SubQueryExpr(expr) => (

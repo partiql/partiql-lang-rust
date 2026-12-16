@@ -1788,3 +1788,112 @@ fn quantifier_errors_in_both_forms() {
         }
     }
 }
+
+#[test]
+fn aggregates_over_group_variables() {
+    // §4.7.5, §6.3 SR 2c: an aggregate over a group variable aggregates its list for each
+    // match, in path order. From Scott, by transfers: t1 (8M) to Mike; t1, t2 (10M) to Aretha;
+    // t1, t7 (6M) to Charles; t1, t2, t3 (10M) to Jay; t1, t7, t8 (9M) back to Scott.
+    let scott = "(a WHERE a.owner = 'Scott') -[e:Transfer]->{1,3} (b)";
+    assert_rows(
+        gpml_rows(&format!(
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH {scott} COLUMNS (b.owner AS b, COUNT(e.amount) AS n, SUM(e.amount) AS s, MIN(e.amount) AS lo, MAX(e.amount) AS hi, COUNT(DISTINCT e.amount) AS d)) AS r"
+        )),
+        "<<{'b': 'Mike', 'n': 1, 's': 8000000.00, 'lo': 8000000.00, 'hi': 8000000.00, 'd': 1},
+           {'b': 'Aretha', 'n': 2, 's': 18000000.00, 'lo': 8000000.00, 'hi': 10000000.00, 'd': 2},
+           {'b': 'Charles', 'n': 2, 's': 14000000.00, 'lo': 6000000.00, 'hi': 8000000.00, 'd': 2},
+           {'b': 'Jay', 'n': 3, 's': 28000000.00, 'lo': 8000000.00, 'hi': 10000000.00, 'd': 2},
+           {'b': 'Scott', 'n': 3, 's': 23000000.00, 'lo': 6000000.00, 'hi': 9000000.00, 'd': 3}>>",
+    );
+    // An absent property is not counted.
+    assert_rows(
+        gpml_rows(&format!(
+            "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH {scott} COLUMNS (COUNT(e.nope) AS n)) AS r"
+        )),
+        "<<0, 0, 0, 0, 0>>",
+    );
+    // NOTE 24: an aggregate in the graph pattern WHERE.
+    assert_rows(
+        gpml_rows(&format!(
+            "SELECT VALUE r.b FROM GRAPH_TABLE (g MATCH {scott} WHERE SUM(e.amount) > 20000000 COLUMNS (b.owner AS b)) AS r"
+        )),
+        "<<'Jay', 'Scott'>>",
+    );
+    // An aggregate in a parenthesized WHERE sees that repetition only: each repetition of
+    // two transfers must move more than 15M: t1 t2 (18M) to Aretha, then t3 t4 (20M) to Dave.
+    assert_rows(
+        gpml_rows(
+            "SELECT VALUE r.b FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') (() -[e:Transfer]->{2} () WHERE SUM(e.amount) > 15000000){1,2} (b) COLUMNS (b.owner AS b)) AS r",
+        ),
+        "<<'Aretha', 'Dave'>>",
+    );
+}
+
+#[test]
+fn aggregates_over_no_repetition() {
+    // Zero repetitions bind the empty list: COUNT is 0, SUM and MAX are NULL, as in SQL.
+    assert_rows(
+        gpml_rows(
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Dave') -[e:Transfer]->{0,1} (b WHERE b.owner = 'Dave') COLUMNS (COUNT(e.amount) AS n, SUM(e.amount) AS s, MAX(e.amount) AS m)) AS r",
+        ),
+        "<<{'n': 0, 's': NULL, 'm': NULL}>>",
+    );
+}
+
+#[test]
+fn a_chain_walked_with_a_bounded_quantifier() {
+    // The query of the design: from the head of a 60-node SUPERSEDES chain, every decision at
+    // most 50 steps on, with its distance.
+    let chain = || {
+        let none = Vec::<String>::new;
+        let id = |s: String| Some(Value::from(tuple![("id", s)]));
+        let mut g = GraphBuilder::new();
+        for i in 0..60 {
+            g = g.node(format!("d{i}"), ["Decision"], id(format!("d{i}")));
+        }
+        for i in 0..59 {
+            g = g.edge(
+                format!("s{i}"),
+                format!("d{i}"),
+                format!("d{}", i + 1),
+                ["SUPERSEDES"],
+                Some(Value::from(tuple![("w", 1)])),
+                partiql_value::EdgeDirection::Directed,
+            );
+        }
+        g.build().expect("graph")
+    };
+    let rows = rows_over(
+        chain,
+        "SELECT VALUE r.hop FROM GRAPH_TABLE (g MATCH TRAIL (head:Decision WHERE head.id = 'd0') -[s:SUPERSEDES]->{0,50} (d:Decision) COLUMNS (d.id AS id, COUNT(s.w) AS hop)) AS r",
+    );
+    let hops: Vec<String> = (0..=50).map(|h| h.to_string()).collect();
+    assert_rows(rows, &format!("<<{}>>", hops.join(", ")));
+}
+
+#[test]
+fn aggregate_errors() {
+    let cases = [
+        (
+            "SELECT * FROM (g MATCH (a) -[e]->{1,2} (b) WHERE COUNT(e.amount) > 1)",
+            "Not yet implemented: aggregates in a WHERE clause of (g MATCH ...); write GRAPH_TABLE (g MATCH ... COLUMNS (...))",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,2} (b) -[f]->{1,2} (c) COLUMNS (SUM(e.amount + f.amount) AS s)) AS r",
+            "an aggregate in a graph pattern aggregates one variable declared under a quantifier, but this one aggregates `e` and `f`",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,2} (b) COLUMNS (SUM(COUNT(e.amount)) AS s)) AS r",
+            "an aggregate in a graph pattern cannot contain another aggregate",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH DIFFERENT EDGES ((a) -[e]->* (b) WHERE SUM(e.amount) > 1) COLUMNS (a.owner AS o)) AS r",
+            "variable `e` can repeat without end inside these parentheses, so an aggregate here cannot read it; move the condition to the graph pattern WHERE or to COLUMNS",
+        ),
+    ];
+    for strict in [false, true] {
+        for (query, message) in cases {
+            graph_error(GPML, mode(strict), query, message);
+        }
+    }
+}
