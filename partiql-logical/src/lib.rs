@@ -534,6 +534,10 @@ pub enum ValueExpr {
     /// A graph element function or predicate, such as `ELEMENT_ID(x)`, over the current match
     /// of a `GRAPH_TABLE`.
     GraphElementCall(Box<GraphElementCallExpr>),
+    /// The list of `element`, evaluated once for each element a group variable binds in the
+    /// current match, in path order: the argument of an aggregate over the group, such as
+    /// `SUM(e.w)` (SQL/PGQ §6.3 SR 2c).
+    GraphGroup(Box<GraphGroupExpr>),
 }
 
 /// Represents a `PartiQL` literal value.
@@ -774,6 +778,25 @@ impl GraphElementCallExpr {
     /// `func` applied to the element variables `args`.
     pub fn new(func: GraphElementFn, args: Vec<GraphElementArg>) -> Self {
         GraphElementCallExpr { func, args }
+    }
+}
+
+/// The list of an expression over each element of a group variable. Build one with
+/// [`GraphGroupExpr::new`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct GraphGroupExpr {
+    /// The group variable.
+    pub variable: GraphElementArg,
+    /// The expression, evaluated with the variable bound to one element at a time.
+    pub element: Box<ValueExpr>,
+}
+
+impl GraphGroupExpr {
+    /// `element` over each element that `variable` binds.
+    pub fn new(variable: GraphElementArg, element: Box<ValueExpr>) -> Self {
+        GraphGroupExpr { variable, element }
     }
 }
 
