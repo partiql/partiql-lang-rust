@@ -175,9 +175,16 @@ curl(url)            HTTP GET, read body
 Lines) or a top-level array of them, each object a row. A null holds no row; any other value
 where a row should be is an error. Values nest at most 128 levels deep.
 
+`stdin()` reads piped input only (`cat rows.json | pqlite exec "SELECT * FROM stdin()"`); it
+is an error when stdin is a terminal, as in the REPL.
+
 `curl()` is a plain GET, with no options (headers, methods, auth): it follows redirects,
-trusts the OS's certificate store, times out after 30 s for the whole request, and reads at
-most 1 GiB of body. To send more, run `curl` itself through `exec()`.
+times out after 30 s for the whole request, and reads at most 1 GiB of body. To send more,
+run `curl` itself through `exec()`. An `https://` URL is never redirected to plain `http://`.
+HTTPS trusts the OS's root certificates; `SSL_CERT_FILE` (a PEM bundle) or `SSL_CERT_DIR`
+picks others. If none are found (a container without a CA bundle), HTTPS fails with `no root
+certificates found in the OS's store`: install one (`ca-certificates`) or set
+`SSL_CERT_FILE`. They are loaded once per process.
 
 A join reads its inner side once per outer row. `stdin()`, `exec()` and `curl()` read their
 source only once, and replay its bytes for a later read: `exec()` and `curl()` within the
@@ -245,7 +252,8 @@ partiql-tools/
 │   ├── storage.rs              # HeedDB: LMDB env, tables, writers
 │   ├── catalog.rs              # HeedTableSource (chunked reader), metadata
 │   ├── row_codec.rs            # tagged binary row format
-│   ├── common.rs               # parse/lower helpers; mem, read, stdin, exec, curl table functions
+│   ├── common.rs               # parse/lower helpers; mem, table-function stubs
+│   ├── ingest.rs               # read, stdin, exec, curl: JSON/Ion decoder and byte sources
 │   └── lib.rs
 └── tests/
     ├── pqlite_cli.rs           # CLI integration tests via subprocess
