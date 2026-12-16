@@ -505,7 +505,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                 }
                 Op::Exit(group) => {
                     self.graph.charge(1)?;
-                    if !self.group_filter(group) {
+                    if !self.group_filter(group)? {
                         continue;
                     }
                     if let Some(instance) = self.instances.pop() {
@@ -682,33 +682,42 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
     /// Whether the WHERE of `group` holds for the repetition that ends now. It sees the
     /// variables declared in the group: each one bound in the repetition as one element, and
     /// each one under a quantifier inside it as the list of its elements.
-    fn group_filter(&self, group: usize) -> bool {
+    fn group_filter(&self, group: usize) -> Result<bool, Stop> {
         let info = &self.program.groups[group];
         if matches!(info.filter, ValueFilter::Always) {
-            return true;
+            return Ok(true);
         }
         let start = self.instances.last().map_or(0, |i| i.log_start);
         let span = &self.log[start..];
-        let mut singles = vec![];
-        for slot in &info.singles {
-            if let Some((_, item)) = span.iter().find(|(s, _)| s == slot) {
-                singles.push((&self.program.binders[usize::from(*slot)], element(item)));
-            }
+        // One pass over the repetition's log sorts each entry into its slot: charged first.
+        self.graph.charge(span.len())?;
+        let mut first: Vec<Option<&Item<GT>>> = vec![None; self.program.binders.len()];
+        let mut all: Vec<Vec<&Item<GT>>> = vec![vec![]; self.program.binders.len()];
+        for (slot, item) in span {
+            let s = usize::from(*slot);
+            first[s].get_or_insert(item);
+            all[s].push(item);
         }
+        let singles: Vec<_> = info
+            .singles
+            .iter()
+            .filter_map(|slot| {
+                let s = usize::from(*slot);
+                first[s].map(|item| (&self.program.binders[s], element(item)))
+            })
+            .collect();
         let groups: Vec<_> = info
             .groups
             .iter()
             .map(|slot| {
-                let elements = span
-                    .iter()
-                    .filter(|(s, _)| s == slot)
-                    .map(|(_, item)| element(item))
-                    .collect();
-                (&self.program.binders[usize::from(*slot)], elements)
+                let s = usize::from(*slot);
+                let elements = all[s].iter().map(|item| element(item)).collect();
+                (&self.program.binders[s], elements)
             })
             .collect();
-        self.graph
-            .filter_bound(&singles, &groups, &info.filter, self.ctx)
+        Ok(self
+            .graph
+            .filter_bound(&singles, &groups, &info.filter, self.ctx))
     }
 
     /// Stores the path found, reduced: consecutive nodes on one vertex become one position,

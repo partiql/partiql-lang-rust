@@ -395,14 +395,14 @@ impl Lowerer<'_> {
             _ => return Err(nyi("this argument of an aggregate in a graph pattern")),
         };
         let name = call.func_name.value.to_lowercase();
-        let name = match name.as_str() {
-            "avg" => logical::CallName::CollAvg(setq),
-            "count" => logical::CallName::CollCount(setq),
-            "max" => logical::CallName::CollMax(setq),
-            "min" => logical::CallName::CollMin(setq),
-            "sum" => logical::CallName::CollSum(setq),
-            "any" | "some" => logical::CallName::CollAny(setq),
-            "every" => logical::CallName::CollEvery(setq),
+        let name = match aggregate(&name) {
+            Some(AggAvg) => logical::CallName::CollAvg(setq),
+            Some(AggCount) => logical::CallName::CollCount(setq),
+            Some(AggMax) => logical::CallName::CollMax(setq),
+            Some(AggMin) => logical::CallName::CollMin(setq),
+            Some(AggSum) => logical::CallName::CollSum(setq),
+            Some(AggAny) => logical::CallName::CollAny(setq),
+            Some(AggEvery) => logical::CallName::CollEvery(setq),
             _ => return Err(AstTransformError::UnsupportedFunction(name)),
         };
         let group = ValueExpr::GraphGroup(Box::new(logical::GraphGroupExpr::new(
@@ -460,15 +460,9 @@ impl Lowerer<'_> {
             Some(_) => return Err(nyi("Unsupported aggregate argument")),
             None => return Err(AstTransformError::IllegalState("env is empty".to_string())),
         };
-        let func = match name.as_str() {
-            "avg" => AggAvg,
-            "count" => AggCount,
-            "max" => AggMax,
-            "min" => AggMin,
-            "sum" => AggSum,
-            "any" | "some" => AggAny,
-            "every" => AggEvery,
-            _ => {
+        let func = match aggregate(&name) {
+            Some(func) => func,
+            None => {
                 // Report the error but keep lowering, to report further errors too.
                 self.errors
                     .push(AstTransformError::UnsupportedFunction(name));
@@ -650,4 +644,19 @@ pub(super) fn lit_to_lit(lit: &Lit) -> Result<logical::Lit> {
         _ => return Err(nyi("literal variant")),
     };
     Ok(val)
+}
+
+/// The SQL aggregate named `name`, in lowercase: one list for GROUP BY aggregates and for
+/// aggregates over a graph group variable.
+fn aggregate(name: &str) -> Option<logical::AggFunc> {
+    Some(match name {
+        "avg" => AggAvg,
+        "count" => AggCount,
+        "max" => AggMax,
+        "min" => AggMin,
+        "sum" => AggSum,
+        "any" | "some" => AggAny,
+        "every" => AggEvery,
+        _ => return None,
+    })
 }

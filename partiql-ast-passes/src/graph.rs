@@ -591,7 +591,16 @@ impl<'a> Collector<'a> {
             return;
         }
         let written = quantifier_text(quant);
-        if self.restrictive == 0 && !self.different_edges {
+        let inner_mode = matches!(
+            body,
+            ast::GraphMatchPathPattern::Sub(sub) if sub.node.mode.as_ref().is_some_and(is_restrictive)
+        );
+        if self.restrictive == 0 && !self.different_edges && inner_mode {
+            // §9.6 GR 16d: a mode inside the repeated part applies to each repetition.
+            self.errors.push(invalid(format!(
+                "a path mode inside the repeated part applies to each repetition, so it does not bound {written}: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, or give an upper bound such as `{{1,10}}`"
+            )));
+        } else if self.restrictive == 0 && !self.different_edges {
             self.errors.push(invalid(format!(
                 "the unbounded quantifier {written} could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain {written}, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`"
             )));
@@ -698,7 +707,7 @@ struct RefCheck<'s, 'a> {
     subqueries: u32,
     /// The aggregates entered and not yet exited, outside subqueries: each with its node id and
     /// the group variables its argument references.
-    aggregates: Vec<(NodeId, Vec<usize>)>,
+    aggregates: Vec<(Option<NodeId>, Vec<usize>)>,
 }
 
 impl<'s, 'a> RefCheck<'s, 'a> {
@@ -910,7 +919,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
                 "an aggregate in a graph pattern cannot contain another aggregate",
             ));
         }
-        let id = self.nodes.last().copied().unwrap_or(NodeId(u32::MAX));
+        let id = self.nodes.last().copied();
         self.aggregates.push((id, vec![]));
         Traverse::Continue
     }
@@ -927,14 +936,20 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
             [] => self.errors.push(invalid(
                 "an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)`",
             )),
-            [variable] => {
-                self.analysis.aggregates.insert(
-                    id,
-                    GraphAggregate {
-                        variable: *variable,
-                    },
-                );
-            }
+            [variable] => match id {
+                Some(id) => {
+                    self.analysis.aggregates.insert(
+                        id,
+                        GraphAggregate {
+                            variable: *variable,
+                        },
+                    );
+                }
+                // Every aggregate is inside an AST node, which the visitor entered.
+                None => self.errors.push(AstTransformError::IllegalState(
+                    "an aggregate with no node id".into(),
+                )),
+            },
             [first, second, ..] => self.errors.push(invalid(format!(
                 "an aggregate in a graph pattern aggregates one variable declared under a quantifier, but this one aggregates `{}` and `{}`",
                 self.vars[*first].var.name.value, self.vars[*second].var.name.value
@@ -1275,7 +1290,10 @@ mod tests {
         in_both("(a)-[e]->+(b)", &unbounded("+"));
         in_both("(a)-[e]->{2,}(b)", &unbounded("{2,}"));
         in_both("(a)-[e]->{,}(b)", &unbounded("*"));
-        in_both("(a) (TRAIL () -[e]-> ())* (b)", &unbounded("*"));
+        in_both(
+            "(a) (TRAIL () -[e]-> ())* (b)",
+            "a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, or give an upper bound such as `{1,10}`",
+        );
         in_both(
             "(a) -[e]->{1,2} (b) -[e]-> (c)",
             "variable `e` is declared under a quantifier and again elsewhere in path pattern 1; a variable under a quantifier binds a list and cannot join, so rename one",

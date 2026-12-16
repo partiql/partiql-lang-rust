@@ -219,7 +219,9 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
     }
 
     /// The most work the graph patterns of one query may do, together, before it stops with
-    /// [`EvaluationError::GraphBindingLimitExceeded`]. Work is counted in units: nodes tested,
+    /// [`EvaluationError::GraphBindingLimitExceeded`], or with
+    /// [`EvaluationError::GraphAggregateLimitExceeded`] when an aggregate over a group passes it;
+    /// both are fatal ([`EvaluationError::is_fatal`]). Work is counted in units: nodes tested,
     /// edges read, paths kept (a path costs its length), element WHERE clauses evaluated, and
     /// join rows built and probed (a joined row costs one unit per path pattern in it). A node
     /// scan, as in `MATCH (x)`, costs up to 2 units per node: one to test it and one to keep it.

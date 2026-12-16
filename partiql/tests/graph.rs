@@ -2162,3 +2162,99 @@ fn aggregates_over_payloads_that_are_missing() {
         "<<{'n': 0, 'm': NULL}, {'n': 1, 'm': 15}>>",
     );
 }
+
+#[test]
+fn aggregates_follow_the_mode() {
+    // A group aggregate is a collection aggregate: over values of the wrong type it is an
+    // error in STRICT mode and MISSING in PERMISSIVE mode. Transfer dates are not numbers.
+    let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') -[e:Transfer]->{1,1} (b) COLUMNS (SUM(e.\"date\") AS s)) AS r";
+    assert_eq!(
+        run_graph_query(GPML, mode(false), query).map(|v| v.to_string()),
+        Ok("<< {  } >>".to_string())
+    );
+    assert!(run_graph_query(GPML, mode(true), query).is_err());
+    // NULL and absent properties are both skipped.
+    let none = Vec::<String>::new;
+    let g = || {
+        GraphBuilder::new()
+            .node("n0", none(), None)
+            .node("n1", none(), None)
+            .node("n2", none(), None)
+            .node("n3", none(), None)
+            .edge(
+                "e1",
+                "n0",
+                "n1",
+                none(),
+                Some(Value::from(tuple![("w", Value::Null)])),
+                partiql_value::EdgeDirection::Directed,
+            )
+            .edge(
+                "e2",
+                "n1",
+                "n2",
+                none(),
+                Some(Value::from(tuple![("w", 2)])),
+                partiql_value::EdgeDirection::Directed,
+            )
+            .edge(
+                "e3",
+                "n2",
+                "n3",
+                none(),
+                None,
+                partiql_value::EdgeDirection::Directed,
+            )
+            .build()
+            .expect("graph")
+    };
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a) -[e]->{3} (b) COLUMNS (COUNT(e.w) AS n, SUM(e.w) AS s)) AS r",
+        ),
+        "<<{'n': 1, 's': 2}>>",
+    );
+}
+
+#[test]
+fn a_repeated_where_pays_for_the_part_it_reads() {
+    // The WHERE of a quantified part reads that repetition's log, and pays for its length:
+    // on a chain, 50 repetitions of one edge cost thousands of units more with the WHERE.
+    let chain = || {
+        let none = Vec::<String>::new;
+        let mut g = GraphBuilder::new();
+        for i in 0..60 {
+            g = g.node(
+                format!("d{i}"),
+                none(),
+                Some(Value::from(tuple![("id", i)])),
+            );
+        }
+        for i in 0..59 {
+            g = g.edge(
+                format!("s{i}"),
+                format!("d{i}"),
+                format!("d{}", i + 1),
+                none(),
+                None,
+                partiql_value::EdgeDirection::Directed,
+            );
+        }
+        Value::from(Graph::from(g.build().expect("graph")))
+    };
+    let used = |part: &str| {
+        let query = format!("SELECT VALUE 1 FROM (g MATCH (h WHERE h.id = 0) ({part}) (t))");
+        let parsed = parse(&query).expect("parse");
+        let catalog = PartiqlCatalog::default().to_shared_catalog();
+        let lowered = lower(&catalog, &parsed).expect("lower");
+        let plan = compile(mode(false), &catalog, lowered).expect("compile");
+        let ctx = common::CountingContext::new(tuple![("g", chain())].into(), usize::MAX);
+        plan.execute(&ctx).expect("rows");
+        ctx.used()
+    };
+    let without = used("(() -[]-> ()){1,50} (x)");
+    let with = used("(() -[]-> ()){1,50} (x) WHERE x.id >= 0");
+    // Each path of k edges ends one repetition of the part, whose log holds 3k + 1 entries.
+    assert!(with >= without + 3 * 1_275 + 50, "{with} vs {without}");
+}

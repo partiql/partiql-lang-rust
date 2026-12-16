@@ -60,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-logical-planner, partiql-eval: graph quantifiers `{m,n}`, `{n}`, `*` and `+`, path modes on parenthesized paths, and aggregates over group variables, such as `SUM(e.w)` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
+- partiql-logical-planner, partiql-eval: graph quantifiers such as `{m,n}`, `*` and `+`, path modes on parenthesized paths, and aggregates over group variables, such as `SUM(e.w)` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
 - partiql-logical: `PathPatternMatch::Group`, with `PathGroup`, `PathElement` and `Quantifier`, and `ValueExpr::GraphGroup` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
 - partiql-eval: `EvalContext::graph_work` and `GraphWork`, one graph work count per query, and `EvaluationError::GraphAggregateLimitExceeded`; partiql-value: `RefTupleView::graph_group` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
 - partiql-common: `MAX_GRAPH_QUANTIFIER_BOUND`, the largest quantifier bound (1000), and `MAX_GRAPH_GROUP_DEPTH`, the deepest nesting of groups (256) ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
