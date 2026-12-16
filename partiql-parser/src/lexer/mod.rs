@@ -70,13 +70,17 @@ where
 }
 
 /// A lexer that wraps another lexer (after comments are skipped) and joins `IGNORE NULLS` and
-/// `RESPECT NULLS`, a window function's null treatment, into one token each.
+/// `RESPECT NULLS`, a window function's null treatment, into one token each, and `IS LABELED`
+/// and `IS NOT LABELED`, the graph labeled predicate, into one token each.
 ///
 /// `IGNORE` and `RESPECT` are not reserved, so they lex as identifiers and
 /// still name aliases and tables; joining them with `NULLS` here lets the grammar tell a null
 /// treatment from an alias without more look-ahead. `ORDER BY ignore NULLS FIRST` sorts by a
 /// column named `ignore`, so a `NULLS` followed by `FIRST` or `LAST` is not joined.
-pub(crate) struct NullTreatmentLexer<'input, L>
+///
+/// `LABELED` is not reserved either. Without the join, `SELECT x IS LABELED A FROM t` would
+/// parse two ways: as a label test, or as `x IS LABELED` with the alias `A`.
+pub(crate) struct KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
 {
@@ -84,11 +88,11 @@ where
     buffered: std::collections::VecDeque<LexResult<'input>>,
 }
 
-impl<'input, L> NullTreatmentLexer<'input, L>
+impl<'input, L> KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
 {
-    /// Creates a new `NullTreatmentLexer` wrapping `lexer`
+    /// Creates a new `KeywordJoinLexer` wrapping `lexer`
     #[inline]
     pub fn new(lexer: L) -> Self {
         Self {
@@ -107,13 +111,46 @@ where
     }
 }
 
-impl<'input, L> Iterator for NullTreatmentLexer<'input, L>
+impl<'input, L> KeywordJoinLexer<'input, L>
+where
+    L: Iterator<Item = LexResult<'input>>,
+{
+    /// With an `IS` next: `IS LABELED` or `IS NOT LABELED` as one token, else the `IS` alone.
+    fn join_is_labeled(&mut self) -> Option<LexResult<'input>> {
+        let labeled =
+            |item: Option<&LexResult<'input>>| matches!(item, Some(Ok((_, Token::Labeled(_), _))));
+        let (count, joined) = if labeled(self.peek(1)) {
+            (2, Token::IsLabeled)
+        } else if matches!(self.peek(1), Some(Ok((_, Token::Not, _)))) && labeled(self.peek(2)) {
+            (3, Token::IsNotLabeled)
+        } else {
+            return self.buffered.pop_front();
+        };
+        let start = match self.buffered.pop_front() {
+            Some(Ok((start, _, _))) => start,
+            other => return other,
+        };
+        let mut end = start;
+        for _ in 1..count {
+            match self.buffered.pop_front() {
+                Some(Ok((_, _, e))) => end = e,
+                other => return other,
+            }
+        }
+        Some(Ok((start, joined, end)))
+    }
+}
+
+impl<'input, L> Iterator for KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
 {
     type Item = LexResult<'input>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if matches!(self.peek(0), Some(Ok((_, Token::Is, _)))) {
+            return self.join_is_labeled();
+        }
         let joined = match self.peek(0) {
             Some(Ok((_, Token::UnquotedIdent(id), _))) if id.eq_ignore_ascii_case("ignore") => {
                 Token::IgnoreNulls

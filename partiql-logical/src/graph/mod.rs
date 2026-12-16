@@ -54,8 +54,12 @@ impl BindSpec {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub enum LabelFilter {
+    /// No label expression: every element matches, labeled or not.
     #[default]
     Always,
+    /// The wildcard label `%`: an element with at least one label matches (SQL/PGQ §9.4
+    /// SR 2)b), NOTE 58).
+    AnyLabel,
     Named(String),
     Negated(Box<LabelFilter>),
     Conjunction(Vec<LabelFilter>),

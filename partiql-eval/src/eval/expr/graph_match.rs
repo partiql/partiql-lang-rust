@@ -35,19 +35,26 @@ enum GraphOutput {
 impl EvalGraphMatch {
     /// A match whose rows hold each named variable's payload.
     pub(crate) fn new(pattern: PathPatternMatch<StringGraphTypes>) -> Self {
-        Self::with_output(pattern, GraphOutput::Payloads)
+        Self::with_output(pattern, vec![], GraphOutput::Payloads)
     }
 
-    /// A `GRAPH_TABLE` match whose rows hold `columns`, evaluated once per match.
+    /// A `GRAPH_TABLE` match whose rows hold `columns`, evaluated once per match. `variables`
+    /// are the element variables in declaration order, which the indexes of element function
+    /// arguments refer to.
     pub(crate) fn with_columns(
         pattern: PathPatternMatch<StringGraphTypes>,
+        variables: Vec<String>,
         columns: Vec<(String, Box<dyn EvalExpr>)>,
     ) -> Self {
-        Self::with_output(pattern, GraphOutput::Columns(columns))
+        Self::with_output(pattern, variables, GraphOutput::Columns(columns))
     }
 
-    fn with_output(pattern: PathPatternMatch<StringGraphTypes>, output: GraphOutput) -> Self {
-        let mut declared = vec![];
+    fn with_output(
+        pattern: PathPatternMatch<StringGraphTypes>,
+        variables: Vec<String>,
+        output: GraphOutput,
+    ) -> Self {
+        let mut declared = variables;
         declared_variables(&pattern, &mut declared);
         EvalGraphMatch {
             pattern,
@@ -342,9 +349,10 @@ mod tests {
                     "p".to_string().into(),
                 ))],
             });
-            let eval = EvalGraphMatch::with_columns(matcher.into(), vec![("p".into(), property)])
-                .bind::<STRICT>(vec![graph_reference()])
-                .expect("graph match bind");
+            let eval =
+                EvalGraphMatch::with_columns(matcher.into(), vec![], vec![("p".into(), property)])
+                    .bind::<STRICT>(vec![graph_reference()])
+                    .expect("graph match bind");
             let bindings = tuple![("graph", graph())];
             let bindings = DatumTupleRef::Tuple(&bindings);
             let ctx = context();

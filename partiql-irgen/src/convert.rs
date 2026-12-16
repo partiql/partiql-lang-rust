@@ -1553,6 +1553,7 @@ impl<'p> Converter<'p> {
             ast::Expr::Overlaps(o) => self.overlaps(&o.node),
             ast::Expr::Case(c) => self.case(&c.node),
             ast::Expr::GraphMatch(_) => self.not_implemented("graph matching"),
+            ast::Expr::GraphElementCall(_) => self.not_implemented("graph element functions"),
             ast::Expr::WindowCall(w) => self.window_call(w),
             ast::Expr::Map(_) => self.not_implemented("MAP constructors"),
             #[allow(unreachable_patterns)]

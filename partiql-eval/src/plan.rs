@@ -6,10 +6,10 @@ use crate::eval::evaluable::{
     EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, Max, Min, Sum,
 };
 use crate::eval::expr::{
-    is_cast_target, BindError, BindEvalExpr, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
+    is_cast_target, BindError, BindEvalExpr, ElementFn, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
     EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
-    EvalFnSubstring, EvalGraphMatch, EvalIsTypeExpr, EvalLikeMatch,
+    EvalFnSubstring, EvalGraphElementCall, EvalGraphMatch, EvalIsTypeExpr, EvalLikeMatch,
     EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary,
     EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
 };
@@ -28,7 +28,7 @@ use partiql_logical::{
     SortSpecOrder, Type, UnaryOp, ValueExpr, VarRefType,
 };
 use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
-use partiql_value::{Bag, List, Tuple, Value, Variant};
+use partiql_value::{Bag, GraphVarIndex, List, Tuple, Value, Variant};
 use petgraph::prelude::StableGraph;
 use rustc_hash::FxHashMap;
 use std::rc::Rc;
@@ -544,6 +544,7 @@ impl<'c> EvaluatorPlanner<'c> {
                     value,
                     pattern,
                     output,
+                    variables,
                     ..
                 } = graph_match.as_ref();
                 let args = plan_args(&[value]);
@@ -557,11 +558,38 @@ impl<'c> EvaluatorPlanner<'c> {
                             .iter()
                             .map(|c| (c.name.clone(), self.plan_value::<{ STRICT }>(&c.expr)))
                             .collect();
-                        EvalGraphMatch::with_columns(pattern, columns).bind::<{ STRICT }>(args)
+                        EvalGraphMatch::with_columns(pattern, variables.clone(), columns)
+                            .bind::<{ STRICT }>(args)
                     }
                     _ => return self.err_nyi("graph match output"),
                 };
                 ("graphmatch expr", expr)
+            }
+            ValueExpr::GraphElementCall(call) => {
+                let args = call
+                    .args
+                    .iter()
+                    .map(|a| (a.name.clone(), GraphVarIndex(a.index)))
+                    .collect();
+                let func = match &call.func {
+                    logical::GraphElementFn::ElementId => ElementFn::ElementId,
+                    logical::GraphElementFn::Same => ElementFn::Same,
+                    logical::GraphElementFn::AllDifferent => ElementFn::AllDifferent,
+                    logical::GraphElementFn::PropertyExists(name) => {
+                        ElementFn::PropertyExists(name.clone())
+                    }
+                    logical::GraphElementFn::IsLabeled(label) => {
+                        match self.plan_label_filter::<{ STRICT }>(label) {
+                            Ok(label) => ElementFn::IsLabeled(label),
+                            Err(e) => return self.err(e),
+                        }
+                    }
+                    _ => return self.err_nyi("graph element function"),
+                };
+                (
+                    "graph element function",
+                    Ok(Box::new(EvalGraphElementCall::new(func, args)) as Box<dyn EvalExpr>),
+                )
             }
             ValueExpr::SubQueryExpr(expr) => (
                 "subquery",
@@ -919,6 +947,7 @@ impl<'c> EvaluatorPlanner<'c> {
         Ok(match pattern {
             logical::graph::LabelFilter::Always => physical::LabelFilter::Always,
             logical::graph::LabelFilter::Never => physical::LabelFilter::Never,
+            logical::graph::LabelFilter::AnyLabel => physical::LabelFilter::AnyLabel,
             logical::graph::LabelFilter::Named(n) => physical::LabelFilter::Named(n.clone()),
             logical::graph::LabelFilter::Negated(inner) => physical::LabelFilter::Negated(
                 Box::new(self.plan_label_filter::<{ STRICT }>(inner)?),

@@ -182,6 +182,52 @@ pub enum GraphMatchLabel {
     Disjunction(Vec<AstNode<GraphMatchLabel>>),
 }
 
+/// A graph element function or predicate, which takes element variables rather than values:
+/// `ELEMENT_ID(x)` (SQL/PGQ §6.6), `x IS [NOT] LABELED <label>` (§8.3), `ALL_DIFFERENT(x, y, ...)`
+/// (§8.5), `SAME(x, y, ...)` (§8.6) and `PROPERTY_EXISTS(x, name)` (§8.8).
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct GraphElementCall {
+    #[visit(skip)]
+    pub func: GraphElementFn,
+    /// The element references as written. The graph analysis pass checks that each one names
+    /// an element variable.
+    pub args: Vec<Box<Expr>>,
+}
+
+/// Which graph element function or predicate a [`GraphElementCall`] is.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum GraphElementFn {
+    /// `ELEMENT_ID(x)`
+    ElementId,
+    /// `SAME(x, y, ...)`
+    Same,
+    /// `ALL_DIFFERENT(x, y, ...)`
+    AllDifferent,
+    /// `PROPERTY_EXISTS(x, name)`, with the property name
+    PropertyExists(SymbolPrimitive),
+    /// `x IS [NOT] LABELED <label>`; `not` marks `IS NOT LABELED`
+    IsLabeled {
+        label: AstNode<GraphMatchLabel>,
+        not: bool,
+    },
+}
+
+impl GraphElementFn {
+    /// The name of the function or predicate, as an error message writes it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            GraphElementFn::ElementId => "ELEMENT_ID",
+            GraphElementFn::Same => "SAME",
+            GraphElementFn::AllDifferent => "ALL_DIFFERENT",
+            GraphElementFn::PropertyExists(_) => "PROPERTY_EXISTS",
+            GraphElementFn::IsLabeled { .. } => "IS LABELED",
+        }
+    }
+}
+
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct GraphPathPattern {

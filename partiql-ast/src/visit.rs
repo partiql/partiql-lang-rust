@@ -646,6 +646,13 @@ pub trait Visitor<'ast> {
         Traverse::Continue
     }
 
+    fn enter_graph_element_call(&mut self, _call: &'ast ast::GraphElementCall) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_graph_element_call(&mut self, _call: &'ast ast::GraphElementCall) -> Traverse {
+        Traverse::Continue
+    }
+
     fn enter_group_by_expr(&mut self, _group_by_expr: &'ast ast::GroupByExpr) -> Traverse {
         Traverse::Continue
     }

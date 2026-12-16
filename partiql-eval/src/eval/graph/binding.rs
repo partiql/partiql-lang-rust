@@ -2,7 +2,9 @@
 //! `GRAPH_TABLE`'s `COLUMNS` see them.
 
 use partiql_value::datum::{RefFieldView, RefTupleView, TupleDatum};
-use partiql_value::{BindingsName, GEdgeId, GNodeId, SimpleGraph, Value};
+use partiql_value::{
+    BindingsName, GEdgeId, GElemBinding, GElemRef, GNodeId, GraphVarIndex, SimpleGraph, Value,
+};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::fmt::{Debug, Formatter};
@@ -13,6 +15,15 @@ use std::fmt::{Debug, Formatter};
 pub(crate) enum ElementRef {
     Node(GNodeId),
     Edge(GEdgeId),
+}
+
+impl From<ElementRef> for GElemRef {
+    fn from(element: ElementRef) -> Self {
+        match element {
+            ElementRef::Node(id) => GElemRef::Node(id),
+            ElementRef::Edge(id) => GElemRef::Edge(id),
+        }
+    }
 }
 
 /// What a declared variable binds to where an expression is evaluated.
@@ -66,21 +77,6 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
         }
     }
 
-    /// The element `name` binds to, if it is a declared variable bound here. This is how
-    /// functions of elements (identity, id, labels) will reach the element behind a variable.
-    // Only tests call this until those functions are added.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn element(&self, name: &BindingsName<'_>) -> Option<ElementRef> {
-        let matcher = name.matcher();
-        self.vars
-            .iter()
-            .find(|(n, _)| matcher.matches(n))
-            .and_then(|(_, binding)| match binding {
-                VarBinding::One(element) => Some(*element),
-                VarBinding::Unbound => None,
-            })
-    }
-
     fn payload(&self, element: ElementRef) -> Option<&'g Value> {
         let graph = self.graph;
         match element {
@@ -126,6 +122,17 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
             Some((_, VarBinding::Unbound)) => Some(Cow::Owned(Value::Missing)),
             None => self.outer.get_val(k),
         }
+    }
+
+    /// The element that the `var`th declared variable binds to, or an unbound binding when it
+    /// is declared but not bound here. Variables are indexed in the order they are declared.
+    fn graph_element(&self, var: GraphVarIndex) -> Option<GElemBinding<'x>> {
+        let (_, binding) = self.vars.get(var.0)?;
+        let elem = match binding {
+            VarBinding::One(element) => Some((*element).into()),
+            VarBinding::Unbound => None,
+        };
+        Some(GElemBinding::new(self.graph, elem))
     }
 
     /// The bound variables and their payloads. The enclosing row's fields are not listed: an
@@ -212,23 +219,54 @@ mod tests {
     }
 
     #[test]
-    fn element_gives_the_bound_element() {
+    fn graph_element_gives_the_binding_by_index() {
         let g = graph();
         let declared = vec!["x".to_string(), "y".to_string(), "e".to_string()];
         let outer = DatumTupleRef::Empty;
         let mut mb = MatchBindings::new(&g, &declared, &outer);
         mb.bind("x", ElementRef::Node(GNodeId(0)));
         mb.bind("e", ElementRef::Edge(GEdgeId(0)));
-        // The first binding of a name wins.
-        mb.bind("x", ElementRef::Node(GNodeId(1)));
+        let at = |i: usize| RefTupleView::graph_element(&mb, GraphVarIndex(i));
 
-        assert_eq!(mb.element(&name("x")), Some(ElementRef::Node(GNodeId(0))));
-        assert_eq!(mb.element(&name("E")), Some(ElementRef::Edge(GEdgeId(0))));
-        assert_eq!(mb.element(&name("y")), None);
-        assert_eq!(mb.element(&name("z")), None);
-        let ElementRef::Node(id) = mb.element(&name("x")).expect("x") else {
-            panic!("x is a node")
-        };
-        assert_eq!(g.nodes[id.0].id, "n1");
+        let x = at(0).expect("x");
+        assert_eq!(x.elem(), Some(GElemRef::Node(GNodeId(0))));
+        assert_eq!(x.id(), Some("n1"));
+        assert!(x.has_label("A"));
+        assert!(!x.has_label("a"));
+        assert!(x.has_any_label());
+        assert_eq!(x.payload(), Some(&Value::from(tuple![("p", 1)])));
+        // Declared but unbound here.
+        let y = at(1).expect("y");
+        assert_eq!(y.elem(), None);
+        assert_eq!(y.id(), None);
+        assert!(!y.has_any_label());
+        let e = at(2).expect("e");
+        assert_eq!(e.id(), Some("e1"));
+        assert!(!e.has_any_label());
+        assert_eq!(at(3).map(|b| b.elem()), None);
+
+        // A dynamic tuple view forwards the call; other views have no elements.
+        let dynamic = DatumTupleRef::Dynamic(&mb);
+        assert_eq!(
+            RefTupleView::graph_element(&dynamic, GraphVarIndex(0)).and_then(|b| b.id()),
+            Some("n1")
+        );
+        let tuple = tuple![("x", 1)];
+        assert!(
+            RefTupleView::graph_element(&DatumTupleRef::Tuple(&tuple), GraphVarIndex(0)).is_none()
+        );
+    }
+
+    #[test]
+    fn the_first_binding_of_a_name_wins() {
+        let g = graph();
+        let declared = vec!["x".to_string()];
+        let outer = DatumTupleRef::Empty;
+        let mut mb = MatchBindings::new(&g, &declared, &outer);
+        mb.bind("x", ElementRef::Node(GNodeId(0)));
+        mb.bind("x", ElementRef::Node(GNodeId(1)));
+        let x = RefTupleView::graph_element(&mb, GraphVarIndex(0)).expect("x");
+        assert_eq!(x.elem(), Some(GElemRef::Node(GNodeId(0))));
+        assert_eq!(x.id(), Some("n1"));
     }
 }

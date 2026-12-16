@@ -44,11 +44,11 @@ impl From<SimpleGraph> for Graph {
 }
 
 /// The id of a node in the graph: its index in [`SimpleGraph::nodes`].
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GNodeId(pub usize);
 
 /// The id of an edge in the graph: its index in [`SimpleGraph::edges`].
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GEdgeId(pub usize);
 
 /// A label; backed by a [`Rodeo`] interner.
@@ -77,6 +77,79 @@ pub struct GElem {
 impl GElem {
     pub fn new(id: String, value: Option<Value>, labels: GLabels) -> Self {
         GElem { id, value, labels }
+    }
+}
+
+/// The index of an element variable among the variables a graph pattern declares, in the
+/// order it declares them.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GraphVarIndex(pub usize);
+
+/// A node or an edge of a [`SimpleGraph`]. Nodes order before edges.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum GElemRef {
+    Node(GNodeId),
+    Edge(GEdgeId),
+}
+
+/// What an element variable is bound to in one match of a graph pattern: an element of a
+/// graph, or nothing. It borrows the graph, and only lives while an expression is evaluated.
+#[derive(Copy, Clone)]
+#[non_exhaustive]
+pub struct GElemBinding<'a> {
+    graph: &'a SimpleGraph,
+    elem: Option<GElemRef>,
+}
+
+impl<'a> GElemBinding<'a> {
+    /// `elem` of `graph`, or no element (an unbound variable) when `elem` is `None`.
+    pub fn new(graph: &'a SimpleGraph, elem: Option<GElemRef>) -> Self {
+        GElemBinding { graph, elem }
+    }
+
+    /// The element, or `None` when the variable is not bound.
+    pub fn elem(&self) -> Option<GElemRef> {
+        self.elem
+    }
+
+    fn gelem(&self) -> Option<&'a GElem> {
+        match self.elem? {
+            GElemRef::Node(id) => self.graph.nodes.get(id.0),
+            GElemRef::Edge(id) => self.graph.edges.get(id.0),
+        }
+    }
+
+    /// The id the caller gave the element.
+    pub fn id(&self) -> Option<&'a str> {
+        self.gelem().map(|e| e.id.as_str())
+    }
+
+    /// Whether the element has the label `name`. Labels compare exactly.
+    pub fn has_label(&self, name: &str) -> bool {
+        match (self.gelem(), self.graph.labels.get(name)) {
+            (Some(e), Some(key)) => e.labels.0.contains(&GLabelId(key)),
+            _ => false,
+        }
+    }
+
+    /// Whether the element has at least one label.
+    pub fn has_any_label(&self) -> bool {
+        self.gelem().is_some_and(|e| !e.labels.0.is_empty())
+    }
+
+    /// The element's payload, if it has one.
+    pub fn payload(&self) -> Option<&'a Value> {
+        self.gelem().and_then(|e| e.value.as_ref())
+    }
+}
+
+impl Debug for GElemBinding<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GElemBinding")
+            .field("elem", &self.elem)
+            .field("id", &self.id())
+            .finish()
     }
 }
 

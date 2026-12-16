@@ -597,3 +597,46 @@ impl PrettyDoc for GraphMatchQuantifier {
         }
     }
 }
+
+impl PrettyDoc for GraphElementCall {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let GraphElementCall { func, args } = self;
+        let call = |extra: Option<&'b SymbolPrimitive>| {
+            let args = args
+                .iter()
+                .map(|arg| arg.pretty_doc(arena))
+                .chain(extra.map(|name| graph_name(name, arena)));
+            arena
+                .text(func.name())
+                .append(arena.text("("))
+                .append(arena.intersperse(args, arena.text(", ")))
+                .append(arena.text(")"))
+                .group()
+        };
+        match func {
+            GraphElementFn::ElementId | GraphElementFn::Same | GraphElementFn::AllDifferent => {
+                call(None)
+            }
+            GraphElementFn::PropertyExists(name) => call(Some(name)),
+            GraphElementFn::IsLabeled { label, not } => {
+                let value = match args.first() {
+                    Some(arg) => arg.pretty_doc(arena),
+                    None => arena.nil(),
+                };
+                let keyword = if *not { "IS NOT LABELED" } else { "IS LABELED" };
+                let expr = arena
+                    .intersperse(
+                        [value, arena.text(keyword), label.pretty_doc(arena)],
+                        arena.space(),
+                    )
+                    .group();
+                pretty_parenthesized_doc(expr, arena).group()
+            }
+        }
+    }
+}
