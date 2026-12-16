@@ -54,11 +54,7 @@ allow = [
 # This list must be manually reconciled with the `accepted` in `about.toml`
 # If you change this list, please also change `about.toml`
 #    see https://github.com/EmbarkStudios/cargo-about/issues/201
-exceptions = [
-    # Mozilla's root certificates, which `rustls-platform-verifier` (for pqlite's `curl()`)
-    # uses only on wasm32; elsewhere it trusts the OS's store
-    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
-]
+exceptions = []
 
 # The confidence threshold for detecting a license from license text.
 # The higher the value, the more closely the license text must be to the

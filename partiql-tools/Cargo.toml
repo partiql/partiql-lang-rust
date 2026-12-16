@@ -48,12 +48,15 @@ thiserror = "1.0"
 nu-ansi-term = "0.50"
 reedline = "0.48.0"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
-# `curl()`: rustls with the OS trust store (`platform-verifier`) rather than the
-# bundled, CDLA-licensed webpki roots. The crypto provider is aws-lc-rs, which builds
-# C code: `_aws-lc-rs` is ureq's own (underscore-private) feature for it, as its
-# `rustls` feature uses. ureq 3.6 dropped its ring feature, and rustls deprecates
-# `ring::default_provider` (no post-quantum key exchange), so ring isn't an option.
-ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "_aws-lc-rs", "platform-verifier"] }
+# `curl()`: rustls, trusting the OS's root certificates (`rustls-native-certs`).
+# Neither ureq's bundled roots (`rustls-webpki-roots`) nor `platform-verifier`, which
+# bundles them on wasm32, is used: those roots are CDLA-Permissive-2.0 licensed. The
+# crypto provider is aws-lc-rs, which builds C code: `_aws-lc-rs` is ureq's own
+# (underscore-private) feature for it, as its `rustls` feature uses. ureq 3.6 dropped
+# its ring feature, and rustls deprecates `ring::default_provider` (no post-quantum
+# key exchange), so ring isn't an option.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "_aws-lc-rs"] }
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 rstest = "0.23"

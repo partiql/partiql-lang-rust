@@ -179,9 +179,8 @@ fn open_file(path: &str) -> Result<ByteSource> {
 }
 
 fn open_curl(url: &str) -> Result<ByteSource> {
-    // The OS trust store (rustls-platform-verifier), not a compiled-in root bundle
     let tls = ureq::tls::TlsConfig::builder()
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .root_certs(os_root_certs()?)
         .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(CURL_TIMEOUT))
@@ -198,6 +197,31 @@ fn open_curl(url: &str) -> Result<ByteSource> {
         .limit(CURL_BODY_LIMIT)
         .reader();
     Ok(Box::new(body))
+}
+
+/// The OS's root certificates, loaded once (`SSL_CERT_FILE` and `SSL_CERT_DIR` override
+/// where they are read from). A certificate that fails to load is skipped; no certificate
+/// at all is an error.
+fn os_root_certs() -> Result<ureq::tls::RootCerts> {
+    static ROOTS: OnceLock<std::result::Result<ureq::tls::RootCerts, String>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let loaded = rustls_native_certs::load_native_certs();
+            if loaded.certs.is_empty() {
+                let errors: Vec<String> = loaded.errors.iter().map(|e| e.to_string()).collect();
+                return Err(format!(
+                    "curl: no root certificates found in the OS's store ({})",
+                    errors.join("; ")
+                ));
+            }
+            Ok(loaded
+                .certs
+                .iter()
+                .map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned())
+                .into())
+        })
+        .clone()
+        .map_err(reader_error)
 }
 
 /// Runs `sh -c <command>` and streams its stdout, so that decoding starts before the
