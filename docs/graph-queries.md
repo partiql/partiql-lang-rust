@@ -24,6 +24,7 @@ the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
 - [Element functions and predicates](#element-functions-and-predicates)
 - [Several path patterns](#several-path-patterns)
 - [Match modes](#match-modes)
+- [Path modes](#path-modes)
 - [The work budget](#the-work-budget)
 - [The `(g MATCH ...)` form](#the-g-match--form)
 - [Common errors](#common-errors)
@@ -543,6 +544,123 @@ SELECT * FROM GRAPH_TABLE (g MATCH DIFFERENT EDGES (a WHERE a.name = 'Alice') - 
 >>
 ```
 
+## Path modes
+
+A path mode before a path pattern says which elements a match of that path may repeat:
+
+- `WALK`, the default: nodes and edges may repeat.
+- `TRAIL`: no edge repeats.
+- `ACYCLIC`: no node repeats.
+- `SIMPLE`: no node repeats, except that the last node may be the first.
+
+Three steps from Alice along any edge give a different number of matches in each mode:
+
+```sql
+SELECT COUNT(*) AS n
+FROM GRAPH_TABLE (g MATCH TRAIL (a WHERE a.name = 'Alice') - (b) - (c) - (d) COLUMNS (1 AS k)) AS r
+```
+
+| Path mode | `n` |
+|---|---|
+| `WALK` | 27 |
+| `TRAIL` | 12 |
+| `ACYCLIC` | 6 |
+| `SIMPLE` | 12 |
+
+### WALK
+
+Two steps from Alice and back to Alice go out and back over each of her edges:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH WALK (a WHERE a.name = 'Alice') -[e]- (b) -[f]- (c) WHERE SAME(a, c)
+                  COLUMNS (ELEMENT_ID(e) AS e, ELEMENT_ID(f) AS f)) AS r
+```
+
+```text
+<<
+  { 'e': 'f1', 'f': 'f1' },
+  { 'e': 'k1', 'f': 'k1' },
+  { 'e': 'l1', 'f': 'l1' }
+>>
+```
+
+### TRAIL
+
+With `TRAIL`, the query above returns `<<  >>`, since each match uses one edge twice. Three
+steps can come back to Alice without a repeated edge:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH TRAIL (a WHERE a.name = 'Alice') - (b) - (c) - (d) WHERE SAME(a, d)
+                  COLUMNS (b.name AS b, c.name AS c)) AS r
+```
+
+```text
+<<
+  { 'b': 'Carol', 'c': 'Seattle' },
+  { 'b': 'Carol', 'c': 'Bob' },
+  { 'b': 'Bob', 'c': 'Carol' },
+  { 'b': 'Bob', 'c': 'Seattle' },
+  { 'b': 'Seattle', 'c': 'Carol' },
+  { 'b': 'Seattle', 'c': 'Bob' }
+>>
+```
+
+### ACYCLIC
+
+With `ACYCLIC`, the `TRAIL` query returns `<<  >>`, since each match visits Alice twice. Three
+steps from Alice with no repeated node visit every node once:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH ACYCLIC (a WHERE a.name = 'Alice') - (b) - (c) - (d)
+                  COLUMNS (b.name AS b, c.name AS c, d.name AS d)) AS r
+```
+
+```text
+<<
+  { 'b': 'Carol', 'c': 'Seattle', 'd': 'Bob' },
+  { 'b': 'Carol', 'c': 'Bob', 'd': 'Seattle' },
+  { 'b': 'Bob', 'c': 'Carol', 'd': 'Seattle' },
+  { 'b': 'Bob', 'c': 'Seattle', 'd': 'Carol' },
+  { 'b': 'Seattle', 'c': 'Carol', 'd': 'Bob' },
+  { 'b': 'Seattle', 'c': 'Bob', 'd': 'Carol' }
+>>
+```
+
+### SIMPLE
+
+`SIMPLE` allows a path that ends where it starts. With `SIMPLE`, the `TRAIL` query returns the
+same six rows. `SIMPLE` limits nodes, not edges, so the `WALK` query also keeps its rows:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH SIMPLE (a WHERE a.name = 'Alice') -[e]- (b) -[f]- (c) WHERE SAME(a, c)
+                  COLUMNS (ELEMENT_ID(e) AS e, ELEMENT_ID(f) AS f)) AS r
+```
+
+```text
+<<
+  { 'e': 'f1', 'f': 'f1' },
+  { 'e': 'k1', 'f': 'k1' },
+  { 'e': 'l1', 'f': 'l1' }
+>>
+```
+
+### Writing a path mode
+
+You may write `PATH` or `PATHS` after the mode, as in `TRAIL PATH`. Each path pattern has its
+own mode, so `MATCH TRAIL (a) - (b), ACYCLIC (b) - (c)` checks each pattern on its own. A path
+mode works the same way in the `(g MATCH ...)` form:
+
+```sql
+SELECT b.name AS b, c.name AS c
+FROM (g MATCH TRAIL (a WHERE a.name = 'Alice') - (b) - (c) - (d) WHERE a.name = d.name)
+```
+
+This returns the same six rows as the `TRAIL` example.
+
 ## The work budget
 
 A graph pattern can have many more matches than the graph has elements. To keep a query from
@@ -551,8 +669,9 @@ is counted in units: nodes tested, edges read, paths kept, element `WHERE` claus
 and join rows built and probed. The default is 1,000,000 units
 (`partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS`).
 
-Set it on a `BasicContext` with `with_max_graph_bindings`. In `run` above, build the context
-like this:
+`BasicContext::with_max_graph_bindings` returns a `GraphLimitContext` that wraps the
+`BasicContext` with the given budget. It does not change the `BasicContext`. In `run` above,
+build the context like this:
 
 ```rust
 let ctx = BasicContext::new(tuple![("g", graph)].into(), sys).with_max_graph_bindings(30);
@@ -666,7 +785,7 @@ All but the last error come from planning (`LogicalPlanner::lower`), before the 
 Two more things to check when a query returns fewer rows than you expect:
 
 - Labels are case-sensitive, so `:person` does not match `Person`.
-- Variable names ignore case, so `(x) -> (X)` is one variable and matches only edges from a node
+- Unquoted variable names ignore case, so `(x) -> (X)` is one variable and matches only edges from a node
   to itself.
 
 ## Coming soon
