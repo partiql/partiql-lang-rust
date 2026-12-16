@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-logical-planner, partiql-eval: the label wildcard `%` no longer matches an element with no labels (SQL/PGQ §9.4 NOTE 58). To match any element, leave out the label.
+- *BREAKING* partiql-parser: `IS LABELED` and `IS NOT LABELED` now start the labeled predicate, so `(x IS LABELED)` in a pattern and `x IS labeled` in an expression are syntax errors. Write `(x:LABELED)` for a label named LABELED, or quote the name (`x IS "labeled"`).
+- partiql-ast-passes: the error for an element variable outside a property reference now also names element functions, such as `ELEMENT_ID(x)`.
 - *BREAKING* partiql-ast-passes: `GRAPH_TABLE` without `COLUMNS` (G905) is not supported. Add `COLUMNS (x.owner AS owner)`, or write `(g MATCH (x))` without it.
 - *BREAKING* partiql-logical: `GraphMatchExpr` is `#[non_exhaustive]` with a new `output` field; build it with `GraphMatchExpr::new`. Serialized plans change shape.
 - partiql-logical: `VarRefType::GraphElement` marks a reference to a `GRAPH_TABLE` element variable.
@@ -49,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-logical: `Type::CharacterType` and `Type::CharacterVaryingType` now carry the length, `Option<u32>` (`None` when none is written), so code that matches the unit variants must change; a serialized plan changes shape too. A new `ValueExpr::CastExpr(CastExpr { expr, as_type })` is the plan of a `CAST` (`CastExpr` is `#[non_exhaustive]`, built with `CastExpr::new`) ([#787](https://github.com/partiql/partiql-lang-rust/issues/787)).
 
 ### Added
+- partiql-parser: `ELEMENT_ID`, `SAME`, `ALL_DIFFERENT`, `PROPERTY_EXISTS` and `x IS [NOT] LABELED <label>` parse into `ast::Expr::GraphElementCall`.
+- partiql-logical-planner, partiql-eval: those five graph element functions and predicates work inside `GRAPH_TABLE`, in `COLUMNS` and pattern WHERE clauses (SQL/PGQ §6.6, §8.3, §8.5, §8.6, §8.8). `ELEMENT_ID` returns the caller's id as a string.
+- partiql-ast-passes: errors for an element function argument that is not a single element variable, and for an element function outside `GRAPH_TABLE`.
+- partiql-logical: `ValueExpr::GraphElementCall`, `LabelFilter::AnyLabel`, and `GraphMatchExpr::variables` with `GraphMatchExpr::with_variables`.
+- partiql-value: `RefTupleView::graph_element`, which returns a `GElemBinding`; also `GElemRef` and `GraphVarIndex`.
 - partiql-parser, partiql-logical-planner, partiql-eval: `GRAPH_TABLE (g MATCH ... COLUMNS (...)) [AS] r` (SQL/PGQ §7.1). An absent property `x.p` is MISSING.
 - partiql-value: `GraphBuilder`, `SimpleGraph::try_from_spec`, `GraphBuildError` and `EdgeDirection`. Graphs keep element ids and compare, hash, order and serialize structurally.
 - partiql-vm: index paths, `a[0]` and `a[expr]`, on lists; a missing element is MISSING, or an error in strict mode ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
