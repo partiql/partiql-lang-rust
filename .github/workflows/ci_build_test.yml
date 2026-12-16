@@ -151,12 +151,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
-      # Run the conformance tests (i.e. `cargo test`) and save to a json file. This uses the "format" unstable compile
-      # option to save as json. In the future, may want to use the `cargo_metadata` crate (https://crates.io/crates/cargo_metadata)
-      # to format and use the output.
+      # Run the conformance tests (i.e. `cargo test`) and save to a json file. `--test mod` selects the conformance test
+      # target only, so the reports and badges never mix in the crate's other tests. This uses the "format" unstable
+      # compile option to save as json. In the future, may want to use the `cargo_metadata` crate
+      # (https://crates.io/crates/cargo_metadata) to format and use the output.
       - name: Cargo Test of the conformance tests (can fail) and save to json file
         continue-on-error: true
-        run: cargo test --verbose --package partiql-conformance-tests --features "conformance_test, experimental" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
+        run: cargo test --verbose --package partiql-conformance-tests --test mod --features "conformance_test, experimental" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
       # Create a conformance report from the `cargo test` json file
       - run: cargo run --features report_tool --bin generate_cts_report ${{ env.CARGO_TEST_RESULT_NAME }} ${GITHUB_SHA} ${{ env.CONFORMANCE_REPORT_NAME }}
       # Upload conformance report for comparison with future runs
@@ -166,14 +167,14 @@ jobs:
           path: ${{ env.CONFORMANCE_REPORT_NAME }}
 
       # (Informational) Run the conformance tests against the `partiql-vm` evaluator on PRs and pushes to `main`. These
-      # steps never fail the job; the result is reported in the PR comment alongside the legacy comparison, and in the
-      # README badge.
+      # steps never fail the job. On PRs, the report is compared in the PR comment alongside the legacy comparison; on
+      # `main`, the raw results feed the README badge.
       - name: (Informational) Cargo Test of the conformance tests against partiql-vm and save to json file
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         continue-on-error: true
-        run: cargo test --verbose --package partiql-conformance-tests --features "conformance_test, eval_vm, experimental" --release -- -Z unstable-options --format json > ${{ env.VM_CARGO_TEST_RESULT_NAME }}
+        run: cargo test --verbose --package partiql-conformance-tests --test mod --features "conformance_test, eval_vm, experimental" --release -- -Z unstable-options --format json > ${{ env.VM_CARGO_TEST_RESULT_NAME }}
       - name: (Informational) Create partiql-vm conformance report
-        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        if: github.event_name == 'pull_request'
         continue-on-error: true
         run: cargo run --features report_tool --bin generate_cts_report ${{ env.VM_CARGO_TEST_RESULT_NAME }} partiql-vm ${{ env.VM_CONFORMANCE_REPORT_NAME }}
       # (Informational) README badges (shields.io endpoint JSON), published to GitHub Pages by `conformance-badges` on
@@ -225,7 +226,7 @@ jobs:
         continue-on-error: true
         run: |
           cd ${{ github.event.pull_request.base.sha }}
-          cargo test --verbose --package partiql-conformance-tests --features "conformance_test" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
+          cargo test --verbose --package partiql-conformance-tests --test mod --features "conformance_test" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
       - name: (If download of target branch conformance report fails) Generate conformance test report for target branch
         if: github.event_name == 'pull_request' && steps.download-report.outcome == 'failure'
         continue-on-error: true

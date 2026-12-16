@@ -99,6 +99,8 @@ fn badge(label: &str, passing: usize, failing: usize) -> Value {
     let total = passing + failing;
     // Rounded down so the badge never claims a higher rate than was achieved (e.g. 100%).
     let (message, color) = match (passing * 1000).checked_div(total) {
+        // Unreachable from `main`, since `count_tests` rejects runs with no passing or failing tests; kept so that
+        // `badge` is total rather than dividing by zero.
         None => ("no tests".to_string(), "lightgrey"),
         Some(tenths) => {
             let pct = format!("{}.{}%", tenths / 10, tenths % 10);
@@ -164,16 +166,28 @@ mod tests {
 
     #[test]
     fn rejects_incomplete_runs() {
+        let err = |s: &str| Err(s.to_string());
         // Compile failure: nothing on stdout.
-        assert!(count_tests(lines(&[])).is_err());
+        assert_eq!(count_tests(lines(&[])), err("no test suite ran"));
         // Abort partway through a suite.
-        assert!(count_tests(lines(&[STARTED, PASS, FAIL])).is_err());
+        assert_eq!(
+            count_tests(lines(&[STARTED, PASS, FAIL])),
+            err("1 test suite(s) started but 0 finished")
+        );
         // A later suite aborted.
-        assert!(count_tests(lines(&[STARTED, PASS, FINISHED, STARTED, PASS])).is_err());
+        assert_eq!(
+            count_tests(lines(&[STARTED, PASS, FINISHED, STARTED, PASS])),
+            err("2 test suite(s) started but 1 finished")
+        );
         // Every test filtered out or ignored.
-        assert!(count_tests(lines(&[STARTED, IGNORE, FINISHED])).is_err());
+        assert_eq!(
+            count_tests(lines(&[STARTED, IGNORE, FINISHED])),
+            err("no tests passed or failed")
+        );
         // Not libtest JSON.
-        assert!(count_tests(lines(&["error: could not compile"])).is_err());
+        assert!(count_tests(lines(&["error: could not compile"]))
+            .unwrap_err()
+            .starts_with("invalid line `error: could not compile`"));
     }
 
     #[test]
