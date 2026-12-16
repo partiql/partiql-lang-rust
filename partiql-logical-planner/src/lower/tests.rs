@@ -1267,6 +1267,10 @@ fn graph_groups_pass_the_search_check() {
     ] {
         let group = root_group(&format!("SELECT * FROM (g MATCH {pattern})"));
         let different_edges = pattern.starts_with("DIFFERENT");
-        assert_eq!(group.check(1_000, different_edges), Ok(()), "`{pattern}`");
+        assert_eq!(
+            group.check(1_000, 256, different_edges),
+            Ok(()),
+            "`{pattern}`"
+        );
     }
 }

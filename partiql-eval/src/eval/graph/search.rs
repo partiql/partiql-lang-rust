@@ -17,6 +17,7 @@ use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::graph::types::GraphTypes;
 use crate::eval::EvalContext;
 use indexmap::IndexSet;
+use partiql_common::MAX_GRAPH_GROUP_DEPTH;
 use partiql_logical::graph::bind_name::BindNameExt;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
@@ -78,6 +79,8 @@ pub(crate) struct PathProgram<GT: GraphTypes> {
     named: Vec<bool>,
     /// The scope of each slot: see [`GroupInfo::scope`].
     slot_scope: Vec<usize>,
+    /// The slot of each binder.
+    slots: FxHashMap<BindSpec<GT>, Slot>,
 }
 
 impl<GT: GraphTypes> PathProgram<GT> {
@@ -89,6 +92,12 @@ impl<GT: GraphTypes> PathProgram<GT> {
         if !matches!(root.elements.first(), Some(PathElement::Node(_))) {
             return Err("a path pattern that does not start with a node pattern");
         }
+        if root.quantifier.is_some() {
+            return Err("a quantified path pattern");
+        }
+        if depth(root) > MAX_GRAPH_GROUP_DEPTH {
+            return Err("groups nested too deep");
+        }
         let mut program = PathProgram {
             ops: vec![],
             nodes: vec![],
@@ -97,10 +106,24 @@ impl<GT: GraphTypes> PathProgram<GT> {
             binders: vec![],
             named: vec![],
             slot_scope: vec![],
+            slots: FxHashMap::default(),
         };
         let mut subtree = vec![];
         program.group(root, 0, &mut subtree, graph)?;
         program.ops.push(Op::End);
+        // Every edge step has a node test on each side in program order, so the path log
+        // alternates nodes and edges; the planner's normal form ensures it.
+        for (pc, op) in program.ops.iter().enumerate() {
+            if let Op::Edge { .. } = op {
+                let node = |i: Option<usize>| {
+                    i.and_then(|i| program.ops.get(i))
+                        .is_some_and(|op| matches!(op, Op::Node { .. }))
+                };
+                if !node(pc.checked_sub(1)) || !node(Some(pc + 1)) {
+                    return Err("an edge pattern without a node pattern on each side");
+                }
+            }
+        }
         for (g, slots) in subtree.into_iter().enumerate() {
             let scope = program.groups[g].scope;
             for slot in slots {
@@ -213,8 +236,8 @@ impl<GT: GraphTypes> PathProgram<GT> {
         scope: usize,
         graph: &G,
     ) -> Result<Slot, &'static str> {
-        if let Some(slot) = self.binders.iter().position(|b| b == binder) {
-            return Slot::try_from(slot).map_err(|_| "a path pattern with too many variables");
+        if let Some(slot) = self.slots.get(binder) {
+            return Ok(*slot);
         }
         let slot = Slot::try_from(self.binders.len())
             .map_err(|_| "a path pattern with too many variables")?;
@@ -222,7 +245,30 @@ impl<GT: GraphTypes> PathProgram<GT> {
         self.named.push(!name.0.is_anon());
         self.binders.push(binder.clone());
         self.slot_scope.push(scope);
+        self.slots.insert(binder.clone(), slot);
         Ok(slot)
+    }
+}
+
+/// How deep groups nest in `group`, itself included, without recursion.
+fn depth<GT: GraphTypes>(group: &PathGroup<GT>) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(group, 1usize)];
+    while let Some((g, d)) = stack.pop() {
+        deepest = deepest.max(d);
+        for element in &g.elements {
+            if let PathElement::Group(inner) = element {
+                stack.push((inner, d + 1));
+            }
+        }
+    }
+    deepest
+}
+
+impl<GT: GraphTypes> PathProgram<GT> {
+    /// The size of the program, which building it took time in proportion to.
+    pub(crate) fn size(&self) -> usize {
+        self.ops.len().saturating_add(self.binders.len())
     }
 }
 
@@ -654,9 +700,14 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
     /// with the named variables bound there (§9.6 GR 13c, GR 14). Storing costs one unit for
     /// each node and edge copied.
     fn store(&mut self) -> Result<(), Stop> {
+        // Copying the path reads every entry of the log and writes a row of its nodes, edges
+        // and names, and the first position of each variable: charged before any of it.
+        let entries = self.log.len().saturating_add(self.program.binders.len());
+        self.graph.charge(entries)?;
         let mut head = None;
         let mut tail = Vec::with_capacity(self.edges as usize);
         let mut names: Vec<(u32, u16)> = vec![];
+        let mut firsts = vec![u32::MAX; self.program.binders.len()];
         let mut position: u32 = 0;
         let mut edge = None;
         for (slot, item) in &self.log {
@@ -674,17 +725,28 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                     position = position.saturating_add(1);
                 }
             }
-            if self.program.named[usize::from(*slot)] && names.last() != Some(&(position, *slot)) {
+            // Each elementary binding of a named variable is kept, even one at the same position
+            // as the one before: a variable bound in two repetitions at one vertex binds it
+            // twice (§9.6 GR 11, GR 14).
+            let s = usize::from(*slot);
+            if self.program.named[s] {
                 names.push((position, *slot));
+                if firsts[s] == u32::MAX {
+                    firsts[s] = position;
+                }
             }
         }
         let Some(head) = head else {
             return Ok(());
         };
-        let entries = 1usize.saturating_add(tail.len().saturating_mul(2));
-        self.graph.charge(entries)?;
-        self.graph.count_stored(entries);
-        self.rows.insert(PathPatternNodes { head, tail, names });
+        self.graph
+            .count_stored(1usize.saturating_add(tail.len().saturating_mul(2)));
+        self.rows.insert(PathPatternNodes {
+            head,
+            tail,
+            names,
+            firsts,
+        });
         Ok(())
     }
 }

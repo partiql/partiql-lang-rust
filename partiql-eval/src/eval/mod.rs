@@ -207,7 +207,7 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
     /// others, so an implementation must remove what it returns.
     fn errors(&self) -> Vec<EvaluationError>;
 
-    /// The most work one evaluation of a graph pattern may do before it stops with
+    /// The most work the graph patterns of one query may do, together, before it stops with
     /// [`EvaluationError::GraphBindingLimitExceeded`]. Work is weighted by width: a node tested
     /// or an edge read costs one unit, a path kept costs its length, a joined row its number of
     /// path patterns, a join key the positions it reads, and each WHERE evaluated the number of
@@ -254,6 +254,11 @@ impl GraphWork {
                 self.limit == 0
             }
         }
+    }
+
+    /// Whether the work has passed the limit.
+    pub fn exceeded(&self) -> bool {
+        self.limit != 0 && self.used.get() > self.limit
     }
 
     /// The work spent so far.
@@ -341,7 +346,9 @@ impl<'u> BasicContext<'u> {
 }
 
 /// A context that is `C` with its own [`EvalContext::max_graph_bindings`]. Build one with
-/// [`BasicContext::with_max_graph_bindings`].
+/// [`BasicContext::with_max_graph_bindings`]. The limit takes effect when a query starts
+/// with this context; inside a query that already counts its graph work (a context whose
+/// [`EvalContext::graph_work`] is set), the query's limit applies.
 #[derive(Debug)]
 pub struct GraphLimitContext<C> {
     inner: C,

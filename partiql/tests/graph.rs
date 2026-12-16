@@ -1937,3 +1937,78 @@ fn different_edges_over_groups() {
         least("REPEATABLE ELEMENTS") + 64 - 9
     );
 }
+
+#[test]
+fn a_variable_bound_in_each_repetition_is_listed_each_time() {
+    // §9.6 GR 11 and GR 14: a variable bound at one vertex in two repetitions binds it twice.
+    // On the 2-cycle v0 -> v1 -> v0, `x` is bound at the start and end of each of two
+    // repetitions.
+    let cycle = || graph_of(&["v0", "v1"], &[("a", "v0", "v1"), ("b", "v1", "v0")]);
+    let pattern = "(s WHERE s.id = 'v0') ((x) -[]-> () -[]-> (x)){2} (t)";
+    let count = |extra: &str| {
+        rows_over(
+            cycle,
+            &format!("SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH {pattern}{extra} COLUMNS (COUNT(x.id) AS n)) AS r"),
+        )
+    };
+    assert_rows(count(""), "<<4>>");
+    assert_rows(count(" WHERE COUNT(x.id) = 4"), "<<4>>");
+    // A second path pattern, joined on `t`, changes nothing.
+    assert_rows(count(", (t) WHERE COUNT(x.id) = 4"), "<<4>>");
+    // So matches that differ only in how often a variable repeats are different matches.
+    assert_rows(
+        rows_over(
+            cycle,
+            "SELECT VALUE m.x FROM (g MATCH (s WHERE s.id = 'v0') ((x)){1,2} -[e]-> (t)) AS m",
+        ),
+        "<<[{'id': 'v0'}], [{'id': 'v0'}, {'id': 'v0'}]>>",
+    );
+}
+
+#[test]
+fn searches_with_long_paths_of_names_are_charged() {
+    // Repetitions with no edge still bind names, and each stored path copies them: the copy is
+    // charged, so a search over a one-node graph stops at the limit instead of growing memory.
+    let one = || graph_of(&["n0"], &[]);
+    let query = "SELECT VALUE 1 FROM (g MATCH (a) ((((x)) ((y))){1000}){5} (((z)) ((u))){0,1000} (((w)) ((v))){0,1000} (b)) AS m WHERE false";
+    for strict in [false, true] {
+        let errors = run_query_over(Value::from(Graph::from(one())), mode(strict), query)
+            .expect_err("past the limit");
+        assert_eq!(
+            errors,
+            vec!["path pattern 1 of 1 exceeded the limit of 1000000 graph bindings (max_graph_bindings)".to_string()]
+        );
+    }
+    // Each aggregate over a group reads its list again, and pays for it.
+    let aggregates = (0..2_000)
+        .map(|i| format!("SUM(x.id) AS s{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query = format!(
+        "SELECT VALUE 1 FROM GRAPH_TABLE (g MATCH (a) ((((x)) ((y))){{1000}}) (((z)) ((u))){{0,400}} (b) COLUMNS ({aggregates})) AS r"
+    );
+    let errors = run_query_over(Value::from(Graph::from(one())), mode(false), &query)
+        .expect_err("past the limit");
+    assert_eq!(
+        errors.first().map(String::as_str),
+        Some("an aggregate over a graph group variable exceeded the limit of 1000000 graph bindings (max_graph_bindings)")
+    );
+}
+
+#[test]
+fn groups_nest_at_most_256_deep() {
+    let nested = |depth: usize| {
+        format!(
+            "SELECT VALUE 1 FROM (g MATCH (a) {}() -[]-> (){{1}}{} (b))",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        )
+    };
+    assert!(run_graph_query(GPML, mode(false), &nested(200)).is_ok());
+    graph_error(
+        GPML,
+        mode(false),
+        &nested(300),
+        "a graph pattern nests parenthesized paths and quantifiers more than 256 deep",
+    );
+}

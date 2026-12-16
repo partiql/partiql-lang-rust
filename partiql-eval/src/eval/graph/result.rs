@@ -23,6 +23,8 @@ pub struct PathPatternNodes<GT: GraphTypes> {
     /// bound there, in path order. A position can bind several, or none. Empty for other paths,
     /// whose binders are fixed by position.
     pub names: Vec<(u32, u16)>,
+    /// For a searched path, the first position each slot binds, `u32::MAX` for none.
+    pub firsts: Vec<u32>,
 }
 
 /// A graph 'element'; either a node or an edge.
@@ -95,11 +97,10 @@ impl<GT: GraphTypes> PathPatternBinding<GT> {
     ) -> Option<GraphElement<'p, GT>> {
         match self.slots {
             None => path.element(index),
-            Some(_) => path
-                .names
-                .iter()
-                .find(|(_, slot)| usize::from(*slot) == index)
-                .and_then(|(pos, _)| path.element(*pos as usize)),
+            Some(_) => match path.firsts.get(index) {
+                Some(&pos) if pos != u32::MAX => path.element(pos as usize),
+                _ => None,
+            },
         }
     }
 

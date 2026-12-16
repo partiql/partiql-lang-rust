@@ -69,8 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-eval: `BasicContext::with_max_graph_bindings` and `GraphLimitContext`; `EvaluationError::is_fatal`.
 - partiql-logical-planner, partiql-eval: graph quantifiers `{m,n}`, `{n}`, `*` and `+`, path modes on parenthesized paths, and aggregates over group variables, such as `SUM(e.w)`.
 - partiql-logical: `PathPatternMatch::Group`, with `PathGroup`, `PathElement` and `Quantifier`, and `ValueExpr::GraphGroup`.
-- partiql-eval: `EvalContext::graph_work` and `GraphWork`, one graph work count per query; partiql-value: `RefTupleView::graph_group`.
-- partiql-common: `MAX_GRAPH_QUANTIFIER_BOUND`, the largest quantifier bound, 1000.
+- partiql-eval: `EvalContext::graph_work` and `GraphWork`, one graph work count per query, and `EvaluationError::GraphAggregateLimitExceeded`; partiql-value: `RefTupleView::graph_group`.
+- partiql-common: `MAX_GRAPH_QUANTIFIER_BOUND`, the largest quantifier bound (1000), and `MAX_GRAPH_GROUP_DEPTH`, the deepest nesting of groups (256).
 - partiql-value: `GraphIndex`, per-node adjacency and edge ends, and `GElemBinding::edge_ends`.
 - partiql-ast-passes: errors for an element function argument that is not a single element variable, and for an element function outside `GRAPH_TABLE`.
 - partiql-logical: `ValueExpr::GraphElementCall`, `LabelFilter::AnyLabel`, and `GraphMatchExpr::variables` with `GraphMatchExpr::with_variables`.

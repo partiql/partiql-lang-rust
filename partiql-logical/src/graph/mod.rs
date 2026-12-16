@@ -316,13 +316,34 @@ impl PathGroup {
     /// Checks the rules every search of a root group relies on: each quantifier bound is at
     /// most `max_bound`, an upper bound is at least the lower one, an unbounded quantifier sits
     /// in a restrictive path mode (or `different_edges` holds) and repeats at least one edge,
-    /// and every group has parts, with the root's first and last parts node patterns. The
+    /// every group has parts, with the root's first and last parts node patterns, the root is
+    /// not quantified, and groups nest at most `max_depth` deep. The
     /// graph analysis pass checks the same rules; a plan built another way is checked here.
-    pub fn check(&self, max_bound: u32, different_edges: bool) -> Result<(), &'static str> {
+    pub fn check(
+        &self,
+        max_bound: u32,
+        max_depth: usize,
+        different_edges: bool,
+    ) -> Result<(), &'static str> {
         if !matches!(self.elements.first(), Some(PathElement::Node(_)))
             || !matches!(self.elements.last(), Some(PathElement::Node(_)))
         {
             return Err("a path pattern that does not start and end with a node pattern");
+        }
+        if self.quantifier.is_some() {
+            return Err("a quantified path pattern");
+        }
+        // How deep groups nest, without recursion, before the recursive checks below.
+        let mut stack = vec![(self, 1usize)];
+        while let Some((group, depth)) = stack.pop() {
+            if depth > max_depth {
+                return Err("groups nested too deep");
+            }
+            for element in &group.elements {
+                if let PathElement::Group(inner) = element {
+                    stack.push((inner, depth + 1));
+                }
+            }
         }
         self.check_group(max_bound, different_edges, self.mode != PathMode::Walk)
     }
@@ -527,29 +548,29 @@ mod tests {
                 body(Quantifier::new(1, Some(3)), PathMode::Walk),
                 PathMode::Walk
             )
-            .check(1000, false),
+            .check(1000, 256, false),
             Ok(())
         );
         assert_eq!(
-            root(body(unbounded, PathMode::Walk), PathMode::Trail).check(1000, false),
+            root(body(unbounded, PathMode::Walk), PathMode::Trail).check(1000, 256, false),
             Ok(())
         );
         assert_eq!(
-            root(body(unbounded, PathMode::Walk), PathMode::Walk).check(1000, true),
+            root(body(unbounded, PathMode::Walk), PathMode::Walk).check(1000, 256, true),
             Ok(())
         );
         assert!(root(body(unbounded, PathMode::Walk), PathMode::Walk)
-            .check(1000, false)
+            .check(1000, 256, false)
             .is_err());
         // The group's own mode bounds one repetition, not all of them.
         assert!(root(body(unbounded, PathMode::Trail), PathMode::Walk)
-            .check(1000, false)
+            .check(1000, 256, false)
             .is_err());
         assert!(root(
             body(Quantifier::new(1, Some(1001)), PathMode::Walk),
             PathMode::Walk
         )
-        .check(1000, false)
+        .check(1000, 256, false)
         .is_err());
         let empty = PathElement::Group(Box::new(PathGroup::new(
             vec![],
@@ -557,16 +578,41 @@ mod tests {
             ValueFilter::Always,
             Some(Quantifier::new(1, Some(2))),
         )));
-        assert!(root(empty, PathMode::Walk).check(1000, false).is_err());
+        assert!(root(empty, PathMode::Walk).check(1000, 256, false).is_err());
         let no_edge = PathElement::Group(Box::new(PathGroup::new(
             vec![n("x")],
             PathMode::Walk,
             ValueFilter::Always,
             Some(unbounded),
         )));
-        assert!(root(no_edge, PathMode::Trail).check(1000, false).is_err());
+        assert!(root(no_edge, PathMode::Trail)
+            .check(1000, 256, false)
+            .is_err());
+        let mut quantified = root(
+            body(Quantifier::new(1, Some(3)), PathMode::Walk),
+            PathMode::Walk,
+        );
+        quantified.quantifier = Some(Quantifier::new(2, Some(2)));
+        assert!(quantified.check(1000, 256, false).is_err());
+        let mut deep = PathGroup::new(
+            vec![n("x"), edge("e"), n("y")],
+            PathMode::Walk,
+            ValueFilter::Always,
+            None,
+        );
+        for _ in 0..300 {
+            deep = PathGroup::new(
+                vec![PathElement::Group(Box::new(deep))],
+                PathMode::Walk,
+                ValueFilter::Always,
+                None,
+            );
+        }
+        assert!(root(PathElement::Group(Box::new(deep)), PathMode::Walk)
+            .check(1000, 256, false)
+            .is_err());
         let headless = PathGroup::new(vec![edge("e")], PathMode::Walk, ValueFilter::Always, None);
-        assert!(headless.check(1000, false).is_err());
+        assert!(headless.check(1000, 256, false).is_err());
     }
 
     fn node(name: &str) -> NodeMatch {

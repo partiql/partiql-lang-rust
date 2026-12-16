@@ -20,7 +20,7 @@ use crate::eval::EvalPlan;
 use eval::graph::plan as physical;
 use itertools::Itertools;
 use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
-use partiql_common::MAX_GRAPH_QUANTIFIER_BOUND;
+use partiql_common::{MAX_GRAPH_GROUP_DEPTH, MAX_GRAPH_QUANTIFIER_BOUND};
 use partiql_extension_ion::boxed_ion::BoxedIonType;
 use partiql_logical as logical;
 use partiql_logical::{
@@ -949,7 +949,11 @@ impl<'c> EvaluatorPlanner<'c> {
         // another way is checked again here, and refused rather than searched.
         let check = |group: &logical::graph::PathGroup, different_edges: bool| {
             group
-                .check(MAX_GRAPH_QUANTIFIER_BOUND, different_edges)
+                .check(
+                    MAX_GRAPH_QUANTIFIER_BOUND,
+                    MAX_GRAPH_GROUP_DEPTH,
+                    different_edges,
+                )
                 .map_err(|what| {
                     PlanningError::IllegalState(format!("invalid graph path plan: {what}"))
                 })

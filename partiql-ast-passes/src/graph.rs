@@ -9,7 +9,7 @@ use crate::error::AstTransformError;
 use partiql_ast::ast::{self, CaseSensitivity, Expr, PathStep, SymbolPrimitive};
 use partiql_ast::visit::{Traverse, Visit, Visitor};
 use partiql_common::node::NodeId;
-use partiql_common::MAX_GRAPH_QUANTIFIER_BOUND;
+use partiql_common::{MAX_GRAPH_GROUP_DEPTH, MAX_GRAPH_QUANTIFIER_BOUND};
 use std::collections::{HashMap, HashSet};
 
 /// Which syntax a graph match was written in.
@@ -436,6 +436,10 @@ struct Collector<'a> {
     /// For each quantifier, by its scope id: whether it is unbounded with no restrictive
     /// path mode around it, which only `DIFFERENT EDGES` allows.
     unrestricted: Vec<bool>,
+    /// How deep parenthesized paths and quantifiers nest at the walk, and whether a pattern
+    /// nested too deep has been reported.
+    depth: usize,
+    too_deep: bool,
 }
 
 impl<'a> Collector<'a> {
@@ -596,6 +600,28 @@ impl<'a> Collector<'a> {
     }
 
     fn path(&mut self, path: &'a ast::GraphMatchPathPattern) {
+        use ast::GraphMatchPathPattern as P;
+        let nests = matches!(path, P::Sub(_) | P::Quantified(_));
+        if nests {
+            self.depth += 1;
+            if self.depth > MAX_GRAPH_GROUP_DEPTH {
+                if !self.too_deep {
+                    self.too_deep = true;
+                    self.errors.push(invalid(format!(
+                        "a graph pattern nests parenthesized paths and quantifiers more than {MAX_GRAPH_GROUP_DEPTH} deep"
+                    )));
+                }
+                self.depth -= 1;
+                return;
+            }
+        }
+        self.path_parts(path);
+        if nests {
+            self.depth -= 1;
+        }
+    }
+
+    fn path_parts(&mut self, path: &'a ast::GraphMatchPathPattern) {
         use ast::GraphMatchPathPattern as P;
         match path {
             P::Path(parts) | P::Union(parts) | P::Multiset(parts) => {

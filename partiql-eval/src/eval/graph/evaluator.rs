@@ -369,6 +369,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             PathPatternMatch::Group(group) => {
                 let program = PathProgram::compile(&group, &self.graph)
                     .map_err(|what| self.graph.invalid_plan(what))?;
+                self.graph.charge(program.size())?;
                 Search::new(&program, &self.graph, ctx, different_edges).run()
             }
             PathPatternMatch::Node(n) => {
@@ -382,6 +383,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                             head,
                             tail: vec![],
                             names: vec![],
+                            firsts: vec![],
                         })
                         .collect(),
                 })
@@ -452,6 +454,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 head,
                 tail: vec![],
                 names: vec![],
+                firsts: vec![],
             })
             .collect();
         let last_step = steps.len() - 1;
@@ -496,6 +499,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         head: path.head.clone(),
                         tail,
                         names: vec![],
+                        firsts: vec![],
                     });
                 }
             }

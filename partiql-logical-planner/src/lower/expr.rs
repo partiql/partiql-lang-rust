@@ -373,9 +373,6 @@ impl Lowerer<'_> {
         })
     }
 
-    /// Lowers an SQL aggregate call (`SUM(b)`, not the `COLL_` functions) to a reference to the
-    /// value the GROUP BY computes for it: `SELECT a, SUM(b) FROM t GROUP BY a` becomes
-    /// `SELECT a, $__agg_1 FROM t GROUP BY a` with `$__agg_1 = SUM(b)` on the GROUP BY.
     /// An aggregate over a group variable of a graph match, such as `SUM(e.w)`: a collection
     /// aggregate over the list of its argument for each element of the group, in path order
     /// (SQL/PGQ §6.3 SR 2c). It is per match, not per GROUP BY group.
@@ -418,6 +415,9 @@ impl Lowerer<'_> {
         }))
     }
 
+    /// Lowers an SQL aggregate call (`SUM(b)`, not the `COLL_` functions) to a reference to the
+    /// value the GROUP BY computes for it: `SELECT a, SUM(b) FROM t GROUP BY a` becomes
+    /// `SELECT a, $__agg_1 FROM t GROUP BY a` with `$__agg_1 = SUM(b)` on the GROUP BY.
     fn lower_call_agg(&mut self, call: &CallAgg, cx: Cx<'_>) -> Result<ValueExpr> {
         // The argument is evaluated per input row: it sees the names from before GROUP BY,
         // and no SELECT aliases. Every clause that can hold an aggregate (SELECT, HAVING,
