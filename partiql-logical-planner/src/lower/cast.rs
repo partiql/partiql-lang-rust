@@ -18,17 +18,22 @@ pub(super) fn target(arg: &CallArg) -> Result<Type, String> {
 }
 
 /// Why the target `arg` is invalid, if it is a character string type of length 0: a length is
-/// 1 to 2147483647, and the parser takes a 0, as of the form, for planning to reject.
+/// 1 to 2147483647, and the parser takes a 0, as of the form, for planning to reject. The message
+/// is the other planner's: the type is named `CHAR` or `VARCHAR`, whatever spelling was written,
+/// as the syntax tree keeps no spelling.
 pub(super) fn invalid_char_length(arg: &CallArg) -> Option<String> {
-    match arg {
+    let name = match arg {
         CallArg::NamedType(n) => match n.ty {
-            ast::Type::CharacterType(Some(0)) | ast::Type::CharacterVaryingType(Some(0)) => Some(
-                format!("a character string length must be from 1 to {}", i32::MAX),
-            ),
-            _ => None,
+            ast::Type::CharacterType(Some(0)) => "CHAR",
+            ast::Type::CharacterVaryingType(Some(0)) => "VARCHAR",
+            _ => return None,
         },
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(format!(
+        "the length of {name} must be from 1 to {}",
+        i32::MAX
+    ))
 }
 
 /// Whether `arg` is the `AS <target>` argument of a `CAST`.

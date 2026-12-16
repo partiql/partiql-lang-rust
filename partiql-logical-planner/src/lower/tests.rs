@@ -34,12 +34,15 @@ fn test_plan_non_existent_fns() {
 #[test]
 fn zero_character_string_length_is_a_lowering_error() {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let message = "a character string length must be from 1 to 2147483647";
-    for text in [
-        "CAST(5 AS VARCHAR(0))",
-        "CAST(5 AS CHAR(0))",
-        "CAST(5 AS CHARACTER VARYING(0))",
-        "cast(5 as char varying(0))",
+    let varchar = "the length of VARCHAR must be from 1 to 2147483647";
+    for (text, message) in [
+        ("CAST(5 AS VARCHAR(0))", varchar),
+        (
+            "CAST(5 AS CHAR(0))",
+            "the length of CHAR must be from 1 to 2147483647",
+        ),
+        ("CAST(5 AS CHARACTER VARYING(0))", varchar),
+        ("cast(5 as char varying(0))", varchar),
     ] {
         let parsed = partiql_parser::Parser::default()
             .parse(text)

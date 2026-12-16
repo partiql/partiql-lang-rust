@@ -462,7 +462,7 @@ pub(crate) fn is_i64_min_magnitude(expr: &Expr, text: &str) -> bool {
 /// The largest length of a character string type, `CHAR(n)` or `VARCHAR(n)`.
 const MAX_CHAR_LENGTH: i64 = i32::MAX as i64;
 
-/// The error for a character string type's length that is not one integer from 1 to
+/// The error for a character string type's length that is not one unsigned integer up to
 /// [`MAX_CHAR_LENGTH`].
 pub(crate) fn char_length_error() -> String {
     format!("a character string length must be an unsigned integer up to {MAX_CHAR_LENGTH}")
@@ -479,7 +479,8 @@ fn char_type_of_name(name: &str, length: Option<u32>) -> Option<ast::Type> {
     }
 }
 
-/// A character string length written as the integer `n`: 1 to [`MAX_CHAR_LENGTH`].
+/// A character string length written as the integer `n`: 0 to [`MAX_CHAR_LENGTH`]; a 0 is rejected
+/// in planning.
 fn char_length(n: i64) -> Result<u32, String> {
     // a length of 0 is of the form, and is rejected in planning
     if (0..=MAX_CHAR_LENGTH).contains(&n) {

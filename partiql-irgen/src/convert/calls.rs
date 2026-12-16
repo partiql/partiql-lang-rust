@@ -216,15 +216,11 @@ impl Converter<'_> {
         let (name, params): (&str, Vec<Option<i64>>) = match &t.ty {
             // a length of 0 parses, and is an invalid type with the message a `CAST` target
             // has, reported with the operand planned
-            T::CharacterType(Some(0)) | T::CharacterVaryingType(Some(0)) => {
-                let name = match t.ty {
-                    T::CharacterType(_) => "CHAR",
-                    _ => "VARCHAR",
-                };
-                return self.invalid_type(
-                    format!("the length of {name} must be from 1 to {}", i32::MAX),
-                    &t.value,
-                );
+            T::CharacterType(Some(0)) => {
+                return self.invalid_type(types::length_out_of_range("CHAR"), &t.value);
+            }
+            T::CharacterVaryingType(Some(0)) => {
+                return self.invalid_type(types::length_out_of_range("VARCHAR"), &t.value);
             }
             T::CharacterType(n) => ("CHAR", vec![n.map(i64::from)]),
             T::CharacterVaryingType(n) => ("VARCHAR", vec![n.map(i64::from)]),

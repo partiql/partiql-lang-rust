@@ -238,6 +238,13 @@ fn named(name: &str, params: &[u64]) -> Result<PartiqlShape, TypeError> {
     }
 }
 
+/// The error for a string type `name` whose length is outside 1 to [`MAX_LENGTH`]. A character
+/// string type is named `CHAR` or `VARCHAR`, whatever spelling was written (`CHAR VARYING` is
+/// `VARCHAR`), as the syntax tree keeps no spelling.
+pub(super) fn length_out_of_range(name: &str) -> String {
+    format!("the length of {name} must be from 1 to {MAX_LENGTH}")
+}
+
 /// A string type of one optional length, at least 1.
 fn length(
     name: &str,
@@ -251,9 +258,7 @@ fn length(
             TypeParams::default().with_unspecified_length(true),
         )),
         [n] if (1..=MAX_LENGTH).contains(n) => Ok(PartiqlShape::of(ty(*n as usize))),
-        [_] => Err(TypeError::Invalid(format!(
-            "the length of {name} must be from 1 to {MAX_LENGTH}"
-        ))),
+        [_] => Err(TypeError::Invalid(length_out_of_range(name))),
         _ => Err(TypeError::Invalid(format!("{name} takes one length"))),
     }
 }

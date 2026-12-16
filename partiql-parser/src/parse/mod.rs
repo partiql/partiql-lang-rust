@@ -2049,11 +2049,11 @@ mod tests {
             }
         }
 
-        // A length is one integer from 1 to 2147483647, in every position.
+        // A length is one unsigned integer up to 2147483647, in every position.
         #[test]
         fn length_errors() {
             for ty in [
-                "VARCHAR(2147483648)",
+                "VARCHAR(4294967296)",
                 "VARCHAR(2147483648)",
                 "VARCHAR(3, 4)",
                 "VARCHAR(a)",
