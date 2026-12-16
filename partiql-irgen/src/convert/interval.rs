@@ -18,13 +18,18 @@
 //! range (`INTERVAL '1 24' DAY TO HOUR`) is of the form and is not checked here: the
 //! partiql-tests conformance cases have such literals fail at evaluation. A qualifier of a kind
 //! this module does not know (the AST's enums are non-exhaustive) is not implemented.
+//!
+//! The walk over a written type also reports a character string length of 0 (which the parser
+//! takes, as one unsigned integer) as an invalid type, so that one walk visits every `MAP` key
+//! and value type.
 
 use partiql_ast::ast;
 
 /// Why a written interval is not accepted.
 #[derive(Debug, PartialEq)]
 pub(super) enum IntervalError {
-    /// A qualifier against 10.1 SR 2: an [`ProblemCode::InvalidType`](crate::ProblemCode::InvalidType).
+    /// A qualifier against 10.1 SR 2, or a character string length of 0: an
+    /// [`ProblemCode::InvalidType`](crate::ProblemCode::InvalidType).
     Invalid(String),
     /// A literal string against 5.3 SR 42: an
     /// [`ProblemCode::InternalError`](crate::ProblemCode::InternalError).
@@ -132,13 +137,15 @@ pub(super) fn check_qualifier(q: &ast::IntervalQualifier) -> Result<(), Interval
     fields(q).map(|_| ())
 }
 
-/// Checks the interval qualifiers in a written type, a `MAP`'s key and value types and a custom
-/// type's type parameters included; the error of the first one not accepted, in written order.
+/// Checks the interval qualifiers and character string lengths (a length of 0) in a written type,
+/// a `MAP`'s key and value types and a custom type's type parameters included; the error of the
+/// first one not accepted, in written order.
 pub(super) fn check_type(t: &ast::Type) -> Result<(), IntervalError> {
     check(vec![Node::Type(t)])
 }
 
-/// Checks the interval qualifiers in the arguments of a type written as a call
+/// Checks the interval qualifiers and character string lengths in the arguments of a type written
+/// as a call
 /// (`foo(INT, INTERVAL YEAR TO DAY)`): its type arguments, positional or named, and those of a
 /// call among its arguments (`foo(bar(INTERVAL YEAR TO DAY))`); the error of the first one not
 /// accepted, in written order.
@@ -146,15 +153,16 @@ pub(super) fn check_type_call(c: &ast::Call) -> Result<(), IntervalError> {
     check(args(c).collect())
 }
 
-/// Why a written type is invalid, if one of its interval qualifiers is (see [`check_type`]);
+/// Why a written type is invalid, if one of its interval qualifiers or character string lengths
+/// is (see [`check_type`]);
 /// the planners report this as an invalid type. A qualifier this planner does not know is not
 /// an invalid one, and is left to the caller's own handling of the type.
 pub(super) fn invalid_in_type(t: &ast::Type) -> Option<String> {
     invalid(check_type(t))
 }
 
-/// Why a type written as a call is invalid, if an interval qualifier in its arguments is (see
-/// [`check_type_call`] and [`invalid_in_type`]).
+/// Why a type written as a call is invalid, if an interval qualifier or a character string length
+/// in its arguments is (see [`check_type_call`] and [`invalid_in_type`]).
 pub(super) fn invalid_in_type_call(c: &ast::Call) -> Option<String> {
     invalid(check_type_call(c))
 }
@@ -187,16 +195,17 @@ fn args(c: &ast::Call) -> impl DoubleEndedIterator<Item = Node<'_>> {
     })
 }
 
-/// Checks the qualifiers under `first` (in order). The walk keeps its own stack rather than
-/// recursing, as types and calls nest as deep as the text does.
+/// Checks the qualifiers and character string lengths under `first` (in order). The walk keeps
+/// its own stack rather than recursing, as types and calls nest as deep as the text does.
 fn check(first: Vec<Node<'_>>) -> Result<(), IntervalError> {
     // The stack's top is the next node in written order.
     let mut pending: Vec<Node<'_>> = first.into_iter().rev().collect();
     while let Some(node) = pending.pop() {
         match node {
             Node::Type(ast::Type::IntervalType(q)) => check_qualifier(q)?,
-            // A character string length of 0 parses, and is an invalid type, here too (in a
-            // `MAP` key or value type or a custom type parameter), as in a `CAST` target.
+            // A character string length of 0 parses, and is an invalid type here too (in a `MAP`
+            // key or value type, the one place parsed text puts a character string type under
+            // another type), as in a `CAST` target.
             Node::Type(ast::Type::CharacterType(Some(0))) => {
                 return Err(IntervalError::Invalid(super::types::length_out_of_range(
                     "CHAR",

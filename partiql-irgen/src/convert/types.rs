@@ -102,7 +102,8 @@ pub(crate) fn of_type(t: &ast::Type) -> Result<PartiqlShape, TypeError> {
             Some(why) => Err(TypeError::Invalid(why)),
             None => custom(&c.parts),
         },
-        // Not handled yet, once their interval qualifiers are checked.
+        // Not handled yet, once their interval qualifiers and character string lengths are
+        // checked.
         T::IntervalType(_) | T::MapType(..) => match super::interval::invalid_in_type(t) {
             Some(why) => Err(TypeError::Invalid(why)),
             None => Err(TypeError::NotImplemented("this type".to_string())),

@@ -727,8 +727,9 @@ fn unwritten_type_parameters_take_defaults_marked_unspecified() {
     assert!(st.params().is_default());
 }
 
-/// A character string length of 0 parses and is an invalid type, in a `CAST` target and after
-/// `IS`, with the operand still planned.
+/// A character string length of 0 parses and is an invalid type, in a `CAST` target, after `IS`
+/// and in a `MAP` key or value type, with the operand still planned; a call with a type argument
+/// is not planned yet and reports not implemented.
 #[test]
 fn a_zero_character_string_length_is_an_invalid_type() {
     for (sql, message) in [
