@@ -184,15 +184,24 @@ pub(super) fn literal(
     }))
 }
 
-/// The literal text for a message, quoted as in the query (a `'` written `''`) and cut to its
-/// first 64 characters.
+/// The literal text for a message, quoted as in the query (a `'` written `''`), its control
+/// characters escaped, and cut to its first 64 characters, with `...` after the closing quote
+/// when cut.
 pub(super) fn quoted(text: &str) -> String {
     const MAX: usize = 64;
-    let mut clipped: String = text.chars().take(MAX).collect();
-    if text.chars().nth(MAX).is_some() {
-        clipped.push_str("...");
+    let mut quoted = String::from("'");
+    for c in text.chars().take(MAX) {
+        match c {
+            '\'' => quoted.push_str("''"),
+            c if c.is_control() => quoted.extend(c.escape_debug()),
+            c => quoted.push(c),
+        }
     }
-    format!("'{}'", clipped.replace('\'', "''"))
+    quoted.push('\'');
+    if text.chars().nth(MAX).is_some() {
+        quoted.push_str("...");
+    }
+    quoted
 }
 
 /// A time's fields and its offset in minutes.

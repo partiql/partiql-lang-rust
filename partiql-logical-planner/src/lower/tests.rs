@@ -1209,3 +1209,18 @@ fn ampersand_lowers_to_bitwise_and() {
         ValueExpr::BinaryExpr(logical::BinaryOp::BitwiseAnd, _, _)
     );
 }
+
+#[test]
+fn malformed_datetime_literal_error_quotes_a_clipped_escaped_text() {
+    let literal = |expr: &str| match lower_item(expr).expect_err(expr).as_slice() {
+        [AstTransformError::Literal { literal, .. }] => literal.clone(),
+        errs => panic!("{expr}: {errs:?}"),
+    };
+    assert_eq!(literal("DATE 'it''s'"), "'it''s'");
+    let long = "9".repeat(70);
+    assert_eq!(
+        literal(&format!("DATE '{long}'")),
+        format!("'{}'...", "9".repeat(64))
+    );
+    assert_eq!(literal("DATE '2021\n02'"), "'2021\\n02'");
+}

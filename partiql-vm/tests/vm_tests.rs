@@ -1656,4 +1656,7 @@ fn is_datetime_type_of_ion_values() {
     assert_vm_both("`2021-02-28T12:30:45Z` IS TIMESTAMP", "true");
     assert_vm_both("`2021-02-28T12:30:45Z` IS NOT TIMESTAMP", "false");
     assert_vm_both("`2021-02-28T12:30:45Z` IS DATE", "false");
+    assert_vm_both("`null` IS TIME", "null");
+    assert_vm_both("`{a: 2021-02-28T}` IS TIMESTAMP", "false");
+    assert_vm_both("`[2021-02-28T]` IS NOT TIMESTAMP", "true");
 }

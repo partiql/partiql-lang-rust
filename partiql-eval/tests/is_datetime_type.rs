@@ -178,4 +178,8 @@ fn ion_operand() {
     both("`2021-02-28T12:30:45Z` IS NOT TIMESTAMP", false.into());
     both("`2021-02-28T12:30:45Z` IS DATE", false.into());
     both("`null` IS TIME", Value::Null);
+    // A struct, list or several values is no datetime.
+    both("`{a: 2021-02-28T}` IS TIMESTAMP", false.into());
+    both("`[2021-02-28T]` IS NOT TIMESTAMP", true.into());
+    both("`1 2` IS DATE", false.into());
 }

@@ -131,14 +131,16 @@ impl EvalExpr for EvalIsTypeExpr {
                 DatumCategoryRef::Null => Value::Null,
                 DatumCategoryRef::Missing if self.invert => Value::Null,
                 DatumCategoryRef::Missing => Value::Missing,
-                // An Ion value is tested as the value it decodes to.
-                _ => match expr.as_ref().lower() {
+                // A tuple or collection is no datetime; a scalar Ion value is tested as the
+                // value it decodes to.
+                DatumCategoryRef::Scalar(_) => match expr.as_ref().lower() {
                     Ok(value) => (datetime.matches(value.as_ref()) != self.invert).into(),
                     Err(e) => {
                         ctx.add_error(EvaluationError::IllegalState(e.to_string()));
                         Value::Missing
                     }
                 },
+                _ => self.invert.into(),
             });
         }
         let result = match (&self.is_type, expr.category()) {
