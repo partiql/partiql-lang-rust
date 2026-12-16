@@ -653,6 +653,10 @@ mod tests {
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (COUNT(x.a) AS c))",
             "Not yet implemented: aggregate functions in GRAPH_TABLE COLUMNS",
         );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> (y) WHERE COUNT(x.a) > 1 COLUMNS (x.a AS a))",
+            "Not yet implemented: aggregate functions in a graph pattern WHERE clause",
+        );
     }
 
     #[test]

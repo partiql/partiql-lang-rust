@@ -393,6 +393,14 @@ fn graph_table_errors() {
             "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE x.owner FROM << 1 >>) AS c)) AS r",
             "Not yet implemented: element variables in a subquery",
         ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) WHERE COUNT(e.amount) > 1 COLUMNS (x.owner AS o)) AS r",
+            "Not yet implemented: aggregate functions in a graph pattern WHERE clause",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x WHERE COUNT(x.owner) > 1) COLUMNS (x.owner AS o)) AS r",
+            "Not yet implemented: aggregate functions in a graph pattern WHERE clause",
+        ),
         // §4.7.5: a group reference needs an aggregate.
         (
             "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]->{1,2} (y) COLUMNS (e.amount AS a)) AS r",
@@ -604,4 +612,19 @@ fn variables_differing_only_in_case_are_one_variable() {
     );
     // The same holds in the `(g MATCH ...)` form.
     assert_rows(gpml_rows("SELECT * FROM (g MATCH (x) -> (X))"), "<<  >>");
+}
+
+#[test]
+fn match_reads_a_graph_from_an_earlier_from_item() {
+    // The `(g MATCH ...)` form can match a graph that an earlier FROM item holds.
+    let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+    for strict in [false, true] {
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT m.x.owner AS owner FROM << {'gr': g} >> AS t, (t.gr MATCH (x WHERE x.owner = 'Mike')) AS m",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< { 'owner': 'Mike' } >>");
+    }
 }
