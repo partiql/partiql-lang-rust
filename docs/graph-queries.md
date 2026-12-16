@@ -546,14 +546,16 @@ SELECT * FROM GRAPH_TABLE (g MATCH DIFFERENT EDGES (a WHERE a.name = 'Alice') - 
 
 ## Path modes
 
-A path mode before a path pattern says which elements a match of that path may repeat:
+A path mode before a path pattern says which elements a match of that path may repeat
+(SQL/PGQ §4.7.7):
 
 - `WALK`, the default: nodes and edges may repeat.
 - `TRAIL`: no edge repeats.
 - `ACYCLIC`: no node repeats.
 - `SIMPLE`: no node repeats, except that the last node may be the first.
 
-Three steps from Alice along any edge give a different number of matches in each mode:
+Three steps from Alice along any edge give a different number of matches in each mode. The
+table comes from this query with `TRAIL` replaced by each mode:
 
 ```sql
 SELECT COUNT(*) AS n
@@ -659,7 +661,9 @@ SELECT b.name AS b, c.name AS c
 FROM (g MATCH TRAIL (a WHERE a.name = 'Alice') - (b) - (c) - (d) WHERE a.name = d.name)
 ```
 
-This returns the same six rows as the `TRAIL` example.
+The element function `SAME` is not allowed in this form, so `a.name = d.name` takes its place.
+It finds the same matches here because no two nodes of this graph share a name. The query
+returns the same six rows as the `TRAIL` example.
 
 ## The work budget
 
@@ -755,8 +759,8 @@ How it differs from `GRAPH_TABLE`:
 - It returns payloads, not columns. You cannot write `COLUMNS`.
 - Its variables are payloads, not elements, so the element functions and predicates are not
   allowed. Use `GRAPH_TABLE` for them.
-- Patterns, labels, directions, several path patterns, match modes and the work budget work the
-  same way.
+- Patterns, labels, directions, several path patterns, match modes, path modes and the work
+  budget work the same way.
 - An element `WHERE` that names any variable other than its own reads `MISSING` for it, so it
   matches nothing, with no error. For example,
   `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. Put such a condition in
@@ -785,8 +789,8 @@ All but the last error come from planning (`LogicalPlanner::lower`), before the 
 Two more things to check when a query returns fewer rows than you expect:
 
 - Labels are case-sensitive, so `:person` does not match `Person`.
-- Unquoted variable names ignore case, so `(x) -> (X)` is one variable and matches only edges from a node
-  to itself.
+- Unquoted variable names ignore case, so `(x) -> (X)` is one variable and matches only edges
+  from a node to itself. Quoted names match exactly, so `("x") -> ("X")` is two variables.
 
 ## Coming soon
 
