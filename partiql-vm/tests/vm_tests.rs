@@ -1660,6 +1660,12 @@ fn is_datetime_type_of_ion_values() {
     assert_vm_both("`null` IS TIME", "null");
     assert_vm_both("`{a: 2021-02-28T}` IS TIMESTAMP", "false");
     assert_vm_both("`[2021-02-28T]` IS NOT TIMESTAMP", "true");
+    // Unlike partiql-eval, which gives false, partiql-vm takes an Ion literal of one value only:
+    // a stream of several is an invalid literal, in both modes.
+    for mode in [EvaluationMode::Strict, EvaluationMode::Permissive] {
+        let err = error_in("`1 2` IS DATE", mode);
+        assert!(err.contains("InvalidIon"), "{err}");
+    }
 }
 
 /// The VM holds a fraction of a second to the microsecond: a datetime literal with a finer one

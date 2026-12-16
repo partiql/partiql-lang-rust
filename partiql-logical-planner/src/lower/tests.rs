@@ -1114,23 +1114,53 @@ fn is_datetime_type_lowers_to_a_type_test() {
 // The reference results do not settle these yet: they have no plan.
 #[test]
 fn is_zoned_or_precise_datetime_type_is_not_yet_implemented() {
+    for (expr, msg) in [
+        ("z IS TIME WITH TIME ZONE", "IS TIME WITH TIME ZONE"),
+        (
+            "z IS NOT TIMESTAMP WITH TIME ZONE",
+            "IS TIMESTAMP WITH TIME ZONE",
+        ),
+        ("z IS TIME (3)", "IS TIME (<precision>)"),
+        ("z IS TIMESTAMP (6)", "IS TIMESTAMP (<precision>)"),
+    ] {
+        assert_eq!(nyi_message(expr), msg, "{expr}");
+    }
+}
+
+// The forms of an `IS` type that are no datetime type do not parse, so they never reach
+// lowering.
+#[test]
+fn invalid_is_datetime_types_do_not_parse() {
+    for statement in [
+        "SELECT z IS DATE (3) AS r FROM <<1>> AS z",
+        "SELECT z IS TIME (12) AS r FROM <<1>> AS z",
+        "SELECT z IS DATE WITH TIME ZONE AS r FROM <<1>> AS z",
+    ] {
+        assert!(
+            partiql_parser::Parser::default().parse(statement).is_err(),
+            "{statement}"
+        );
+    }
+}
+
+// Between a TIMESTAMP literal's date and time, one whitespace character of any kind.
+#[test]
+fn timestamp_literal_separator() {
+    use partiql_value::DateTime;
+    let nz = |m| std::num::NonZeroU8::new(m).unwrap();
+    let value = DateTime::from_ymdhms_nano_offset_minutes(2021, nz(2), 28, 12, 30, 45, 0, None);
     for expr in [
-        "z IS TIME WITH TIME ZONE",
-        "z IS NOT TIMESTAMP WITH TIME ZONE",
+        "TIMESTAMP '2021-02-28 12:30:45'",
+        "TIMESTAMP '2021-02-28\t12:30:45'",
     ] {
         assert_eq!(
-            nyi_message(expr),
-            "IS TIME WITH TIME ZONE and IS TIMESTAMP WITH TIME ZONE",
+            lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}")),
+            ValueExpr::Lit(Box::new(logical::Lit::DateTime(value.clone()))),
             "{expr}"
         );
     }
-    for expr in ["z IS TIME (3)", "z IS TIMESTAMP (6)"] {
-        assert_eq!(
-            nyi_message(expr),
-            "IS TIME (<precision>) and IS TIMESTAMP (<precision>)",
-            "{expr}"
-        );
-    }
+    let errs = lower_item("TIMESTAMP '2021-02-28  12:30:45'").expect_err("two spaces");
+    assert_matches!(errs.as_slice(), [AstTransformError::Literal { .. }]);
 }
 
 #[test]

@@ -8,7 +8,8 @@
 //!   when no `WITH TIME ZONE` is written (`WITH TIME ZONE` needs an offset, `WITHOUT TIME ZONE`
 //!   takes none);
 //! - `TIMESTAMP 'YYYY-MM-DD hh:mm:ss[.f]'`, one whitespace character between the date and the
-//!   time, with an offset as for `TIME`.
+//!   time (a space, tab, line feed, vertical tab, form feed or carriage return, as the reference
+//!   results accept; SQL writes a space), with an offset as for `TIME`.
 //!
 //! A precision from 0 to 9 may be written; the fraction is then rounded, half up, to that many
 //! digits (`TIME (2) '01:23:45.678'` is `01:23:45.68`), carrying into the seconds and on (a
@@ -123,11 +124,16 @@ pub(super) fn is_type(ty: &ast::Type) -> Result<Type, DatetimeError> {
     let Some(w) = written(&custom.parts)? else {
         return nyi("IS <type> for a type other than DATE, TIME or TIMESTAMP");
     };
+    let name = match w.form {
+        Form::Date => "DATE",
+        Form::Time => "TIME",
+        Form::Timestamp => "TIMESTAMP",
+    };
     if w.zone == Zone::With {
-        return nyi("IS TIME WITH TIME ZONE and IS TIMESTAMP WITH TIME ZONE");
+        return nyi(&format!("IS {name} WITH TIME ZONE"));
     }
     if w.precision.is_some() {
-        return nyi("IS TIME (<precision>) and IS TIMESTAMP (<precision>)");
+        return nyi(&format!("IS {name} (<precision>)"));
     }
     Ok(match w.form {
         Form::Date => Type::DateType,

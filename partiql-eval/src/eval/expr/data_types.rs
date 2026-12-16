@@ -108,9 +108,23 @@ impl EvalExpr for EvalBagExpr {
 /// Represents a `PartiQL` evaluation `IS` operator, e.g. `a IS INT`.
 #[derive(Debug)]
 pub(crate) struct EvalIsTypeExpr {
-    pub(crate) expr: Box<dyn EvalExpr>,
-    pub(crate) is_type: Type,
-    pub(crate) invert: bool,
+    expr: Box<dyn EvalExpr>,
+    is_type: Type,
+    invert: bool,
+    /// The datetime test of `is_type`, if it is one, found once when the plan is built.
+    datetime: Option<DatetimeTest>,
+}
+
+impl EvalIsTypeExpr {
+    pub(crate) fn new(expr: Box<dyn EvalExpr>, is_type: Type, invert: bool) -> Self {
+        let datetime = DatetimeTest::of(&is_type);
+        EvalIsTypeExpr {
+            expr,
+            is_type,
+            invert,
+            datetime,
+        }
+    }
 }
 
 impl EvalExpr for EvalIsTypeExpr {
@@ -124,7 +138,7 @@ impl EvalExpr for EvalIsTypeExpr {
         'a: 'o,
     {
         let expr = self.expr.evaluate(bindings, ctx);
-        if let Some(datetime) = DatetimeTest::of(&self.is_type) {
+        if let Some(datetime) = self.datetime {
             // NULL for NULL, MISSING for MISSING; `IS NOT` is `NOT (.. IS ..)`, so it is NULL for
             // either, as in the reference results.
             return Cow::Owned(match expr.category() {
@@ -136,7 +150,11 @@ impl EvalExpr for EvalIsTypeExpr {
                 DatumCategoryRef::Scalar(_) => match expr.as_ref().lower() {
                     Ok(value) => (datetime.matches(value.as_ref()) != self.invert).into(),
                     Err(e) => {
-                        ctx.add_error(EvaluationError::IllegalState(e.to_string()));
+                        // As a CAST of an Ion value that cannot be read reports it.
+                        ctx.add_error(EvaluationError::IllegalState(format!(
+                            "IS {}: the Ion literal cannot be read: {e:?}",
+                            datetime.name()
+                        )));
                         Value::Missing
                     }
                 },
@@ -176,6 +194,14 @@ impl DatetimeTest {
             Type::TimeType => Some(DatetimeTest::Time),
             Type::TimestampType => Some(DatetimeTest::Timestamp),
             _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            DatetimeTest::Date => "DATE",
+            DatetimeTest::Time => "TIME",
+            DatetimeTest::Timestamp => "TIMESTAMP",
         }
     }
 
