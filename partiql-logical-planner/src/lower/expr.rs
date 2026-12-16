@@ -135,7 +135,7 @@ impl Lowerer<'_> {
                     Err(DatetimeError::NotYetImplemented(what)) => return Err(nyi(&what)),
                     // The parser rejects these forms; a query error, should one get here.
                     Err(DatetimeError::Invalid(why)) => {
-                        return Err(AstTransformError::Unknown(why))
+                        return Err(AstTransformError::Unknown(why.to_string()))
                     }
                 };
                 ValueExpr::IsTypeExpr(IsTypeExpr {
