@@ -92,7 +92,7 @@ impl EvalExpr for EvalGraphElementCall {
         }
         let first = match found.first() {
             Some(first) => *first,
-            None => return no_binding(ctx, "?"),
+            None => return no_binding(ctx, "argument 1"),
         };
         let value = match &self.func {
             // An unbound variable gives the null value (§6.6 GR 2)a), §8.3 GR 2)a),
@@ -120,7 +120,7 @@ impl EvalExpr for EvalGraphElementCall {
             ElementFn::IsSourceOf | ElementFn::IsDestinationOf => {
                 let edge = match found.get(1) {
                     Some(edge) => *edge,
-                    None => return no_binding(ctx, "?"),
+                    None => return no_binding(ctx, "argument 2"),
                 };
                 match (first.elem(), edge.edge_ends()) {
                     (Some(GElemRef::Node(node)), Some(ends)) => Value::Boolean(

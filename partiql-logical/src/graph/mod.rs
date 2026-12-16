@@ -256,39 +256,47 @@ impl GraphPatternMatch {
     /// one, which is crossed with them. A key compares the first position of a shared name in
     /// the added path pattern with its first position in the joined ones.
     pub fn join_plan(&self) -> Vec<JoinStep> {
-        let named = |p: usize| -> Vec<(usize, &BindSpec)> {
-            let mut seen: Vec<(usize, &BindSpec)> = vec![];
-            for (pos, b) in self.patterns[p].binders().into_iter().enumerate() {
-                if !b.is_anon() && seen.iter().all(|(_, s)| *s != b) {
-                    seen.push((pos, b));
+        // The named binders of each path pattern, each at its first position.
+        let named: Vec<Vec<(usize, &BindSpec)>> = self
+            .patterns
+            .iter()
+            .map(|p| {
+                let mut seen: Vec<(usize, &BindSpec)> = vec![];
+                for (pos, b) in p.binders().into_iter().enumerate() {
+                    if !b.is_anon() && seen.iter().all(|(_, s)| *s != b) {
+                        seen.push((pos, b));
+                    }
                 }
-            }
-            seen
-        };
-        let mut steps: Vec<JoinStep> = vec![];
+                seen
+            })
+            .collect();
+        // Each name already joined, at its first position: (path pattern, position).
+        let mut joined: std::collections::HashMap<&str, (usize, usize)> =
+            std::collections::HashMap::new();
+        let mut steps: Vec<JoinStep> = Vec::with_capacity(self.patterns.len());
         let mut remaining: Vec<usize> = (0..self.patterns.len()).collect();
         while !remaining.is_empty() {
-            let keys_for = |p: usize, steps: &[JoinStep]| -> Vec<JoinKey> {
-                named(p)
-                    .into_iter()
-                    .filter_map(|(pos, b)| {
-                        steps.iter().find_map(|s| {
-                            named(s.pattern).into_iter().find(|(_, jb)| *jb == b).map(
-                                |(jpos, _)| JoinKey {
-                                    joined: (s.pattern, jpos),
-                                    added: pos,
-                                },
-                            )
-                        })
-                    })
-                    .collect()
-            };
             let pick = remaining
                 .iter()
-                .position(|p| !keys_for(*p, &steps).is_empty())
+                .position(|p| {
+                    named[*p]
+                        .iter()
+                        .any(|(_, b)| joined.contains_key(b.0.as_str()))
+                })
                 .unwrap_or(0);
             let pattern = remaining.remove(pick);
-            let keys = keys_for(pattern, &steps);
+            let keys = named[pattern]
+                .iter()
+                .filter_map(|(pos, b)| {
+                    joined.get(b.0.as_str()).map(|at| JoinKey {
+                        joined: *at,
+                        added: *pos,
+                    })
+                })
+                .collect();
+            for (pos, b) in &named[pattern] {
+                joined.entry(b.0.as_str()).or_insert((pattern, *pos));
+            }
             steps.push(JoinStep { pattern, keys });
         }
         steps

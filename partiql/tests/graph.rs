@@ -1199,8 +1199,8 @@ fn run_with_limit(mode: EvaluationMode, query: &str, limit: usize) -> Result<Val
 #[test]
 fn the_graph_binding_limit_is_fatal_in_both_modes() {
     // D5: past max_graph_bindings, the query stops with an error, also in PERMISSIVE mode. Each
-    // of the three path patterns costs 14 nodes tested and 6 paths, and the cross product of
-    // the first two needs 36 more, past a limit of 80.
+    // of the three path patterns costs 14 nodes tested and 6 paths, the cross product of the
+    // first two 36 rows of width 3, past a limit of 80, and all of it 60 + 108 + 648 = 816.
     let query = "SELECT * FROM (g MATCH (a:Account), (b:Account), (c:Account))";
     let limited = |pattern: usize, limit: usize| {
         vec![format!("path pattern {pattern} of 3 exceeded the limit of {limit} graph bindings (max_graph_bindings)")]
@@ -1208,7 +1208,7 @@ fn the_graph_binding_limit_is_fatal_in_both_modes() {
     for strict in [false, true] {
         assert_eq!(run_with_limit(mode(strict), query, 80), Err(limited(2, 80)));
         assert_eq!(run_with_limit(mode(strict), query, 50), Err(limited(3, 50)));
-        let rows = run_with_limit(mode(strict), query, 1_000).expect("within the limit");
+        let rows = run_with_limit(mode(strict), query, 816).expect("within the limit");
         assert!(matches!(rows, Value::Bag(b) if b.len() == 216));
         // 0 turns the limit off.
         assert!(run_with_limit(mode(strict), query, 0).is_ok());
@@ -1222,9 +1222,30 @@ fn the_graph_binding_limit_is_fatal_in_both_modes() {
         ),
         Err(limited(2, 80))
     );
-    // A lateral match spends the budget again for each outer row.
+    // A lateral match spends the budget again for each outer row: each costs 2 * 20 for its
+    // patterns and 36 rows of width 2.
     let lateral = "SELECT * FROM << 1, 2, 3 >> AS t, (g MATCH (a:Account), (b:Account))";
-    assert!(run_with_limit(mode(false), lateral, 80).is_ok());
+    assert!(run_with_limit(mode(false), lateral, 112).is_ok());
+    assert!(run_with_limit(mode(false), lateral, 111).is_err());
+    // Path expansion and hash joins stop partway in PERMISSIVE mode too.
+    for (query, pattern, patterns) in [
+        (
+            "SELECT * FROM (g MATCH (a) -[:Transfer]-> (b) -[:Transfer]-> (c))",
+            1,
+            1,
+        ),
+        (
+            "SELECT * FROM (g MATCH (a) -[:Transfer]-> (b), (b) -[:Transfer]-> (c))",
+            2,
+            2,
+        ),
+    ] {
+        assert_eq!(
+            run_with_limit(mode(false), query, 45),
+            Err(vec![format!("path pattern {pattern} of {patterns} exceeded the limit of 45 graph bindings (max_graph_bindings)")]),
+            "{query}"
+        );
+    }
 }
 
 /// A graph with a directed edge, an undirected edge, and a directed and an undirected
@@ -1279,6 +1300,13 @@ fn is_directed_is_source_of_is_destination_of() {
             { 'e': 'ba', 'd': false, 'nd': true, 's': false, 'ns': true, 't': false, 'yt': false }, \
             { 'e': 'bb', 'd': false, 'nd': true, 's': false, 'ns': true, 't': false, 'yt': false } >>",
     );
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) COLUMNS (e.id AS e, x IS NOT DESTINATION OF e AS nt)) AS r",
+        ),
+        "<< { 'e': 'ab', 'nt': true }, { 'e': 'aa', 'nt': false } >>",
+    );
     // In a pattern WHERE.
     assert_rows(
         rows_over(
@@ -1304,9 +1332,10 @@ fn edge_predicates_on_an_edge_with_no_ends() {
         rows_over(
             g,
             "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x WHERE x.id = 'a') -[e WHERE e.id = 'ab']-> (y) \
-             COLUMNS (e IS DIRECTED AS d, x IS SOURCE OF e AS s)) AS r",
+             COLUMNS (e IS DIRECTED AS d, e IS NOT DIRECTED AS nd, x IS SOURCE OF e AS s, \
+             x IS NOT DESTINATION OF e AS nt)) AS r",
         ),
-        "<< { 'd': NULL, 's': NULL } >>",
+        "<< { 'd': NULL, 'nd': NULL, 's': NULL, 'nt': NULL } >>",
     );
 }
 
@@ -1331,4 +1360,50 @@ fn edge_predicate_errors() {
             graph_error(GPML, mode(strict), query, message);
         }
     }
+}
+
+#[test]
+fn a_plan_runs_again_after_it_passed_the_limit() {
+    // The limit belongs to one evaluation: the same plan, run again with a higher limit,
+    // gives its rows.
+    use partiql_catalog::context::SystemContext;
+    use partiql_eval::eval::BasicContext;
+    use partiql_value::DateTime;
+    let query = "SELECT * FROM (g MATCH (a:Account), (b:Account), (c:Account))";
+    let parsed = parse(query).expect("parse");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(mode(false), &catalog, lowered).expect("compile");
+    let run = |limit: usize| {
+        let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+        let sys = SystemContext {
+            now: DateTime::from_system_now_utc(),
+        };
+        let ctx =
+            BasicContext::new(tuple![("g", graph)].into(), sys).with_max_graph_bindings(limit);
+        plan.execute(&ctx)
+            .map(|r| r.result)
+            .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+    };
+    assert!(run(80).is_err());
+    assert!(matches!(run(1_000), Ok(Value::Bag(b)) if b.len() == 216));
+    assert!(run(80).is_err());
+}
+
+#[test]
+fn path_modes_on_one_edge() {
+    // §4.7.7: on a single edge, ACYCLIC drops a self-loop, which repeats its node; SIMPLE
+    // keeps it, as its first and last node; TRAIL keeps it, as it repeats no edge.
+    let count = |prefix: &str| {
+        let rows = rows_over(
+            edge_kinds,
+            &format!("SELECT VALUE e.id FROM (g MATCH {prefix} (x) -[e]-> (y))"),
+        );
+        rows.matches('\'').count() / 2
+    };
+    assert_eq!(count(""), 2);
+    assert_eq!(count("WALK"), 2);
+    assert_eq!(count("TRAIL"), 2);
+    assert_eq!(count("SIMPLE"), 2);
+    assert_eq!(count("ACYCLIC"), 1);
 }

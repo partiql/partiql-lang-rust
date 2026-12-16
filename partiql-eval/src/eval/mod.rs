@@ -183,8 +183,13 @@ pub struct Evaluated {
 
 /// Represents an evaluation context that is used during evaluation of a plan.
 pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
+    /// Records an evaluation error.
     fn add_error(&self, error: EvaluationError);
+    /// Whether any error is recorded.
     fn has_errors(&self) -> bool;
+    /// Takes the recorded errors, in the order they were added, leaving none. The evaluator
+    /// takes them after each plan operator to check for a fatal error, and adds back the
+    /// others, so an implementation must remove what it returns.
     fn errors(&self) -> Vec<EvaluationError>;
 
     /// The most work one evaluation of a graph pattern may do before it stops with

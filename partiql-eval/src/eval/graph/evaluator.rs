@@ -87,21 +87,37 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             })
             .collect();
 
-        let mut results = Vec::with_capacity(matches.rows.len());
-        for match_row in &matches.rows {
-            let mut named: Vec<(&str, GraphElement<'_, GT>)> = vec![];
-            for (path, (keys, row)) in matches.paths.iter().zip(keys.iter().zip(match_row)) {
-                let Some(nodes) = path.bindings.get_index(*row as usize) else {
-                    continue;
-                };
-                debug_assert_eq!(keys.len(), nodes.len());
-                for (key, elt) in keys.iter().zip(nodes.iter()) {
-                    // remove anonymous bindings, and keep only the first of each binding name
-                    if !key.0.is_anon() && named.iter().all(|(name, _)| *name != key.0) {
-                        named.push((key.0.as_str(), elt));
-                    }
+        // Each named variable once, at its first position: (path pattern, position, name).
+        // Computed once, so each row costs its width, not its width squared.
+        let mut firsts: Vec<(usize, usize, &str)> = vec![];
+        for (p, keys) in keys.iter().enumerate() {
+            for (pos, key) in keys.iter().enumerate() {
+                if !key.0.is_anon() && firsts.iter().all(|(_, _, name)| *name != key.0) {
+                    firsts.push((p, pos, key.0.as_str()));
                 }
             }
+        }
+
+        let mut results = Vec::with_capacity(matches.rows.len());
+        let mut elements: Vec<Vec<GraphElement<'_, GT>>> = vec![vec![]; matches.paths.len()];
+        for match_row in &matches.rows {
+            for (p, ((path, row), elements)) in matches
+                .paths
+                .iter()
+                .zip(match_row)
+                .zip(&mut elements)
+                .enumerate()
+            {
+                elements.clear();
+                if let Some(nodes) = path.bindings.get_index(*row as usize) {
+                    debug_assert_eq!(keys[p].len(), nodes.len());
+                    elements.extend(nodes.iter());
+                }
+            }
+            let named: Vec<(&str, GraphElement<'_, GT>)> = firsts
+                .iter()
+                .filter_map(|(p, pos, name)| elements[*p].get(*pos).map(|e| (*name, e.clone())))
+                .collect();
             results.push(row(&named));
         }
 
@@ -178,20 +194,29 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             if step.keys.is_empty() {
                 // No shared variable: the cross product, checked against the budget before
                 // it is built.
-                self.graph.reserve_product(rows.len(), size as usize)?;
+                self.graph
+                    .reserve_product(rows.len(), (size as usize).saturating_mul(count))?;
                 for row in &rows {
                     for i in 0..size {
-                        self.graph.charge(1)?;
+                        self.graph.charge(count)?;
                         let mut row = row.clone();
                         row[step.pattern] = i;
                         joined.push(row);
                     }
                 }
             } else {
+                // Finding a key's elements reads each path up to the key's position.
+                let insert_cost = step
+                    .keys
+                    .iter()
+                    .fold(0usize, |c, k| c.saturating_add(k.added).saturating_add(1));
+                let probe_cost = step.keys.iter().fold(0usize, |c, k| {
+                    c.saturating_add(k.joined.1).saturating_add(1)
+                });
                 let mut table: FxHashMap<JoinKeyValue<'_, GT>, SmallVec<[u32; 1]>> =
                     FxHashMap::default();
                 for (i, path) in added.bindings.iter().enumerate() {
-                    self.graph.charge(1)?;
+                    self.graph.charge(insert_cost)?;
                     self.graph.count_join_row_built();
                     let key = step
                         .keys
@@ -203,6 +228,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     }
                 }
                 for row in &rows {
+                    self.graph.charge(probe_cost)?;
                     self.graph.count_join_row_probed();
                     let key = step
                         .keys
@@ -219,7 +245,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         continue;
                     };
                     for i in matched {
-                        self.graph.charge(1)?;
+                        self.graph.charge(count)?;
                         let mut row = row.clone();
                         row[step.pattern] = *i;
                         joined.push(row);
@@ -377,7 +403,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     if !allowed {
                         continue;
                     }
-                    self.graph.charge(1)?;
+                    // A kept path costs its length, as it is copied.
+                    self.graph.charge(path.tail.len().saturating_add(1))?;
                     let mut tail = path.tail.clone();
                     tail.push((e, n));
                     extended.push(PathPatternNodes {
@@ -800,6 +827,42 @@ mod count_tests {
         );
         // It stopped partway through the probes, on the row that passed the limit.
         assert!(stats.join_rows_probed.get() < 2_000, "{stats:?}");
-        assert_eq!(stats.work.get(), DEFAULT_MAX_GRAPH_BINDINGS + 1);
+        // Each joined row costs its width, 2.
+        assert!(stats.work.get() > DEFAULT_MAX_GRAPH_BINDINGS, "{stats:?}");
+        assert!(
+            stats.work.get() <= DEFAULT_MAX_GRAPH_BINDINGS + 2,
+            "{stats:?}"
+        );
+    }
+
+    #[test]
+    fn a_row_costs_its_width() {
+        // (a), (b), (c) on 10 nodes: each pattern costs 10 nodes tested and 10 paths; the
+        // first cross product builds 100 rows of width 3, and the second 1,000.
+        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode, NodeMatch};
+        use partiql_logical::graph::JoinStep;
+        let mut g = GraphBuilder::new();
+        for i in 0..10 {
+            g = g.node(format!("n{i}"), Vec::<String>::new(), None);
+        }
+        let any = |b: &str| {
+            PathPatternMatch::Node(NodeMatch {
+                binder: BindSpec(b.to_string()),
+                spec: node(None),
+            })
+        };
+        let matcher = PathPatternMatch::Graph(GraphPatternMatch {
+            patterns: vec![any("a"), any("b"), any("c")],
+            filter: ValueFilter::Always,
+            match_mode: MatchMode::RepeatableElements,
+            join: vec![
+                JoinStep::new(0, vec![]),
+                JoinStep::new(1, vec![]),
+                JoinStep::new(2, vec![]),
+            ],
+        });
+        let (rows, stats) = run(g.build().expect("graph"), matcher);
+        assert_eq!(rows, 1_000);
+        assert_eq!(stats.work.get(), 3 * 20 + 100 * 3 + 1_000 * 3);
     }
 }

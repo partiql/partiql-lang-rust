@@ -104,6 +104,10 @@ impl<'o> SimpleGraphEngine<'o> {
         bound: impl IntoIterator<Item = (&'n str, ElementRef)>,
         ctx: &dyn EvalContext,
     ) -> bool {
+        // Evaluating a WHERE binds every declared variable, so it costs one unit for each.
+        if self.charge(self.declared.len().max(1)).is_err() {
+            return false;
+        }
         let mut bindings =
             MatchBindings::new(&self.graph, self.declared, self.outer).with_index(&self.index);
         for (name, element) in bound {
