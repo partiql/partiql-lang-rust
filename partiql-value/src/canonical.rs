@@ -16,9 +16,10 @@
 //! - a `Variant` (such as a boxed Ion value) compares and hashes as the value it lowers to,
 //!   after every other kind, so Ion `1` equals Ion `1e0`, but not the integer `1`.
 //!
-//! Each comparison of two bags or tuples sorts them, and so the bags and tuples nested in
-//! them, again: the cost grows with depth (#846). Each element's number is converted once per
-//! sort, but a fractional float converts through a string (see [`nearest_f64`]).
+//! A list, bag or tuple of scalars other than variants compares here directly, converting each
+//! element to its canonical form once per sort; a fractional float converts through a string
+//! (see [`nearest_f64`]). Anything nested, or a variant, goes through `forest.rs`, which sorts
+//! each nested bag and tuple once, lowers each variant once, and walks without recursion.
 //!
 //! A top-level [`Value`] keeps its derived `PartialEq` and `Hash`, so `DISTINCT VALUE` and
 //! `GROUP BY` over bare `1` and `1e0` still keep two values. TODO: spec section 7.1.1 applies
@@ -35,6 +36,7 @@
 //! that are not `==`.
 
 use crate::datum::DatumLower;
+use crate::forest::{self, Kind};
 use crate::util::coerce_f64_to_decimal;
 use crate::{Bag, DateTime, Graph, Interval, List, Tuple, Value, Variant};
 use rust_decimal::Decimal;
@@ -47,7 +49,7 @@ use std::hash::{Hash, Hasher};
 /// and floats that have no exact decimal form here (`1e-30`, which would round to `0`, or
 /// `1.0` plus one ulp, which would round to `1`).
 #[derive(Clone, Copy)]
-enum Num {
+pub(crate) enum Num {
     Exact(Decimal),
     Float(f64),
 }
@@ -131,7 +133,8 @@ fn num_hash<H: Hasher>(n: Num, state: &mut H) {
 }
 
 /// A value as the canonical order sees it. Every number becomes a [`Num`].
-enum View<'a> {
+#[derive(Clone)]
+pub(crate) enum View<'a> {
     Null,
     Missing,
     Boolean(bool),
@@ -148,7 +151,7 @@ enum View<'a> {
 }
 
 impl<'a> View<'a> {
-    fn of(v: &'a Value) -> Self {
+    pub(crate) fn of(v: &'a Value) -> Self {
         match v {
             Value::Null => View::Null,
             Value::Missing => View::Missing,
@@ -251,15 +254,49 @@ fn sorted_pairs(t: &Tuple) -> Vec<(&String, &Value)> {
     ps.into_iter().map(|(k, _, v)| (k, v)).collect()
 }
 
+fn is_flat_scalar(v: &Value) -> bool {
+    !matches!(
+        v,
+        Value::List(_) | Value::Bag(_) | Value::Tuple(_) | Value::Variant(_)
+    )
+}
+
+/// Whether each item is a scalar that is not a variant, or a list, bag or tuple of such
+/// scalars. Then a list, bag or tuple compares and hashes here directly, each element
+/// converted to a [`View`] once per sort, and a nested collection sorts its scalars only.
+/// Otherwise a `Forest` sorts each nested bag and tuple once and lowers each variant once.
+fn shallow<'v>(mut items: impl Iterator<Item = (&'v str, &'v Value)>) -> bool {
+    items.all(|(_, v)| match v {
+        Value::List(l) => l.iter().all(is_flat_scalar),
+        Value::Bag(b) => b.iter().all(is_flat_scalar),
+        Value::Tuple(t) => t.values().all(is_flat_scalar),
+        v => is_flat_scalar(v),
+    })
+}
+
 pub(crate) fn list_cmp(a: &List, b: &List) -> Ordering {
-    seq_cmp(a.iter(), b.iter())
+    let (ai, bi) = (forest::list_items(a), forest::list_items(b));
+    if shallow(ai.clone()) && shallow(bi.clone()) {
+        seq_cmp(a.iter(), b.iter())
+    } else {
+        forest::canonical_cmp(Kind::List, ai, bi)
+    }
 }
 
 pub(crate) fn bag_cmp(a: &Bag, b: &Bag) -> Ordering {
-    seq_cmp(sorted(a.iter()).into_iter(), sorted(b.iter()).into_iter())
+    let (ai, bi) = (forest::bag_items(a), forest::bag_items(b));
+    if shallow(ai.clone()) && shallow(bi.clone()) {
+        seq_cmp(sorted(a.iter()).into_iter(), sorted(b.iter()).into_iter())
+    } else {
+        forest::canonical_cmp(Kind::Bag, ai, bi)
+    }
 }
 
 pub(crate) fn tuple_cmp(a: &Tuple, b: &Tuple) -> Ordering {
+    let (ai, bi) = (forest::tuple_items(a), forest::tuple_items(b));
+    if !(shallow(ai.clone()) && shallow(bi.clone())) {
+        return forest::canonical_cmp(Kind::Tuple, ai, bi);
+    }
     let (a, b) = (sorted_pairs(a), sorted_pairs(b));
     for ((ak, av), (bk, bv)) in a.iter().zip(&b) {
         let ord = ak.cmp(bk).then_with(|| value_cmp(av, bv));
@@ -275,7 +312,7 @@ pub(crate) fn value_cmp(l: &Value, r: &Value) -> Ordering {
     view_cmp(&View::of(l), &View::of(r))
 }
 
-fn view_cmp(lv: &View<'_>, rv: &View<'_>) -> Ordering {
+pub(crate) fn view_cmp(lv: &View<'_>, rv: &View<'_>) -> Ordering {
     match (lv, rv) {
         (View::Boolean(a), View::Boolean(b)) => a.cmp(b),
         (View::Num(a), View::Num(b)) => num_cmp(*a, *b),
@@ -294,6 +331,10 @@ fn view_cmp(lv: &View<'_>, rv: &View<'_>) -> Ordering {
 }
 
 pub(crate) fn list_hash<H: Hasher>(l: &List, state: &mut H) {
+    let items = forest::list_items(l);
+    if !shallow(items.clone()) {
+        return forest::canonical_hash(Kind::List, items, state);
+    }
     l.len().hash(state);
     for x in l.iter() {
         value_hash(x, state);
@@ -301,6 +342,10 @@ pub(crate) fn list_hash<H: Hasher>(l: &List, state: &mut H) {
 }
 
 pub(crate) fn bag_hash<H: Hasher>(b: &Bag, state: &mut H) {
+    let items = forest::bag_items(b);
+    if !shallow(items.clone()) {
+        return forest::canonical_hash(Kind::Bag, items, state);
+    }
     b.len().hash(state);
     for x in sorted(b.iter()) {
         value_hash(x, state);
@@ -308,12 +353,21 @@ pub(crate) fn bag_hash<H: Hasher>(b: &Bag, state: &mut H) {
 }
 
 pub(crate) fn tuple_hash<H: Hasher>(t: &Tuple, state: &mut H) {
+    let items = forest::tuple_items(t);
+    if !shallow(items.clone()) {
+        return forest::canonical_hash(Kind::Tuple, items, state);
+    }
     let ps = sorted_pairs(t);
     ps.len().hash(state);
     for (k, x) in ps {
         k.hash(state);
         value_hash(x, state);
     }
+}
+
+/// The rank of a value's kind in the canonical order.
+pub(crate) fn rank_of(v: &Value) -> u8 {
+    View::of(v).rank()
 }
 
 /// A hash of a nested value that agrees with [`value_cmp`].

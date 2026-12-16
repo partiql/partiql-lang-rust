@@ -8,6 +8,7 @@ mod canonical;
 pub mod comparison;
 mod datetime;
 pub mod datum;
+mod forest;
 mod graph;
 mod interval;
 mod list;
