@@ -370,7 +370,10 @@ mod tests {
         })
     }
 
-    fn plan(patterns: Vec<PathPatternMatch>) -> Vec<(usize, Vec<((usize, usize), usize)>)> {
+    /// A join plan step: the pattern, and each key's (joined, added) positions and variable.
+    type PlanStep = (usize, Vec<((usize, usize), usize)>);
+
+    fn plan(patterns: Vec<PathPatternMatch>) -> Vec<PlanStep> {
         GraphPatternMatch::new(patterns, ValueFilter::Always, MatchMode::RepeatableElements)
             .join_plan()
             .into_iter()

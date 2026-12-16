@@ -1160,10 +1160,10 @@ fn graph_matches(plan: &LogicalPlan<BindingsOp>) -> Vec<partiql_logical::GraphMa
     plan.operators()
         .iter()
         .filter_map(|op| match op {
-            BindingsOp::Scan(partiql_logical::Scan { expr, .. }) => match expr {
-                ValueExpr::GraphMatch(graph_match) => Some((**graph_match).clone()),
-                _ => None,
-            },
+            BindingsOp::Scan(partiql_logical::Scan {
+                expr: ValueExpr::GraphMatch(graph_match),
+                ..
+            }) => Some((**graph_match).clone()),
             _ => None,
         })
         .collect()
