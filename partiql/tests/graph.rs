@@ -1208,7 +1208,7 @@ fn the_graph_binding_limit_is_fatal_in_both_modes() {
     // first two 36 rows of width 3, past a limit of 80, and all of it 60 + 108 + 648 = 816.
     let query = "SELECT * FROM (g MATCH (a:Account), (b:Account), (c:Account))";
     let limited = |pattern: usize, limit: usize| {
-        vec![format!("path pattern {pattern} of 3 used more than {limit} units of graph matching work (max_graph_bindings)")]
+        vec![format!("the query's graph matching passed its limit of {limit} units of work (max_graph_bindings) at path pattern {pattern} of 3")]
     };
     for strict in [false, true] {
         assert_eq!(run_with_limit(mode(strict), query, 80), Err(limited(2, 80)));
@@ -1235,7 +1235,7 @@ fn the_graph_binding_limit_is_fatal_in_both_modes() {
     assert_eq!(
         run_with_limit(mode(false), lateral, 335),
         Err(vec![
-            "path pattern 2 of 2 used more than 335 units of graph matching work (max_graph_bindings)"
+            "the query's graph matching passed its limit of 335 units of work (max_graph_bindings) at path pattern 2 of 2"
                 .to_string()
         ])
     );
@@ -1261,7 +1261,7 @@ fn the_graph_binding_limit_is_fatal_in_both_modes() {
     ] {
         assert_eq!(
             run_with_limit(mode(false), query, 45),
-            Err(vec![format!("path pattern {pattern} of {patterns} used more than 45 units of graph matching work (max_graph_bindings)")]),
+            Err(vec![format!("the query's graph matching passed its limit of 45 units of work (max_graph_bindings) at path pattern {pattern} of {patterns}")]),
             "{query}"
         );
     }
@@ -1392,7 +1392,7 @@ fn a_plan_runs_again_after_it_passed_the_limit() {
     let parsed = parse(query).expect("parse");
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let limited = vec![
-        "path pattern 2 of 3 used more than 80 units of graph matching work (max_graph_bindings)"
+        "the query's graph matching passed its limit of 80 units of work (max_graph_bindings) at path pattern 2 of 3"
             .to_string(),
     ];
     for strict in [false, true] {
@@ -1976,7 +1976,7 @@ fn searches_with_long_paths_of_names_are_charged() {
             .expect_err("past the limit");
         assert_eq!(
             errors,
-            vec!["path pattern 1 of 1 used more than 1000000 units of graph matching work (max_graph_bindings)".to_string()]
+            vec!["the query's graph matching passed its limit of 1000000 units of work (max_graph_bindings) at path pattern 1 of 1".to_string()]
         );
     }
     // Each aggregate over a group reads its list again, and pays for it. Past the limit, the
@@ -1994,8 +1994,8 @@ fn searches_with_long_paths_of_names_are_charged() {
         assert_eq!(
             errors,
             vec![
-                "an aggregate over a graph group variable used more than 1000000 units of graph matching work (max_graph_bindings)".to_string(),
-                "path pattern 1 of 1 used more than 1000000 units of graph matching work (max_graph_bindings)".to_string(),
+                "the query's graph matching passed its limit of 1000000 units of work (max_graph_bindings) in an aggregate over a group variable".to_string(),
+                "the query's graph matching passed its limit of 1000000 units of work (max_graph_bindings) at path pattern 1 of 1".to_string(),
             ]
         );
     }
@@ -2116,7 +2116,7 @@ fn a_nested_graph_table_shares_the_budget() {
         assert_eq!(
             stopped,
             Err(vec![format!(
-                "path pattern 2 of 2 used more than {limit} units of graph matching work (max_graph_bindings)"
+                "the query's graph matching passed its limit of {limit} units of work (max_graph_bindings) at path pattern 2 of 2"
             )])
         );
         // It stops on the charge that passes the limit, a joined row of width 2, or refuses a

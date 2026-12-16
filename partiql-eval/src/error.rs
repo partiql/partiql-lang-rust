@@ -49,9 +49,11 @@ pub enum EvaluationError {
     #[error("Extension Result Expression Error")]
     ExtensionResultError(#[from] ExtensionResultError),
 
-    /// A graph pattern did more work than [`crate::eval::EvalContext::max_graph_bindings`]
-    /// allows. `pattern` is the path pattern being matched or joined, from 1, of `patterns`.
-    #[error("path pattern {pattern} of {patterns} used more than {limit} units of graph matching work (max_graph_bindings)")]
+    /// The graph matching of a query did more work than
+    /// [`crate::eval::EvalContext::max_graph_bindings`] allows. `pattern` is the path pattern,
+    /// from 1, of `patterns`, being matched or joined when the work passed the limit; earlier
+    /// graph matches of the query may have done most of the work.
+    #[error("the query's graph matching passed its limit of {limit} units of work (max_graph_bindings) at path pattern {pattern} of {patterns}")]
     GraphBindingLimitExceeded {
         limit: usize,
         pattern: usize,
@@ -60,7 +62,7 @@ pub enum EvaluationError {
 
     /// An aggregate over a group variable of a graph match passed the query's limit of
     /// [`crate::eval::EvalContext::max_graph_bindings`].
-    #[error("an aggregate over a graph group variable used more than {limit} units of graph matching work (max_graph_bindings)")]
+    #[error("the query's graph matching passed its limit of {limit} units of work (max_graph_bindings) in an aggregate over a group variable")]
     GraphAggregateLimitExceeded { limit: usize },
 
     /// A path pattern has more matches than a join of path patterns can index.

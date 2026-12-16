@@ -12,12 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-parser: `(x IS LABELED)` and `x IS labeled` are now syntax errors; write `(x:LABELED)` or quote the name ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).
 - *BREAKING* partiql-parser: `(x IS DIRECTED)` is now a syntax error. Write `(x:DIRECTED)` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - *BREAKING* partiql-ast-passes: a node and an edge can no longer share a variable name, as in `(x)-[x]->(y)`, in `GRAPH_TABLE` and `(g MATCH ...)`; rename one ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
-- *BREAKING* partiql-eval: graph patterns stop after `EvalContext::max_graph_bindings` units of work, default 1,000,000, per evaluation of a graph match; the error is fatal, also in PERMISSIVE mode ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
+- *BREAKING* partiql-eval: graph patterns stop after `EvalContext::max_graph_bindings` units of work, default 1,000,000, for the whole query, shared by graph matches in subqueries and lateral items; the error is fatal, also in PERMISSIVE mode ([#859](https://github.com/partiql/partiql-lang-rust/pull/859), [#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
 - *BREAKING* partiql-eval: an `EvalContext` whose `errors` returns a copy, rather than taking the errors, must override the new `EvalContext::has_fatal_error` ([#861](https://github.com/partiql/partiql-lang-rust/pull/861)).
-- *BREAKING* partiql-eval: `max_graph_bindings` now limits a whole query: graph matches in subqueries and lateral items share one count. Raise the limit for such queries.
-- *BREAKING* partiql-ast-passes: an aggregate in `GRAPH_TABLE` must aggregate a variable declared under a quantifier, such as `COUNT(e.id)`.
-- *BREAKING* partiql-ast-passes: an aggregate in a WHERE clause of `(g MATCH ...)` is now an error; use `GRAPH_TABLE`.
-- *BREAKING* partiql-logical-planner: a path mode on a part, as in `(TRAIL (a)-[e]->(b))-[f]->(c)`, applies to that part only; write the mode before the path pattern.
+- *BREAKING* partiql-ast-passes: an aggregate in `GRAPH_TABLE` must aggregate a variable declared under a quantifier, such as `COUNT(e.id)` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
+- *BREAKING* partiql-ast-passes: an aggregate in a WHERE clause of `(g MATCH ...)` is now an error; use `GRAPH_TABLE` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
+- *BREAKING* partiql-logical-planner: a path mode on a part, as in `(TRAIL (a)-[e]->(b))-[f]->(c)`, applies to that part only; write the mode before the path pattern ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
 - *BREAKING* partiql-ast-passes: `GRAPH_TABLE` without `COLUMNS` is not supported. Add `COLUMNS (x.owner AS owner)`, or write `(g MATCH (x))` without it ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
 - *BREAKING* partiql-logical: `GraphMatchExpr` is `#[non_exhaustive]` with a new `output` field; build it with `GraphMatchExpr::new`. Serialized plans change shape ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
 - *BREAKING* partiql-value: a node and an edge in one graph can no longer share an id (SQL/PGQ §6.6). Ion `$graph::` literals that do this now fail to decode with an error naming the id. Give the edge its own id ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
@@ -61,10 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-logical-planner, partiql-eval: graph quantifiers `{m,n}`, `{n}`, `*` and `+`, path modes on parenthesized paths, and aggregates over group variables, such as `SUM(e.w)`.
-- partiql-logical: `PathPatternMatch::Group`, with `PathGroup`, `PathElement` and `Quantifier`, and `ValueExpr::GraphGroup`.
-- partiql-eval: `EvalContext::graph_work` and `GraphWork`, one graph work count per query, and `EvaluationError::GraphAggregateLimitExceeded`; partiql-value: `RefTupleView::graph_group`.
-- partiql-common: `MAX_GRAPH_QUANTIFIER_BOUND`, the largest quantifier bound (1000), and `MAX_GRAPH_GROUP_DEPTH`, the deepest nesting of groups (256).
+- partiql-logical-planner, partiql-eval: graph quantifiers `{m,n}`, `{n}`, `*` and `+`, path modes on parenthesized paths, and aggregates over group variables, such as `SUM(e.w)` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
+- partiql-logical: `PathPatternMatch::Group`, with `PathGroup`, `PathElement` and `Quantifier`, and `ValueExpr::GraphGroup` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
+- partiql-eval: `EvalContext::graph_work` and `GraphWork`, one graph work count per query, and `EvaluationError::GraphAggregateLimitExceeded`; partiql-value: `RefTupleView::graph_group` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
+- partiql-common: `MAX_GRAPH_QUANTIFIER_BOUND`, the largest quantifier bound (1000), and `MAX_GRAPH_GROUP_DEPTH`, the deepest nesting of groups (256) ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
 - partiql-logical: `VarRefType::GraphElement` marks a reference to a `GRAPH_TABLE` element variable ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
 - partiql-eval: `EvalContext::has_fatal_error`, whether a recorded error is fatal ([#861](https://github.com/partiql/partiql-lang-rust/pull/861)).
 - partiql-parser: `ELEMENT_ID`, `SAME`, `ALL_DIFFERENT`, `PROPERTY_EXISTS` and `x IS [NOT] LABELED <label>` parse into `ast::Expr::GraphElementCall` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856)).

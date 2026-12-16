@@ -259,7 +259,7 @@ impl GraphWork {
 
     /// Spends `units`, and returns whether the work is still within the limit. A total that
     /// does not fit in `usize` counts as past it.
-    pub fn charge(&self, units: usize) -> bool {
+    pub(crate) fn charge(&self, units: usize) -> bool {
         match self.used.get().checked_add(units) {
             Some(total) => {
                 self.used.set(total);
@@ -317,6 +317,7 @@ impl EvalContext for QueryContext<'_> {
             fn has_errors(&self) -> bool;
             fn errors(&self) -> Vec<EvaluationError>;
             fn max_graph_bindings(&self) -> usize;
+            fn has_fatal_error(&self) -> bool;
         }
     }
 
@@ -519,5 +520,70 @@ mod graph_work_tests {
         let work = GraphWork::new(0);
         assert!(work.charge(0));
         assert!(!work.charge(1));
+    }
+}
+
+#[cfg(test)]
+mod query_context_tests {
+    use super::*;
+
+    /// A context whose `errors` returns a copy, so it overrides `has_fatal_error`.
+    #[derive(Debug)]
+    struct CopyingContext {
+        sys: SystemContext,
+        errors: RefCell<Vec<EvaluationError>>,
+    }
+
+    impl SessionContext for CopyingContext {
+        fn system_context(&self) -> &SystemContext {
+            &self.sys
+        }
+        fn user_context(&self, _name: &str) -> Option<&dyn Any> {
+            None
+        }
+    }
+
+    impl Bindings<Value> for CopyingContext {
+        fn get<'a>(&'a self, _name: &BindingsName<'_>) -> Option<Cow<'a, Value>> {
+            None
+        }
+    }
+
+    impl EvalContext for CopyingContext {
+        fn add_error(&self, error: EvaluationError) {
+            self.errors.borrow_mut().push(error);
+        }
+        fn has_errors(&self) -> bool {
+            !self.errors.borrow().is_empty()
+        }
+        // A copy: the errors stay recorded.
+        fn errors(&self) -> Vec<EvaluationError> {
+            self.errors
+                .borrow()
+                .iter()
+                .map(|e| EvaluationError::IllegalState(e.to_string()))
+                .collect()
+        }
+        fn has_fatal_error(&self) -> bool {
+            self.errors.borrow().iter().any(EvaluationError::is_fatal)
+        }
+    }
+
+    #[test]
+    fn the_query_context_keeps_its_callers_fatal_error_check() {
+        let inner = CopyingContext {
+            sys: SystemContext {
+                now: partiql_value::DateTime::from_system_now_utc(),
+            },
+            errors: RefCell::new(vec![EvaluationError::IllegalState("not fatal".into())]),
+        };
+        let query = QueryContext {
+            inner: &inner,
+            work: GraphWork::new(DEFAULT_MAX_GRAPH_BINDINGS),
+        };
+        for _ in 0..3 {
+            assert!(!query.has_fatal_error());
+        }
+        assert_eq!(inner.errors.borrow().len(), 1);
     }
 }

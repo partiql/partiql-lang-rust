@@ -827,7 +827,7 @@ pub(crate) mod count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 1 of 1 used more than 150000 units of graph matching work (max_graph_bindings)")
+            Some("the query's graph matching passed its limit of 150000 units of work (max_graph_bindings) at path pattern 1 of 1")
         );
         // The node scan spent 100,002 units, then the hub's list ran out the budget: each
         // step read costs one unit, and its WHERE one more.
@@ -875,7 +875,7 @@ pub(crate) mod count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 2 of 2 used more than 1000000 units of graph matching work (max_graph_bindings)")
+            Some("the query's graph matching passed its limit of 1000000 units of work (max_graph_bindings) at path pattern 2 of 2")
         );
         assert_eq!(stats.work.get(), 8_000);
     }
@@ -905,7 +905,7 @@ pub(crate) mod count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 1 of 1 used more than 1999 units of graph matching work (max_graph_bindings)")
+            Some("the query's graph matching passed its limit of 1999 units of work (max_graph_bindings) at path pattern 1 of 1")
         );
 
         // `0` allows no work; it is not "no limit".
@@ -965,7 +965,7 @@ pub(crate) mod count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 2 of 2 used more than 1000000 units of graph matching work (max_graph_bindings)")
+            Some("the query's graph matching passed its limit of 1000000 units of work (max_graph_bindings) at path pattern 2 of 2")
         );
         // It stopped partway through the probes, on the row that passed the limit.
         assert!(stats.join_rows_probed.get() < 2_000, "{stats:?}");
@@ -1152,7 +1152,7 @@ mod search_count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 1 of 1 used more than 1000000 units of graph matching work (max_graph_bindings)")
+            Some("the query's graph matching passed its limit of 1000000 units of work (max_graph_bindings) at path pattern 1 of 1")
         );
     }
 
@@ -1196,7 +1196,7 @@ mod search_count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("path pattern 1 of 1 used more than 3000000 units of graph matching work (max_graph_bindings)")
+            Some("the query's graph matching passed its limit of 3000000 units of work (max_graph_bindings) at path pattern 1 of 1")
         );
         // One open choice per step, the other of its two edges, so the stack is as deep as the
         // path is long when it reaches its upper bound of 1,000 repetitions.
