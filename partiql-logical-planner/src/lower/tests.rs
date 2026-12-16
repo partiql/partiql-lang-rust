@@ -1464,3 +1464,24 @@ fn datetime_literal_fraction_past_nine_digits_is_cut() {
         );
     }
 }
+
+// A datetime literal's precision out of range is a literal error, and the error quotes the text as
+// written, a `'` doubled.
+#[test]
+fn datetime_literal_errors() {
+    for (expr, literal, error) in [
+        (
+            "TIME (10) '12:30:45'",
+            "TIME",
+            "the precision of a datetime literal is one integer from 0 to 9",
+        ),
+        ("DATE 'it''s'", "DATE 'it''s'", "not a DATE"),
+    ] {
+        let errs = lower_item(expr).expect_err(expr);
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::Literal { literal: l, error: e }] if l == literal && e == error,
+            "{expr}: {errs:?}"
+        );
+    }
+}

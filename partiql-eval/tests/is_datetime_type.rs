@@ -191,8 +191,9 @@ fn ion_operand() {
     both("`[2021-02-28T]` IS NOT TIMESTAMP", true.into());
     both("`1 2` IS DATE", false.into());
 }
-// Without a precision, a literal keeps nine digits of its fraction, and digits past the ninth
-// are cut, never rounded up.
+
+// A literal keeps nine digits of its fraction, a written precision or not (it is checked, not
+// applied), and digits past the ninth are cut, never rounded up.
 #[test]
 fn literal_fraction() {
     both(

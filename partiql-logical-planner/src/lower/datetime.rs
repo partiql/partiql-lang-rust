@@ -20,10 +20,10 @@ enum Zone {
     Without,
 }
 
-/// A datetime type: its form, its written precision, and its time zone clause.
+/// A datetime type: its form, whether a precision is written, and its time zone clause.
 struct Written {
     form: Form,
-    precision: Option<u32>,
+    precision: bool,
     zone: Zone,
 }
 
@@ -32,7 +32,8 @@ struct Written {
 pub(super) enum DatetimeError {
     /// A form that has no plan yet; the text names it.
     NotYetImplemented(String),
-    /// A type that is no datetime type; the text says why.
+    /// A malformed datetime type (a precision outside 0 to 9, or `DATE` with a precision or a
+    /// time zone); the text says why. A type that is no datetime type is `Ok(None)` instead.
     Invalid(String),
 }
 
@@ -73,17 +74,15 @@ fn written(parts: &[CustomTypePart]) -> Result<Option<Written>, DatetimeError> {
         _ => return Ok(None),
     };
     let precision = match params {
-        None => None,
-        Some([CustomTypeParam::Lit(Lit::Int64Lit(p @ 0..=9))]) => {
-            Some(u32::try_from(*p).expect("0 to 9"))
-        }
+        None => false,
+        Some([CustomTypeParam::Lit(Lit::Int64Lit(0..=9))]) => true,
         Some(_) => {
             return Err(DatetimeError::Invalid(
                 "a datetime type takes one precision, from 0 to 9".to_string(),
             ))
         }
     };
-    if form == Form::Date && (precision.is_some() || zone != Zone::Unwritten) {
+    if form == Form::Date && (precision || zone != Zone::Unwritten) {
         return Err(DatetimeError::Invalid(
             "DATE takes no precision and no time zone".to_string(),
         ));
@@ -115,7 +114,7 @@ pub(super) fn is_type(ty: &ast::Type) -> Result<Type, DatetimeError> {
     if w.zone == Zone::With {
         return nyi(&format!("IS {name} WITH TIME ZONE"));
     }
-    if w.precision.is_some() {
+    if w.precision {
         return nyi(&format!("IS {name} (<precision>)"));
     }
     Ok(match w.form {
