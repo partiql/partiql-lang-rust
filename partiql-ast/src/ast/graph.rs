@@ -183,11 +183,14 @@ pub enum GraphMatchLabel {
 }
 
 /// A graph element function or predicate, which takes element variables rather than values:
-/// `ELEMENT_ID(x)` (SQL/PGQ §6.6), `x IS [NOT] LABELED <label>` (§8.3), `ALL_DIFFERENT(x, y, ...)`
-/// (§8.5), `SAME(x, y, ...)` (§8.6) and `PROPERTY_EXISTS(x, name)` (§8.8).
+/// `ELEMENT_ID(x)` (SQL/PGQ §6.6), `e IS [NOT] DIRECTED` (§8.2), `x IS [NOT] LABELED <label>`
+/// (§8.3), `v IS [NOT] SOURCE OF e` and `v IS [NOT] DESTINATION OF e` (§8.4),
+/// `ALL_DIFFERENT(x, y, ...)` (§8.5), `SAME(x, y, ...)` (§8.6) and `PROPERTY_EXISTS(x, name)`
+/// (§8.8).
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct GraphElementCall {
+    /// Which function or predicate it is, with what it takes besides the element references.
     #[visit(skip)]
     pub func: GraphElementFn,
     /// The element references as written. The graph analysis pass checks that each one names
@@ -210,7 +213,9 @@ pub enum GraphElementFn {
     PropertyExists(SymbolPrimitive),
     /// `x IS [NOT] LABELED <label>`; `not` marks `IS NOT LABELED`
     IsLabeled {
+        /// The label expression, as in an element pattern (§10.8).
         label: AstNode<GraphMatchLabel>,
+        /// Whether it is `IS NOT LABELED`, kept so the predicate prints as written.
         not: bool,
     },
     /// `e IS [NOT] DIRECTED`; `not` marks `IS NOT DIRECTED`

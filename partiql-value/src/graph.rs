@@ -92,7 +92,9 @@ pub struct GraphVarIndex(pub usize);
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum GElemRef {
+    /// A node, by its index in [`SimpleGraph::nodes`].
     Node(GNodeId),
+    /// An edge, by its index in [`SimpleGraph::edges`].
     Edge(GEdgeId),
 }
 

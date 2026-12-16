@@ -740,6 +740,7 @@ impl GraphMatchExpr {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct GraphElementCallExpr {
+    /// Which function or predicate it is, with what it takes besides the element variables.
     pub func: GraphElementFn,
     /// The element variables it is applied to, in order.
     pub args: Vec<GraphElementArg>,
