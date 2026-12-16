@@ -82,7 +82,10 @@ fn written(parts: &[CustomTypePart]) -> Result<Option<Written>, DatetimeError> {
             _ => None,
         })
         .collect();
-    let words = words.unwrap_or_else(|| vec![String::new()]);
+    // A quoted or parameterized word after the name makes no datetime type.
+    let Some(words) = words else {
+        return Ok(None);
+    };
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let zone = match words.as_slice() {
         [] => Zone::Unwritten,
@@ -360,5 +363,50 @@ fn days_in_month(y: i32, m: u8) -> u8 {
         2 => 28,
         4 | 6 | 9 | 11 => 30,
         _ => 31,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(value: &str, case: ast::CaseSensitivity) -> CustomTypePart {
+        CustomTypePart::Name(ast::SymbolPrimitive {
+            value: value.to_string(),
+            case,
+        })
+    }
+
+    // A quoted or parameterized word after the name makes no datetime type (the parser builds
+    // neither; an AST built by hand can).
+    #[test]
+    fn a_quoted_or_parameterized_zone_word_is_no_datetime_type() {
+        use ast::CaseSensitivity::{CaseInsensitive, CaseSensitive};
+        let quoted = [
+            word("TIME", CaseInsensitive),
+            word("WITH", CaseSensitive),
+            word("TIME", CaseInsensitive),
+            word("ZONE", CaseInsensitive),
+        ];
+        let parameterized = [
+            word("TIME", CaseInsensitive),
+            CustomTypePart::Parameterized(
+                ast::SymbolPrimitive {
+                    value: "WITH".to_string(),
+                    case: CaseInsensitive,
+                },
+                vec![],
+            ),
+        ];
+        for parts in [&quoted[..], &parameterized[..]] {
+            assert_eq!(literal(parts, "12:30:45+05:00"), Ok(None), "{parts:?}");
+        }
+        let plain = [
+            word("TIME", CaseInsensitive),
+            word("WITH", CaseInsensitive),
+            word("TIME", CaseInsensitive),
+            word("ZONE", CaseInsensitive),
+        ];
+        assert!(matches!(literal(&plain, "12:30:45+05:00"), Ok(Some(_))));
     }
 }
