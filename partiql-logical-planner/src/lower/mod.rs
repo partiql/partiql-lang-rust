@@ -6,6 +6,7 @@
 //! `docs/scratch/clause_ordered_lowering.md`.
 
 mod cast;
+mod datetime;
 mod expr;
 mod scope;
 #[cfg(test)]

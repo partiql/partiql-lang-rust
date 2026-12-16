@@ -33,6 +33,14 @@ pub enum Expr {
     Pos(Box<Expr>),
     IsNull(Box<Expr>),
     IsMissing(Box<Expr>),
+    /// `<expr> IS [NOT] DATE | TIME | TIMESTAMP` (`not` for `IS NOT`).
+    IsDatetime {
+        expr: Box<Expr>,
+        ty: DatetimeType,
+        not: bool,
+    },
+    /// `a & b`: the bitwise AND of two integers.
+    BitwiseAnd(Box<Expr>, Box<Expr>),
     /// `CAST(<expr> AS <type>)` (see `cast`).
     Cast(Box<Expr>, partiql_logical::Type),
     Concat(Box<Expr>, Box<Expr>),
@@ -102,6 +110,7 @@ impl Expr {
             | Expr::Or(a, b)
             | Expr::Concat(a, b)
             | Expr::In(a, b)
+            | Expr::BitwiseAnd(a, b)
             | Expr::Index(a, b) => {
                 a.for_each_subquery(f);
                 b.for_each_subquery(f);
@@ -113,6 +122,7 @@ impl Expr {
             | Expr::CollToScalar(e)
             | Expr::IsNull(e)
             | Expr::IsMissing(e)
+            | Expr::IsDatetime { expr: e, .. }
             | Expr::Cast(e, _) => e.for_each_subquery(f),
             Expr::NullIf(a, b) => {
                 a.for_each_subquery(f);
@@ -384,6 +394,22 @@ pub enum Inst {
     IsMissing {
         dst: u16,
         src: u16,
+    },
+    /// `src IS [NOT] <ty>` (`not` for `IS NOT`): NULL for NULL; for MISSING, MISSING, or NULL
+    /// for `IS NOT`, which is `NOT (src IS <ty>)`.
+    IsDatetime {
+        dst: u16,
+        src: u16,
+        ty: DatetimeType,
+        not: bool,
+    },
+    /// `a & b` of two integers. NULL and MISSING pass on (MISSING over NULL); a value that is
+    /// no number gives MISSING, or in `strict` mode an error.
+    BitwiseAnd {
+        dst: u16,
+        a: u16,
+        b: u16,
+        strict: bool,
     },
     NegNum {
         dst: u16,
@@ -699,6 +725,27 @@ pub enum Inst {
         dst: u16,
         src: u16,
     },
+}
+
+/// The type `<expr> IS [NOT] <type>` tests: `DATE`, or `TIME` or `TIMESTAMP`, each with or
+/// without a time zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatetimeType {
+    Date,
+    Time,
+    Timestamp,
+}
+
+impl DatetimeType {
+    /// Whether `value`, neither NULL nor MISSING, is of the type.
+    fn holds(self, value: ValueRef<'_>) -> bool {
+        matches!(
+            (self, value),
+            (DatetimeType::Date, ValueRef::Date(_))
+                | (DatetimeType::Time, ValueRef::Time(_))
+                | (DatetimeType::Timestamp, ValueRef::Timestamp(_))
+        )
+    }
 }
 
 /// An ordering comparison.
@@ -1508,6 +1555,42 @@ impl Program {
                 regs[*dst as usize] =
                     ValueRef::Bool(matches!(regs[*src as usize], ValueRef::Missing));
             }
+            Inst::IsDatetime { dst, src, ty, not } => {
+                regs[*dst as usize] = match regs[*src as usize] {
+                    ValueRef::Null => ValueRef::Null,
+                    ValueRef::Missing if *not => ValueRef::Null,
+                    ValueRef::Missing => ValueRef::Missing,
+                    value => ValueRef::Bool(ty.holds(value) != *not),
+                };
+            }
+            Inst::BitwiseAnd { dst, a, b, strict } => {
+                let (av, bv) = (regs[*a as usize], regs[*b as usize]);
+                let number = |v: &ValueRef<'_>| {
+                    matches!(v, ValueRef::I64(_) | ValueRef::F64(_) | ValueRef::Decimal(_))
+                };
+                // As for the other arithmetic operators, an unknown operand makes the result
+                // unknown: MISSING over NULL.
+                regs[*dst as usize] = match (av, bv) {
+                    _ if is_missing(av) || is_missing(bv) => ValueRef::Missing,
+                    _ if is_null_or_missing(av) || is_null_or_missing(bv) => ValueRef::Null,
+                    (ValueRef::I64(x), ValueRef::I64(y)) => ValueRef::I64(x & y),
+                    // The reference results coerce a DECIMAL, REAL or DOUBLE PRECISION
+                    // operand to a BIGINT; that coercion is not implemented.
+                    _ if number(&av) && number(&bv) => {
+                        return Err(EngineError::UnsupportedExpr(
+                            "`&` of a DECIMAL, REAL or DOUBLE PRECISION operand".to_string(),
+                        ))
+                    }
+                    _ if *strict => {
+                        return Err(EngineError::TypeError(format!(
+                            "& of a value that is no number: {} and {}",
+                            compare::type_name(&av),
+                            compare::type_name(&bv)
+                        )))
+                    }
+                    _ => ValueRef::Missing,
+                };
+            }
             Inst::CastValue {
                 dst,
                 src,
@@ -2075,6 +2158,27 @@ impl ExprCompiler<'_> {
                 self.builder.insts.push(Inst::IsMissing { dst, src });
                 Ok(dst)
             }
+            Expr::IsDatetime { expr, ty, not } => {
+                let src = self.compile_expr(expr)?;
+                let dst = self.builder.alloc_reg()?;
+                self.builder.insts.push(Inst::IsDatetime {
+                    dst,
+                    src,
+                    ty: *ty,
+                    not: *not,
+                });
+                Ok(dst)
+            }
+            Expr::BitwiseAnd(left, right) => {
+                let a = self.compile_expr(left)?;
+                let b = self.compile_expr(right)?;
+                let dst = self.builder.alloc_reg()?;
+                let strict = self.builder.strict;
+                self.builder
+                    .insts
+                    .push(Inst::BitwiseAnd { dst, a, b, strict });
+                Ok(dst)
+            }
             Expr::Cast(expr, to) => {
                 let src = self.compile_expr(expr)?;
                 let dst = self.builder.alloc_reg()?;
@@ -2554,6 +2658,9 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                     partiql_logical::BinaryOp::Div => Ok(Expr::Div(left.into(), right.into())),
                     partiql_logical::BinaryOp::Exp => Ok(Expr::Exp(left.into(), right.into())),
                     partiql_logical::BinaryOp::In => Ok(Expr::In(left.into(), right.into())),
+                    partiql_logical::BinaryOp::BitwiseAnd => {
+                        Ok(Expr::BitwiseAnd(left.into(), right.into()))
+                    }
                     other => Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
                 }
             }
@@ -2650,6 +2757,21 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             ValueExpr::IsTypeExpr(is_type_expr) => {
                 use partiql_logical::Type;
                 let inner = self.lower_expr(&is_type_expr.expr)?;
+                // NULL and MISSING give NULL or MISSING, not a truth value; the instruction
+                // reads `IS NOT` itself.
+                let datetime = match &is_type_expr.is_type {
+                    Type::DateType => Some(DatetimeType::Date),
+                    Type::TimeType => Some(DatetimeType::Time),
+                    Type::TimestampType => Some(DatetimeType::Timestamp),
+                    _ => None,
+                };
+                if let Some(ty) = datetime {
+                    return Ok(Expr::IsDatetime {
+                        expr: inner.into(),
+                        ty,
+                        not: is_type_expr.not,
+                    });
+                }
                 let check = match &is_type_expr.is_type {
                     Type::NullType => Expr::IsNull(inner.into()),
                     Type::MissingType => Expr::IsMissing(inner.into()),
@@ -2746,6 +2868,7 @@ pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
         Lit::Int32(v) => ValueOwned::I64((*v).into()),
         Lit::Decimal(d) => ValueOwned::Decimal(*d),
         Lit::Double(f) => ValueOwned::F64(*f),
+        Lit::DateTime(dt) => datetime_to_value(dt)?,
         // Kept as written and decoded where an operator reads it, but checked now
         Lit::Variant(bytes, type_name) => {
             variant::validate(bytes)?;
@@ -2753,6 +2876,81 @@ pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
         }
         other => return Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
     })
+}
+
+/// A datetime literal's value, its fraction of a second rounded to microseconds (truncated
+/// instead where rounding would pass the year 9999).
+fn datetime_to_value(dt: &partiql_value::DateTime) -> Result<ValueOwned> {
+    use crate::value::{Date, Offset, Time, Timestamp, MAX_PRECISION};
+    use partiql_value::DateTime as D;
+    let precision = |nanos: u32| if nanos == 0 { 0 } else { MAX_PRECISION };
+    // An offset with seconds is none the VM holds.
+    let offset = |minutes: i16, seconds: i8| match seconds {
+        0 => Offset::minutes(i32::from(minutes)),
+        _ => None,
+    };
+    let timestamp = |(y, mo, d): (i32, u8, u8), hms: (u8, u8, u8), nanos: u32, offset: Offset| {
+        let date = Date::from_ymd(y, mo, d)?;
+        let rounded = Timestamp::from_local_nano(date, hms, nanos, offset, precision(nanos))?;
+        match rounded.local().0.ymd().0 > 9999 {
+            true => Timestamp::from_local_nano(
+                date,
+                hms,
+                nanos / 1_000 * 1_000,
+                offset,
+                precision(nanos),
+            ),
+            false => Some(rounded),
+        }
+    };
+    let value = match dt {
+        D::Date(d) => {
+            Date::from_ymd(d.year(), u8::from(d.month()), d.day()).map(ValueOwned::Date)
+        }
+        D::Time(t) => Time::from_hms_nano(
+            t.hour(),
+            t.minute(),
+            t.second(),
+            t.nanosecond(),
+            Offset::NONE,
+            precision(t.nanosecond()),
+        )
+        .map(ValueOwned::Time),
+        D::TimeWithTz(t, o) => offset(o.whole_minutes(), o.seconds_past_minute())
+            .and_then(|o| {
+                Time::from_hms_nano(
+                    t.hour(),
+                    t.minute(),
+                    t.second(),
+                    t.nanosecond(),
+                    o,
+                    precision(t.nanosecond()),
+                )
+            })
+            .map(ValueOwned::Time),
+        D::Timestamp(ts) => timestamp(
+            (ts.year(), u8::from(ts.month()), ts.day()),
+            (ts.hour(), ts.minute(), ts.second()),
+            ts.nanosecond(),
+            Offset::NONE,
+        )
+        .map(ValueOwned::Timestamp),
+        D::TimestampWithTz(ts) => {
+            let o = ts.offset();
+            offset(o.whole_minutes(), o.seconds_past_minute())
+                .and_then(|o| {
+                    timestamp(
+                        (ts.year(), u8::from(ts.month()), ts.day()),
+                        (ts.hour(), ts.minute(), ts.second()),
+                        ts.nanosecond(),
+                        o,
+                    )
+                })
+                .map(ValueOwned::Timestamp)
+        }
+        _ => None,
+    };
+    value.ok_or_else(|| EngineError::UnsupportedExpr(format!("a datetime the VM can't hold: {dt:?}")))
 }
 
 /// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
@@ -2825,6 +3023,7 @@ impl ValueOperands {
             | Inst::EqDynamic { dst, a, b, .. }
             | Inst::CompareDynamic { dst, a, b, .. }
             | Inst::ConcatDynamic { dst, a, b }
+            | Inst::BitwiseAnd { dst, a, b, .. }
             | Inst::AndBool { dst, a, b }
             | Inst::OrBool { dst, a, b } => ops(Some(dst), &[a, b]),
             Inst::InDynamic {
@@ -2839,6 +3038,7 @@ impl ValueOperands {
             | Inst::CollToScalar { dst, src }
             | Inst::IsNull { dst, src }
             | Inst::IsMissing { dst, src }
+            | Inst::IsDatetime { dst, src, .. }
             | Inst::CastValue { dst, src, .. }
             | Inst::CoerceToTuple { dst, src, .. } => ops(Some(dst), &[src]),
             Inst::Cast { dst, from, .. } => ops(Some(dst), &[from]),

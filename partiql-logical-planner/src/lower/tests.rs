@@ -1063,3 +1063,137 @@ fn test_plan_overlaps_not_yet_implemented() {
         [AstTransformError::NotYetImplemented(msg)] if msg == "OVERLAPS predicate"
     );
 }
+
+// --- `IS [NOT] DATE | TIME | TIMESTAMP`, typed datetime literals and `&` ---
+
+/// The plan of `expr`, the one item of a SELECT list.
+fn lower_item(expr: &str) -> std::result::Result<ValueExpr, Vec<AstTransformError>> {
+    let plan = lower_static(&format!("SELECT {expr} AS r FROM <<1>> AS z")).map_err(|e| e.errors)?;
+    Ok(project_exprs(&plan)[0].1.clone())
+}
+
+fn nyi_message(expr: &str) -> String {
+    match lower_item(expr).expect_err("not yet implemented").as_slice() {
+        [AstTransformError::NotYetImplemented(msg)] => msg.clone(),
+        errs => panic!("{expr}: {errs:?}"),
+    }
+}
+
+#[test]
+fn is_datetime_type_lowers_to_a_type_test() {
+    for (expr, not, is_type) in [
+        ("z IS DATE", false, logical::Type::DateType),
+        ("z IS NOT DATE", true, logical::Type::DateType),
+        ("z IS TIME", false, logical::Type::TimeType),
+        ("z IS TIME WITHOUT TIME ZONE", false, logical::Type::TimeType),
+        ("z IS NOT TIMESTAMP", true, logical::Type::TimestampType),
+        (
+            "z IS TIMESTAMP WITHOUT TIME ZONE",
+            false,
+            logical::Type::TimestampType,
+        ),
+    ] {
+        let lowered = lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+        assert_matches!(
+            lowered,
+            ValueExpr::IsTypeExpr(logical::IsTypeExpr { not: n, is_type: t, .. })
+                if n == not && t == is_type,
+            "{expr}"
+        );
+    }
+}
+
+// The reference results do not settle these yet: they have no plan.
+#[test]
+fn is_zoned_or_precise_datetime_type_is_not_yet_implemented() {
+    for expr in [
+        "z IS TIME WITH TIME ZONE",
+        "z IS NOT TIMESTAMP WITH TIME ZONE",
+    ] {
+        assert_eq!(
+            nyi_message(expr),
+            "IS TIME WITH TIME ZONE and IS TIMESTAMP WITH TIME ZONE",
+            "{expr}"
+        );
+    }
+    for expr in ["z IS TIME (3)", "z IS TIMESTAMP (6)"] {
+        assert_eq!(
+            nyi_message(expr),
+            "IS TIME (<precision>) and IS TIMESTAMP (<precision>)",
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn datetime_literals_lower_to_values() {
+    use partiql_value::DateTime;
+    let nz = |m| std::num::NonZeroU8::new(m).unwrap();
+    for (expr, value) in [
+        ("DATE '2021-02-28'", DateTime::from_ymd(2021, nz(2), 28)),
+        ("TIME '12:30:45'", DateTime::from_hms(12, 30, 45)),
+        (
+            "TIME WITHOUT TIME ZONE '12:30:45.5'",
+            DateTime::from_hms_nano(12, 30, 45, 500_000_000),
+        ),
+        // An offset makes a value with a time zone, without `WITH TIME ZONE` too
+        (
+            "TIME '12:30:45+05:00'",
+            DateTime::from_hms_nano_tz(12, 30, 45, 0, Some(5), Some(0)),
+        ),
+        (
+            "TIME (3) WITH TIME ZONE '12:30:45.123-01:30'",
+            DateTime::from_hms_nano_tz(12, 30, 45, 123_000_000, Some(-1), Some(-30)),
+        ),
+        (
+            "TIMESTAMP '2021-02-28 12:30:45'",
+            DateTime::from_ymdhms_nano_offset_minutes(2021, nz(2), 28, 12, 30, 45, 0, None),
+        ),
+        (
+            "TIMESTAMP (3) '2021-02-28 12:30:45.123+05:00'",
+            DateTime::from_ymdhms_nano_offset_minutes(
+                2021,
+                nz(2),
+                28,
+                12,
+                30,
+                45,
+                123_000_000,
+                Some(300),
+            ),
+        ),
+    ] {
+        let lowered = lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+        assert_eq!(
+            lowered,
+            ValueExpr::Lit(Box::new(logical::Lit::DateTime(value))),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn malformed_datetime_literals_are_literal_errors() {
+    for expr in [
+        "DATE '2023-02-29'",
+        "DATE '2021-2-28'",
+        "TIME '24:00:00'",
+        "TIME '12:30:45-00:00'",
+        "TIME '12:30:45+18:01'",
+        "TIME WITH TIME ZONE '12:30:45'",
+        "TIME WITHOUT TIME ZONE '12:30:45+05:00'",
+        "TIMESTAMP '2021-02-28T12:30:45'",
+    ] {
+        let errs = lower_item(expr).expect_err(expr);
+        assert_matches!(errs.as_slice(), [AstTransformError::Literal { .. }], "{expr}");
+    }
+}
+
+#[test]
+fn ampersand_lowers_to_bitwise_and() {
+    let lowered = lower_item("5 & 3").expect("lower");
+    assert_matches!(
+        lowered,
+        ValueExpr::BinaryExpr(logical::BinaryOp::BitwiseAnd, _, _)
+    );
+}

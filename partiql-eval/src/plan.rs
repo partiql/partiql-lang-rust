@@ -130,6 +130,7 @@ impl TryFrom<&BinaryOp> for EvalOpBinary {
             BinaryOp::Div => EvalOpBinary::Div,
             BinaryOp::Mod => EvalOpBinary::Mod,
             BinaryOp::Exp => EvalOpBinary::Exp,
+            BinaryOp::BitwiseAnd => EvalOpBinary::BitwiseAnd,
             BinaryOp::In => EvalOpBinary::In,
             _ => return Err(BindError::NotYetImplemented("binary operator".into())),
         })
@@ -1104,6 +1105,7 @@ fn plan_lit(lit: &Lit) -> Result<Value, PlanningError> {
         Lit::Double(f) => Value::from(*f),
         Lit::Bool(b) => Value::from(*b),
         Lit::String(s) => Value::from(s.as_ref()),
+        Lit::DateTime(dt) => Value::DateTime(Box::new(dt.clone())),
         Lit::Variant(contents, _typ) => {
             let ion_typ = BoxedIonType::default().to_dyn_type_tag();
             let variant = Variant::new(contents.clone(), ion_typ)

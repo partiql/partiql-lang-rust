@@ -19,7 +19,7 @@ pub mod graph;
 
 use ordered_float::OrderedFloat;
 use partiql_common::catalog::ObjectId;
-use partiql_value::BindingsName;
+use partiql_value::{BindingsName, DateTime};
 /// # Examples
 /// ```
 /// use partiql_logical::{BinaryOp, BindingsOp, LogicalPlan, PathComponent, ProjectValue, Scan, ValueExpr, VarRefType};
@@ -551,6 +551,8 @@ pub enum Lit {
     Struct(Vec<(String, Lit)>),
     Bag(Vec<Lit>),
     List(Vec<Lit>),
+    /// A date, time or timestamp, e.g. `DATE '2021-02-28'` or `TIME '12:30:45+05:00'`.
+    DateTime(DateTime),
 }
 // TODO we should replace this enum with some identifier that can be looked up in a symtab/funcregistry?
 /// Represents logical plan's unary operators.
@@ -586,6 +588,8 @@ pub enum BinaryOp {
     Div,
     Mod,
     Exp,
+    /// `&`: the bitwise AND of two integers.
+    BitwiseAnd,
 
     In,
 }
@@ -730,7 +734,8 @@ pub struct SearchedCase {
     pub default: Option<Box<ValueExpr>>,
 }
 
-/// Represents an `IS` expression, e.g. `IS TRUE`.
+/// Represents an `IS` expression, e.g. `IS TRUE`. In an `IS`, [`Type::TimeType`] and
+/// [`Type::TimestampType`] match a value with or without a time zone.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct IsTypeExpr {

@@ -1,9 +1,10 @@
 use crate::eval::eval_expr_wrapper::{
     ArgCheckControlFlow, ArgChecker, ArgShortCircuit, ArgValidateError, BinaryValueExpr,
-    DefaultArgChecker, ExecuteEvalExpr, NullArgChecker, PropagateMissing, PropagateNull,
+    DefaultArgChecker, EvalExprWrapper, ExecuteEvalExpr, NullArgChecker, PropagateMissing, PropagateNull,
     TernaryValueExpr, UnaryValueExpr,
 };
 
+use crate::error::EvaluationError;
 use crate::eval::expr::{BindError, BindEvalExpr, EvalExpr};
 use crate::eval::EvalContext;
 
@@ -127,6 +128,7 @@ pub(crate) enum EvalOpBinary {
     Div,
     Mod,
     Exp,
+    BitwiseAnd,
 
     // other ops
     In,
@@ -263,6 +265,26 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Div => math!(|lhs, rhs| lhs / rhs),
             EvalOpBinary::Mod => math!(|lhs, rhs| lhs % rhs),
             EvalOpBinary::Exp => Err(BindError::NotYetImplemented("exp".to_string())),
+            EvalOpBinary::BitwiseAnd => {
+                // NULL and MISSING propagate and a non-number is a mismatch, as for the other
+                // arithmetic operators. The reference results coerce an operand of a DECIMAL,
+                // REAL or DOUBLE PRECISION value to a BIGINT; that coercion is not implemented.
+                let nums = type_numeric!(&mut bld);
+                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathCheck<STRICT>>(
+                    BinaryValueExpr::default(),
+                    [nums.clone(), nums],
+                    args,
+                    |lhs: &Value, rhs: &Value, ctx: &dyn EvalContext| match (lhs, rhs) {
+                        (Value::Integer(l), Value::Integer(r)) => Value::Integer(l & r),
+                        _ => {
+                            ctx.add_error(EvaluationError::NotYetImplemented(
+                                "`&` of a DECIMAL, REAL or DOUBLE PRECISION operand".to_string(),
+                            ));
+                            Missing
+                        }
+                    },
+                )
+            }
             EvalOpBinary::In => {
                 create!(
                     InCheck<STRICT>,

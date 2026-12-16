@@ -4,7 +4,7 @@ use crate::eval::expr::EvalExpr;
 use crate::eval::EvalContext;
 
 use partiql_value::Value::Missing;
-use partiql_value::{Bag, List, Tuple, Value};
+use partiql_value::{Bag, DateTime, List, Tuple, Value};
 use std::borrow::Cow;
 use std::fmt::Debug;
 
@@ -124,6 +124,16 @@ impl EvalExpr for EvalIsTypeExpr {
         'a: 'o,
     {
         let expr = self.expr.evaluate(bindings, ctx);
+        if let Some(datetime) = DatetimeTest::of(&self.is_type) {
+            // NULL for NULL, MISSING for MISSING; `IS NOT` is `NOT (.. IS ..)`, so it is NULL for
+            // either, as in the reference results.
+            return Cow::Owned(match expr.category() {
+                DatumCategoryRef::Null => Value::Null,
+                DatumCategoryRef::Missing if self.invert => Value::Null,
+                DatumCategoryRef::Missing => Value::Missing,
+                _ => (datetime.matches(expr.as_ref()) != self.invert).into(),
+            });
+        }
         let result = match (&self.is_type, expr.category()) {
             (Type::NullType, DatumCategoryRef::Null | DatumCategoryRef::Missing) => true,
             (Type::MissingType, DatumCategoryRef::Missing) => true,
@@ -139,5 +149,39 @@ impl EvalExpr for EvalIsTypeExpr {
         let result = if self.invert { result.not() } else { result };
 
         Cow::Owned(result.into())
+    }
+}
+
+/// The datetime type an `IS` tests: `DATE`, or `TIME` or `TIMESTAMP` with or without a time zone.
+#[derive(Debug, Clone, Copy)]
+enum DatetimeTest {
+    Date,
+    Time,
+    Timestamp,
+}
+
+impl DatetimeTest {
+    fn of(ty: &Type) -> Option<Self> {
+        match ty {
+            Type::DateType => Some(DatetimeTest::Date),
+            Type::TimeType => Some(DatetimeTest::Time),
+            Type::TimestampType => Some(DatetimeTest::Timestamp),
+            _ => None,
+        }
+    }
+
+    fn matches(self, value: &Value) -> bool {
+        let Value::DateTime(dt) = value else {
+            return false;
+        };
+        matches!(
+            (self, dt.as_ref()),
+            (DatetimeTest::Date, DateTime::Date(_))
+                | (DatetimeTest::Time, DateTime::Time(_) | DateTime::TimeWithTz(..))
+                | (
+                    DatetimeTest::Timestamp,
+                    DateTime::Timestamp(_) | DateTime::TimestampWithTz(_)
+                )
+        )
     }
 }

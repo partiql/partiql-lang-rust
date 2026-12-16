@@ -19,6 +19,7 @@ use partiql_value::BindingsName;
 use std::borrow::Cow;
 
 use super::cast;
+use super::datetime::{self, DatetimeError};
 use super::scope::{BindingKind, Clause, Cx, Scope};
 use super::{nyi, symprim_to_binding, Lowerer, Result};
 use crate::functions::Function;
@@ -116,6 +117,22 @@ impl Lowerer<'_> {
                     subquery
                 }
             }
+            Expr::IsType(is_type) => {
+                // As for `IS NULL`, the operand is not coerced.
+                let expr = self.lower_expr(&is_type.node.value, cx.coerce(false))?;
+                let is_type_ty = match datetime::is_type(&is_type.node.ty) {
+                    Ok(ty) => ty,
+                    Err(DatetimeError::NotYetImplemented(what)) => return Err(nyi(&what)),
+                    Err(DatetimeError::Invalid(why)) => {
+                        return Err(AstTransformError::IllegalState(why))
+                    }
+                };
+                ValueExpr::IsTypeExpr(IsTypeExpr {
+                    not: is_type.node.not,
+                    expr: Box::new(expr),
+                    is_type: is_type_ty,
+                })
+            }
             Expr::Error => {
                 return Err(AstTransformError::IllegalState(
                     "error node in expression".into(),
@@ -165,6 +182,7 @@ impl Lowerer<'_> {
             BinOpKind::Lt => logical::BinaryOp::Lt,
             BinOpKind::Lte => logical::BinaryOp::Lteq,
             BinOpKind::Ne => logical::BinaryOp::Neq,
+            BinOpKind::Ampersand => logical::BinaryOp::BitwiseAnd,
             _ => return Err(nyi("Unsupported binary operator")),
         };
         Ok(ValueExpr::BinaryExpr(op, Box::new(lhs), Box::new(rhs)))
@@ -515,6 +533,19 @@ pub(super) fn lit_to_lit(lit: &Lit) -> Result<logical::Lit> {
         Lit::StructLit(s) => {
             let tuple: Result<_> = s.node.fields.iter().filter_map(tuple_pair).collect();
             logical::Lit::Struct(tuple?)
+        }
+        Lit::TypedLit(text, ast::Type::CustomType(ty)) => {
+            match datetime::literal(&ty.parts, text) {
+                Ok(Some(value)) => logical::Lit::DateTime(value),
+                Ok(None) => return Err(nyi("Lit::TypedLit")),
+                Err(DatetimeError::NotYetImplemented(what)) => return Err(nyi(&what)),
+                Err(DatetimeError::Invalid(error)) => {
+                    return Err(AstTransformError::Literal {
+                        literal: format!("'{}'", text.replace('\'', "''")),
+                        error,
+                    })
+                }
+            }
         }
         Lit::TypedLit(_, _) => return Err(nyi("Lit::TypedLit")),
         _ => return Err(nyi("literal variant")),

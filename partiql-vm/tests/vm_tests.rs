@@ -1546,3 +1546,96 @@ fn index_of_absent_values() {
         "[null, $missing::null, null, $missing::null, $missing::null, $missing::null]",
     );
 }
+
+// =============================================================================
+// `IS [NOT] DATE | TIME | TIMESTAMP`, typed datetime literals and `&`
+// =============================================================================
+
+/// `query` (over no tables) gives the Ion `expected` in permissive and in strict mode.
+#[track_caller]
+fn assert_vm_both(query: &str, expected: &str) {
+    let expected = parse_ion(expected);
+    for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+        let actual = eval_vm_mode(query, &[], &[None], mode)
+            .pop()
+            .expect("one run");
+        assert_eq!(expected, actual, "{query}");
+    }
+}
+
+/// A TIME or TIMESTAMP with a time zone is a TIME or a TIMESTAMP, and so is a literal with an
+/// offset and no WITH TIME ZONE.
+#[test]
+fn is_datetime_type() {
+    for query in [
+        "DATE '2021-02-28' IS DATE",
+        "TIME '12:30:45' IS TIME",
+        "TIME WITHOUT TIME ZONE '12:30:45' IS TIME",
+        "TIME WITH TIME ZONE '12:30:45+05:00' IS TIME",
+        "TIME '12:30:45+05:00' IS TIME",
+        "TIME (3) '12:30:45.123' IS TIME",
+        "TIMESTAMP '2021-02-28 12:30:45' IS TIMESTAMP",
+        "TIMESTAMP '2021-02-28 12:30:45+05:00' IS TIMESTAMP WITHOUT TIME ZONE",
+        "TIMESTAMP (3) WITH TIME ZONE '2021-02-28 12:30:45.123+05:00' IS TIMESTAMP",
+        "[1, 2] IS NOT DATE",
+        "<<1, 2>> IS NOT TIME",
+    ] {
+        assert_vm_both(query, "true");
+    }
+    for query in [
+        "DATE '2021-02-28' IS NOT DATE",
+        "TIME '12:30:45' IS DATE",
+        "TIMESTAMP WITH TIME ZONE '2021-02-28 12:30:45+05:00' IS DATE",
+        "TIME WITH TIME ZONE '12:30:45+05:00' IS NOT TIME",
+        "DATE '2021-02-28' IS TIME",
+        "TIMESTAMP '2021-02-28 12:30:45' IS TIME",
+        "TIME WITH TIME ZONE '12:30:45+05:00' IS TIMESTAMP",
+        "'2021-02-28' IS DATE",
+        "123045 IS TIME",
+        "{'a': 1} IS TIMESTAMP",
+    ] {
+        assert_vm_both(query, "false");
+    }
+}
+
+/// NULL gives NULL for IS and IS NOT; MISSING gives MISSING for IS, and NULL for IS NOT, which
+/// is NOT (.. IS ..).
+#[test]
+fn is_datetime_type_of_unknowns() {
+    for ty in ["DATE", "TIME", "TIMESTAMP"] {
+        assert_vm_both(&format!("NULL IS {ty}"), "null");
+        assert_vm_both(&format!("NULL IS NOT {ty}"), "null");
+        assert_vm_both(&format!("MISSING IS {ty}"), "$missing::null");
+        assert_vm_both(&format!("MISSING IS NOT {ty}"), "null");
+        assert_vm_eval(&format!("{{'a': 1}}.b IS {ty}"), &[], "$missing::null");
+        assert_vm_eval(&format!("{{'a': 1}}.b IS NOT {ty}"), &[], "null");
+    }
+}
+
+#[test]
+fn datetime_literal_with_an_offset_has_a_time_zone() {
+    let value = eval_vm("TIME '12:30:45+05:00'", &[]);
+    let expected = partiql_value::DateTime::from_hms_nano_tz(12, 30, 45, 0, Some(5), Some(0));
+    assert_eq!(value, Value::DateTime(Box::new(expected)));
+    assert_vm_both(
+        "TIME '12:30:45+05:00' = TIME WITH TIME ZONE '12:30:45+05:00'",
+        "true",
+    );
+}
+
+#[test]
+fn bitwise_and() {
+    assert_vm_both("5 & 3", "1");
+    assert_vm_both("-1 & 12", "12");
+    assert_vm_both("NULL & 3", "null");
+    assert_vm_both("3 & MISSING", "$missing::null");
+    assert_vm_both("NULL & MISSING", "$missing::null");
+    assert_vm_eval("'a' & 3", &[], "$missing::null");
+    let err = strict_error("'a' & 3");
+    assert!(err.contains("no number"), "{err}");
+    // The coercion of other numbers to BIGINT is not implemented.
+    for query in ["1.5 & 3", "3 & 2e0"] {
+        let err = strict_error(query);
+        assert!(err.contains("UnsupportedExpr") && err.contains("DECIMAL"), "{query}: {err}");
+    }
+}
