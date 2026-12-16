@@ -610,6 +610,13 @@ pub(crate) fn cast_char_type(
                 let whole = loc(&arg.id)?;
                 let spans_arg = |id: &NodeId| loc(id) == Some(whole);
                 match e.as_ref() {
+                    // `-9223372036854775808` is one folded literal that spans its sign: its text
+                    // is the sign and the digits, as for any other signed number
+                    Expr::Lit(l) if l.node == Lit::Int64Lit(i64::MIN) && spans_arg(&l.id) => {
+                        let text = at(&l.id, None)?;
+                        let digits = text.trim_end_matches(|c: char| c.is_ascii_digit());
+                        Some(format!("-{}", &text[digits.len()..]))
+                    }
                     Expr::Lit(l) if is_length_lit(&l.node) && spans_arg(&l.id) => at(&l.id, None),
                     Expr::UniOp(u) if spans_arg(&u.id) => {
                         let sign = match u.node.kind {
@@ -628,12 +635,14 @@ pub(crate) fn cast_char_type(
                             _ => None,
                         }
                     }
+                    // an identifier, not a non-reserved keyword (`edge`, `to`), which a type
+                    // position does not take
                     Expr::VarRef(v)
                         if unquoted(&v.node.name)
                             && v.node.qualifier == ast::ScopeQualifier::Unqualified
                             && spans_arg(&v.id) =>
                     {
-                        at(&v.id, None)
+                        at(&v.id, None).filter(|t| is_identifier(t))
                     }
                     _ => None,
                 }
@@ -647,6 +656,16 @@ pub(crate) fn cast_char_type(
         }
         _ => None,
     }
+}
+
+/// Whether `text` lexes as one unquoted identifier (no keyword).
+fn is_identifier(text: &str) -> bool {
+    let mut offsets = partiql_common::syntax::line_offset_tracker::LineOffsetTracker::default();
+    let mut tokens = crate::lexer::PartiqlLexer::new(text, &mut offsets);
+    matches!(
+        tokens.next(),
+        Some(Ok((_, crate::lexer::Token::UnquotedIdent(_), _)))
+    ) && tokens.next().is_none()
 }
 
 /// Whether `l` is a number literal, as the grammar's numbers are: an integer, a decimal or one

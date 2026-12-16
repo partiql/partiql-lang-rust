@@ -2312,6 +2312,8 @@ mod tests {
                 "+3",
                 "a",
                 "3, a, -1.5",
+                "-9223372036854775808",
+                "- /* c */ 9223372036854775808",
             ] {
                 for ty in ["VARCHAR", "CHAR VARYING", "CHAR"] {
                     for q in [
@@ -2346,6 +2348,11 @@ mod tests {
                 "`3`",
                 "CAST(1 AS INT)",
                 "VARCHAR(3)",
+                // non-reserved keywords are no names here
+                "edge",
+                "to",
+                "over",
+                "ANY",
                 "(3)",
                 "-(3)",
                 "@a",
@@ -2399,6 +2406,10 @@ mod tests {
                 ("CAST(x AS VARCHAR(- 1))", written(&["-1"])),
                 ("CAST(x AS VARCHAR(- /* c */ 1))", written(&["-1"])),
                 ("CAST(x AS VARCHAR(+\n3))", written(&["+3"])),
+                (
+                    "CAST(x AS VARCHAR(- /* c */ 9223372036854775808))",
+                    written(&["-9223372036854775808"]),
+                ),
             ] {
                 match (cast_type(q), length) {
                     (ast::Type::MapType(k, _), None) => {
