@@ -137,6 +137,8 @@ jobs:
   conformance-report:
     name: Conformance report
     runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
+    outputs:
+      badges: ${{ steps.badges.outputs.generated }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -163,27 +165,36 @@ jobs:
         with:
           path: ${{ env.CONFORMANCE_REPORT_NAME }}
 
-      # (Informational) Run the conformance tests against the `partiql-vm` evaluator. These steps never fail the job;
-      # the result is reported in the PR comment alongside the legacy comparison, and in the README badge.
+      # (Informational) Run the conformance tests against the `partiql-vm` evaluator on PRs and pushes to `main`. These
+      # steps never fail the job; the result is reported in the PR comment alongside the legacy comparison, and in the
+      # README badge.
       - name: (Informational) Cargo Test of the conformance tests against partiql-vm and save to json file
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         continue-on-error: true
         run: cargo test --verbose --package partiql-conformance-tests --features "conformance_test, eval_vm, experimental" --release -- -Z unstable-options --format json > ${{ env.VM_CARGO_TEST_RESULT_NAME }}
       - name: (Informational) Create partiql-vm conformance report
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         continue-on-error: true
         run: cargo run --features report_tool --bin generate_cts_report ${{ env.VM_CARGO_TEST_RESULT_NAME }} partiql-vm ${{ env.VM_CONFORMANCE_REPORT_NAME }}
-      # README badges (shields.io endpoint JSON), published to GitHub Pages by `conformance-badges` on pushes to `main`.
-      - name: Generate conformance badges
+      # (Informational) README badges (shields.io endpoint JSON), published to GitHub Pages by `conformance-badges` on
+      # pushes to `main`. `generate_badge` reads the raw `cargo test` output and refuses to write a badge for a run that
+      # did not complete (compile failure, abort partway through), so such a run leaves the published badge unchanged
+      # rather than replacing it with a partial or empty result. Each badge is generated independently.
+      - name: (Informational) Generate conformance badges
+        id: badges
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
         run: |
           mkdir -p badges
-          cargo run --features report_tool --bin generate_badge $CONFORMANCE_REPORT_NAME "conformance (legacy)" badges/legacy.json
-          if [ -f "$VM_CONFORMANCE_REPORT_NAME" ]; then
-            cargo run --features report_tool --bin generate_badge $VM_CONFORMANCE_REPORT_NAME "conformance (vm)" badges/vm.json
-          else
-            echo "No partiql-vm conformance report; leaving the published vm badge unchanged."
+          cargo build --features report_tool --bin generate_badge
+          ./target/debug/generate_badge "$CARGO_TEST_RESULT_NAME" "conformance (partiql-eval)" badges/partiql-eval.json || true
+          ./target/debug/generate_badge "$VM_CARGO_TEST_RESULT_NAME" "conformance (partiql-vm, experimental)" badges/partiql-vm.json || true
+          if compgen -G "badges/*.json" > /dev/null; then
+            echo "generated=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Upload conformance badges
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: (Informational) Upload conformance badges
+        if: steps.badges.outputs.generated == 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: conformance-badges
@@ -288,12 +299,13 @@ jobs:
 
   # Publishes the conformance badges to `conformance/` on the `gh-pages` branch (served at
   # https://partiql.org/partiql-lang-rust/conformance/), where the README badges read them. This is the only job with
-  # write access to contents, and it runs no code from the repository. The benchmark workflow also pushes to `gh-pages`,
+  # write access to contents, and it runs no code from the repository. Runs for different commits can finish out of
+  # order, so only the run for the current tip of `main` publishes. The benchmark workflow also pushes to `gh-pages`,
   # so the push is retried on top of any concurrent update.
   conformance-badges:
     name: Publish conformance badges
     needs: conformance-report
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.conformance-report.outputs.badges == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -312,6 +324,11 @@ jobs:
       - name: Commit and push badges
         working-directory: gh-pages
         run: |
+          tip=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved on to $tip; leaving the badges to that commit's run."
+            exit 0
+          fi
           mkdir -p conformance
           cp ../badges/*.json conformance/
           git add conformance
@@ -323,8 +340,16 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m "Update conformance badges for ${GITHUB_SHA}"
           for attempt in 1 2 3 4 5; do
-            git push origin HEAD:gh-pages && exit 0
+            if git push origin HEAD:gh-pages; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              break
+            fi
             sleep $((attempt * 5))
+            # Only this job writes `conformance/`, so the rebase can't conflict; if it fails anyway, `bash -e` fails the
+            # step here rather than retrying.
             git pull --rebase origin gh-pages
           done
+          echo "Failed to push the badges after $attempt attempts."
           exit 1
