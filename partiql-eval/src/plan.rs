@@ -22,10 +22,10 @@ use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
 use partiql_extension_ion::boxed_ion::BoxedIonType;
 use partiql_logical as logical;
 use partiql_logical::{
-    AggFunc, BagOperator, BinaryOp, BindingsOp, CallName, GraphMatchExpr, GroupingStrategy,
-    IsTypeExpr, JoinKind, Lit, LogicalPlan, OpId, PathComponent, Pattern, PatternMatchExpr,
-    ProjectAllMode, SearchedCase, SetQuantifier, SortSpecNullOrder, SortSpecOrder, Type, UnaryOp,
-    ValueExpr, VarRefType,
+    AggFunc, BagOperator, BinaryOp, BindingsOp, CallName, GraphMatchExpr, GraphMatchOutput,
+    GroupingStrategy, IsTypeExpr, JoinKind, Lit, LogicalPlan, OpId, PathComponent, Pattern,
+    PatternMatchExpr, ProjectAllMode, SearchedCase, SetQuantifier, SortSpecNullOrder,
+    SortSpecOrder, Type, UnaryOp, ValueExpr, VarRefType,
 };
 use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
 use partiql_value::{Bag, List, Tuple, Value, Variant};
@@ -463,7 +463,7 @@ impl<'c> EvaluatorPlanner<'c> {
                 "var ref",
                 match var_ref_type {
                     VarRefType::Global => EvalVarRef::Global(name.clone()),
-                    VarRefType::Local => EvalVarRef::Local(name.clone()),
+                    VarRefType::Local | VarRefType::GraphElement => EvalVarRef::Local(name.clone()),
                     _ => return self.err_nyi("variable reference type"),
                 }
                 .bind::<{ STRICT }>(vec![]),
@@ -540,11 +540,26 @@ impl<'c> EvaluatorPlanner<'c> {
                 ("pattern expr", expr)
             }
             ValueExpr::GraphMatch(graph_match) => {
-                let GraphMatchExpr { value, pattern } = graph_match.as_ref();
+                let GraphMatchExpr {
+                    value,
+                    pattern,
+                    output,
+                    ..
+                } = graph_match.as_ref();
                 let args = plan_args(&[value]);
-                let expr = match self.plan_graph_plan::<{ STRICT }>(pattern) {
-                    Ok(pattern) => EvalGraphMatch::new(pattern).bind::<{ STRICT }>(args),
-                    Err(e) => Ok(self.err(e) as Box<dyn EvalExpr>),
+                let expr = match (output, self.plan_graph_plan::<{ STRICT }>(pattern)) {
+                    (_, Err(e)) => Ok(self.err(e) as Box<dyn EvalExpr>),
+                    (GraphMatchOutput::Payloads, Ok(pattern)) => {
+                        EvalGraphMatch::new(pattern).bind::<{ STRICT }>(args)
+                    }
+                    (GraphMatchOutput::Columns(columns), Ok(pattern)) => {
+                        let columns = columns
+                            .iter()
+                            .map(|c| (c.name.clone(), self.plan_value::<{ STRICT }>(&c.expr)))
+                            .collect();
+                        EvalGraphMatch::with_columns(pattern, columns).bind::<{ STRICT }>(args)
+                    }
+                    _ => return self.err_nyi("graph match output"),
                 };
                 ("graphmatch expr", expr)
             }

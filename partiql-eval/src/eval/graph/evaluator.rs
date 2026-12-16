@@ -4,7 +4,6 @@ use crate::eval::graph::result::{
 };
 use partiql_logical::graph::bind_name::BindNameExt;
 
-use indexmap::IndexMap;
 use itertools::Itertools;
 
 use crate::eval::graph::plan::{BindSpec, NodeMatch, PathMode, PathPatternMatch, TripleStepMatch};
@@ -12,7 +11,7 @@ use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::graph::types::GraphTypes;
 use crate::eval::EvalContext;
 use partiql_value::{Bag, Tuple, Value};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxHashMap;
 use std::marker::PhantomData;
 
 /// An evaluator for [`PathPatternMatch`]s over a graph.
@@ -29,11 +28,42 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         }
     }
 
+    /// Matches `matcher` and returns one tuple per match, from each named variable to its
+    /// payload. A variable whose element has no payload, or a `MISSING` one, is left out.
     pub fn eval(
         &self,
         matcher: &PathPatternMatch<StringGraphTypes>,
         ctx: &dyn EvalContext,
     ) -> Value {
+        self.eval_rows(matcher, ctx, |named| {
+            let kvs: Tuple = named
+                .iter()
+                .filter_map(|(name, elt)| {
+                    let value = match elt {
+                        GraphElement::Node(n) => self.graph.node(n),
+                        GraphElement::Edge(e) => self.graph.edge(e),
+                    };
+                    match value {
+                        None | Some(Value::Missing) => None,
+                        Some(v) => Some((*name, v.clone())),
+                    }
+                })
+                .collect();
+            Value::from(kvs)
+        })
+    }
+
+    /// Matches `matcher` and returns a bag of one row per match. `row` builds each row from the
+    /// match's named variables and their elements, in the order the pattern declares them.
+    pub fn eval_rows<F>(
+        &self,
+        matcher: &PathPatternMatch<StringGraphTypes>,
+        ctx: &dyn EvalContext,
+        mut row: F,
+    ) -> Value
+    where
+        F: FnMut(&[(&str, GraphElement<'_, GT>)]) -> Value,
+    {
         // encode plan
         let matcher = self.graph.convert_pathpattern_match(matcher);
         // query for triple bindings
@@ -47,35 +77,16 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             .collect();
 
         let mut results = Vec::with_capacity(bindings.bindings.len());
-        // for all result bindings
-        for row in bindings.bindings {
-            debug_assert_eq!(keys.len(), row.len());
-
-            type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
-            let kvs: FxIndexMap<_, _> = keys
-                .iter()
-                .zip(row.iter())
-                // remove anonymous bindings
-                .filter(|(k, _)| !k.0.is_anon())
-                // keep only the first of each binding name
-                .dedup_by(|(k1, _), (k2, _)| k1 == k2)
-                // filter out matches that have no or `MISSING` value
-                .filter_map(|(k, elt)| {
-                    let value = match elt {
-                        GraphElement::Node(n) => self.graph.node(n),
-                        GraphElement::Edge(e) => self.graph.edge(e),
-                    };
-                    match value {
-                        None => None,
-                        Some(Value::Missing) => None,
-                        Some(v) => Some((&k.0, v.clone())),
-                    }
-                })
-                // collect into an IndexMap to dedup paths
-                .collect();
-
-            // transform pairs of (&String, Value) into a tuple
-            results.push(Value::from(Tuple::from_iter(kvs)));
+        for path in &bindings.bindings {
+            debug_assert_eq!(keys.len(), path.len());
+            let mut named: Vec<(&str, GraphElement<'_, GT>)> = Vec::with_capacity(keys.len());
+            for (key, elt) in keys.iter().zip(path.iter()) {
+                // remove anonymous bindings, and keep only the first of each binding name
+                if !key.0.is_anon() && named.iter().all(|(name, _)| *name != key.0) {
+                    named.push((key.0.as_str(), elt));
+                }
+            }
+            results.push(row(&named));
         }
 
         Value::from(Bag::from(results))

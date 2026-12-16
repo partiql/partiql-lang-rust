@@ -20,11 +20,15 @@ path = "src/lib.rs"
 bench = false
 
 [dependencies]
+partiql-ast = { path = "../partiql-ast", version = "0.15.*" }
 partiql-catalog = { path = "../partiql-catalog", version = "0.15.*" }
+partiql-common = { path = "../partiql-common", version = "0.15.*" }
 
 thiserror = "1.0"
+unicase = "2.7"
 
 [dev-dependencies]
+partiql-parser = { path = "../partiql-parser", version = "0.15.*" }
 
 [features]
 default = []

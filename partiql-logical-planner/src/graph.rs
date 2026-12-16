@@ -4,6 +4,7 @@ use partiql_ast::ast;
 use itertools::Itertools;
 use partiql_ast::ast::GraphPathPrefix;
 use partiql_ast_passes::error::AstTransformError;
+use partiql_ast_passes::graph::GraphAnalysis;
 use partiql_logical::graph::bind_name::FreshBinder;
 use partiql_logical::graph::{
     BindSpec, DirectionFilter, EdgeFilter, EdgeMatch, LabelFilter, NodeFilter, NodeMatch, PathMode,
@@ -26,19 +27,32 @@ fn nyi(msg: &str) -> AstTransformError {
 }
 
 /// Plans a graph `MATCH`; `lower_expr` lowers the predicates in the pattern.
-pub(crate) struct GraphToLogical<F> {
+pub(crate) struct GraphToLogical<'a, F> {
     id_generator: FreshBinder,
     lower_expr: F,
+    analysis: &'a GraphAnalysis,
 }
 
-impl<F> GraphToLogical<F>
+impl<'a, F> GraphToLogical<'a, F>
 where
     F: FnMut(&ast::Expr) -> Result<ValueExpr>,
 {
-    pub fn new(lower_expr: F) -> Self {
+    /// `analysis` is the shared analysis of the match; each declaration of a variable is
+    /// planned under the name it was first declared with.
+    pub fn new(analysis: &'a GraphAnalysis, lower_expr: F) -> Self {
         Self {
             id_generator: Default::default(),
             lower_expr,
+            analysis,
+        }
+    }
+
+    /// The binder of a declared variable: the name of its first declaration, so that `(x)` and
+    /// `(X)` bind one variable.
+    fn binder(&self, variable: &ast::SymbolPrimitive) -> String {
+        match self.analysis.variable_named(variable) {
+            Some(idx) => self.analysis.variables[idx].name.value.clone(),
+            None => variable.value.clone(),
         }
     }
 
@@ -173,7 +187,7 @@ impl<'a> Normalize<'a> {
     }
 }
 
-impl<F> GraphToLogical<F>
+impl<F> GraphToLogical<'_, F>
 where
     F: FnMut(&ast::Expr) -> Result<ValueExpr>,
 {
@@ -181,14 +195,15 @@ where
         mut self,
         graph_match: &ast::GraphMatch,
     ) -> Result<PathPatternMatch> {
-        if graph_match.shape.cols.is_some() {
-            not_yet_implemented_result!("MATCH expression COLUMNS are not yet supported.");
-        }
+        // COLUMNS is checked by the graph analysis pass, and lowered by the caller.
         if graph_match.shape.export.is_some() {
             not_yet_implemented_result!("MATCH expression EXPORT are not yet supported.");
         }
-        if graph_match.shape.rows.is_some() {
-            not_yet_implemented_result!("MATCH expression ROWS are not yet supported.");
+        match graph_match.shape.rows.as_ref().map(|rows| &rows.node) {
+            None | Some(ast::GraphTableRows::OneRowPerMatch) => {}
+            Some(_) => {
+                not_yet_implemented_result!("MATCH expression ROWS are not yet supported.");
+            }
         }
 
         let pattern = self.plan_graph_pattern(&graph_match.pattern)?;
@@ -313,7 +328,7 @@ where
     ) -> Result<Vec<MatchElement>> {
         let binder = match &node.variable {
             None => self.id_generator.node(),
-            Some(v) => v.value.clone(),
+            Some(v) => self.binder(v),
         };
         let label = plan_graph_pattern_label(node.label.as_deref())?;
         let filter = self.filter(node.where_clause.as_deref())?;
@@ -340,7 +355,7 @@ where
         };
         let binder = match &edge.variable {
             None => self.id_generator.edge(),
-            Some(v) => v.value.clone(),
+            Some(v) => self.binder(v),
         };
         let label = plan_graph_pattern_label(edge.label.as_deref())?;
         let filter = self.filter(edge.where_clause.as_deref())?;

@@ -1063,3 +1063,56 @@ fn test_plan_overlaps_not_yet_implemented() {
         [AstTransformError::NotYetImplemented(msg)] if msg == "OVERLAPS predicate"
     );
 }
+
+/// The graph matches in a plan's operators and their expressions.
+fn graph_matches(plan: &LogicalPlan<BindingsOp>) -> Vec<partiql_logical::GraphMatchExpr> {
+    plan.operators()
+        .iter()
+        .filter_map(|op| match op {
+            BindingsOp::Scan(partiql_logical::Scan { expr, .. }) => match expr {
+                ValueExpr::GraphMatch(graph_match) => Some((**graph_match).clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn lower_graph_query(query: &str) -> LogicalPlan<BindingsOp> {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse(query)
+        .expect("Expect successful parse");
+    LogicalPlanner::new(&catalog)
+        .lower(&parsed)
+        .expect("Expect successful lowering")
+}
+
+// GRAPH_TABLE lowers its COLUMNS in order, and each element variable that roots a property
+// reference is marked as one. The (g MATCH ...) form keeps its payload rows.
+#[test]
+fn graph_table_columns() {
+    let plan = lower_graph_query(
+        "SELECT r.o FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) COLUMNS (x.owner AS o, e.amount)) AS r",
+    );
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    let partiql_logical::GraphMatchOutput::Columns(columns) = graph_match.output else {
+        panic!("COLUMNS output");
+    };
+    let names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["o", "amount"]);
+    assert_matches!(
+        &columns[0].expr,
+        ValueExpr::Path(root, _) if matches!(
+            root.as_ref(),
+            ValueExpr::VarRef(BindingsName::CaseInsensitive(name), VarRefType::GraphElement) if name == "x"
+        )
+    );
+
+    let plan = lower_graph_query("SELECT m.x FROM (g MATCH (x)) AS m");
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    assert_eq!(
+        graph_match.output,
+        partiql_logical::GraphMatchOutput::Payloads
+    );
+}

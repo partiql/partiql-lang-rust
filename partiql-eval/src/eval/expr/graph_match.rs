@@ -1,23 +1,82 @@
-use crate::eval::eval_expr_wrapper::UnaryValueExpr;
+use crate::error::EvaluationError;
 use crate::eval::expr::{BindError, BindEvalExpr, EvalExpr};
+use crate::eval::graph::binding::{ElementRef, MatchBindings};
 use crate::eval::graph::evaluator::GraphEvaluator;
+use crate::eval::graph::result::GraphElement;
 use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
+use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
 
 use crate::eval::graph::plan::PathPatternMatch;
 use crate::eval::graph::string_graph::StringGraphTypes;
-use partiql_types::{type_graph, PartiqlNoIdShapeBuilder};
-use partiql_value::Value::Missing;
-use partiql_value::{Graph, Value};
+use crate::eval::EvalContext;
+use partiql_logical::graph::bind_name::BindNameExt;
+use partiql_value::datum::RefTupleView;
+use partiql_value::{Graph, Tuple, Value};
+use std::borrow::Cow;
 
 /// Represents an evaluation `MATCH` operator, e.g. in `graph MATCH () -> ()'`.
 #[derive(Debug)]
 pub(crate) struct EvalGraphMatch {
     pub(crate) pattern: PathPatternMatch<StringGraphTypes>,
+    /// The named variables of the pattern, in order of first appearance.
+    declared: Vec<String>,
+    output: GraphOutput,
+}
+
+/// How each match becomes a row.
+#[derive(Debug)]
+enum GraphOutput {
+    /// A tuple from each named variable to its payload.
+    Payloads,
+    /// A tuple of these columns, in order.
+    Columns(Vec<(String, Box<dyn EvalExpr>)>),
 }
 
 impl EvalGraphMatch {
+    /// A match whose rows hold each named variable's payload.
     pub(crate) fn new(pattern: PathPatternMatch<StringGraphTypes>) -> Self {
-        EvalGraphMatch { pattern }
+        Self::with_output(pattern, GraphOutput::Payloads)
+    }
+
+    /// A `GRAPH_TABLE` match whose rows hold `columns`, evaluated once per match.
+    pub(crate) fn with_columns(
+        pattern: PathPatternMatch<StringGraphTypes>,
+        columns: Vec<(String, Box<dyn EvalExpr>)>,
+    ) -> Self {
+        Self::with_output(pattern, GraphOutput::Columns(columns))
+    }
+
+    fn with_output(pattern: PathPatternMatch<StringGraphTypes>, output: GraphOutput) -> Self {
+        let mut declared = vec![];
+        declared_variables(&pattern, &mut declared);
+        EvalGraphMatch {
+            pattern,
+            declared,
+            output,
+        }
+    }
+}
+
+/// Appends the named binders of `pattern` that `declared` does not hold yet.
+fn declared_variables(pattern: &PathPatternMatch<StringGraphTypes>, declared: &mut Vec<String>) {
+    let mut add = |name: &String| {
+        if !name.is_anon() && !declared.contains(name) {
+            declared.push(name.clone());
+        }
+    };
+    match pattern {
+        PathPatternMatch::Node(n) => add(&n.binder.0),
+        PathPatternMatch::Match(m) => {
+            let (l, e, r) = &m.binders;
+            add(&l.0);
+            add(&e.0);
+            add(&r.0);
+        }
+        PathPatternMatch::Concat(parts, _, _) => {
+            for part in parts {
+                declared_variables(part, declared);
+            }
+        }
     }
 }
 
@@ -26,41 +85,132 @@ impl BindEvalExpr for EvalGraphMatch {
         self,
         args: Vec<Box<dyn EvalExpr>>,
     ) -> Result<Box<dyn EvalExpr>, BindError> {
-        // use DummyShapeBuilder, as we don't care about shape Ids for evaluation dispatch
-        let mut bld = PartiqlNoIdShapeBuilder::default();
-        UnaryValueExpr::create_typed_with_ctx::<{ STRICT }, _>(
-            [type_graph!(bld)],
-            args,
-            move |value, ctx| match value {
-                Value::Graph(graph) => match graph.as_ref() {
-                    Graph::Simple(g) => {
-                        let engine = SimpleGraphEngine::new(g.clone());
-                        let ge = GraphEvaluator::new(engine);
-                        ge.eval(&self.pattern, ctx)
+        let [graph] =
+            <[Box<dyn EvalExpr>; 1]>::try_from(args).map_err(|args| BindError::ArgNumMismatch {
+                expected: vec![1],
+                found: args.len(),
+            })?;
+        Ok(Box::new(BoundGraphMatch::<STRICT> {
+            graph,
+            pattern: self.pattern,
+            declared: self.declared,
+            output: self.output,
+        }))
+    }
+}
+
+/// A graph `MATCH` bound to the expression of its graph. It passes the row it is evaluated in
+/// to the pattern's WHERE clauses, so they can read the enclosing query's variables.
+#[derive(Debug)]
+struct BoundGraphMatch<const STRICT: bool> {
+    graph: Box<dyn EvalExpr>,
+    pattern: PathPatternMatch<StringGraphTypes>,
+    declared: Vec<String>,
+    output: GraphOutput,
+}
+
+impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
+    fn evaluate<'a, 'c, 'o>(
+        &'a self,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'o, Value>
+    where
+        'c: 'a,
+        'a: 'o,
+    {
+        let value = self.graph.evaluate(bindings, ctx);
+        let result = match value.as_ref() {
+            Value::Missing => Value::Missing,
+            Value::Null => Value::Null,
+            Value::Graph(graph) => match graph.as_ref() {
+                Graph::Simple(g) => {
+                    let engine = SimpleGraphEngine::new(g.clone(), &self.declared, bindings);
+                    let evaluator = GraphEvaluator::new(engine);
+                    match &self.output {
+                        GraphOutput::Payloads => evaluator.eval(&self.pattern, ctx),
+                        GraphOutput::Columns(columns) => {
+                            evaluator.eval_rows(&self.pattern, ctx, |named| {
+                                let mut match_bindings =
+                                    MatchBindings::new(g, &self.declared, bindings);
+                                for (name, element) in named {
+                                    match_bindings.bind(name, element_ref(element));
+                                }
+                                let mut row = Tuple::new();
+                                for (name, expr) in columns {
+                                    let value = expr.evaluate(&match_bindings, ctx);
+                                    // A MISSING value leaves its attribute out, as in SELECT.
+                                    if !matches!(value.as_ref(), Value::Missing) {
+                                        row.insert(name, value.into_owned());
+                                    }
+                                }
+                                Value::from(row)
+                            })
+                        }
                     }
-                    _ => {
-                        ctx.add_error(crate::error::EvaluationError::NotYetImplemented(
-                            "graph representation".into(),
-                        ));
-                        Missing
-                    }
-                },
-                _ => Missing,
+                }
+                _ => {
+                    ctx.add_error(EvaluationError::NotYetImplemented(
+                        "graph representation".into(),
+                    ));
+                    Value::Missing
+                }
             },
-        )
+            other => {
+                if STRICT {
+                    ctx.add_error(EvaluationError::IllegalState(format!(
+                        "expected a graph, found `{}`",
+                        value_kind(other)
+                    )));
+                }
+                Value::Missing
+            }
+        };
+        Cow::Owned(result)
+    }
+}
+
+fn element_ref(element: &GraphElement<'_, SimpleGraphTypes>) -> ElementRef {
+    match element {
+        GraphElement::Node(id) => ElementRef::Node(**id),
+        GraphElement::Edge(id) => ElementRef::Edge(**id),
+    }
+}
+
+/// The kind of `value`, for error messages that must not show the value itself.
+fn value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NULL",
+        Value::Missing => "MISSING",
+        Value::Boolean(_) => "BOOL",
+        Value::Integer(_) => "INT",
+        Value::Real(_) => "DOUBLE PRECISION",
+        Value::Decimal(_) => "DECIMAL",
+        Value::String(_) => "STRING",
+        Value::Blob(_) => "BLOB",
+        Value::DateTime(_) => "DATETIME",
+        Value::List(_) => "LIST",
+        Value::Bag(_) => "BAG",
+        Value::Tuple(_) => "STRUCT",
+        Value::Graph(_) => "GRAPH",
+        Value::Variant(_) => "VARIANT",
+        _ => "value",
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::eval::expr::{BindEvalExpr, EvalGlobalVarRef, EvalGraphMatch};
+    use crate::eval::expr::{
+        BindEvalExpr, EvalExpr, EvalGlobalVarRef, EvalGraphMatch, EvalLocalVarRef, EvalPath,
+        EvalPathComponent,
+    };
     use crate::eval::graph::plan::{
         BindSpec, DirectionFilter, EdgeFilter, LabelFilter, NodeFilter, NodeMatch, PathMode,
         PathPatternMatch, TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
     };
     use crate::eval::graph::string_graph::StringGraphTypes;
     use crate::eval::graph::types::GraphTypes;
-    use crate::eval::{BasicContext, MapBindings};
+    use crate::eval::{BasicContext, EvalContext, MapBindings};
     use crate::test_value::TestValue;
     use partiql_catalog::context::SystemContext;
     use partiql_common::pretty::ToPretty;
@@ -173,6 +323,38 @@ mod tests {
         let pretty = |v: &Value| v.to_pretty_string(80).unwrap();
 
         assert_eq!(pretty(&expected), pretty(res.as_ref()));
+    }
+
+    #[test]
+    fn column_property_of_a_payload_that_is_not_a_struct() {
+        // Query: GRAPH_TABLE (graph MATCH (x:a) COLUMNS (x.p AS p)). The payloads are integers,
+        // so `x.p` is MISSING and the column is left out, with no error in either mode.
+        fn run<const STRICT: bool>() {
+            let matcher = NodeMatch {
+                binder: BindSpec("x".to_string()),
+                spec: NodeFilter::labeled("a".to_string()),
+            };
+            let property: Box<dyn EvalExpr> = Box::new(EvalPath {
+                expr: Box::new(EvalLocalVarRef {
+                    name: BindingsName::CaseInsensitive("x".to_string().into()),
+                }),
+                components: vec![EvalPathComponent::Key(BindingsName::CaseInsensitive(
+                    "p".to_string().into(),
+                ))],
+            });
+            let eval = EvalGraphMatch::with_columns(matcher.into(), vec![("p".into(), property)])
+                .bind::<STRICT>(vec![graph_reference()])
+                .expect("graph match bind");
+            let bindings = tuple![("graph", graph())];
+            let bindings = DatumTupleRef::Tuple(&bindings);
+            let ctx = context();
+            let res = eval.evaluate(&bindings, &ctx);
+            let expected = crate::test_value::parse_partiql_value_str("<< {}, {} >>");
+            assert_eq!(&expected, res.as_ref(), "strict: {STRICT}");
+            assert!(!ctx.has_errors(), "strict: {STRICT}: {:?}", ctx.errors());
+        }
+        run::<false>();
+        run::<true>();
     }
 
     #[test]

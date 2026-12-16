@@ -5,7 +5,7 @@ use partiql_extension_ion::decode::{IonDecodeResult, IonDecoderBuilder, IonDecod
 
 use crate::common::{compile, evaluate, lower, parse};
 use partiql_extension_ion::Encoding;
-use partiql_value::{tuple, Value};
+use partiql_value::{tuple, Graph, GraphBuilder, Value};
 
 mod common;
 
@@ -162,18 +162,78 @@ fn repeated_identifers() {
     )
 }
 
-#[track_caller]
-fn snapshot_test_graph_eval(name: &'static str, contents: &'static str, query: &'static str) {
+/// The evaluation mode: strict, or permissive.
+fn mode(strict: bool) -> EvaluationMode {
+    if strict {
+        EvaluationMode::Strict
+    } else {
+        EvaluationMode::Permissive
+    }
+}
+
+/// Runs `query` over the graph in `contents`, bound to `g`, in `mode`. On failure returns the
+/// message of every error, from whichever stage failed first.
+fn run_graph_query(
+    contents: &str,
+    mode: EvaluationMode,
+    query: &str,
+) -> Result<Value, Vec<String>> {
     let graph = decode_ion_text(contents, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+    run_query_over(graph, mode, query)
+}
+
+/// Runs `query` with `graph` bound to `g`, in `mode`.
+fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Value, Vec<String>> {
     let bindings = tuple![("g", graph)];
 
-    let parsed = parse(query).expect("parse");
+    let parsed =
+        parse(query).map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let lowered = lower(&catalog, &parsed).expect("lower");
-    let plan = compile(EvaluationMode::Permissive, &catalog, lowered).expect("compile");
-    let res = evaluate(plan, bindings.into());
-    assert!(res.is_ok());
-    assert_snapshot!(name, res.unwrap().result);
+    let lowered = lower(&catalog, &parsed)
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+    let plan = compile(mode, &catalog, lowered)
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+    let res = evaluate(plan, bindings.into())
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+    Ok(res.result)
+}
+
+#[track_caller]
+fn snapshot_test_graph_eval(
+    name: &'static str,
+    contents: &'static str,
+    mode: EvaluationMode,
+    query: &'static str,
+) {
+    match run_graph_query(contents, mode, query) {
+        Ok(result) => assert_snapshot!(name, result),
+        Err(errors) => panic!("`{query}` failed: {errors:?}"),
+    }
+}
+
+/// Asserts that `query` fails in `mode` with an error whose message is exactly `message`.
+#[track_caller]
+fn graph_error(contents: &str, mode: EvaluationMode, query: &str, message: &str) {
+    match run_graph_query(contents, mode, query) {
+        Ok(result) => panic!("`{query}` succeeded with {result}; expected error `{message}`"),
+        Err(errors) => assert!(
+            errors.iter().any(|e| e == message),
+            "`{query}` failed with {errors:?}; expected `{message}`"
+        ),
+    }
+}
+
+#[test]
+fn unsupported_path_variable_is_an_error() {
+    let contents = include_str!("resources/gpml-paper-example.ion");
+    for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+        graph_error(
+            contents,
+            mode,
+            "SELECT * FROM (g MATCH p = (x))",
+            "Not yet implemented: MATCH pattern path variables are not yet supported.",
+        );
+    }
 }
 
 #[test]
@@ -183,17 +243,20 @@ fn select_star_rfc_0025() {
     snapshot_test_graph_eval(
         "RFC0025 Nodes",
         contents,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x))",
+        EvaluationMode::Permissive,
+        "SELECT * FROM (g MATCH (x))",
     );
     snapshot_test_graph_eval(
         "RFC0025 L Triples",
         contents,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x) -> (y))",
+        EvaluationMode::Permissive,
+        "SELECT * FROM (g MATCH (x) -> (y))",
     );
     snapshot_test_graph_eval(
         "RFC0025 LUR Triples",
         contents,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x) - (y))",
+        EvaluationMode::Permissive,
+        "SELECT * FROM (g MATCH (x) - (y))",
     );
 }
 
@@ -203,16 +266,365 @@ fn select_star_gpml_paper() {
     snapshot_test_graph_eval(
         "GPML Nodes",
         contents,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x))",
+        EvaluationMode::Permissive,
+        "SELECT * FROM (g MATCH (x))",
     );
     snapshot_test_graph_eval(
         "GPML L Triples",
         contents,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y))",
+        EvaluationMode::Permissive,
+        "SELECT * FROM (g MATCH (x) -[e]-> (y))",
     );
     snapshot_test_graph_eval(
         "GPML LUR Triples",
         contents,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]- (y))",
+        EvaluationMode::Permissive,
+        "SELECT * FROM (g MATCH (x) -[e]- (y))",
     );
+}
+
+/// A pattern's WHERE clauses can read the FROM items before the match. Before, these queries
+/// returned no rows.
+#[test]
+fn where_reads_earlier_from_items() {
+    let contents = include_str!("resources/gpml-paper-example.ion");
+    for strict in [false, true] {
+        let rows = run_graph_query(
+            contents,
+            mode(strict),
+            "SELECT x.owner AS owner FROM << {'o': 'Scott'} >> AS t, (g MATCH (x WHERE x.owner = t.o))",
+        )
+        .expect("query");
+        assert_eq!(rows.to_string(), "<< { 'owner': 'Scott' } >>");
+        let correlated = run_graph_query(
+            contents,
+            mode(strict),
+            "SELECT e.amount AS amount FROM << {'min': 10000000} >> AS t, (g MATCH (x) -[e WHERE e.amount >= t.\"min\"]-> (y))",
+        )
+        .expect("query");
+        let literal = run_graph_query(
+            contents,
+            mode(strict),
+            "SELECT e.amount AS amount FROM (g MATCH (x) -[e WHERE e.amount >= 10000000]-> (y))",
+        )
+        .expect("query");
+        assert_eq!(correlated, literal);
+        assert_ne!(correlated.to_string(), "<<  >>");
+        // A pattern variable hides an earlier FROM item with the same name.
+        let rows = run_graph_query(
+            contents,
+            mode(strict),
+            "SELECT m.x.owner AS owner FROM << {'owner': 'nobody'} >> AS x, (g MATCH (x WHERE x.owner = 'Jay')) AS m",
+        )
+        .expect("query");
+        assert_eq!(rows.to_string(), "<< { 'owner': 'Jay' } >>");
+    }
+}
+
+/// A graph match over a value that is not a graph is MISSING; in strict mode it is also an
+/// error that names the value's type, never the value.
+#[test]
+fn match_over_a_value_that_is_not_a_graph() {
+    let contents = include_str!("resources/gpml-paper-example.ion");
+    let rows = run_graph_query(contents, mode(false), "('secret' MATCH (x))").expect("query");
+    assert_eq!(rows, Value::Missing);
+    graph_error(
+        contents,
+        mode(true),
+        "('secret' MATCH (x))",
+        "Illegal State: expected a graph, found `STRING`",
+    );
+}
+
+/// The rules of GRAPH_TABLE that are checked before evaluation, each with its exact message.
+#[test]
+fn graph_table_errors() {
+    let contents = include_str!("resources/gpml-paper-example.ion");
+    let e2 = "element variable `x` can only be used in a property reference, such as `x.name`";
+    let cases = [
+        // G905 is not supported: COLUMNS is required.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x))",
+            "Not yet implemented: GRAPH_TABLE without COLUMNS (SQL/PGQ feature G905); add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
+        ),
+        (
+            "SELECT x.owner FROM GRAPH_TABLE (g MATCH (x))",
+            "Not yet implemented: GRAPH_TABLE without COLUMNS (SQL/PGQ feature G905); add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE",
+        ),
+        // §6.5: an element variable is not a value.
+        ("SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x AS v)) AS r", e2),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x WHERE x IS NOT MISSING) COLUMNS (x.owner AS o)) AS r",
+            e2,
+        ),
+        (
+            "SELECT * FROM << {'k': 'owner'} >> AS t, GRAPH_TABLE (g MATCH (x) COLUMNS (x[t.k] AS v)) AS r",
+            e2,
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE x FROM << 1 >>) AS c)) AS r",
+            e2,
+        ),
+        // §7.1 SR 2)j): a column needs a name.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.owner, x.owner || '!')) AS r",
+            "COLUMNS item 2 needs a name: write `<expression> AS <name>`",
+        ),
+        // §7.1 SR 2)m): column names are distinct.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (x.owner, y.owner)) AS r",
+            "COLUMNS has two columns named `owner`: rename one with AS",
+        ),
+        (
+            r#"SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.owner AS o, x.isBlocked AS "O")) AS r"#,
+            "COLUMNS has two columns named `O`: rename one with AS",
+        ),
+        // COLUMNS belongs to GRAPH_TABLE.
+        (
+            "SELECT * FROM (g MATCH (x) COLUMNS (x.owner AS o))",
+            "COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`",
+        ),
+        // Not yet implemented.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (COUNT(x.owner) AS c)) AS r",
+            "Not yet implemented: aggregate functions in GRAPH_TABLE COLUMNS",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE x.owner FROM << 1 >>) AS c)) AS r",
+            "Not yet implemented: element variables in a subquery",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) WHERE COUNT(e.amount) > 1 COLUMNS (x.owner AS o)) AS r",
+            "Not yet implemented: aggregate functions in a graph pattern WHERE clause",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x WHERE COUNT(x.owner) > 1) COLUMNS (x.owner AS o)) AS r",
+            "Not yet implemented: aggregate functions in a graph pattern WHERE clause",
+        ),
+        // §4.7.5: a group reference needs an aggregate.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]->{1,2} (y) COLUMNS (e.amount AS a)) AS r",
+            "variable `e` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(e.id)`",
+        ),
+        // G041 is not supported: an element WHERE sees only its own element.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e.amount > a.cap]-> (b) COLUMNS (e.amount AS a)) AS r",
+            "Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern",
+        ),
+        // G051 is not supported: a parenthesized pattern's WHERE sees only its own variables.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) ((b) -> (c) WHERE b.amount > a.cap) COLUMNS (b.owner AS o)) AS r",
+            "Not yet implemented: a WHERE clause of a parenthesized path pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G051); move the condition to the WHERE after the whole pattern",
+        ),
+        // Other rows clauses and EXPORT are not supported, in either form.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) ONE ROW PER STEP (x, e, y) COLUMNS (x.owner AS o)) AS r",
+            "Not yet implemented: MATCH expression ROWS are not yet supported.",
+        ),
+        (
+            "SELECT * FROM (g MATCH (x) -[e]-> (y) ONE ROW PER STEP (x, e, y))",
+            "Not yet implemented: MATCH expression ROWS are not yet supported.",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.owner AS o) EXPORT ALL SINGLETONS) AS r",
+            "Not yet implemented: MATCH expression EXPORT are not yet supported.",
+        ),
+        (
+            "SELECT * FROM (g MATCH (x) EXPORT ALL SINGLETONS)",
+            "Not yet implemented: MATCH expression EXPORT are not yet supported.",
+        ),
+    ];
+    for strict in [false, true] {
+        for (query, message) in cases {
+            graph_error(contents, mode(strict), query, message);
+        }
+    }
+}
+
+const GPML: &str = include_str!("resources/gpml-paper-example.ion");
+
+/// Asserts that `actual` prints as `expected`, ignoring line breaks and indentation.
+#[track_caller]
+fn assert_rows(actual: String, expected: &str) {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(flat(&actual), flat(expected));
+}
+
+/// The rows of `query` over the GPML paper graph, the same in both modes.
+#[track_caller]
+fn gpml_rows(query: &str) -> String {
+    let permissive = run_graph_query(GPML, mode(false), query).expect("permissive");
+    let strict = run_graph_query(GPML, mode(true), query).expect("strict");
+    assert_eq!(permissive, strict, "`{query}` differs between modes");
+    permissive.to_string()
+}
+
+#[test]
+fn graph_table_columns_one_row_per_match() {
+    // §7.1: one row per match, with the COLUMNS in order, under the correlation name.
+    let all = "<< { 'owner': 'Scott' }, { 'owner': 'Aretha' }, { 'owner': 'Mike' }, \
+               { 'owner': 'Jay' }, { 'owner': 'Charles' }, { 'owner': 'Dave' } >>";
+    let base = "GRAPH_TABLE (g MATCH (a:Account) COLUMNS (a.owner AS owner))";
+    assert_rows(gpml_rows(&format!("SELECT r.owner FROM {base} AS r")), all);
+    // §7.1: the correlation name without AS, and a generated one.
+    assert_rows(gpml_rows(&format!("SELECT r.owner FROM {base} r")), all);
+    assert_rows(gpml_rows(&format!("SELECT owner FROM {base}")), all);
+    assert_rows(gpml_rows(&format!("SELECT * FROM {base} AS r")), all);
+    // G903: ONE ROW PER MATCH may be written.
+    assert_rows(
+        gpml_rows(
+            "SELECT r.owner FROM GRAPH_TABLE (g MATCH (a:Account) ONE ROW PER MATCH COLUMNS (a.owner AS owner)) AS r"
+        ),
+        all
+    );
+}
+
+#[test]
+fn graph_table_columns_values() {
+    // §7.1 SR 2)j): a property reference names its column; WHERE clauses read element payloads.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Jay') -[t:Transfer WHERE t.amount > 9000000]-> (b) \
+             COLUMNS (a.owner, t.amount, b.owner AS dest, a.owner || '>' || b.owner AS hop)) AS r"
+        ),
+        "<< { 'owner': 'Jay', 'amount': 10000000.00, 'dest': 'Dave', 'hop': 'Jay>Dave' } >>"
+    );
+    // An absent property is MISSING, so the column is left out of the row. SQL/PGQ §6.5
+    // GR 2)b)i) gives NULL; MISSING is a deliberate deviation that matches PartiQL path access.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Jay') COLUMNS (a.owner AS o, a.nope AS n)) AS r"
+        ),
+        "<< { 'o': 'Jay' } >>"
+    );
+    // §9.11: a match whose columns are all MISSING is still a row (these edges have no payload).
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c) COLUMNS (e.since AS since)) AS r"
+        ),
+        "<< {  } >>"
+    );
+    // §4.7.5: element variables are not visible outside, and neither is an unknown name.
+    assert_rows(
+        gpml_rows(
+            "SELECT r.a FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') COLUMNS (a.owner AS o)) AS r"
+        ),
+        "<< {  } >>"
+    );
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') COLUMNS (y.name AS n)) AS r"
+        ),
+        "<< {  } >>"
+    );
+}
+
+#[test]
+fn graph_table_reads_earlier_from_items() {
+    // §7.1 SR 1): the graph expression, the pattern's WHERE and COLUMNS can all read earlier
+    // FROM items. An outer name in an element WHERE is not a pattern variable, so it is allowed.
+    let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+    for strict in [false, true] {
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT r.o, r.want FROM << {'gr': g, 'o': 'Mike'} >> AS t, \
+             GRAPH_TABLE (t.gr MATCH (x WHERE x.owner = t.o) COLUMNS (x.owner AS o, t.o AS want)) AS r",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< { 'o': 'Mike', 'want': 'Mike' } >>");
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT r.amount FROM << {'min': 10000000} >> AS t, \
+             GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Jay') -[e WHERE e.amount >= t.\"min\"]-> (b) COLUMNS (e.amount AS amount)) AS r",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< { 'amount': 10000000.00 } >>");
+    }
+}
+
+#[test]
+fn graph_table_null_property_and_payload() {
+    // A NULL property stays NULL. A NULL payload has no properties, so they are MISSING, a
+    // deliberate deviation from the NULL of SQL/PGQ §6.5 GR 2)b)i).
+    let graph = Value::from(Graph::from(
+        GraphBuilder::new()
+            .node(
+                "n1",
+                ["A"],
+                Some(Value::from(tuple![("p", Value::Null), ("q", 1)])),
+            )
+            .node("n2", ["A"], Some(Value::Null))
+            .build()
+            .expect("graph"),
+    ));
+    for strict in [false, true] {
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:A) COLUMNS (x.p AS p, x.q AS q)) AS r",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< { 'p': NULL, 'q': 1 }, {  } >>");
+    }
+}
+
+#[test]
+fn graph_table_property_of_a_payload_that_is_not_a_struct() {
+    // A payload that is not a struct has no properties: `x.p` is MISSING, with no error even in
+    // strict mode, as path access on a non-struct is elsewhere in PartiQL.
+    let graph = Value::from(Graph::from(
+        GraphBuilder::new()
+            .node("d", ["A"], Some(Value::Integer(4)))
+            .build()
+            .expect("graph"),
+    ));
+    for strict in [false, true] {
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:A) COLUMNS (x.p AS p)) AS r",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< {  } >>");
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:A WHERE x.p IS MISSING) COLUMNS (x.p AS p)) AS r",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< {  } >>");
+    }
+}
+
+#[test]
+fn variables_differing_only_in_case_are_one_variable() {
+    // Unquoted names ignore case, so `(x) -> (X)` declares `x` once and needs a self loop.
+    assert_rows(
+        gpml_rows("SELECT * FROM GRAPH_TABLE (g MATCH (x) -> (X) COLUMNS (x.owner AS o)) AS r"),
+        "<<  >>",
+    );
+    // Two variables match edges, so the empty result above comes from the join.
+    assert_ne!(
+        gpml_rows("SELECT * FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (x.owner AS o)) AS r"),
+        "<<  >>"
+    );
+    // The same holds in the `(g MATCH ...)` form.
+    assert_rows(gpml_rows("SELECT * FROM (g MATCH (x) -> (X))"), "<<  >>");
+}
+
+#[test]
+fn match_reads_a_graph_from_an_earlier_from_item() {
+    // The `(g MATCH ...)` form can match a graph that an earlier FROM item holds.
+    let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+    for strict in [false, true] {
+        let rows = run_query_over(
+            graph.clone(),
+            mode(strict),
+            "SELECT m.x.owner AS owner FROM << {'gr': g} >> AS t, (t.gr MATCH (x WHERE x.owner = 'Mike')) AS m",
+        )
+        .expect("query");
+        assert_rows(rows.to_string(), "<< { 'owner': 'Mike' } >>");
+    }
 }

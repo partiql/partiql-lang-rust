@@ -1,6 +1,7 @@
+use crate::eval::expr::EvalExpr;
+use crate::eval::graph::binding::{ElementRef, MatchBindings};
 use crate::eval::graph::engine::{GraphAccess, GraphEngine, GraphFilter, TripleScan};
 use crate::eval::graph::result::{GraphElement, PathPatternNodes, Triple};
-use std::borrow::Cow;
 
 use crate::eval::graph::plan::{
     BindSpec, EdgeFilter, GraphPlanConvert, LabelFilter, NodeFilter, TripleFilter, ValueFilter,
@@ -12,34 +13,59 @@ use crate::eval::EvalContext;
 use delegate::delegate;
 use indexmap::IndexSet;
 use lasso::Rodeo;
-use partiql_value::datum::DatumTupleRef;
+use partiql_value::datum::RefTupleView;
 use partiql_value::{GEdgeId, GLabelId, GNodeId, SimpleGraph, Value};
 use rustc_hash::FxBuildHasher;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// [`GraphEngine`] for [`SimpleGraph`]
 #[derive(Debug, Clone)]
-pub struct SimpleGraphEngine {
+pub struct SimpleGraphEngine<'o> {
     /// The graph.
     pub graph: Rc<SimpleGraph>,
     /// A string interner for turning string labels into interned labels.
     pub binder: RefCell<Rodeo>,
+    /// The variables the pattern declares.
+    declared: &'o [String],
+    /// The row of the enclosing query, which the pattern's WHERE clauses can read.
+    outer: &'o dyn RefTupleView<'o, Value>,
 }
 
-impl SimpleGraphEngine {
-    pub fn new(g: Rc<SimpleGraph>) -> Self {
+impl<'o> SimpleGraphEngine<'o> {
+    pub fn new(
+        g: Rc<SimpleGraph>,
+        declared: &'o [String],
+        outer: &'o dyn RefTupleView<'o, Value>,
+    ) -> Self {
         Self {
             graph: g,
             binder: Rodeo::default().into(),
+            declared,
+            outer,
         }
+    }
+
+    /// Whether every expression of a WHERE clause is true for the elements in `bound`.
+    fn filter_matches<'n>(
+        &'n self,
+        exprs: &[Rc<dyn EvalExpr>],
+        bound: impl IntoIterator<Item = (&'n str, ElementRef)>,
+        ctx: &dyn EvalContext,
+    ) -> bool {
+        let mut bindings = MatchBindings::new(&self.graph, self.declared, self.outer);
+        for (name, element) in bound {
+            bindings.bind(name, element);
+        }
+        exprs
+            .iter()
+            .all(|expr| matches!(expr.evaluate(&bindings, ctx).as_ref(), Value::Boolean(true)))
     }
 }
 
-impl GraphEngine<SimpleGraphTypes> for SimpleGraphEngine {}
+impl GraphEngine<SimpleGraphTypes> for SimpleGraphEngine<'_> {}
 
-impl GraphAccess<SimpleGraphTypes> for SimpleGraphEngine {
+impl GraphAccess<SimpleGraphTypes> for SimpleGraphEngine<'_> {
     delegate! {
         to self.graph {
             fn node(&self, id: &GNodeId) -> &Option<Value>;
@@ -48,7 +74,7 @@ impl GraphAccess<SimpleGraphTypes> for SimpleGraphEngine {
     }
 }
 
-impl GraphPlanConvert<StringGraphTypes, SimpleGraphTypes> for SimpleGraphEngine {
+impl GraphPlanConvert<StringGraphTypes, SimpleGraphTypes> for SimpleGraphEngine<'_> {
     fn convert_label_filter(
         &self,
         label: &LabelFilter<StringGraphTypes>,
@@ -84,7 +110,7 @@ impl GraphPlanConvert<StringGraphTypes, SimpleGraphTypes> for SimpleGraphEngine 
     }
 }
 
-impl GraphPlanConvert<SimpleGraphTypes, StringGraphTypes> for SimpleGraphEngine {
+impl GraphPlanConvert<SimpleGraphTypes, StringGraphTypes> for SimpleGraphEngine<'_> {
     fn convert_label_filter(
         &self,
         label: &LabelFilter<SimpleGraphTypes>,
@@ -124,7 +150,7 @@ impl GraphAccess<SimpleGraphTypes> for SimpleGraph {
     }
 }
 
-impl TripleScan<SimpleGraphTypes> for SimpleGraphEngine {
+impl TripleScan<SimpleGraphTypes> for SimpleGraphEngine<'_> {
     fn scan_directed_from_to(
         &self,
         binders: &(
@@ -290,7 +316,7 @@ fn reverse_triple<GT: GraphTypes>((l, e, r): &(GT::NodeId, GT::EdgeId, GT::NodeI
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
-impl GraphFilter<SimpleGraphTypes> for SimpleGraphEngine {
+impl GraphFilter<SimpleGraphTypes> for SimpleGraphEngine<'_> {
     fn filter_path_nodes(
         &self,
         binders: &[BindSpec<SimpleGraphTypes>],
@@ -302,33 +328,13 @@ impl GraphFilter<SimpleGraphTypes> for SimpleGraphEngine {
             ValueFilter::Always => (),
             ValueFilter::Filter(exprs) => {
                 let resolver = self.binder.borrow();
-
+                let names: Vec<&str> = binders.iter().map(|b| resolver.resolve(&b.0)).collect();
                 bindings.retain(|path_nodes| {
-                    let binders = binders
-                        .iter()
-                        .map(|b| Cow::Borrowed(resolver.resolve(&b.0)));
-                    let values = path_nodes.iter().map(|elt| match elt {
-                        GraphElement::Node(node_id) => &self.graph.nodes[node_id.0].value,
-                        GraphElement::Edge(edge_id) => &self.graph.edges[edge_id.0].value,
+                    let elements = path_nodes.iter().map(|elt| match elt {
+                        GraphElement::Node(node_id) => ElementRef::Node(*node_id),
+                        GraphElement::Edge(edge_id) => ElementRef::Edge(*edge_id),
                     });
-
-                    let map: HashMap<_, _> = binders
-                        .zip(values)
-                        .filter_map(|(k, v)| v.as_ref().map(|v| (k, v)))
-                        .collect();
-
-                    let bindings = match map.len() {
-                        0 => DatumTupleRef::Empty,
-                        1 => {
-                            let (key, payload) = map.into_iter().next().unwrap();
-                            DatumTupleRef::SingleKey(key, payload)
-                        }
-                        _ => DatumTupleRef::Bindings(&map),
-                    };
-
-                    exprs.iter().all(|expr| {
-                        matches!(expr.evaluate(&bindings, ctx).as_ref(), Value::Boolean(true))
-                    })
+                    self.filter_matches(exprs, names.iter().copied().zip(elements), ctx)
                 });
             }
         }
@@ -336,7 +342,7 @@ impl GraphFilter<SimpleGraphTypes> for SimpleGraphEngine {
     }
 }
 
-impl SimpleGraphEngine {
+impl SimpleGraphEngine<'_> {
     #[inline]
     fn triple_matches(
         &self,
@@ -375,32 +381,12 @@ impl SimpleGraphEngine {
                 let resolver = self.binder.borrow();
                 let (bl, be, br) = binders;
                 let Triple { lhs, e, rhs } = triple;
-                let (lv, ev, rv) = (
-                    &self.graph.nodes[lhs.0].value,
-                    &self.graph.edges[e.0].value,
-                    &self.graph.nodes[rhs.0].value,
-                );
-
-                let map: HashMap<_, _> = [(bl, lv), (be, ev), (br, rv)]
-                    .into_iter()
-                    .filter_map(|(k, v)| {
-                        v.as_ref()
-                            .map(|v| (Cow::Borrowed(resolver.resolve(&k.0)), v))
-                    })
-                    .collect();
-
-                let bindings = match map.len() {
-                    0 => DatumTupleRef::Empty,
-                    1 => {
-                        let (key, payload) = map.into_iter().next().unwrap();
-                        DatumTupleRef::SingleKey(key, payload)
-                    }
-                    _ => DatumTupleRef::Bindings(&map),
-                };
-
-                exprs.iter().all(|expr| {
-                    matches!(expr.evaluate(&bindings, ctx).as_ref(), Value::Boolean(true))
-                })
+                let bound = [
+                    (resolver.resolve(&bl.0), ElementRef::Node(*lhs)),
+                    (resolver.resolve(&be.0), ElementRef::Edge(*e)),
+                    (resolver.resolve(&br.0), ElementRef::Node(*rhs)),
+                ];
+                self.filter_matches(exprs, bound, ctx)
             }
         }
     }
@@ -460,16 +446,8 @@ impl SimpleGraphEngine {
             ValueFilter::Always => true,
             ValueFilter::Filter(exprs) => {
                 let resolver = self.binder.borrow();
-                let bindings = match &self.graph.nodes[node.0].value {
-                    None => DatumTupleRef::Empty,
-                    Some(payload) => {
-                        let key = resolver.resolve(&binder.0);
-                        DatumTupleRef::SingleKey(key.into(), payload)
-                    }
-                };
-                exprs.iter().all(|expr| {
-                    matches!(expr.evaluate(&bindings, ctx).as_ref(), Value::Boolean(true))
-                })
+                let bound = [(resolver.resolve(&binder.0), ElementRef::Node(*node))];
+                self.filter_matches(exprs, bound, ctx)
             }
         }
     }
@@ -529,16 +507,8 @@ impl SimpleGraphEngine {
             ValueFilter::Always => true,
             ValueFilter::Filter(exprs) => {
                 let resolver = self.binder.borrow();
-                let bindings = match &self.graph.edges[edge.0].value {
-                    None => DatumTupleRef::Empty,
-                    Some(payload) => {
-                        let key = resolver.resolve(&binder.0);
-                        DatumTupleRef::SingleKey(key.into(), payload)
-                    }
-                };
-                exprs.iter().all(|expr| {
-                    matches!(expr.evaluate(&bindings, ctx).as_ref(), Value::Boolean(true))
-                })
+                let bound = [(resolver.resolve(&binder.0), ElementRef::Edge(*edge))];
+                self.filter_matches(exprs, bound, ctx)
             }
         }
     }

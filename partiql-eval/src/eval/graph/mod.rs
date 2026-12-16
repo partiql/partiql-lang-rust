@@ -1,3 +1,4 @@
+pub(crate) mod binding;
 pub(crate) mod engine;
 pub(crate) mod evaluator;
 pub(crate) mod plan;
