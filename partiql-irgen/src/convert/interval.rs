@@ -207,13 +207,15 @@ fn check(first: Vec<Node<'_>>) -> Result<(), IntervalError> {
             // built by hand), is an invalid type, as in a `CAST` target: at the top of the type,
             // and in a `MAP` key or value type, the one place parsed text puts a character string
             // type under another type.
-            Node::Type(ast::Type::CharacterType(Some(n))) if !super::types::is_valid_length(*n) => {
+            Node::Type(ast::Type::CharacterType(Some(n)))
+                if !super::types::is_valid_length(u64::from(*n)) =>
+            {
                 return Err(IntervalError::Invalid(super::types::length_out_of_range(
                     "CHAR",
                 )))
             }
             Node::Type(ast::Type::CharacterVaryingType(Some(n)))
-                if !super::types::is_valid_length(*n) =>
+                if !super::types::is_valid_length(u64::from(*n)) =>
             {
                 return Err(IntervalError::Invalid(super::types::length_out_of_range(
                     "VARCHAR",

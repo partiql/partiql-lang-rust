@@ -14,10 +14,11 @@
 //!   `TIMESTAMP [(p)] [WITH TIME ZONE]`: precision 6;
 //! - `STRUCT` and `TUPLE`: an open struct; `LIST`: an array; `BAG`: a bag (of `DYNAMIC`).
 //!
-//! A parameter left out is marked unspecified ([`TypeParams`]). An interval qualifier, also in
-//! a `MAP` type and in a type argument (`foo(INT, INTERVAL YEAR TO DAY)`), is checked first
-//! ([`super::interval`]). Other types are not handled yet: intervals and maps, once their
-//! qualifiers are checked, and `ANY`, `SYMBOL` and user-defined types.
+//! A parameter left out is marked unspecified ([`TypeParams`]). An interval qualifier and a
+//! character string length (1 to 2147483647), also in a `MAP` type and in a type argument
+//! (`foo(INT, INTERVAL YEAR TO DAY)`), are checked first ([`super::interval`]). Other types are
+//! not handled yet: intervals and maps, once their qualifiers and lengths are checked, and `ANY`,
+//! `SYMBOL` and user-defined types.
 
 use partiql_ast::ast;
 
@@ -239,9 +240,9 @@ fn named(name: &str, params: &[u64]) -> Result<PartiqlShape, TypeError> {
     }
 }
 
-/// Whether `n` is a valid character string length, 1 to [`MAX_LENGTH`].
-pub(super) fn is_valid_length(n: u32) -> bool {
-    (1..=MAX_LENGTH).contains(&u64::from(n))
+/// Whether `n` is a valid string length, 1 to [`MAX_LENGTH`]: the one place the range is written.
+pub(super) fn is_valid_length(n: u64) -> bool {
+    (1..=MAX_LENGTH).contains(&n)
 }
 
 /// The error for a string type `name` whose length is outside 1 to [`MAX_LENGTH`]. A character
@@ -263,7 +264,7 @@ fn length(
             ty(default),
             TypeParams::default().with_unspecified_length(true),
         )),
-        [n] if (1..=MAX_LENGTH).contains(n) => Ok(PartiqlShape::of(ty(*n as usize))),
+        [n] if is_valid_length(*n) => Ok(PartiqlShape::of(ty(*n as usize))),
         [_] => Err(TypeError::Invalid(length_out_of_range(name))),
         _ => Err(TypeError::Invalid(format!("{name} takes one length"))),
     }
