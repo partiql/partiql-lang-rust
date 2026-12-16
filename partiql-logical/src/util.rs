@@ -19,9 +19,7 @@ impl From<Value> for Lit {
             Value::Blob(_bytes) => {
                 todo!("Value to Lit: Blob")
             }
-            Value::DateTime(_dt) => {
-                todo!("Value to Lit: DateTime")
-            }
+            Value::DateTime(dt) => Lit::DateTime(*dt),
             Value::List(list) => (*list).into(),
             Value::Bag(bag) => (*bag).into(),
             Value::Tuple(tuple) => (*tuple).into(),
@@ -134,5 +132,20 @@ impl From<u64> for Lit {
     #[inline]
     fn from(n: u64) -> Self {
         (n as usize).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Lit;
+    use partiql_value::{DateTime, Value};
+
+    #[test]
+    fn datetime_value_to_lit() {
+        let dt = DateTime::from_hms(12, 30, 45);
+        assert_eq!(
+            Lit::from(Value::DateTime(Box::new(dt.clone()))),
+            Lit::DateTime(dt)
+        );
     }
 }

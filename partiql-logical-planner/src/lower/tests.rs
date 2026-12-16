@@ -1224,3 +1224,45 @@ fn malformed_datetime_literal_error_quotes_a_clipped_escaped_text() {
     );
     assert_eq!(literal("DATE '2021\n02'"), "'2021\\n02'");
 }
+
+// A written precision rounds the fraction, half up, carrying on.
+#[test]
+fn datetime_literal_precision_rounds_the_fraction() {
+    use partiql_value::DateTime;
+    let nz = |m| std::num::NonZeroU8::new(m).unwrap();
+    for (expr, value) in [
+        (
+            "TIME (2) '01:23:45.678'",
+            DateTime::from_hms_nano(1, 23, 45, 680_000_000),
+        ),
+        (
+            "TIME (2) WITH TIME ZONE '01:23:45.678-06:30'",
+            DateTime::from_hms_nano_tz(1, 23, 45, 680_000_000, Some(-6), Some(-30)),
+        ),
+        ("TIME (0) '12:30:45.4'", DateTime::from_hms(12, 30, 45)),
+        ("TIME (0) '12:59:59.5'", DateTime::from_hms(13, 0, 0)),
+        // Past midnight, a time of day wraps.
+        ("TIME (1) '23:59:59.96'", DateTime::from_hms(0, 0, 0)),
+        (
+            "TIME (9) '12:30:45.123456789'",
+            DateTime::from_hms_nano(12, 30, 45, 123_456_789),
+        ),
+        (
+            "TIMESTAMP (1) '2024-12-31 23:59:59.96'",
+            DateTime::from_ymdhms_nano_offset_minutes(2025, nz(1), 1, 0, 0, 0, 0, None),
+        ),
+        (
+            "TIMESTAMP (3) '2024-02-28 23:59:59.9999+01:00'",
+            DateTime::from_ymdhms_nano_offset_minutes(2024, nz(2), 29, 0, 0, 0, 0, Some(60)),
+        ),
+    ] {
+        let lowered = lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+        assert_eq!(
+            lowered,
+            ValueExpr::Lit(Box::new(logical::Lit::DateTime(value))),
+            "{expr}"
+        );
+    }
+    let errs = lower_item("TIMESTAMP (0) '9999-12-31 23:59:59.5'").expect_err("past 9999");
+    assert_matches!(errs.as_slice(), [AstTransformError::Literal { .. }]);
+}

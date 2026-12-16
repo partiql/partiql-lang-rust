@@ -183,3 +183,17 @@ fn ion_operand() {
     both("`[2021-02-28T]` IS NOT TIMESTAMP", true.into());
     both("`1 2` IS DATE", false.into());
 }
+
+// A written precision rounds the fraction; without one, all nine digits are kept.
+#[test]
+fn literal_precision() {
+    both("TIME (2) '01:23:45.678' = TIME '01:23:45.68'", true.into());
+    both(
+        "EXTRACT(SECOND FROM TIME (2) '01:23:45.678') = 45.68",
+        true.into(),
+    );
+    both(
+        "TIME '12:30:45.1234567' = TIME '12:30:45.1234568'",
+        false.into(),
+    );
+}

@@ -1578,12 +1578,14 @@ impl Program {
                     _ if is_null_or_missing(av) || is_null_or_missing(bv) => ValueRef::Null,
                     (ValueRef::I64(x), ValueRef::I64(y)) => ValueRef::I64(x & y),
                     // The reference results coerce a DECIMAL, REAL or DOUBLE PRECISION
-                    // operand to a BIGINT; that coercion is not implemented.
-                    _ if number(&av) && number(&bv) => {
+                    // operand to a BIGINT; that coercion is not implemented: an error in strict
+                    // mode, MISSING in permissive mode, as in the tree-walking evaluator.
+                    _ if number(&av) && number(&bv) && *strict => {
                         return Err(EngineError::UnsupportedExpr(
                             "`&` of a DECIMAL, REAL or DOUBLE PRECISION operand".to_string(),
                         ))
                     }
+                    _ if number(&av) && number(&bv) => ValueRef::Missing,
                     _ if *strict => {
                         return Err(EngineError::TypeError(format!(
                             "& of a value that is no number: {} and {}",
@@ -2881,11 +2883,22 @@ pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
     })
 }
 
-/// A datetime literal's value, its fraction of a second rounded to microseconds (truncated
-/// instead where rounding would pass the year 9999).
+/// A datetime literal's value. The VM holds a fraction of a second to the microsecond: a literal
+/// with a finer fraction is unsupported, rather than rounded.
 fn datetime_to_value(dt: &partiql_value::DateTime) -> Result<ValueOwned> {
     use crate::value::{Date, Offset, Time, Timestamp, MAX_PRECISION};
     use partiql_value::DateTime as D;
+    let nanos = match dt {
+        D::Time(t) | D::TimeWithTz(t, _) => t.nanosecond(),
+        D::Timestamp(ts) => ts.nanosecond(),
+        D::TimestampWithTz(ts) => ts.nanosecond(),
+        _ => 0,
+    };
+    if nanos % 1_000 != 0 {
+        return Err(EngineError::UnsupportedExpr(format!(
+            "a datetime literal with a fraction of a second finer than microseconds: {dt:?}"
+        )));
+    }
     let precision = |nanos: u32| if nanos == 0 { 0 } else { MAX_PRECISION };
     // An offset with seconds is none the VM holds.
     let offset = |minutes: i16, seconds: i8| match seconds {
@@ -2894,17 +2907,8 @@ fn datetime_to_value(dt: &partiql_value::DateTime) -> Result<ValueOwned> {
     };
     let timestamp = |(y, mo, d): (i32, u8, u8), hms: (u8, u8, u8), nanos: u32, offset: Offset| {
         let date = Date::from_ymd(y, mo, d)?;
-        let rounded = Timestamp::from_local_nano(date, hms, nanos, offset, precision(nanos))?;
-        match rounded.local().0.ymd().0 > 9999 {
-            true => Timestamp::from_local_nano(
-                date,
-                hms,
-                nanos / 1_000 * 1_000,
-                offset,
-                precision(nanos),
-            ),
-            false => Some(rounded),
-        }
+        // Whole microseconds: nothing to round.
+        Timestamp::from_local_nano(date, hms, nanos, offset, precision(nanos))
     };
     let value = match dt {
         D::Date(d) => Date::from_ymd(d.year(), u8::from(d.month()), d.day()).map(ValueOwned::Date),

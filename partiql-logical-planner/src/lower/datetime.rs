@@ -10,8 +10,11 @@
 //! - `TIMESTAMP 'YYYY-MM-DD hh:mm:ss[.f]'`, one whitespace character between the date and the
 //!   time, with an offset as for `TIME`.
 //!
-//! A precision from 0 to 9 may be written; the value keeps the fraction as written (its digits
-//! past the ninth dropped), which the plan's value carries without the precision. Text not of
+//! A precision from 0 to 9 may be written; the fraction is then rounded, half up, to that many
+//! digits (`TIME (2) '01:23:45.678'` is `01:23:45.68`), carrying into the seconds and on (a
+//! `TIME` past midnight wraps to `00:00:00`; a `TIMESTAMP` moves to the next day). Without one,
+//! the value keeps the fraction as written, its digits past the ninth dropped. The plan's value
+//! carries no precision. Text not of
 //! these forms, a date or time that does not exist (`2023-02-29`, `24:00:00`), an offset of
 //! `-00:00` and an offset beyond 18 hours are literal errors.
 
@@ -36,10 +39,10 @@ enum Zone {
     Without,
 }
 
-/// A datetime type: its form, whether a precision is written, and its time zone clause.
+/// A datetime type: its form, its written precision, and its time zone clause.
 struct Written {
     form: Form,
-    precision: bool,
+    precision: Option<u32>,
     zone: Zone,
 }
 
@@ -86,15 +89,17 @@ fn written(parts: &[CustomTypePart]) -> Result<Option<Written>, DatetimeError> {
         _ => return Ok(None),
     };
     let precision = match params {
-        None => false,
-        Some([CustomTypeParam::Lit(Lit::Int64Lit(0..=9))]) => true,
+        None => None,
+        Some([CustomTypeParam::Lit(Lit::Int64Lit(p @ 0..=9))]) => {
+            Some(u32::try_from(*p).expect("0 to 9"))
+        }
         Some(_) => {
             return Err(DatetimeError::Invalid(
                 "a datetime type takes one precision, from 0 to 9".to_string(),
             ))
         }
     };
-    if form == Form::Date && (precision || zone != Zone::Unwritten) {
+    if form == Form::Date && (precision.is_some() || zone != Zone::Unwritten) {
         return Err(DatetimeError::Invalid(
             "DATE takes no precision and no time zone".to_string(),
         ));
@@ -121,7 +126,7 @@ pub(super) fn is_type(ty: &ast::Type) -> Result<Type, DatetimeError> {
     if w.zone == Zone::With {
         return nyi("IS TIME WITH TIME ZONE and IS TIMESTAMP WITH TIME ZONE");
     }
-    if w.precision {
+    if w.precision.is_some() {
         return nyi("IS TIME (<precision>) and IS TIMESTAMP (<precision>)");
     }
     Ok(match w.form {
@@ -156,7 +161,11 @@ pub(super) fn literal(
             DateTime::from_ymd(y, m, d)
         }
         Form::Time => {
-            let t = time(text.as_bytes()).ok_or_else(|| invalid("not a TIME"))?;
+            let mut t = time(text.as_bytes()).ok_or_else(|| invalid("not a TIME"))?;
+            if let Some(p) = w.precision {
+                // Past midnight, a time of day wraps.
+                round_fraction(&mut t, p);
+            }
             match offset(&t)? {
                 None => DateTime::from_hms_nano(t.hour, t.minute, t.second, t.nanos),
                 Some(minutes) => DateTime::from_hms_nano_tz(
@@ -175,7 +184,14 @@ pub(super) fn literal(
             let parsed = (b.len() > 11 && is_space(b[10]))
                 .then(|| Some((date(&b[..10])?, time(&b[11..])?)))
                 .flatten();
-            let ((y, mo, d), t) = parsed.ok_or_else(|| invalid("not a TIMESTAMP"))?;
+            let ((mut y, mut mo, mut d), mut t) =
+                parsed.ok_or_else(|| invalid("not a TIMESTAMP"))?;
+            if let Some(p) = w.precision {
+                if round_fraction(&mut t, p) {
+                    (y, mo, d) =
+                        next_day(y, mo, d).ok_or_else(|| invalid("rounded past the year 9999"))?;
+                }
+            }
             let offset = offset(&t)?;
             DateTime::from_ymdhms_nano_offset_minutes(
                 y, mo, d, t.hour, t.minute, t.second, t.nanos, offset,
@@ -211,6 +227,46 @@ struct Time {
     second: u8,
     nanos: u32,
     offset: Option<i32>,
+}
+
+/// Rounds `t`'s fraction, half up, to `p` digits (0 to 9), carrying into its seconds, minutes
+/// and hours; whether the carry passed midnight (the hour then wraps to 0).
+fn round_fraction(t: &mut Time, p: u32) -> bool {
+    let unit = 10u32.pow(9 - p);
+    // `nanos` < 10^9 and `unit` <= 10^9, so the sum stays below 2 * 10^9.
+    let rounded = (t.nanos + unit / 2) / unit * unit;
+    if rounded < 1_000_000_000 {
+        t.nanos = rounded;
+        return false;
+    }
+    t.nanos = 0;
+    t.second += 1;
+    if t.second == 60 {
+        t.second = 0;
+        t.minute += 1;
+        if t.minute == 60 {
+            t.minute = 0;
+            t.hour += 1;
+            if t.hour == 24 {
+                t.hour = 0;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The day after `y-m-d`, if it is in the year 9999 or before.
+fn next_day(y: i32, m: NonZeroU8, d: u8) -> Option<(i32, NonZeroU8, u8)> {
+    if d < days_in_month(y, m.get()) {
+        Some((y, m, d + 1))
+    } else if m.get() < 12 {
+        Some((y, NonZeroU8::new(m.get() + 1)?, 1))
+    } else if y < 9999 {
+        Some((y + 1, NonZeroU8::new(1)?, 1))
+    } else {
+        None
+    }
 }
 
 /// `YYYY-MM-DD`, a date that exists, of the years 0 to 9999.

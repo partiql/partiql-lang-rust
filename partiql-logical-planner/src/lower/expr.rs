@@ -123,8 +123,9 @@ impl Lowerer<'_> {
                 let is_type_ty = match datetime::is_type(&is_type.node.ty) {
                     Ok(ty) => ty,
                     Err(DatetimeError::NotYetImplemented(what)) => return Err(nyi(&what)),
+                    // The parser rejects these forms; a query error, should one get here.
                     Err(DatetimeError::Invalid(why)) => {
-                        return Err(AstTransformError::IllegalState(why))
+                        return Err(AstTransformError::Unknown(why))
                     }
                 };
                 ValueExpr::IsTypeExpr(IsTypeExpr {

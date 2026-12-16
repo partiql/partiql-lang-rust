@@ -842,16 +842,17 @@ fn strict_error(query: &str) -> String {
     error_in(query, EvaluationMode::Strict)
 }
 
-/// The error a query (over no tables) raises in `mode`.
+/// The error a query (over no tables) raises in `mode`, when compiled or when run.
 fn error_in(query: &str, mode: EvaluationMode) -> String {
     let parsed = Parser::default().parse(query).expect("parse failed");
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
     let logical = planner.lower(&parsed).expect("lower failed");
     let context = CompilationContext::new();
-    let compiled = PlanCompiler::new(&context, mode)
-        .compile(&logical)
-        .expect("compile failed");
+    let compiled = match PlanCompiler::new(&context, mode).compile(&logical) {
+        Ok(compiled) => compiled,
+        Err(err) => return format!("compile: {err:?}"),
+    };
     let mut vm = PartiQLVM::new(compiled, &ExecutionContext::new()).expect("VM creation failed");
     let ExecutionResult::Query(mut iter) = vm.execute().expect("execute failed");
     // The error may follow rows (a set operator's right operand fails after its left's rows)
@@ -1638,15 +1639,15 @@ fn bitwise_and() {
     assert_vm_eval("'a' & 3", &[], "$missing::null");
     let err = strict_error("'a' & 3");
     assert!(err.contains("no number"), "{err}");
-    // The coercion of other numbers to BIGINT is not implemented: an error in both modes.
-    for query in ["1.5 & 3", "3 & 2e0"] {
-        for mode in [EvaluationMode::Strict, EvaluationMode::Permissive] {
-            let err = error_in(query, mode);
-            assert!(
-                err.contains("UnsupportedExpr") && err.contains("DECIMAL"),
-                "{query}: {err}"
-            );
-        }
+    // The coercion of other numbers to BIGINT is not implemented: an error in strict mode,
+    // MISSING in permissive mode, as in the tree-walking evaluator.
+    for query in ["1.5 & 3", "3 & 2e0", "99999999999999999999 & 1"] {
+        let err = strict_error(query);
+        assert!(
+            err.contains("UnsupportedExpr") && err.contains("DECIMAL"),
+            "{query}: {err}"
+        );
+        assert_vm_eval(query, &[], "$missing::null");
     }
 }
 
@@ -1659,4 +1660,27 @@ fn is_datetime_type_of_ion_values() {
     assert_vm_both("`null` IS TIME", "null");
     assert_vm_both("`{a: 2021-02-28T}` IS TIMESTAMP", "false");
     assert_vm_both("`[2021-02-28T]` IS NOT TIMESTAMP", "true");
+}
+
+/// The VM holds a fraction of a second to the microsecond: a datetime literal with a finer one
+/// is unsupported, rather than rounded (which could move a timestamp to the next day). A written
+/// precision rounds the fraction first.
+#[test]
+fn datetime_literal_fractions() {
+    for query in [
+        "TIMESTAMP '2024-12-31 23:59:59.999999999'",
+        "TIME '01:01:01.111111111'",
+        "TIME WITH TIME ZONE '23:59:59.9999999+01:00'",
+    ] {
+        for mode in [EvaluationMode::Strict, EvaluationMode::Permissive] {
+            let err = error_in(query, mode);
+            assert!(err.contains("finer than microseconds"), "{query}: {err}");
+        }
+    }
+    assert_vm_both("TIME '01:01:01.123456' = TIME '01:01:01.123456'", "true");
+    assert_vm_both("TIME (2) '01:23:45.678' = TIME '01:23:45.68'", "true");
+    assert_vm_both(
+        "TIMESTAMP (6) '2024-12-31 23:59:59.9999999' = TIMESTAMP '2025-01-01 00:00:00'",
+        "true",
+    );
 }
