@@ -2334,7 +2334,7 @@ fn a_lateral_path_variable_is_per_outer_row() {
 }
 
 #[test]
-fn the_hld_chain_with_a_path_variable() {
+fn a_chain_walked_with_a_path_variable() {
     // The chain walk of `a_chain_walked_with_a_bounded_quantifier`, with the hop count from
     // PATH_LENGTH: the head, then each of the 50 decisions after it.
     let chain = || {
@@ -2365,8 +2365,8 @@ fn the_hld_chain_with_a_path_variable() {
 
 #[test]
 fn path_variable_errors() {
-    // E33 comes first in the (g MATCH ...) form, so the other path variable errors are
-    // checked in GRAPH_TABLE.
+    // In the (g MATCH ...) form a path variable is an error on its own, so the other path
+    // variable errors are checked in GRAPH_TABLE.
     let gt = |pattern: &str, columns: &str| {
         format!("SELECT * FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS ({columns})) AS r")
     };
@@ -2417,14 +2417,22 @@ fn a_hand_built_path_variable_is_refused() {
     let parsed = parse(query).expect("parse");
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     type Edit = fn(&mut partiql_logical::GraphMatchExpr);
-    let edits: [(Edit, &str); 4] = [
+    let edits: [(Edit, &str); 5] = [
+        (
+            |m| {
+                m.variables.push("q".into());
+                m.paths
+                    .push(partiql_logical::GraphPathVariable::new(4, 0));
+            },
+            "invalid graph plan: path variable `q` names path pattern 1, which an earlier path variable names or follows",
+        ),
         (
             |m| m.paths[0].pattern = 1,
             "invalid graph plan: path variable `p` names path pattern 2, but the match has 1",
         ),
         (
             |m| m.paths[0].variable = 0,
-            "invalid graph plan: path variable 0 is not after the 3 element variables of the match",
+            "invalid graph plan: path variable 0 is not at position 3, after the 3 element variables of the match",
         ),
         (
             |m| {
@@ -2444,7 +2452,7 @@ fn a_hand_built_path_variable_is_refused() {
                     }
                 }
             },
-            "invalid graph plan: argument 1 of a graph element function names `e`, which is not an element variable",
+            "invalid graph plan: argument 1 of ELEMENT_ID names `e`, which is not an element variable",
         ),
     ];
     for strict in [false, true] {

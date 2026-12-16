@@ -217,11 +217,11 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                                 for ((name, _), list) in groups.iter().zip(&lists) {
                                     match_bindings.bind_group(name, list);
                                 }
+                                // A path pattern with no path in the row leaves its path
+                                // variable unbound, so PATH_LENGTH reports it.
                                 for (variable, pattern) in &self.paths {
-                                    if let (Some(name), Some(edges)) =
-                                        (self.declared.get(*variable), lengths.get(*pattern))
-                                    {
-                                        match_bindings.bind_path(name, *edges);
+                                    if let Some(Some(edges)) = lengths.get(*pattern) {
+                                        match_bindings.bind_path(*variable, *edges);
                                     }
                                 }
                                 let mut row = Tuple::new();

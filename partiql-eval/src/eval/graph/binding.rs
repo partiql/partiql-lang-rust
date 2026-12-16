@@ -100,11 +100,11 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
         }
     }
 
-    /// Binds the path variable `name` to a path of `edges` edges.
-    pub(crate) fn bind_path(&mut self, name: &'g str, edges: usize) {
-        match self.vars.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, binding)) => *binding = VarBinding::Path(edges),
-            None => self.vars.push((name, VarBinding::Path(edges))),
+    /// Binds the `var`th declared variable, a path variable, to a path of `edges` edges. An
+    /// index past the declared variables binds nothing; planning checks every index.
+    pub(crate) fn bind_path(&mut self, var: usize, edges: usize) {
+        if let Some((_, binding)) = self.vars.get_mut(var) {
+            *binding = VarBinding::Path(edges);
         }
     }
 
@@ -277,7 +277,7 @@ mod tests {
         let outer = DatumTupleRef::Tuple(&outer_tuple);
         let mut mb = MatchBindings::new(&g, &declared, &outer);
         mb.bind("x", ElementRef::Node(GNodeId(0)));
-        mb.bind_path("p", 3);
+        mb.bind_path(1, 3);
         assert_eq!(
             mb.get_val(&name("p")).expect("declared").into_owned(),
             Value::Missing

@@ -32,12 +32,6 @@ pub(crate) enum ElementFn {
     IsSourceOf,
     /// Whether the node is the edge's destination (§8.4).
     IsDestinationOf,
-    /// The number of edges of a path variable's path (§6.10).
-    ///
-    /// SQL/PGQ leaves its type to the implementation (IV123), as an exact numeric with scale 0
-    /// (§6.10 SR 2). PartiQL uses INT8, as `COUNT` does. A path pattern always matches a vertex
-    /// (§10.6 SR 15), so the null value of §6.10 GR 2)b) never arises.
-    PathLength,
 }
 
 /// An element function or predicate applied to element variables of the current match.
@@ -89,26 +83,6 @@ impl EvalExpr for EvalGraphElementCall {
         'c: 'a,
         'a: 'o,
     {
-        if let ElementFn::PathLength = self.func {
-            let Some((name, var)) = self.args.first() else {
-                return no_binding(ctx, "argument 1");
-            };
-            let Some(path) = bindings.graph_path(*var) else {
-                ctx.add_error(EvaluationError::IllegalState(format!(
-                    "path variable `{name}` has no path binding"
-                )));
-                return Cow::Owned(Value::Missing);
-            };
-            return match i64::try_from(path.edge_count()) {
-                Ok(edges) => Cow::Owned(Value::Integer(edges)),
-                Err(_) => {
-                    ctx.add_error(EvaluationError::IllegalState(format!(
-                        "path variable `{name}` has more edges than PATH_LENGTH can count"
-                    )));
-                    Cow::Owned(Value::Missing)
-                }
-            };
-        }
         let mut found: SmallVec<[GElemBinding<'a>; INLINE_ARGS]> = SmallVec::new();
         for (name, var) in &self.args {
             match bindings.graph_element(*var) {
@@ -171,8 +145,6 @@ impl EvalExpr for EvalGraphElementCall {
             // The arguments are unconditional singletons (§8.5, §8.6 SR 1), so each is bound.
             // Planning rejects `?` and path unions, the only sources of conditional singletons;
             // when they are planned, the graph pass must reject SAME and ALL_DIFFERENT on them.
-            // Evaluated above, from its path binding.
-            ElementFn::PathLength => Value::Missing,
             ElementFn::Same | ElementFn::AllDifferent => {
                 let mut elems: SmallVec<[GElemRef; INLINE_ARGS]> = SmallVec::new();
                 for ((name, _), binding) in self.args.iter().zip(&found) {
@@ -188,6 +160,54 @@ impl EvalExpr for EvalGraphElementCall {
             }
         };
         Cow::Owned(value)
+    }
+}
+
+/// `PATH_LENGTH(p)` (§6.10): the number of edges of the path that the path variable `p` of the
+/// current match binds.
+///
+/// SQL/PGQ leaves its type to the implementation (IV123), as an exact numeric with scale 0
+/// (§6.10 SR 2). PartiQL uses INT8, as `COUNT` does. A path pattern always matches a vertex
+/// (§10.6 SR 15), so the null value of §6.10 GR 2)b) never arises.
+#[derive(Debug)]
+pub(crate) struct EvalPathLength {
+    /// The path variable's name, for errors, and its index among the match's variables.
+    name: String,
+    var: GraphVarIndex,
+}
+
+impl EvalPathLength {
+    pub(crate) fn new(name: String, var: GraphVarIndex) -> Self {
+        EvalPathLength { name, var }
+    }
+}
+
+impl EvalExpr for EvalPathLength {
+    fn evaluate<'a, 'c, 'o>(
+        &'a self,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'o, Value>
+    where
+        'c: 'a,
+        'a: 'o,
+    {
+        let name = &self.name;
+        let Some(path) = bindings.graph_path(self.var) else {
+            ctx.add_error(EvaluationError::IllegalState(format!(
+                "path variable `{name}` has no path binding"
+            )));
+            return Cow::Owned(Value::Missing);
+        };
+        match i64::try_from(path.edge_count()) {
+            Ok(edges) => Cow::Owned(Value::Integer(edges)),
+            Err(_) => {
+                ctx.add_error(EvaluationError::IllegalState(format!(
+                    "path variable `{name}` has more edges than PATH_LENGTH can count"
+                )));
+                Cow::Owned(Value::Missing)
+            }
+        }
     }
 }
 
@@ -286,12 +306,9 @@ mod tests {
         let outer = DatumTupleRef::Empty;
         let mut mb = MatchBindings::new(&g, &declared, &outer);
         mb.bind("x", ElementRef::Node(GNodeId(0)));
-        mb.bind_path("p", 2);
+        mb.bind_path(1, 2);
         let run = |var: usize| {
-            let call = EvalGraphElementCall::new(
-                ElementFn::PathLength,
-                vec![(declared[var].clone(), GraphVarIndex(var))],
-            );
+            let call = EvalPathLength::new(declared[var].clone(), GraphVarIndex(var));
             let ctx = context();
             let value = call.evaluate(&mb, &ctx).into_owned();
             let errors: Vec<String> = ctx.errors().iter().map(|e| e.to_string()).collect();

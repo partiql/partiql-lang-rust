@@ -11,8 +11,8 @@ use crate::eval::expr::{
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
     EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch, EvalIsTypeExpr,
     EvalLikeMatch, EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary,
-    EvalOpUnary, EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr,
-    EvalVarRef,
+    EvalOpUnary, EvalPath, EvalPathLength, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn,
+    EvalTupleExpr, EvalVarRef,
 };
 use crate::eval::graph::plan::ValueFilter;
 use crate::eval::graph::string_graph::StringGraphTypes;
@@ -589,10 +589,19 @@ impl<'c> EvaluatorPlanner<'c> {
                 ("graphmatch expr", expr)
             }
             ValueExpr::GraphElementCall(call) => {
-                if let Some(&(elements, total)) = self.graph_scopes.last() {
-                    if let Err(e) = check_graph_args(call, elements, total) {
-                        return self.err(e);
-                    }
+                if let Err(e) = check_graph_args(call, self.graph_scopes.last().copied()) {
+                    return self.err(e);
+                }
+                if call.func == logical::GraphElementFn::PathLength {
+                    let Some(arg) = call.args.first() else {
+                        return self.err(PlanningError::IllegalState(
+                            "invalid graph plan: PATH_LENGTH has no argument".into(),
+                        ));
+                    };
+                    return Box::new(EvalPathLength::new(
+                        arg.name.clone(),
+                        GraphVarIndex(arg.index),
+                    ));
                 }
                 let args = call
                     .args
@@ -615,7 +624,6 @@ impl<'c> EvaluatorPlanner<'c> {
                     logical::GraphElementFn::IsDirected => ElementFn::IsDirected,
                     logical::GraphElementFn::IsSourceOf => ElementFn::IsSourceOf,
                     logical::GraphElementFn::IsDestinationOf => ElementFn::IsDestinationOf,
-                    logical::GraphElementFn::PathLength => ElementFn::PathLength,
                     _ => return self.err_nyi("graph element function"),
                 };
                 (
@@ -1315,13 +1323,16 @@ fn check_graph_paths(
             variables.len()
         ));
     };
-    for path in paths {
+    let mut last_pattern = None;
+    for (i, path) in paths.iter().enumerate() {
+        // Path variables follow the element variables, in the order of their patterns.
+        let expected = elements.saturating_add(i);
         let Some(name) = variables
             .get(path.variable)
-            .filter(|_| path.variable >= elements)
+            .filter(|_| path.variable == expected)
         else {
             return invalid(format!(
-                "path variable {} is not after the {elements} element variables of the match",
+                "path variable {} is not at position {expected}, after the {elements} element variables of the match",
                 path.variable
             ));
         };
@@ -1331,30 +1342,41 @@ fn check_graph_paths(
                 path.pattern.saturating_add(1)
             ));
         }
+        if last_pattern.is_some_and(|last| path.pattern <= last) {
+            return invalid(format!(
+                "path variable `{name}` names path pattern {}, which an earlier path variable names or follows",
+                path.pattern.saturating_add(1)
+            ));
+        }
+        last_pattern = Some(path.pattern);
     }
     Ok(())
 }
 
 /// Checks that each argument of a graph function names the kind of variable it takes:
 /// `PATH_LENGTH` one path variable, at or after position `elements` and before `total`, and every
-/// other function element variables, before position `elements`.
+/// other function element variables, before position `elements`. `scope` is `(elements, total)`
+/// of the innermost graph match, if any; outside one, only the number of arguments is checked.
 fn check_graph_args(
     call: &logical::GraphElementCallExpr,
-    elements: usize,
-    total: usize,
+    scope: Option<(usize, usize)>,
 ) -> Result<(), PlanningError> {
-    let path_length = call.func == logical::GraphElementFn::PathLength;
-    let name = if path_length {
-        "PATH_LENGTH"
-    } else {
-        "a graph element function"
+    let invalid = |msg: String| {
+        Err(PlanningError::IllegalState(format!(
+            "invalid graph plan: {msg}"
+        )))
     };
+    let path_length = call.func == logical::GraphElementFn::PathLength;
+    let name = graph_fn_name(&call.func);
     if path_length && call.args.len() != 1 {
-        return Err(PlanningError::IllegalState(format!(
-            "invalid graph plan: PATH_LENGTH takes one path variable, but has {} arguments",
+        return invalid(format!(
+            "PATH_LENGTH takes one path variable, but has {} arguments",
             call.args.len()
-        )));
+        ));
     }
+    let Some((elements, total)) = scope else {
+        return Ok(());
+    };
     for (i, arg) in call.args.iter().enumerate() {
         let fits = if path_length {
             (elements..total).contains(&arg.index)
@@ -1362,16 +1384,35 @@ fn check_graph_args(
             arg.index < elements
         };
         if !fits {
-            let kind = if path_length { "path" } else { "element" };
-            return Err(PlanningError::IllegalState(format!(
-                "invalid graph plan: argument {} of {name} names `{}`, which is not {} {kind} variable",
+            let kind = if path_length {
+                "a path variable"
+            } else {
+                "an element variable"
+            };
+            return invalid(format!(
+                "argument {} of {name} names `{}`, which is not {kind}",
                 i + 1,
-                arg.name,
-                if path_length { "a" } else { "an" },
-            )));
+                arg.name
+            ));
         }
     }
     Ok(())
+}
+
+/// The name of a graph function, as an error message writes it.
+fn graph_fn_name(func: &logical::GraphElementFn) -> &'static str {
+    match func {
+        logical::GraphElementFn::ElementId => "ELEMENT_ID",
+        logical::GraphElementFn::Same => "SAME",
+        logical::GraphElementFn::AllDifferent => "ALL_DIFFERENT",
+        logical::GraphElementFn::PropertyExists(_) => "PROPERTY_EXISTS",
+        logical::GraphElementFn::IsLabeled(_) => "IS LABELED",
+        logical::GraphElementFn::IsDirected => "IS DIRECTED",
+        logical::GraphElementFn::IsSourceOf => "IS SOURCE OF",
+        logical::GraphElementFn::IsDestinationOf => "IS DESTINATION OF",
+        logical::GraphElementFn::PathLength => "PATH_LENGTH",
+        _ => "a graph function",
+    }
 }
 
 fn plan_lit(lit: &Lit) -> Result<Value, PlanningError> {

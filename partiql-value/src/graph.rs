@@ -220,7 +220,8 @@ impl<'a> GPathBinding<'a> {
         self.edges
     }
 
-    /// The graph the path is in.
+    /// The graph the path is in, which a function that reads the path's elements, rather than
+    /// only its length, needs.
     pub fn graph(&self) -> &'a SimpleGraph {
         self.graph
     }

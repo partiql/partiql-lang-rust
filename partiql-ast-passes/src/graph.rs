@@ -140,7 +140,7 @@ pub fn analyze_graph_match(
         // §4.7.4: a path variable may only be declared once.
         if let Some(earlier) = collector.paths[..i]
             .iter()
-            .find(|e| refers_to(&path.name, &e.name.value))
+            .find(|e| names_clash(&path.name, &e.name))
         {
             errors.push(invalid(format!(
                 "path variable `{}` is declared by path patterns {} and {}; a path variable names one path pattern, so rename one",
@@ -149,12 +149,13 @@ pub fn analyze_graph_match(
                 path.pattern + 1
             )));
         }
-        // Path and element variables are graph pattern variables, named in one namespace
-        // (§5.3), so a reference names one of them. SQL/PGQ does not state this rule; it is a
-        // conservative one, and relaxing it later breaks no query.
-        if let Some(element) = collector.vars.iter().find(|d| {
-            refers_to(&path.name, &d.var.name.value) || refers_to(&d.var.name, &path.name.value)
-        }) {
+        // §4.7.4: in a GRAPH_TABLE an identifier names at most one graph pattern variable, and
+        // path and element variables are both graph pattern variables.
+        if let Some(element) = collector
+            .vars
+            .iter()
+            .find(|d| names_clash(&path.name, &d.var.name))
+        {
             let kind = match element.var.kind {
                 GraphElementKind::Node => "a node variable",
                 GraphElementKind::Edge => "an edge variable",
@@ -729,7 +730,7 @@ impl<'a> Collector<'a> {
             }
             P::Sub(sub) => {
                 // Subpath variables only tell operands of a path multiset alternation apart
-                // (§4.7.5 NOTE 25), which Phase 1 does not have.
+                // (§4.7.4 NOTE 21), which is not supported yet.
                 if sub.node.variable.is_some() && !self.subpath_reported {
                     self.subpath_reported = true;
                     self.errors.push(AstTransformError::NotYetImplemented(
@@ -832,6 +833,18 @@ impl<'s, 'a> RefCheck<'s, 'a> {
         self.paths
             .iter()
             .position(|p| refers_to(name, &p.name.value))
+    }
+
+    /// Marks the variable an argument names, bare or as the root of a path such as `p.x`, as
+    /// reported, so that one wrong argument gives one error.
+    fn mark_reported(&mut self, arg: &Expr) {
+        let root = match arg {
+            Expr::Path(path) => &*path.node.root,
+            other => other,
+        };
+        if let Expr::VarRef(var) = root {
+            self.reported.insert(var.id);
+        }
     }
 
     /// What an argument of a graph function is, for an error message: as [`argument_kind`],
@@ -1003,9 +1016,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
                         self.path_args.insert(var.id);
                     }
                     other => {
-                        if let Expr::VarRef(var) = other {
-                            self.reported.insert(var.id);
-                        }
+                        self.mark_reported(other);
                         self.errors.push(invalid(format!(
                             "the argument of PATH_LENGTH must be a path variable, declared as `p = ...` before a path pattern, but it is {}",
                             self.arg_kind(other)
@@ -1049,9 +1060,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
                     }
                 }
                 other => {
-                    if let Expr::VarRef(var) = other {
-                        self.reported.insert(var.id);
-                    }
+                    self.mark_reported(other);
                     self.errors.push(invalid(format!(
                         "argument {} of {func} must be an element variable, such as `x`, but it is {}",
                         i + 1,
@@ -1697,15 +1706,15 @@ mod tests {
         format!("SELECT 1 FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS ({columns}))")
     }
 
-    fn e30(p: &str) -> String {
+    fn outside_path_length(p: &str) -> String {
         format!("path variable `{p}` can only be used as the argument of PATH_LENGTH, such as `PATH_LENGTH({p})`")
     }
 
-    fn e31(p: &str) -> String {
+    fn in_a_where(p: &str) -> String {
         format!("path variable `{p}` can only be used in COLUMNS: return `PATH_LENGTH({p}) AS len` as a column and filter on `len` outside the GRAPH_TABLE")
     }
 
-    fn e32(kind: &str) -> String {
+    fn not_a_path_variable(kind: &str) -> String {
         format!("the argument of PATH_LENGTH must be a path variable, declared as `p = ...` before a path pattern, but it is {kind}")
     }
 
@@ -1741,12 +1750,27 @@ mod tests {
         .expect("ok");
     }
 
-    /// §4.7.4: a path variable is declared once; and it is not also an element variable.
+    /// §4.7.4: a path variable is declared once, and an identifier names at most one graph
+    /// pattern variable.
     #[test]
     fn path_variable_names() {
         fails_with(
             &gt("p = (a), P = (b)", "a.id AS id"),
             "path variable `p` is declared by path patterns 1 and 2; a path variable names one path pattern, so rename one",
+        );
+        // A quoted name clashes with an unquoted one in either order (§5.2).
+        fails_with(
+            &gt("p = (a), \"P\" = (b)", "a.id AS id"),
+            "path variable `p` is declared by path patterns 1 and 2; a path variable names one path pattern, so rename one",
+        );
+        fails_with(
+            &gt("\"P\" = (a), p = (b)", "a.id AS id"),
+            "path variable `P` is declared by path patterns 1 and 2; a path variable names one path pattern, so rename one",
+        );
+        table(&gt("\"p\" = (a), \"P\" = (b)", "a.id AS id")).expect("distinct quoted names");
+        fails_with(
+            &gt("\"P\" = (p)", "1 AS c"),
+            "variable `P` is declared as a path variable and as a node variable: give them different names",
         );
         for pattern in ["p = (p)", "(p), p = (a)", "p = (a), (p)"] {
             fails_with(
@@ -1765,7 +1789,7 @@ mod tests {
     #[test]
     fn path_variable_references() {
         for column in ["p AS c", "p.x AS c", "p['x'] AS c", "COUNT(p) AS c"] {
-            fails_with(&gt("p = (a) -[e]-> (b)", column), &e30("p"));
+            fails_with(&gt("p = (a) -[e]-> (b)", column), &outside_path_length("p"));
         }
         fails_with(
             &gt("p = (a) -[e]-> (b)", "ELEMENT_ID(p) AS c"),
@@ -1777,16 +1801,19 @@ mod tests {
             "p = (a) -[e]-> (b) WHERE PATH_LENGTH(p) > 1",
             "p = (a) -[e]-> (b) WHERE p IS NULL",
         ] {
-            fails_with(&gt(pattern, "a.id AS id"), &e31("p"));
+            fails_with(&gt(pattern, "a.id AS id"), &in_a_where("p"));
         }
         fails_with(
             &gt("p = (a) -[e]-> (b)", "PATH_LENGTH(e) AS n"),
-            &e32("the edge variable `e`"),
+            &not_a_path_variable("the edge variable `e`"),
         );
-        fails_with(&gt("p = (a)", "PATH_LENGTH(1) AS n"), &e32("a literal"));
+        fails_with(
+            &gt("p = (a)", "PATH_LENGTH(1) AS n"),
+            &not_a_path_variable("a literal"),
+        );
         fails_with(
             &gt("p = (a)", "PATH_LENGTH(t) AS n"),
-            &e32("`t`, which the pattern does not declare"),
+            &not_a_path_variable("`t`, which the pattern does not declare"),
         );
         fails_with(
             &gt("p = (a)", "(SELECT VALUE PATH_LENGTH(p) FROM <<1>>) AS n"),
@@ -1794,7 +1821,9 @@ mod tests {
         );
         // Each mistake is reported once.
         let errors = table(&gt("p = (a)", "PATH_LENGTH(a) AS n")).expect_err("an error");
-        assert_eq!(errors, vec![e32("the node variable `a`")]);
+        assert_eq!(errors, vec![not_a_path_variable("the node variable `a`")]);
+        let errors = table(&gt("p = (a)", "PATH_LENGTH(p.x) AS n")).expect_err("an error");
+        assert_eq!(errors, vec![not_a_path_variable("a path")]);
     }
 
     /// The `(g MATCH ...)` form has no path results (RFC-0033), and no form has subpath
