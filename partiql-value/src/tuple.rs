@@ -7,6 +7,8 @@ use std::hash::{Hash, Hasher};
 use std::iter::{zip, Zip};
 use std::vec;
 
+use crate::canonical;
+use crate::forest;
 use crate::sort::NullSortedValue;
 use crate::{BindingsName, EqualityValue, NullableEq, Value};
 #[cfg(feature = "serde")]
@@ -107,6 +109,10 @@ impl Tuple {
     #[inline]
     pub fn values(&self) -> impl Iterator<Item = &Value> + Clone {
         self.vals.iter()
+    }
+
+    pub(crate) fn values_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        self.vals.iter_mut()
     }
 
     #[inline]
@@ -211,10 +217,12 @@ impl Iterator for Tuple {
     }
 }
 
+/// Tuples are equal when they have the same attributes, in any order, with values equal under
+/// the canonical order of nested values: `eqg` with `NULL` and `MISSING` apart and `NaN` equal
+/// to `NaN`. `Hash` agrees.
 impl PartialEq for Tuple {
     fn eq(&self, other: &Self) -> bool {
-        let wrap = EqualityValue::<true, false, _>;
-        NullableEq::eq(&wrap(self), &wrap(other)) == Value::Boolean(true)
+        self.len() == other.len() && canonical::tuple_cmp(self, other) == Ordering::Equal
     }
 }
 
@@ -226,16 +234,11 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
         if self.0.vals.len() != other.0.vals.len() {
             return Value::Boolean(false);
         }
-        for ((ls, lv), (rs, rv)) in self.0.pairs().sorted().zip(other.0.pairs().sorted()) {
-            if ls != rs {
-                return Value::Boolean(false);
-            }
-            let wrap = EqualityValue::<{ NULLS_EQUAL }, { NAN_EQUAL }, Value>;
-            if NullableEq::eqg(&wrap(lv), &wrap(rv)) != Value::Boolean(true) {
-                return Value::Boolean(false);
-            }
-        }
-        Value::Boolean(true)
+        // Sorted as before: bags with `NullSortedValue<false>`, tuples with `Value::cmp`.
+        let leaf = forest::eqg_leaf::<NAN_EQUAL>;
+        let canon = forest::eqg_canon();
+        let eq = forest::tuple_cmp(self.0, other.0, &leaf, &canon) == Ordering::Equal;
+        Value::Boolean(eq)
     }
 
     #[inline(always)]
@@ -253,10 +256,7 @@ impl PartialOrd for Tuple {
 
 impl Hash for Tuple {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for (k, v) in self.pairs().sorted() {
-            k.hash(state);
-            v.hash(state);
-        }
+        canonical::tuple_hash(self, state);
     }
 }
 
@@ -277,49 +277,17 @@ impl Debug for Tuple {
 
 impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Tuple> {
     fn cmp(&self, other: &Self) -> Ordering {
-        let wrap = NullSortedValue::<{ NULLS_FIRST }, Value>;
-
-        let self_pairs = self.0.pairs();
-        let other_pairs = other.0.pairs();
-        let mut p1 = self_pairs.sorted();
-        let mut p2 = other_pairs.sorted();
-
-        loop {
-            return match (p1.next(), p2.next()) {
-                (None, None) => Ordering::Equal,
-                (Some(_), None) => Ordering::Greater,
-                (None, Some(_)) => Ordering::Less,
-                (Some((ls, lv)), Some((rs, rv))) => match (ls.cmp(rs), wrap(lv).cmp(&wrap(rv))) {
-                    (Ordering::Less, _) => Ordering::Less,
-                    (Ordering::Greater, _) => Ordering::Greater,
-                    (_, Ordering::Less) => Ordering::Less,
-                    (_, Ordering::Greater) => Ordering::Greater,
-                    (_, Ordering::Equal) => continue,
-                },
-            };
-        }
+        let leaf = forest::null_sorted_leaf::<NULLS_FIRST>;
+        forest::tuple_cmp(self.0, other.0, &leaf, &Value::cmp)
     }
 }
 
+/// The order `<` and `ORDER BY` use, not the order of `Eq`: it puts a nested `NULL` with a
+/// nested `MISSING` and compares an integer with a float as floats, so `cmp` can be `Equal`
+/// for two values that are not `==`.
 impl Ord for Tuple {
     fn cmp(&self, other: &Self) -> Ordering {
-        let self_pairs = self.pairs();
-        let other_pairs = other.pairs();
-        let mut p1 = self_pairs.sorted();
-        let mut p2 = other_pairs.sorted();
-
-        loop {
-            return match (p1.next(), p2.next()) {
-                (None, None) => Ordering::Equal,
-                (Some(_), None) => Ordering::Greater,
-                (None, Some(_)) => Ordering::Less,
-                (Some(lv), Some(rv)) => match lv.cmp(&rv) {
-                    Ordering::Less => Ordering::Less,
-                    Ordering::Greater => Ordering::Greater,
-                    Ordering::Equal => continue,
-                },
-            };
-        }
+        forest::tuple_cmp(self, other, &Value::cmp, &Value::cmp)
     }
 }
 
