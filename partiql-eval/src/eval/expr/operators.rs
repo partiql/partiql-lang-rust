@@ -267,8 +267,10 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Exp => Err(BindError::NotYetImplemented("exp".to_string())),
             EvalOpBinary::BitwiseAnd => {
                 // NULL and MISSING propagate and a non-number is a mismatch, as for the other
-                // arithmetic operators. The reference results coerce an operand of a DECIMAL,
-                // REAL or DOUBLE PRECISION value to a BIGINT; that coercion is not implemented.
+                // arithmetic operators.
+                // TODO: the reference results coerce a DECIMAL, REAL or DOUBLE PRECISION operand
+                // to a BIGINT (a DECIMAL rounded half to even, out of range an error) and AND the
+                // BIGINTs; until a case pins that, such an operand is not implemented.
                 let nums = type_numeric!(&mut bld);
                 EvalExprWrapper::create_checked::<{ STRICT }, 2, MathCheck<STRICT>>(
                     BinaryValueExpr::default(),

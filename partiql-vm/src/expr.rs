@@ -1588,22 +1588,26 @@ impl Program {
                 // strict mode an error. Otherwise an unknown operand makes the result unknown,
                 // MISSING over NULL.
                 let mismatch = |v: &ValueRef<'_>| !(is_null_or_missing(*v) || number(v));
+                let mismatched = mismatch(&av) || mismatch(&bv);
                 regs[*dst as usize] = match (av, bv) {
-                    _ if (mismatch(&av) || mismatch(&bv)) && *strict => {
+                    _ if mismatched && *strict => {
                         return Err(EngineError::TypeError(format!(
                             "`&` expects integer operands, found {} and {}",
                             compare::type_name(&av),
                             compare::type_name(&bv)
                         )))
                     }
-                    _ if mismatch(&av) || mismatch(&bv) => ValueRef::Missing,
+                    _ if mismatched => ValueRef::Missing,
                     _ if is_missing(av) || is_missing(bv) => ValueRef::Missing,
                     _ if is_null_or_missing(av) || is_null_or_missing(bv) => ValueRef::Null,
                     (ValueRef::I64(x), ValueRef::I64(y)) => ValueRef::I64(x & y),
-                    // The reference results coerce a DECIMAL, REAL or DOUBLE PRECISION
-                    // operand to a BIGINT; that coercion is not implemented: an error in strict
-                    // mode, MISSING in permissive mode, as in the tree-walking evaluator.
-                    _ if number(&av) && number(&bv) && *strict => {
+                    // Two numbers, one of them no integer.
+                    // TODO: the reference results coerce a DECIMAL, REAL or DOUBLE PRECISION
+                    // operand to a BIGINT (a DECIMAL rounded half to even, out of range an
+                    // error) and AND the BIGINTs; until a case pins that, it is not implemented:
+                    // an error in strict mode, MISSING in permissive mode, as in the
+                    // tree-walking evaluator.
+                    _ if *strict => {
                         return Err(EngineError::UnsupportedExpr(
                             "`&` of a DECIMAL, REAL or DOUBLE PRECISION operand".to_string(),
                         ))

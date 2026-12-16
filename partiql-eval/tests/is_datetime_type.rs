@@ -155,6 +155,8 @@ fn literal_with_an_offset_has_a_time_zone() {
 #[test]
 fn bitwise_and() {
     both("5 & 3", 1.into());
+    // An Ion operand is the value it decodes to.
+    both("`5` & 3", 1.into());
     both("-1 & 12", 12.into());
     // An unknown operand makes the result unknown, MISSING over NULL; the same cases as the
     // partiql-vm test.
@@ -179,7 +181,12 @@ fn bitwise_and() {
     }
     // The coercion of other numbers to BIGINT is not implemented: an error, which permissive
     // mode drops, as it drops every evaluation error, giving MISSING.
-    for query in ["1.5 & 3", "3 & 2e0", "99999999999999999999 & 1"] {
+    for query in [
+        "1.5 & 3",
+        "3 & 2e0",
+        "99999999999999999999 & 1",
+        "`1.5` & 3",
+    ] {
         let err = eval(query, true).expect_err(query);
         assert!(err.contains("NotYetImplemented"), "{query}: {err}");
         assert_eq!(eval(query, false), Ok(Value::Missing), "{query}");

@@ -111,9 +111,14 @@ pub(super) fn is_type(ty: &ast::Type) -> Result<Type, DatetimeError> {
         Form::Time => "TIME",
         Form::Timestamp => "TIMESTAMP",
     };
+    // TODO: the reference results test `IS TIME | TIMESTAMP WITH TIME ZONE` with a function of
+    // its own (a value with a time zone only), but do not settle it yet, so no shared case
+    // asserts it; once one does, plan it as a type that only a zoned value matches.
     if w.zone == Zone::With {
         return nyi(&format!("IS {name} WITH TIME ZONE"));
     }
+    // TODO: the reference results ignore a written precision (`IS TIME (3)` tests as `IS TIME`);
+    // its meaning is not settled, so it is not planned yet.
     if w.precision {
         return nyi(&format!("IS {name} (<precision>)"));
     }
