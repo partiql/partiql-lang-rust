@@ -11,7 +11,7 @@ use crate::eval::graph::plan::{
 };
 use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
 use crate::eval::graph::string_graph::StringGraphTypes;
-use crate::eval::EvalContext;
+use crate::eval::{EvalContext, GraphWork};
 use delegate::delegate;
 use indexmap::IndexSet;
 use lasso::Rodeo;
@@ -32,6 +32,9 @@ pub struct SimpleGraphEngine<'o> {
     pub(crate) stats: MatchStats,
     /// The most work allowed; `0` means no limit.
     limit: usize,
+    /// The work counter of the whole query, when the engine runs inside one: its limit then
+    /// applies to the work of every graph match of the query together.
+    shared: Option<&'o GraphWork>,
     /// The path pattern being matched or joined, from 0, and the number of path patterns.
     pattern: Cell<(usize, usize)>,
     /// Why matching stopped, if it did.
@@ -56,6 +59,7 @@ impl<'o> SimpleGraphEngine<'o> {
             index,
             stats: MatchStats::default(),
             limit: 0,
+            shared: None,
             pattern: Cell::new((0, 1)),
             stopped: Cell::new(None),
             binder: Rodeo::default().into(),
@@ -68,6 +72,22 @@ impl<'o> SimpleGraphEngine<'o> {
     pub fn with_limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
+    }
+
+    /// This engine spending `work`, the counter of the query it runs in, when there is one.
+    /// Its limit replaces the engine's own.
+    pub(crate) fn with_work(mut self, work: Option<&'o GraphWork>) -> Self {
+        if let Some(work) = work {
+            self.limit = work.limit();
+        }
+        self.shared = work;
+        self
+    }
+
+    /// The work the limit applies to: the query's, or this engine's own.
+    fn used(&self) -> usize {
+        self.shared
+            .map_or_else(|| self.stats.work.get(), GraphWork::used)
     }
 
     /// The error that stopped matching, if any.
@@ -294,7 +314,11 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
             return Err(Stop);
         }
         MatchStats::add(&self.stats.work, units);
-        if self.limit != 0 && self.stats.work.get() > self.limit {
+        let over = match self.shared {
+            Some(work) => !work.charge(units),
+            None => self.limit != 0 && self.stats.work.get() > self.limit,
+        };
+        if over {
             return Err(self.over_limit());
         }
         Ok(())
@@ -305,7 +329,7 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
     }
 
     fn reserve_product(&self, a: usize, b: usize) -> Result<(), Stop> {
-        if self.limit != 0 && product_exceeds(self.stats.work.get(), a, b, self.limit) {
+        if self.limit != 0 && product_exceeds(self.used(), a, b, self.limit) {
             return Err(self.over_limit());
         }
         Ok(())

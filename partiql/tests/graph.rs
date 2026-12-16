@@ -1236,17 +1236,24 @@ fn the_graph_binding_limit_is_fatal_in_both_modes() {
         ),
         Err(limited(2, 80))
     );
-    // A lateral match spends the budget again for each outer row: each costs 2 * 20 for its
-    // patterns and 36 rows of width 2.
+    // One budget covers the query: a lateral match spends it across the outer rows. Each row
+    // costs 2 * 20 for its patterns and 36 rows of width 2, so three rows cost 336.
     let lateral = "SELECT * FROM << 1, 2, 3 >> AS t, (g MATCH (a:Account), (b:Account))";
-    assert!(run_with_limit(mode(false), lateral, 112).is_ok());
+    assert!(run_with_limit(mode(false), lateral, 336).is_ok());
     assert_eq!(
-        run_with_limit(mode(false), lateral, 111),
+        run_with_limit(mode(false), lateral, 335),
         Err(vec![
-            "path pattern 2 of 2 exceeded the limit of 111 graph bindings (max_graph_bindings)"
+            "path pattern 2 of 2 exceeded the limit of 335 graph bindings (max_graph_bindings)"
                 .to_string()
         ])
     );
+    assert!(run_with_limit(mode(false), lateral, 112).is_err());
+    // So does a match in a subquery, evaluated once per outer row.
+    let nested = "SELECT VALUE (SELECT VALUE COUNT(*) FROM (g MATCH (a:Account), (b:Account))) FROM << 1, 2, 3 >>";
+    for strict in [false, true] {
+        assert!(run_with_limit(mode(strict), nested, 336).is_ok());
+        assert!(run_with_limit(mode(strict), nested, 335).is_err());
+    }
     // Path expansion and hash joins stop partway in PERMISSIVE mode too.
     for (query, pattern, patterns) in [
         (

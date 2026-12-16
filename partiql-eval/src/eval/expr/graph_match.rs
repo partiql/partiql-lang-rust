@@ -190,7 +190,8 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                     let index = self.index.index(g);
                     let engine =
                         SimpleGraphEngine::new(g.clone(), index.clone(), &self.declared, bindings)
-                            .with_limit(ctx.max_graph_bindings());
+                            .with_limit(ctx.max_graph_bindings())
+                            .with_work(ctx.graph_work());
                     let evaluator = GraphEvaluator::new(engine);
                     let rows = match &self.output {
                         GraphOutput::Payloads => evaluator.eval(&self.pattern, ctx),
