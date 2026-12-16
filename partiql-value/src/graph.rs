@@ -5,7 +5,10 @@ use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
 use thiserror::Error;
 
+pub use index::{Adjacent, EdgeEnds, GraphIndex, Step};
+
 mod canonical;
+mod index;
 #[cfg(feature = "serde")]
 mod serde_impl;
 #[cfg(test)]
@@ -99,13 +102,63 @@ pub enum GElemRef {
 #[non_exhaustive]
 pub struct GElemBinding<'a> {
     graph: &'a SimpleGraph,
+    index: Option<&'a GraphIndex>,
     elem: Option<GElemRef>,
 }
 
 impl<'a> GElemBinding<'a> {
     /// `elem` of `graph`, or no element (an unbound variable) when `elem` is `None`.
     pub fn new(graph: &'a SimpleGraph, elem: Option<GElemRef>) -> Self {
-        GElemBinding { graph, elem }
+        GElemBinding {
+            graph,
+            index: None,
+            elem,
+        }
+    }
+
+    /// As [`GElemBinding::new`], with the [`GraphIndex`] of `graph`, which makes
+    /// [`edge_ends`](Self::edge_ends) a lookup instead of a scan.
+    pub fn with_index(
+        graph: &'a SimpleGraph,
+        index: &'a GraphIndex,
+        elem: Option<GElemRef>,
+    ) -> Self {
+        GElemBinding {
+            graph,
+            index: Some(index),
+            elem,
+        }
+    }
+
+    /// The ends of the element when it is an edge. `None` for a node, for an unbound
+    /// variable, and for an edge whose endpoints were edited by hand so that it has no
+    /// triple or several.
+    pub fn edge_ends(&self) -> Option<EdgeEnds> {
+        let GElemRef::Edge(edge) = self.elem? else {
+            return None;
+        };
+        if let Some(index) = self.index {
+            return index.ends(edge);
+        }
+        let dir = self
+            .graph
+            .g_dir
+            .iter()
+            .map(|t| (EdgeDirection::Directed, t));
+        let undir = self
+            .graph
+            .g_undir
+            .iter()
+            .map(|t| (EdgeDirection::Undirected, t));
+        let mut found = dir.chain(undir).filter(|(_, (_, e, _))| *e == edge);
+        match (found.next(), found.next()) {
+            (Some((direction, (from, _, to))), None) => Some(EdgeEnds {
+                from: *from,
+                to: *to,
+                direction,
+            }),
+            _ => None,
+        }
     }
 
     /// The element, or `None` when the variable is not bound.
