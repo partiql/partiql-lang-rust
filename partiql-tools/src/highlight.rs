@@ -116,7 +116,9 @@ fn category(tok: &Token<'_>) -> Category {
         | Search | Table | Time | Timestamp | Then | Union | Unpivot | Using | Value | Values
         | When | Where | With | Without | Zone | AllDifferent | BindingCount | ElementId
         | ElementNumber | Graph | GraphTable | MatchNum | PathLength | PathName
-        | PropertyExists | Same | IgnoreNulls | RespectNulls => Category::Keyword,
+        | PropertyExists | Same | IgnoreNulls | RespectNulls | IsLabeled | IsNotLabeled
+        | IsDirected | IsNotDirected | IsSourceOf | IsNotSourceOf | IsDestinationOf
+        | IsNotDestinationOf => Category::Keyword,
         Any(_)
         | Simple(_)
         | To(_)

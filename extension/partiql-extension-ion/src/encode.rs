@@ -137,7 +137,7 @@ where
             Value::List(l) => self.encode_list(l.as_ref()),
             Value::Bag(b) => self.encode_bag(b.as_ref()),
             Value::Tuple(t) => self.encode_tuple(t.as_ref()),
-            Value::Graph(_) => todo!("Graph: encode_value"),
+            Value::Graph(_) => Err(IonEncodeError::UnsupportedType("graph")),
             Value::Variant(v) => self.encode_variant(v),
             _ => Err(IonEncodeError::UnsupportedType("unknown value variant")),
         }

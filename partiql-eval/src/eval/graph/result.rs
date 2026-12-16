@@ -1,23 +1,9 @@
-use crate::eval::graph::plan::{BindSpec, NodeMatch, TripleStepMatch};
+use crate::eval::graph::plan::BindSpec;
 use crate::eval::graph::types::GraphTypes;
 use indexmap::IndexSet;
 use rustc_hash::FxBuildHasher;
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
-
-/// A result of matching against a [`NodeMatch`]
-#[derive(Debug, Clone)]
-pub struct NodeBinding<GT: GraphTypes> {
-    pub matcher: NodeMatch<GT>,
-    pub binding: Vec<GT::NodeId>,
-}
-
-/// A result of matching against a [`TripleStepMatch`]
-#[derive(Debug, Clone)]
-pub struct PathBinding<GT: GraphTypes> {
-    pub matcher: TripleStepMatch<GT>,
-    pub bindings: Vec<Triple<GT>>,
-}
 
 /// A result that is a node,edge,node.
 #[derive(Debug, Clone)]
@@ -60,6 +46,11 @@ impl<GT: GraphTypes> PathPatternNodes<GT> {
             .flat_map(|(e, n)| [GraphElement::Edge(e), GraphElement::Node(n)].into_iter());
         head.chain(tail)
     }
+
+    /// The nodes of the path, from its head.
+    pub fn nodes(&self) -> impl Iterator<Item = &GT::NodeId> {
+        std::iter::once(&self.head).chain(self.tail.iter().map(|(_, n)| n))
+    }
 }
 
 /// A result of matching against a [`PathPatternMatch`]
@@ -67,40 +58,4 @@ impl<GT: GraphTypes> PathPatternNodes<GT> {
 pub struct PathPatternBinding<GT: GraphTypes> {
     pub binders: Vec<BindSpec<GT>>,
     pub bindings: FxIndexSet<PathPatternNodes<GT>>,
-}
-
-impl<GT: GraphTypes> From<PathBinding<GT>> for PathPatternBinding<GT> {
-    fn from(path_binding: PathBinding<GT>) -> Self {
-        let PathBinding { bindings, matcher } = path_binding;
-
-        let (l, e, r) = matcher.binders;
-        let binders = vec![l, e, r];
-        let bindings = bindings
-            .into_iter()
-            .map(|triple| PathPatternNodes {
-                head: triple.lhs,
-                tail: vec![(triple.e, triple.rhs)],
-            })
-            .collect();
-
-        PathPatternBinding { binders, bindings }
-    }
-}
-
-impl<GT: GraphTypes> From<NodeBinding<GT>> for PathPatternBinding<GT> {
-    fn from(node_binding: NodeBinding<GT>) -> Self {
-        let NodeBinding { binding, matcher } = node_binding;
-
-        let binders = vec![matcher.binder];
-
-        let bindings = binding
-            .into_iter()
-            .map(|node| PathPatternNodes {
-                head: node,
-                tail: vec![],
-            })
-            .collect();
-
-        PathPatternBinding { binders, bindings }
-    }
 }

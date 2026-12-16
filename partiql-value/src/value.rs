@@ -407,9 +407,9 @@ impl Ord for Value {
                 } else {
                     match RustDecimal::from_f64(l.0) {
                         Some(l_d) => l_d.cmp(r),
-                        None => todo!(
-                            "Decide default behavior when f64 can't be converted to RustDecimal"
-                        ),
+                        // Only a finite float beyond the decimal range has no decimal form.
+                        None if l.0 > 0.0 => Ordering::Greater,
+                        None => Ordering::Less,
                     }
                 }
             }
@@ -421,9 +421,9 @@ impl Ord for Value {
                 } else {
                     match RustDecimal::from_f64(r.0) {
                         Some(r_d) => l.as_ref().cmp(&r_d),
-                        None => todo!(
-                            "Decide default behavior when f64 can't be converted to RustDecimal"
-                        ),
+                        // Only a finite float beyond the decimal range has no decimal form.
+                        None if r.0 > 0.0 => Ordering::Less,
+                        None => Ordering::Greater,
                     }
                 }
             }
@@ -462,7 +462,7 @@ impl Ord for Value {
             (Value::Bag(_), _) => Ordering::Less,
             (_, Value::Bag(_)) => Ordering::Greater,
 
-            // TODO need to RFC graph comparison behavior
+            // Graphs compare structurally; see `SimpleGraph`.
             (Value::Graph(l), Value::Graph(r)) => l.cmp(r),
             (Value::Graph(_), _) => Ordering::Less,
             (_, Value::Graph(_)) => Ordering::Greater,

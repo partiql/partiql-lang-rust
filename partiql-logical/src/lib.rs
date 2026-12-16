@@ -531,6 +531,9 @@ pub enum ValueExpr {
     CoalesceExpr(CoalesceExpr),
     Call(CallExpr),
     GraphMatch(Box<GraphMatchExpr>),
+    /// A graph element function or predicate, such as `ELEMENT_ID(x)`, over the current match
+    /// of a `GRAPH_TABLE`.
+    GraphElementCall(Box<GraphElementCallExpr>),
 }
 
 /// Represents a `PartiQL` literal value.
@@ -717,11 +720,135 @@ pub struct LikeNonStringNonLiteralMatch {
 }
 
 /// Represents a `PartiQL` GPML expression, e.g. `graph MATCH (node1:NodeLabel) -> (node2:OtherLabel)`.
+/// Build one with [`GraphMatchExpr::new`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct GraphMatchExpr {
+    /// The graph to match against.
     pub value: Box<ValueExpr>,
     pub pattern: graph::PathPatternMatch,
+    /// How each match becomes a result row.
+    pub output: GraphMatchOutput,
+    /// For a `GRAPH_TABLE`, the element variables in the order the pattern declares them. A
+    /// [`GraphElementArg::index`] is a position in this list.
+    pub variables: Vec<String>,
+}
+
+impl GraphMatchExpr {
+    /// The match of `pattern` against the graph `value`, with each match turned into a row as
+    /// `output` says.
+    pub fn new(
+        value: Box<ValueExpr>,
+        pattern: graph::PathPatternMatch,
+        output: GraphMatchOutput,
+    ) -> Self {
+        GraphMatchExpr {
+            value,
+            pattern,
+            output,
+            variables: vec![],
+        }
+    }
+
+    /// The same match, with the element variables `variables` in declaration order.
+    pub fn with_variables(mut self, variables: Vec<String>) -> Self {
+        self.variables = variables;
+        self
+    }
+}
+
+/// A graph element function or predicate applied to element variables of the current match.
+/// Build one with [`GraphElementCallExpr::new`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct GraphElementCallExpr {
+    /// Which function or predicate it is, with what it takes besides the element variables.
+    pub func: GraphElementFn,
+    /// The element variables it is applied to, in order.
+    pub args: Vec<GraphElementArg>,
+}
+
+impl GraphElementCallExpr {
+    /// `func` applied to the element variables `args`.
+    pub fn new(func: GraphElementFn, args: Vec<GraphElementArg>) -> Self {
+        GraphElementCallExpr { func, args }
+    }
+}
+
+/// An element variable that a graph element function is applied to. Build one with
+/// [`GraphElementArg::new`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct GraphElementArg {
+    /// The variable's name as declared.
+    pub name: String,
+    /// The variable's position in [`GraphMatchExpr::variables`].
+    pub index: usize,
+}
+
+impl GraphElementArg {
+    /// The variable `name`, the `index`th the pattern declares.
+    pub fn new(name: String, index: usize) -> Self {
+        GraphElementArg { name, index }
+    }
+}
+
+/// Which graph element function or predicate a [`GraphElementCallExpr`] is.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum GraphElementFn {
+    /// `ELEMENT_ID(x)` (SQL/PGQ §6.6)
+    ElementId,
+    /// `SAME(x, y, ...)` (§8.6)
+    Same,
+    /// `ALL_DIFFERENT(x, y, ...)` (§8.5)
+    AllDifferent,
+    /// `PROPERTY_EXISTS(x, name)` (§8.8)
+    PropertyExists(BindingsName<'static>),
+    /// `x IS LABELED <label>` (§8.3); `IS NOT LABELED` is a `NOT` around it
+    IsLabeled(graph::LabelFilter),
+    /// `e IS DIRECTED` (§8.2); `IS NOT DIRECTED` is a `NOT` around it
+    IsDirected,
+    /// `v IS SOURCE OF e` (§8.4), with the node then the edge; the `NOT` form is a `NOT`
+    /// around it
+    IsSourceOf,
+    /// `v IS DESTINATION OF e` (§8.4), with the node then the edge; the `NOT` form is a `NOT`
+    /// around it
+    IsDestinationOf,
+}
+
+/// How a [`GraphMatchExpr`] turns each match into a result row.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum GraphMatchOutput {
+    /// `(g MATCH pattern)`: one tuple per match, from each named variable to its payload.
+    Payloads,
+    /// `GRAPH_TABLE (... COLUMNS (...))` with `ONE ROW PER MATCH`: one tuple per match with
+    /// these columns, in order.
+    Columns(Vec<GraphColumn>),
+}
+
+/// A column of a `GRAPH_TABLE`, evaluated once per match. Build one with [`GraphColumn::new`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct GraphColumn {
+    /// The column's name: its `AS` name, or the name implied by the expression.
+    pub name: String,
+    /// The expression that computes the column's value from the current match.
+    pub expr: ValueExpr,
+}
+
+impl GraphColumn {
+    /// The column `name`, computed by `expr`.
+    pub fn new(name: String, expr: ValueExpr) -> Self {
+        GraphColumn { name, expr }
+    }
 }
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -929,6 +1056,9 @@ pub enum VarRefType {
     Global,
     /// Resolve the variable by looking in the local/lexical scope environment.
     Local,
+    /// The variable is an element variable of a `GRAPH_TABLE`: it names a node or an edge of
+    /// the current match, and a path from it reads the element's payload.
+    GraphElement,
 }
 
 #[cfg(test)]

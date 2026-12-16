@@ -48,6 +48,31 @@ pub enum EvaluationError {
     /// Error originating in an extension
     #[error("Extension Result Expression Error")]
     ExtensionResultError(#[from] ExtensionResultError),
+
+    /// A graph pattern did more work than [`crate::eval::EvalContext::max_graph_bindings`]
+    /// allows. `pattern` is the path pattern being matched or joined, from 1, of `patterns`.
+    #[error("path pattern {pattern} of {patterns} used more than {limit} units of graph matching work (max_graph_bindings)")]
+    GraphBindingLimitExceeded {
+        limit: usize,
+        pattern: usize,
+        patterns: usize,
+    },
+
+    /// A path pattern has more matches than a join of path patterns can index.
+    #[error("path pattern {pattern} of {patterns} has more than {max} matches, more than a graph pattern join can hold", max = u32::MAX)]
+    GraphTooLarge { pattern: usize, patterns: usize },
+}
+
+impl EvaluationError {
+    /// Whether the error makes a result incomplete, so that evaluation stops with it in either
+    /// mode. Other errors stop a STRICT evaluation only.
+    pub fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            EvaluationError::GraphBindingLimitExceeded { .. }
+                | EvaluationError::GraphTooLarge { .. }
+        )
+    }
 }
 
 /// Used when an error occurs during the logical to eval plan conversion. Allows the conversion
