@@ -29,6 +29,16 @@ Which is equivalent to
 cargo test --package partiql-conformance-tests --no-default-features --features "base,conformance_test" 
 ```
 
+### Extended Tests
+Besides the conformance suite (`partiql-tests-data`, module `partiql_tests`), the `conformance_test` feature also runs
+part of the extended test data (`partiql-tests-data-extended`, module `partiql_tests_extended`): its
+`eval/primitives/operators` cases. The extended data covers behaviour beyond the PartiQL specification. To run only
+those tests, or all but those:
+```shell
+cargo test --package partiql-conformance-tests --features "conformance_test" -- partiql_tests_extended
+cargo test --package partiql-conformance-tests --features "conformance_test" -- --skip partiql_tests_extended
+```
+
 ### Test Categories
 It is also possible to run subsets of the tests. See the set of test categories in [Cargo.toml](Cargo.toml)
 
