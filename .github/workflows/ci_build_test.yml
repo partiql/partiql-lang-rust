@@ -270,6 +270,7 @@ jobs:
             sed -e '/^### Conformance comparison report/d' \
                 -e '/:interrobang:/,$d' \
                 -e '/previously failing but now pass/,$d' \
+                -e '/but are missing from/,$d' \
                 -e 's/Base (/Legacy (/g' \
                 "$VM_COMPARISON_REPORT_NAME"
           } > vm-comment-section.md
