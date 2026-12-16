@@ -459,6 +459,11 @@ impl Lowerer<'_> {
         let kind = match form {
             GraphForm::Match => BindingKind::Graph,
             GraphForm::GraphTable => BindingKind::GraphElement,
+            _ => {
+                return Err(AstTransformError::IllegalState(format!(
+                    "graph form {form:?} has no planning"
+                )))
+            }
         };
         for variable in &analysis.variables {
             pattern_scope.bind(variable.name.clone(), false, kind);

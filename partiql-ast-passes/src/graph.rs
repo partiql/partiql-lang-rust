@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Which syntax a graph match was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GraphForm {
     /// The `(g MATCH pattern)` expression, whose variables bind to payloads.
     Match,
@@ -22,22 +23,31 @@ pub enum GraphForm {
 
 /// Whether an element variable binds to nodes or to edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GraphElementKind {
+    /// The variable is declared in a node pattern, such as `(x)`.
     Node,
+    /// The variable is declared in an edge pattern, such as `-[e]->`.
     Edge,
 }
 
 /// An element variable declared in a graph pattern.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct GraphVariable {
+    /// The name as first declared, with its case sensitivity. References find it as
+    /// [`SymbolPrimitive`] lookups do: exactly when quoted, ignoring case otherwise.
     pub name: SymbolPrimitive,
+    /// Whether the variable binds to nodes or to edges.
     pub kind: GraphElementKind,
 }
 
 /// How many elements a reference to an element variable stands for (§4.7.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Degree {
-    /// At most one element.
+    /// At most one element. This covers both the unconditional and the conditional singletons
+    /// of §4.7.5; a later version may split it into two variants.
     Singleton,
     /// The list of elements a variable declared under a quantifier binds, referenced from
     /// outside that quantifier.
@@ -46,14 +56,17 @@ pub enum Degree {
 
 /// A reference to an element variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ElementReference {
     /// The index of the variable in [`GraphAnalysis::variables`].
     pub variable: usize,
+    /// How many elements the reference stands for where it is written.
     pub degree: Degree,
 }
 
 /// The result of [`analyze_graph_match`].
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct GraphAnalysis {
     /// The element variables, in the order they are first declared.
     pub variables: Vec<GraphVariable>,
