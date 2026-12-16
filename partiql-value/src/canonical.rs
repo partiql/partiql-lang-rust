@@ -36,7 +36,7 @@
 
 use crate::datum::DatumLower;
 use crate::util::coerce_f64_to_decimal;
-use crate::{Bag, DateTime, Graph, List, Tuple, Value, Variant};
+use crate::{Bag, DateTime, Graph, Interval, List, Tuple, Value, Variant};
 use rust_decimal::Decimal;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -137,6 +137,7 @@ enum View<'a> {
     Boolean(bool),
     Num(Num),
     DateTime(&'a DateTime),
+    Interval(&'a Interval),
     String(&'a str),
     Blob(&'a [u8]),
     List(&'a List),
@@ -156,6 +157,7 @@ impl<'a> View<'a> {
             Value::Decimal(d) => View::Num(exact(**d)),
             Value::Real(f) => View::Num(real(f.0)),
             Value::DateTime(d) => View::DateTime(d),
+            Value::Interval(i) => View::Interval(i),
             Value::String(s) => View::String(s),
             Value::Blob(b) => View::Blob(b),
             Value::List(l) => View::List(l),
@@ -174,13 +176,15 @@ impl<'a> View<'a> {
             View::Boolean(_) => 2,
             View::Num(_) => 3,
             View::DateTime(_) => 4,
-            View::String(_) => 5,
-            View::Blob(_) => 6,
-            View::List(_) => 7,
-            View::Tuple(_) => 8,
-            View::Bag(_) => 9,
-            View::Graph(_) => 10,
-            View::Variant(_) => 11,
+            // After datetimes and before strings, as in `Value`'s order.
+            View::Interval(_) => 5,
+            View::String(_) => 6,
+            View::Blob(_) => 7,
+            View::List(_) => 8,
+            View::Tuple(_) => 9,
+            View::Bag(_) => 10,
+            View::Graph(_) => 11,
+            View::Variant(_) => 12,
         }
     }
 }
@@ -276,6 +280,8 @@ fn view_cmp(lv: &View<'_>, rv: &View<'_>) -> Ordering {
         (View::Boolean(a), View::Boolean(b)) => a.cmp(b),
         (View::Num(a), View::Num(b)) => num_cmp(*a, *b),
         (View::DateTime(a), View::DateTime(b)) => datetime_cmp(a, b),
+        // Equal exactly when `==` (same kind and amount), as `Interval`'s `Ord` and `Hash` are.
+        (View::Interval(a), View::Interval(b)) => a.cmp(b),
         (View::String(a), View::String(b)) => a.cmp(b),
         (View::Blob(a), View::Blob(b)) => a.cmp(b),
         (View::List(a), View::List(b)) => list_cmp(a, b),
@@ -319,6 +325,7 @@ pub(crate) fn value_hash<H: Hasher>(v: &Value, state: &mut H) {
         View::Boolean(b) => b.hash(state),
         View::Num(n) => num_hash(n, state),
         View::DateTime(d) => d.hash(state),
+        View::Interval(i) => i.hash(state),
         View::String(s) => s.hash(state),
         View::Blob(b) => b.hash(state),
         View::List(l) => list_hash(l, state),
@@ -432,6 +439,10 @@ mod tests {
             Value::from(f64::INFINITY),
             Value::from(f64::NEG_INFINITY),
             Value::from(1e300),
+            Value::from(Interval::from_months(12)),
+            Value::from(Interval::from_months(-1)),
+            Value::from(Interval::from_nanos(0).expect("in range")),
+            Value::from(Interval::from_nanos(-1).expect("in range")),
             Value::from("a"),
             Value::from(list![1]),
             Value::from(bag![1]),
