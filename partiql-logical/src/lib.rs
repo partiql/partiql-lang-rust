@@ -663,8 +663,9 @@ pub struct BetweenExpr {
     pub to: Box<ValueExpr>,
 }
 
-/// The `OVERLAPS` predicate, `lhs OVERLAPS rhs`, where each side is a period: a list or bag of
-/// two values, a start datetime and either an end datetime or an interval (SQL:2023 8.14).
+/// The `OVERLAPS` predicate, `lhs OVERLAPS rhs`, where each side is a period: a list (an array
+/// `[a, b]` or a row value `(a, b)`) or a bag of two values, a start datetime and either an end
+/// datetime or an interval (SQL:2023 8.14).
 /// Built with [`OverlapsExpr::new`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]

@@ -2,7 +2,8 @@ use delegate::delegate;
 use ion_rs_old::{Decimal, Int, IonError, IonReader, IonType, StreamItem, Symbol};
 use once_cell::sync::Lazy;
 use partiql_value::{
-    Bag, DateTime, EdgeSpec, Graph, Interval, List, SimpleGraph, Tuple, Value, Variant,
+    Bag, DateTime, EdgeSpec, Graph, Interval, IntervalKind, List, SimpleGraph, Tuple, Value,
+    Variant,
 };
 use regex::RegexSet;
 use rust_decimal::prelude::ToPrimitive;
@@ -362,11 +363,15 @@ where
 /// optional `sign` (`"+"` or `"-"`), each field optional, as partiql-tests writes them: an
 /// absent field is 0 and an absent sign `+`. A field's value is a non-negative integer; it need
 /// not be normalized (`{months: 14}` is a year and two months).
-fn decode_interval<R>(reader: &mut R, keys: &[&str]) -> IonDecodeResult
+fn decode_interval<R>(reader: &mut R, kind: IntervalKind) -> IonDecodeResult
 where
     R: IonReader<Item = StreamItem, Symbol = Symbol>,
 {
     let err = |why: &str| IonDecodeError::ConversionError(format!("interval: {why}"));
+    let keys: &[&str] = match kind {
+        IntervalKind::YearMonth => &INTERVAL_YM_KEYS,
+        _ => &INTERVAL_DT_KEYS,
+    };
     let mut negative = None;
     let mut values: Vec<Option<u64>> = vec![None; keys.len()];
     reader.step_in()?;
@@ -412,7 +417,7 @@ where
     let sign: i128 = if negative == Some(true) { -1 } else { 1 };
     let values: Vec<i128> = values.iter().map(|v| i128::from(v.unwrap_or(0))).collect();
     let overflow = || err("out of range");
-    let interval = if keys.len() == INTERVAL_YM_KEYS.len() {
+    let interval = if kind == IntervalKind::YearMonth {
         values[0]
             .checked_mul(12)
             .and_then(|m| m.checked_add(values[1]))
@@ -883,9 +888,9 @@ where
         } else if has_annotation(reader, GRAPH_ANNOT) {
             self.decode_graph(reader)
         } else if has_annotation(reader, INTERVAL_YM_ANNOT) {
-            decode_interval(reader, &INTERVAL_YM_KEYS)
+            decode_interval(reader, IntervalKind::YearMonth)
         } else if has_annotation(reader, INTERVAL_DT_ANNOT) {
-            decode_interval(reader, &INTERVAL_DT_KEYS)
+            decode_interval(reader, IntervalKind::DayTime)
         } else {
             decode_struct(self, reader)
         }

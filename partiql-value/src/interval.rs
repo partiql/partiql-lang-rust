@@ -171,8 +171,9 @@ impl Interval {
 
     /// The whole days of a day-time interval's magnitude; 0 for a year-month interval.
     #[must_use]
-    pub fn days(&self) -> u128 {
-        self.nanos_abs() / NANOS_PER_DAY as u128
+    pub fn days(&self) -> u64 {
+        // At most |i64::MIN| seconds' worth of days: fits.
+        (self.nanos_abs() / NANOS_PER_DAY as u128) as u64
     }
 
     /// The hours of a day-time interval's magnitude beyond its whole days (0 to 23).
@@ -321,7 +322,7 @@ impl Display for Interval {
                     self.hours(),
                     self.minutes(),
                     self.seconds(),
-                    precision(self.days())
+                    precision(u128::from(self.days()))
                 )
             }
         }

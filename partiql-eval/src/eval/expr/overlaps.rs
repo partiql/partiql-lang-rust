@@ -1,5 +1,6 @@
-//! The `OVERLAPS` predicate (SQL:2023 8.14), `p1 OVERLAPS p2`, where a period is a list or bag
-//! of two values: a start datetime, and an end datetime or an interval.
+//! The `OVERLAPS` predicate (SQL:2023 8.14), `p1 OVERLAPS p2`, where a period is a list (an
+//! array `[a, b]` or a row value `(a, b)`) or a bag of two values: a start datetime, and an
+//! end datetime or an interval.
 //!
 //! - A side that is MISSING makes the result MISSING; else a side that is NULL makes it NULL.
 //! - A period's start is a datetime, its second value a datetime or an interval (a bag's

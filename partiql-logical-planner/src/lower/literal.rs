@@ -17,11 +17,14 @@
 //! - 5.3 SR 42: the string has the fields the qualifier names, in order, with their separators
 //!   (`'[+|-]y-m'`, `'[+|-]d h:m:s[.f]'`, ...), each unsigned digits; only `SECOND` has a
 //!   fraction;
-//! - 10.1 SR 4 to 6: the leading field has at most its precision's digits (default 2), every
-//!   other field is within its range (a month below 12, an hour below 24, a minute and a second
-//!   below 60), and a fraction is cut to the fractional seconds precision (default 6). A
-//!   fraction of more than nine digits is rejected, as the partiql-tests cases have it. The
-//!   value is the amount the fields make, so `INTERVAL '999' HOUR(3)` is 41 days 15 hours.
+//! - 10.1 SR 4 and 5: the leading field has at most its precision's digits (default 2), and
+//!   every other field is within its range (a month below 12, an hour below 24, a minute and a
+//!   second below 60). The value is the amount the fields make, so `INTERVAL '999' HOUR(3)` is
+//!   41 days 15 hours.
+//! - Implementation-defined (SQL leaves it open; partiql-tests' `eval/primitives/interval.ion`
+//!   records it the same way, as the reference results do): a fraction of a second is cut, not
+//!   rounded, to the fractional seconds precision (default 6), and one of more than nine digits
+//!   is rejected.
 //!
 //! Text not of its form, and values out of range, are [`AstTransformError::Literal`].
 
@@ -154,9 +157,15 @@ fn form(parts: &[ast::CustomTypePart]) -> Result<((Form, Zone), String)> {
             return Err(literal_error(written, "a DATE literal takes no precision"));
         }
         match params {
-            [ast::CustomTypeParam::Lit(l)] if precision(l).is_some() => {
-                written.push_str(&format!("({})", precision(l).expect("checked")));
-            }
+            [ast::CustomTypeParam::Lit(l)] => match precision(l) {
+                Some(p) => written.push_str(&format!("({p})")),
+                None => {
+                    return Err(literal_error(
+                        written,
+                        "the precision of a datetime literal is one integer from 0 to 9",
+                    ))
+                }
+            },
             _ => {
                 return Err(literal_error(
                     written,
@@ -393,9 +402,19 @@ fn qualifier(q: &ast::IntervalQualifier, written: &str) -> Result<(Vec<usize>, u
 fn interval(text: &str, q: &ast::IntervalQualifier) -> Result<Interval> {
     let written = format!("INTERVAL {} {}", quoted(text), qualifier_text(q));
     let (fields, leading_precision, fractional_precision) = qualifier(q, &written)?;
-    // The parser allows precisions of at most 9; an AST built by hand is held to that too.
-    let leading_precision = leading_precision.min(9);
     let error = |why: String| literal_error(written.clone(), why);
+    // The parser allows a leading precision of 1 to 9 and a fractional one of 0 to 9; an AST
+    // built by hand with others is rejected.
+    if !(1..=9).contains(&leading_precision) {
+        return Err(error(format!(
+            "the leading field precision {leading_precision} is not from 1 to 9"
+        )));
+    }
+    if fractional_precision > 9 {
+        return Err(error(format!(
+            "the fractional seconds precision {fractional_precision} is not from 0 to 9"
+        )));
+    }
     let mismatch = || error("the interval string does not match its qualifier".to_string());
 
     let (negative, rest) = match text.as_bytes() {
@@ -557,6 +576,25 @@ mod tests {
         assert!(dt("1 2", range(F::Hour, None, F::Day, None)).is_err());
         assert!(dt("1-2", range(F::Year, None, F::Day, None)).is_err());
         assert!(dt("99999999999999999999999", single(F::Day, Some(9), None)).is_err());
+        // Precisions the parser does not make, in an AST built by hand, are rejected.
+        for q in [
+            single(F::Day, Some(12), None),
+            single(F::Day, Some(0), None),
+            single(F::Second, Some(2), Some(10)),
+            range(F::Day, Some(10), F::Hour, None),
+            range(F::Day, None, F::Second, Some(12)),
+        ] {
+            assert!(
+                matches!(interval("1", &q), Err(AstTransformError::Literal { .. }))
+                    || matches!(interval("1 1", &q), Err(AstTransformError::Literal { .. })),
+                "{q:?}"
+            );
+        }
+        let err = interval("1234567890", &single(F::Day, Some(12), None)).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("precision 12 is not from 1 to 9"),
+            "{err:?}"
+        );
     }
 
     fn name(s: &str) -> ast::CustomTypePart {

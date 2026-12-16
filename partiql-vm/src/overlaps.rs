@@ -1,6 +1,7 @@
-//! The `OVERLAPS` predicate (SQL:2023 8.14), `p1 OVERLAPS p2`, where a period is a list or bag
-//! of two values: a start datetime, and an end datetime or an interval. The same rules as the
-//! legacy evaluator's (`partiql-eval`'s `overlaps` module), over the VM's values:
+//! The `OVERLAPS` predicate (SQL:2023 8.14), `p1 OVERLAPS p2`, where a period is a list (an
+//! array `[a, b]` or a row value `(a, b)`) or a bag of two values: a start datetime, and an
+//! end datetime or an interval. The same rules as the legacy evaluator's (`partiql-eval`'s
+//! `overlaps` module), over the VM's values:
 //!
 //! - A side that is MISSING makes the result MISSING; else a side that is NULL makes it NULL.
 //! - A period's start is a datetime, its second value a datetime or an interval (a bag's
@@ -17,7 +18,7 @@
 //!   timestamp, each with a time zone or each without); any other pair is a data error.
 
 use crate::arena::Arena;
-use crate::value::{variant, Date, Time, Timestamp, ValueRef, MAX_PRECISION};
+use crate::value::{days_in_month, variant, Date, Time, Timestamp, ValueRef, MAX_PRECISION};
 use partiql_value::{Interval, IntervalKind};
 use std::cmp::Ordering;
 
@@ -207,6 +208,8 @@ fn plus_unbounded<'a>(datetime: ValueRef<'a>, interval: Interval) -> Option<Valu
         }
         (ValueRef::Timestamp(ts), IntervalKind::DayTime) => {
             let at = ts.micros().checked_add(micros(interval.total_nanos()?)?)?;
+            // The sum may have any microseconds, so it takes all six digits; a year-month sum
+            // keeps the timestamp's own, as its time of day is unchanged.
             Timestamp::from_parts(at, ts.offset(), MAX_PRECISION).map(ValueRef::Timestamp)
         }
         _ => None,
@@ -223,10 +226,7 @@ fn add_months(d: Date, months: i64) -> Option<Date> {
         .checked_add(months)?;
     let year = i32::try_from(index.div_euclid(12)).ok()?;
     let month = (index.rem_euclid(12) + 1) as u8;
-    // The month's last day is at most 3 days before a day it does not have.
-    (day.saturating_sub(3).max(1)..=day)
-        .rev()
-        .find_map(|day| Date::from_ymd(year, month, day))
+    Date::from_ymd(year, month, day.min(days_in_month(year, month)))
 }
 
 fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {

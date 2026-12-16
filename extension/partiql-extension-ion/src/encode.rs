@@ -429,7 +429,7 @@ where
                 INTERVAL_DT_ANNOT,
                 &INTERVAL_DT_KEYS,
                 vec![
-                    to_i64(val.days())?,
+                    to_i64(val.days().into())?,
                     to_i64(val.hours().into())?,
                     to_i64(val.minutes().into())?,
                     to_i64(val.seconds().into())?,
