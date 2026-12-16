@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797455175258,
+  "lastUpdate": 1797457902204,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -69283,6 +69283,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 18208,
             "range": "± 25",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d41dc45c129cb57359a16d4abf572f241dd9abf5",
+          "message": "feat(value,logical,eval,vm)!: interval values, datetime and interval literals, OVERLAPS (#854)\n\n* feat(value,logical,eval,vm)!: interval values, datetime and interval literals, OVERLAPS\n\nOVERLAPS parsed but did not lower, and its periods could not be written:\nthe older planner lowered no typed literal (DATE '...' was\nNotYetImplemented) and partiql-value had no interval value.\n\npartiql-value: a new Interval (year-month: months; day-time: whole\nseconds and nanoseconds; 16 bytes) and Value::Interval. Intervals are\nequal and ordered within their kind (INTERVAL '1' YEAR = INTERVAL '12'\nMONTH); Interval::add_to is datetime + interval. Display writes a\nliteral.\n\npartiql-logical: Lit::DateTime, Lit::Interval and\nValueExpr::OverlapsExpr (OverlapsExpr::new).\n\npartiql-logical-planner: DATE, TIME [(p)] [WITH|WITHOUT TIME ZONE],\nTIMESTAMP [(p)] [WITH|WITHOUT TIME ZONE] and INTERVAL literals lower to\ntheir values, text checked when planned (AstTransformError::Literal);\nOVERLAPS lowers to OverlapsExpr.\n\npartiql-eval, partiql-vm: OVERLAPS per SQL:2023 8.14. A side MISSING\ngives MISSING, else NULL gives NULL; NULL or MISSING inside a period is\nunknown; a period that is not two datetimes (or a start and an\ninterval), datetimes of different types, and sums out of range are\nMISSING, or an error in strict mode.\n\npartiql-extension-ion: $interval_ym / $interval_dt structs in\nPartiQL-encoded Ion, as partiql-tests writes intervals.\n\nConformance: 566 (tree-walking) and 553 (VM) more cases pass; 59 of\n61 overlaps cases pass with both (the other 2 use ROW(...), which does\nnot parse). One case that passed only because DATE literals did not\nlower now fails: lowering does not check set-operation schemas.\n\nCloses #765\n\n* fix(eval,vm,logical-planner,extension-ion): address review of #854\n\n- OVERLAPS: a bag's values have no order, so a bag's interval is its\n  second value wherever it is, in both evaluators; shared cases added.\n- partiql-extension-ion: the most negative intervals read back (the\n  amount is built signed in i128).\n- partiql-logical-planner: PlanTyper types an interval literal as\n  dynamic (partiql-types has no interval type).\n- The evaluators' results below a microsecond are pinned per evaluator\n  (overlaps_cases::SUB_MICROSECOND) and documented in the CHANGELOG, as\n  is a datetime literal's written precision, checked but not applied.\n\n* fix(logical-planner,value,vm,extension-ion): address partiql-agent review of #854\n\n- partiql-logical-planner: an interval literal with a precision the\n  parser does not make (a hand-built AST) is a literal error, not\n  clamped; the fraction cut and the 9-digit limit are documented as\n  implementation-defined; a gap note where set operations are lowered.\n- partiql-value: Interval::days returns u64, as the other field getters.\n- partiql-extension-ion: decode_interval takes the IntervalKind.\n- partiql-vm: add_months uses the month's length; the day-time sum's\n  precision is explained.\n- Docs name the array and row-value period forms; CHANGELOG entries\n  trimmed, the Ion change marked BREAKING, the conformance-only entry\n  dropped.\n\n* fix(eval,logical,logical-planner,extension-ion): address partiql-agent round 2 of #854\n\n- The tree walker's nanosecond OVERLAPS test now uses known ends, so it\n  fails if nanoseconds are dropped; the VM runs the same query.\n- An interval field too long for its precision says which precision to\n  write (\"write DAY(3) to allow 3\").\n- decode_interval names both IntervalKind variants and rejects others.\n- From<Value> for Lit: a unit test for datetimes and intervals.\n- utc_time takes the time and offset, with no default arm.\n- Doc lines reflowed; the Ion CHANGELOG entry shortened and linked.\n\n* fix(value): intervals in the canonical order and hash of nested values\n\n#848 added a canonical view of every Value for the eqg order and hash of\nnested values; intervals take a place in it after datetimes, as in\nValue's order, compared and hashed as Interval's Ord and Hash (equal\nexactly when ==). Tested in the total-order test and with DISTINCT over\ntuples holding equal intervals written differently.\n\n* test(vm,logical-planner): interval keys in the VM; literal qualifier checks\n\n- partiql-vm: intervals join the eqg and total-order property tests and\n  the eqg spec cases; vm_tests runs DISTINCT over equal intervals\n  written differently and an ORDER BY over both kinds, as the\n  tree-walking evaluator's tests do.\n- partiql-logical-planner: a fractional seconds precision on a field\n  other than SECOND (a hand-built AST) is a literal error; the\n  precision hint keeps a written fractional precision; field ranks,\n  limits and separators are named; a TODO where a datetime literal's\n  precision is checked but not applied.\n\n* fix(logical-planner): review of the interval literal checks\n\n- The precision hint for a range names the whole qualifier\n  (\"write DAY(3) TO SECOND(3)\").\n- One MAX_PRECISION constant for the precision bound.\n- Module docs list the SECOND-only fractional precision rule, and that\n  partiql-irgen does not check it.\n\n* refactor(logical-planner): one arm for each datetime literal type error\n\nThe precision error and the DATE time zone error are each written once.\n\n* test(logical-planner): pin each hand-built qualifier check to its message\n\nEach case's text matches its qualifier and the test asserts the error\nmessage, so reverting any one precision or SECOND-only check fails it.\n\n* test(logical-planner): name the text in the qualifier check message; a YEAR case\n\n* refactor(vm): name the OVERLAPS year bound; a time sum is matched explicitly\n\n* fix(eval): name an interval's kind in graph match errors\n\n* test(logical,logical-planner): clippy 1.99 lints in the tests main added in #861\n\n- partiql-logical: a type alias for the graph join plan test's return\n  type (clippy::type_complexity).\n- partiql-logical-planner: the graph_matches test helper matches the\n  scan's expression in its pattern (clippy::collapsible_match).\n\nBoth keep cargo clippy --all-targets -D warnings green.",
+          "timestamp": "2026-12-16T13:36:05-08:00",
+          "tree_id": "2f709bda98d083e57be52b93b4f7fc751cf450a2",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/d41dc45c129cb57359a16d4abf572f241dd9abf5"
+        },
+        "date": 1797457900373,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 560903,
+            "range": "± 5671",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 878606,
+            "range": "± 8411",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 847094,
+            "range": "± 1453",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 876222,
+            "range": "± 4544",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 848344,
+            "range": "± 2990",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 877071,
+            "range": "± 16651",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 855089,
+            "range": "± 1342",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 883166,
+            "range": "± 1542",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 847884,
+            "range": "± 22796",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 828019,
+            "range": "± 13484",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1044114,
+            "range": "± 4462",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1348772,
+            "range": "± 13934",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1859937,
+            "range": "± 9086",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1186654,
+            "range": "± 6304",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1496595,
+            "range": "± 7618",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2022486,
+            "range": "± 16250",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3876,
+            "range": "± 55",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 36210,
+            "range": "± 364",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 72792,
+            "range": "± 1292",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1133,
+            "range": "± 28",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15367,
+            "range": "± 122",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 33298,
+            "range": "± 79",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 51524,
+            "range": "± 131",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 796768,
+            "range": "± 10532",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1611694,
+            "range": "± 14434",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 14598406,
+            "range": "± 290444",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 86232762,
+            "range": "± 905581",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 165385051,
+            "range": "± 2784137",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 592389421,
+            "range": "± 6801098",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 419460499,
+            "range": "± 1141357",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8340,
+            "range": "± 81",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2369,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 256,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 612,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1856,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5559,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14385,
+            "range": "± 61",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21164,
+            "range": "± 391",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17630,
+            "range": "± 33",
             "unit": "ns/iter"
           }
         ]
