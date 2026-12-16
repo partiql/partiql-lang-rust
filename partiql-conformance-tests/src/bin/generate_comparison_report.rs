@@ -7,9 +7,9 @@ use std::iter::FromIterator;
 use std::process::exit;
 use std::{env, fs};
 
-/// The most tests the comparison report lists by name in its missing and new-and-failing
-/// sections. A run that did not complete can miss thousands of tests, and the report is posted as
-/// a PR comment, which has a size limit.
+/// The most tests any list in the comparison report shows by name. A run that did not complete
+/// can miss thousands of tests, and the report is posted as a PR comment, which has a size limit;
+/// the rest of a list is a count that points at the full results.
 const MAX_LISTED: usize = 50;
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -233,35 +233,31 @@ fn new_failing_tests<'a>(
     orig_ignored: &HashSet<String>,
     new_failing: &'a HashSet<String>,
 ) -> Vec<&'a String> {
-    let mut new: Vec<&String> = new_failing
-        .iter()
-        .filter(|t| {
-            !orig_passing.contains(*t) && !orig_failing.contains(*t) && !orig_ignored.contains(*t)
-        })
-        .collect();
-    new.sort();
-    new
+    absent_from(new_failing, [orig_passing, orig_failing, orig_ignored])
 }
 
-/// The tests of `orig` (the base run's passing, failing or ignored tests) that are in none of the new run's
-/// sets (removed, renamed, not generated, or not run), sorted. A test that now fails is not
-/// missing: it shows as a regression or among the tests failing in both. A test that is now
-/// ignored is not missing either: it still exists, and the table's Ignored row counts it (the
-/// test generator marks no test ignored, so a change there stands out).
+/// The names of `names` that are in none of `others`, sorted: the one rule behind the missing and
+/// new-and-failing lists.
+fn absent_from<'a>(names: &'a HashSet<String>, others: [&HashSet<String>; 3]) -> Vec<&'a String> {
+    sorted(
+        names
+            .iter()
+            .filter(|t| others.iter().all(|o| !o.contains(*t))),
+    )
+}
+
+/// The tests of `orig` (the base run's passing, failing or ignored tests) that are in none of
+/// the new run's sets (removed, renamed, not generated, or not run), sorted. A test that now fails
+/// is not missing: it shows as a regression or among the tests failing in both. A test that is now
+/// ignored is not missing either: it still exists, and the table's Ignored row counts it (the test
+/// generator marks no test ignored, so a change there stands out).
 fn missing_tests<'a>(
     orig: &'a HashSet<String>,
     new_passing: &HashSet<String>,
     new_failing: &HashSet<String>,
     new_ignored: &HashSet<String>,
 ) -> Vec<&'a String> {
-    let mut missing: Vec<&String> = orig
-        .iter()
-        .filter(|t| {
-            !new_passing.contains(*t) && !new_failing.contains(*t) && !new_ignored.contains(*t)
-        })
-        .collect();
-    missing.sort();
-    missing
+    absent_from(orig, [new_passing, new_failing, new_ignored])
 }
 
 /// The report section listing `missing` tests, which `outcome` ("passed", "failed" or "were
@@ -299,7 +295,12 @@ fn listed_section(heading: &str, names: &[&String]) -> String {
         let _ = writeln!(section, "- {test_name}");
     }
     if names.len() > MAX_LISTED {
-        let _ = writeln!(section, "- and {} more", names.len() - MAX_LISTED);
+        let _ = writeln!(
+            section,
+            "- and {} more (every name is in the two conformance report JSON files compared here; \
+             CI uploads this run's as the `cts_report.json` artifact)",
+            names.len() - MAX_LISTED
+        );
     }
     section.push_str("\n</details>");
     section
@@ -388,7 +389,7 @@ mod tests {
         let section = new_failing_section("head", &new);
         assert!(section.starts_with("\nThe following test(s) are new in head and fail."));
         assert_eq!(section.matches("\n- t").count(), MAX_LISTED);
-        assert!(section.contains("\n- and 2 more\n"));
+        assert!(section.contains("\n- and 2 more (every name is in"));
     }
 
     #[test]
@@ -404,7 +405,7 @@ mod tests {
         let missing: Vec<&String> = names.iter().collect();
         let section = missing_section("passed", "base", "new", &missing);
         assert_eq!(section.matches("\n- t").count(), MAX_LISTED);
-        assert!(!section.contains("more"));
+        assert!(!section.contains("- and"));
         assert!(section.contains("passed in Base (base) but are missing from new"));
     }
 
@@ -414,7 +415,7 @@ mod tests {
         let missing: Vec<&String> = names.iter().collect();
         let section = missing_section("passed", "base", "new", &missing);
         assert_eq!(section.matches("\n- t").count(), MAX_LISTED);
-        assert!(section.contains("\n- and 7 more\n"));
+        assert!(section.contains("\n- and 7 more (every name is in"));
         assert!(section.ends_with("</details>"));
     }
 }

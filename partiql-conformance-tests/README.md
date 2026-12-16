@@ -30,13 +30,9 @@ cargo test --package partiql-conformance-tests --no-default-features --features 
 ```
 
 ### Extended Tests
-Besides the conformance suite (`partiql-tests-data`, module `partiql_tests`), the `conformance_test` feature also runs
-part of the extended test data (`partiql-tests-data-extended`, module `partiql_tests_extended`): its
-`eval/primitives/operators` cases. The extended data covers behavior beyond the PartiQL specification. CI's
-conformance reports and the README conformance badges count these tests together with the conformance suite, on
-purpose: they measure the implementation against all the shared PartiQL test data it runs. So the extended cases move
-those numbers too, and generating more of the extended data will move them again. Their names all start with
-`partiql_tests_extended::`, so a tool or reader can separate them. To run only those tests,
+The `conformance_test` feature also runs the `eval/primitives/operators` cases of the extended test data
+(`partiql-tests-data-extended`, behavior beyond the PartiQL specification), as module `partiql_tests_extended`. CI's
+conformance reports and the README badges count them with the conformance suite, on purpose. To run only those tests,
 or all but those:
 ```shell
 cargo test --package partiql-conformance-tests --features "conformance_test" -- partiql_tests_extended

@@ -16,7 +16,7 @@ const EXTENDED_PART: [&str; 3] = ["eval", "primitives", "operators"];
 /// root of `partiql-tests-data-extended`, the generator would collapse the third directory level
 /// into one file (`eval/primitives/operators.rs`) whose top module repeats its name, as the main
 /// suite has `partiql_tests::eval::primitives::operators::operators::..`. These modules give the
-/// tests that same path. [`generate_extended`] checks that the main suite still has that layout,
+/// tests that same path. [`check_collapse_depth`] checks that the generator still has that layout,
 /// so on a fresh checkout (as in CI) a change in how the generator collapses directories fails the
 /// extended tests visibly rather than renaming them. A local tree can keep a stale main-suite file
 /// that passes the check.
@@ -84,17 +84,7 @@ fn generate_extended() {
         EXTENDED_PART.join("/")
     );
     let out = format!("{GENERATED_EXTENDED}/{}", EXTENDED_MODULES.join("/"));
-    // The main suite's collapsed file for the same directory, which [`EXTENDED_MODULES`] mirrors.
-    let collapsed = format!("{GENERATED}/{}.rs", EXTENDED_PART.join("/"));
-    let result = if !std::path::Path::new(&collapsed).is_file() {
-        Err(miette::miette!(
-            "the main suite has no {collapsed}: the generator's layout or the main suite's data \
-             changed, so EXTENDED_MODULES in build.rs may no longer give the tests their \
-             whole-suite names"
-        ))
-    } else {
-        Ok(())
-    };
+    let result = check_collapse_depth();
     let result = result
         .and_then(|()| {
             std::panic::catch_unwind(|| Config::new().process_dir(&source, &out)).unwrap_or_else(
@@ -132,6 +122,44 @@ fn generate_extended() {
             panic!("writing {GENERATED_EXTENDED}/mod.rs failed: {e} (after: {message})");
         }
     }
+}
+
+/// Checks the generator's layout that [`EXTENDED_MODULES`] mirrors: a directory three levels
+/// below a data root becomes one file. It takes any such directory of `partiql-tests-data` with a
+/// plain name and looks for its file in the main suite's output, so it does not depend on which
+/// directories the data has. With none to check (the data has no such directory), it passes.
+fn check_collapse_depth() -> miette::Result<()> {
+    let plain = |name: &str| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    let dirs = |path: &std::path::Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| plain(n))
+            .collect();
+        names.sort();
+        names
+    };
+    let root = std::path::Path::new("partiql-tests/partiql-tests-data");
+    for a in dirs(root) {
+        for b in dirs(&root.join(&a)) {
+            if let Some(c) = dirs(&root.join(&a).join(&b)).into_iter().next() {
+                let collapsed = format!("{GENERATED}/{a}/{b}/{c}.rs");
+                return if std::path::Path::new(&collapsed).is_file() {
+                    Ok(())
+                } else {
+                    Err(miette::miette!(
+                        "the main suite has no {collapsed}: the generator no longer collapses \
+                         the third directory level into one file, so EXTENDED_MODULES in build.rs \
+                         no longer gives the tests their whole-suite names"
+                    ))
+                };
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes the `mod.rs` files above the generated directory: `partiql_tests_extended/mod.rs`
