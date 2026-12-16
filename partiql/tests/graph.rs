@@ -397,10 +397,10 @@ fn graph_table_errors() {
             "SELECT * FROM (g MATCH (x) COLUMNS (x.owner AS o))",
             "COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`",
         ),
-        // Not yet implemented.
+        // §6.3 SR 2c: an aggregate in a graph pattern aggregates a group variable.
         (
             "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (COUNT(x.owner) AS c)) AS r",
-            "Not yet implemented: aggregate functions in GRAPH_TABLE COLUMNS",
+            "an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)`",
         ),
         (
             "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE x.owner FROM << 1 >>) AS c)) AS r",
@@ -408,11 +408,11 @@ fn graph_table_errors() {
         ),
         (
             "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) WHERE COUNT(e.amount) > 1 COLUMNS (x.owner AS o)) AS r",
-            "Not yet implemented: aggregate functions in a graph pattern WHERE clause",
+            "an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)`",
         ),
         (
             "SELECT * FROM GRAPH_TABLE (g MATCH (x WHERE COUNT(x.owner) > 1) COLUMNS (x.owner AS o)) AS r",
-            "Not yet implemented: aggregate functions in a graph pattern WHERE clause",
+            "an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)`",
         ),
         // §4.7.5: a group reference needs an aggregate.
         (
