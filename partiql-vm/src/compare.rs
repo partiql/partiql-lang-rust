@@ -726,6 +726,7 @@ fn shl_wide(m: u128, k: u32) -> (u128, u128) {
 mod tests {
     use super::*;
     use crate::arena::Arena;
+    use partiql_value::Interval;
     use std::str::FromStr;
 
     fn dec(s: &str) -> ValueRef<'static> {
@@ -803,6 +804,18 @@ mod tests {
             ValueRef::Bytes(b"a"),
             ValueRef::Variant(b"2000T", "Ion"),
             ValueRef::Variant(b"2000-01-01T", "Ion"),
+        ]);
+        // Intervals of both kinds, alone and in bags in either order
+        let day = ValueRef::Interval(Interval::from_nanos(86_400_000_000_000).expect("in range"));
+        let month = ValueRef::Interval(Interval::from_months(1));
+        v.extend([
+            day,
+            month,
+            ValueRef::Interval(Interval::from_months(0)),
+            ValueRef::Interval(Interval::from_nanos(0).expect("in range")),
+            ValueRef::Interval(Interval::from_nanos(-1).expect("in range")),
+            ValueRef::Bag(arena.alloc_slice(&[day, month])),
+            ValueRef::Bag(arena.alloc_slice(&[month, day])),
         ]);
         for n in one {
             v.push(ValueRef::List(arena.alloc_slice(&[n, ValueRef::Null])));
@@ -937,6 +950,17 @@ mod tests {
             list(&[ValueRef::I64(2), ValueRef::I64(1)]),
         );
         apart(list(&[ValueRef::I64(1)]), bag(&[ValueRef::I64(1)]));
+        // Intervals are eqg by kind and amount: a day is 24 hours, never a month
+        let hours =
+            |h: i128| ValueRef::Interval(Interval::from_nanos(h * 3_600_000_000_000).unwrap());
+        same(hours(24), hours(24));
+        same(bag(&[hours(24), hours(1)]), bag(&[hours(1), hours(24)]));
+        apart(hours(24), hours(25));
+        apart(
+            ValueRef::Interval(Interval::from_months(0)),
+            ValueRef::Interval(Interval::from_nanos(0).unwrap()),
+        );
+        apart(list(&[hours(1), hours(2)]), list(&[hours(2), hours(1)]));
         apart(list(&[ValueRef::Null]), list(&[ValueRef::Missing]));
         // An Ion value is the value it holds, its annotations dropped; one the VM has no type
         // for is its Ion value, however written

@@ -8,8 +8,9 @@
 //!   offset and `WITHOUT TIME ZONE` takes none;
 //! - `TIMESTAMP 'YYYY-MM-DD hh:mm:ss[.f]'`, one whitespace character between the date and the
 //!   time, with an offset as for `TIME`;
-//! - a precision, if written, is one integer from 0 to 9. The value keeps the fraction as
-//!   written (its first nine digits), as a `DateTime` keeps no precision.
+//! - a precision, if written, is one integer from 0 to 9. It is checked but not applied yet:
+//!   the value keeps the fraction as written (its first nine digits), as a `DateTime` keeps no
+//!   precision, and as partiql-irgen plans these literals.
 //!
 //! An interval literal follows SQL:2023:
 //! - 10.1 SR 2: a range's start field is more significant than its end field, and both are of
@@ -158,6 +159,9 @@ fn form(parts: &[ast::CustomTypePart]) -> Result<((Form, Zone), String)> {
         }
         match params {
             [ast::CustomTypeParam::Lit(l)] => match precision(l) {
+                // TODO: once `DateTime` carries a precision, round or cut the fraction to `p`
+                // digits (SQL gives the value `p` fractional digits), in partiql-irgen too,
+                // which keeps the fraction as written today.
                 Some(p) => written.push_str(&format!("({p})")),
                 None => {
                     return Err(literal_error(
@@ -296,22 +300,41 @@ const DEFAULT_LEADING_PRECISION: u32 = 2;
 const DEFAULT_FRACTIONAL_PRECISION: u32 = 6;
 const MAX_FRACTION_DIGITS: usize = 9;
 
-/// A field's position from the most significant, `YEAR`.
+// A field's rank: its position from the most significant, `YEAR`. The tables below are indexed
+// by it.
+const YEAR: usize = 0;
+const MONTH: usize = 1;
+const DAY: usize = 2;
+const HOUR: usize = 3;
+const MINUTE: usize = 4;
+const SECOND: usize = 5;
+
+/// Each field's name.
+const FIELD_NAMES: [&str; 6] = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
+/// Each field's bound when it is not the leading field (`DAY` and `YEAR` always lead).
+const FIELD_LIMITS: [u64; 6] = [0, 12, 0, 24, 60, 60];
+/// The separator written before each field when it is not the first.
+const FIELD_SEPARATORS: [u8; 6] = [0, b'-', 0, b' ', b':', b':'];
+
+/// A field's rank.
 fn rank(f: ast::DatetimeField) -> Option<usize> {
     use ast::DatetimeField as F;
     Some(match f {
-        F::Year => 0,
-        F::Month => 1,
-        F::Day => 2,
-        F::Hour => 3,
-        F::Minute => 4,
-        F::Second => 5,
+        F::Year => YEAR,
+        F::Month => MONTH,
+        F::Day => DAY,
+        F::Hour => HOUR,
+        F::Minute => MINUTE,
+        F::Second => SECOND,
         #[allow(unreachable_patterns)]
         _ => return None,
     })
 }
 
-const FIELD_NAMES: [&str; 6] = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
+/// Whether a field of rank `r` is of the year-month family.
+fn is_year_month(r: usize) -> bool {
+    r <= MONTH
+}
 
 /// The qualifier as written, its precisions included.
 fn qualifier_text(q: &ast::IntervalQualifier) -> String {
@@ -362,6 +385,12 @@ fn qualifier(q: &ast::IntervalQualifier, written: &str) -> Result<(Vec<usize>, u
             fractional_precision,
         } => {
             let r = rank(*field).ok_or_else(nyi)?;
+            if r != SECOND && fractional_precision.is_some() {
+                return Err(literal_error(
+                    written,
+                    "only a SECOND field takes a fractional seconds precision",
+                ));
+            }
             Ok((
                 vec![r],
                 precision.unwrap_or(DEFAULT_LEADING_PRECISION),
@@ -375,10 +404,16 @@ fn qualifier(q: &ast::IntervalQualifier, written: &str) -> Result<(Vec<usize>, u
             end_fractional_precision,
         } => {
             let (s, e) = (rank(*start).ok_or_else(nyi)?, rank(*end).ok_or_else(nyi)?);
-            if (s < 2) != (e < 2) {
+            if is_year_month(s) != is_year_month(e) {
                 return Err(literal_error(
                     written,
                     "the interval qualifier mixes year-month and day-time fields",
+                ));
+            }
+            if e != SECOND && end_fractional_precision.is_some() {
+                return Err(literal_error(
+                    written,
+                    "only a SECOND field takes a fractional seconds precision",
                 ));
             }
             if s >= e {
@@ -427,11 +462,7 @@ fn interval(text: &str, q: &ast::IntervalQualifier) -> Result<Interval> {
     let mut nanos = 0u32;
     for (i, &field) in fields.iter().enumerate() {
         if i > 0 {
-            let sep = match field {
-                1 => b'-',
-                3 => b' ',
-                _ => b':',
-            };
+            let sep = FIELD_SEPARATORS[field];
             if rest.get(pos) != Some(&sep) {
                 return Err(mismatch());
             }
@@ -458,8 +489,16 @@ fn interval(text: &str, q: &ast::IntervalQualifier) -> Result<Interval> {
                         .iter()
                         .skip_while(|d| **d == b'0')
                         .count();
+                    // A written fractional precision (only `SECOND(p, s)` has one here) is kept.
+                    let written_fraction = match q {
+                        ast::IntervalQualifier::Single {
+                            fractional_precision: Some(s),
+                            ..
+                        } => format!(", {s}"),
+                        _ => String::new(),
+                    };
                     let fix = if digits <= 9 {
-                        format!("write {name}({digits}) to allow {digits}")
+                        format!("write {name}({digits}{written_fraction}) to allow {digits}")
                     } else {
                         "a precision allows at most 9".to_string()
                     };
@@ -469,14 +508,14 @@ fn interval(text: &str, q: &ast::IntervalQualifier) -> Result<Interval> {
                 }
             }
         } else {
-            let limit = [0, 12, 0, 24, 60, 60][field];
+            let limit = FIELD_LIMITS[field];
             match value.filter(|v| *v < limit) {
                 Some(v) => v,
                 None => return Err(error(format!("the {name} field must be less than {limit}"))),
             }
         };
         values[field] = value;
-        if field == 5 && rest.get(pos) == Some(&b'.') {
+        if field == SECOND && rest.get(pos) == Some(&b'.') {
             pos += 1;
             let n = rest[pos..]
                 .iter()
@@ -497,7 +536,7 @@ fn interval(text: &str, q: &ast::IntervalQualifier) -> Result<Interval> {
     }
 
     let sign = if negative { -1 } else { 1 };
-    if fields[0] < 2 {
+    if is_year_month(fields[0]) {
         // At most 999,999,999 years and 11 months: no overflow.
         let months = values[0] * 12 + values[1];
         Ok(Interval::from_months(sign * months as i64))
@@ -593,6 +632,9 @@ mod tests {
             single(F::Second, Some(2), Some(10)),
             range(F::Day, Some(10), F::Hour, None),
             range(F::Day, None, F::Second, Some(12)),
+            // A fractional precision on a field other than SECOND.
+            single(F::Day, Some(2), Some(3)),
+            range(F::Day, None, F::Hour, Some(3)),
         ] {
             assert!(
                 matches!(interval("1", &q), Err(AstTransformError::Literal { .. }))
@@ -609,6 +651,8 @@ mod tests {
         );
         let m = message("-0100-1", range(F::Year, None, F::Month, None));
         assert!(m.contains("write YEAR(3) to allow 3"), "{m}");
+        let m = message("100.5", single(F::Second, Some(2), Some(3)));
+        assert!(m.contains("write SECOND(3, 3) to allow 3"), "{m}");
         let m = message("1234567890", single(F::Day, Some(9), None));
         assert!(
             m.contains("more than 9 digits; a precision allows at most 9"),

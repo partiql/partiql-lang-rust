@@ -1479,6 +1479,36 @@ fn interval_literals() {
     );
 }
 
+/// Intervals as keys: DISTINCT (the eqg key and its hash) and ORDER BY (the total order, year-
+/// month intervals before day-time ones), as in `partiql/tests/overlaps.rs`.
+#[test]
+fn interval_keys() {
+    assert_eq!(
+        eval_vm(
+            "SELECT DISTINCT VALUE t FROM << {'i': INTERVAL '1' YEAR}, {'i': INTERVAL '12' MONTH}, {'i': INTERVAL '1' DAY} >> AS t",
+            &[]
+        ),
+        eval_vm("<< {'i': INTERVAL '1' YEAR}, {'i': INTERVAL '1' DAY} >>", &[])
+    );
+    assert_eq!(
+        eval_vm(
+            "SELECT DISTINCT VALUE i FROM << INTERVAL '24' HOUR, INTERVAL '1' DAY, INTERVAL '0' DAY, INTERVAL '0' MONTH >> AS i",
+            &[]
+        ),
+        eval_vm("<< INTERVAL '1' DAY, INTERVAL '0' DAY, INTERVAL '0' MONTH >>", &[])
+    );
+    assert_eq!(
+        eval_vm(
+            "SELECT VALUE i FROM << INTERVAL '1' DAY, INTERVAL '1' YEAR, INTERVAL '2' HOUR, INTERVAL '-1' MONTH >> AS i ORDER BY i",
+            &[]
+        ),
+        eval_vm(
+            "[INTERVAL '-1' MONTH, INTERVAL '1' YEAR, INTERVAL '2' HOUR, INTERVAL '1' DAY]",
+            &[]
+        )
+    );
+}
+
 /// A VM datetime holds microseconds, so nanoseconds are rounded before a cast (the legacy
 /// evaluator keeps them).
 #[test]

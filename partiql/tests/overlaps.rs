@@ -74,6 +74,11 @@ fn interval_values() {
         v("SELECT DISTINCT VALUE t FROM << {'i': INTERVAL '1' YEAR}, {'i': INTERVAL '12' MONTH}, {'i': INTERVAL '1' DAY} >> AS t"),
         v("<< {'i': INTERVAL '1' YEAR}, {'i': INTERVAL '1' DAY} >>")
     );
+    // ORDER BY: year-month intervals before day-time ones, each by amount (as the VM does).
+    assert_eq!(
+        v("SELECT VALUE i FROM << INTERVAL '1' DAY, INTERVAL '1' YEAR, INTERVAL '2' HOUR, INTERVAL '-1' MONTH >> AS i ORDER BY i"),
+        v("[INTERVAL '-1' MONTH, INTERVAL '1' YEAR, INTERVAL '2' HOUR, INTERVAL '1' DAY]")
+    );
     let printed = v("INTERVAL '2-6' YEAR TO MONTH").to_string();
     assert_eq!(v(&printed), v("INTERVAL '2-6' YEAR TO MONTH"), "{printed}");
 }
