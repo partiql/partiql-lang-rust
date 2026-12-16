@@ -1,7 +1,7 @@
 //! The datetime type of `<expr> IS [NOT] DATE | TIME | TIMESTAMP`. (Typed datetime literals are
 //! read in `literal`.)
 
-use partiql_ast::ast::{self, CustomTypeParam, CustomTypePart, Lit};
+use partiql_ast::ast::{self, CustomTypeParam, CustomTypePart};
 use partiql_logical::Type;
 
 /// What a datetime type is, by the name it starts with.
@@ -75,7 +75,8 @@ fn written(parts: &[CustomTypePart]) -> Result<Option<Written>, DatetimeError> {
     };
     let precision = match params {
         None => false,
-        Some([CustomTypeParam::Lit(Lit::Int64Lit(0..=9))]) => true,
+        // As for a literal's type, so that both read the same precisions.
+        Some([CustomTypeParam::Lit(l)]) if super::literal::precision(l).is_some() => true,
         Some(_) => {
             return Err(DatetimeError::Invalid(
                 "a datetime type takes one precision, from 0 to 9",
@@ -135,6 +136,7 @@ pub(super) fn is_type(ty: &ast::Type) -> Result<Type, DatetimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use partiql_ast::ast::Lit;
 
     fn word(value: &str, case: ast::CaseSensitivity) -> CustomTypePart {
         CustomTypePart::Name(ast::SymbolPrimitive {
@@ -212,6 +214,43 @@ mod tests {
             is_type(&zoned_date),
             Err(DatetimeError::Invalid(
                 "DATE takes no precision and no time zone"
+            ))
+        );
+    }
+
+    // A precision is read as for a literal: any integer literal from 0 to 9, whatever its width
+    // (the parser builds an `Int64Lit`; an AST built by hand may hold another).
+    #[test]
+    fn a_precision_of_any_integer_width_is_a_precision() {
+        use ast::CaseSensitivity::CaseInsensitive;
+        let time = |l: Lit| {
+            custom(vec![CustomTypePart::Parameterized(
+                ast::SymbolPrimitive {
+                    value: "TIME".to_string(),
+                    case: CaseInsensitive,
+                },
+                vec![CustomTypeParam::Lit(l)],
+            )])
+        };
+        for l in [
+            Lit::Int8Lit(3),
+            Lit::Int16Lit(3),
+            Lit::Int32Lit(3),
+            Lit::Int64Lit(3),
+        ] {
+            let ty = time(l);
+            assert_eq!(
+                is_type(&ty),
+                Err(DatetimeError::NotYetImplemented(
+                    "IS TIME (<precision>)".to_string()
+                )),
+                "{ty:?}"
+            );
+        }
+        assert_eq!(
+            is_type(&time(Lit::Int32Lit(12))),
+            Err(DatetimeError::Invalid(
+                "a datetime type takes one precision, from 0 to 9"
             ))
         );
     }
