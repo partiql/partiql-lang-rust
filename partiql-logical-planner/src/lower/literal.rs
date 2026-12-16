@@ -188,7 +188,9 @@ fn form(parts: &[ast::CustomTypePart]) -> Result<((Form, Zone), String)> {
     Ok(((form, zone), written))
 }
 
-fn precision(l: &ast::Lit) -> Option<i64> {
+/// A datetime type's precision: an integer literal, of any width, from 0 to 9. `IS <type>`
+/// reads it the same way (see `datetime::is_type`).
+pub(super) fn precision(l: &ast::Lit) -> Option<i64> {
     let n = match l {
         ast::Lit::Int8Lit(n) => i64::from(*n),
         ast::Lit::Int16Lit(n) => i64::from(*n),
