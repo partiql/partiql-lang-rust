@@ -11,8 +11,10 @@ use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
 use partiql_logical::graph::bind_name::BindNameExt;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{Graph, Tuple, Value};
+use partiql_value::{Graph, GraphIndex, SimpleGraph, Tuple, Value};
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 
 /// Represents an evaluation `MATCH` operator, e.g. in `graph MATCH () -> ()'`.
 #[derive(Debug)]
@@ -102,6 +104,7 @@ impl BindEvalExpr for EvalGraphMatch {
             pattern: self.pattern,
             declared: self.declared,
             output: self.output,
+            index: IndexCache::default(),
         }))
     }
 }
@@ -114,6 +117,35 @@ struct BoundGraphMatch<const STRICT: bool> {
     pattern: PathPatternMatch<StringGraphTypes>,
     declared: Vec<String>,
     output: GraphOutput,
+    index: IndexCache,
+}
+
+/// The adjacency index of the last graph matched, so that a match evaluated once per row of
+/// an enclosing query over one graph builds it once.
+///
+/// It lives here, outside the graph value, because interior mutability inside `Value` would
+/// make every map keyed by `Value` a mutable key. It holds the graph weakly: while it does,
+/// `Rc::get_mut` on the graph fails and `Rc::make_mut` clones it, so the index never goes
+/// stale.
+#[derive(Debug, Default)]
+struct IndexCache {
+    last: RefCell<Option<(Weak<SimpleGraph>, Rc<GraphIndex>)>>,
+    /// How many times an index was built.
+    builds: Cell<usize>,
+}
+
+impl IndexCache {
+    fn index(&self, graph: &Rc<SimpleGraph>) -> Rc<GraphIndex> {
+        if let Some((weak, index)) = self.last.borrow().as_ref() {
+            if weak.upgrade().is_some_and(|g| Rc::ptr_eq(&g, graph)) {
+                return index.clone();
+            }
+        }
+        let index = Rc::new(GraphIndex::build(graph));
+        self.builds.set(self.builds.get().saturating_add(1));
+        *self.last.borrow_mut() = Some((Rc::downgrade(graph), index.clone()));
+        index
+    }
 }
 
 impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
@@ -132,14 +164,17 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
             Value::Null => Value::Null,
             Value::Graph(graph) => match graph.as_ref() {
                 Graph::Simple(g) => {
-                    let engine = SimpleGraphEngine::new(g.clone(), &self.declared, bindings);
+                    let index = self.index.index(g);
+                    let engine =
+                        SimpleGraphEngine::new(g.clone(), index.clone(), &self.declared, bindings);
                     let evaluator = GraphEvaluator::new(engine);
                     match &self.output {
                         GraphOutput::Payloads => evaluator.eval(&self.pattern, ctx),
                         GraphOutput::Columns(columns) => {
                             evaluator.eval_rows(&self.pattern, ctx, |named| {
                                 let mut match_bindings =
-                                    MatchBindings::new(g, &self.declared, bindings);
+                                    MatchBindings::new(g, &self.declared, bindings)
+                                        .with_index(&index);
                                 for (name, element) in named {
                                     match_bindings.bind(name, element_ref(element));
                                 }
@@ -370,6 +405,36 @@ mod tests {
         }
         run::<false>();
         run::<true>();
+    }
+
+    #[test]
+    fn the_index_is_built_once_per_graph() {
+        // A match evaluated once per row of an enclosing query over one graph, as a lateral
+        // GRAPH_TABLE is, builds the graph's index once.
+        let matcher: PathPatternMatch<StringGraphTypes> = NodeMatch {
+            binder: BindSpec("x".to_string()),
+            spec: NodeFilter::labeled("a".to_string()),
+        }
+        .into();
+        let bound = super::BoundGraphMatch::<false> {
+            graph: graph_reference(),
+            pattern: matcher,
+            declared: vec![],
+            output: super::GraphOutput::Payloads,
+            index: super::IndexCache::default(),
+        };
+        let bindings = tuple![("graph", graph())];
+        let bindings = DatumTupleRef::Tuple(&bindings);
+        let ctx = context();
+        for _ in 0..10 {
+            let res = bound.evaluate(&bindings, &ctx);
+            assert!(matches!(res.as_ref(), Value::Bag(b) if b.len() == 2));
+        }
+        assert_eq!(bound.index.builds.get(), 1);
+        // Another graph value gets its own index.
+        let other = context();
+        bound.evaluate(&bindings, &other);
+        assert_eq!(bound.index.builds.get(), 2);
     }
 
     #[test]

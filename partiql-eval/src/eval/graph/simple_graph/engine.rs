@@ -1,21 +1,21 @@
 use crate::eval::expr::EvalExpr;
 use crate::eval::graph::binding::{ElementRef, MatchBindings};
-use crate::eval::graph::engine::{GraphAccess, GraphEngine, GraphFilter, TripleScan};
+use crate::eval::graph::engine::{GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop};
 use crate::eval::graph::result::{GraphElement, PathPatternNodes, Triple};
+use crate::eval::graph::stats::MatchStats;
 
 use crate::eval::graph::plan::{
-    label_filter_matches, BindSpec, EdgeFilter, GraphPlanConvert, LabelFilter, NodeFilter,
-    TripleFilter, ValueFilter,
+    label_filter_matches, BindSpec, DirectionFilter, EdgeFilter, GraphPlanConvert, LabelFilter,
+    NodeFilter, NodeMatch, TripleStepFilter, TripleStepMatch, ValueFilter,
 };
 use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
 use crate::eval::graph::string_graph::StringGraphTypes;
-use crate::eval::graph::types::GraphTypes;
 use crate::eval::EvalContext;
 use delegate::delegate;
 use indexmap::IndexSet;
 use lasso::Rodeo;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{GEdgeId, GLabelId, GNodeId, SimpleGraph, Value};
+use partiql_value::{Adjacent, GEdgeId, GLabelId, GNodeId, GraphIndex, SimpleGraph, Value};
 use rustc_hash::FxBuildHasher;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -25,6 +25,10 @@ use std::rc::Rc;
 pub struct SimpleGraphEngine<'o> {
     /// The graph.
     pub graph: Rc<SimpleGraph>,
+    /// The graph's adjacency index.
+    pub(crate) index: Rc<GraphIndex>,
+    /// The work done so far.
+    pub(crate) stats: MatchStats,
     /// A string interner for turning string labels into interned labels.
     pub binder: RefCell<Rodeo>,
     /// The variables the pattern declares.
@@ -36,11 +40,14 @@ pub struct SimpleGraphEngine<'o> {
 impl<'o> SimpleGraphEngine<'o> {
     pub fn new(
         g: Rc<SimpleGraph>,
+        index: Rc<GraphIndex>,
         declared: &'o [String],
         outer: &'o dyn RefTupleView<'o, Value>,
     ) -> Self {
         Self {
             graph: g,
+            index,
+            stats: MatchStats::default(),
             binder: Rodeo::default().into(),
             declared,
             outer,
@@ -54,7 +61,8 @@ impl<'o> SimpleGraphEngine<'o> {
         bound: impl IntoIterator<Item = (&'n str, ElementRef)>,
         ctx: &dyn EvalContext,
     ) -> bool {
-        let mut bindings = MatchBindings::new(&self.graph, self.declared, self.outer);
+        let mut bindings =
+            MatchBindings::new(&self.graph, self.declared, self.outer).with_index(&self.index);
         for (name, element) in bound {
             bindings.bind(name, element);
         }
@@ -153,167 +161,87 @@ impl GraphAccess<SimpleGraphTypes> for SimpleGraph {
     }
 }
 
-impl TripleScan<SimpleGraphTypes> for SimpleGraphEngine<'_> {
-    fn scan_directed_from_to(
+impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
+    fn heads(
         &self,
-        binders: &(
-            BindSpec<SimpleGraphTypes>,
-            BindSpec<SimpleGraphTypes>,
-            BindSpec<SimpleGraphTypes>,
-        ),
-        spec: &TripleFilter<SimpleGraphTypes>,
-        allow_repeated_nodes: bool,
-        filter: &ValueFilter,
+        spec: &NodeMatch<SimpleGraphTypes>,
         ctx: &dyn EvalContext,
-    ) -> impl Iterator<Item = Triple<SimpleGraphTypes>> {
-        // scan directed triples left to right
-        self.graph
-            .g_dir
-            .iter()
-            .filter(move |(n1, _, n2)| allow_repeated_nodes || n1 != n2)
-            .map(build_triple)
-            .filter(move |t| self.triple_matches(binders, spec, t, filter, ctx))
+    ) -> Result<Vec<GNodeId>, Stop> {
+        let NodeMatch { binder, spec } = spec;
+        let mut heads = vec![];
+        for node in (0..self.graph.nodes.len()).map(GNodeId) {
+            MatchStats::add(&self.stats.nodes_tested, 1);
+            self.charge(1)?;
+            if self.node_matches(binder, spec, &node, ctx) {
+                MatchStats::add(&self.stats.paths, 1);
+                self.charge(1)?;
+                heads.push(node);
+            }
+        }
+        Ok(heads)
     }
 
-    fn scan_directed_to_from(
+    fn expand(
         &self,
-        binders: &(
-            BindSpec<SimpleGraphTypes>,
-            BindSpec<SimpleGraphTypes>,
-            BindSpec<SimpleGraphTypes>,
-        ),
-        spec: &TripleFilter<SimpleGraphTypes>,
-        allow_repeated_nodes: bool,
-        filter: &ValueFilter,
+        from: &GNodeId,
+        step: &TripleStepMatch<SimpleGraphTypes>,
         ctx: &dyn EvalContext,
-    ) -> impl Iterator<Item = Triple<SimpleGraphTypes>> {
-        // scan directed triples right to left
-        self.graph
-            .g_dir
-            .iter()
-            .filter(move |(n1, _, n2)| allow_repeated_nodes || n1 != n2)
-            .map(reverse_triple)
-            .filter(move |t| self.triple_matches(binders, spec, t, filter, ctx))
-    }
-
-    fn scan_directed_both(
-        &self,
-        binders: &(
-            BindSpec<SimpleGraphTypes>,
-            BindSpec<SimpleGraphTypes>,
-            BindSpec<SimpleGraphTypes>,
-        ),
-        spec: &TripleFilter<SimpleGraphTypes>,
-        allow_repeated_nodes: bool,
-        filter: &ValueFilter,
-        ctx: &dyn EvalContext,
-    ) -> impl Iterator<Item = Triple<SimpleGraphTypes>> {
-        let (bl, bm, br) = binders;
-        // scan directed triples left to right and right to left
-        self.graph
-            .g_dir
-            .iter()
-            .filter(move |(n1, _, n2)| allow_repeated_nodes || n1 != n2)
-            .filter(|(lhs, e, rhs)| {
-                let triple = Triple {
-                    lhs: *lhs,
-                    e: *e,
-                    rhs: *rhs,
+    ) -> Result<Vec<(GEdgeId, GNodeId)>, Stop> {
+        let TripleStepMatch {
+            binders,
+            spec: TripleStepFilter { dir, triple },
+            filter,
+            ..
+        } = step;
+        let (in_, undirected, out) = match dir {
+            DirectionFilter::L => (true, false, false),
+            DirectionFilter::U => (false, true, false),
+            DirectionFilter::R => (false, false, true),
+            DirectionFilter::LU => (true, true, false),
+            DirectionFilter::UR => (false, true, true),
+            DirectionFilter::LR => (true, false, true),
+            DirectionFilter::LUR => (true, true, true),
+        };
+        let mut result = vec![];
+        let directions = [
+            (undirected, Adjacent::Undirected),
+            (out, Adjacent::Out),
+            (in_, Adjacent::In),
+        ];
+        for (wanted, adjacent) in directions {
+            if !wanted || matches!(triple.e.label, LabelFilter::Never) {
+                continue;
+            }
+            let steps = match &triple.e.label {
+                LabelFilter::Named(label) => self.index.labeled_steps(*from, adjacent, *label),
+                _ => self.index.steps(*from, adjacent),
+            };
+            for step in steps {
+                MatchStats::add(&self.stats.steps_read, 1);
+                self.charge(1)?;
+                // A directed self-loop is in both `Out` and `In`; yield it once.
+                if adjacent == Adjacent::In && out && step.other == *from {
+                    continue;
+                }
+                let candidate = Triple {
+                    lhs: *from,
+                    e: step.edge,
+                    rhs: step.other,
                 };
-                let edge = self.edge_matches(bm, &spec.e, e, ctx);
-                let triple = self.triple_value_matches(binders, filter, &triple, ctx);
-                edge && triple
-            })
-            .flat_map(|(l, e, r)| {
-                let mut res = Vec::with_capacity(2);
-                if self.node_matches(bl, &spec.lhs, l, ctx)
-                    && self.node_matches(br, &spec.rhs, r, ctx)
+                if self.edge_matches(&binders.1, &triple.e, &step.edge, ctx)
+                    && self.node_matches(&binders.2, &triple.rhs, &step.other, ctx)
+                    && self.triple_value_matches(binders, filter, &candidate, ctx)
                 {
-                    res.push(build_triple(&(*l, *e, *r)))
+                    result.push((step.edge, step.other));
                 }
-                if self.node_matches(br, &spec.rhs, l, ctx)
-                    && self.node_matches(bl, &spec.lhs, r, ctx)
-                {
-                    res.push(reverse_triple(&(*l, *e, *r)))
-                }
-
-                res.into_iter()
-            })
+            }
+        }
+        Ok(result)
     }
 
-    fn scan_undirected(
-        &self,
-        binders: &(
-            BindSpec<SimpleGraphTypes>,
-            BindSpec<SimpleGraphTypes>,
-            BindSpec<SimpleGraphTypes>,
-        ),
-        spec: &TripleFilter<SimpleGraphTypes>,
-        allow_repeated_nodes: bool,
-        filter: &ValueFilter,
-        ctx: &dyn EvalContext,
-    ) -> impl Iterator<Item = Triple<SimpleGraphTypes>> {
-        let (bl, bm, br) = binders;
-        // scan undirected triples
-        self.graph
-            .g_undir
-            .iter()
-            .filter(move |(n1, _, n2)| allow_repeated_nodes || n1 != n2)
-            .filter(|(lhs, e, rhs)| {
-                let triple = Triple {
-                    lhs: *lhs,
-                    e: *e,
-                    rhs: *rhs,
-                };
-                let edge = self.edge_matches(bm, &spec.e, e, ctx);
-                let triple = self.triple_value_matches(binders, filter, &triple, ctx);
-                edge && triple
-            })
-            .flat_map(|(l, e, r)| {
-                let mut res = Vec::with_capacity(2);
-                if self.node_matches(bl, &spec.lhs, l, ctx)
-                    && self.node_matches(br, &spec.rhs, r, ctx)
-                {
-                    res.push(build_triple(&(*l, *e, *r)))
-                }
-                if self.node_matches(br, &spec.rhs, l, ctx)
-                    && self.node_matches(bl, &spec.lhs, r, ctx)
-                {
-                    res.push(reverse_triple(&(*l, *e, *r)))
-                }
-
-                res.into_iter()
-            })
-    }
-
-    fn get(
-        &self,
-        binder: &BindSpec<SimpleGraphTypes>,
-        spec: &NodeFilter<SimpleGraphTypes>,
-        ctx: &dyn EvalContext,
-    ) -> Vec<GNodeId> {
-        (0..self.graph.nodes.len())
-            .map(GNodeId)
-            .filter(|node| self.node_matches(binder, spec, node, ctx))
-            .collect()
-    }
-}
-
-#[inline]
-fn build_triple<GT: GraphTypes>((l, e, r): &(GT::NodeId, GT::EdgeId, GT::NodeId)) -> Triple<GT> {
-    Triple {
-        lhs: l.clone(),
-        e: e.clone(),
-        rhs: r.clone(),
-    }
-}
-
-#[inline]
-fn reverse_triple<GT: GraphTypes>((l, e, r): &(GT::NodeId, GT::EdgeId, GT::NodeId)) -> Triple<GT> {
-    Triple {
-        lhs: r.clone(),
-        e: e.clone(),
-        rhs: l.clone(),
+    fn charge(&self, units: usize) -> Result<(), Stop> {
+        MatchStats::add(&self.stats.work, units);
+        Ok(())
     }
 }
 
@@ -346,26 +274,6 @@ impl GraphFilter<SimpleGraphTypes> for SimpleGraphEngine<'_> {
 }
 
 impl SimpleGraphEngine<'_> {
-    #[inline]
-    fn triple_matches(
-        &self,
-        binders: &(
-            BindSpec<SimpleGraphTypes>,
-            BindSpec<SimpleGraphTypes>,
-            BindSpec<SimpleGraphTypes>,
-        ),
-        spec: &TripleFilter<SimpleGraphTypes>,
-        triple: &Triple<SimpleGraphTypes>,
-        filter: &ValueFilter,
-        ctx: &dyn EvalContext,
-    ) -> bool {
-        let (bl, bm, br) = binders;
-        self.node_matches(bl, &spec.lhs, &triple.lhs, ctx)
-            && self.edge_matches(bm, &spec.e, &triple.e, ctx)
-            && self.node_matches(br, &spec.rhs, &triple.rhs, ctx)
-            && self.triple_value_matches(binders, filter, triple, ctx)
-    }
-
     #[inline]
     fn triple_value_matches(
         &self,
