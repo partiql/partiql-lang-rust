@@ -462,10 +462,10 @@ pub(crate) fn is_i64_min_magnitude(expr: &Expr, text: &str) -> bool {
 /// The largest length of a character string type, `CHAR(n)` or `VARCHAR(n)`.
 const MAX_CHAR_LENGTH: i64 = i32::MAX as i64;
 
-/// The error for a character string type's length that is not one integer from 1 to
+/// The error for a character string type's length that is not one unsigned integer up to
 /// [`MAX_CHAR_LENGTH`].
 pub(crate) fn char_length_error() -> String {
-    format!("a character string length must be an integer from 1 to {MAX_CHAR_LENGTH}")
+    format!("a character string length must be an unsigned integer up to {MAX_CHAR_LENGTH}")
 }
 
 /// The character string type, [`ast::Type::CharacterType`] or [`ast::Type::CharacterVaryingType`],
@@ -479,9 +479,10 @@ fn char_type_of_name(name: &str, length: Option<u32>) -> Option<ast::Type> {
     }
 }
 
-/// A character string length written as the integer `n`: 1 to [`MAX_CHAR_LENGTH`].
+/// A character string length written as the integer `n`: 0 to [`MAX_CHAR_LENGTH`]; a 0 is rejected
+/// in planning.
 fn char_length(n: i64) -> Result<u32, String> {
-    if (1..=MAX_CHAR_LENGTH).contains(&n) {
+    if (0..=MAX_CHAR_LENGTH).contains(&n) {
         Ok(n as u32)
     } else {
         Err(char_length_error())
@@ -489,7 +490,7 @@ fn char_length(n: i64) -> Result<u32, String> {
 }
 
 /// The length in the parenthesized parameters `args` of a character string type: none, or one
-/// integer from 1 to [`MAX_CHAR_LENGTH`].
+/// unsigned integer up to [`MAX_CHAR_LENGTH`].
 fn char_length_param(args: &[ast::CustomTypeParam]) -> Result<Option<u32>, String> {
     match args {
         [] => Ok(None),
@@ -502,7 +503,7 @@ fn char_length_param(args: &[ast::CustomTypeParam]) -> Result<Option<u32>, Strin
 /// [`ast::Type::CharacterVaryingType`], the shape `VARCHAR [(n)]` has, and `DOUBLE PRECISION`
 /// is [`ast::Type::DoublePrecisionType`] (case-insensitive); `args` are the parenthesized
 /// parameters of the second word. `None` for any other pair of words, and an error for a
-/// length that is not one integer from 1 to [`MAX_CHAR_LENGTH`].
+/// length that is not one unsigned integer up to [`MAX_CHAR_LENGTH`].
 pub(crate) fn two_word_type(
     first: &str,
     second: &str,
@@ -522,8 +523,8 @@ pub(crate) fn two_word_type(
 /// right side of IS), as a character string type when it is one:
 /// the unquoted name `CHAR`, `CHARACTER` or `VARCHAR` (any case), alone or called with one length
 /// (`VARCHAR(3)`), is the `Type` that every spelling of the type has. `None` for any other
-/// expression, which stays an expression; an error for a length that is not one integer from 1
-/// to [`MAX_CHAR_LENGTH`].
+/// expression, which stays an expression; an error for a length that is not one unsigned integer
+/// up to [`MAX_CHAR_LENGTH`].
 pub(crate) fn cast_char_type(expr: &Expr) -> Option<Result<ast::Type, String>> {
     let unquoted = |name: &ast::SymbolPrimitive| name.case == ast::CaseSensitivity::CaseInsensitive;
     match expr {
@@ -657,8 +658,9 @@ pub(crate) fn is_datetime_type(ty: &ast::Type) -> bool {
 
 /// A type written as a name with optional parenthesized parameters, e.g. `DYNAMIC` or
 /// `VARCHAR(3)`. An unquoted `CHAR`, `CHARACTER` or `VARCHAR` is the character string type with
-/// its length (an error for a length that is not one integer from 1 to [`MAX_CHAR_LENGTH`]); any other
-/// name is a one-part [`ast::Type::CustomType`], whose meaning is left to planning.
+/// its length (an error for a length that is not one unsigned integer up to
+/// [`MAX_CHAR_LENGTH`]); any other name is a one-part [`ast::Type::CustomType`], whose meaning is
+/// left to planning.
 pub(crate) fn named_type(
     name: ast::SymbolPrimitive,
     args: Option<Vec<ast::CustomTypeParam>>,

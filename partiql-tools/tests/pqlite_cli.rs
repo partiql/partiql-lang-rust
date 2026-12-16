@@ -110,7 +110,7 @@ fn assert_exec_ion(cwd: &std::path::Path, query: &str, expected: &str) {
 }
 
 #[test]
-fn scan_ion_preserves_null_fields() {
+fn read_preserves_null_fields() {
     // Ion null-valued struct fields must surface as NULL, not be dropped
     // (which would make them read as MISSING). Covers both the whole-value and
     // column-projection scan modes.
@@ -127,12 +127,12 @@ fn scan_ion_preserves_null_fields() {
 
     assert_exec_ion(
         dir.path(),
-        "SELECT VALUE t FROM scan_ion('nulls.ion') t",
+        "SELECT VALUE t FROM read('nulls.ion') t",
         expected,
     );
     assert_exec_ion(
         dir.path(),
-        "SELECT t.a, t.b FROM scan_ion('nulls.ion') t",
+        "SELECT t.a, t.b FROM read('nulls.ion') t",
         expected,
     );
 }
