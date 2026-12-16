@@ -88,7 +88,7 @@ fn period<'a>(side: ValueRef<'a>, arena: &'a Arena) -> Result<(Point<'a>, Point<
         ValueRef::Bag(values) => (values, true),
         other => {
             return Err(format!(
-                "a period is a list or bag of two values, not a {}",
+                "a period is a list or bag of two values, not {}",
                 crate::compare::type_name(&other)
             ))
         }
@@ -115,7 +115,7 @@ fn point<'a>(v: ValueRef<'a>, arena: &'a Arena) -> Result<Point<'a>, String> {
         ValueRef::Interval(i) => Point::Interval(i),
         other => {
             return Err(format!(
-                "a period's values are datetimes or an interval, not a {}",
+                "a period's values are datetimes or an interval, not {}",
                 crate::compare::type_name(&other)
             ))
         }
@@ -158,22 +158,13 @@ fn compare(a: Point<'_>, b: Point<'_>) -> Result<Option<Ordering>, String> {
         (ValueRef::Timestamp(x), ValueRef::Timestamp(y)) => x.compare(y),
         _ => None,
     };
-    let zoned = |v: &ValueRef<'_>| match v {
-        ValueRef::Time(t) => t.offset().get().is_some(),
-        ValueRef::Timestamp(t) => t.offset().get().is_some(),
-        _ => false,
-    };
-    let name = |v: &ValueRef<'_>| {
-        let name = crate::compare::type_name(v);
-        if zoned(v) {
-            format!("{name} with time zone")
-        } else {
-            name.to_string()
-        }
-    };
-    order
-        .map(Some)
-        .ok_or_else(|| format!("a {} does not compare with a {}", name(&a), name(&b)))
+    order.map(Some).ok_or_else(|| {
+        format!(
+            "a {} does not compare with a {}",
+            crate::compare::type_name(&a),
+            crate::compare::type_name(&b)
+        )
+    })
 }
 
 /// `datetime + interval`, as the legacy evaluator's `Interval::add_to`, in the VM's

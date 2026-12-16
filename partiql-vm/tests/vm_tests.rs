@@ -915,9 +915,14 @@ fn strict_extract_of_no_datetime() {
 /// gives MISSING).
 #[test]
 fn strict_comparison_of_incomparable_types() {
-    for query in ["1 < 'a'", "[1] >= 1", "'a' BETWEEN 1 AND 2"] {
+    for (query, types) in [
+        ("1 < 'a'", "INT and STRING"),
+        ("[1] >= 1", "LIST and INT"),
+        ("'a' BETWEEN 1 AND 2", "STRING and INT"),
+    ] {
         let err = strict_error(query);
         assert!(err.contains("don't compare"), "{query}: {err}");
+        assert!(err.contains(types), "{query}: {err}");
     }
 }
 
@@ -1656,9 +1661,9 @@ fn strict_index_without_element() {
             "[1][9223372036854775808]",
             "index 9223372036854775808 is out of range",
         ),
-        ("[1, 2, 3][1.0]", "an index must be an integer, not decimal"),
-        ("<<1, 2>>[0]", "cannot index bag"),
-        ("{'a': 1}[0]", "cannot index tuple"),
+        ("[1, 2, 3][1.0]", "an index must be an integer, not DECIMAL"),
+        ("<<1, 2>>[0]", "cannot index BAG"),
+        ("{'a': 1}[0]", "cannot index STRUCT"),
     ] {
         let err = strict_error(query);
         assert!(err.contains(message), "{query}: {err}");

@@ -186,25 +186,29 @@ impl<'a> EqOperand<'a> {
     }
 }
 
-/// The name of a value's type, for errors.
+/// The name of a value's type, for errors that must not show the value itself. Every error
+/// that names a value's type uses it, with the names [`crate::cast::type_name`] gives the cast
+/// targets, as the legacy evaluator's `value_type_name` does.
 pub(crate) fn type_name(value: &ValueRef<'_>) -> &'static str {
     match value {
         ValueRef::Missing => "MISSING",
         ValueRef::Null => "NULL",
-        ValueRef::Bool(_) => "bool",
-        ValueRef::I64(_) => "int",
-        ValueRef::F64(_) => "float",
-        ValueRef::Decimal(_) => "decimal",
-        ValueRef::Str(_) => "string",
-        ValueRef::Bytes(_) => "blob",
-        ValueRef::Date(_) => "date",
-        ValueRef::Time(_) => "time",
-        ValueRef::Timestamp(_) => "timestamp",
-        ValueRef::Interval(_) => "interval",
-        ValueRef::List(_) => "list",
-        ValueRef::Bag(_) => "bag",
-        ValueRef::Tuple(_) => "tuple",
-        ValueRef::Variant(..) => "Ion value",
+        ValueRef::Bool(_) => "BOOL",
+        ValueRef::I64(_) => "INT",
+        ValueRef::F64(_) => "DOUBLE PRECISION",
+        ValueRef::Decimal(_) => "DECIMAL",
+        ValueRef::Str(_) => "STRING",
+        ValueRef::Bytes(_) => "BLOB",
+        ValueRef::Date(_) => "DATE",
+        ValueRef::Time(t) if t.offset().get().is_some() => "TIME WITH TIME ZONE",
+        ValueRef::Time(_) => "TIME",
+        ValueRef::Timestamp(t) if t.offset().get().is_some() => "TIMESTAMP WITH TIME ZONE",
+        ValueRef::Timestamp(_) => "TIMESTAMP",
+        ValueRef::Interval(_) => "INTERVAL",
+        ValueRef::List(_) => "LIST",
+        ValueRef::Bag(_) => "BAG",
+        ValueRef::Tuple(_) => "STRUCT",
+        ValueRef::Variant(..) => "VARIANT",
     }
 }
 
@@ -726,8 +730,51 @@ fn shl_wide(m: u128, k: u32) -> (u128, u128) {
 mod tests {
     use super::*;
     use crate::arena::Arena;
+    use crate::cast;
+    use crate::value::{Date, Offset, Time, Timestamp};
+    use partiql_logical::Type;
     use partiql_value::Interval;
     use std::str::FromStr;
+
+    /// A value's type has the name of its cast target, so that errors name a type one way.
+    #[test]
+    fn type_names() {
+        let utc = Offset::minutes(0).unwrap();
+        let date = Date::from_ymd(2000, 1, 1).unwrap();
+        let time = |offset| Time::from_hms_micro(0, 0, 0, 0, offset, 0).unwrap();
+        let timestamp = |offset| Timestamp::from_local(date, time(offset), offset, 0).unwrap();
+        for (value, target) in [
+            (ValueRef::Bool(true), Type::BooleanType),
+            (ValueRef::I64(1), Type::Integer4Type),
+            (ValueRef::F64(1.0), Type::DoublePrecisionType),
+            (dec("1"), Type::DecimalType),
+            (ValueRef::Str("a"), Type::StringType),
+            (ValueRef::Date(date), Type::DateType),
+            (ValueRef::Time(time(Offset::NONE)), Type::TimeType),
+            (
+                ValueRef::Timestamp(timestamp(Offset::NONE)),
+                Type::TimestampType,
+            ),
+            (
+                ValueRef::Timestamp(timestamp(utc)),
+                Type::ZonedTimestampType,
+            ),
+            (ValueRef::List(&[]), Type::ListType),
+            (ValueRef::Bag(&[]), Type::BagType),
+        ] {
+            assert_eq!(type_name(&value), cast::type_name(&target), "{value:?}");
+        }
+        for (value, name) in [
+            (ValueRef::Missing, "MISSING"),
+            (ValueRef::Null, "NULL"),
+            (ValueRef::Bytes(b"a"), "BLOB"),
+            (ValueRef::Time(time(utc)), "TIME WITH TIME ZONE"),
+            (ValueRef::Interval(Interval::from_months(1)), "INTERVAL"),
+            (ValueRef::Variant(b"", "ion"), "VARIANT"),
+        ] {
+            assert_eq!(type_name(&value), name, "{value:?}");
+        }
+    }
 
     fn dec(s: &str) -> ValueRef<'static> {
         ValueRef::Decimal(Decimal::from_str(s).unwrap())
