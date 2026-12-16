@@ -1,5 +1,3 @@
-use itertools::Itertools;
-
 use std::cmp::Ordering;
 
 use std::collections::HashSet;
@@ -9,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::{slice, vec};
 
 use crate::canonical;
+use crate::forest;
 use crate::sort::NullSortedValue;
 use crate::{EqualityValue, List, NullableEq, Value};
 #[cfg(feature = "serde")]
@@ -35,6 +34,10 @@ impl Bag {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn values_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        self.0.iter_mut()
     }
 
     #[inline]
@@ -190,22 +193,15 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
 {
     #[inline(always)]
     fn eq(&self, other: &Self) -> Value {
-        let ord_wrap = NullSortedValue::<'_, false, _>;
         let (l, r) = (self.0, other.0);
         if l.len() != r.len() {
             return Value::Boolean(false);
         }
-
-        let li = l.iter().map(ord_wrap).sorted().map(|nsv| nsv.0);
-        let ri = r.iter().map(ord_wrap).sorted().map(|nsv| nsv.0);
-
-        for (v1, v2) in li.zip(ri) {
-            let wrap = EqualityValue::<{ NULLS_EQUAL }, { NAN_EQUAL }, Value>;
-            if NullableEq::eqg(&wrap(v1), &wrap(v2)) != Value::Boolean(true) {
-                return Value::Boolean(false);
-            }
-        }
-        Value::Boolean(true)
+        // Sorted as before: bags with `NullSortedValue<false>`, tuples with `Value::cmp`.
+        let leaf = forest::eqg_leaf::<NAN_EQUAL>;
+        let canon = forest::eqg_canon();
+        let eq = forest::bag_cmp(l, r, &leaf, &canon) == Ordering::Equal;
+        Value::Boolean(eq)
     }
 
     #[inline(always)]
@@ -223,13 +219,8 @@ impl PartialOrd for Bag {
 
 impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Bag> {
     fn cmp(&self, other: &Self) -> Ordering {
-        let wrap = NullSortedValue::<{ NULLS_FIRST }, List>;
-
-        let mut l = self.0.clone();
-        l.0.sort();
-        let mut r = other.0.clone();
-        r.0.sort();
-        wrap(&List::from(l)).cmp(&wrap(&List::from(r)))
+        let leaf = forest::null_sorted_leaf::<NULLS_FIRST>;
+        forest::bag_cmp(self.0, other.0, &leaf, &Value::cmp)
     }
 }
 
@@ -238,11 +229,7 @@ impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Bag> {
 /// for two values that are not `==`.
 impl Ord for Bag {
     fn cmp(&self, other: &Self) -> Ordering {
-        let mut l = self.0.clone();
-        l.sort();
-        let mut r = other.0.clone();
-        r.sort();
-        List::from(l).cmp(&List::from(r))
+        forest::bag_cmp(self, other, &Value::cmp, &Value::cmp)
     }
 }
 

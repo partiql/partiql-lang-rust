@@ -109,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - partiql-logical: `From<partiql_value::Value> for Lit` converts a datetime to `Lit::DateTime` instead of panicking.
+- partiql-value: comparing or hashing nested bags and tuples sorts each one once, so the cost no longer grows 4x per nesting level, and deep lists, bags and tuples no longer overflow the stack in `==`, `cmp` or `hash` ([#846](https://github.com/partiql/partiql-lang-rust/issues/846)).
 - partiql-value: equal numbers nested in a tuple, bag or list (`1`, `1e0`, `1.00`) now hash alike, so DISTINCT, GROUP BY and the set operators keep one ([#847](https://github.com/partiql/partiql-lang-rust/issues/847)).
 - partiql-value: hashing a bag or tuple that holds both a float outside the decimal range and a decimal (DISTINCT or GROUP BY over `<<1e300, 1.5>>`) no longer panics.
 - partiql-irgen (EXPERIMENTAL): an interval qualifier out of order or mixing year-month and day-time fields (`MONTH TO YEAR`, `YEAR TO DAY`) now reports `INVALID_TYPE` instead of `NOT_IMPLEMENTED` ([#768](https://github.com/partiql/partiql-lang-rust/issues/768)).
