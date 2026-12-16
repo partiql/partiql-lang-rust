@@ -16,12 +16,13 @@ fn main() -> miette::Result<()> {
 
     Config::new().process_dir("partiql-tests/partiql-tests-data", GENERATED)?;
 
-    // Of `partiql-tests-data-extended`, only the operator cases are generated: the
-    // `IS [NOT] DATE | TIME | TIMESTAMP` cases (`eval/primitives/operators/is-datetime-type.ion`).
-    // The rest of the extended suite is not generated yet. Six of these cases fail, in the
-    // conformance report as any failing case does: `{'a': 1}.b IS [NOT] <type>` in strict mode
-    // expects an error, and both evaluators give MISSING for strict navigation to an absent
-    // attribute (as in `strict_tuple_navigation_missing_attribute_*`; see issue #736).
+    // Of `partiql-tests-data-extended`, only `eval/primitives/operators` is generated (every file
+    // in it; today only `is-datetime-type.ion`, the `IS [NOT] DATE | TIME | TIMESTAMP` cases). The
+    // rest of the extended suite is not generated yet. Six of those tests fail, and show in the
+    // conformance report as any failing test does: the strict-mode `{'a': 1}.b IS [NOT] <type>`
+    // tests expect an error, and both evaluators give MISSING for strict navigation to an absent
+    // attribute, as in the failing `strict_tuple_navigation_missing_attribute_*` tests (for
+    // partiql-vm, issue #736).
     Config::new().process_dir(
         "partiql-tests/partiql-tests-data-extended/eval/primitives/operators",
         GENERATED_EXTENDED,
