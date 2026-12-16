@@ -101,7 +101,14 @@ pub fn analyze_graph_match(
     };
 
     let columns = match (form, &shape.cols) {
-        (GraphForm::Match, None) => return Ok(analysis),
+        (GraphForm::Match, None) => {
+            let mut find = FindElementCall(None);
+            graph_match.pattern.visit(&mut find);
+            return match find.0 {
+                Some(func) => Err(vec![element_call_outside_graph_table(func)]),
+                None => Ok(analysis),
+            };
+        }
         (GraphForm::Match, Some(_)) => {
             return Err(vec![invalid(
                 "COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`",
@@ -159,6 +166,52 @@ pub fn analyze_graph_match(
 
 fn invalid(msg: impl Into<String>) -> AstTransformError {
     AstTransformError::InvalidGraphTable(msg.into())
+}
+
+/// The error for a graph element function or predicate, such as `ELEMENT_ID(x)`, outside a
+/// `GRAPH_TABLE`: in the `(g MATCH ...)` form, whose variables bind to payloads, or outside any
+/// graph match. Element functions take element variables, which only a `GRAPH_TABLE` has.
+pub fn element_call_outside_graph_table(func: &ast::GraphElementFn) -> AstTransformError {
+    invalid(format!(
+        "{} needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`",
+        func.name()
+    ))
+}
+
+/// What an argument of an element function is, for an error message. It never shows a value.
+fn argument_kind(arg: &Expr) -> String {
+    match arg {
+        Expr::VarRef(var) if var.node.qualifier == ast::ScopeQualifier::Unqualified => {
+            format!(
+                "`{}`, which the pattern does not declare",
+                var.node.name.value
+            )
+        }
+        Expr::Lit(_) => "a literal".into(),
+        Expr::Path(_) => "a path".into(),
+        Expr::Call(_) | Expr::CallAgg(_) | Expr::WindowCall(_) | Expr::GraphElementCall(_) => {
+            "a function call".into()
+        }
+        Expr::BinOp(_)
+        | Expr::UniOp(_)
+        | Expr::Like(_)
+        | Expr::Between(_)
+        | Expr::In(_)
+        | Expr::Overlaps(_)
+        | Expr::IsType(_) => "an operator".into(),
+        Expr::Query(_) => "a subquery".into(),
+        _ => "an expression".into(),
+    }
+}
+
+/// Finds the first graph element function or predicate in a tree.
+struct FindElementCall<'ast>(Option<&'ast ast::GraphElementFn>);
+
+impl<'ast> Visitor<'ast> for FindElementCall<'ast> {
+    fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
+        self.0.get_or_insert(&call.func);
+        Traverse::Continue
+    }
 }
 
 /// Whether reference `name` refers to a variable declared as `declared`: exactly if the
@@ -368,6 +421,9 @@ struct RefCheck<'s, 'a> {
     attribute_names: HashSet<NodeId>,
     /// `VarRef`s that are the root of a property reference.
     property_roots: HashSet<NodeId>,
+    /// `VarRef`s that are arguments of an element function, with their position from 1 and
+    /// the function's name.
+    element_args: HashMap<NodeId, (usize, &'static str)>,
     subqueries: u32,
     aggregates: u32,
 }
@@ -389,6 +445,7 @@ impl<'s, 'a> RefCheck<'s, 'a> {
             nodes: vec![],
             attribute_names: HashSet::new(),
             property_roots: HashSet::new(),
+            element_args: HashMap::new(),
             subqueries: 0,
             aggregates: 0,
         }
@@ -450,9 +507,10 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
             return Traverse::Continue;
         };
         let name = &self.vars[variable].var.name.value;
-        if !self.property_roots.contains(&id) {
+        let element_arg = self.element_args.get(&id).copied();
+        if !self.property_roots.contains(&id) && element_arg.is_none() {
             self.errors.push(invalid(format!(
-                "element variable `{name}` can only be used in a property reference, such as `{name}.name`"
+                "element variable `{name}` can only be used in a property reference, such as `{name}.name`, or in an element function, such as `ELEMENT_ID({name})`"
             )));
             return Traverse::Continue;
         }
@@ -475,6 +533,14 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
             }
         }
         let degree = self.degree(variable);
+        // An element function takes a single element, even inside an aggregate (§6.6 SR 1,
+        // §8.3 SR 1, §8.5 and §8.6 SR 1, §8.8 SR 2).
+        if let (Some((position, func)), Degree::Group) = (element_arg, degree) {
+            self.errors.push(invalid(format!(
+                "argument {position} of {func} must be a single element, but `{name}` is declared under a quantifier and binds a list here"
+            )));
+            return Traverse::Continue;
+        }
         if degree == Degree::Group && self.aggregates == 0 {
             self.errors.push(invalid(format!(
                 "variable `{name}` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT({name}.id)`"
@@ -484,6 +550,26 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
         self.analysis
             .references
             .insert(id, ElementReference { variable, degree });
+        Traverse::Continue
+    }
+
+    fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
+        let func = call.func.name();
+        for (i, arg) in call.args.iter().enumerate() {
+            match &**arg {
+                Expr::VarRef(var)
+                    if var.node.qualifier == ast::ScopeQualifier::Unqualified
+                        && self.lookup(&var.node.name).is_some() =>
+                {
+                    self.element_args.insert(var.id, (i + 1, func));
+                }
+                other => self.errors.push(invalid(format!(
+                    "argument {} of {func} must be an element variable, such as `x`, but it is {}",
+                    i + 1,
+                    argument_kind(other)
+                ))),
+            }
+        }
         Traverse::Continue
     }
 
@@ -564,7 +650,123 @@ mod tests {
     }
 
     const E2_X: &str =
-        "element variable `x` can only be used in a property reference, such as `x.name`";
+        "element variable `x` can only be used in a property reference, such as `x.name`, or in an element function, such as `ELEMENT_ID(x)`";
+
+    /// Element functions take element variables of the GRAPH_TABLE (§10.10, §4.7.5).
+    #[test]
+    fn element_function_arguments() {
+        let ok = table(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x WHERE x IS LABELED A) -[e]-> (y) \
+             WHERE SAME(x, y) COLUMNS (ELEMENT_ID(x) AS id, ALL_DIFFERENT(x, e, y) AS d, \
+             PROPERTY_EXISTS(e, w) AS w, y IS NOT LABELED B AS b))",
+        )
+        .expect("no errors");
+        assert_eq!(ok.references.len(), 9);
+        assert!(ok
+            .references
+            .values()
+            .all(|r| r.degree == Degree::Singleton));
+        // Names find variables as references do.
+        table("SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (ELEMENT_ID(X) AS id))")
+            .expect("no errors");
+
+        let e10 = |kind: &str| {
+            format!("argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is {kind}")
+        };
+        for (arg, kind) in [
+            ("x.id", "a path"),
+            ("1", "a literal"),
+            ("'x'", "a literal"),
+            ("t", "`t`, which the pattern does not declare"),
+            ("upper(x.id)", "a function call"),
+            ("ELEMENT_ID(x)", "a function call"),
+            ("x.a + 1", "an operator"),
+            ("(SELECT VALUE 1 FROM <<1>>)", "a subquery"),
+            ("[x.a]", "an expression"),
+            ("@x", "an expression"),
+        ] {
+            fails_with(
+                &format!(
+                    "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (ELEMENT_ID({arg}) AS i))"
+                ),
+                &e10(kind),
+            );
+        }
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (SAME(x, 'y') AS s))",
+            "argument 2 of SAME must be an element variable, such as `x`, but it is a literal",
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a IS LABELED A AS l))",
+            "argument 1 of IS LABELED must be an element variable, such as `x`, but it is a path",
+        );
+        // A bare variable outside an element function is still E2.
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (ELEMENT_ID(x) || x AS v))",
+            E2_X,
+        );
+        // Locality and subqueries keep their errors.
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e WHERE SAME(a, e)]-> (b) COLUMNS (a.x AS x))",
+            "Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern",
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE ELEMENT_ID(x) FROM <<1>>) AS c))",
+            "Not yet implemented: element variables in a subquery",
+        );
+    }
+
+    /// An element function takes a single element, even inside an aggregate.
+    #[test]
+    fn element_function_needs_a_singleton() {
+        let e12 = "argument 1 of ELEMENT_ID must be a single element, but `e` is declared under a quantifier and binds a list here";
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) COLUMNS (ELEMENT_ID(e) AS i))",
+            e12,
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) COLUMNS (COUNT(ELEMENT_ID(e)) AS n))",
+            e12,
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) WHERE e IS LABELED T COLUMNS (a.x AS x))",
+            "argument 1 of IS LABELED must be a single element, but `e` is declared under a quantifier and binds a list here",
+        );
+        // Inside the quantifier the reference is a singleton.
+        assert!(table(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e IS LABELED T]->{1,3} (b) COLUMNS (a.x AS x))"
+        )
+        .is_ok());
+    }
+
+    /// The `(g MATCH ...)` form binds payloads, so element functions are an error there (D2).
+    #[test]
+    fn element_function_in_the_match_form() {
+        let e9 = |q: &str, name: &str| {
+            let errors = analyze(q, GraphForm::Match).expect_err("an error");
+            assert_eq!(
+                errors,
+                vec![format!("{name} needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`")]
+            );
+        };
+        e9(
+            "SELECT * FROM (g MATCH (x WHERE ELEMENT_ID(x) = 'a'))",
+            "ELEMENT_ID",
+        );
+        e9(
+            "SELECT * FROM (g MATCH (x) -> (y) WHERE SAME(x, y))",
+            "SAME",
+        );
+        e9(
+            "SELECT * FROM (g MATCH (x WHERE x IS LABELED A))",
+            "IS LABELED",
+        );
+        assert!(analyze(
+            "SELECT * FROM (g MATCH (x WHERE x.a = 1))",
+            GraphForm::Match
+        )
+        .is_ok());
+    }
 
     #[test]
     fn implicit_column_names() {

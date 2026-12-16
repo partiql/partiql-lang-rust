@@ -340,7 +340,7 @@ fn match_over_a_value_that_is_not_a_graph() {
 #[test]
 fn graph_table_errors() {
     let contents = include_str!("resources/gpml-paper-example.ion");
-    let e2 = "element variable `x` can only be used in a property reference, such as `x.name`";
+    let e2 = "element variable `x` can only be used in a property reference, such as `x.name`, or in an element function, such as `ELEMENT_ID(x)`";
     let cases = [
         // G905 is not supported: COLUMNS is required.
         (
