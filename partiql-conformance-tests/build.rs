@@ -65,14 +65,13 @@ fn main() -> miette::Result<()> {
 /// (`partiql_tests_extended::eval::primitives::operators::operators::..`, see
 /// [`EXTENDED_MODULES`]), so generating more of it later does not rename them.
 ///
-/// Six of these tests fail with both evaluators, and the conformance report gives them only as
-/// part of its failing count, never by name:
-/// `is_datetime_type::is_datetime_absent_field::strict_a_1_b_is_{date,time,timestamp}` and
-/// `..::strict_a_1_b_is_not_{date,time,timestamp}`. They expect an error for strict navigation
-/// to an absent attribute (`{'a': 1}.b`), and both evaluators give MISSING there instead, as in
-/// the failing `strict_tuple_navigation_missing_attribute_*` tests of the main suite. Issue #736
-/// reports that cause for partiql-vm; it does not list these tests. Update this list when strict
-/// absent-attribute navigation is fixed and these tests start passing.
+/// Six of these tests fail with both evaluators: the strict-mode tests of the
+/// `is_datetime_absent_field` namespace (`is_datetime_absent_field::strict_*`). The conformance
+/// report gives them only as part of its failing count, never by name. They expect an error for
+/// strict navigation to an absent attribute (`{'a': 1}.b`), and both evaluators give MISSING
+/// there instead, as in the failing `strict_tuple_navigation_missing_attribute_*` tests of the
+/// main suite. Issue #736 reports that cause for partiql-vm; it does not list these tests. When
+/// strict absent-attribute navigation is fixed and these tests pass, remove this note.
 ///
 /// When generation fails (an error or a panic of the generator, for example on a file it cannot
 /// read, or a directory with no test files), the build goes on, so the main suite still runs: this

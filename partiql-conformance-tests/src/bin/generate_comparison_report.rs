@@ -67,13 +67,8 @@ fn main() {
     let failing_in_both = orig_failing.intersection(&new_failing);
     let passing_orig_failing_new: Vec<&String> = orig_passing.intersection(&new_failing).collect();
     let failure_orig_passing_new: Vec<&String> = orig_failing.intersection(&new_passing).collect();
-    let mut passing_orig_missing_new: Vec<&String> = orig_passing
-        .iter()
-        .filter(|t| {
-            !new_passing.contains(*t) && !new_failing.contains(*t) && !new_ignored.contains(*t)
-        })
-        .collect();
-    passing_orig_missing_new.sort();
+    let passing_orig_missing_new =
+        missing_tests(&orig_passing, &new_passing, &new_failing, &new_ignored);
 
     let mut comparison_report_file =
         File::create(output_comparison_report_path).expect("File create");
@@ -177,27 +172,116 @@ Number passing in Base ({}) but now missing: {}
     }
 
     if !passing_orig_missing_new.is_empty() {
-        comparison_report_file.write_all(
-            format!("\n:warning: The following test(s) passed in Base ({}) but are missing from {} (removed, renamed, not generated, or not run). Before merging, confirm they are meant to be gone:\n<details><summary>Click here to see</summary>\n\n", orig_report.commit_hash, new_report.commit_hash).as_bytes()
-        ).expect("write passing_orig_missing_new heading");
-        for test_name in passing_orig_missing_new.iter().take(MAX_LISTED_MISSING) {
-            comparison_report_file
-                .write_all(format!("- {test_name}\n").as_bytes())
-                .expect("write passing_orig_missing_new test case");
-        }
-        if passing_orig_missing_new.len() > MAX_LISTED_MISSING {
-            comparison_report_file
-                .write_all(
-                    format!(
-                        "- and {} more\n",
-                        passing_orig_missing_new.len() - MAX_LISTED_MISSING
-                    )
-                    .as_bytes(),
-                )
-                .expect("write passing_orig_missing_new remainder");
-        }
         comparison_report_file
-            .write_all("\n</details>".as_bytes())
-            .expect("write passing_orig_missing_new closing");
+            .write_all(
+                missing_section(
+                    &orig_report.commit_hash,
+                    &new_report.commit_hash,
+                    &passing_orig_missing_new,
+                )
+                .as_bytes(),
+            )
+            .expect("write passing_orig_missing_new section");
+    }
+}
+
+/// The tests that pass in `orig_passing` and are in none of the new run's sets (removed,
+/// renamed, not generated, or not run), sorted. A test that now fails or is ignored is not
+/// missing.
+fn missing_tests<'a>(
+    orig_passing: &'a HashSet<String>,
+    new_passing: &HashSet<String>,
+    new_failing: &HashSet<String>,
+    new_ignored: &HashSet<String>,
+) -> Vec<&'a String> {
+    let mut missing: Vec<&String> = orig_passing
+        .iter()
+        .filter(|t| {
+            !new_passing.contains(*t) && !new_failing.contains(*t) && !new_ignored.contains(*t)
+        })
+        .collect();
+    missing.sort();
+    missing
+}
+
+/// The report section listing `missing` tests, at most [`MAX_LISTED_MISSING`] of them by name.
+fn missing_section(orig_commit: &str, new_commit: &str, missing: &[&String]) -> String {
+    let mut section = format!(
+        "\n:warning: The following test(s) passed in Base ({orig_commit}) but are missing from {new_commit} (removed, renamed, not generated, or not run). Before merging, confirm they are meant to be gone:\n<details><summary>Click here to see</summary>\n\n"
+    );
+    for test_name in missing.iter().take(MAX_LISTED_MISSING) {
+        section.push_str(&format!("- {test_name}\n"));
+    }
+    if missing.len() > MAX_LISTED_MISSING {
+        section.push_str(&format!(
+            "- and {} more\n",
+            missing.len() - MAX_LISTED_MISSING
+        ));
+    }
+    section.push_str("\n</details>");
+    section
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn renamed_test_is_missing() {
+        let orig = set(&["a::kept", "a::old_name"]);
+        let missing = missing_tests(
+            &orig,
+            &set(&["a::kept", "a::new_name"]),
+            &set(&[]),
+            &set(&[]),
+        );
+        assert_eq!(missing, vec!["a::old_name"]);
+    }
+
+    #[test]
+    fn now_failing_or_ignored_test_is_not_missing() {
+        let orig = set(&["a::fails_now", "a::ignored_now"]);
+        let missing = missing_tests(
+            &orig,
+            &set(&[]),
+            &set(&["a::fails_now"]),
+            &set(&["a::ignored_now"]),
+        );
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn missing_tests_are_sorted() {
+        let orig = set(&["b", "c", "a"]);
+        let missing = missing_tests(&orig, &set(&[]), &set(&[]), &set(&[]));
+        assert_eq!(missing, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn section_lists_up_to_the_cap() {
+        let names: Vec<String> = (0..MAX_LISTED_MISSING)
+            .map(|i| format!("t{i:03}"))
+            .collect();
+        let missing: Vec<&String> = names.iter().collect();
+        let section = missing_section("base", "new", &missing);
+        assert_eq!(section.matches("\n- t").count(), MAX_LISTED_MISSING);
+        assert!(!section.contains("more"));
+        assert!(section.contains("passed in Base (base) but are missing from new"));
+    }
+
+    #[test]
+    fn section_over_the_cap_counts_the_rest() {
+        let names: Vec<String> = (0..MAX_LISTED_MISSING + 7)
+            .map(|i| format!("t{i:03}"))
+            .collect();
+        let missing: Vec<&String> = names.iter().collect();
+        let section = missing_section("base", "new", &missing);
+        assert_eq!(section.matches("\n- t").count(), MAX_LISTED_MISSING);
+        assert!(section.contains("\n- and 7 more\n"));
+        assert!(section.ends_with("</details>"));
     }
 }
