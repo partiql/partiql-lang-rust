@@ -6,6 +6,10 @@ use std::iter::FromIterator;
 use std::process::exit;
 use std::{env, fs};
 
+/// The most missing tests the comparison report lists by name. A run that did not complete can
+/// miss thousands of tests, and the report is posted as a PR comment, which has a size limit.
+const MAX_LISTED_MISSING: usize = 50;
+
 #[derive(Serialize, Deserialize, Debug)]
 struct CTSReport {
     commit_hash: String,
@@ -25,8 +29,8 @@ struct CTSReport {
 /// - number of tests failing in the first report but now pass in the second report
 ///   - also lists out these tests
 /// - number of tests passing in the first report but missing from the second report (removed,
-///   renamed, or no longer generated, e.g. after a test generation failure)
-///   - also lists out these tests and gives a warning
+///   renamed, not generated, e.g. after a test generation failure, or not run)
+///   - also lists out up to [`MAX_LISTED_MISSING`] of these tests and gives a warning
 ///
 /// Requires the 3 following arguments
 /// 1. path to first conformance report (will most commonly refer to the target branch's report)
@@ -174,12 +178,23 @@ Number passing in Base ({}) but now missing: {}
 
     if !passing_orig_missing_new.is_empty() {
         comparison_report_file.write_all(
-            "\n:warning: The following test(s) were previously passing but are missing now (removed, renamed, or no longer generated). Before merging, confirm they are meant to be gone:\n<details><summary>Click here to see</summary>\n\n".as_bytes()
+            format!("\n:warning: The following test(s) passed in Base ({}) but are missing from {} (removed, renamed, not generated, or not run). Before merging, confirm they are meant to be gone:\n<details><summary>Click here to see</summary>\n\n", orig_report.commit_hash, new_report.commit_hash).as_bytes()
         ).expect("write passing_orig_missing_new heading");
-        for test_name in &passing_orig_missing_new {
+        for test_name in passing_orig_missing_new.iter().take(MAX_LISTED_MISSING) {
             comparison_report_file
                 .write_all(format!("- {test_name}\n").as_bytes())
                 .expect("write passing_orig_missing_new test case");
+        }
+        if passing_orig_missing_new.len() > MAX_LISTED_MISSING {
+            comparison_report_file
+                .write_all(
+                    format!(
+                        "- and {} more\n",
+                        passing_orig_missing_new.len() - MAX_LISTED_MISSING
+                    )
+                    .as_bytes(),
+                )
+                .expect("write passing_orig_missing_new remainder");
         }
         comparison_report_file
             .write_all("\n</details>".as_bytes())

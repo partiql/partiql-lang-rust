@@ -17,8 +17,9 @@ const EXTENDED_PART: [&str; 3] = ["eval", "primitives", "operators"];
 /// into one file (`eval/primitives/operators.rs`) whose top module repeats its name, as the main
 /// suite has `partiql_tests::eval::primitives::operators::operators::..`. These modules give the
 /// tests that same path. [`generate_extended`] checks that the main suite still has that layout,
-/// so a change in how the generator collapses directories fails the extended tests visibly rather
-/// than renaming them.
+/// so on a fresh checkout (as in CI) a change in how the generator collapses directories fails the
+/// extended tests visibly rather than renaming them. A local tree can keep a stale main-suite file
+/// that passes the check.
 const EXTENDED_MODULES: [&str; 4] = ["eval", "primitives", "operators", "operators"];
 
 /// The header of the `mod.rs` files this script writes itself.
@@ -87,8 +88,9 @@ fn generate_extended() {
     let collapsed = format!("{GENERATED}/{}.rs", EXTENDED_PART.join("/"));
     let result = if !std::path::Path::new(&collapsed).is_file() {
         Err(miette::miette!(
-            "the main suite has no {collapsed}, so the generator no longer collapses directories as \
-             EXTENDED_MODULES in build.rs assumes; update EXTENDED_MODULES"
+            "the main suite has no {collapsed}: the generator's layout or the main suite's data \
+             changed, so EXTENDED_MODULES in build.rs may no longer give the tests their whole-suite \
+             names"
         ))
     } else {
         Ok(())
