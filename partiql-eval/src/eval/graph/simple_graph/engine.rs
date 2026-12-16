@@ -82,6 +82,9 @@ impl<'o> SimpleGraphEngine<'o> {
                 pattern: pattern + 1,
                 patterns,
             },
+            StopReason::InvalidPlan(what) => {
+                EvaluationError::IllegalState(format!("invalid graph pattern plan: {what}"))
+            }
         })
     }
 
@@ -313,6 +316,10 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
         self.stop(StopReason::TooLarge { pattern, patterns })
     }
 
+    fn invalid_plan(&self, what: &'static str) -> Stop {
+        self.stop(StopReason::InvalidPlan(what))
+    }
+
     fn count_join_row_built(&self) {
         MatchStats::add(&self.stats.join_rows_built, 1);
     }
@@ -496,5 +503,29 @@ impl SimpleGraphEngine<'_> {
                 self.filter_matches(exprs, bound, ctx)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use partiql_value::datum::DatumTupleRef;
+    use partiql_value::GraphBuilder;
+
+    #[test]
+    fn a_pattern_too_large_to_join_is_reported() {
+        let graph = Rc::new(GraphBuilder::new().build().expect("graph"));
+        let index = Rc::new(GraphIndex::build(&graph));
+        let outer = partiql_value::Tuple::new();
+        let outer = DatumTupleRef::Tuple(&outer);
+        let declared = vec![];
+        let engine = SimpleGraphEngine::new(graph, index, &declared, &outer);
+        assert!(engine.stop_error().is_none());
+        engine.set_pattern(1, 3);
+        let _ = engine.too_large();
+        assert_eq!(
+            engine.stop_error().map(|e| e.to_string()).as_deref(),
+            Some("path pattern 2 of 3 has more than 4294967295 matches, more than a graph pattern join can hold")
+        );
     }
 }

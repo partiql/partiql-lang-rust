@@ -59,7 +59,7 @@ pub enum EvaluationError {
     },
 
     /// A path pattern has more matches than a join of path patterns can index.
-    #[error("path pattern {pattern} of {patterns} has more than 4294967295 matches, more than a graph pattern join can hold")]
+    #[error("path pattern {pattern} of {patterns} has more than {max} matches, more than a graph pattern join can hold", max = u32::MAX)]
     GraphTooLarge { pattern: usize, patterns: usize },
 }
 

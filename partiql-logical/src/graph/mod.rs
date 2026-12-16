@@ -238,6 +238,8 @@ pub struct GraphPatternMatch {
 }
 
 impl GraphPatternMatch {
+    /// A graph pattern of `patterns`, in the order written, with the graph pattern's WHERE
+    /// clause `filter` and its match mode.
     pub fn new(
         patterns: Vec<PathPatternMatch>,
         filter: ValueFilter,
@@ -314,6 +316,7 @@ pub struct JoinStep {
 }
 
 impl JoinStep {
+    /// A join step that adds path pattern `pattern`, joining on `keys`.
     pub fn new(pattern: usize, keys: Vec<JoinKey>) -> Self {
         JoinStep { pattern, keys }
     }
@@ -331,6 +334,8 @@ pub struct JoinKey {
 }
 
 impl JoinKey {
+    /// A key that compares position `joined.1` of joined path pattern `joined.0` with
+    /// position `added` of the path pattern added.
     pub fn new(joined: (usize, usize), added: usize) -> Self {
         JoinKey { joined, added }
     }

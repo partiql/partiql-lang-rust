@@ -193,8 +193,10 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
     fn errors(&self) -> Vec<EvaluationError>;
 
     /// The most work one evaluation of a graph pattern may do before it stops with
-    /// [`EvaluationError::GraphBindingLimitExceeded`]: nodes tested, edges read, paths kept and
-    /// join rows, together. `0` means no limit, for trusted callers only.
+    /// [`EvaluationError::GraphBindingLimitExceeded`]. Work is weighted by width: a node tested
+    /// or an edge read costs one unit, a path kept costs its length, a joined row its number of
+    /// path patterns, a join key the positions it reads, and each WHERE evaluated the number of
+    /// variables the pattern declares. `0` means no limit, for trusted callers only.
     fn max_graph_bindings(&self) -> usize {
         DEFAULT_MAX_GRAPH_BINDINGS
     }

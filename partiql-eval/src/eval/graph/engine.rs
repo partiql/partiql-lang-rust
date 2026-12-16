@@ -56,6 +56,9 @@ pub trait GraphExpand<GT: GraphTypes> {
     /// Stops because the current path pattern has more paths than a join can index.
     fn too_large(&self) -> Stop;
 
+    /// Stops because the plan is one the planner never builds; `what` says how.
+    fn invalid_plan(&self, what: &'static str) -> Stop;
+
     /// Counts a row inserted into a join's hash table.
     fn count_join_row_built(&self);
 

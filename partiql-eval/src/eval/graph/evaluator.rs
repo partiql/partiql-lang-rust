@@ -315,14 +315,14 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 // together they are one path.
                 let mut steps = vec![];
                 let mut filters = vec![filter];
-                flatten_series(parts, &mut steps, &mut filters);
+                flatten_series(parts, &mut steps, &mut filters)
+                    .map_err(|what| self.graph.invalid_plan(what))?;
                 self.eval_series(steps, filters, path_mode, ctx)
             }
             // The planner never nests graph patterns.
-            PathPatternMatch::Graph(_) => Ok(PathPatternBinding {
-                binders: vec![],
-                bindings: Default::default(),
-            }),
+            PathPatternMatch::Graph(_) => Err(self
+                .graph
+                .invalid_plan("a graph pattern inside a path pattern")),
         }
     }
 
@@ -440,23 +440,25 @@ type JoinKeyValue<'a, GT> = SmallVec<[GraphElement<'a, GT>; 2]>;
 
 /// Appends the steps of `parts`, each a step or a series of steps, to `steps`, and their
 /// series filters to `filters`.
+/// A graph pattern inside a path is a plan the planner never builds, so it is an error.
 fn flatten_series<GT: GraphTypes>(
     parts: Vec<PathPatternMatch<GT>>,
     steps: &mut Vec<TripleStepMatch<GT>>,
     filters: &mut Vec<ValueFilter>,
-) {
+) -> Result<(), &'static str> {
     for part in parts {
         match part {
             PathPatternMatch::Match(m) => steps.push(m),
             PathPatternMatch::Concat(inner, filter, _) => {
                 filters.push(filter);
-                flatten_series(inner, steps, filters);
+                flatten_series(inner, steps, filters)?;
             }
-            // A node part adds no step: the series already starts or ends at a node. The planner
-            // never puts a graph pattern in a path.
-            PathPatternMatch::Node(_) | PathPatternMatch::Graph(_) => {}
+            // A node part adds no step: the series already starts or ends at a node.
+            PathPatternMatch::Node(_) => {}
+            PathPatternMatch::Graph(_) => return Err("a graph pattern inside a path pattern"),
         }
     }
+    Ok(())
 }
 
 impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
@@ -702,8 +704,9 @@ mod count_tests {
 
     #[test]
     fn the_budget_counts_work_with_no_output() {
-        // (s:Src) -> (h) -> (t:Nope), with a hub of 100,000 out-edges and no node labeled Nope:
-        // no path survives, but reading the hub's edges is work, and it stops partway.
+        // (s:Src) -> (h) -[e WHERE false]-> (t), with a hub of 100,000 out-edges: no path
+        // survives, but reading the hub's edges, and evaluating the edge's WHERE on each, is
+        // work, and it stops partway.
         let none = Vec::<String>::new;
         let mut g = GraphBuilder::new()
             .node("s", ["Src"], None)
@@ -719,8 +722,10 @@ mod count_tests {
                 EdgeDirection::Directed,
             );
         }
+        use crate::eval::expr::EvalLitExpr;
         let mut last = step(("h", "e", "t"), None, None);
-        last.spec.triple.rhs = node(Some("Nope"));
+        last.spec.triple.e.filter =
+            ValueFilter::Filter(vec![Rc::new(EvalLitExpr::new(Value::Boolean(false)))]);
         let matcher = path(vec![step(("s", "d", "h"), Some("Src"), None), last]);
         let (rows, stats, error) = run_with_limit(g.build().expect("graph"), matcher, 150_000);
         assert_eq!(rows, None);
@@ -728,13 +733,19 @@ mod count_tests {
             error.as_deref(),
             Some("path pattern 1 of 1 exceeded the limit of 150000 graph bindings (max_graph_bindings)")
         );
-        // The node scan spent 100,002 units, then the hub's list ran out the budget.
+        // The node scan spent 100,002 units, then the hub's list ran out the budget: each
+        // step read costs one unit, and its WHERE one more.
         assert_eq!(stats.nodes_tested.get(), 100_002);
         assert!(
             stats.steps_read.get() > 1 && stats.steps_read.get() < 50_000,
             "{stats:?}"
         );
-        assert_eq!(stats.work.get(), 150_001);
+        let work = stats.work.get();
+        assert!((150_001..=150_002).contains(&work), "{stats:?}");
+        // Besides the head and the first step, every unit beyond the node scan and the steps
+        // read is a WHERE evaluated on one of the hub's edges.
+        let where_units = work - stats.nodes_tested.get() - stats.steps_read.get();
+        assert!(where_units + 2 >= stats.steps_read.get(), "{stats:?}");
     }
 
     #[test]

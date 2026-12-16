@@ -36,6 +36,8 @@ pub(crate) enum StopReason {
     Limit { pattern: usize, patterns: usize },
     /// Path pattern `pattern` (from 0) of `patterns` has more paths than a join can index.
     TooLarge { pattern: usize, patterns: usize },
+    /// The plan is one the planner never builds, such as a graph pattern inside a path pattern.
+    InvalidPlan(&'static str),
 }
 
 /// A count that can be added and multiplied without wrapping.
@@ -53,6 +55,7 @@ impl Count for usize {
     }
 }
 
+#[cfg(test)]
 impl Count for u32 {
     fn checked_add(self, other: Self) -> Option<Self> {
         u32::checked_add(self, other)

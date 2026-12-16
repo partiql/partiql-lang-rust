@@ -979,6 +979,20 @@ fn path_shape_errors() {
 }
 
 #[test]
+fn a_variable_under_a_quantifier_cannot_join_path_patterns() {
+    // §10.4 SR 3: a variable two path patterns share must be a single element in each.
+    let message = "variable `e` joins path patterns 1 and 2, so it must be a single element in each, but path pattern 1 declares it under a quantifier";
+    for strict in [false, true] {
+        graph_error(
+            GPML,
+            mode(strict),
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b), (c) -[e]-> (d) COLUMNS (a.owner AS o)) AS r",
+            message,
+        );
+    }
+}
+
+#[test]
 fn a_node_and_an_edge_cannot_share_a_name() {
     // §10.4 SR 5, in both forms. Before, `(x) -[x]-> (y)` returned rows binding `x` to a node.
     let clash = "variable `x` is declared as a node and as an edge: give the node variable and the edge variable different names";
@@ -1198,7 +1212,7 @@ fn run_with_limit(mode: EvaluationMode, query: &str, limit: usize) -> Result<Val
 
 #[test]
 fn the_graph_binding_limit_is_fatal_in_both_modes() {
-    // D5: past max_graph_bindings, the query stops with an error, also in PERMISSIVE mode. Each
+    // Past max_graph_bindings, the query stops with an error, also in PERMISSIVE mode. Each
     // of the three path patterns costs 14 nodes tested and 6 paths, the cross product of the
     // first two 36 rows of width 3, past a limit of 80, and all of it 60 + 108 + 648 = 816.
     let query = "SELECT * FROM (g MATCH (a:Account), (b:Account), (c:Account))";
@@ -1226,7 +1240,13 @@ fn the_graph_binding_limit_is_fatal_in_both_modes() {
     // patterns and 36 rows of width 2.
     let lateral = "SELECT * FROM << 1, 2, 3 >> AS t, (g MATCH (a:Account), (b:Account))";
     assert!(run_with_limit(mode(false), lateral, 112).is_ok());
-    assert!(run_with_limit(mode(false), lateral, 111).is_err());
+    assert_eq!(
+        run_with_limit(mode(false), lateral, 111),
+        Err(vec![
+            "path pattern 2 of 2 exceeded the limit of 111 graph bindings (max_graph_bindings)"
+                .to_string()
+        ])
+    );
     // Path expansion and hash joins stop partway in PERMISSIVE mode too.
     for (query, pattern, patterns) in [
         (
@@ -1372,22 +1392,28 @@ fn a_plan_runs_again_after_it_passed_the_limit() {
     let query = "SELECT * FROM (g MATCH (a:Account), (b:Account), (c:Account))";
     let parsed = parse(query).expect("parse");
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let lowered = lower(&catalog, &parsed).expect("lower");
-    let plan = compile(mode(false), &catalog, lowered).expect("compile");
-    let run = |limit: usize| {
-        let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
-        let sys = SystemContext {
-            now: DateTime::from_system_now_utc(),
+    let limited = vec![
+        "path pattern 2 of 3 exceeded the limit of 80 graph bindings (max_graph_bindings)"
+            .to_string(),
+    ];
+    for strict in [false, true] {
+        let lowered = lower(&catalog, &parsed).expect("lower");
+        let plan = compile(mode(strict), &catalog, lowered).expect("compile");
+        let run = |limit: usize| {
+            let graph = decode_ion_text(GPML, Encoding::PartiqlEncodedAsIon).expect("graph decode");
+            let sys = SystemContext {
+                now: DateTime::from_system_now_utc(),
+            };
+            let ctx =
+                BasicContext::new(tuple![("g", graph)].into(), sys).with_max_graph_bindings(limit);
+            plan.execute(&ctx)
+                .map(|r| r.result)
+                .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())
         };
-        let ctx =
-            BasicContext::new(tuple![("g", graph)].into(), sys).with_max_graph_bindings(limit);
-        plan.execute(&ctx)
-            .map(|r| r.result)
-            .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())
-    };
-    assert!(run(80).is_err());
-    assert!(matches!(run(1_000), Ok(Value::Bag(b)) if b.len() == 216));
-    assert!(run(80).is_err());
+        assert_eq!(run(80), Err(limited.clone()));
+        assert!(matches!(run(1_000), Ok(Value::Bag(b)) if b.len() == 216));
+        assert_eq!(run(80), Err(limited.clone()));
+    }
 }
 
 #[test]
@@ -1399,7 +1425,18 @@ fn path_modes_on_one_edge() {
             edge_kinds,
             &format!("SELECT VALUE e.id FROM (g MATCH {prefix} (x) -[e]-> (y))"),
         );
-        rows.matches('\'').count() / 2
+        let ids = rows.matches('\'').count() / 2;
+        let bag = run_query_over(
+            Value::from(Graph::from(edge_kinds())),
+            mode(false),
+            &format!("SELECT VALUE e.id FROM (g MATCH {prefix} (x) -[e]-> (y))"),
+        )
+        .expect("rows");
+        let Value::Bag(bag) = bag else {
+            panic!("expected a bag")
+        };
+        assert_eq!(bag.len(), ids, "`{prefix}`: one row per edge id");
+        bag.len()
     };
     assert_eq!(count(""), 2);
     assert_eq!(count("WALK"), 2);

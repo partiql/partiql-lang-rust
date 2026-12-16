@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-parser: `(x IS LABELED)` and `x IS labeled` are now syntax errors; write `(x:LABELED)` or quote the name.
 - *BREAKING* partiql-parser: `(x IS DIRECTED)` is now a syntax error. Write `(x:DIRECTED)`.
 - *BREAKING* partiql-ast-passes: a node and an edge can no longer share a variable name, as in `(x)-[x]->(y)`, in `GRAPH_TABLE` and `(g MATCH ...)`; rename one.
-- *BREAKING* partiql-eval: graph patterns stop after `EvalContext::max_graph_bindings` units of work, default 1,000,000; the error is fatal, also in PERMISSIVE mode.
-- *BREAKING* partiql-logical-planner: `(TRAIL (a)-[e]->(b))-[f]->(c)` is now an error; results changed in release builds, which applied or dropped the inner TRAIL.
+- *BREAKING* partiql-eval: graph patterns stop after `EvalContext::max_graph_bindings` units of work, default 1,000,000; the error is fatal, also in PERMISSIVE mode. Raise it with `with_max_graph_bindings(n)`.
+- *BREAKING* partiql-logical-planner: `(TRAIL (a)-[e]->(b))-[f]->(c)` is now an error; results changed in release builds, which applied or dropped the inner TRAIL. Write the path mode before the whole path pattern.
+- *BREAKING* partiql-logical-planner: `(a)-[e]->((b)-[f]->(c))` and a filtered parenthesized path with several parts dropped a part in release builds; their results change.
 - partiql-eval: graph paths expand through an adjacency index, reading only each node's own edges, instead of scanning every edge per step.
 - partiql-ast-passes: the error for an element variable outside a property reference now also names element functions, such as `ELEMENT_ID(x)`.
 - *BREAKING* partiql-ast-passes: `GRAPH_TABLE` without `COLUMNS` (G905) is not supported. Add `COLUMNS (x.owner AS owner)`, or write `(g MATCH (x))` without it.
@@ -58,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - partiql-parser: `ELEMENT_ID`, `SAME`, `ALL_DIFFERENT`, `PROPERTY_EXISTS` and `x IS [NOT] LABELED <label>` parse into `ast::Expr::GraphElementCall`.
-- partiql-logical-planner, partiql-eval: those five graph element functions and predicates work inside `GRAPH_TABLE`, in `COLUMNS` and pattern WHERE clauses. `ELEMENT_ID` returns the caller's id as a string.
+- partiql-logical-planner, partiql-eval: those five element functions work in `GRAPH_TABLE` `COLUMNS` and pattern WHERE clauses; `ELEMENT_ID` returns the caller's id as a string.
 - partiql-logical-planner, partiql-eval: several path patterns in one MATCH, joined on shared variables, and the match modes `REPEATABLE ELEMENTS` and `DIFFERENT EDGES`.
 - partiql-parser, partiql-eval: `IS [NOT] DIRECTED`, `IS [NOT] SOURCE OF` and `IS [NOT] DESTINATION OF` in `GRAPH_TABLE`.
 - partiql-logical: `PathPatternMatch::Graph` with `GraphPatternMatch`, `MatchMode` and `GraphPatternMatch::join_plan`.
@@ -133,7 +134,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec`.
 
 ### Fixed
-- partiql-logical-planner: `(a)-[e]->((b)-[f]->(c))` and a filtered parenthesized path with several parts dropped a part in release builds; results change.
 - partiql-logical-planner: `(a)()`, `(a)(a)` and `-[e]->-[f]->` now run; debug builds panicked on them.
 - partiql-eval, partiql-logical-planner: graph WHERE clauses can read earlier FROM items, as in `FROM t, (g MATCH (x WHERE x.owner = t.o))`; they returned no rows.
 - partiql-eval: in strict mode, a graph `MATCH` over a value that is not a graph reports the value's type (``expected a graph, found `STRING` ``), where it named `MISSING`.
