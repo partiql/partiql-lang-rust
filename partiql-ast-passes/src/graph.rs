@@ -9,6 +9,7 @@ use crate::error::AstTransformError;
 use partiql_ast::ast::{self, CaseSensitivity, Expr, PathStep, SymbolPrimitive};
 use partiql_ast::visit::{Traverse, Visit, Visitor};
 use partiql_common::node::NodeId;
+use partiql_common::{MAX_GRAPH_GROUP_DEPTH, MAX_GRAPH_QUANTIFIER_BOUND};
 use std::collections::{HashMap, HashSet};
 
 /// Which syntax a graph match was written in.
@@ -46,8 +47,8 @@ pub struct GraphVariable {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Degree {
-    /// At most one element. This covers both the unconditional and the conditional singletons
-    /// of §4.7.5; a later version may split it into two variants.
+    /// Exactly one element: an unconditional singleton of §4.7.5. PartiQL has no questioned
+    /// paths or path unions yet, so it has no conditional singletons.
     Singleton,
     /// The list of elements a variable declared under a quantifier binds, referenced from
     /// outside that quantifier.
@@ -74,6 +75,17 @@ pub struct GraphAnalysis {
     pub columns: Vec<SymbolPrimitive>,
     /// For a `GRAPH_TABLE`, each reference to an element variable, by the id of its `VarRef`.
     pub references: HashMap<NodeId, ElementReference>,
+    /// For a `GRAPH_TABLE`, each aggregate over a group variable, by the id of its `CallAgg`.
+    pub aggregates: HashMap<NodeId, GraphAggregate>,
+}
+
+/// An aggregate over the list of elements a variable declared under a quantifier binds, such
+/// as `SUM(e.w)` in `COLUMNS` (SQL/PGQ §6.3 SR 2c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GraphAggregate {
+    /// The index in [`GraphAnalysis::variables`] of the variable aggregated.
+    pub variable: usize,
 }
 
 impl GraphAnalysis {
@@ -107,6 +119,14 @@ pub fn analyze_graph_match(
             if let Some(func) = find.0 {
                 errors.push(element_call_outside_graph_table(func));
             }
+            // Its variables are payloads, with no group bindings to aggregate.
+            let mut aggregates = FindAggregate::default();
+            graph_match.pattern.visit(&mut aggregates);
+            if aggregates.found {
+                errors.push(AstTransformError::NotYetImplemented(
+                    "aggregates in a WHERE clause of (g MATCH ...); write GRAPH_TABLE (g MATCH ... COLUMNS (...))".into(),
+                ));
+            }
             return if errors.is_empty() {
                 Ok(analysis)
             } else {
@@ -129,7 +149,13 @@ pub fn analyze_graph_match(
     };
 
     for site in &collector.wheres {
-        let mut check = RefCheck::new(&collector.vars, site, false, &mut analysis, &mut errors);
+        let mut check = RefCheck::new(
+            &collector.vars,
+            &collector.unrestricted,
+            site,
+            &mut analysis,
+            &mut errors,
+        );
         site.expr.visit(&mut check);
     }
     let all = WhereSite {
@@ -144,7 +170,13 @@ pub fn analyze_graph_match(
             ));
             continue;
         };
-        let mut check = RefCheck::new(&collector.vars, &all, true, &mut analysis, &mut errors);
+        let mut check = RefCheck::new(
+            &collector.vars,
+            &collector.unrestricted,
+            &all,
+            &mut analysis,
+            &mut errors,
+        );
         expr.visit(&mut check);
         match alias.clone().or_else(|| implicit_column_name(expr)) {
             Some(name) => analysis.columns.push(name),
@@ -224,6 +256,30 @@ impl<'ast> Visitor<'ast> for FindElementCall<'ast> {
     }
 }
 
+/// Finds an aggregate outside any subquery.
+#[derive(Default)]
+struct FindAggregate {
+    subqueries: u32,
+    found: bool,
+}
+
+impl<'ast> Visitor<'ast> for FindAggregate {
+    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+        self.subqueries += 1;
+        Traverse::Continue
+    }
+
+    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+        self.subqueries -= 1;
+        Traverse::Continue
+    }
+
+    fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
+        self.found |= self.subqueries == 0;
+        Traverse::Continue
+    }
+}
+
 /// Whether reference `name` refers to a variable declared as `declared`: exactly if the
 /// reference is quoted, else ignoring case.
 fn refers_to(name: &SymbolPrimitive, declared: &str) -> bool {
@@ -272,11 +328,63 @@ fn key_name(index: &Expr) -> Option<SymbolPrimitive> {
     }
 }
 
+/// Whether `mode` restricts repeated elements, so that it bounds unbounded quantifiers.
+fn is_restrictive(mode: &ast::GraphPathMode) -> bool {
+    !matches!(mode, ast::GraphPathMode::Walk)
+}
+
+/// A quantifier as an error message writes it, in its normal form (§10.7 SR 2).
+fn quantifier_text(quant: &ast::GraphMatchQuantifier) -> String {
+    match (quant.lower, quant.upper.map(u32::from)) {
+        (0, None) => "`*`".to_string(),
+        (1, None) => "`+`".to_string(),
+        (lower, None) => format!("`{{{lower},}}`"),
+        (lower, Some(upper)) if lower == upper => format!("`{{{lower}}}`"),
+        (lower, Some(upper)) => format!("`{{{lower},{upper}}}`"),
+    }
+}
+
+/// The fewest edges a path pattern can match.
+fn min_edges(path: &ast::GraphMatchPathPattern) -> u64 {
+    use ast::GraphMatchPathPattern as P;
+    match path {
+        P::Path(parts) => parts
+            .iter()
+            .fold(0u64, |n, p| n.saturating_add(min_edges(&p.node))),
+        P::Union(parts) | P::Multiset(parts) => {
+            parts.iter().map(|p| min_edges(&p.node)).min().unwrap_or(0)
+        }
+        P::Questioned(_) => 0,
+        P::Quantified(q) => u64::from(q.quant.node.lower).saturating_mul(min_edges(&q.path.node)),
+        P::Sub(sub) => min_edges(&sub.node.path.node),
+        P::Node(_) => 0,
+        P::Edge(_) => 1,
+        // A simplified pattern names edge labels, so it matches at least one edge.
+        _ => 1,
+    }
+}
+
+/// Whether a path pattern can match an empty path, with no vertex (§10.6 SR 14 and 15). An edge
+/// pattern implies a vertex on each side (NOTE 136).
+fn can_be_empty(path: &ast::GraphMatchPathPattern) -> bool {
+    use ast::GraphMatchPathPattern as P;
+    match path {
+        P::Path(parts) => parts.iter().all(|p| can_be_empty(&p.node)),
+        P::Union(parts) | P::Multiset(parts) => parts.iter().any(|p| can_be_empty(&p.node)),
+        P::Questioned(_) => true,
+        P::Quantified(q) => q.quant.node.lower == 0 || can_be_empty(&q.path.node),
+        P::Sub(sub) => can_be_empty(&sub.node.path.node),
+        _ => false,
+    }
+}
+
 /// An element variable and the innermost quantifier it is declared under, if any.
 #[derive(Debug)]
 struct Declared {
     var: GraphVariable,
     quantifier: Option<u32>,
+    /// Every quantifier the first declaration is under, outermost first.
+    scopes: Vec<u32>,
     /// The path patterns that declare the variable, from 0, in order, without repeats.
     paths: Vec<usize>,
     /// A path pattern that declares the variable under a quantifier.
@@ -326,13 +434,44 @@ struct Collector<'a> {
     errors: Vec<AstTransformError>,
     /// The variables declared both as a node and as an edge, each reported once.
     kind_clashes: Vec<usize>,
+    /// The variables declared under a quantifier and again elsewhere, each reported once.
+    scope_clashes: Vec<usize>,
+    /// How many restrictive path modes (TRAIL, ACYCLIC, SIMPLE) enclose the walk.
+    restrictive: u32,
+    /// Whether the graph pattern is `MATCH DIFFERENT EDGES`.
+    different_edges: bool,
+    /// For each quantifier, by its scope id: whether it is unbounded with no restrictive
+    /// path mode around it, which only `DIFFERENT EDGES` allows.
+    unrestricted: Vec<bool>,
+    /// How deep parenthesized paths and quantifiers nest at the walk, and whether a pattern
+    /// nested too deep has been reported.
+    depth: usize,
+    too_deep: bool,
 }
 
 impl<'a> Collector<'a> {
     fn pattern(&mut self, pattern: &'a ast::GraphPattern) {
+        self.different_edges = matches!(
+            pattern.match_mode,
+            Some(ast::GraphMatchMode::DifferentEdges)
+        );
         for (i, path) in pattern.patterns.iter().enumerate() {
             self.path = i;
+            let restrictive = match &path.node.prefix {
+                Some(ast::GraphPathPrefix::Mode(mode))
+                | Some(ast::GraphPathPrefix::Search(_, Some(mode))) => is_restrictive(mode),
+                _ => false,
+            };
+            self.restrictive += u32::from(restrictive);
             self.path(&path.node.path.node);
+            self.restrictive -= u32::from(restrictive);
+            // §10.6 SR 15: a path pattern's minimum vertex count is above 0.
+            if can_be_empty(&path.node.path.node) {
+                self.errors.push(invalid(format!(
+                    "path pattern {} can match an empty path: give its quantifier a lower bound of at least 1, or add a node pattern outside the quantifier",
+                    i + 1
+                )));
+            }
         }
         // §10.4 SR 3: a variable that two path patterns declare joins them, so it must be an
         // unconditional singleton in each.
@@ -367,6 +506,20 @@ impl<'a> Collector<'a> {
             .position(|d| refers_to(name, &d.var.name.value))
         {
             Some(idx) => {
+                // §10.6 SR 21c ii: a variable declared under a quantifier binds a list, so it
+                // cannot join another declaration of it in the same path pattern.
+                let earlier = &self.vars[idx];
+                if earlier.paths.last() == Some(&self.path)
+                    && earlier.quantifier != self.scopes.last().copied()
+                    && !self.scope_clashes.contains(&idx)
+                {
+                    self.scope_clashes.push(idx);
+                    self.errors.push(invalid(format!(
+                        "variable `{}` is declared under a quantifier and again elsewhere in path pattern {}; a variable under a quantifier binds a list and cannot join, so rename one",
+                        earlier.var.name.value,
+                        self.path + 1
+                    )));
+                }
                 // §10.4 SR 5: a node variable and an edge variable cannot share a name.
                 let declared = &self.vars[idx].var;
                 if declared.kind != kind && !self.kind_clashes.contains(&idx) {
@@ -385,6 +538,7 @@ impl<'a> Collector<'a> {
                         kind,
                     },
                     quantifier: self.scopes.last().copied(),
+                    scopes: self.scopes.clone(),
                     paths: vec![],
                     quantified_in: None,
                 });
@@ -421,7 +575,69 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// Checks a quantifier: its bounds (§10.7 SR 1, D5), and that an unbounded one can only
+    /// repeat finitely often (§10.4 SR 14).
+    fn quantifier(&mut self, quant: &ast::GraphMatchQuantifier, body: &ast::GraphMatchPathPattern) {
+        let upper = quant.upper.map(u32::from);
+        for bound in std::iter::once(quant.lower).chain(upper) {
+            if bound > MAX_GRAPH_QUANTIFIER_BOUND {
+                self.errors.push(invalid(format!(
+                    "the graph pattern quantifier bound {bound} is above the limit of {MAX_GRAPH_QUANTIFIER_BOUND}"
+                )));
+                break;
+            }
+        }
+        if upper.is_some() {
+            return;
+        }
+        let written = quantifier_text(quant);
+        let inner_mode = matches!(
+            body,
+            ast::GraphMatchPathPattern::Sub(sub) if sub.node.mode.as_ref().is_some_and(is_restrictive)
+        );
+        if self.restrictive == 0 && !self.different_edges && inner_mode {
+            // §9.6 GR 16d: a mode inside the repeated part applies to each repetition.
+            self.errors.push(invalid(format!(
+                "a path mode inside the repeated part applies to each repetition, so it does not bound {written}: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, or give an upper bound such as `{{1,10}}`"
+            )));
+        } else if self.restrictive == 0 && !self.different_edges {
+            self.errors.push(invalid(format!(
+                "the unbounded quantifier {written} could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain {written}, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`"
+            )));
+        }
+        // An implementation restriction: each repetition must add an edge, so that a
+        // restrictive path mode bounds the repetitions (SQL/PGQ counts vertices only when an
+        // edge separates them, so `TRAIL ((x))*` would have infinitely many matches).
+        if min_edges(body) == 0 {
+            self.errors.push(invalid(format!(
+                "the unbounded quantifier {written} repeats a path that can match no edge, so it could repeat without end: put an edge in it, or give an upper bound"
+            )));
+        }
+    }
+
     fn path(&mut self, path: &'a ast::GraphMatchPathPattern) {
+        use ast::GraphMatchPathPattern as P;
+        let nests = matches!(path, P::Sub(_) | P::Quantified(_));
+        if nests {
+            self.depth += 1;
+            if self.depth > MAX_GRAPH_GROUP_DEPTH {
+                if !self.too_deep {
+                    self.too_deep = true;
+                    self.errors.push(invalid(format!(
+                        "a graph pattern nests parenthesized paths and quantifiers more than {MAX_GRAPH_GROUP_DEPTH} deep"
+                    )));
+                }
+                self.depth -= 1;
+                return;
+            }
+        }
+        self.path_parts(path);
+        if nests {
+            self.depth -= 1;
+        }
+    }
+
+    fn path_parts(&mut self, path: &'a ast::GraphMatchPathPattern) {
         use ast::GraphMatchPathPattern as P;
         match path {
             P::Path(parts) | P::Union(parts) | P::Multiset(parts) => {
@@ -431,14 +647,20 @@ impl<'a> Collector<'a> {
             }
             P::Questioned(part) => self.path(&part.node),
             P::Quantified(quantified) => {
+                self.quantifier(&quantified.quant.node, &quantified.path.node);
                 self.scopes.push(self.next_scope);
                 self.next_scope += 1;
+                self.unrestricted
+                    .push(quantified.quant.node.upper.is_none() && self.restrictive == 0);
                 self.path(&quantified.path.node);
                 self.scopes.pop();
             }
             P::Sub(sub) => {
+                let restrictive = sub.node.mode.as_ref().is_some_and(is_restrictive);
+                self.restrictive += u32::from(restrictive);
                 self.declaring.push(vec![]);
                 self.path(&sub.node.path.node);
+                self.restrictive -= u32::from(restrictive);
                 let declared = self.declaring.pop().unwrap_or_default();
                 if let Some(expr) = &sub.node.where_clause {
                     self.wheres.push(WhereSite {
@@ -468,8 +690,9 @@ impl<'a> Collector<'a> {
 /// records them.
 struct RefCheck<'s, 'a> {
     vars: &'s [Declared],
+    /// For each quantifier, whether it is unbounded with no restrictive path mode around it.
+    unrestricted: &'s [bool],
     site: &'s WhereSite<'a>,
-    in_columns: bool,
     analysis: &'s mut GraphAnalysis,
     errors: &'s mut Vec<AstTransformError>,
     /// The ids of the AST nodes entered and not yet exited.
@@ -482,21 +705,23 @@ struct RefCheck<'s, 'a> {
     /// the function's name.
     element_args: HashMap<NodeId, (usize, &'static str)>,
     subqueries: u32,
-    aggregates: u32,
+    /// The aggregates entered and not yet exited, outside subqueries: each with its node id and
+    /// the group variables its argument references.
+    aggregates: Vec<(Option<NodeId>, Vec<usize>)>,
 }
 
 impl<'s, 'a> RefCheck<'s, 'a> {
     fn new(
         vars: &'s [Declared],
+        unrestricted: &'s [bool],
         site: &'s WhereSite<'a>,
-        in_columns: bool,
         analysis: &'s mut GraphAnalysis,
         errors: &'s mut Vec<AstTransformError>,
     ) -> Self {
         RefCheck {
             vars,
+            unrestricted,
             site,
-            in_columns,
             analysis,
             errors,
             nodes: vec![],
@@ -504,7 +729,7 @@ impl<'s, 'a> RefCheck<'s, 'a> {
             property_roots: HashSet::new(),
             element_args: HashMap::new(),
             subqueries: 0,
-            aggregates: 0,
+            aggregates: vec![],
         }
     }
 
@@ -598,11 +823,31 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
             )));
             return Traverse::Continue;
         }
-        if degree == Degree::Group && self.aggregates == 0 {
-            self.errors.push(invalid(format!(
-                "variable `{name}` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT({name}.id)`"
-            )));
-            return Traverse::Continue;
+        if degree == Degree::Group {
+            let Some((_, group)) = self.aggregates.last_mut() else {
+                self.errors.push(invalid(format!(
+                    "variable `{name}` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT({name}.id)`"
+                )));
+                return Traverse::Continue;
+            };
+            if !group.contains(&variable) {
+                group.push(variable);
+            }
+            // §6.3 SR 2c: the list must be effectively bounded where it is aggregated. Only
+            // MATCH DIFFERENT EDGES allows an unbounded quantifier outside a restrictive path
+            // mode, and inside a parenthesized path its list has no bound (§10.6 SR 21e iii).
+            let parenthesized =
+                matches!(self.site.locals, Locals::Only(_, NonLocal::Parenthesized));
+            let unbounded = self.vars[variable]
+                .scopes
+                .iter()
+                .any(|s| !self.site.scopes.contains(s) && self.unrestricted[*s as usize]);
+            if parenthesized && unbounded {
+                self.errors.push(invalid(format!(
+                    "variable `{name}` can repeat without end inside these parentheses, so an aggregate here cannot read it; move the condition to the graph pattern WHERE or to COLUMNS"
+                )));
+                return Traverse::Continue;
+            }
         }
         self.analysis
             .references
@@ -666,21 +911,50 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
     }
 
     fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
-        if self.subqueries == 0 {
-            let place = if self.in_columns {
-                "aggregate functions in GRAPH_TABLE COLUMNS"
-            } else {
-                "aggregate functions in a graph pattern WHERE clause"
-            };
-            self.errors
-                .push(AstTransformError::NotYetImplemented(place.into()));
+        if self.subqueries > 0 {
+            return Traverse::Continue;
         }
-        self.aggregates += 1;
+        if !self.aggregates.is_empty() {
+            self.errors.push(invalid(
+                "an aggregate in a graph pattern cannot contain another aggregate",
+            ));
+        }
+        let id = self.nodes.last().copied();
+        self.aggregates.push((id, vec![]));
         Traverse::Continue
     }
 
     fn exit_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
-        self.aggregates -= 1;
+        if self.subqueries > 0 {
+            return Traverse::Continue;
+        }
+        let Some((id, group)) = self.aggregates.pop() else {
+            return Traverse::Continue;
+        };
+        // §6.3 SR 2c: a within-match aggregate aggregates exactly one group variable.
+        match group.as_slice() {
+            [] => self.errors.push(invalid(
+                "an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)`",
+            )),
+            [variable] => match id {
+                Some(id) => {
+                    self.analysis.aggregates.insert(
+                        id,
+                        GraphAggregate {
+                            variable: *variable,
+                        },
+                    );
+                }
+                // Every aggregate is inside an AST node, which the visitor entered.
+                None => self.errors.push(AstTransformError::IllegalState(
+                    "an aggregate with no node id".into(),
+                )),
+            },
+            [first, second, ..] => self.errors.push(invalid(format!(
+                "an aggregate in a graph pattern aggregates one variable declared under a quantifier, but this one aggregates `{}` and `{}`",
+                self.vars[*first].var.name.value, self.vars[*second].var.name.value
+            ))),
+        }
         Traverse::Continue
     }
 }
@@ -940,14 +1214,116 @@ mod tests {
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE x.a FROM <<1>>) AS c))",
             "Not yet implemented: element variables in a subquery",
         );
+    }
+
+    const NO_GROUP: &str = "an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)`";
+
+    /// §6.3 SR 2c and 2d: an aggregate in a graph pattern aggregates exactly one group
+    /// variable, effectively bounded where it is read.
+    #[test]
+    fn aggregates_over_group_variables() {
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (COUNT(x.a) AS c))",
-            "Not yet implemented: aggregate functions in GRAPH_TABLE COLUMNS",
+            NO_GROUP,
         );
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> (y) WHERE COUNT(x.a) > 1 COLUMNS (x.a AS a))",
-            "Not yet implemented: aggregate functions in a graph pattern WHERE clause",
+            NO_GROUP,
         );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -[e]->{1,3} (y) COLUMNS (COUNT(*) AS c))",
+            NO_GROUP,
+        );
+        let two = "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) -[f]->{1,3} (c) COLUMNS (SUM(e.w + f.w) AS s))";
+        fails_with(
+            two,
+            "an aggregate in a graph pattern aggregates one variable declared under a quantifier, but this one aggregates `e` and `f`",
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) COLUMNS (SUM(COUNT(e.w)) AS s))",
+            "an aggregate in a graph pattern cannot contain another aggregate",
+        );
+        // Under DIFFERENT EDGES alone, `*` has no bound inside the parentheses around it.
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH DIFFERENT EDGES ((a)-[e]->*(b) WHERE SUM(e.w) > 1) COLUMNS (a.x AS x))",
+            "variable `e` can repeat without end inside these parentheses, so an aggregate here cannot read it; move the condition to the graph pattern WHERE or to COLUMNS",
+        );
+        for ok in [
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH DIFFERENT EDGES (a)-[e]->*(b) COLUMNS (SUM(e.w) AS s))",
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH TRAIL ((a)-[e]->*(b) WHERE SUM(e.w) > 1) COLUMNS (a.x AS x))",
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a)-[e]->{1,3}(b) WHERE SUM(e.w) < 100 COLUMNS (COUNT(e.id) AS n, a.x AS x))",
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a)-[e]->{1,3}(b) COLUMNS (MAX(e.w * a.k) AS m))",
+        ] {
+            let analysis = table(ok).unwrap_or_else(|e| panic!("`{ok}`: {e:?}"));
+            assert!(!analysis.aggregates.is_empty(), "`{ok}`");
+        }
+    }
+
+    fn match_fails_with(query: &str, message: &str) {
+        match analyze(query, GraphForm::Match) {
+            Ok(_) => panic!("`{query}` passed; expected `{message}`"),
+            Err(errors) => assert!(
+                errors.iter().any(|e| e == message),
+                "`{query}` failed with {errors:?}; expected `{message}`"
+            ),
+        }
+    }
+
+    /// The quantifier rules hold in both forms (§10.4 SR 14, §10.6 SR 15 and 21c, §10.7).
+    #[test]
+    fn quantifier_rules() {
+        let in_both = |pattern: &str, message: &str| {
+            fails_with(
+                &format!("SELECT 1 FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS c))"),
+                message,
+            );
+            match_fails_with(&format!("SELECT * FROM (g MATCH {pattern})"), message);
+        };
+        let too_large =
+            |b: u32| format!("the graph pattern quantifier bound {b} is above the limit of 1000");
+        in_both("(a)-[e]->{1,1001}(b)", &too_large(1001));
+        in_both("TRAIL (a)-[e]->{1001,}(b)", &too_large(1001));
+        let unbounded = |q: &str| {
+            format!("the unbounded quantifier `{q}` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `{q}`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`")
+        };
+        in_both("(a)-[e]->*(b)", &unbounded("*"));
+        in_both("(a)-[e]->+(b)", &unbounded("+"));
+        in_both("(a)-[e]->{2,}(b)", &unbounded("{2,}"));
+        in_both("(a)-[e]->{,}(b)", &unbounded("*"));
+        in_both(
+            "(a) (TRAIL () -[e]-> ())* (b)",
+            "a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, or give an upper bound such as `{1,10}`",
+        );
+        in_both(
+            "(a) -[e]->{1,2} (b) -[e]-> (c)",
+            "variable `e` is declared under a quantifier and again elsewhere in path pattern 1; a variable under a quantifier binds a list and cannot join, so rename one",
+        );
+        in_both(
+            "->*",
+            "path pattern 1 can match an empty path: give its quantifier a lower bound of at least 1, or add a node pattern outside the quantifier",
+        );
+        let no_edge = |q: &str| {
+            format!("the unbounded quantifier `{q}` repeats a path that can match no edge, so it could repeat without end: put an edge in it, or give an upper bound")
+        };
+        in_both("TRAIL (x) ((a))*", &no_edge("*"));
+        in_both("TRAIL (x) ((a) -[]->{0,2} (b))*", &no_edge("*"));
+        for ok in [
+            "(a)-[e]->{1,1000}(b)",
+            "(a)-[e]->{,3}(b)",
+            "TRAIL (a)-[e]->*(b)",
+            "(a) (TRAIL (b)-[e]->*(c))",
+            "TRAIL (a) (WALK (b)-[e]->*(c))",
+            "(a) (SIMPLE (b)-[e]->+(c))",
+            "DIFFERENT EDGES (a)-[e]->*(b)",
+            "((x)-[]->(y)-[]->(x)){1,2}",
+        ] {
+            table(&format!(
+                "SELECT 1 FROM GRAPH_TABLE (g MATCH {ok} COLUMNS (1 AS c))"
+            ))
+            .unwrap_or_else(|e| panic!("`{ok}`: {e:?}"));
+            analyze(&format!("SELECT * FROM (g MATCH {ok})"), GraphForm::Match)
+                .unwrap_or_else(|e| panic!("`{ok}`: {e:?}"));
+        }
     }
 
     /// §8.2 SR 1, §8.4 SR 1 and 2: IS DIRECTED takes an edge, and IS SOURCE OF and

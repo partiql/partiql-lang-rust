@@ -17,6 +17,12 @@ pub(crate) struct MatchStats {
     pub(crate) join_rows_built: Cell<usize>,
     /// Joined rows probed against a hash table.
     pub(crate) join_rows_probed: Cell<usize>,
+    /// Nodes tested in place by a search, with no move: the node patterns after the first.
+    pub(crate) node_checks: Cell<usize>,
+    /// Entries of the paths a search stored: each node and edge.
+    pub(crate) entries_stored: Cell<usize>,
+    /// The deepest stack of choices a search held.
+    pub(crate) max_depth: Cell<usize>,
     /// Every unit above: the work the budget limits.
     pub(crate) work: Cell<usize>,
 }
@@ -36,6 +42,8 @@ pub(crate) enum StopReason {
     Limit { pattern: usize, patterns: usize },
     /// Path pattern `pattern` (from 0) of `patterns` has more paths than a join can index.
     TooLarge { pattern: usize, patterns: usize },
+    /// The plan is one the planner never builds, such as a graph pattern inside a path pattern.
+    InvalidPlan(&'static str),
 }
 
 /// A count that can be added and multiplied without wrapping.
@@ -53,6 +61,7 @@ impl Count for usize {
     }
 }
 
+#[cfg(test)]
 impl Count for u32 {
     fn checked_add(self, other: Self) -> Option<Self> {
         u32::checked_add(self, other)

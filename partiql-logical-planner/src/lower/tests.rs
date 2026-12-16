@@ -2,6 +2,7 @@ use super::*;
 use crate::LogicalPlanner;
 use assert_matches::assert_matches;
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
+use partiql_logical::graph::PathElement;
 use partiql_logical::BindingsOp::Project;
 use partiql_logical::ValueExpr;
 use partiql_types::PartiqlShape;
@@ -1512,6 +1513,124 @@ fn datetime_literals_lower_to_values() {
     }
 }
 
+/// The root group of the one path pattern of a query's graph match.
+fn root_group(query: &str) -> partiql_logical::graph::PathGroup {
+    let plan = lower_graph_query(query);
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    match graph_match.pattern {
+        partiql_logical::graph::PathPatternMatch::Group(group) => group,
+        partiql_logical::graph::PathPatternMatch::Graph(g) => match g.patterns.as_slice() {
+            [partiql_logical::graph::PathPatternMatch::Group(group)] => group.clone(),
+            other => panic!("`{query}` planned as {other:?}"),
+        },
+        other => panic!("`{query}` planned as {other:?}"),
+    }
+}
+
+/// The shape of a group: `n` for a node, `e` for an edge, and a nested group in brackets with
+/// its quantifier and path mode.
+fn group_shape(group: &partiql_logical::graph::PathGroup) -> String {
+    use partiql_logical::graph::{PathElement, PathMode};
+    let mut shape = String::new();
+    for element in &group.elements {
+        match element {
+            PathElement::Node(_) => shape.push('n'),
+            PathElement::Edge(..) => shape.push('e'),
+            PathElement::Group(g) => {
+                shape.push('[');
+                shape.push_str(&group_shape(g));
+                shape.push(']');
+                if let Some(q) = g.quantifier {
+                    match q.upper {
+                        Some(u) => shape.push_str(&format!("{{{},{u}}}", q.lower)),
+                        None => shape.push_str(&format!("{{{},}}", q.lower)),
+                    }
+                }
+                if g.mode != PathMode::Walk {
+                    shape.push_str(&format!("{:?}", g.mode));
+                }
+            }
+            _ => shape.push('?'),
+        }
+    }
+    shape
+}
+
+// A quantified edge repeats `(() -[e]-> ())`; a parenthesized path keeps its own mode, WHERE
+// and quantifier; a root that starts or ends with a group gets a node there. Paths with no
+// quantifier and no inner path mode keep the plan of a single path.
+#[test]
+fn graph_quantifiers_plan_as_groups() {
+    use partiql_logical::graph::{PathMode, PathPatternMatch, ValueFilter};
+    let cases = [
+        ("(a) -[e]->{1,3} (b)", "n[nen]{1,3}n"),
+        ("(a) -[e]->{,3} (b)", "n[nen]{0,3}n"),
+        ("(a) -[e]->{2} (b)", "n[nen]{2,2}n"),
+        ("TRAIL (a) -[e]->* (b)", "n[nen]{0,}n"),
+        ("((a) -[e]-> (b) WHERE e.w > 1){1,2}", "n[nen]{1,2}n"),
+        (
+            "(a) -[]-> (ACYCLIC (b) -[]->{1,3} (c))",
+            "nen[n[nen]{1,3}n]Acyclicn",
+        ),
+        ("(TRAIL (a) -[e]-> (b)) -[f]-> (c)", "n[nen]Trailnen"),
+        (
+            "(a) ((b) -[]-> (c) -[]->{1,2} (d)){2}",
+            "n[nen[nen]{1,2}n]{2,2}n",
+        ),
+    ];
+    for (pattern, shape) in cases {
+        let group = root_group(&format!(
+            "SELECT * FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS c)) AS r"
+        ));
+        assert_eq!(group_shape(&group), shape, "`{pattern}`");
+        assert!(group.quantifier.is_none());
+    }
+    let root = root_group("SELECT * FROM (g MATCH TRAIL (a) -[e]->{1,3} (b) WHERE a.x = 1)");
+    assert_eq!(root.mode, PathMode::Trail);
+    assert!(matches!(root.filter, ValueFilter::Filter(_)));
+    let [PathElement::Node(_), PathElement::Group(inner), PathElement::Node(_)] =
+        root.elements.as_slice()
+    else {
+        panic!("{root:?}");
+    };
+    assert!(matches!(inner.filter, ValueFilter::Always));
+    // The binders of a group are listed once each, in the order they first appear.
+    let plan = lower_graph_query("SELECT * FROM (g MATCH (a) -[e]->{1,3} (b) -[f]-> (a))");
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    let named: Vec<&str> = graph_match
+        .pattern
+        .binders()
+        .into_iter()
+        .filter(|b| !b.is_anon())
+        .map(|b| b.0.as_str())
+        .collect();
+    assert_eq!(named, vec!["a", "e", "b", "f"]);
+    // No quantifier and no inner path mode: a single path, as before.
+    let plan = lower_graph_query("SELECT * FROM (g MATCH TRAIL (a) -[e]-> ((b) -[f]-> (c)))");
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    assert!(matches!(graph_match.pattern, PathPatternMatch::Concat(..)));
+}
+
+// Every plan the planner builds passes the check evaluation runs before a search.
+#[test]
+fn graph_groups_pass_the_search_check() {
+    for pattern in [
+        "(a) -[e]->{1,3} (b)",
+        "TRAIL (a) -[e]->* (b)",
+        "(a) (TRAIL (b) -[e]->+ (c))",
+        "DIFFERENT EDGES (a) -[e]->* (b)",
+        "(x) ((a) -[e]-> (b)){0,2}",
+    ] {
+        let group = root_group(&format!("SELECT * FROM (g MATCH {pattern})"));
+        let different_edges = pattern.starts_with("DIFFERENT");
+        assert_eq!(
+            group.check(1_000, 256, different_edges),
+            Ok(()),
+            "`{pattern}`"
+        );
+    }
+}
+
 #[test]
 fn malformed_datetime_literals_are_literal_errors() {
     for expr in [
@@ -1588,4 +1707,27 @@ fn datetime_literal_errors() {
             "{expr}: {errs:?}"
         );
     }
+}
+
+// An aggregate over a group variable lowers to a collection aggregate over the group's list,
+// keeping its set quantifier.
+#[test]
+fn graph_aggregates_lower_to_collection_aggregates() {
+    let plan = lower_graph_query(
+        "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) COLUMNS (SUM(DISTINCT e.w) AS s)) AS r",
+    );
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    let partiql_logical::GraphMatchOutput::Columns(columns) = graph_match.output else {
+        panic!("COLUMNS output");
+    };
+    assert_matches!(
+        &columns[0].expr,
+        ValueExpr::Call(partiql_logical::CallExpr {
+            name: partiql_logical::CallName::CollSum(partiql_logical::SetQuantifier::Distinct),
+            arguments,
+        }) if matches!(
+            arguments.as_slice(),
+            [ValueExpr::GraphGroup(group)] if group.variable.name == "e"
+        )
+    );
 }

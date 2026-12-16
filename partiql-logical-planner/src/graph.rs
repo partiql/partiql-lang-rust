@@ -7,8 +7,8 @@ use partiql_ast_passes::graph::GraphAnalysis;
 use partiql_logical::graph::bind_name::FreshBinder;
 use partiql_logical::graph::{
     BindSpec, DirectionFilter, EdgeFilter, EdgeMatch, GraphPatternMatch, LabelFilter, MatchMode,
-    NodeFilter, NodeMatch, PathMode, PathPattern, PathPatternMatch, StepFilter, TripleFilter,
-    TripleMatch, TripleSeriesMatch, ValueFilter,
+    NodeFilter, NodeMatch, PathElement, PathGroup, PathMode, PathPattern, PathPatternMatch,
+    Quantifier, StepFilter, TripleFilter, TripleMatch, TripleSeriesMatch, ValueFilter,
 };
 use partiql_logical::ValueExpr;
 use std::mem::take;
@@ -229,6 +229,9 @@ where
         if let ([path], MatchMode::RepeatableElements) = (pattern.patterns.as_slice(), match_mode) {
             // One path pattern in the default match mode: the graph pattern's WHERE is the
             // path's own.
+            if needs_group(&path.path.node) {
+                return self.plan_group_path(path, filter);
+            }
             let planned = self.plan_graph_path_pattern(path)?;
             return self.plan_path(vec![MatchElement::Pattern(planned, filter, mode)]);
         }
@@ -237,6 +240,10 @@ where
         // own, and the graph pattern's WHERE applies after they are joined (§10.4 GR 9b).
         let mut patterns = Vec::with_capacity(pattern.patterns.len());
         for path in &pattern.patterns {
+            if needs_group(&path.path.node) {
+                patterns.push(self.plan_group_path(path, ValueFilter::Always)?);
+                continue;
+            }
             let planned = self.plan_graph_path_pattern(path)?;
             patterns.push(self.plan_path(vec![MatchElement::Pattern(
                 planned,
@@ -317,11 +324,12 @@ where
                 not_yet_implemented_result!("MATCH expression MULTISET is not yet supported.");
             }
             ast::GraphMatchPathPattern::Questioned(_) => {
-                not_yet_implemented_result!("MATCH expression QUESTIONED is not yet supported.");
+                not_yet_implemented_result!(QUESTIONED);
             }
-            ast::GraphMatchPathPattern::Quantified(_) => {
-                not_yet_implemented_result!("MATCH expression QUANTIFIED is not yet supported.");
-            }
+            // A quantified path plans as a group.
+            ast::GraphMatchPathPattern::Quantified(_) => Err(AstTransformError::IllegalState(
+                "a quantified path outside a group".into(),
+            )),
             ast::GraphMatchPathPattern::Sub(subpath) => {
                 self.plan_graph_subpath_pattern(subpath, mode)
             }
@@ -380,6 +388,166 @@ where
         Ok(vec![MatchElement::Edge(direction, edge_match)])
     }
 
+    /// Plans a path pattern with a quantifier, or with a path mode on a part of it, as a tree
+    /// of groups (SQL/PGQ §10.6, §10.7). `filter` is its WHERE, after the path is matched.
+    fn plan_group_path(
+        &mut self,
+        pattern: &ast::GraphPathPattern,
+        filter: ValueFilter,
+    ) -> Result<PathPatternMatch> {
+        let mode = match &pattern.prefix {
+            None => None,
+            Some(GraphPathPrefix::Mode(mode)) => Some(mode),
+            Some(GraphPathPrefix::Search(..)) => {
+                not_yet_implemented_result!("MATCH pattern SEARCH prefix are not yet supported.");
+            }
+            _ => return Err(nyi("Unsupported MATCH path prefix")),
+        };
+        if pattern.variable.is_some() {
+            not_yet_implemented_result!("MATCH pattern path variables are not yet supported.");
+        }
+        let elements = self.group_elements(&pattern.path.node)?;
+        let elements = self.normalize_group(elements, true)?;
+        Ok(PathPatternMatch::Group(PathGroup::new(
+            elements,
+            plan_path_mode(mode)?,
+            filter,
+            None,
+        )))
+    }
+
+    /// The parts of `pattern`, as written, for a group.
+    fn group_elements(&mut self, pattern: &ast::GraphMatchPathPattern) -> Result<Vec<PathElement>> {
+        use ast::GraphMatchPathPattern as P;
+        Ok(match pattern {
+            P::Path(parts) => {
+                let mut elements = vec![];
+                for part in parts {
+                    elements.extend(self.group_elements(&part.node)?);
+                }
+                elements
+            }
+            P::Node(n) => self
+                .plan_graph_pattern_part_node(n)?
+                .into_iter()
+                .map(|e| match e {
+                    MatchElement::Node(n) => Ok(PathElement::Node(n)),
+                    _ => Err(AstTransformError::IllegalState(
+                        "a node pattern that planned as another part".into(),
+                    )),
+                })
+                .collect::<Result<_>>()?,
+            P::Edge(e) => self
+                .plan_graph_pattern_part_edge(e)?
+                .into_iter()
+                .map(|e| match e {
+                    MatchElement::Edge(d, e) => Ok(PathElement::Edge(d, e)),
+                    _ => Err(AstTransformError::IllegalState(
+                        "an edge pattern that planned as another part".into(),
+                    )),
+                })
+                .collect::<Result<_>>()?,
+            P::Sub(sub) => vec![PathElement::Group(Box::new(self.sub_group(&sub.node)?))],
+            P::Quantified(quantified) => {
+                let quant = &quantified.quant.node;
+                let quantifier = Some(Quantifier::new(quant.lower, quant.upper.map(u32::from)));
+                let mut group = match &quantified.path.node {
+                    P::Sub(sub) => self.sub_group(&sub.node)?,
+                    // A quantified edge repeats `(() -[e]-> ())` (§10.6 SR 13a).
+                    body => {
+                        let elements = self.group_elements(body)?;
+                        PathGroup::new(
+                            self.normalize_group(elements, false)?,
+                            PathMode::Walk,
+                            ValueFilter::Always,
+                            None,
+                        )
+                    }
+                };
+                group.quantifier = quantifier;
+                vec![PathElement::Group(Box::new(group))]
+            }
+            P::Questioned(_) => not_yet_implemented_result!(QUESTIONED),
+            P::Union(_) => {
+                not_yet_implemented_result!("MATCH expression UNION is not yet supported.")
+            }
+            P::Multiset(_) => {
+                not_yet_implemented_result!("MATCH expression MULTISET is not yet supported.")
+            }
+            P::Simplified(_) => not_yet_implemented_result!(
+                "MATCH expression Simplified Edge Expressions are not yet supported."
+            ),
+            _ => return Err(nyi("Unsupported MATCH path pattern")),
+        })
+    }
+
+    /// A parenthesized path as a group, with its own path mode and WHERE.
+    fn sub_group(&mut self, sub: &ast::GraphPathSubPattern) -> Result<PathGroup> {
+        if sub.variable.is_some() {
+            not_yet_implemented_result!("MATCH pattern path variables are not yet supported.");
+        }
+        let filter = self.filter(sub.where_clause.as_deref())?;
+        let elements = self.group_elements(&sub.path.node)?;
+        Ok(PathGroup::new(
+            self.normalize_group(elements, false)?,
+            plan_path_mode(sub.mode.as_ref())?,
+            filter,
+            None,
+        ))
+    }
+
+    /// Puts the parts of a group in normal form: neighboring node patterns merge into one, and
+    /// every edge pattern gets a node pattern on each side, a fresh one where none is written
+    /// (§10.6 SR 13b to 13d). A root path pattern also starts and ends with a node pattern, so
+    /// that its matches have a first node to start from.
+    fn normalize_group(
+        &mut self,
+        elements: Vec<PathElement>,
+        root: bool,
+    ) -> Result<Vec<PathElement>> {
+        let mut out: Vec<PathElement> = Vec::with_capacity(elements.len() + 2);
+        for element in elements {
+            match element {
+                PathElement::Node(node) => match out.last_mut() {
+                    Some(PathElement::Node(previous)) => merge_adjacent(previous, node)?,
+                    _ => out.push(PathElement::Node(node)),
+                },
+                PathElement::Edge(d, e) => {
+                    if !matches!(out.last(), Some(PathElement::Node(_))) {
+                        out.push(PathElement::Node(self.fresh_node()));
+                    }
+                    out.push(PathElement::Edge(d, e));
+                }
+                group => {
+                    if matches!(out.last(), Some(PathElement::Edge(..))) || (root && out.is_empty())
+                    {
+                        out.push(PathElement::Node(self.fresh_node()));
+                    }
+                    out.push(group);
+                }
+            }
+        }
+        let needs_end = match out.last() {
+            Some(PathElement::Edge(..)) | None => true,
+            Some(PathElement::Group(_)) => root,
+            _ => false,
+        };
+        if needs_end {
+            out.push(PathElement::Node(self.fresh_node()));
+        }
+        Ok(out)
+    }
+
+    fn fresh_node(&mut self) -> NodeMatch {
+        NodeMatch {
+            binder: BindSpec(self.id_generator.node()),
+            spec: NodeFilter {
+                label: LabelFilter::Always,
+                filter: ValueFilter::Always,
+            },
+        }
+    }
+
     fn normalize(&mut self, elements: Vec<MatchElement>) -> Result<Vec<PathPattern>> {
         Normalize::new(&self.id_generator).normalize(elements)
     }
@@ -387,12 +555,10 @@ where
     fn expand(&mut self, paths: Vec<PathPattern>) -> Result<Vec<PathPattern>> {
         debug_assert!(!paths.is_empty());
         // TODO handle expansion as described in 6.3 of https://arxiv.org/pdf/2112.06217
-        // TODO   this will enable alternation and quantifiers
+        // TODO   this will enable alternation and union; quantified paths plan as groups
+        // TODO   (`plan_group_path`) and never reach here.
 
         // first, add disjuncts for alternation/union
-
-        // second, fix iterations for quantifiers
-        // TODO
 
         // third, the parts of the path pattern become one path: each part starts at the node
         //   where the one before it ends.
@@ -462,9 +628,10 @@ fn merge_parts(parts: Vec<PathPattern>) -> Result<Vec<PathPattern>> {
             merged.push(part);
             continue;
         };
+        // A path mode on part of a path plans as a group, so every part here has the same one.
         if previous.mode != part.mode {
-            return Err(nyi(
-                "a path mode on part of a path pattern (SQL/PGQ feature G049); write the path mode before the whole path pattern",
+            return Err(AstTransformError::IllegalState(
+                "parts of a path pattern with different path modes".into(),
             ));
         }
         let PathPattern {
@@ -479,6 +646,23 @@ fn merge_parts(parts: Vec<PathPattern>) -> Result<Vec<PathPattern>> {
         previous.filter.extend(filter);
     }
     Ok(merged)
+}
+
+/// The error for a questioned path, `?`.
+const QUESTIONED: &str = "questioned paths `?` (SQL/PGQ feature G037)";
+
+/// Whether a path pattern plans as a group: it has a quantifier, or a path mode on a part.
+fn needs_group(pattern: &ast::GraphMatchPathPattern) -> bool {
+    use ast::GraphMatchPathPattern as P;
+    match pattern {
+        P::Quantified(_) => true,
+        P::Sub(sub) => sub.node.mode.is_some() || needs_group(&sub.node.path.node),
+        P::Path(parts) | P::Union(parts) | P::Multiset(parts) => {
+            parts.iter().any(|p| needs_group(&p.node))
+        }
+        P::Questioned(part) => needs_group(&part.node),
+        _ => false,
+    }
 }
 
 /// Merges the node pattern `next` into `node`, the node pattern just before it: two

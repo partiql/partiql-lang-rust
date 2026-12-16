@@ -6,7 +6,7 @@ use crate::eval::graph::result::GraphElement;
 use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
 use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
 
-use crate::eval::graph::plan::PathPatternMatch;
+use crate::eval::graph::plan::{PathElement, PathGroup, PathPatternMatch};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
 use partiql_logical::graph::bind_name::BindNameExt;
@@ -90,6 +90,17 @@ fn declared_variables(pattern: &PathPatternMatch<StringGraphTypes>, declared: &m
             for part in &g.patterns {
                 declared_variables(part, declared);
             }
+        }
+        PathPatternMatch::Group(g) => group_variables(g, &mut add),
+    }
+}
+
+fn group_variables(group: &PathGroup<StringGraphTypes>, add: &mut impl FnMut(&String)) {
+    for element in &group.elements {
+        match element {
+            PathElement::Node(n) => add(&n.binder.0),
+            PathElement::Edge(e) => add(&e.binder.0),
+            PathElement::Group(g) => group_variables(g, add),
         }
     }
 }
@@ -176,17 +187,25 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                     let index = self.index.index(g);
                     let engine =
                         SimpleGraphEngine::new(g.clone(), index.clone(), &self.declared, bindings)
-                            .with_limit(ctx.max_graph_bindings());
+                            .with_limit(ctx.max_graph_bindings())
+                            .with_work(ctx.graph_work());
                     let evaluator = GraphEvaluator::new(engine);
                     let rows = match &self.output {
                         GraphOutput::Payloads => evaluator.eval(&self.pattern, ctx),
                         GraphOutput::Columns(columns) => {
-                            evaluator.eval_rows(&self.pattern, ctx, |named| {
+                            evaluator.eval_rows(&self.pattern, ctx, |named, groups| {
+                                let lists: Vec<Vec<ElementRef>> = groups
+                                    .iter()
+                                    .map(|(_, elements)| elements.iter().map(element_ref).collect())
+                                    .collect();
                                 let mut match_bindings =
                                     MatchBindings::new(g, &self.declared, bindings)
                                         .with_index(&index);
                                 for (name, element) in named {
                                     match_bindings.bind(name, element_ref(element));
+                                }
+                                for ((name, _), list) in groups.iter().zip(&lists) {
+                                    match_bindings.bind_group(name, list);
                                 }
                                 let mut row = Tuple::new();
                                 for (name, expr) in columns {

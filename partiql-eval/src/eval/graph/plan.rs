@@ -134,6 +134,37 @@ pub enum PathPatternMatch<GT: GraphTypes> {
     Concat(Vec<PathPatternMatch<GT>>, ValueFilter, PathMode),
     /// Several path patterns, joined on the variables they share.
     Graph(GraphPatternMatch<GT>),
+    /// A path pattern with quantifiers or path modes on its parts, searched depth first.
+    Group(PathGroup<GT>),
+}
+
+/// An edge pattern of a [`PathGroup`]: its binder, direction and filter.
+#[derive(Debug, Clone)]
+pub struct EdgeStep<GT: GraphTypes> {
+    pub binder: BindSpec<GT>,
+    pub dir: DirectionFilter,
+    pub edge: EdgeFilter<GT>,
+}
+
+/// A part of a [`PathGroup`].
+#[derive(Debug, Clone)]
+pub enum PathElement<GT: GraphTypes> {
+    Node(NodeMatch<GT>),
+    Edge(EdgeStep<GT>),
+    Group(Box<PathGroup<GT>>),
+}
+
+/// A path pattern, or a parenthesized part of one, as a tree (SQL/PGQ §10.6, §10.7).
+#[derive(Debug, Clone)]
+pub struct PathGroup<GT: GraphTypes> {
+    pub elements: Vec<PathElement<GT>>,
+    /// The path mode of each instance of the group.
+    pub mode: PathMode,
+    /// The WHERE evaluated as each instance ends.
+    pub filter: ValueFilter,
+    /// The fewest and most repetitions; `None` for exactly once. No upper bound repeats
+    /// without one.
+    pub quantifier: Option<(u32, Option<u32>)>,
 }
 
 /// How a graph pattern may bind edges (SQL/PGQ §4.7.9).
@@ -181,6 +212,27 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
                 match_mode: g.match_mode,
                 join: g.join.clone(),
             }),
+            PathPatternMatch::Group(g) => PathPatternMatch::Group(self.convert_group(g)),
+        }
+    }
+    fn convert_group(&self, group: &PathGroup<In>) -> PathGroup<Out> {
+        PathGroup {
+            elements: group
+                .elements
+                .iter()
+                .map(|e| match e {
+                    PathElement::Node(n) => PathElement::Node(self.convert_node_match(n)),
+                    PathElement::Edge(e) => PathElement::Edge(EdgeStep {
+                        binder: self.convert_binder(&e.binder),
+                        dir: e.dir,
+                        edge: self.convert_edge_filter(&e.edge),
+                    }),
+                    PathElement::Group(g) => PathElement::Group(Box::new(self.convert_group(g))),
+                })
+                .collect(),
+            mode: group.mode,
+            filter: group.filter.clone(),
+            quantifier: group.quantifier,
         }
     }
     fn convert_path_match(&self, matcher: &TripleStepMatch<In>) -> TripleStepMatch<Out> {
