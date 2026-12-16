@@ -1062,4 +1062,79 @@ mod tests {
             }
         }
     }
+
+    /// The bytes a value writes to its hasher.
+    #[derive(Default)]
+    struct Written(Vec<u8>);
+
+    impl Hasher for Written {
+        fn finish(&self) -> u64 {
+            0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+
+    fn ion(text: &str) -> Value {
+        let tag = Box::new(BoxedIonType {});
+        Value::from(Variant::new(text, tag).expect("an Ion value"))
+    }
+
+    fn hash_of(v: &impl Hash) -> u64 {
+        let mut state = std::collections::hash_map::DefaultHasher::new();
+        v.hash(&mut state);
+        state.finish()
+    }
+
+    #[track_caller]
+    fn assert_same<T: Hash + Eq + Debug>(a: &T, b: &T) {
+        assert_eq!(a, b);
+        assert_eq!(hash_of(a), hash_of(b), "{a:?} and {b:?} hash differently");
+    }
+
+    #[test]
+    fn nested_ion_values_hash_with_the_variant_prefix() {
+        // What a value nested in a list writes: the list's length, then the value's hash.
+        let written = |v: Value| {
+            let mut state = Written::default();
+            partiql_value::list![v].hash(&mut state);
+            state.0.split_off(size_of::<usize>())
+        };
+        // An Ion list lowers to a list of Ion values, so each element hashes as a variant:
+        // its rank and tag, then the value it lowers to, at every depth.
+        for (outer, inner) in [
+            ("[1]", "1"),
+            ("[[1]]", "[1]"),
+            ("[[[1]]]", "[[1]]"),
+            ("{a: [[1]]}", "[[1]]"),
+        ] {
+            let (o, i) = (written(ion(outer)), written(ion(inner)));
+            assert!(o.ends_with(&i), "{outer} ends with {inner}: {o:?} {i:?}");
+        }
+    }
+
+    #[test]
+    fn equal_nested_ion_values_hash_alike() {
+        use partiql_value::{bag, list, tuple};
+        assert_same(&tuple![("a", ion("[1]"))], &tuple![("a", ion("[1e0]"))]);
+        assert_same(&list![ion("[[1]]")], &list![ion("[[1e0]]")]);
+        assert_same(&list![ion("[[[1]]]")], &list![ion("[[[1.0]]]")]);
+        assert_same(
+            &bag![ion("{b: [[1], 2]}"), 3],
+            &bag![3, ion("{b: [[1.00], 2e0]}")],
+        );
+        assert_ne!(list![ion("[[1]]")], list![ion("[[2]]")]);
+        assert_ne!(tuple![("a", ion("[1]"))], tuple![("a", ion("[1, 1]"))]);
+    }
+
+    #[test]
+    fn an_ion_value_is_not_the_partiql_value_it_lowers_to() {
+        use partiql_value::{bag, list, tuple};
+        assert_ne!(list![ion("1")], list![1]);
+        assert_ne!(tuple![("a", ion("1"))], tuple![("a", 1)]);
+        assert_ne!(bag![ion("[1]")], bag![list![1]]);
+        assert_ne!(list![ion("[[1]]")], list![list![ion("[1]")]]);
+    }
 }

@@ -228,14 +228,21 @@ fn variant_cmp(a: &Variant, b: &Variant) -> Ordering {
     }
 }
 
+/// The tag a variant's hash writes after its rank when it lowers, before the lowered value.
+/// `forest.rs` writes it too, so that both paths hash a variant alike.
+pub(crate) const VARIANT_LOWERED: u8 = 0;
+
+/// The tag a variant's hash writes after its rank when it fails to lower, before the variant.
+const VARIANT_UNLOWERED: u8 = 1;
+
 fn variant_hash<H: Hasher>(x: &Variant, state: &mut H) {
     match x.lower() {
         Ok(v) => {
-            0u8.hash(state);
+            VARIANT_LOWERED.hash(state);
             value_hash(&v, state);
         }
         Err(_) => {
-            1u8.hash(state);
+            VARIANT_UNLOWERED.hash(state);
             x.hash(state);
         }
     }
