@@ -1411,6 +1411,28 @@ fn overlaps_cases() {
     }
 }
 
+/// Below a microsecond the VM's datetimes round, so its results differ from the tree-walking
+/// evaluator's (see `overlaps_cases::SUB_MICROSECOND`, which `partiql/tests/overlaps.rs` runs
+/// too).
+#[test]
+fn overlaps_sub_microsecond_results() {
+    for (query, _tree_walking, vm) in overlaps_cases::SUB_MICROSECOND {
+        let want = eval_vm(vm, &[]);
+        assert_eq!(eval_vm(query, &[]), want, "`{query}`");
+        let strict = eval_vm_mode(query, &[], &[None], EvaluationMode::Strict);
+        assert_eq!(strict, [want], "`{query}` (strict)");
+    }
+    // The same query as the tree-walking evaluator's `a_period_keeps_its_nanoseconds`: NULL in
+    // both, though here the nanosecond is rounded away.
+    assert_eq!(
+        eval_vm(
+            "(TIMESTAMP '2023-01-01 00:00:00', INTERVAL '0.000000001' SECOND(2, 9)) OVERLAPS (TIMESTAMP '2023-01-01 00:00:00.000000001', NULL)",
+            &[]
+        ),
+        Value::Null
+    );
+}
+
 /// `OVERLAPS` over the rows of a table, whose fields the VM reads by name, intervals among them.
 #[test]
 fn overlaps_over_rows() {

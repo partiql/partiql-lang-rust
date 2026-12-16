@@ -3,7 +3,8 @@
 //! legacy evaluator's (`partiql-eval`'s `overlaps` module), over the VM's values:
 //!
 //! - A side that is MISSING makes the result MISSING; else a side that is NULL makes it NULL.
-//! - A period's start is a datetime, its second value a datetime or an interval; either may be
+//! - A period's start is a datetime, its second value a datetime or an interval (a bag's
+//!   values have no order, so a bag's interval is its second value wherever it is); either may be
 //!   NULL or MISSING, which are both unknown and make no result MISSING. Anything else, and a
 //!   period of other than two values, is a data error: MISSING, or an error in strict mode.
 //! - With an interval, the end is the start plus the interval (`plus`).
@@ -76,8 +77,9 @@ pub(crate) fn overlaps<'a>(
 
 /// A side's start and second value, checked.
 fn period<'a>(side: ValueRef<'a>, arena: &'a Arena) -> Result<(Point<'a>, Point<'a>), String> {
-    let values = match side {
-        ValueRef::List(values) | ValueRef::Bag(values) => values,
+    let (values, is_bag) = match side {
+        ValueRef::List(values) => (values, false),
+        ValueRef::Bag(values) => (values, true),
         other => {
             return Err(format!(
                 "a period is a list or bag of two values, not a {}",
@@ -88,11 +90,16 @@ fn period<'a>(side: ValueRef<'a>, arena: &'a Arena) -> Result<(Point<'a>, Point<
     let [start, second] = values else {
         return Err(format!("a period has two values, not {}", values.len()));
     };
-    let start = match point(*start, arena)? {
-        Point::Interval(_) => return Err("a period starts with a datetime, not an interval".into()),
-        p => p,
+    let (start, second) = (point(*start, arena)?, point(*second, arena)?);
+    // A bag's values have no order: its interval, if it has one, is the second value.
+    let (start, second) = match (start, second) {
+        (s @ Point::Interval(_), e) if is_bag && !matches!(e, Point::Interval(_)) => (e, s),
+        pair => pair,
     };
-    Ok((start, point(*second, arena)?))
+    match start {
+        Point::Interval(_) => Err("a period starts with a datetime, not an interval".into()),
+        start => Ok((start, second)),
+    }
 }
 
 fn point<'a>(v: ValueRef<'a>, arena: &'a Arena) -> Result<Point<'a>, String> {

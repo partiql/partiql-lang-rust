@@ -2,7 +2,8 @@
 //! of two values: a start datetime, and an end datetime or an interval.
 //!
 //! - A side that is MISSING makes the result MISSING; else a side that is NULL makes it NULL.
-//! - A period's start is a datetime, its second value a datetime or an interval; either may be
+//! - A period's start is a datetime, its second value a datetime or an interval (a bag's
+//!   values have no order, so a bag's interval is its second value wherever it is); either may be
 //!   NULL or MISSING, which are both unknown and make no result MISSING. Anything else, and a
 //!   period of other than two values, is a data error: MISSING, or an error in strict mode.
 //! - With an interval, the end is the start plus the interval ([`Interval::add_to`]).
@@ -99,9 +100,9 @@ fn overlaps(lhs: &Value, rhs: &Value) -> Result<Value, String> {
 /// A side's start and second value, checked.
 fn period(side: &Value) -> Result<(Point, Point), String> {
     let side = side.lower().map_err(|e| e.to_string())?;
-    let values: Vec<&Value> = match side.as_ref() {
-        Value::List(l) => l.iter().collect(),
-        Value::Bag(b) => b.iter().collect(),
+    let (values, is_bag): (Vec<&Value>, bool) = match side.as_ref() {
+        Value::List(l) => (l.iter().collect(), false),
+        Value::Bag(b) => (b.iter().collect(), true),
         other => {
             return Err(format!(
                 "a period is a list or bag of two values, not {}",
@@ -112,11 +113,16 @@ fn period(side: &Value) -> Result<(Point, Point), String> {
     let [start, second] = values.as_slice() else {
         return Err(format!("a period has two values, not {}", values.len()));
     };
-    let start = match point(start)? {
-        Point::Interval(_) => return Err("a period starts with a datetime, not an interval".into()),
-        p => p,
+    let (start, second) = (point(start)?, point(second)?);
+    // A bag's values have no order: its interval, if it has one, is the second value.
+    let (start, second) = match (start, second) {
+        (s @ Point::Interval(_), e) if is_bag && !matches!(e, Point::Interval(_)) => (e, s),
+        pair => pair,
     };
-    Ok((start, point(second)?))
+    match start {
+        Point::Interval(_) => Err("a period starts with a datetime, not an interval".into()),
+        start => Ok((start, second)),
+    }
 }
 
 fn point(v: &Value) -> Result<Point, String> {

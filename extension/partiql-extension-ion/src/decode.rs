@@ -407,17 +407,19 @@ where
     }
     reader.step_out()?;
 
-    let values: Vec<u128> = values.iter().map(|v| u128::from(v.unwrap_or(0))).collect();
+    // The amount is built signed, in `i128`, so that the most negative interval, whose
+    // magnitude is one more than the most positive, reads back.
+    let sign: i128 = if negative == Some(true) { -1 } else { 1 };
+    let values: Vec<i128> = values.iter().map(|v| i128::from(v.unwrap_or(0))).collect();
     let overflow = || err("out of range");
     let interval = if keys.len() == INTERVAL_YM_KEYS.len() {
-        let months = values[0]
+        values[0]
             .checked_mul(12)
             .and_then(|m| m.checked_add(values[1]))
-            .and_then(|m| i64::try_from(m).ok())
-            .ok_or_else(overflow)?;
-        Interval::from_months(months)
+            .and_then(|m| i64::try_from(sign * m).ok())
+            .map(Interval::from_months)
     } else {
-        let scales: [u128; 5] = [
+        let scales: [i128; 5] = [
             86_400_000_000_000,
             3_600_000_000_000,
             60_000_000_000,
@@ -427,16 +429,10 @@ where
         values
             .iter()
             .zip(scales)
-            .try_fold(0u128, |sum, (v, s)| v.checked_mul(s)?.checked_add(sum))
-            .and_then(|n| i128::try_from(n).ok())
-            .and_then(Interval::from_nanos)
-            .ok_or_else(overflow)?
+            .try_fold(0i128, |sum, (v, s)| v.checked_mul(s)?.checked_add(sum))
+            .and_then(|n| Interval::from_nanos(sign * n))
     };
-    Ok(Value::from(if negative == Some(true) {
-        interval.checked_neg().ok_or_else(overflow)?
-    } else {
-        interval
-    }))
+    Ok(Value::from(interval.ok_or_else(overflow)?))
 }
 
 struct PartiqlEncodedIonValueDecoder {

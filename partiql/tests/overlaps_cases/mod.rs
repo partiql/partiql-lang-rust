@@ -45,9 +45,18 @@ pub const DATES: Cases = &[
         "(DATE '2023-01-01', INTERVAL '2 00:00:01' DAY TO SECOND) OVERLAPS (DATE '2023-01-02', DATE '2023-01-03')",
         "true",
     ),
+    // A bag's values have no order: its interval is the second value wherever it is.
     (
         "<<DATE '2023-01-10', INTERVAL '-9' DAY>> OVERLAPS [DATE '2023-01-01', DATE '2023-01-02']",
         "true",
+    ),
+    (
+        "<<INTERVAL '-9' DAY, DATE '2023-01-10'>> OVERLAPS [DATE '2023-01-01', DATE '2023-01-02']",
+        "true",
+    ),
+    (
+        "<<INTERVAL '1' DAY, NULL>> OVERLAPS [DATE '2023-01-01', DATE '2023-01-02']",
+        "NULL",
     ),
 ];
 
@@ -160,6 +169,10 @@ pub const DATA_ERRORS: Cases = &[
         "(INTERVAL '1' DAY, DATE '2023-01-01') OVERLAPS (DATE '2023-01-01', NULL)",
         "MISSING",
     ),
+    (
+        "<<INTERVAL '1' DAY, INTERVAL '2' DAY>> OVERLAPS (DATE '2023-01-01', NULL)",
+        "MISSING",
+    ),
     // Out of range: past the year 9999.
     (
         "(DATE '9999-12-31', INTERVAL '1' DAY) OVERLAPS (DATE '2023-01-01', NULL)",
@@ -175,4 +188,26 @@ pub const DATA_ERRORS: Cases = &[
     ),
     ("(1, 2) OVERLAPS (3, 4)", "MISSING"),
     ("{'a': 1} OVERLAPS (DATE '2023-01-01', NULL)", "MISSING"),
+];
+
+/// Queries whose results differ below a microsecond: the tree-walking evaluator keeps a
+/// datetime's and an interval's nanoseconds, the VM's datetimes hold microseconds (a literal's
+/// fraction rounded to them, an interval's sub-microsecond part dropped). Each
+/// `(query, tree-walking result, VM result)`.
+pub const SUB_MICROSECOND: &[(&str, &str, &str)] = &[
+    (
+        "[TIMESTAMP '2023-01-01 00:00:00', TIMESTAMP '2023-01-01 00:00:00.0000009'] OVERLAPS [TIMESTAMP '2023-01-01 00:00:00.0000006', TIMESTAMP '2023-01-01 00:00:01']",
+        "true",
+        "false",
+    ),
+    (
+        "[TIMESTAMP '2023-01-01 00:00:00', INTERVAL '0.0000015' SECOND(2, 7)] OVERLAPS [TIMESTAMP '2023-01-01 00:00:00.000001', TIMESTAMP '2023-01-01 00:00:00.000002']",
+        "true",
+        "false",
+    ),
+    (
+        "TIMESTAMP '2023-01-01 00:00:00.0000005' = TIMESTAMP '2023-01-01 00:00:00.000001'",
+        "false",
+        "true",
+    ),
 ];

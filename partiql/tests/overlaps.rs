@@ -73,6 +73,21 @@ fn interval_values() {
     assert_eq!(v(&printed), v("INTERVAL '2-6' YEAR TO MONTH"), "{printed}");
 }
 
+/// Below a microsecond the tree-walking evaluator keeps nanoseconds, so its results differ from
+/// the VM's (see [`overlaps_cases::SUB_MICROSECOND`], which the VM's tests run too).
+#[test]
+fn sub_microsecond_results() {
+    for (query, tree_walking, _vm) in overlaps_cases::SUB_MICROSECOND {
+        let want = value(tree_walking, EvaluationMode::Permissive);
+        assert_eq!(value(query, EvaluationMode::Permissive), want, "`{query}`");
+        assert_eq!(
+            value(query, EvaluationMode::Strict),
+            want,
+            "`{query}` (strict)"
+        );
+    }
+}
+
 /// The legacy evaluator keeps nanoseconds, so a period ending a nanosecond after another
 /// starts overlaps it (the VM keeps microseconds).
 #[test]

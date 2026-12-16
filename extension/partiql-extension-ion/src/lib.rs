@@ -189,6 +189,16 @@ mod tests {
             assert!(decode(bad).is_err(), "{bad}");
         }
 
+        // The most negative intervals read back too.
+        for most in [
+            Interval::from_months(i64::MIN),
+            Interval::from_nanos(i128::from(i64::MIN) * 1_000_000_000).unwrap(),
+            Interval::from_months(i64::MAX),
+        ] {
+            let v = Value::from(most);
+            assert_eq!(decode(&enc(&v)).expect("round trip"), v, "{most:?}");
+        }
+
         // Plain Ion has no interval.
         assert!(encode_ion_text(&ym, Encoding::Ion).is_err());
         // There, the annotation is not read as an interval.
