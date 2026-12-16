@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797447476056,
+  "lastUpdate": 1797449657159,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -68227,6 +68227,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 17215,
             "range": "± 166",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "122423248+XuechunHHH@users.noreply.github.com",
+            "name": "Xuechun Hua",
+            "username": "XuechunHHH"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "156053096c9066957a72f0266ad74e17d6a5e8ec",
+          "message": "fix(value): sort nested bags once and compare without recursion (#849)\n\n* fix(value): sort nested bags once and compare without recursion\n\nComparing or hashing a bag sorted its elements on every call, so each\ncomparison made while sorting an outer bag sorted the inner bags again,\nand every walk recursed. A sorted view now lays out a value's lists, bags\nand tuples as flat nodes and sorts each node's children once, from the\nleaves up. Comparisons and hashes walk it with explicit stacks. Ord,\nNullSortedValue, eqg and Hash return the same results as before.\n\nFixes #846\n\n* fix(value): address review round 1\n\n- Keep lazy paths: a list compares element by element and stops at the\n  first difference, and a bag or tuple of scalars sorts and compares them\n  directly; only nested lists, bags and tuples build a Forest.\n- Sort bags and tuples on the eqg path with NullSortedValue<false>, as\n  before, by passing the sort order (canon) separately from the compare\n  order (leaf).\n- Make the walks generic over the orders instead of dyn calls; rename the\n  module to forest.\n- Tests: check eqg with NaN equal and =, hash through Value's Hash, add\n  dates to the generator, deep lists and tuples, and count comparisons\n  instead of timing them.\n- Document what the stack guarantee covers; add a CHANGELOG entry.\n\n* fix(value): address review round 2\n\n- Sort as eqg did before at every level: bags with NullSortedValue<false>\n  and tuple attributes with Value's Ord (a Canon order per kind).\n- Fix the full-tree test comment and the CHANGELOG wording (lists too).",
+          "timestamp": "2026-12-16T11:20:25-08:00",
+          "tree_id": "bc255750a5a274d60df299197bb2b781f4aa4c92",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/156053096c9066957a72f0266ad74e17d6a5e8ec"
+        },
+        "date": 1797449654896,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 485656,
+            "range": "± 4469",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 752241,
+            "range": "± 1047",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 723529,
+            "range": "± 1460",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 748447,
+            "range": "± 1360",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 725033,
+            "range": "± 930",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 750920,
+            "range": "± 2640",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 731430,
+            "range": "± 1810",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 757981,
+            "range": "± 4959",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 726293,
+            "range": "± 2323",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 750720,
+            "range": "± 1314",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 949748,
+            "range": "± 6599",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1224638,
+            "range": "± 11884",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1703368,
+            "range": "± 3198",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1082218,
+            "range": "± 1354",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1373355,
+            "range": "± 1896",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1849667,
+            "range": "± 14035",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3523,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 33101,
+            "range": "± 38",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 65798,
+            "range": "± 796",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1046,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 13884,
+            "range": "± 23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 28497,
+            "range": "± 130",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 44014,
+            "range": "± 388",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 719683,
+            "range": "± 1049",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1457135,
+            "range": "± 2327",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11658748,
+            "range": "± 11991",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 72247555,
+            "range": "± 544994",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 142168755,
+            "range": "± 248063",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 430470143,
+            "range": "± 2153245",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 363836190,
+            "range": "± 375277",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7219,
+            "range": "± 35",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2182,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 221,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 529,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1654,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4929,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12406,
+            "range": "± 32",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18247,
+            "range": "± 48",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15299,
+            "range": "± 82",
             "unit": "ns/iter"
           }
         ]
