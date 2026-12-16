@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797457902204,
+  "lastUpdate": 1797460864709,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -69547,6 +69547,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 17630,
             "range": "± 33",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "40360967+johnedquinn@users.noreply.github.com",
+            "name": "John Ed Quinn",
+            "username": "johnedquinn"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e1bf0d219f00a266019d2d41c21794028a3908d0",
+          "message": "feat(pqlite): read/stdin/exec/curl ingestion table functions (#851)\n\n* feat(pqlite): add read/stdin/exec/curl ingestion table functions\n\n  Adds four table functions on top of a shared JSON/Ion decoder. Each\n  one swaps the byte source:\n    read(path)     -- Ion or JSON from a file\n    stdin()        -- Ion or JSON from stdin\n    exec(command)  -- sh -c <command>, decode its stdout\n    curl(url)      -- HTTP GET, decode the response body\n\n  Extends the decoder to handle nested objects/lists and top-level\n   wrappers so real API payloads come through as rows.\n\n  Removes rand() and scan_ion()\n\n* chore: allow CDLA-Permissive-2.0 in workspace license policy\n\n* stream exec() stdout to the decoder\n\n* fix(pqlite): use OS trust store for curl() HTTPS\n\n* fix(pqlite): build curl() TLS against ureq 3.6\n\nureq 3.6 dropped its `_ring` feature (aws-lc-rs is now its only bundled\nrustls provider), so the previous feature list no longer resolves. Use the\naws-lc-rs provider with the OS trust store. Moving to ring instead would need\n`rustls::crypto::ring::default_provider`, now deprecated for lacking\npost-quantum key exchange.\n\n* style(pqlite): cargo fmt after the partiql-vm port\n\n* fix(pqlite): decode every Ion scalar, stop exec() hangs, replay single-use sources\n\nMove the ingestion table functions out of common.rs into ingest.rs, and:\n\n- Decode decimals (JSON numbers with a fraction, `1.5`), integers wider\n  than 64 bits (as decimals), symbols, timestamps, blobs, clobs and\n  s-expressions, in whole-row and column reads alike, as the VM decodes\n  an Ion literal. Cap nesting at row_codec's MAX_RECURSION_DEPTH.\n- exec(): on early teardown (LIMIT, a decoding error) close stdout before\n  killing and reaping the shell, so a pipeline's processes get EPIPE\n  instead of blocking, and leave the stderr drain thread detached; on\n  EOF, wait for the rest of stderr for at most 500 ms. `yes | cat` under\n  LIMIT 1 no longer hangs. Report stderr truncation, which the drain\n  thread's cap had hidden.\n- The VM creates a source again for every pass over a join's inner\n  side. stdin(), exec() and curl() now keep the bytes of their first\n  read (up to 64 MiB) and replay them, so stdin is not read as empty, and\n  a command or request runs once; past the cap, or after an unfinished\n  first read, a second read is an error instead of other rows.\n- A null in a top-level array holds no row, as a top-level null.\n- Errors name the function and its argument (`read `x.json`: cannot\n  open: ...`, `read: expected a string path`).\n\n* docs(pqlite): document the ingestion functions' limits, replay and risks\n\nAdd CHANGELOG entries for the new table functions and the removal of\nrand() and scan_ion(). In PQLITE.md, drop the note that the functions live\non a branch, use \"HTTP GET\" as --help does, and describe the accepted\ninput, curl()'s limits, the replay of single-use sources, and that a query\ncan run commands and make requests.\n\n* chore(deny): accept CDLA-Permissive-2.0 only for webpki-root-certs\n\nThe license comes in only through rustls-platform-verifier on wasm32, so a\ncrate-scoped exception (and the matching about.toml entry) keeps the global\nallow list from accepting it for any other crate. Explain the ureq feature\nchoice in Cargo.toml.\n\n* fix(pqlite): load curl()'s root certificates with rustls-native-certs\n\nrustls-platform-verifier depends, on wasm32, on webpki-root-certs, whose\nCDLA-Permissive-2.0 license Amazon open source does not allow. Load the\nOS's root certificates with rustls-native-certs (Apache-2.0 OR ISC OR MIT)\ninstead, once per process, and drop the CDLA exception from deny.toml and\nabout.toml: no crate in the graph, for any target, carries the license now.\n\n* fix(pqlite): harden curl() and the replay of single-use sources\n\n- curl(): pass the aws-lc-rs crypto provider to ureq explicitly (a public\n  rustls feature, not ureq's private `_aws-lc-rs`); refuse a redirect from\n  an https:// URL to plain http://; need the OS's root certificates only\n  for HTTPS, and say how to fix a missing store. Test HTTPS on a loopback\n  server with a test CA: a read, an untrusted certificate, a downgrade.\n- A replay error suggests a query that parses (`exec('ls')`, with `'`\n  doubled, not backticks), and for stdin(), whose replay lasts the\n  process, says it was read before rather than \"in this statement\". An\n  interrupted read no longer loses the replay. Tests reach every error\n  branch: a self-join of one exec() command, stdin() after a LIMIT, and\n  a source past the cap.\n- stdin() is an error when stdin is a terminal (the REPL).\n- Decimals convert exactly from their digits and exponent, never\n  rounded, whether written with an exponent or without.\n- A field with no name text is skipped in whole-row reads, as in column\n  reads.\n- Test blobs, clobs, timestamps with no known offset or no time, and the\n  year-9999 rounding fallback.\n- create() builds each kind's opener itself, without a wildcard arm or\n  an unreachable!().\n\n* docs(pqlite): list ingest.rs, and note stdin(), HTTPS and certificate setup\n\nList ingest.rs in PQLITE.md's layout tree. Note that stdin() reads only\npiped input, that an https:// URL is never redirected to http://, and how\nto point curl() at root certificates (SSL_CERT_FILE, SSL_CERT_DIR).\nShorten the CHANGELOG entry.\n\n---------\n\nCo-authored-by: Rohan Shanbhag <rohshan@amazon.com>",
+          "timestamp": "2026-12-16T14:26:39-08:00",
+          "tree_id": "3d13882b548c9c5d05a97b70baaba2011c339fff",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/e1bf0d219f00a266019d2d41c21794028a3908d0"
+        },
+        "date": 1797460862924,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 486790,
+            "range": "± 1614",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 754882,
+            "range": "± 4564",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 725338,
+            "range": "± 1593",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 750810,
+            "range": "± 1882",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 727337,
+            "range": "± 1453",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 753775,
+            "range": "± 2880",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 734585,
+            "range": "± 1471",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 758912,
+            "range": "± 1386",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 728318,
+            "range": "± 2606",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 753127,
+            "range": "± 3317",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 954756,
+            "range": "± 2763",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1230189,
+            "range": "± 2736",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1713466,
+            "range": "± 5823",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1089560,
+            "range": "± 2223",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1375736,
+            "range": "± 5744",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1860105,
+            "range": "± 5434",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3616,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 33648,
+            "range": "± 103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 66092,
+            "range": "± 172",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1084,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14601,
+            "range": "± 88",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 29706,
+            "range": "± 192",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 41928,
+            "range": "± 271",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 697497,
+            "range": "± 1611",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1400306,
+            "range": "± 3649",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11829096,
+            "range": "± 21496",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 72488269,
+            "range": "± 243820",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 142421764,
+            "range": "± 474583",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 461854459,
+            "range": "± 3671895",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 363329280,
+            "range": "± 687240",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7380,
+            "range": "± 45",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2121,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 251,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 544,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1648,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 4885,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 12795,
+            "range": "± 71",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 18715,
+            "range": "± 149",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 15703,
+            "range": "± 37",
             "unit": "ns/iter"
           }
         ]
