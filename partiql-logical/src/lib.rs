@@ -786,6 +786,14 @@ pub enum GraphElementFn {
     PropertyExists(BindingsName<'static>),
     /// `x IS LABELED <label>` (§8.3); `IS NOT LABELED` is a `NOT` around it
     IsLabeled(graph::LabelFilter),
+    /// `e IS DIRECTED` (§8.2); `IS NOT DIRECTED` is a `NOT` around it
+    IsDirected,
+    /// `v IS SOURCE OF e` (§8.4), with the node then the edge; the `NOT` form is a `NOT`
+    /// around it
+    IsSourceOf,
+    /// `v IS DESTINATION OF e` (§8.4), with the node then the edge; the `NOT` form is a `NOT`
+    /// around it
+    IsDestinationOf,
 }
 
 /// How a [`GraphMatchExpr`] turns each match into a result row.

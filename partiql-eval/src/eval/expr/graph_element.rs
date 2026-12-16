@@ -1,5 +1,6 @@
-//! The graph element functions and predicates: `ELEMENT_ID` (SQL/PGQ §6.6), `IS LABELED`
-//! (§8.3), `ALL_DIFFERENT` (§8.5), `SAME` (§8.6) and `PROPERTY_EXISTS` (§8.8).
+//! The graph element functions and predicates: `ELEMENT_ID` (SQL/PGQ §6.6), `IS DIRECTED`
+//! (§8.2), `IS LABELED` (§8.3), `IS SOURCE OF` and `IS DESTINATION OF` (§8.4),
+//! `ALL_DIFFERENT` (§8.5), `SAME` (§8.6) and `PROPERTY_EXISTS` (§8.8).
 
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
@@ -7,7 +8,7 @@ use crate::eval::graph::plan::{label_filter_matches, LabelFilter};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{BindingsName, GElemBinding, GElemRef, GraphVarIndex, Value};
+use partiql_value::{BindingsName, EdgeDirection, GElemBinding, GElemRef, GraphVarIndex, Value};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -25,6 +26,12 @@ pub(crate) enum ElementFn {
     AllDifferent,
     PropertyExists(BindingsName<'static>),
     IsLabeled(LabelFilter<StringGraphTypes>),
+    /// Whether the edge is directed (§8.2).
+    IsDirected,
+    /// Whether the node is the edge's source (§8.4).
+    IsSourceOf,
+    /// Whether the node is the edge's destination (§8.4).
+    IsDestinationOf,
 }
 
 /// An element function or predicate applied to element variables of the current match.
@@ -103,6 +110,31 @@ impl EvalExpr for EvalGraphElementCall {
                 )),
                 None => Value::Null,
             },
+            // An unbound argument gives the null value (§8.2 GR 2)a), §8.4 GR 2)a)). So does an
+            // edge with no ends, which only a graph edited by hand has: an implementation
+            // choice, since SQL/PGQ graphs are always well formed.
+            ElementFn::IsDirected => match first.edge_ends() {
+                Some(ends) => Value::Boolean(ends.direction == EdgeDirection::Directed),
+                None => Value::Null,
+            },
+            ElementFn::IsSourceOf | ElementFn::IsDestinationOf => {
+                let edge = match found.get(1) {
+                    Some(edge) => *edge,
+                    None => return no_binding(ctx, "?"),
+                };
+                match (first.elem(), edge.edge_ends()) {
+                    (Some(GElemRef::Node(node)), Some(ends)) => Value::Boolean(
+                        // An undirected edge has no source or destination (§8.4 GR 2)b)i)).
+                        ends.direction == EdgeDirection::Directed
+                            && node
+                                == match self.func {
+                                    ElementFn::IsSourceOf => ends.from,
+                                    _ => ends.to,
+                                },
+                    ),
+                    _ => Value::Null,
+                }
+            }
             // The element has the property, whatever its value (§8.8 GR 2)b)): an attribute
             // whose value is MISSING is present. A payload built by PartiQL never holds one, as
             // tuple construction drops it; one built by a caller may.

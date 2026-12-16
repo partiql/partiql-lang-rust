@@ -605,6 +605,19 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
 
     fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
         let func = call.func.name();
+        // §8.2 SR 1, §8.4 SR 1 and 2: the kind of element each argument must be.
+        let kinds: &[GraphElementKind] = match call.func {
+            ast::GraphElementFn::IsDirected { .. } => &[GraphElementKind::Edge],
+            ast::GraphElementFn::IsSourceOf { .. }
+            | ast::GraphElementFn::IsDestinationOf { .. } => {
+                &[GraphElementKind::Node, GraphElementKind::Edge]
+            }
+            _ => &[],
+        };
+        let kind_name = |kind: GraphElementKind| match kind {
+            GraphElementKind::Node => "a node variable",
+            GraphElementKind::Edge => "an edge variable",
+        };
         for (i, arg) in call.args.iter().enumerate() {
             match &**arg {
                 Expr::VarRef(var)
@@ -612,6 +625,18 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
                         && self.lookup(&var.node.name).is_some() =>
                 {
                     self.element_args.insert(var.id, (i + 1, func));
+                    let declared = self.lookup(&var.node.name).map(|v| &self.vars[v].var);
+                    if let (Some(want), Some(declared)) = (kinds.get(i), declared) {
+                        if declared.kind != *want {
+                            self.errors.push(invalid(format!(
+                                "argument {} of {func} must be {}, but `{}` is {}",
+                                i + 1,
+                                kind_name(*want),
+                                var.node.name.value,
+                                kind_name(declared.kind)
+                            )));
+                        }
+                    }
                 }
                 other => self.errors.push(invalid(format!(
                     "argument {} of {func} must be an element variable, such as `x`, but it is {}",
@@ -914,6 +939,48 @@ mod tests {
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> (y) WHERE COUNT(x.a) > 1 COLUMNS (x.a AS a))",
             "Not yet implemented: aggregate functions in a graph pattern WHERE clause",
+        );
+    }
+
+    /// §8.2 SR 1, §8.4 SR 1 and 2: IS DIRECTED takes an edge, and IS SOURCE OF and
+    /// IS DESTINATION OF take a node, then an edge, each a single element.
+    #[test]
+    fn edge_predicate_arguments() {
+        let q = |cols: &str| {
+            format!("SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]-> (b) COLUMNS ({cols} AS c))")
+        };
+        for cols in [
+            "e IS DIRECTED",
+            "e IS NOT DIRECTED",
+            "a IS SOURCE OF e",
+            "b IS NOT DESTINATION OF e",
+        ] {
+            assert!(table(&q(cols)).is_ok(), "{cols}");
+        }
+        fails_with(
+            &q("a IS DIRECTED"),
+            "argument 1 of IS DIRECTED must be an edge variable, but `a` is a node variable",
+        );
+        fails_with(
+            &q("e IS SOURCE OF e"),
+            "argument 1 of IS SOURCE OF must be a node variable, but `e` is an edge variable",
+        );
+        fails_with(
+            &q("a IS DESTINATION OF b"),
+            "argument 2 of IS DESTINATION OF must be an edge variable, but `b` is a node variable",
+        );
+        fails_with(
+            &q("a.x IS DIRECTED"),
+            "argument 1 of IS DIRECTED must be an element variable, such as `x`, but it is a path",
+        );
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,2} (b) COLUMNS (e IS DIRECTED AS c))",
+            "argument 1 of IS DIRECTED must be a single element, but `e` is declared under a quantifier and binds a list here",
+        );
+        assert_eq!(
+            analyze("SELECT 1 FROM (g MATCH (a) -[e]-> (b) WHERE e IS DIRECTED)", GraphForm::Match)
+                .expect_err("an error"),
+            vec!["IS DIRECTED needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`".to_string()]
         );
     }
 

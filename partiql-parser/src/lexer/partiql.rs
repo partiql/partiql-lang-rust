@@ -585,6 +585,14 @@ pub enum Token<'input> {
     // it, so that `x IS LABELED A` is not read as `x IS LABELED` with the alias `A`.
     IsLabeled,
     IsNotLabeled,
+    // `IS [NOT] DIRECTED`, `IS [NOT] SOURCE OF` and `IS [NOT] DESTINATION OF`, the directed and
+    // source/destination predicates (SQL/PGQ §8.2, §8.4), joined as `IS LABELED` is.
+    IsDirected,
+    IsNotDirected,
+    IsSourceOf,
+    IsNotSourceOf,
+    IsDestinationOf,
+    IsNotDestinationOf,
     // `INTERVAL` is reserved: `INTERVAL -'1' DAY` must not read as a
     // subtraction from a variable named `interval`
     #[regex("(?i:Interval)")]
@@ -931,6 +939,12 @@ impl fmt::Display for Token<'_> {
             Token::RespectNulls => write!(f, "RESPECT NULLS"),
             Token::IsLabeled => write!(f, "IS LABELED"),
             Token::IsNotLabeled => write!(f, "IS NOT LABELED"),
+            Token::IsDirected => write!(f, "IS DIRECTED"),
+            Token::IsNotDirected => write!(f, "IS NOT DIRECTED"),
+            Token::IsSourceOf => write!(f, "IS SOURCE OF"),
+            Token::IsNotSourceOf => write!(f, "IS NOT SOURCE OF"),
+            Token::IsDestinationOf => write!(f, "IS DESTINATION OF"),
+            Token::IsNotDestinationOf => write!(f, "IS NOT DESTINATION OF"),
             Token::EmptyEmbeddedDocQuote => write!(f, "<``:DOC>"),
             // keywords
             _ => {

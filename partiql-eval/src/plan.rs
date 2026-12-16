@@ -584,6 +584,9 @@ impl<'c> EvaluatorPlanner<'c> {
                             Err(e) => return self.err(e),
                         }
                     }
+                    logical::GraphElementFn::IsDirected => ElementFn::IsDirected,
+                    logical::GraphElementFn::IsSourceOf => ElementFn::IsSourceOf,
+                    logical::GraphElementFn::IsDestinationOf => ElementFn::IsDestinationOf,
                     _ => return self.err_nyi("graph element function"),
                 };
                 (

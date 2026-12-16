@@ -79,7 +79,9 @@ where
 /// column named `ignore`, so a `NULLS` followed by `FIRST` or `LAST` is not joined.
 ///
 /// `LABELED` is not reserved either. Without the join, `SELECT x IS LABELED A FROM t` would
-/// parse two ways: as a label test, or as `x IS LABELED` with the alias `A`.
+/// parse two ways: as a label test, or as `x IS LABELED` with the alias `A`. For the same
+/// reason it joins `IS [NOT] DIRECTED`, `IS [NOT] SOURCE OF` and `IS [NOT] DESTINATION OF`;
+/// `SOURCE` and `OF` are not keywords, so they join only when unquoted.
 pub(crate) struct KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
@@ -97,7 +99,7 @@ where
     pub fn new(lexer: L) -> Self {
         Self {
             lexer,
-            buffered: std::collections::VecDeque::with_capacity(3),
+            buffered: std::collections::VecDeque::with_capacity(4),
         }
     }
 
@@ -115,17 +117,56 @@ impl<'input, L> KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
 {
-    /// With an `IS` next: `IS LABELED` or `IS NOT LABELED` as one token, else the `IS` alone.
+    /// With an `IS` next: `IS [NOT] LABELED`, `IS [NOT] DIRECTED`, `IS [NOT] SOURCE OF` or
+    /// `IS [NOT] DESTINATION OF` as one token, else the `IS` alone.
     fn join_is_labeled(&mut self) -> Option<LexResult<'input>> {
-        let labeled =
-            |item: Option<&LexResult<'input>>| matches!(item, Some(Ok((_, Token::Labeled(_), _))));
-        let (count, joined) = if labeled(self.peek(1)) {
-            (2, Token::IsLabeled)
-        } else if matches!(self.peek(1), Some(Ok((_, Token::Not, _)))) && labeled(self.peek(2)) {
-            (3, Token::IsNotLabeled)
-        } else {
-            return self.buffered.pop_front();
+        let not = matches!(self.peek(1), Some(Ok((_, Token::Not, _))));
+        let at = if not { 2 } else { 1 };
+        let ident = |item: Option<&LexResult<'input>>, word: &str| matches!(item, Some(Ok((_, Token::UnquotedIdent(id), _))) if id.eq_ignore_ascii_case(word));
+        // The keyword after `IS` or `IS NOT`, and whether `OF` must follow it.
+        let joined = match self.peek(at) {
+            Some(Ok((_, Token::Labeled(_), _))) => Some((
+                if not {
+                    Token::IsNotLabeled
+                } else {
+                    Token::IsLabeled
+                },
+                false,
+            )),
+            Some(Ok((_, Token::Directed(_), _))) => Some((
+                if not {
+                    Token::IsNotDirected
+                } else {
+                    Token::IsDirected
+                },
+                false,
+            )),
+            Some(Ok((_, Token::Destination(_), _))) => Some((
+                if not {
+                    Token::IsNotDestinationOf
+                } else {
+                    Token::IsDestinationOf
+                },
+                true,
+            )),
+            item if ident(item, "source") => Some((
+                if not {
+                    Token::IsNotSourceOf
+                } else {
+                    Token::IsSourceOf
+                },
+                true,
+            )),
+            _ => None,
         };
+        let (joined, of) = match joined {
+            Some(j) => j,
+            None => return self.buffered.pop_front(),
+        };
+        if of && !ident(self.peek(at + 1), "of") {
+            return self.buffered.pop_front();
+        }
+        let count = at + 1 + usize::from(of);
         let start = match self.buffered.pop_front() {
             Some(Ok((start, _, _))) => start,
             other => return other,

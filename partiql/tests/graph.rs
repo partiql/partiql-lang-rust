@@ -1226,3 +1226,109 @@ fn the_graph_binding_limit_is_fatal_in_both_modes() {
     let lateral = "SELECT * FROM << 1, 2, 3 >> AS t, (g MATCH (a:Account), (b:Account))";
     assert!(run_with_limit(mode(false), lateral, 80).is_ok());
 }
+
+/// A graph with a directed edge, an undirected edge, and a directed and an undirected
+/// self-loop, all with ids for names.
+fn edge_kinds() -> partiql_value::SimpleGraph {
+    use partiql_value::EdgeDirection::{Directed, Undirected};
+    let none = Vec::<String>::new;
+    let id = |s: &str| Some(Value::from(tuple![("id", s)]));
+    GraphBuilder::new()
+        .node("a", none(), id("a"))
+        .node("b", none(), id("b"))
+        .edge("ab", "a", "b", none(), id("ab"), Directed)
+        .edge("ba", "b", "a", none(), id("ba"), Undirected)
+        .edge("aa", "a", "a", none(), id("aa"), Directed)
+        .edge("bb", "b", "b", none(), id("bb"), Undirected)
+        .build()
+        .expect("graph")
+}
+
+/// The rows of `query` over the graph `graph` builds, the same in both modes.
+#[track_caller]
+fn rows_over(graph: impl Fn() -> partiql_value::SimpleGraph, query: &str) -> String {
+    let value = || Value::from(Graph::from(graph()));
+    let permissive = run_query_over(value(), mode(false), query).expect("permissive");
+    let strict = run_query_over(value(), mode(true), query).expect("strict");
+    assert_eq!(permissive, strict, "`{query}` differs between modes");
+    permissive.to_string()
+}
+
+#[test]
+fn is_directed_is_source_of_is_destination_of() {
+    // §8.2 and §8.4, on a directed edge, an undirected edge and self-loops of each kind, in
+    // COLUMNS. An undirected edge has no source or destination; a directed self-loop has its
+    // node as both (NOTE 14).
+    let g = edge_kinds;
+    let columns = "e IS DIRECTED AS d, e IS NOT DIRECTED AS nd, x IS SOURCE OF e AS s, \
+                   x IS NOT SOURCE OF e AS ns, x IS DESTINATION OF e AS t, y IS DESTINATION OF e AS yt";
+    assert_rows(
+        rows_over(
+            g,
+            &format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x) -[e]-> (y) COLUMNS (e.id AS e, {columns})) AS r"),
+        ),
+        "<< { 'e': 'ab', 'd': true, 'nd': false, 's': true, 'ns': false, 't': false, 'yt': true }, \
+            { 'e': 'aa', 'd': true, 'nd': false, 's': true, 'ns': false, 't': true, 'yt': true } >>",
+    );
+    assert_rows(
+        rows_over(
+            g,
+            &format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x) ~[e]~ (y) COLUMNS (e.id AS e, {columns})) AS r"),
+        ),
+        "<< { 'e': 'ba', 'd': false, 'nd': true, 's': false, 'ns': true, 't': false, 'yt': false }, \
+            { 'e': 'ba', 'd': false, 'nd': true, 's': false, 'ns': true, 't': false, 'yt': false }, \
+            { 'e': 'bb', 'd': false, 'nd': true, 's': false, 'ns': true, 't': false, 'yt': false } >>",
+    );
+    // In a pattern WHERE.
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE r.e FROM GRAPH_TABLE (g MATCH (x) -[e WHERE e IS DIRECTED]- (y) WHERE x IS DESTINATION OF e COLUMNS (e.id AS e)) AS r",
+        ),
+        "<< 'ab', 'aa' >>",
+    );
+}
+
+#[test]
+fn edge_predicates_on_an_edge_with_no_ends() {
+    // A graph edited by hand so that an edge has no triple: the predicates give NULL, an
+    // implementation choice, since SQL/PGQ graphs are always well formed.
+    let g = || {
+        let mut g = edge_kinds();
+        // Give edge `ab` a second, undirected triple, so it has two and no ends.
+        let ab = g.g_dir[0];
+        g.g_undir.push(ab);
+        g
+    };
+    assert_rows(
+        rows_over(
+            g,
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x WHERE x.id = 'a') -[e WHERE e.id = 'ab']-> (y) \
+             COLUMNS (e IS DIRECTED AS d, x IS SOURCE OF e AS s)) AS r",
+        ),
+        "<< { 'd': NULL, 's': NULL } >>",
+    );
+}
+
+#[test]
+fn edge_predicate_errors() {
+    let cases = [
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]-> (b) COLUMNS (a IS DIRECTED AS d)) AS r",
+            "argument 1 of IS DIRECTED must be an edge variable, but `a` is a node variable",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]-> (b) COLUMNS (e IS SOURCE OF e AS s)) AS r",
+            "argument 1 of IS SOURCE OF must be a node variable, but `e` is an edge variable",
+        ),
+        (
+            "SELECT * FROM (g MATCH (a) -[e]-> (b) WHERE a IS DESTINATION OF e)",
+            "IS DESTINATION OF needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`",
+        ),
+    ];
+    for strict in [false, true] {
+        for (query, message) in cases {
+            graph_error(GPML, mode(strict), query, message);
+        }
+    }
+}

@@ -213,6 +213,14 @@ pub enum GraphElementFn {
         label: AstNode<GraphMatchLabel>,
         not: bool,
     },
+    /// `e IS [NOT] DIRECTED`; `not` marks `IS NOT DIRECTED`
+    IsDirected { not: bool },
+    /// `v IS [NOT] SOURCE OF e`, with the node then the edge as arguments; `not` marks
+    /// `IS NOT SOURCE OF`
+    IsSourceOf { not: bool },
+    /// `v IS [NOT] DESTINATION OF e`, with the node then the edge as arguments; `not` marks
+    /// `IS NOT DESTINATION OF`
+    IsDestinationOf { not: bool },
 }
 
 impl GraphElementFn {
@@ -224,6 +232,9 @@ impl GraphElementFn {
             GraphElementFn::AllDifferent => "ALL_DIFFERENT",
             GraphElementFn::PropertyExists(_) => "PROPERTY_EXISTS",
             GraphElementFn::IsLabeled { .. } => "IS LABELED",
+            GraphElementFn::IsDirected { .. } => "IS DIRECTED",
+            GraphElementFn::IsSourceOf { .. } => "IS SOURCE OF",
+            GraphElementFn::IsDestinationOf { .. } => "IS DESTINATION OF",
         }
     }
 }
