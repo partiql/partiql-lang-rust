@@ -68,6 +68,8 @@ struct GroupInfo {
     /// The named slots the group's WHERE sees as single elements, and as lists.
     singles: Vec<Slot>,
     groups: Vec<Slot>,
+    /// Both of those, sorted, so that the WHERE finds a log entry's slot among them.
+    seen: Vec<Slot>,
 }
 
 /// A path pattern compiled for [`Search`].
@@ -145,6 +147,11 @@ impl<GT: GraphTypes> PathProgram<GT> {
                 }
             }
         }
+        for info in &mut program.groups {
+            info.seen = info.singles.iter().chain(&info.groups).copied().collect();
+            info.seen.sort_unstable();
+            info.seen.dedup();
+        }
         Ok(program)
     }
 
@@ -176,6 +183,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
             resets: vec![],
             singles: vec![],
             groups: vec![],
+            seen: vec![],
         });
         self.ops.push(Op::Enter(index));
         subtree.push(vec![]);
@@ -691,28 +699,34 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         let span = &self.log[start..];
         // One pass over the repetition's log sorts each entry into its slot: charged first.
         self.graph.charge(span.len())?;
-        let mut first: Vec<Option<&Item<GT>>> = vec![None; self.program.binders.len()];
-        let mut all: Vec<Vec<&Item<GT>>> = vec![vec![]; self.program.binders.len()];
+        // The tables have one entry per variable the WHERE sees, so they are charged too.
+        let seen = &info.seen;
+        self.graph.charge(seen.len())?;
+        let mut first: Vec<Option<&Item<GT>>> = vec![None; seen.len()];
+        let mut all: Vec<Vec<&Item<GT>>> = vec![vec![]; seen.len()];
         for (slot, item) in span {
-            let s = usize::from(*slot);
-            first[s].get_or_insert(item);
-            all[s].push(item);
+            if let Ok(i) = seen.binary_search(slot) {
+                first[i].get_or_insert(item);
+                all[i].push(item);
+            }
         }
+        let at = |slot: &Slot| seen.binary_search(slot).ok();
         let singles: Vec<_> = info
             .singles
             .iter()
             .filter_map(|slot| {
-                let s = usize::from(*slot);
-                first[s].map(|item| (&self.program.binders[s], element(item)))
+                let item = first[at(slot)?]?;
+                Some((&self.program.binders[usize::from(*slot)], element(item)))
             })
             .collect();
         let groups: Vec<_> = info
             .groups
             .iter()
             .map(|slot| {
-                let s = usize::from(*slot);
-                let elements = all[s].iter().map(|item| element(item)).collect();
-                (&self.program.binders[s], elements)
+                let elements = at(slot)
+                    .map(|i| all[i].iter().map(|item| element(item)).collect())
+                    .unwrap_or_default();
+                (&self.program.binders[usize::from(*slot)], elements)
             })
             .collect();
         Ok(self

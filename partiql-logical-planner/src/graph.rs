@@ -430,19 +430,23 @@ where
             P::Node(n) => self
                 .plan_graph_pattern_part_node(n)?
                 .into_iter()
-                .filter_map(|e| match e {
-                    MatchElement::Node(n) => Some(PathElement::Node(n)),
-                    _ => None,
+                .map(|e| match e {
+                    MatchElement::Node(n) => Ok(PathElement::Node(n)),
+                    _ => Err(AstTransformError::IllegalState(
+                        "a node pattern that planned as another part".into(),
+                    )),
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             P::Edge(e) => self
                 .plan_graph_pattern_part_edge(e)?
                 .into_iter()
-                .filter_map(|e| match e {
-                    MatchElement::Edge(d, e) => Some(PathElement::Edge(d, e)),
-                    _ => None,
+                .map(|e| match e {
+                    MatchElement::Edge(d, e) => Ok(PathElement::Edge(d, e)),
+                    _ => Err(AstTransformError::IllegalState(
+                        "an edge pattern that planned as another part".into(),
+                    )),
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             P::Sub(sub) => vec![PathElement::Group(Box::new(self.sub_group(&sub.node)?))],
             P::Quantified(quantified) => {
                 let quant = &quantified.quant.node;
@@ -551,12 +555,10 @@ where
     fn expand(&mut self, paths: Vec<PathPattern>) -> Result<Vec<PathPattern>> {
         debug_assert!(!paths.is_empty());
         // TODO handle expansion as described in 6.3 of https://arxiv.org/pdf/2112.06217
-        // TODO   this will enable alternation and quantifiers
+        // TODO   this will enable alternation and union; quantified paths plan as groups
+        // TODO   (`plan_group_path`) and never reach here.
 
         // first, add disjuncts for alternation/union
-
-        // second, fix iterations for quantifiers
-        // TODO
 
         // third, the parts of the path pattern become one path: each part starts at the node
         //   where the one before it ends.
