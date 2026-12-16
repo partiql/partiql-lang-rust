@@ -16,7 +16,9 @@ const EXTENDED_PART: [&str; 3] = ["eval", "primitives", "operators"];
 /// root of `partiql-tests-data-extended`, the generator would collapse the third directory level
 /// into one file (`eval/primitives/operators.rs`) whose top module repeats its name, as the main
 /// suite has `partiql_tests::eval::primitives::operators::operators::..`. These modules give the
-/// tests that same path.
+/// tests that same path. [`generate_extended`] checks that the main suite still has that layout,
+/// so a change in how the generator collapses directories fails the extended tests visibly rather
+/// than renaming them.
 const EXTENDED_MODULES: [&str; 4] = ["eval", "primitives", "operators", "operators"];
 
 /// The header of the `mod.rs` files this script writes itself.
@@ -67,7 +69,9 @@ fn main() -> miette::Result<()> {
 /// `is_datetime_type::is_datetime_absent_field::strict_a_1_b_is_{date,time,timestamp}` and
 /// `..::strict_a_1_b_is_not_{date,time,timestamp}`. They expect an error for strict navigation
 /// to an absent attribute (`{'a': 1}.b`), and both evaluators give MISSING there instead, as in
-/// the failing `strict_tuple_navigation_missing_attribute_*` tests of the main suite.
+/// the failing `strict_tuple_navigation_missing_attribute_*` tests of the main suite. Issue #736
+/// reports that cause for partiql-vm; it does not list these tests. Update this list when strict
+/// absent-attribute navigation is fixed and these tests start passing.
 ///
 /// When generation fails (an error or a panic of the generator, for example on a file it cannot
 /// read, or a directory with no test files), the build goes on, so the main suite still runs: this
@@ -79,14 +83,28 @@ fn generate_extended() {
         EXTENDED_PART.join("/")
     );
     let out = format!("{GENERATED_EXTENDED}/{}", EXTENDED_MODULES.join("/"));
-    let result = std::panic::catch_unwind(|| Config::new().process_dir(&source, &out))
-        .unwrap_or_else(|panic| {
-            let reason = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("no message");
-            Err(miette::miette!("the generator panicked: {reason}"))
+    // The main suite's collapsed file for the same directory, which [`EXTENDED_MODULES`] mirrors.
+    let collapsed = format!("{GENERATED}/{}.rs", EXTENDED_PART.join("/"));
+    let result = if !std::path::Path::new(&collapsed).is_file() {
+        Err(miette::miette!(
+            "the main suite has no {collapsed}, so the generator no longer collapses directories as \
+             EXTENDED_MODULES in build.rs assumes; update EXTENDED_MODULES"
+        ))
+    } else {
+        Ok(())
+    };
+    let result = result
+        .and_then(|()| {
+            std::panic::catch_unwind(|| Config::new().process_dir(&source, &out)).unwrap_or_else(
+                |panic| {
+                    let reason = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("no message");
+                    Err(miette::miette!("the generator panicked: {reason}"))
+                },
+            )
         })
         .and_then(|()| {
             // The generator writes no `mod.rs` for a directory with no test files.

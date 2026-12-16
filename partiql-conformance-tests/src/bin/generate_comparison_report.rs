@@ -24,6 +24,9 @@ struct CTSReport {
 ///   - also lists out these tests and gives a warning
 /// - number of tests failing in the first report but now pass in the second report
 ///   - also lists out these tests
+/// - number of tests passing in the first report but missing from the second report (removed,
+///   renamed, or no longer generated, e.g. after a test generation failure)
+///   - also lists out these tests and gives a warning
 ///
 /// Requires the 3 following arguments
 /// 1. path to first conformance report (will most commonly refer to the target branch's report)
@@ -60,6 +63,13 @@ fn main() {
     let failing_in_both = orig_failing.intersection(&new_failing);
     let passing_orig_failing_new: Vec<&String> = orig_passing.intersection(&new_failing).collect();
     let failure_orig_passing_new: Vec<&String> = orig_failing.intersection(&new_passing).collect();
+    let mut passing_orig_missing_new: Vec<&String> = orig_passing
+        .iter()
+        .filter(|t| {
+            !new_passing.contains(*t) && !new_failing.contains(*t) && !new_ignored.contains(*t)
+        })
+        .collect();
+    passing_orig_missing_new.sort();
 
     let mut comparison_report_file =
         File::create(output_comparison_report_path).expect("File create");
@@ -118,14 +128,17 @@ fn main() {
                 "\nNumber passing in both: {}\n
 Number failing in both: {}\n
 Number passing in Base ({}) but now fail: {}\n
-Number failing in Base ({}) but now pass: {}
+Number failing in Base ({}) but now pass: {}\n
+Number passing in Base ({}) but now missing: {}
 ",
                 passing_in_both.count(),
                 failing_in_both.count(),
                 orig_report.commit_hash,
                 passing_orig_failing_new.len(),
                 orig_report.commit_hash,
-                failure_orig_passing_new.len()
+                failure_orig_passing_new.len(),
+                orig_report.commit_hash,
+                passing_orig_missing_new.len()
             )
             .as_bytes(),
         )
@@ -157,5 +170,19 @@ Number failing in Base ({}) but now pass: {}
         comparison_report_file
             .write_all("\n</details>".as_bytes())
             .expect("write failure_orig_passing_new closing");
+    }
+
+    if !passing_orig_missing_new.is_empty() {
+        comparison_report_file.write_all(
+            "\n:warning: The following test(s) were previously passing but are missing now (removed, renamed, or no longer generated). Before merging, confirm they are meant to be gone:\n<details><summary>Click here to see</summary>\n\n".as_bytes()
+        ).expect("write passing_orig_missing_new heading");
+        for test_name in &passing_orig_missing_new {
+            comparison_report_file
+                .write_all(format!("- {test_name}\n").as_bytes())
+                .expect("write passing_orig_missing_new test case");
+        }
+        comparison_report_file
+            .write_all("\n</details>".as_bytes())
+            .expect("write passing_orig_missing_new closing");
     }
 }
