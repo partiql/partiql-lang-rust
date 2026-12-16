@@ -3,6 +3,14 @@
 
 mod subquery_tests;
 
+// Compile and run the README's Rust code blocks as doctests, so the quick start can't silently break.
+// The doctest builds against the workspace (`main`), while the README tells users to `cargo add ...@0.15`.
+// When a release changes the version, bump those pins and the "targets the 0.15 release" sentence together.
+// `ci_build_test.yml` skips Markdown-only PRs; `readme_doctest.yml` runs this doctest when README.md changes.
+#[doc = include_str!("../../README.md")]
+#[cfg(doctest)]
+pub struct ReadmeDoctests;
+
 #[cfg(test)]
 mod tests {
     use partiql_ast_passes::error::AstTransformationError;

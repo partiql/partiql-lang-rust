@@ -2,7 +2,7 @@
 
 Interactive PartiQL embedded database and REPL.
 
-Project Repo: [https://github.com/partiql/partiql-lang-rust/tree/dev](https://github.com/partiql/partiql-lang-rust/tree/dev) (until merged)
+Project Repo: [https://github.com/partiql/partiql-lang-rust](https://github.com/partiql/partiql-lang-rust)
 
 Maintainers: hashPirate, johnedquinn
 
@@ -29,7 +29,13 @@ installs the results into Homebrew's completion directories):
 
 ### Install from source
 
-From a checkout of this repository:
+Straight from GitHub (builds the latest `main`):
+
+```
+cargo install --git https://github.com/partiql/partiql-lang-rust partiql-tools --bin pqlite
+```
+
+Or from a checkout of this repository:
 
 ```
 cargo install --path partiql-tools --bin pqlite
