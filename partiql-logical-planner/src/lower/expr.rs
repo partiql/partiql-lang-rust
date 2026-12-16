@@ -479,20 +479,18 @@ impl Lowerer<'_> {
                     let ast::GraphTableColumnDef::Expr(expr, _) = column else {
                         return Err(nyi("x.* in GRAPH_TABLE COLUMNS"));
                     };
-                    columns.push(GraphColumn {
-                        name: name.value.clone(),
-                        expr: self.lower_expr(expr, Cx::new(&pattern_scope, Clause::Graph))?,
-                    });
+                    columns.push(GraphColumn::new(
+                        name.value.clone(),
+                        self.lower_expr(expr, Cx::new(&pattern_scope, Clause::Graph))?,
+                    ));
                 }
                 GraphMatchOutput::Columns(columns)
             }
             _ => GraphMatchOutput::Payloads,
         };
-        Ok(ValueExpr::GraphMatch(Box::new(GraphMatchExpr {
-            value,
-            pattern,
-            output,
-        })))
+        Ok(ValueExpr::GraphMatch(Box::new(GraphMatchExpr::new(
+            value, pattern, output,
+        ))))
     }
 }
 

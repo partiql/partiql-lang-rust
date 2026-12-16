@@ -544,6 +544,7 @@ impl<'c> EvaluatorPlanner<'c> {
                     value,
                     pattern,
                     output,
+                    ..
                 } = graph_match.as_ref();
                 let args = plan_args(&[value]);
                 let expr = match (output, self.plan_graph_plan::<{ STRICT }>(pattern)) {

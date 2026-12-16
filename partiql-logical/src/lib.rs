@@ -693,13 +693,32 @@ pub struct LikeNonStringNonLiteralMatch {
 }
 
 /// Represents a `PartiQL` GPML expression, e.g. `graph MATCH (node1:NodeLabel) -> (node2:OtherLabel)`.
+/// Build one with [`GraphMatchExpr::new`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct GraphMatchExpr {
+    /// The graph to match against.
     pub value: Box<ValueExpr>,
     pub pattern: graph::PathPatternMatch,
     /// How each match becomes a result row.
     pub output: GraphMatchOutput,
+}
+
+impl GraphMatchExpr {
+    /// The match of `pattern` against the graph `value`, with each match turned into a row as
+    /// `output` says.
+    pub fn new(
+        value: Box<ValueExpr>,
+        pattern: graph::PathPatternMatch,
+        output: GraphMatchOutput,
+    ) -> Self {
+        GraphMatchExpr {
+            value,
+            pattern,
+            output,
+        }
+    }
 }
 
 /// How a [`GraphMatchExpr`] turns each match into a result row.
@@ -714,12 +733,22 @@ pub enum GraphMatchOutput {
     Columns(Vec<GraphColumn>),
 }
 
-/// A column of a `GRAPH_TABLE`, evaluated once per match.
+/// A column of a `GRAPH_TABLE`, evaluated once per match. Build one with [`GraphColumn::new`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct GraphColumn {
+    /// The column's name: its `AS` name, or the name implied by the expression.
     pub name: String,
+    /// The expression that computes the column's value from the current match.
     pub expr: ValueExpr,
+}
+
+impl GraphColumn {
+    /// The column `name`, computed by `expr`.
+    pub fn new(name: String, expr: ValueExpr) -> Self {
+        GraphColumn { name, expr }
+    }
 }
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
