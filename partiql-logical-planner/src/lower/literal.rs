@@ -453,9 +453,19 @@ fn interval(text: &str, q: &ast::IntervalQualifier) -> Result<Interval> {
             match value.filter(|v| *v < 10u64.pow(leading_precision)) {
                 Some(v) => v,
                 None => {
+                    // The digits the value has, leading zeros aside.
+                    let digits = rest[pos - n..pos]
+                        .iter()
+                        .skip_while(|d| **d == b'0')
+                        .count();
+                    let fix = if digits <= 9 {
+                        format!("write {name}({digits}) to allow {digits}")
+                    } else {
+                        "a precision allows at most 9".to_string()
+                    };
                     return Err(error(format!(
-                        "the {name} field has more than {leading_precision} digits, its precision"
-                    )))
+                        "the {name} field has more than {leading_precision} digits; {fix}"
+                    )));
                 }
             }
         } else {
@@ -590,6 +600,20 @@ mod tests {
                 "{q:?}"
             );
         }
+        // A field too long for its precision says how to write it.
+        let message = |text, q| format!("{:?}", interval(text, &q).unwrap_err());
+        let m = message("100", single(F::Day, None, None));
+        assert!(
+            m.contains("the DAY field has more than 2 digits; write DAY(3) to allow 3"),
+            "{m}"
+        );
+        let m = message("-0100-1", range(F::Year, None, F::Month, None));
+        assert!(m.contains("write YEAR(3) to allow 3"), "{m}");
+        let m = message("1234567890", single(F::Day, Some(9), None));
+        assert!(
+            m.contains("more than 9 digits; a precision allows at most 9"),
+            "{m}"
+        );
         let err = interval("1234567890", &single(F::Day, Some(12), None)).unwrap_err();
         assert!(
             format!("{err:?}").contains("precision 12 is not from 1 to 9"),

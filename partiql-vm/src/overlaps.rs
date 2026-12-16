@@ -12,8 +12,9 @@
 //! - A period's start is the earlier of its two values (an unknown start makes the end the
 //!   start and the end unknown), and the result is
 //!   `(S1 > S2 AND NOT (S1 >= T2 AND T1 >= T2)) OR (S2 > S1 AND NOT (S2 >= T1 AND T2 >= T1))
-//!   OR (S1 = S2 AND (T1 <> T2 OR T1 = T2))` in three-valued logic. With equal starts the first two disjuncts are false, so
-//!   the periods overlap when both ends are known, and the result is unknown when either is.
+//!   OR (S1 = S2 AND (T1 <> T2 OR T1 = T2))` in three-valued logic.
+//!   With equal starts the first two disjuncts are false, so the periods overlap when both ends
+//!   are known, and the result is unknown when either is.
 //! - Two known values compare only when they are of one datetime type (a date, a time or a
 //!   timestamp, each with a time zone or each without); any other pair is a data error.
 

@@ -88,15 +88,16 @@ fn sub_microsecond_results() {
     }
 }
 
-/// The legacy evaluator keeps nanoseconds, so a period ending a nanosecond after another
-/// starts overlaps it (the VM keeps microseconds).
+/// The legacy evaluator keeps nanoseconds: the first period ends 2 ns after it starts, so it
+/// overlaps a period from 1 ns to 3 ns. With the interval's nanoseconds dropped it would end
+/// as it starts, and the result would be false (the VM keeps microseconds, see its tests).
 #[test]
 fn a_period_keeps_its_nanoseconds() {
     assert_eq!(
         value(
-            "(TIMESTAMP '2023-01-01 00:00:00', INTERVAL '0.000000001' SECOND(2, 9)) OVERLAPS (TIMESTAMP '2023-01-01 00:00:00.000000001', NULL)",
+            "(TIMESTAMP '2023-01-01 00:00:00', INTERVAL '0.000000002' SECOND(2, 9)) OVERLAPS (TIMESTAMP '2023-01-01 00:00:00.000000001', TIMESTAMP '2023-01-01 00:00:00.000000003')",
             EvaluationMode::Permissive
         ),
-        Value::Null
+        Value::Boolean(true)
     );
 }

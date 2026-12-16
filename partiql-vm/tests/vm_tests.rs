@@ -1422,14 +1422,16 @@ fn overlaps_sub_microsecond_results() {
         let strict = eval_vm_mode(query, &[], &[None], EvaluationMode::Strict);
         assert_eq!(strict, [want], "`{query}` (strict)");
     }
-    // The same query as the tree-walking evaluator's `a_period_keeps_its_nanoseconds`: NULL in
-    // both, though here the nanosecond is rounded away.
+    // The same query as the tree-walking evaluator's `a_period_keeps_its_nanoseconds`. Here
+    // every value is at the same microsecond (the interval's 2 ns dropped, the literals' 1 ns
+    // and 3 ns rounded away), so the starts are equal and the ends known: true, as there, but
+    // for another reason.
     assert_eq!(
         eval_vm(
-            "(TIMESTAMP '2023-01-01 00:00:00', INTERVAL '0.000000001' SECOND(2, 9)) OVERLAPS (TIMESTAMP '2023-01-01 00:00:00.000000001', NULL)",
+            "(TIMESTAMP '2023-01-01 00:00:00', INTERVAL '0.000000002' SECOND(2, 9)) OVERLAPS (TIMESTAMP '2023-01-01 00:00:00.000000001', TIMESTAMP '2023-01-01 00:00:00.000000003')",
             &[]
         ),
-        Value::Null
+        Value::Boolean(true)
     );
 }
 

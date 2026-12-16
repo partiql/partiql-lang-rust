@@ -370,7 +370,8 @@ where
     let err = |why: &str| IonDecodeError::ConversionError(format!("interval: {why}"));
     let keys: &[&str] = match kind {
         IntervalKind::YearMonth => &INTERVAL_YM_KEYS,
-        _ => &INTERVAL_DT_KEYS,
+        IntervalKind::DayTime => &INTERVAL_DT_KEYS,
+        _ => return Err(err("unsupported interval kind")),
     };
     let mut negative = None;
     let mut values: Vec<Option<u64>> = vec![None; keys.len()];
@@ -417,25 +418,25 @@ where
     let sign: i128 = if negative == Some(true) { -1 } else { 1 };
     let values: Vec<i128> = values.iter().map(|v| i128::from(v.unwrap_or(0))).collect();
     let overflow = || err("out of range");
-    let interval = if kind == IntervalKind::YearMonth {
-        values[0]
+    const SCALES: [i128; 5] = [
+        86_400_000_000_000,
+        3_600_000_000_000,
+        60_000_000_000,
+        1_000_000_000,
+        1,
+    ];
+    let interval = match kind {
+        IntervalKind::YearMonth => values[0]
             .checked_mul(12)
             .and_then(|m| m.checked_add(values[1]))
             .and_then(|m| i64::try_from(sign * m).ok())
-            .map(Interval::from_months)
-    } else {
-        let scales: [i128; 5] = [
-            86_400_000_000_000,
-            3_600_000_000_000,
-            60_000_000_000,
-            1_000_000_000,
-            1,
-        ];
-        values
+            .map(Interval::from_months),
+        IntervalKind::DayTime => values
             .iter()
-            .zip(scales)
+            .zip(SCALES)
             .try_fold(0i128, |sum, (v, s)| v.checked_mul(s)?.checked_add(sum))
-            .and_then(|n| Interval::from_nanos(sign * n))
+            .and_then(|n| Interval::from_nanos(sign * n)),
+        _ => return Err(err("unsupported interval kind")),
     };
     Ok(Value::from(interval.ok_or_else(overflow)?))
 }

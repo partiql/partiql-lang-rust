@@ -135,3 +135,25 @@ impl From<u64> for Lit {
         (n as usize).into()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use partiql_value::{DateTime, Interval};
+    use std::num::NonZeroU8;
+
+    #[test]
+    fn datetimes_and_intervals_convert() {
+        let date = DateTime::from_ymd(2023, NonZeroU8::new(1).unwrap(), 31);
+        assert_eq!(Lit::from(Value::from(date.clone())), Lit::DateTime(date));
+        let months = Interval::from_months(-14);
+        assert_eq!(Lit::from(Value::from(months)), Lit::Interval(months));
+        let nanos = Interval::from_nanos(1_500_000_000).unwrap();
+        assert_eq!(
+            Lit::from(Value::from(partiql_value::List::from(vec![Value::from(
+                nanos
+            )]))),
+            Lit::List(vec![Lit::Interval(nanos)])
+        );
+    }
+}

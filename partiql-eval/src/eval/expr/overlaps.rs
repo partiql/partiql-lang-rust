@@ -11,8 +11,9 @@
 //! - A period's start is the earlier of its two values (an unknown start makes the end the
 //!   start and the end unknown), and the result is
 //!   `(S1 > S2 AND NOT (S1 >= T2 AND T1 >= T2)) OR (S2 > S1 AND NOT (S2 >= T1 AND T2 >= T1))
-//!   OR (S1 = S2 AND (T1 <> T2 OR T1 = T2))` in three-valued logic. With equal starts the first two disjuncts are false, so
-//!   the periods overlap when both ends are known, and the result is unknown when either is.
+//!   OR (S1 = S2 AND (T1 <> T2 OR T1 = T2))` in three-valued logic.
+//!   With equal starts the first two disjuncts are false, so the periods overlap when both ends
+//!   are known, and the result is unknown when either is.
 //! - Two known values compare only when they are of one datetime type: `DATE`, `TIME`,
 //!   `TIME WITH TIME ZONE`, `TIMESTAMP` or `TIMESTAMP WITH TIME ZONE`, zoned ones by their UTC
 //!   instant; any other pair is a data error.
@@ -175,7 +176,10 @@ fn compare(a: &Point, b: &Point) -> Result<Option<Ordering>, String> {
     Ok(Some(match (a, b) {
         (D::Date(l), D::Date(r)) => l.cmp(r),
         (D::Time(l), D::Time(r)) => l.cmp(r),
-        (D::TimeWithTz(..), D::TimeWithTz(..)) => utc_time(a).cmp(&utc_time(b)),
+        (D::TimeWithTz(l, lo), D::TimeWithTz(r, ro)) => {
+            utc_time(l.as_hms_nano(), lo.whole_seconds())
+                .cmp(&utc_time(r.as_hms_nano(), ro.whole_seconds()))
+        }
         (D::Timestamp(l), D::Timestamp(r)) => l.cmp(r),
         (D::TimestampWithTz(l), D::TimestampWithTz(r)) => l.cmp(r),
         _ => {
@@ -188,18 +192,13 @@ fn compare(a: &Point, b: &Point) -> Result<Option<Ordering>, String> {
     }))
 }
 
-/// The nanoseconds since midnight UTC of a `TIME WITH TIME ZONE`.
-fn utc_time(dt: &DateTime) -> i128 {
+/// The nanoseconds since midnight UTC of a `TIME WITH TIME ZONE` of local time `(h, m, s, n)`
+/// (as `as_hms_nano` gives it) and an offset of `offset_seconds` east of UTC.
+fn utc_time((h, m, s, n): (u8, u8, u8, u32), offset_seconds: i32) -> i128 {
     const NANOS_PER_DAY: i128 = 86_400_000_000_000;
-    match dt {
-        DateTime::TimeWithTz(t, offset) => {
-            let (h, m, s, n) = t.as_hms_nano();
-            let local = ((i128::from(h) * 60 + i128::from(m)) * 60 + i128::from(s)) * 1_000_000_000
-                + i128::from(n);
-            (local - i128::from(offset.whole_seconds()) * 1_000_000_000).rem_euclid(NANOS_PER_DAY)
-        }
-        _ => 0,
-    }
+    let local =
+        ((i128::from(h) * 60 + i128::from(m)) * 60 + i128::from(s)) * 1_000_000_000 + i128::from(n);
+    (local - i128::from(offset_seconds) * 1_000_000_000).rem_euclid(NANOS_PER_DAY)
 }
 
 fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
