@@ -2121,6 +2121,10 @@ mod tests {
                 "x IS VARCHAR(0)",
                 "x IS NOT CHAR(0)",
                 "TRY_CAST(x AS CHARACTER(0))",
+                "CAN_CAST(x AS VARCHAR(0))",
+                "CAN_LOSSLESS_CAST(x AS CHAR VARYING(0))",
+                "CAST(x AS MAP<STRING, VARCHAR(0)>)",
+                "CAST(x AS MAP<STRING, MAP<CHAR(0), INT>>)",
                 "f(t: VARCHAR(0))",
             ] {
                 assert!(parse_partiql(q).is_ok(), "{q}");
