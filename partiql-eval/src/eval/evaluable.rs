@@ -612,6 +612,8 @@ pub(crate) struct EvalGroupBy {
     pub(crate) group_as_alias: Option<String>,
 }
 
+// TODO: a key that is a bare number uses `Value`'s derived equality, so `1` and `1e0` are two
+// groups; spec section 7.1.1 groups them with `eqg`, as it does numbers nested in a key.
 type GroupKey = Vec<Value>;
 type AggState = Vec<Option<Value>>;
 type DAggState = Vec<(Option<Value>, FxHashMap<Value, ()>)>;

@@ -5,6 +5,8 @@ use std::hash::{Hash, Hasher};
 
 use std::{slice, vec};
 
+use crate::canonical;
+use crate::forest;
 use crate::sort::NullSortedValue;
 use crate::{Bag, EqualityValue, NullableEq, Value};
 #[cfg(feature = "serde")]
@@ -48,6 +50,10 @@ impl List {
     #[must_use]
     pub fn take_val(self, idx: i64) -> Option<Value> {
         self.0.into_iter().nth(idx as usize)
+    }
+
+    pub(crate) fn values_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        self.0.iter_mut()
     }
 
     #[inline]
@@ -173,10 +179,11 @@ impl Debug for List {
     }
 }
 
+/// Lists are equal when their elements are, in order, under the canonical order of nested
+/// values: `eqg` with `NULL` and `MISSING` apart and `NaN` equal to `NaN`. `Hash` agrees.
 impl PartialEq for List {
     fn eq(&self, other: &Self) -> bool {
-        let wrap = EqualityValue::<true, false, _>;
-        NullableEq::eq(&wrap(self), &wrap(other)) == Value::Boolean(true)
+        self.len() == other.len() && canonical::list_cmp(self, other) == Ordering::Equal
     }
 }
 
@@ -188,13 +195,12 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
         if self.0.len() != other.0.len() {
             return Value::Boolean(false);
         }
-        for (v1, v2) in self.0.iter().zip(other.0.iter()) {
-            let wrap = EqualityValue::<{ NULLS_EQUAL }, { NAN_EQUAL }, Value>;
-            if NullableEq::eqg(&wrap(v1), &wrap(v2)) != Value::Boolean(true) {
-                return Value::Boolean(false);
-            }
-        }
-        Value::Boolean(true)
+        // Nested bags and tuples sort as before: bags with `NullSortedValue<false>`, tuples
+        // with `Value::cmp`.
+        let leaf = forest::eqg_leaf::<NAN_EQUAL>;
+        let canon = forest::eqg_canon();
+        let eq = forest::list_cmp(self.0, other.0, &leaf, &canon) == Ordering::Equal;
+        Value::Boolean(eq)
     }
 
     #[inline(always)]
@@ -212,50 +218,22 @@ impl PartialOrd for List {
 
 impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, List> {
     fn cmp(&self, other: &Self) -> Ordering {
-        let wrap = NullSortedValue::<{ NULLS_FIRST }, _>;
-
-        let mut l = self.0 .0.iter();
-        let mut r = other.0 .0.iter();
-
-        loop {
-            match (l.next(), r.next()) {
-                (None, None) => return Ordering::Equal,
-                (Some(_), None) => return Ordering::Greater,
-                (None, Some(_)) => return Ordering::Less,
-                (Some(lv), Some(rv)) => match wrap(lv).cmp(&wrap(rv)) {
-                    Ordering::Less => return Ordering::Less,
-                    Ordering::Greater => return Ordering::Greater,
-                    Ordering::Equal => continue,
-                },
-            }
-        }
+        let leaf = forest::null_sorted_leaf::<NULLS_FIRST>;
+        forest::list_cmp(self.0, other.0, &leaf, &Value::cmp)
     }
 }
 
+/// The order `<` and `ORDER BY` use, not the order of `Eq`: it puts a nested `NULL` with a
+/// nested `MISSING` and compares an integer with a float as floats, so `cmp` can be `Equal`
+/// for two values that are not `==`.
 impl Ord for List {
     fn cmp(&self, other: &Self) -> Ordering {
-        let mut l = self.0.iter();
-        let mut r = other.0.iter();
-
-        loop {
-            match (l.next(), r.next()) {
-                (None, None) => return Ordering::Equal,
-                (Some(_), None) => return Ordering::Greater,
-                (None, Some(_)) => return Ordering::Less,
-                (Some(lv), Some(rv)) => match lv.cmp(rv) {
-                    Ordering::Less => return Ordering::Less,
-                    Ordering::Greater => return Ordering::Greater,
-                    Ordering::Equal => continue,
-                },
-            }
-        }
+        forest::list_cmp(self, other, &Value::cmp, &Value::cmp)
     }
 }
 
 impl Hash for List {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for v in &self.0 {
-            v.hash(state);
-        }
+        canonical::list_hash(self, state);
     }
 }

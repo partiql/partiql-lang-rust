@@ -136,6 +136,79 @@ mod tests {
     }
 
     #[test]
+    fn intervals_in_partiql_encoded_ion() {
+        use partiql_value::Interval;
+        const NS: i128 = 1_000_000_000;
+        let decode = |text: &str| decode_ion_text(text, Encoding::PartiqlEncodedAsIon);
+        let enc = |v: &Value| encode_ion_text(v, Encoding::PartiqlEncodedAsIon).expect("encode");
+
+        // As partiql-tests writes them: absent fields are 0, an absent sign is `+`.
+        let ym = Value::from(Interval::from_months(120));
+        assert_eq!(decode("$interval_ym::{ years: 10 }").expect("decode"), ym);
+        assert_eq!(
+            decode("$interval_ym::{ sign: \"-\", years: 100, months: 3 }").expect("decode"),
+            Value::from(Interval::from_months(-1203))
+        );
+        assert_eq!(decode("$interval_ym::{ months: 120 }").expect("decode"), ym);
+        let dt =
+            Value::from(Interval::from_nanos(-((41 * 24 + 15) * 3600 * NS + 123_450_000)).unwrap());
+        assert_eq!(
+            decode("$interval_dt::{ sign: \"-\", days: 41, hours: 15, nanos: 123450000 }")
+                .expect("decode"),
+            dt
+        );
+        assert_eq!(
+            decode("$interval_dt::{}").expect("decode"),
+            Value::from(Interval::from_nanos(0).unwrap())
+        );
+
+        // Written whole and normalized, and read back.
+        assert_eq!(
+            enc(&ym),
+            "$interval_ym::{sign: \"+\", years: 10, months: 0}"
+        );
+        assert_eq!(
+            enc(&dt),
+            "$interval_dt::{sign: \"-\", days: 41, hours: 15, minutes: 0, seconds: 0, nanos: 123450000}"
+        );
+        for v in [&ym, &dt] {
+            assert_eq!(&decode(&enc(v)).expect("round trip"), v);
+        }
+
+        // Not an interval.
+        for bad in [
+            "$interval_ym::{ days: 1 }",
+            "$interval_ym::{ years: -1 }",
+            "$interval_ym::{ years: 1.5 }",
+            "$interval_ym::{ years: 1, years: 2 }",
+            "$interval_ym::{ sign: \"*\" }",
+            "$interval_ym::{ sign: null }",
+            "$interval_dt::{ days: 99999999999999999999 }",
+            "$interval_ym::{ years: 9223372036854775807 }",
+        ] {
+            assert!(decode(bad).is_err(), "{bad}");
+        }
+
+        // The most negative intervals read back too.
+        for most in [
+            Interval::from_months(i64::MIN),
+            Interval::from_nanos(i128::from(i64::MIN) * 1_000_000_000).unwrap(),
+            Interval::from_months(i64::MAX),
+        ] {
+            let v = Value::from(most);
+            assert_eq!(decode(&enc(&v)).expect("round trip"), v, "{most:?}");
+        }
+
+        // Plain Ion has no interval.
+        assert!(encode_ion_text(&ym, Encoding::Ion).is_err());
+        // There, the annotation is not read as an interval.
+        assert_eq!(
+            decode_ion_text("$interval_ym::{ years: 10 }", Encoding::Ion).expect("decode"),
+            Value::from(tuple![("years", 10)])
+        );
+    }
+
+    #[test]
     fn partiql_value_from_ion() {
         assert_ion(
             "null",
@@ -432,5 +505,100 @@ mod tests {
             ),
             tuple![("k", list![1, 2, 3])],
         );
+    }
+
+    fn decode_graph(contents: &str) -> IonDecodeResult {
+        decode_ion_text(contents, Encoding::PartiqlEncodedAsIon)
+    }
+
+    #[test]
+    fn graph_literals_decode() {
+        use partiql_value::{EdgeDirection, Graph, GraphBuilder};
+        let empty = decode_graph("$graph::{nodes: [], edges: []}").expect("empty graph");
+        assert_eq!(
+            empty,
+            Value::from(Graph::from(GraphBuilder::new().build().unwrap()))
+        );
+
+        let g = decode_graph(
+            "$graph::{nodes: [{id: a, labels: [\"L\"], payload: 1}, {id: b}], \
+             edges: [{id: e, ends: (a <- b)}, {id: u, labels: [\"M\"], ends: (a -- b), payload: \"x\"}]}",
+        )
+        .expect("graph");
+        let want = GraphBuilder::new()
+            .node("a", ["L"], Some(Value::from(1)))
+            .node("b", [] as [&str; 0], None)
+            .edge(
+                "e",
+                "b",
+                "a",
+                [] as [&str; 0],
+                None,
+                EdgeDirection::Directed,
+            )
+            .edge(
+                "u",
+                "b",
+                "a",
+                ["M"],
+                Some(Value::from("x")),
+                EdgeDirection::Undirected,
+            )
+            .build()
+            .unwrap();
+        assert_eq!(g, Value::from(Graph::from(want)));
+    }
+
+    #[test]
+    fn invalid_graph_literals_are_errors() {
+        use crate::decode::IonDecodeError;
+        for (ion, msg) in [
+            ("$graph::{}", "Invalid graph specified"),
+            ("$graph::{nodes: []}", "Invalid graph specified"),
+            ("$graph::{edges: []}", "Invalid graph specified"),
+            (
+                "$graph::{nodes: [{id: a}, {id: a}], edges: []}",
+                "graph has two elements with id 'a'",
+            ),
+            (
+                "$graph::{nodes: [{id: a}], edges: [{id: a, ends: (a -> a)}]}",
+                "graph has two elements with id 'a'",
+            ),
+            (
+                "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a -> z)}]}",
+                "edge 'e' has endpoint 'z', which is not a node of the graph",
+            ),
+            (
+                "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a => a)}]}",
+                "Invalid graph specified",
+            ),
+        ] {
+            let err = decode_graph(ion).expect_err(ion);
+            assert!(
+                matches!(&err, IonDecodeError::ConversionError(m) if m == msg),
+                "{ion}: {err:?}"
+            );
+        }
+        // Malformed `ends` fail in the Ion reader.
+        for ion in [
+            "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a ->)}]}",
+            "$graph::{nodes: [{id: a}], edges: [{id: e, ends: ()}]}",
+        ] {
+            let err = decode_graph(ion).expect_err(ion);
+            assert!(
+                matches!(err, IonDecodeError::IonReaderError(_)),
+                "{ion}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn graph_encoding_is_an_error() {
+        use partiql_value::{Graph, GraphBuilder};
+        let g = Value::from(Graph::from(GraphBuilder::new().build().unwrap()));
+        for encoding in [Encoding::Ion, Encoding::PartiqlEncodedAsIon] {
+            let err = encode_ion_text(&g, encoding).expect_err("graph encoding");
+            assert_eq!(err, IonEncodeError::UnsupportedType("graph"));
+        }
     }
 }

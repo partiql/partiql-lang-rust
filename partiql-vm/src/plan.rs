@@ -1352,6 +1352,7 @@ fn copy_value_ref_to_bank<'a>(value: ValueRef<'_>, bank: &'a Arena) -> ValueRef<
         ValueRef::Date(d) => ValueRef::Date(d),
         ValueRef::Time(t) => ValueRef::Time(t),
         ValueRef::Timestamp(t) => ValueRef::Timestamp(t),
+        ValueRef::Interval(i) => ValueRef::Interval(i),
         ValueRef::Variant(bytes, type_name) => {
             let copied_bytes = bank.alloc_slice(bytes);
             let name_bytes = bank.alloc_slice(type_name.as_bytes());

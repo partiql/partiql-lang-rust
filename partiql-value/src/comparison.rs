@@ -25,6 +25,7 @@ impl Comparable for Value {
                 Value::Integer(_) | Value::Real(_) | Value::Decimal(_),
                 Value::Integer(_) | Value::Real(_) | Value::Decimal(_),
             )=> true,
+            (Value::Interval(lhs), Value::Interval(rhs)) => lhs.kind() == rhs.kind(),
             (Value::Variant(lhs), Value::Variant(rhs)) => {
                 lhs.is_comparable_to(rhs)
             }
@@ -83,6 +84,8 @@ impl<const GROUP_NULLS: bool, const NAN_EQUAL: bool> NullableEq
             return Value::Null;
         }
 
+        // TODO: nested values compare by exact value in `PartialEq` (see `canonical.rs`), while
+        // this coerces an integer to a float, which is not exact past 2^53.
         match (self.0, rhs.0) {
             (Value::Integer(_), Value::Real(_)) => {
                 Value::from(&util::coerce_int_to_real(self.0) == rhs.0)

@@ -1,0 +1,46 @@
+---
+source: partiql/tests/pretty.rs
+expression: doc
+---
+========================================================================================================================================================================================================
+SELECT r.owner FROM GRAPH_TABLE (g MATCH (a:Account) -[t:Transfer]-> (b) COLUMNS (a.owner AS owner, t.amount, b.owner AS dest)) AS r
+========================================================================================================================================================================================================
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+SELECT r.owner FROM GRAPH_TABLE (g MATCH (a:Account) -[t:Transfer]-> (b)
+  COLUMNS (a.owner AS owner, t.amount, b.owner AS dest)) AS r
+
+------------------------------------------------------------------------------------------------------------------------
+SELECT r.owner FROM GRAPH_TABLE (g MATCH (a:Account) -[t:Transfer]-> (b)
+  COLUMNS (a.owner AS owner, t.amount, b.owner AS dest)) AS r
+
+--------------------------------------------------------------------------------
+SELECT r.owner FROM GRAPH_TABLE (g MATCH (a:Account) -[t:Transfer]-> (b)
+  COLUMNS (a.owner AS owner, t.amount, b.owner AS dest)) AS r
+
+----------------------------------------
+SELECT r.owner
+FROM GRAPH_TABLE (g MATCH (a:Account) -[t:Transfer]-> (b)
+  COLUMNS (a.owner AS owner, t.amount,
+  b.owner AS dest)) AS r
+
+------------------------------
+SELECT r.owner
+FROM GRAPH_TABLE (g MATCH (a:Account) -[t:Transfer]-> (b)
+  COLUMNS (a.owner AS owner,
+  t.amount,
+  b.owner AS dest)) AS r
+
+--------------------
+SELECT r.owner
+FROM GRAPH_TABLE (g MATCH (a:Account) -[t:Transfer]-> (b)
+  COLUMNS (a.owner AS owner,
+  t.amount,
+  b.owner AS dest)) AS r
+
+----------
+SELECT r.owner
+FROM GRAPH_TABLE (g MATCH (a:Account) -[t:Transfer]-> (b)
+  COLUMNS (a.owner AS owner,
+  t.amount,
+  b.owner AS dest)) AS r

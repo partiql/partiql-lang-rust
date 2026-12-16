@@ -43,8 +43,10 @@ pub(super) enum BindingKind {
     GroupKey,
     /// A GROUP BY's `GROUP AS` name.
     GroupAs,
-    /// A node or edge variable of a graph pattern.
+    /// A node or edge variable of a `(g MATCH ...)` pattern, which binds to payloads.
     Graph,
+    /// An element variable of a `GRAPH_TABLE`, which binds to a node or an edge.
+    GraphElement,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +62,8 @@ pub(super) struct Binding {
 pub(super) struct Scope<'p> {
     parent: Option<&'p Scope<'p>>,
     bindings: Vec<Binding>,
+    /// The scope of a graph pattern's variables. It is part of its parent's query level.
+    graph: bool,
 }
 
 impl<'p> Scope<'p> {
@@ -67,7 +71,30 @@ impl<'p> Scope<'p> {
         Scope {
             parent,
             bindings: vec![],
+            graph: false,
         }
+    }
+
+    /// The scope of a graph pattern's variables, inside the query level of `parent`.
+    pub fn graph(parent: &'p Scope<'p>) -> Self {
+        Scope {
+            parent: Some(parent),
+            bindings: vec![],
+            graph: true,
+        }
+    }
+
+    /// The bindings of this scope's query level: its own, then, for a graph pattern's scope,
+    /// those of the enclosing scopes up to the first that is not a graph pattern's.
+    pub fn query_level_bindings(&self) -> Vec<&Binding> {
+        let mut bindings = vec![];
+        for level in self.levels() {
+            bindings.extend(&level.bindings);
+            if !level.graph {
+                break;
+            }
+        }
+        bindings
     }
 
     /// A scope with the same parent and only the first `len` bindings of `self`.
@@ -75,6 +102,7 @@ impl<'p> Scope<'p> {
         Scope {
             parent: self.parent,
             bindings: self.bindings[..len].to_vec(),
+            graph: self.graph,
         }
     }
 
@@ -88,10 +116,6 @@ impl<'p> Scope<'p> {
 
     pub fn len(&self) -> usize {
         self.bindings.len()
-    }
-
-    pub fn bindings(&self) -> &[Binding] {
-        &self.bindings
     }
 
     /// Bindings of `self` from index `from` on.
@@ -332,7 +356,7 @@ impl Lowerer<'_> {
             add_global(&mut lookups)?;
         }
 
-        let bindings = cx.scope.bindings();
+        let bindings = cx.scope.query_level_bindings();
         if bindings.iter().any(|b| !b.generated && b.name == *name) {
             lookups.push(local(name)?);
         } else {

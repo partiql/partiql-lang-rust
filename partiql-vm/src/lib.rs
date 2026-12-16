@@ -13,6 +13,7 @@ mod expr;
 mod field_resolver;
 mod hash_table;
 mod lower_ir;
+mod overlaps;
 mod plan;
 #[allow(dead_code)]
 mod sorter;

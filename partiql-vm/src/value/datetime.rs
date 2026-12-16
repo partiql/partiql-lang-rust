@@ -267,7 +267,8 @@ impl Timestamp {
         )
     }
 
-    /// The timestamp, if its local date is in the years -9999 to 9999.
+    /// The timestamp, if its local date is in range (`MIN_DAYS` to `MAX_DAYS`, about 290,000
+    /// years either side of 1970).
     fn new(micros: i64, offset: Offset, precision: u8) -> Option<Timestamp> {
         let local = micros.checked_add(offset.micros())?;
         let days = local.div_euclid(MICROS_PER_DAY);
@@ -380,7 +381,8 @@ fn is_leap(year: i32) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
-fn days_in_month(year: i32, month: u8) -> u8 {
+/// The number of days of `month` (1 to 12) in `year`.
+pub(crate) fn days_in_month(year: i32, month: u8) -> u8 {
     match month {
         2 if is_leap(year) => 29,
         2 => 28,

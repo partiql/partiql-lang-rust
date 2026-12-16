@@ -666,6 +666,18 @@ mod graph {
         parse!("SELECT * FROM (g MATCH ( (x)-[e]->*(y) ) |+| (z) ~ (q) )");
     }
     #[test]
+    fn graph_table() {
+        macro_rules! parse {
+            ($q:expr) => {{
+                parse_test!("graph_table", $q)
+            }};
+        }
+        parse!(
+            "SELECT r.owner FROM GRAPH_TABLE (g MATCH (a:Account) -[t:Transfer]-> (b) \
+                COLUMNS (a.owner AS owner, t.amount, b.owner AS dest)) AS r"
+        );
+    }
+    #[test]
     fn shapes() {
         macro_rules! parse {
             ($q:expr) => {{
