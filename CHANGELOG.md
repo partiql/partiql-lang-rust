@@ -149,6 +149,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-logical-planner: a graph pattern WHERE on a single node pattern, as in `MATCH (x) WHERE x.owner = 'Jay'`, now filters; it returned every node ([#869](https://github.com/partiql/partiql-lang-rust/issues/869)).
 - partiql-logical-planner: `(a)-[e]->((b)-[f]->(c))` and a filtered parenthesized path with several parts dropped a part in release builds; results change ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - partiql-logical-planner: `(a)()`, `(a)(a)` and `-[e]->-[f]->` now run; debug builds panicked on them ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - partiql-eval, partiql-logical-planner: graph WHERE clauses can read earlier FROM items, as in `FROM t, (g MATCH (x WHERE x.owner = t.o))`; they returned no rows ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).

@@ -579,7 +579,10 @@ where
         let path_mode = path_pattern.mode;
 
         if path_pattern.tail.is_empty() {
-            Ok(PathPatternMatch::Node(path_pattern.head.clone()))
+            // A path of one node: the path's WHERE sees only that node, so it joins the node's.
+            let mut node = path_pattern.head;
+            node.spec.filter.extend(path_pattern.filter);
+            Ok(PathPatternMatch::Node(node))
         } else {
             let mut triples = vec![];
             let mut head = &path_pattern.head;
