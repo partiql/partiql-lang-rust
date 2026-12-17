@@ -93,16 +93,7 @@ impl JsonBuilder {
     /// Checks that a value of `size` bytes may come next and fits under the cap, then records it in its parent.
     /// Nothing is written until every check passes.
     fn start_value(&mut self, size: usize) -> Result<(), BuildError> {
-        let in_array = match self.frames.last() {
-            None if self.root_done => {
-                return Err(BuildError::Misuse("the item already has a value"))
-            }
-            None => false,
-            Some(f) if f.is_object && !f.key_set => {
-                return Err(BuildError::Misuse("a value in an object needs a key first"))
-            }
-            Some(f) => !f.is_object,
-        };
+        let in_array = self.value_allowed()?;
         // A value in an array also adds its offset to the array's table.
         let table = if in_array { 4 } else { 0 };
         self.make_room(size, table)?;
@@ -112,6 +103,18 @@ impl JsonBuilder {
             self.reserved += 4;
         }
         Ok(())
+    }
+
+    /// Checks that a value may come next, and says whether it goes in an array.
+    fn value_allowed(&self) -> Result<bool, BuildError> {
+        match self.frames.last() {
+            None if self.root_done => Err(BuildError::Misuse("the item already has a value")),
+            None => Ok(false),
+            Some(f) if f.is_object && !f.key_set => {
+                Err(BuildError::Misuse("a value in an object needs a key first"))
+            }
+            Some(f) => Ok(!f.is_object),
+        }
     }
 
     /// Checks that `size` more bytes, and `table` more reserved bytes, fit under the cap, and grows the buffer.
@@ -435,8 +438,8 @@ impl JsonBuilder {
     /// from [`JsonView::from_trusted`] is as checked as any other.
     pub fn item(&mut self, v: JsonView<'_>) -> Result<(), BuildError> {
         let bytes = v.as_bytes();
-        let in_array = self.frames.last().is_some_and(|f| !f.is_object);
-        // Cheap checks first, so a large view over the cap is refused before it is read.
+        // Cheap checks first, so a call in the wrong order or a view over the cap is refused before it is read.
+        let in_array = self.value_allowed()?;
         let fits = self
             .buf
             .len()

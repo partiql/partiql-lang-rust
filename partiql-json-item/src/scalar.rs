@@ -45,16 +45,21 @@ pub struct JsonTime {
 /// The precision is PLK's declared precision, `p` in DECIMAL(p,s). It is at least the number of digits of the
 /// unscaled value, where zero has one digit. It is not part of the value: two decimals that differ only in
 /// precision are `==` and hash alike, as two items holding them are.
+///
+/// A precision may be below the scale: PLK types the JSON text `0.05` as DECIMAL(1,2)
+/// (`JsonTextParser.kt:99`). Only an item makes a `JsonDecimal`, so its values are always canonical.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum JsonDecimal<'a> {
     /// At most 38 digits.
+    #[non_exhaustive]
     Small {
         mantissa: i128,
         scale: u16,
         precision: u16,
     },
     /// From 39 to [`MAX_DECIMAL_DIGITS`](crate::MAX_DECIMAL_DIGITS) digits, as ASCII with no leading zero.
+    #[non_exhaustive]
     Exact {
         negative: bool,
         digits: &'a str,
@@ -253,7 +258,7 @@ pub(crate) fn read_scalar(node: &[u8]) -> Option<JsonScalar<'_>> {
             negative: *node.get(1)? != 0,
             scale: u16_at(node, 2)?,
             precision: u16_at(node, 4)?,
-            digits: std::str::from_utf8(node.get(EXACT_HEADER..)?).ok()?,
+            digits: exact_digits(node.get(EXACT_HEADER..)?)?,
         }),
         TAG_DOUBLE => JsonScalar::Double(f64::from_bits(u64_at(node, 1)?)),
         TAG_STRING => JsonScalar::String(std::str::from_utf8(node.get(5..)?).ok()?),
@@ -266,6 +271,14 @@ pub(crate) fn read_scalar(node: &[u8]) -> Option<JsonScalar<'_>> {
         }
         _ => return None,
     })
+}
+
+/// The digits of an EXACT node, only if each is an ASCII digit, so a byte index into them is a char boundary.
+fn exact_digits(b: &[u8]) -> Option<&str> {
+    if !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(b).ok()
 }
 
 /// The number of decimal digits of `v`, where zero has one digit.

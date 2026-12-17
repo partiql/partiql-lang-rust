@@ -1,4 +1,7 @@
 //! Serde: an item is the bytes of its stored tape, and reading one validates it.
+//!
+//! While the crate is EXPERIMENTAL, a later release may change the tape layout and refuse bytes that this one
+//! wrote. Don't keep serialized items across upgrades.
 
 use std::fmt;
 

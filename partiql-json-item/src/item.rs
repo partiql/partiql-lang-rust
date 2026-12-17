@@ -9,7 +9,9 @@ use crate::TAPE_VERSION;
 ///
 /// It is a range of a shared tape. A root item's tape holds the version byte and the node. A sub-item from
 /// [`get`](Self::get), [`elements`](Self::elements) or [`members`](Self::members) shares its parent's tape, so it
-/// costs no copy, and keeps the whole tape alive.
+/// costs no copy, and keeps the whole tape alive, which can be up to [`MAX_TAPE_BYTES`](crate::MAX_TAPE_BYTES). A
+/// caller that keeps a small sub-item of a large item for long should copy it with
+/// [`JsonBuilder::item`](crate::JsonBuilder::item).
 ///
 /// Every `JsonItem` holds a valid node: the builder makes valid nodes, and [`from_stored`](Self::from_stored)
 /// validates its input.

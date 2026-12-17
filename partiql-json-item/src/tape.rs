@@ -3,6 +3,10 @@
 //! Every reader here takes a slice that starts at a node and returns `None` when the bytes don't hold what the tag
 //! says. None of them indexes past a slice or does arithmetic that can wrap, so they are safe on bytes that were
 //! never validated.
+//!
+//! The layout is in the crate docs. Its bytes are canonical, so equal items have equal bytes, with one named
+//! exception: the `u16` precision field of a DECIMAL (`0x06`) or EXACT (`0x07`) node. It holds PLK's declared
+//! precision, which is not part of the value, so `==` and `Hash` skip it (see [`scalar_parts`]).
 
 pub(crate) const TAG_NULL: u8 = 0x01;
 pub(crate) const TAG_FALSE: u8 = 0x02;

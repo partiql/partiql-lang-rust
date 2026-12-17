@@ -150,6 +150,14 @@ fn precision_is_stored() {
     assert!(matches!(p998.scalar(), Some(JsonScalar::Decimal(d)) if d.precision() == 998));
     let exact = build(|b| b.decimal_digits_with_precision(false, &"1".repeat(40), 500, 500));
     assert!(matches!(exact.scalar(), Some(JsonScalar::Decimal(d)) if d.precision() == 500));
+    // The default is the digit count, as PLK types JSON text (`JsonTextParser.kt:99`), so 0.05 is DECIMAL(1,2).
+    // PLK's Ion reader declares the larger of the digit count and the scale, which it passes explicitly.
+    let text = build(|b| b.decimal_i128(5, 2));
+    assert!(
+        matches!(text.scalar(), Some(JsonScalar::Decimal(d)) if d.precision() == 1 && d.scale() == 2)
+    );
+    let ion = build(|b| b.decimal_i128_with_precision(5, 2, 2));
+    assert!(matches!(ion.scalar(), Some(JsonScalar::Decimal(d)) if d.precision() == 2));
     // The precision can't be below the digit count, or above the cap.
     let mut b = JsonBuilder::new();
     assert!(matches!(

@@ -59,12 +59,17 @@
 //!
 //! `==` is PLK's matcher rule: the same kind, objects as multisets that count repeated keys, arrays in order,
 //! scalars by type and value, a DECIMAL by value and scale (`10.5` is not `10.50`, and `7` is not `7.0`), and a
-//! datetime by every field, offset included. `Hash` agrees with it. Neither is an SQL comparison.
+//! datetime by every field, offset included. `Hash` agrees with it. Neither is an SQL comparison: SQL refuses to
+//! compare values of type JSON, so a PartiQL comparison must not delegate to them.
+//!
+//! `==` takes O(depth) memory, unless an object of two or more members makes it rank the nodes of both items.
+//! The rank path holds about 150 bytes per node, so two large items of tiny nodes can need about 30 times their
+//! size.
 //!
 //! # Bytes that were never validated
 //!
 //! [`JsonView::from_trusted`] skips validation, for bytes copied out of a valid item. On other bytes the results
-//! are unspecified, but no accessor panics, hangs or allocates more than its input:
+//! are unspecified, but no accessor panics or hangs, and none allocates more than a small multiple of its input:
 //!
 //! - A walk over a whole item, as in [`JsonView::elements`], [`JsonView::members`], `==`, `Hash` and `Display`,
 //!   reads children in sequence. Child i+1 starts where child i ends, and each child must end inside its parent's
@@ -120,13 +125,14 @@ pub const MAX_DECIMAL_DIGITS: usize = 1_000;
 pub const MAX_DECIMAL_SCALE: usize = 1_000;
 
 /// The largest declared DECIMAL precision. PLK's `$json` reader declares the larger of the digit count and the
-/// scale (`DatumIonReader.kt:497`), so a precision can reach the scale cap.
+/// scale (`DatumIonReader.kt:496`), so a precision can reach the scale cap.
 pub const MAX_DECIMAL_PRECISION: usize = 1_000;
 
 /// The largest time zone offset, in minutes either side of UTC: ±18:00, the range of Java's `ZoneOffset`.
 pub const MAX_OFFSET_MINUTES: i16 = 1_080;
 
-/// The earliest year of a DATE or TIMESTAMP.
+/// The earliest year of a DATE or TIMESTAMP. The range is that of the `time` crate, which `partiql-value`'s
+/// datetimes use, so every item datetime converts to one.
 pub const MIN_YEAR: i16 = -9999;
 
 /// The latest year of a DATE or TIMESTAMP.

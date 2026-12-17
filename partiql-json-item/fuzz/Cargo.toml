@@ -1,12 +1,10 @@
 [package]
 name = "partiql-json-item-fuzz"
-authors.workspace = true
-homepage.workspace = true
-repository.workspace = true
+# Not published, so its version never moves with the crate's.
+version = "0.0.0"
 publish = false
 license = "Apache-2.0"
-version.workspace = true
-edition.workspace = true
+edition = "2021"
 
 [package.metadata]
 cargo-fuzz = true
@@ -20,13 +18,6 @@ path = ".."
 # Prevent this from interfering with workspaces
 [workspace]
 members = ["."]
-
-[workspace.package]
-authors = ["PartiQL Team <partiql-team@amazon.com>"]
-homepage = "https://github.com/partiql/partiql-lang-rust"
-repository = "https://github.com/partiql/partiql-lang-rust"
-version = "0.15.0"
-edition = "2021"
 
 [[bin]]
 name = "fuzz_validate"

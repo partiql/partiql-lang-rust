@@ -8,7 +8,7 @@ use crate::{MAX_DEPTH, MAX_TAPE_BYTES, TAPE_VERSION};
 ///
 /// A view made by [`JsonView::validate`] or taken from a [`JsonItem`](crate::JsonItem) holds a valid node. A view
 /// made by [`JsonView::from_trusted`] may not. Every accessor is safe on any bytes: it returns `None` or stops
-/// early, and never panics, hangs or allocates more than its input.
+/// early, and never panics or hangs. An iterator never allocates more than its input.
 #[derive(Clone, Copy)]
 pub struct JsonView<'a> {
     node: &'a [u8],

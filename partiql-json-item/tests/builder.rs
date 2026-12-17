@@ -105,6 +105,7 @@ fn the_size_cap_stops_the_write_that_would_pass_it() {
     );
     b.begin_object().expect("10 bytes");
     assert_eq!(Err(BuildError::TapeSize { max: 16 }), b.key("ab"));
+    b.reset();
     assert_eq!(
         Err(BuildError::TapeSize { max: 16 }),
         b.item(JsonView::from_trusted(&[0x01; 100]))
@@ -280,6 +281,11 @@ fn misuse_is_an_error() {
     misuse(&|b| {
         b.null()?;
         b.null()
+    });
+    // A misplaced item is refused before its bytes are read, so even bad bytes give Misuse.
+    misuse(&|b| {
+        b.begin_object()?;
+        b.item(JsonView::from_trusted(&[0xFF; 8]))
     });
     // Finish with an open container, or with no value.
     misuse(&|b| b.begin_array());

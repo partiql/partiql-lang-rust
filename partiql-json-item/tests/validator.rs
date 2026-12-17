@@ -333,6 +333,13 @@ fn hostile_trusted_tapes() {
     assert_eq!(0, v.elements().count());
     poke(v);
 
+    // An EXACT node whose digits are UTF-8 but not ASCII digits: "aé" with scale 1.
+    let mut exact = vec![0x07, 0, 1, 0, 3, 0, 3, 0];
+    exact.extend_from_slice("aé".as_bytes());
+    let v = JsonView::from_trusted(&exact);
+    assert_eq!(None, v.scalar());
+    poke(v);
+
     // Nesting past 255 stops every walk at the depth cap.
     let mut deep = vec![0x01];
     for _ in 0..1000 {
