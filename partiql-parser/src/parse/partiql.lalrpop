@@ -1614,12 +1614,18 @@ WindowPartitionBy: Vec<Box<ast::Expr>> = {
 
 ExprTerm: Synth<ast::Expr> = {
     <s:SubQuery> => Synth::parenthesized(s),
-    // Graph element functions and predicates (SQL/PGQ §6.6, §8.5, §8.6, §8.8). The arguments
+    // Graph functions and predicates (SQL/PGQ §6.6, §6.10, §8.5, §8.6, §8.8). The arguments
     // are expressions so that the graph analysis pass can say what is wrong with one that is
-    // not an element variable.
+    // not the kind of variable it takes.
     <lo:@L> "ELEMENT_ID" "(" <arg:ExprQuery> ")" <hi:@R> =>
         Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
             func: ast::GraphElementFn::ElementId,
+            args: vec![arg],
+        }, lo..hi))),
+    // SQL/PGQ §6.10: the number of edges of a path variable's path.
+    <lo:@L> "PATH_LENGTH" "(" <arg:ExprQuery> ")" <hi:@R> =>
+        Synth::empty(ast::Expr::GraphElementCall(state.node(ast::GraphElementCall {
+            func: ast::GraphElementFn::PathLength,
             args: vec![arg],
         }, lo..hi))),
     <lo:@L> "SAME" "(" <args:CommaSepStar<ExprQuery>> ")" <hi:@R> =>? {

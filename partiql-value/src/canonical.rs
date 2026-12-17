@@ -192,15 +192,6 @@ impl<'a> View<'a> {
     }
 }
 
-/// `DateTime`'s ordering puts times with different offsets but the same instant together;
-/// break the tie by offset, so that `Equal` means `==` (and so equal hashes).
-fn datetime_cmp(l: &DateTime, r: &DateTime) -> Ordering {
-    l.cmp(r).then_with(|| match (l, r) {
-        (DateTime::TimeWithTz(_, lo), DateTime::TimeWithTz(_, ro)) => lo.cmp(ro),
-        _ => Ordering::Equal,
-    })
-}
-
 fn seq_cmp<'a>(l: impl Iterator<Item = &'a Value>, r: impl Iterator<Item = &'a Value>) -> Ordering {
     let mut l = l;
     let mut r = r;
@@ -326,7 +317,9 @@ pub(crate) fn view_cmp(lv: &View<'_>, rv: &View<'_>) -> Ordering {
     match (lv, rv) {
         (View::Boolean(a), View::Boolean(b)) => a.cmp(b),
         (View::Num(a), View::Num(b)) => num_cmp(*a, *b),
-        (View::DateTime(a), View::DateTime(b)) => datetime_cmp(a, b),
+        // `DateTime`'s order is `Equal` exactly when `==`, which its `Hash` follows: a time or
+        // timestamp with a time zone by its time in UTC, whatever its offset.
+        (View::DateTime(a), View::DateTime(b)) => a.cmp(b),
         // Equal exactly when `==` (same kind and amount), as `Interval`'s `Ord` and `Hash` are.
         (View::Interval(a), View::Interval(b)) => a.cmp(b),
         (View::String(a), View::String(b)) => a.cmp(b),

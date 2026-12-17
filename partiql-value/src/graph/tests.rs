@@ -416,18 +416,8 @@ fn datetimes_with_offsets() {
         ))))
     };
     assert_equal(&t(1, 0), &t(1, 0));
-    // `DateTime`'s ordering puts these together; they are still different values.
-    assert_eq!(
-        DateTime::from_hms_nano_tz(1, 0, 0, 0, Some(1), None).cmp(&DateTime::from_hms_nano_tz(
-            2,
-            0,
-            0,
-            0,
-            Some(0),
-            None
-        )),
-        Ordering::Equal
-    );
+    // The same time in UTC with different offsets.
+    assert_equal(&t(1, 1), &t(0, 0));
     assert_unequal(&t(1, 1), &t(2, 0));
 }
 

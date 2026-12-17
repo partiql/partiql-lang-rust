@@ -254,12 +254,16 @@ fn datetime_literals() {
         lit("TIME WITHOUT TIME ZONE '12:30:00'").1,
         of(Static::Time(6))
     );
-    assert_eq!(
+    // `==` compares a zoned value by UTC only; Debug also shows the local time and offset.
+    let same = |l: (Value, PartiqlShape), r: (Value, PartiqlShape)| {
+        assert_eq!(format!("{l:?}"), format!("{r:?}"));
+    };
+    same(
         lit("TIME WITH TIME ZONE '12:30:00+01:00'"),
         (
             Value::from(DateTime::from_hms_nano_tz(12, 30, 0, 0, Some(1), Some(0))),
-            of(Static::TimeTz(6))
-        )
+            of(Static::TimeTz(6)),
+        ),
     );
     assert_eq!(lit("TIME '12:30:00-01:00'").1, of(Static::TimeTz(6)));
     assert_eq!(
@@ -271,7 +275,7 @@ fn datetime_literals() {
             of(Static::Timestamp(6))
         )
     );
-    assert_eq!(
+    same(
         lit("TIMESTAMP(0) WITH TIME ZONE '2024-01-01 00:00:00+00:00'"),
         (
             Value::from(DateTime::from_ymdhms_nano_offset_minutes(
@@ -282,10 +286,10 @@ fn datetime_literals() {
                 0,
                 0,
                 0,
-                Some(0)
+                Some(0),
             )),
-            of(Static::TimestampTz(0))
-        )
+            of(Static::TimestampTz(0)),
+        ),
     );
     assert_eq!(
         lit("TIMESTAMP '2024-01-01 00:00:00+05:45'").1,
