@@ -2552,3 +2552,58 @@ fn a_hand_built_path_variable_is_refused() {
         }
     }
 }
+
+#[test]
+fn graph_pattern_where_on_one_node_in_other_shapes() {
+    // #869: the graph pattern WHERE of a one-node path moves into the node's filter. It can
+    // read an earlier FROM item, as the element WHERE can (#852).
+    let scott = "<< { 'o': 'Scott' } >>";
+    assert_rows(
+        gpml_rows(
+            "SELECT x.owner AS o FROM << {'o': 'Scott'} >> AS t, (g MATCH (x) WHERE x.owner = t.o)",
+        ),
+        scott,
+    );
+    assert_rows(
+        gpml_rows(
+            "SELECT r.o FROM << {'o': 'Scott'} >> AS t, \
+             GRAPH_TABLE (g MATCH (x) WHERE x.owner = t.o COLUMNS (x.owner AS o)) AS r",
+        ),
+        scott,
+    );
+    // A predicate on an absent attribute keeps no node. This is permissive mode only: strict
+    // mode should raise an error on the absent attribute (§4.1), which #878 adds.
+    for query in [
+        "SELECT * FROM GRAPH_TABLE (g MATCH (x) WHERE x.nope = 'Jay' COLUMNS (x.owner AS o)) AS r",
+        "SELECT x.owner AS o FROM (g MATCH (x) WHERE x.nope = 'Jay')",
+    ] {
+        let rows = run_graph_query(GPML, mode(false), query).expect("permissive");
+        assert_rows(rows.to_string(), "<<  >>");
+    }
+    // A NULL predicate keeps no node either, in both modes.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) WHERE x.owner = NULL COLUMNS (x.owner AS o)) AS r",
+        ),
+        "<<  >>",
+    );
+    assert_rows(
+        gpml_rows("SELECT x.owner AS o FROM (g MATCH (x) WHERE x.owner = NULL)"),
+        "<<  >>",
+    );
+    // Adjacent node patterns that fold into one node keep both filters and the WHERE.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x)(x WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike') \
+             COLUMNS (x.owner AS o)) AS r",
+        ),
+        "<< { 'o': 'Mike' } >>",
+    );
+    // A one-node path with a path mode keeps the WHERE.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH TRAIL (x) WHERE x.owner = 'Jay' COLUMNS (x.owner AS o)) AS r",
+        ),
+        "<< { 'o': 'Jay' } >>",
+    );
+}
