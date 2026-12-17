@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-value: `PartialEq` and `Hash` on `DateTime`, and so on `Value`, follow its order: two `TIME WITH TIME ZONE` values at the same UTC time are now `==` whatever their offsets ([#876](https://github.com/partiql/partiql-lang-rust/issues/876)).
 - *BREAKING* partiql-value: a new `Value::Interval(Box<Interval>)` variant holds an interval value (`partiql_value::Interval`, a year-month interval of months or a day-time interval of nanoseconds; `IntervalKind`). `Value` is `#[non_exhaustive]`, but code that matched every variant with a wildcard now sends intervals to that arm. `Value`'s order puts intervals after datetimes and before strings ([#765](https://github.com/partiql/partiql-lang-rust/issues/765)).
 - *BREAKING* partiql-logical: new `Lit::DateTime(DateTime)` and `Lit::Interval(Interval)` literals, and `ValueExpr::OverlapsExpr(OverlapsExpr { lhs, rhs })` (`OverlapsExpr` is `#[non_exhaustive]`, built with `OverlapsExpr::new`); a serialized plan may hold them. `From<Value> for Lit` converts datetimes and intervals, where it panicked for a datetime ([#765](https://github.com/partiql/partiql-lang-rust/issues/765)).
 - *BREAKING* partiql-extension-ion: in PartiQL-encoded Ion, structs annotated `$interval_ym` or `$interval_dt` (the partiql-tests form) now decode to an interval instead of a struct, and intervals encode to that form; plain Ion cannot encode an interval ([#765](https://github.com/partiql/partiql-lang-rust/issues/765)).

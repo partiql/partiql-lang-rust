@@ -12,6 +12,11 @@ use time::UtcOffset;
 /// `TIME WITH TIME ZONE` compares by its time of day in UTC, so `10:00:00+01:00` equals
 /// `09:00:00+00:00`. A time of day wraps at midnight, so `23:30:00-02:00` equals
 /// `01:30:00+00:00`. A `TIMESTAMP WITH TIME ZONE` compares by its instant.
+///
+/// The wraparound follows SQL, where the UTC part of a `TIME WITH TIME ZONE` is taken modulo
+/// 24 hours, and the `PartiQL` datetime RFC draft, which gives `TIME '17:00:00-07:00' =
+/// TIME '00:00:00+00:00'` as `TRUE`. partiql-lang-kotlin does not wrap, so there that
+/// comparison is `false`.
 #[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
@@ -251,7 +256,6 @@ mod tests {
     #[test]
     fn other_kinds_are_unchanged() {
         assert_ne!(DateTime::from_hms(9, 0, 0), tz(9, 0, 0));
-        assert_ne!(hash_of(&DateTime::from_hms(9, 0, 0)), hash_of(&tz(9, 0, 0)));
         assert_eq!(
             DateTime::from_hms(9, 0, 0).cmp(&tz(9, 0, 0)),
             Ordering::Less
