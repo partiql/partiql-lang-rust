@@ -901,6 +901,33 @@ fn pretty_insert() {
     );
 }
 
+#[test]
+fn pretty_property_graph_ddl() {
+    pretty_print_test(
+        "pretty_create_property_graph",
+        "CREATE PROPERTY GRAPH shop \
+           VERTEX TABLES ( \
+             customers KEY (id) LABEL Customer PROPERTIES ARE ALL COLUMNS EXCEPT (card), \
+             orders KEY (id) LABEL Purchase PROPERTIES (id, placed_at, total AS amount), \
+             (SELECT o.id AS order_id, i.sku FROM orders AS o, o.items AS i) AS item \
+               KEY (order_id, sku) DEFAULT LABEL LABEL Item NO PROPERTIES \
+           ) \
+           EDGE TABLES ( \
+             orders AS placed KEY (id) \
+               SOURCE KEY (customer_id) REFERENCES customers (id) \
+               DESTINATION KEY (id) REFERENCES orders (id) LABEL Placed NO PROPERTIES \
+           )",
+    );
+    pretty_print_test(
+        "pretty_create_property_graph_empty",
+        "CREATE PROPERTY GRAPH g",
+    );
+    pretty_print_test(
+        "pretty_drop_property_graph",
+        "DROP PROPERTY GRAPH g RESTRICT",
+    );
+}
+
 // A string value with a quote in it prints as a PartiQL string literal, with the quote
 // doubled, and that text parses back.
 #[test]

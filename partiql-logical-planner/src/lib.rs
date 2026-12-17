@@ -13,6 +13,7 @@ use partiql_catalog::catalog::SharedCatalog;
 mod builtins;
 mod functions;
 mod graph;
+mod graph_ddl;
 mod lower;
 mod typer;
 
@@ -78,6 +79,12 @@ impl<'c> LogicalPlanner<'c> {
                         })
                     }
                 }
+            }
+            ast::Statement::Ddl(ast::DdlOp::CreatePropertyGraph(create)) => {
+                Err(graph_ddl::lower_create_property_graph(create))
+            }
+            ast::Statement::Ddl(ast::DdlOp::DropPropertyGraph(drop)) => {
+                Err(graph_ddl::lower_drop_property_graph(drop))
             }
             ast::Statement::Ddl(_) => Err(ddl_not_yet_implemented()),
             ast::Statement::Dml(dml) => match &dml.op {

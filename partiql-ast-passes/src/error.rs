@@ -51,6 +51,11 @@ pub enum AstTransformError {
     #[error("{0}")]
     InvalidGraphTable(String),
 
+    /// Indicates a `CREATE PROPERTY GRAPH` or `DROP PROPERTY GRAPH` that breaks a rule of
+    /// SQL/PGQ, or needs a clause the catalog cannot infer.
+    #[error("{0}")]
+    InvalidPropertyGraph(String),
+
     /// Indicates that a `HAVING` clause was provided without a `GROUP BY`
     #[error("HAVING clause provided without GROUP BY")]
     HavingWithoutGroupBy,

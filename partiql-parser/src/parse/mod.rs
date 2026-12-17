@@ -4228,6 +4228,353 @@ mod tests {
         }
     }
 
+    mod property_graph_ddl {
+        use super::*;
+        use partiql_common::pretty::ToPretty;
+
+        /// The `DdlOp` of the statement parsed from `q`.
+        fn ddl(q: &str) -> ast::DdlOp {
+            match parse!(q).node {
+                ast::Statement::Ddl(op) => op,
+                other => panic!("{q}: not DDL: {other:?}"),
+            }
+        }
+
+        fn create(q: &str) -> ast::CreatePropertyGraph {
+            match ddl(q) {
+                ast::DdlOp::CreatePropertyGraph(c) => c,
+                other => panic!("{q}: not CREATE PROPERTY GRAPH: {other:?}"),
+            }
+        }
+
+        fn drop_graph(q: &str) -> ast::DropPropertyGraph {
+            match ddl(q) {
+                ast::DdlOp::DropPropertyGraph(d) => d,
+                other => panic!("{q}: not DROP PROPERTY GRAPH: {other:?}"),
+            }
+        }
+
+        fn names(v: &[ast::SymbolPrimitive]) -> Vec<&str> {
+            v.iter().map(|s| s.value.as_str()).collect()
+        }
+
+        /// Asserts that `q` pretty-prints, at several widths, to text that parses back to the
+        /// same tree, up to node ids.
+        fn round_trip(q: &str) {
+            let original = shape(q);
+            for width in [200, 80, 40, 10] {
+                let printed = parse!(q).to_pretty_string(width).unwrap();
+                assert_eq!(shape(&printed), original, "{q} -> {printed}");
+            }
+        }
+
+        const SHOP: &str = "CREATE PROPERTY GRAPH shop \
+            VERTEX TABLES ( \
+              customers KEY (id) LABEL Customer PROPERTIES ARE ALL COLUMNS EXCEPT (card), \
+              orders KEY (id) LABEL Purchase PROPERTIES (id, placed_at, total), \
+              (SELECT o.id AS order_id, i.sku, i.qty FROM orders AS o, o.items AS i) AS item \
+                KEY (order_id, sku) LABEL Item \
+            ) \
+            EDGE TABLES ( \
+              orders AS placed KEY (id) \
+                SOURCE KEY (customer_id) REFERENCES customers (id) \
+                DESTINATION KEY (id) REFERENCES orders (id) LABEL Placed NO PROPERTIES, \
+              (SELECT o.id AS order_id, i.sku FROM orders AS o, o.items AS i) AS contains \
+                KEY (order_id, sku) \
+                SOURCE KEY (order_id) REFERENCES orders (id) \
+                DESTINATION KEY (order_id, sku) REFERENCES item (order_id, sku) LABEL Contains \
+            )";
+
+        // The design's example uses every element table form but derived names.
+        #[test]
+        fn shop_example() {
+            let c = create(SHOP);
+            assert_eq!(c.name.value, "shop");
+            assert_eq!(c.vertex_tables.len(), 3);
+            assert_eq!(c.edge_tables.len(), 2);
+
+            let customers = &c.vertex_tables[0].node;
+            assert!(
+                matches!(&customers.source, ast::ElementTableSource::Table(t) if t.value == "customers")
+            );
+            assert_eq!(names(customers.key.as_ref().unwrap()), ["id"]);
+            match &customers.labels {
+                Some(ast::ElementLabels::Labels(labels)) => {
+                    assert_eq!(labels.len(), 1);
+                    assert_eq!(labels[0].label.as_ref().unwrap().value, "Customer");
+                    assert!(matches!(&labels[0].properties,
+                        Some(ast::ElementProperties::AllColumns { except }) if names(except) == ["card"]));
+                }
+                other => panic!("{other:?}"),
+            }
+
+            let item = &c.vertex_tables[2].node;
+            assert!(matches!(item.source, ast::ElementTableSource::Subquery(_)));
+            assert_eq!(item.alias.as_ref().unwrap().value, "item");
+            assert_eq!(names(item.key.as_ref().unwrap()), ["order_id", "sku"]);
+
+            let placed = &c.edge_tables[0].node;
+            assert_eq!(placed.alias.as_ref().unwrap().value, "placed");
+            let ends = placed.ends.as_ref().unwrap();
+            assert_eq!(names(ends.source.key.as_ref().unwrap()), ["customer_id"]);
+            assert_eq!(ends.source.alias.value, "customers");
+            assert_eq!(names(ends.source.columns.as_ref().unwrap()), ["id"]);
+            assert_eq!(ends.destination.alias.value, "orders");
+            match &placed.labels {
+                Some(ast::ElementLabels::Labels(labels)) => assert!(matches!(
+                    labels[0].properties,
+                    Some(ast::ElementProperties::NoProperties)
+                )),
+                other => panic!("{other:?}"),
+            }
+            round_trip(SHOP);
+        }
+
+        // §11.19 Format, one alternative at a time.
+        #[test]
+        fn format_alternatives_round_trip() {
+            for q in [
+                // G921: no content
+                "CREATE PROPERTY GRAPH g",
+                // vertex tables only, every properties form
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p AS q KEY (a, b))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) NO PROPERTIES)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) PROPERTIES ALL COLUMNS)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) PROPERTIES ALL COLUMNS EXCEPT (a, b))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) PROPERTIES (name, p.age + 1 AS next_age))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) LABEL Person)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) DEFAULT LABEL)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) DEFAULT LABEL PROPERTIES (name))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) LABEL A NO PROPERTIES LABEL B PROPERTIES (x) DEFAULT LABEL)",
+                // edges, with and without key clauses and referenced columns
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id)) EDGE TABLES \
+                    (k KEY (id) SOURCE KEY (src) REFERENCES p (id) DESTINATION KEY (dst) REFERENCES p (id))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id)) EDGE TABLES \
+                    (k SOURCE p DESTINATION p LABEL Knows PROPERTIES (since))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id)) EDGE TABLES \
+                    (k SOURCE p (id) DESTINATION KEY (dst) REFERENCES p)",
+                // quoted names stay case-sensitive
+                r#"CREATE PROPERTY GRAPH "G" VERTEX TABLES ("P" AS "Q" KEY ("Id") LABEL "L" PROPERTIES ("x" AS "Y"))"#,
+                // a subquery element table
+                "CREATE PROPERTY GRAPH g VERTEX TABLES ((SELECT VALUE x FROM t AS x WHERE x.a > 1) AS v KEY (a))",
+            ] {
+                round_trip(q);
+            }
+        }
+
+        // `NODE` and `RELATIONSHIP` mean `VERTEX` and `EDGE`, and `ARE` is noise.
+        #[test]
+        fn synonyms_and_are() {
+            let canonical = shape(
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) PROPERTIES ALL COLUMNS) \
+                 EDGE TABLES (k KEY (id) SOURCE p DESTINATION p)",
+            );
+            for q in [
+                "CREATE PROPERTY GRAPH g NODE TABLES (p KEY (id) PROPERTIES ARE ALL COLUMNS) \
+                 RELATIONSHIP TABLES (k KEY (id) SOURCE p DESTINATION p)",
+                "create property graph g vertex tables (p key (id) properties are all columns) \
+                 edge tables (k key (id) source p destination p)",
+            ] {
+                assert_eq!(shape(q), canonical, "{q}");
+            }
+        }
+
+        #[test]
+        fn empty_graph() {
+            let c = create("CREATE PROPERTY GRAPH g");
+            assert!(c.vertex_tables.is_empty() && c.edge_tables.is_empty());
+        }
+
+        // §11.27. The behavior is optional in the grammar so that lowering can ask for it.
+        #[test]
+        fn drop_property_graph() {
+            assert_eq!(
+                drop_graph("DROP PROPERTY GRAPH g RESTRICT").behavior,
+                Some(ast::DropBehavior::Restrict)
+            );
+            assert_eq!(
+                drop_graph("drop property graph g cascade").behavior,
+                Some(ast::DropBehavior::Cascade)
+            );
+            assert_eq!(drop_graph("DROP PROPERTY GRAPH g").behavior, None);
+            // the graph name may be one of the words
+            assert_eq!(
+                drop_graph("DROP PROPERTY GRAPH restrict RESTRICT")
+                    .name
+                    .value,
+                "restrict"
+            );
+            assert_eq!(drop_graph("DROP PROPERTY GRAPH cascade").behavior, None);
+            for q in [
+                "DROP PROPERTY GRAPH g RESTRICT",
+                "DROP PROPERTY GRAPH g CASCADE",
+                "DROP PROPERTY GRAPH g",
+                r#"DROP PROPERTY GRAPH "Restrict" RESTRICT"#,
+            ] {
+                round_trip(q);
+            }
+        }
+
+        // The eight words are not reserved: outside the two statements they are names.
+        #[test]
+        fn words_stay_names_outside_the_ddl() {
+            for q in [
+                "SELECT t.key, t.source, t.default, t.drop, t.references, t.restrict, t.cascade, t.are FROM t",
+                "SELECT x AS key FROM t AS source",
+                "SELECT key, source, default, drop FROM t",
+                "SELECT x AS key FROM drop AS references",
+                "INSERT INTO source SELECT x AS key FROM t",
+                "CREATE TABLE key",
+                "CREATE TABLE source AS (SELECT t.key FROM t)",
+                "SELECT * FROM t WHERE v IS SOURCE OF e",
+                "SELECT * FROM t WHERE v IS NOT SOURCE OF e",
+                "SELECT drop FROM t",
+            ] {
+                parse!(q);
+                round_trip(q);
+            }
+            // `DROP` is not a statement on its own
+            assert!(parse_partiql("DROP TABLE t").is_err());
+        }
+
+        // Inside the DDL, the words are names in name positions and in expressions.
+        #[test]
+        fn words_as_names_inside_the_ddl() {
+            let c = create(
+                "CREATE PROPERTY GRAPH g VERTEX TABLES ( \
+                   key KEY (key) LABEL source PROPERTIES (key.key AS k, key.source, key.default AS drop), \
+                   references AS default KEY (id) LABEL default \
+                 ) EDGE TABLES ( \
+                   source AS restrict KEY (source) \
+                     SOURCE KEY (source) REFERENCES key (key) \
+                     DESTINATION key (key) \
+                     DEFAULT LABEL PROPERTIES ARE ALL COLUMNS EXCEPT (are, cascade) \
+                 )",
+            );
+            // a label name that is a non-reserved keyword is a name, and the words after it
+            // are in keyword positions
+            for q in [
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) LABEL destination DEFAULT LABEL)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) LABEL label DEFAULT LABEL)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) LABEL properties PROPERTIES ARE ALL COLUMNS)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) DEFAULT LABEL PROPERTIES ARE ALL COLUMNS LABEL source)",
+            ] {
+                round_trip(q);
+            }
+            let key = &c.vertex_tables[0].node;
+            assert!(matches!(&key.source, ast::ElementTableSource::Table(t) if t.value == "key"));
+            assert_eq!(names(key.key.as_ref().unwrap()), ["key"]);
+            match &key.labels {
+                Some(ast::ElementLabels::Labels(labels)) => {
+                    assert_eq!(labels[0].label.as_ref().unwrap().value, "source");
+                    match &labels[0].properties {
+                        Some(ast::ElementProperties::List(props)) => {
+                            assert_eq!(props.len(), 3);
+                            assert_eq!(props[2].name.as_ref().unwrap().value, "drop");
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+            let references = &c.vertex_tables[1].node;
+            assert!(
+                matches!(&references.source, ast::ElementTableSource::Table(t) if t.value == "references")
+            );
+            assert_eq!(references.alias.as_ref().unwrap().value, "default");
+
+            let source = &c.edge_tables[0].node;
+            assert!(
+                matches!(&source.source, ast::ElementTableSource::Table(t) if t.value == "source")
+            );
+            assert_eq!(source.alias.as_ref().unwrap().value, "restrict");
+            let ends = source.ends.as_ref().unwrap();
+            assert_eq!(names(ends.source.key.as_ref().unwrap()), ["source"]);
+            assert_eq!(ends.source.alias.value, "key");
+            // `DESTINATION key (key)`: a vertex alias `key` with referenced columns, no KEY clause
+            assert_eq!(ends.destination.key, None);
+            assert_eq!(ends.destination.alias.value, "key");
+            assert_eq!(names(ends.destination.columns.as_ref().unwrap()), ["key"]);
+        }
+
+        // A quoted word is always a name.
+        #[test]
+        fn quoted_words_are_names() {
+            let c = create(
+                r#"CREATE PROPERTY GRAPH g VERTEX TABLES ("key" KEY ("key") LABEL "default")"#,
+            );
+            let t = &c.vertex_tables[0].node;
+            assert!(matches!(&t.source, ast::ElementTableSource::Table(n) if n.value == "key"));
+            assert!(
+                parse_partiql(r#"CREATE PROPERTY GRAPH g VERTEX TABLES (p "KEY" (id))"#).is_err()
+            );
+            assert!(parse_partiql(r#"DROP PROPERTY GRAPH g "RESTRICT""#).is_err());
+        }
+
+        // The DDL mode ends with its statement.
+        #[test]
+        fn statement_lists() {
+            let statements = super::super::parse_partiql_statements(
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id)); \
+                 SELECT x AS key FROM source; \
+                 DROP PROPERTY GRAPH g RESTRICT; \
+                 INSERT INTO source SELECT t.default FROM t",
+            )
+            .unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(statements.statements.len(), 4);
+        }
+
+        // A visitor reaches the property expressions and the element subqueries.
+        #[test]
+        fn visitor_reaches_expressions() {
+            use partiql_ast::visit::{Traverse, Visit, Visitor};
+            #[derive(Default)]
+            struct Refs(Vec<String>);
+            impl<'ast> Visitor<'ast> for Refs {
+                fn enter_var_ref(&mut self, v: &'ast ast::VarRef) -> Traverse {
+                    self.0.push(v.name.value.clone());
+                    Traverse::Continue
+                }
+            }
+            let stmt = parse!(
+                "CREATE PROPERTY GRAPH g VERTEX TABLES ( \
+                   p KEY (id) LABEL L PROPERTIES (a, b + 1 AS c), \
+                   (SELECT VALUE x FROM t AS x) AS v KEY (id) PROPERTIES (d) \
+                 )"
+            );
+            let mut refs = Refs::default();
+            stmt.visit(&mut refs);
+            assert_eq!(refs.0, ["a", "b", "x", "t", "d"]);
+        }
+
+        #[test]
+        fn syntax_errors() {
+            for q in [
+                "CREATE PROPERTY GRAPH g VERTEX TABLES ()",
+                "CREATE PROPERTY GRAPH g EDGE TABLES (k KEY (id) SOURCE p DESTINATION p)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY ())",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) SOURCE p)",
+                // §11.19 Format: a vertex table has no ends, and an edge table has both
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) SOURCE KEY (a) REFERENCES p (id) DESTINATION KEY (b) REFERENCES p (id))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) SOURCE p DESTINATION p)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id)) EDGE TABLES (k KEY (id))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id)) EDGE TABLES (k KEY (id) SOURCE p)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES ((SELECT * FROM t) KEY (id))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p PROPERTIES ALL COLUMNS EXCEPT ())",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p PROPERTIES ())",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p LABEL)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) SOURCE KEY (a) p DESTINATION p)",
+                "CREATE PROPERTY GRAPH",
+                "DROP PROPERTY GRAPH g RESTRICT CASCADE",
+                "DROP PROPERTY GRAPH",
+                "DROP GRAPH g",
+            ] {
+                assert!(parse_partiql(q).is_err(), "{q}");
+            }
+        }
+    }
+
     mod dml {
         use super::*;
 

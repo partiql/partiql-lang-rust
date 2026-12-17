@@ -78,6 +78,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - partiql-value: `GraphTopology`, `GraphBuilder<P>` with `with_payload_type()` and `build_parts()`, and `GraphPayload`, so payloads other than `Value` share one graph structure ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-eval: `EvaluationError::Graph` holds a graph error kind with no variant of its own, and is fatal when that kind is ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql-parser, partiql-ast: `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` parse and pretty-print (SQL/PGQ §11.19, §11.27). No keyword becomes reserved.
+- partiql-logical-planner: both statements report missing `KEY`, `KEY ... REFERENCES` or `RESTRICT`, then "not yet implemented"; `CASCADE` reports not yet implemented (G980).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] DATE | TIME | TIMESTAMP` lowers and evaluates; `IS TIME | TIMESTAMP WITH TIME ZONE` and `IS TIME | TIMESTAMP (p)` report `NotYetImplemented` ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `&` is the bitwise AND of two integers (new `partiql_logical::BinaryOp::BitwiseAnd`) ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).
 - partiql-logical-planner, partiql-eval, partiql-vm: the `OVERLAPS` predicate (SQL:2023 8.14) is lowered and evaluated by both evaluators ([#765](https://github.com/partiql/partiql-lang-rust/issues/765)); a period is an array `[a, b]`, a row value `(a, b)` or a bag of two values, a start datetime and an end datetime or an interval. Below a microsecond the VM's results can differ, as its datetimes hold microseconds.
