@@ -120,7 +120,12 @@ enum DdlPrev {
     CloseParen,
     Comma,
     As,
+    /// `LABEL`, before a label name.
     Label,
+    /// `DEFAULT`, before `LABEL`.
+    Default,
+    /// The `LABEL` of `DEFAULT LABEL`, which no name follows.
+    DefaultLabel,
     References,
     Source,
     Destination,
@@ -135,6 +140,7 @@ impl DdlPrev {
             Token::Comma => DdlPrev::Comma,
             Token::As => DdlPrev::As,
             Token::Label(_) => DdlPrev::Label,
+            Token::Default => DdlPrev::Default,
             Token::References => DdlPrev::References,
             Token::Source => DdlPrev::Source,
             Token::Destination(_) => DdlPrev::Destination,
@@ -210,7 +216,15 @@ impl DdlContext {
                     self.prev = Some(DdlPrev::CloseParen);
                 }
             }
-            _ if self.depth <= 1 => self.prev = Some(DdlPrev::of(tok)),
+            _ if self.depth <= 1 => {
+                self.prev = Some(match (self.prev, DdlPrev::of(tok)) {
+                    (Some(DdlPrev::Default), DdlPrev::Label) => DdlPrev::DefaultLabel,
+                    // A label name may be a non-reserved keyword, as in `LABEL destination`;
+                    // it is a name, so the word after it is not in a name position.
+                    (Some(DdlPrev::Label), _) => DdlPrev::Other,
+                    (_, prev) => prev,
+                })
+            }
             _ => {}
         }
     }

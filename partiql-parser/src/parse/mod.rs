@@ -4292,6 +4292,16 @@ mod tests {
                      DEFAULT LABEL PROPERTIES ARE ALL COLUMNS EXCEPT (are, cascade) \
                  )",
             );
+            // a label name that is a non-reserved keyword is a name, and the words after it
+            // are in keyword positions
+            for q in [
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) LABEL destination DEFAULT LABEL)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) LABEL label DEFAULT LABEL)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) LABEL properties PROPERTIES ARE ALL COLUMNS)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) DEFAULT LABEL PROPERTIES ARE ALL COLUMNS LABEL source)",
+            ] {
+                round_trip(q);
+            }
             let key = &c.vertex_tables[0].node;
             assert!(matches!(&key.source, ast::ElementTableSource::Table(t) if t.value == "key"));
             assert_eq!(names(key.key.as_ref().unwrap()), ["key"]);
@@ -4385,6 +4395,11 @@ mod tests {
                 "CREATE PROPERTY GRAPH g EDGE TABLES (k KEY (id) SOURCE p DESTINATION p)",
                 "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY ())",
                 "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) SOURCE p)",
+                // §11.19 Format: a vertex table has no ends, and an edge table has both
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) SOURCE KEY (a) REFERENCES p (id) DESTINATION KEY (b) REFERENCES p (id))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) SOURCE p DESTINATION p)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id)) EDGE TABLES (k KEY (id))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id)) EDGE TABLES (k KEY (id) SOURCE p)",
                 "CREATE PROPERTY GRAPH g VERTEX TABLES ((SELECT * FROM t) KEY (id))",
                 "CREATE PROPERTY GRAPH g VERTEX TABLES (p PROPERTIES ALL COLUMNS EXCEPT ())",
                 "CREATE PROPERTY GRAPH g VERTEX TABLES (p PROPERTIES ())",

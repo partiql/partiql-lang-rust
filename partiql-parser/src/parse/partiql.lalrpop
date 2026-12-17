@@ -102,24 +102,39 @@ CreatePropertyGraph: ast::CreatePropertyGraph = {
 
 #[inline]
 PropertyGraphContent: (Vec<ast::AstNode<ast::ElementTable>>, Vec<ast::AstNode<ast::ElementTable>>) = {
-    GraphVertexSynonym "TABLES" "(" <v:CommaSepPlus<ElementTableDefinition>> ")" <e:EdgeTablesClause?>
+    GraphVertexSynonym "TABLES" "(" <v:CommaSepPlus<ElementTableDefinition<NoEdgeEnds>>> ")" <e:EdgeTablesClause?>
         => (v, e.unwrap_or_default()),
 }
 
 #[inline]
 EdgeTablesClause: Vec<ast::AstNode<ast::ElementTable>> = {
-    GraphEdgeSynonym "TABLES" "(" <CommaSepPlus<ElementTableDefinition>> ")",
+    GraphEdgeSynonym "TABLES" "(" <CommaSepPlus<ElementTableDefinition<EdgeEnds>>> ")",
 }
 
-ElementTableDefinition: ast::AstNode<ast::ElementTable> = {
+// A vertex table has no SOURCE or DESTINATION, and an edge table has both (§11.19 Format).
+ElementTableDefinition<Ends>: ast::AstNode<ast::ElementTable> = {
     <lo:@L> <name:SymbolPrimitive> <alias:("AS" <SymbolPrimitive>)?> <key:ElementTableKeyClause?>
-        <ends:EdgeEndsClause?> <labels:ElementLabelsClause?> <hi:@R> => state.node(ast::ElementTable {
+        <ends:Ends> <labels:ElementLabelsClause?> <hi:@R> => state.node(ast::ElementTable {
             source: ast::ElementTableSource::Table(name), alias, key, ends, labels,
         }, lo..hi),
+    // `WITH` inside the subquery is not supported yet; the tree has room for it.
     <lo:@L> "(" <query:Query> ")" "AS" <alias:SymbolPrimitive> <key:ElementTableKeyClause?>
-        <ends:EdgeEndsClause?> <labels:ElementLabelsClause?> <hi:@R> => state.node(ast::ElementTable {
-            source: ast::ElementTableSource::Subquery(Box::new(query)), alias: Some(alias), key, ends, labels,
-        }, lo..hi),
+        <ends:Ends> <labels:ElementLabelsClause?> <hi:@R> => {
+            let query = state.node(ast::TopLevelQuery { with: None, query }, lo..hi);
+            state.node(ast::ElementTable {
+                source: ast::ElementTableSource::Subquery(Box::new(query)), alias: Some(alias), key, ends, labels,
+            }, lo..hi)
+        },
+}
+
+#[inline]
+NoEdgeEnds: Option<ast::EdgeEnds> = {
+    => None,
+}
+
+#[inline]
+EdgeEnds: Option<ast::EdgeEnds> = {
+    <EdgeEndsClause> => Some(<>),
 }
 
 #[inline]

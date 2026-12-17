@@ -119,7 +119,9 @@ fn category(tok: &Token<'_>) -> Category {
         | PropertyExists | Same | IgnoreNulls | RespectNulls | IsLabeled | IsNotLabeled
         | IsDirected | IsNotDirected | IsSourceOf | IsNotSourceOf | IsDestinationOf
         | IsNotDestinationOf => Category::Keyword,
-        // The raw lexer never makes these: `KeywordJoinLexer` joins them inside property graph DDL.
+        // Unreachable: the raw lexer never makes these, since `KeywordJoinLexer` joins them only
+        // inside property graph DDL. So the REPL shows `KEY`, `SOURCE` or `DROP` there as plain
+        // identifiers; an accepted gap until highlighting runs through `KeywordJoinLexer`.
         Drop | Key | References | Source | Restrict | Cascade | Default | Are => {
             Category::NonReservedKeyword
         }

@@ -5,7 +5,7 @@
 //! Format where a friendlier error helps, such as a subquery element table without `KEY` or a
 //! `DROP` without `RESTRICT`; lowering rejects those with a message that names the fix.
 
-use crate::ast::{AstNode, Expr, Query, SymbolPrimitive};
+use crate::ast::{AstNode, Expr, SymbolPrimitive, TopLevelQuery};
 use partiql_ast_macros::Visit;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,8 @@ pub struct ElementTable {
     /// `KEY ( <column name list> )`.
     #[visit(skip)]
     pub key: Option<Vec<SymbolPrimitive>>,
-    /// `SOURCE ... DESTINATION ...`, which come together or not at all.
+    /// `SOURCE ... DESTINATION ...`. The parser sets it on every edge table and on no vertex
+    /// table.
     #[visit(skip)]
     pub ends: Option<EdgeEnds>,
     /// The `<element table label and properties clause>`, when given.
@@ -73,8 +74,9 @@ pub enum ElementTableSource {
     /// `<element table name>`.
     #[visit(skip)]
     Table(SymbolPrimitive),
-    /// `( <query expression> )`, a `<table subquery>` (feature G923).
-    Subquery(Box<AstNode<Query>>),
+    /// `( <query expression> )`, a `<table subquery>` (feature G923). The parser does not yet
+    /// accept a `WITH` clause here, so `with` is `None` in a parsed tree.
+    Subquery(Box<AstNode<TopLevelQuery>>),
 }
 
 /// The `<source vertex table>` and `<destination vertex table>` of an edge table.

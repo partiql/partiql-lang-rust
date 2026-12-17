@@ -83,11 +83,16 @@ impl PrettyDoc for CreatePropertyGraph {
             .text("CREATE PROPERTY GRAPH")
             .append(arena.space())
             .append(name.pretty_doc(arena));
-        // A graph without vertex tables has no content (G921); edge tables need vertex tables.
-        if vertex_tables.is_empty() {
+        // A graph without tables has no content (G921). The parser builds no edge tables
+        // without vertex tables, but a hand-built tree can; its EDGE TABLES clause is printed,
+        // so the text fails to parse rather than mean another graph.
+        if vertex_tables.is_empty() && edge_tables.is_empty() {
             return head.group();
         }
-        let mut clauses = vec![element_tables("VERTEX", vertex_tables, arena)];
+        let mut clauses = vec![];
+        if !vertex_tables.is_empty() {
+            clauses.push(element_tables("VERTEX", vertex_tables, arena));
+        }
         if !edge_tables.is_empty() {
             clauses.push(element_tables("EDGE", edge_tables, arena));
         }
