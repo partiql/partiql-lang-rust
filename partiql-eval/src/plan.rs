@@ -802,11 +802,14 @@ impl<'c> EvaluatorPlanner<'c> {
                     ))),
                 )
             }
-            ValueExpr::DynamicLookup(lookups) => {
+            ValueExpr::DynamicLookup(candidates) => {
                 // Each candidate is a probe: one that finds no value is skipped for the next,
                 // so its path steps must not raise STRICT errors. The candidates are variable
-                // references and paths of one key on them, which the planner builds.
-                let lookups = lookups
+                // references and paths of one key on them, which the planner builds. When none
+                // has a value the lookup is MISSING, with no error: it cannot tell a name that
+                // nothing binds from a variable bound to MISSING, as `v` in
+                // `SELECT VALUE v FROM << MISSING >> AS v`.
+                let lookups = candidates
                     .iter()
                     .map(|lookup| self.plan_value::<false>(lookup))
                     .collect_vec();

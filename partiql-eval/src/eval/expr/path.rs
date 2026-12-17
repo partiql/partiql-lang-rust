@@ -84,13 +84,21 @@ fn as_int(v: &Value) -> Option<i64> {
 }
 
 impl EvalPathComponent {
-    /// The step as an error message shows it: `.name` or `[3]`, or `[expression]` for a step
-    /// whose key or index an expression computes.
-    fn text(&self) -> String {
+    /// The step as an error message shows it: `.name` for a key, and the index or the key in
+    /// brackets otherwise, as `[3]` or `['c']`. A computed key or index shows its value, so this
+    /// evaluates it again; it runs once, for the error.
+    fn text<'a, 'c>(
+        &'a self,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> String
+    where
+        'c: 'a,
+    {
         match self {
             EvalPathComponent::Key(_) | EvalPathComponent::Index(_) => format!("{self:?}"),
-            EvalPathComponent::KeyExpr(_) | EvalPathComponent::IndexExpr(_) => {
-                "[expression]".to_string()
+            EvalPathComponent::KeyExpr(e) | EvalPathComponent::IndexExpr(e) => {
+                format!("[{}]", e.evaluate(bindings, ctx))
             }
         }
     }
@@ -192,9 +200,16 @@ impl<const STRICT: bool> EvalExpr for BoundEvalPath<STRICT> {
     {
         let mut value = self.expr.evaluate(bindings, ctx);
         for step in &self.components {
-            let base = value.as_ref();
-            let null_base = matches!(base.category(), DatumCategoryRef::Null);
-            let base_type = value_type_name(base);
+            // Only the STRICT error reads these, so PERMISSIVE mode skips them.
+            let (null_base, base_type) = if STRICT {
+                let base = value.as_ref();
+                (
+                    matches!(base.category(), DatumCategoryRef::Null),
+                    value_type_name(base),
+                )
+            } else {
+                (false, "")
+            };
             let next = match value {
                 Cow::Borrowed(borrowed) => step.get_val(borrowed, bindings, ctx),
                 Cow::Owned(owned) => step.take_val(owned, bindings, ctx),
@@ -202,10 +217,12 @@ impl<const STRICT: bool> EvalExpr for BoundEvalPath<STRICT> {
             match next {
                 Some(next) => value = next,
                 None => {
-                    if STRICT && !null_base {
+                    // One error is enough to fail the query, so a step that fails on every row
+                    // of a large input adds only the first.
+                    if STRICT && !null_base && !ctx.has_errors() {
                         ctx.add_error(EvaluationError::IllegalState(format!(
                             "path step `{}` found no value in a value of type `{base_type}`",
-                            step.text()
+                            step.text(bindings, ctx)
                         )));
                     }
                     return Cow::Owned(Value::Missing);

@@ -85,11 +85,8 @@ fn an_index_out_of_range() {
     for (query, step) in [
         ("[1, 2, 3][3]", "[3]"),
         ("[][0]", "[0]"),
-        ("[1, 2, 3][-1]", "[expression]"),
-        (
-            "SELECT VALUE [1, 2][t.i] FROM << {'i': 2} >> AS t",
-            "[expression]",
-        ),
+        ("[1, 2, 3][-1]", "[-1]"),
+        ("SELECT VALUE [1, 2][t.i] FROM << {'i': 2} >> AS t", "[2]"),
     ] {
         let expected = if query.starts_with("SELECT") {
             literal("<< MISSING >>")
@@ -164,4 +161,12 @@ fn an_unqualified_name_is_still_looked_up() {
     let query = "SELECT a, x FROM << {'a': 1} >> AS t, << {'x': 2} >> AS u";
     assert_eq!(permissive(query), strict(query));
     assert_eq!(strict(query), literal("<< {'a': 1, 'x': 2} >>"));
+    // When no candidate has a value, the name is MISSING in both modes, with no error, where
+    // the qualified `t.b` is a Strict error. The lookup cannot tell a name that nothing binds
+    // from a variable bound to MISSING, which is not an error.
+    let query = "SELECT b FROM << {'a': 1} >> AS t";
+    assert_eq!(permissive(query), literal("<< {} >>"));
+    assert_eq!(strict(query), literal("<< {} >>"));
+    let query = "SELECT VALUE [v] FROM << MISSING >> AS v";
+    assert_eq!(permissive(query), strict(query));
 }
