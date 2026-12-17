@@ -534,6 +534,117 @@ fn hand_edited_graph_compares_without_panicking() {
     let _ = format!("{bad:?}");
 }
 
+/// `n` graphs of three nodes and two edges, each element added in reverse id order.
+fn many_graphs(n: usize) -> Vec<Graph> {
+    (0..n)
+        .map(|i| {
+            let i = i as i64;
+            graph(
+                GraphBuilder::new()
+                    .node("c", ["C"], Some(Value::from(i % 3)))
+                    .node("b", ["B", "A"], None)
+                    .node("a", NO_LABELS, Some(Value::from(i % 5)))
+                    .edge("f", "c", "a", ["F"], None, U)
+                    .edge("e", "a", "b", NO_LABELS, Some(Value::from(i % 2)), D),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn sorting_graphs_sorts_each_graph_once() {
+    let before = canonical::sorts();
+    let graphs = many_graphs(64);
+    assert_eq!(canonical::sorts() - before, 64);
+
+    let before = canonical::sorts();
+    let mut values: Vec<Value> = graphs.iter().cloned().map(Value::from).collect();
+    values.sort();
+    let distinct: HashSet<&Value> = values.iter().collect();
+    assert_eq!(distinct.len(), 30);
+    for pair in values.windows(2) {
+        assert_ne!(pair[0].cmp(&pair[1]), Ordering::Greater);
+    }
+    assert_eq!(canonical::sorts() - before, 0);
+}
+
+#[test]
+fn edits_that_reorder_elements_are_seen() {
+    let built = |b: GraphBuilder| b.build().unwrap();
+    // Renaming a node changes where it sorts.
+    let mut g = built(small());
+    g.nodes[0].id = "z".to_string();
+    let want = graph(
+        GraphBuilder::new()
+            .node("z", ["Person", "Admin"], Some(Value::from(1)))
+            .node("b", ["Person"], Some(Value::Null))
+            .node("c", NO_LABELS, None)
+            .edge("e1", "z", "b", ["Knows"], Some(Value::from("x")), D)
+            .edge("e2", "c", "b", NO_LABELS, None, U),
+    );
+    let before = canonical::sorts();
+    let g = Graph::from(g);
+    assert_equal(&g, &want);
+    assert!(canonical::sorts() > before);
+
+    // Moving an edge's triple between the directed and undirected lists.
+    let mut g = built(small());
+    let t = g.g_undir.pop().unwrap();
+    g.g_dir.push(t);
+    let want = graph(
+        GraphBuilder::new()
+            .node("a", ["Person", "Admin"], Some(Value::from(1)))
+            .node("b", ["Person"], Some(Value::Null))
+            .node("c", NO_LABELS, None)
+            .edge("e1", "a", "b", ["Knows"], Some(Value::from("x")), D)
+            .edge("e2", "c", "b", NO_LABELS, None, D),
+    );
+    assert_equal(&Graph::from(g), &want);
+
+    // Swapping two triples in place, so each edge's triple is somewhere else.
+    let mut g = built(
+        GraphBuilder::new()
+            .node("a", NO_LABELS, None)
+            .node("b", NO_LABELS, None)
+            .edge("e1", "a", "b", NO_LABELS, None, D)
+            .edge("e2", "b", "a", NO_LABELS, None, D),
+    );
+    g.g_dir.swap(0, 1);
+    let same = graph(
+        GraphBuilder::new()
+            .node("a", NO_LABELS, None)
+            .node("b", NO_LABELS, None)
+            .edge("e1", "a", "b", NO_LABELS, None, D)
+            .edge("e2", "b", "a", NO_LABELS, None, D),
+    );
+    assert_equal(&Graph::from(g), &same);
+
+    // Swapping two nodes keeps the graph equal only when the triples follow them.
+    let mut g = built(small());
+    g.nodes.swap(0, 2);
+    for t in g.g_dir.iter_mut().chain(g.g_undir.iter_mut()) {
+        for n in [&mut t.0, &mut t.2] {
+            n.0 = match n.0 {
+                0 => 2,
+                2 => 0,
+                x => x,
+            };
+        }
+    }
+    assert_equal(&Graph::from(g), &graph(small()));
+}
+
+#[test]
+fn edits_that_keep_the_order_need_no_sort() {
+    let mut g = small().build().unwrap();
+    g.nodes[1].value = Some(Value::from(2));
+    let (g, other) = (Graph::from(g), graph(small()));
+    let before = canonical::sorts();
+    assert_unequal(&g, &other);
+    let _ = hash_of(&g);
+    assert_eq!(canonical::sorts() - before, 0);
+}
+
 #[test]
 fn shared_graphs_are_equal() {
     let g = graph(small());
