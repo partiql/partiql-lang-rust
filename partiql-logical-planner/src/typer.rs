@@ -682,6 +682,40 @@ mod tests {
         struct_fields, PartiqlNoIdShapeBuilder, ShapeBuilderExtensions, StructType,
     };
 
+    // A datetime literal has a datetime type.
+    #[test]
+    fn datetime_literal() {
+        let mut bld = PartiqlNoIdShapeBuilder::default();
+        let schema = create_customer_schema(
+            false,
+            [StructField::new("id", type_int!(bld))].into(),
+            &mut bld,
+        );
+        let actual = type_query(
+            TypingMode::Strict,
+            "SELECT DATE '2021-02-28' AS d, TIME '12:30:45+05:00' AS t FROM customers",
+            TypeEnvEntry::new("customers", &[], schema),
+        )
+        .expect("Type")
+        .expect_static()
+        .expect("static");
+        let Static::Bag(b) = actual.ty() else {
+            panic!("a bag: {actual:?}");
+        };
+        let row = b.element_type().expect_struct().expect("a struct");
+        let fields: Vec<_> = row.fields().collect();
+        assert_eq!(fields.len(), 2, "{fields:?}");
+        for field in fields {
+            assert!(
+                matches!(
+                    field.ty().expect_static().map(|s| s.ty().clone()),
+                    Ok(Static::DateTime)
+                ),
+                "{field:?}"
+            );
+        }
+    }
+
     #[test]
     fn simple_sfw() {
         let mut bld = PartiqlNoIdShapeBuilder::default();

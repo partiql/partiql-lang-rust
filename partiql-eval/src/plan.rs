@@ -135,6 +135,7 @@ impl TryFrom<&BinaryOp> for EvalOpBinary {
             BinaryOp::Div => EvalOpBinary::Div,
             BinaryOp::Mod => EvalOpBinary::Mod,
             BinaryOp::Exp => EvalOpBinary::Exp,
+            BinaryOp::BitwiseAnd => EvalOpBinary::BitwiseAnd,
             BinaryOp::In => EvalOpBinary::In,
             _ => return Err(BindError::NotYetImplemented("binary operator".into())),
         })
@@ -719,11 +720,11 @@ impl<'c> EvaluatorPlanner<'c> {
             }
             ValueExpr::IsTypeExpr(i) => (
                 "is type",
-                Ok(Box::new(EvalIsTypeExpr {
-                    expr: self.plan_value::<{ STRICT }>(i.expr.as_ref()),
-                    is_type: i.is_type.clone(),
-                    invert: i.not,
-                }) as Box<dyn EvalExpr>),
+                Ok(Box::new(EvalIsTypeExpr::new(
+                    self.plan_value::<{ STRICT }>(i.expr.as_ref()),
+                    i.is_type.clone(),
+                    i.not,
+                )) as Box<dyn EvalExpr>),
             ),
             ValueExpr::CastExpr(c) => {
                 if !is_cast_target(&c.as_type) {
