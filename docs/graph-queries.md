@@ -113,6 +113,8 @@ give `graph has two elements with id 'a'`, and an edge to an unknown node `z` gi
 
 ### With `GraphBuilder`
 
+<!-- partiql/tests/graph_people.rs copies this graph. Keep the two in sync. -->
+
 `GraphBuilder` in `partiql-value` builds the same graph in code. `build` checks the ids and the
 edge ends and returns a `GraphBuildError` with the same messages.
 
@@ -837,8 +839,8 @@ evaluated, join rows built and probed, and the lists that aggregates read. The d
 (`partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS`).
 
 `BasicContext::with_max_graph_bindings` takes the `BasicContext` by value and returns a
-`GraphLimitContext` that wraps it with the given budget. `GraphLimitContext::inner` returns the
-wrapped `BasicContext`. In `run` above, build the context like this:
+`GraphLimitContext` that wraps it with the given budget. `GraphLimitContext::inner` returns a
+reference to the wrapped `BasicContext`. In `run` above, build the context like this:
 
 ```rust
 let ctx = BasicContext::new(tuple![("g", graph)].into(), sys).with_max_graph_bindings(30);
@@ -972,14 +974,15 @@ All but the last error come from planning (`LogicalPlanner::lower`), before the 
 | `(g MATCH p = (a) -> (b))` | ``Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))` `` | Use `GRAPH_TABLE`. |
 | `('not a graph' MATCH (x))` | ``Illegal State: expected a graph, found `STRING` `` in `Strict` mode; `MISSING` in `Permissive` mode | Bind a graph value. |
 
-Two more things to check when a query returns fewer rows than you expect:
+Three more things to check when a query returns fewer rows than you expect:
 
 - Labels are case-sensitive, so `:person` does not match `Person`.
 - Unquoted variable names ignore case, so `(x) -> (X)` is one variable and matches only edges
   from a node to itself. Quoted names match exactly, so `("x") -> ("X")` is two variables.
-- With one name quoted and one not, the later occurrence decides. `("x") -> (X)` is one
-  variable, since the unquoted `X` ignores case. `(x) -> ("X")` is two, since the quoted `"X"`
-  must match exactly.
+- With one name quoted and one not, the result today depends on how the later occurrence is
+  written. `("x") -> (X)` is one variable, since the unquoted `X` ignores case. `(x) -> ("X")`
+  is two, since the quoted `"X"` must match exactly. This may change, so spell each variable the
+  same way every time.
 
 ## Coming soon
 

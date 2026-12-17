@@ -11,7 +11,8 @@ use crate::common::{compile, lower, parse};
 
 mod common;
 
-/// The graph of docs/graph-queries.md, as its `GraphBuilder` example builds it.
+/// The graph of docs/graph-queries.md, as its `GraphBuilder` example builds it. Keep the two in
+/// sync: a change to the example on the page does not change this copy.
 fn people_graph() -> Value {
     use EdgeDirection::{Directed, Undirected};
     let props = |t| Some(Value::from(t));
@@ -60,13 +61,10 @@ fn people_graph() -> Value {
 /// Runs `query` over the people graph, bound to `g`, with a graph budget of `limit`. On failure
 /// returns the message of every error, from whichever stage failed first.
 fn run(mode: EvaluationMode, query: &str, limit: usize) -> Result<Value, Vec<String>> {
-    let parsed =
-        parse(query).map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+    let parsed = parse(query).map_err(|e| messages(&e.errors))?;
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let lowered = lower(&catalog, &parsed)
-        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
-    let plan = compile(mode, &catalog, lowered)
-        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+    let lowered = lower(&catalog, &parsed).map_err(|e| messages(&e.errors))?;
+    let plan = compile(mode, &catalog, lowered).map_err(|e| messages(&e.errors))?;
     let sys = SystemContext {
         now: DateTime::from_system_now_utc(),
     };
@@ -74,10 +72,16 @@ fn run(mode: EvaluationMode, query: &str, limit: usize) -> Result<Value, Vec<Str
         BasicContext::new(tuple![("g", people_graph())].into(), sys).with_max_graph_bindings(limit);
     plan.execute(&ctx)
         .map(|r| sorted(r.result))
-        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect())
+        .map_err(|e| messages(&e.errors))
 }
 
-/// `value` with the elements of a bag in `Value`'s total order, since matches have no order.
+/// The message of each error.
+fn messages(errors: &[impl ToString]) -> Vec<String> {
+    errors.iter().map(ToString::to_string).collect()
+}
+
+/// `value` with the elements of a bag in `Value`'s total order. Bag equality already ignores
+/// order, so this only makes a failing assertion's two sides easier to compare.
 fn sorted(value: Value) -> Value {
     match value {
         Value::Bag(bag) => {
@@ -119,8 +123,9 @@ fn literal(expected: &str) -> Value {
     sorted(plan.execute(&ctx).expect("evaluate").result)
 }
 
+/// Asserts that `query` returns the rows of the literal `expected`, the same in both modes.
 #[track_caller]
-fn assert_rows(query: &str, expected: &str) {
+fn assert_query_rows(query: &str, expected: &str) {
     assert_eq!(rows(query), literal(expected), "`{query}`");
 }
 
@@ -175,6 +180,12 @@ fn path_mode_counts() {
     assert_eq!(back("TRAIL"), literal(six));
     assert_eq!(back("SIMPLE"), literal(six));
     assert_eq!(back("ACYCLIC"), literal("<<  >>"));
+    // "Writing a path mode": the `(g MATCH ...)` form, with `a.name = d.name` for `SAME(a, d)`,
+    // finds the same six.
+    assert_eq!(
+        rows("SELECT b.name AS b, c.name AS c FROM (g MATCH TRAIL (a WHERE a.name = 'Alice') - (b) - (c) - (d) WHERE a.name = d.name)"),
+        literal(six)
+    );
 }
 
 #[test]
@@ -198,11 +209,11 @@ fn simple_keeps_the_out_and_back_paths() {
 fn each_path_pattern_checks_its_own_mode() {
     // "Writing a path mode": in one ACYCLIC pattern two steps cannot return to Alice; split
     // into two ACYCLIC patterns, each step is checked on its own.
-    assert_rows(
+    assert_query_rows(
         "SELECT * FROM GRAPH_TABLE (g MATCH ACYCLIC (a WHERE a.name = 'Alice') - (b) - (c) WHERE SAME(a, c) COLUMNS (b.name AS b)) AS r",
         "<<  >>",
     );
-    assert_rows(
+    assert_query_rows(
         "SELECT * FROM GRAPH_TABLE (g MATCH ACYCLIC (a WHERE a.name = 'Alice') - (b), ACYCLIC (b) - (c) WHERE SAME(a, c) COLUMNS (b.name AS b)) AS r",
         "<< { 'b': 'Bob' }, { 'b': 'Carol' }, { 'b': 'Seattle' } >>",
     );
@@ -210,8 +221,8 @@ fn each_path_pattern_checks_its_own_mode() {
 
 #[test]
 fn quoted_and_unquoted_variable_names() {
-    // "Common errors": an unquoted name ignores case and a quoted one matches exactly, and the
-    // later occurrence decides. One variable needs a self loop, which this graph does not have;
+    // "Common errors": today an unquoted name ignores case and a quoted one matches exactly,
+    // and the later occurrence is compared with the earlier one as written. One variable needs a self loop, which this graph does not have;
     // two variables match the 5 directed edges.
     let count = |pattern: &str| {
         rows(&format!(
@@ -223,13 +234,15 @@ fn quoted_and_unquoted_variable_names() {
     assert_eq!(count(r#"("x") -> ("X")"#), literal("<< 5 >>"));
     assert_eq!(count(r#"("x") -> (X)"#), literal("<< 0 >>"));
     assert_eq!(count(r#"(x) -> ("X")"#), literal("<< 5 >>"));
+    assert_eq!(count(r#"(X) -> ("X")"#), literal("<< 0 >>"));
+    assert_eq!(count(r#"(X) -> ("x")"#), literal("<< 5 >>"));
 }
 
 #[test]
 fn path_length_inside_a_group_aggregate() {
     // PATH_LENGTH(p) inside an aggregate over a group variable reads the match's path: for
     // each element of `k`, its `since` plus the path's length.
-    assert_rows(
+    assert_query_rows(
         "SELECT * FROM GRAPH_TABLE (g MATCH p = (a WHERE a.name = 'Alice') -[k:Knows]->{1,2} (b) \
          COLUMNS (b.name AS b, SUM(k.since + PATH_LENGTH(p)) AS s)) AS r",
         "<< { 'b': 'Bob', 's': 2020 }, { 'b': 'Carol', 's': 4044 } >>",
@@ -270,14 +283,14 @@ fn planning_errors_in_the_common_errors_table() {
         );
     }
     // The fixes the table gives run.
-    assert_rows(
+    assert_query_rows(
         &gt(
             "TRAIL (a WHERE a.name = 'Alice') (-[:Knows]->)* (b)",
             "b.name AS b",
         ),
         "<< { 'b': 'Alice' }, { 'b': 'Bob' }, { 'b': 'Carol' } >>",
     );
-    assert_rows(
+    assert_query_rows(
         &gt(
             "TRAIL (a WHERE a.name = 'Alice') (() -[:Knows]-> ())* (b)",
             "b.name AS b",
