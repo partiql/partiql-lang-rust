@@ -252,9 +252,10 @@ jobs:
       - name: print markdown in run
         if: github.event_name == 'pull_request'
         run: cat ${{ env.COMPARISON_REPORT_NAME }} >> $GITHUB_STEP_SUMMARY
-      # (Informational) Compare this commit's legacy evaluator against `partiql-vm`. The full test lists go to the
-      # workflow summary; only the summary table and counts are appended to the PR comment, which keeps it well under
-      # GitHub's comment size limit.
+      # (Informational) Compare this commit's legacy evaluator against `partiql-vm`. The test lists go to the workflow
+      # summary, each capped at 50 names; only the summary table and counts are appended to the PR comment, which keeps
+      # it well under GitHub's comment size limit. Every name is in the two JSON reports compared; the legacy one is the
+      # `cts_report.json` file in this run's `artifact` artifact, and the partiql-vm one is not uploaded.
       - name: (Informational) Compare legacy and partiql-vm conformance reports
         if: github.event_name == 'pull_request'
         continue-on-error: true
@@ -268,7 +269,7 @@ jobs:
             echo ""
             echo "### partiql-vm conformance (informational, non-blocking)"
             echo ""
-            echo "Legacy evaluator vs. \`partiql-vm\` on this commit. Full test lists are in the workflow run summary."
+            echo "Legacy evaluator vs. \`partiql-vm\` on this commit. Test lists, at most 50 names each, are in the workflow run summary."
             echo ""
             sed -e '/^### Conformance comparison report/d' \
                 -e '/:interrobang:/,$d' \

@@ -8,11 +8,11 @@
 [![Conformance (partiql-eval)](https://img.shields.io/endpoint?url=https%3A%2F%2Fpartiql.org%2Fpartiql-lang-rust%2Fconformance%2Fpartiql-eval.json)](https://github.com/partiql/partiql-lang-rust/actions/workflows/ci_build_test.yml?query=branch%3Amain)
 [![Conformance (partiql-vm, experimental)](https://img.shields.io/endpoint?url=https%3A%2F%2Fpartiql.org%2Fpartiql-lang-rust%2Fconformance%2Fpartiql-vm.json)](https://github.com/partiql/partiql-lang-rust/actions/workflows/ci_build_test.yml?query=branch%3Amain)
 
-The conformance badges count the PartiQL conformance suite and part of the extended test data, which covers behavior
-beyond the specification (see [Extended Tests](partiql-conformance-tests/README.md#extended-tests)).
-
 A Rust implementation of [PartiQL][partiql], a SQL-compatible query language that also works with
 nested and semi-structured data.
+
+The conformance badges count the PartiQL conformance suite and part of the extended test data, which covers behavior
+beyond the specification (see [Extended Tests](partiql-conformance-tests/README.md#extended-tests)).
 
 ```sql
 SELECT e.name, p.title

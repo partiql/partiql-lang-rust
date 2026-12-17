@@ -9,7 +9,7 @@ use std::{env, fs};
 
 /// The most tests any list in the comparison report shows by name. A run that did not complete
 /// can miss thousands of tests, and the report is posted as a PR comment, which has a size limit;
-/// the rest of a list is a count that points at the full results.
+/// the rest of a list is a count that points at the two report files, which hold every name.
 const MAX_LISTED: usize = 50;
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -297,8 +297,7 @@ fn listed_section(heading: &str, names: &[&String]) -> String {
     if names.len() > MAX_LISTED {
         let _ = writeln!(
             section,
-            "- and {} more (every name is in the two conformance report JSON files compared here; \
-             CI uploads this run's as the `cts_report.json` artifact)",
+            "- and {} more (every name is in the two conformance report JSON files compared here)",
             names.len() - MAX_LISTED
         );
     }
