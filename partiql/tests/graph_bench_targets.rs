@@ -1,0 +1,67 @@
+//! Checks the pinned targets of the graph benchmarks (`benches/graph/mod.rs`), so a wrong count
+//! or a change in the generator fails here and not first in the benchmark job.
+
+#[path = "../benches/graph/mod.rs"]
+mod graph;
+
+use graph::{bindings, plan, run, target, GenGraph, Query, SCALES, TARGETS};
+
+#[test]
+fn every_query_has_one_target_per_scale_and_start() {
+    let mut expected = 0;
+    for edges in SCALES {
+        for query in Query::ALL {
+            for &start in query.starts() {
+                // `target` panics when the row is missing.
+                let t = target(edges, query, start);
+                assert!(t.budget >= 1_000_000, "{} {}", query.name(), start.name());
+                expected += 1;
+            }
+        }
+    }
+    assert_eq!(TARGETS.len(), expected, "TARGETS has a row no query uses");
+}
+
+/// At 10k edges, every pinned count equals the oracle and the count PartiQL returns, within
+/// the pinned budget. The larger scales are checked by the benchmark before it times them.
+#[test]
+fn the_10k_targets_match_the_oracle_and_partiql() {
+    let edges = SCALES[0];
+    let generated = GenGraph::generate(edges);
+    let starts = generated.starts();
+    let value = generated.to_value();
+    for query in Query::ALL {
+        for &start in query.starts() {
+            let t = target(edges, query, start);
+            let node = start.node(starts);
+            let name = format!("{} from {}", query.name(), start.name());
+            assert_eq!(query.oracle(&generated, node), t.expected, "oracle, {name}");
+            let (count, used) = run(&plan(&query.partiql(node)), bindings(&value), t.budget);
+            assert_eq!(count, t.expected, "PartiQL, {name}");
+            assert!(used <= t.budget, "{name} used {used} of {}", t.budget);
+        }
+    }
+}
+
+/// The generator is pinned: the sizes, start nodes and their degrees do not move.
+#[test]
+fn the_generator_is_pinned() {
+    for (edges, median, max, median_degree) in [
+        (10_000, 160, 0, 3),
+        (100_000, 1268, 0, 3),
+        (1_000_000, 9764, 0, 3),
+    ] {
+        let g = GenGraph::generate(edges);
+        let starts = g.starts();
+        let out = g.out_degrees();
+        assert_eq!((starts.median, starts.max), (median, max), "{edges} edges");
+        assert_eq!(out[median as usize], median_degree, "{edges} edges");
+        assert_eq!(
+            out[max as usize],
+            u64::from(graph::DEGREE_CAP),
+            "{edges} edges"
+        );
+        assert_eq!(g.nodes.len(), edges / graph::EDGES_PER_NODE);
+        assert_eq!(g.edges.len(), edges);
+    }
+}
