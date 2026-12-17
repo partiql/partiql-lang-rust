@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797467010735,
+  "lastUpdate": 1797482059427,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -70867,6 +70867,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 21347,
             "range": "± 43",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "122423248+XuechunHHH@users.noreply.github.com",
+            "name": "Xuechun Hua",
+            "username": "XuechunHHH"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "25a022a887fd4bd4603c427c14d9edc8324e3f19",
+          "message": "fix(graph): apply the pattern WHERE to single-node patterns (#873)\n\nA path pattern of one node planned as a node match and dropped the path's WHERE, so `MATCH (x) WHERE ...` returned every node. The planner now adds that WHERE to the node's own filter.\n\nFixes #869",
+          "timestamp": "2026-12-16T20:18:25-08:00",
+          "tree_id": "1e1a32ff4b9dc7d7c8a7a4283855042bed05c3a2",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/25a022a887fd4bd4603c427c14d9edc8324e3f19"
+        },
+        "date": 1797482055699,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 561663,
+            "range": "± 5188",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 868128,
+            "range": "± 6856",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 833226,
+            "range": "± 6043",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 863648,
+            "range": "± 5057",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 834760,
+            "range": "± 5048",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 864989,
+            "range": "± 5638",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 842538,
+            "range": "± 5686",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 873598,
+            "range": "± 5551",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 835598,
+            "range": "± 5831",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 867749,
+            "range": "± 5689",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1095246,
+            "range": "± 7971",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1413635,
+            "range": "± 8819",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1965055,
+            "range": "± 10031",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1246024,
+            "range": "± 9935",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1579979,
+            "range": "± 9543",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2135509,
+            "range": "± 13315",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4181,
+            "range": "± 38",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 39206,
+            "range": "± 308",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 77205,
+            "range": "± 635",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1186,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16245,
+            "range": "± 118",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 33054,
+            "range": "± 302",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 51305,
+            "range": "± 370",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 804628,
+            "range": "± 6336",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1630647,
+            "range": "± 11262",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13446582,
+            "range": "± 106121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 83377763,
+            "range": "± 948296",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 159775631,
+            "range": "± 875085",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 548657765,
+            "range": "± 3775955",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 418552539,
+            "range": "± 1723117",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8305,
+            "range": "± 89",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2462,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 299,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 611,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1920,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5757,
+            "range": "± 35",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 15008,
+            "range": "± 94",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 22144,
+            "range": "± 201",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 18245,
+            "range": "± 136",
             "unit": "ns/iter"
           }
         ]
