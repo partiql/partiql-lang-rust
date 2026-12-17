@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
 - partiql-parser, partiql-ast: `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` parse and pretty-print (SQL/PGQ §11.19, §11.27). No keyword becomes reserved.
 - partiql-logical-planner: both statements report missing `KEY`, `KEY ... REFERENCES` or `RESTRICT`, then "not yet implemented"; `CASCADE` reports not yet implemented (G980).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] DATE | TIME | TIMESTAMP` lowers and evaluates; `IS TIME | TIMESTAMP WITH TIME ZONE` and `IS TIME | TIMESTAMP (p)` report `NotYetImplemented` ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).

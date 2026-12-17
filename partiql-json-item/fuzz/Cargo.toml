@@ -1,0 +1,47 @@
+[package]
+name = "partiql-json-item-fuzz"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.partiql-json-item]
+path = ".."
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+[workspace.package]
+authors = ["PartiQL Team <partiql-team@amazon.com>"]
+homepage = "https://github.com/partiql/partiql-lang-rust"
+repository = "https://github.com/partiql/partiql-lang-rust"
+version = "0.15.0"
+edition = "2021"
+
+[[bin]]
+name = "fuzz_validate"
+path = "fuzz_targets/fuzz_validate.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_trusted"
+path = "fuzz_targets/fuzz_trusted.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_build"
+path = "fuzz_targets/fuzz_build.rs"
+test = false
+doc = false
