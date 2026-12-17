@@ -542,6 +542,44 @@ fn graph_table_columns_values() {
 }
 
 #[test]
+fn graph_pattern_where_on_one_node() {
+    // §10.4 GR 9)b): the graph pattern WHERE applies when the pattern is one node (#869).
+    let jay = "<< { 'o': 'Jay' } >>";
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) WHERE x.owner = 'Jay' COLUMNS (x.owner AS o)) AS r",
+        ),
+        jay,
+    );
+    assert_rows(
+        gpml_rows("SELECT x.owner AS o FROM (g MATCH (x) WHERE x.owner = 'Jay')"),
+        jay,
+    );
+    // The WHERE of a parenthesized path of one node applies too.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH ((x) WHERE x.owner = 'Jay') COLUMNS (x.owner AS o)) AS r",
+        ),
+        jay,
+    );
+    // The node's own WHERE and the graph pattern WHERE both apply.
+    let mike = "<< { 'o': 'Mike' } >>";
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike') \
+             COLUMNS (x.owner AS o)) AS r",
+        ),
+        mike,
+    );
+    assert_rows(
+        gpml_rows(
+            "SELECT x.owner AS o FROM (g MATCH (x WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike'))",
+        ),
+        mike,
+    );
+}
+
+#[test]
 fn graph_table_reads_earlier_from_items() {
     // §7.1 SR 1): the graph expression, the pattern's WHERE and COLUMNS can all read earlier
     // FROM items. An outer name in an element WHERE is not a pattern variable, so it is allowed.
