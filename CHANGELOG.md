@@ -8,17 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-value: `SimpleGraph` is a shared `GraphTopology` plus one payload per element, with private fields. Read it with `topology()`, `payload(elem)` and `payloads()` ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- *BREAKING* partiql-value: `GNodeId` and `GEdgeId`, and so `Step` and `EdgeEnds`, hold a private `u32`. Use `new(u32)` and `index()` ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- *BREAKING* partiql-value: `GLabelId(pub Spur)` and `GLabels` are replaced by `GLabelId(u32)` and the topology's sorted label table (`labels`, `label_id`, `label_name`) ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- *BREAKING* partiql-value: `GElem` and `GElem::new` are removed. Read ids and labels through `GraphTopology`, and payloads through `SimpleGraph` ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- *BREAKING* partiql-value: `GElemBinding::new` takes a `&GraphTopology`, an element and its payload, and `with_index` is removed. `GElemBinding::of(&graph, elem)` replaces both ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- *BREAKING* partiql-value: `GraphIndex::build` is crate-private and `GraphIndex::ends` is `GraphTopology::ends`. Each graph builds its index once; read it with `topology().index()` ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- *BREAKING* partiql-value: a graph with more than `u32::MAX` elements, adjacency entries, labeled entries, element labels or id bytes fails to build with `GraphBuildError::TooLarge` ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- *BREAKING* partiql-graph (EXPERIMENTAL): `SimpleGraphEngine::new` takes no index, and `GraphAccess::node` and `edge` return `Option<&Value>` ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- partiql-value, partiql-eval: a graph index takes 8 bytes per step, not 16, and `partiql-eval` no longer keeps an index cache per match ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- partiql: the graph benchmark B9 times the graph build, `b9_graph_build`, the only place an index is built ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- partiql-value, partiql-eval: drop the unused `lasso` dependency ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
+- *BREAKING* partiql-value: `SimpleGraph` is a shared `GraphTopology` plus one payload per element, with private fields. Read it with `topology()`, `payload(elem)` and `payloads()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- *BREAKING* partiql-value: `GNodeId` and `GEdgeId`, and so `Step` and `EdgeEnds`, hold a private `u32`. Use `new(u32)` and `index()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- *BREAKING* partiql-value: `GLabelId(pub Spur)` and `GLabels` are replaced by `GLabelId(u32)` and the topology's sorted label table (`labels`, `label_id`, `label_name`) ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- *BREAKING* partiql-value: `GElem` and `GElem::new` are removed. Read ids and labels through `GraphTopology`, and payloads through `SimpleGraph` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- *BREAKING* partiql-value: `GElemBinding::new` takes a `&GraphTopology`, an element and its payload, and `with_index` is removed. `GElemBinding::of(&graph, elem)` replaces both ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- *BREAKING* partiql-value: `GraphIndex::build` is crate-private and `GraphIndex::ends` is `GraphTopology::ends`. Each graph builds its index once; read it with `topology().index()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- *BREAKING* partiql-value: a graph with more than `u32::MAX` elements, adjacency entries, labeled entries, element labels or id bytes fails to build with `GraphBuildError::TooLarge` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- *BREAKING* partiql-graph (EXPERIMENTAL): `SimpleGraphEngine::new` takes no index, and `GraphAccess::node` and `edge` return `Option<&Value>` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql-value, partiql-eval: a graph index takes 8 bytes per step, not 16, and `partiql-eval` no longer keeps an index cache per match ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql: the graph benchmark B9 times the graph build, `b9_graph_build`, the only place an index is built ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql-value, partiql-eval: drop the unused `lasso` dependency ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-logical: drops its unused `ion-rs` dependency.
 - *BREAKING* partiql-value: `PartialEq` and `Hash` on `DateTime`, and so on `Value`, follow its order: two `TIME WITH TIME ZONE` values at the same UTC time are now `==` whatever their offsets ([#876](https://github.com/partiql/partiql-lang-rust/issues/876)).
 - *BREAKING* partiql-value: a new `Value::Interval(Box<Interval>)` variant holds an interval value (`partiql_value::Interval`, a year-month interval of months or a day-time interval of nanoseconds; `IntervalKind`). `Value` is `#[non_exhaustive]`, but code that matched every variant with a wildcard now sends intervals to that arm. `Value`'s order puts intervals after datetimes and before strings ([#765](https://github.com/partiql/partiql-lang-rust/issues/765)).
@@ -76,8 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-value: `GraphTopology`, `GraphBuilder<P>` with `with_payload_type()` and `build_parts()`, and `GraphPayload`, so payloads other than `Value` share one graph structure ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
-- partiql-eval: `EvaluationError::Graph` holds a graph error kind with no variant of its own, and is fatal when that kind is ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
+- partiql-value: `GraphTopology`, `GraphBuilder<P>` with `with_payload_type()` and `build_parts()`, and `GraphPayload`, so payloads other than `Value` share one graph structure ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql-eval: `EvaluationError::Graph` holds a graph error kind with no variant of its own, and is fatal when that kind is ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] DATE | TIME | TIMESTAMP` lowers and evaluates; `IS TIME | TIMESTAMP WITH TIME ZONE` and `IS TIME | TIMESTAMP (p)` report `NotYetImplemented` ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `&` is the bitwise AND of two integers (new `partiql_logical::BinaryOp::BitwiseAnd`) ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).
 - partiql-logical-planner, partiql-eval, partiql-vm: the `OVERLAPS` predicate (SQL:2023 8.14) is lowered and evaluated by both evaluators ([#765](https://github.com/partiql/partiql-lang-rust/issues/765)); a period is an array `[a, b]`, a row value `(a, b)` or a bag of two values, a start datetime and an end datetime or an interval. Below a microsecond the VM's results can differ, as its datetimes hold microseconds.
