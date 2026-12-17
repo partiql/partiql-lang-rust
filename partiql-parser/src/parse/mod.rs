@@ -3945,6 +3945,166 @@ mod tests {
             );
         }
 
+        /// Asserts that `q` fails with one syntax error, `message`, located at `at`, the only
+        /// occurrence of that text in `q`.
+        #[track_caller]
+        fn syntax_error_at(q: &str, message: &str, at: &str) {
+            let err = parse_partiql(q).expect_err("a syntax error");
+            let [ParseError::SyntaxError(located)] = err.errors.as_slice() else {
+                panic!("{q}: {:?}", err.errors);
+            };
+            assert_eq!(located.inner, message, "{q}");
+            let start = q.find(at).expect("the error text");
+            assert_eq!(q.rfind(at), Some(start), "{q}: `{at}` is not unique");
+            let location = &located.location;
+            assert_eq!(
+                (location.start.0.to_usize(), location.end.0.to_usize()),
+                (start, start + at.len()),
+                "{q}"
+            );
+        }
+
+        /// The Debug text of the statement parsed from `q`.
+        fn debug(q: &str) -> String {
+            format!("{:?}", parse!(q))
+        }
+
+        fn quantified(quantifier: &str) -> String {
+            format!("SELECT * FROM (g MATCH (a)-[e]->{quantifier}(b))")
+        }
+
+        fn prefixed(prefix: &str) -> String {
+            format!("SELECT * FROM (g MATCH {prefix} (a)-[e]->(b))")
+        }
+
+        /// SQL/PGQ 10.7: `{k}` is `{k,k}`; an upper bound must be at least 1 and at least the
+        /// lower bound, which defaults to 0; the largest bound here is `u32::MAX`.
+        #[test]
+        fn quantifier_bounds() {
+            for (quantifier, bounds) in [
+                ("{1}", "lower: 1, upper: Some(1)"),
+                ("{007}", "lower: 7, upper: Some(7)"),
+                ("{4294967295}", "lower: 4294967295, upper: Some(4294967295)"),
+                ("{0,}", "lower: 0, upper: None"),
+                ("{,}", "lower: 0, upper: None"),
+                ("{,1}", "lower: 0, upper: Some(1)"),
+                ("{0,1}", "lower: 0, upper: Some(1)"),
+                ("{2,2}", "lower: 2, upper: Some(2)"),
+                ("{4294967295,}", "lower: 4294967295, upper: None"),
+                ("{1,4294967295}", "lower: 1, upper: Some(4294967295)"),
+            ] {
+                let q = quantified(quantifier);
+                assert!(debug(&q).contains(bounds), "{q}: {}", debug(&q));
+            }
+
+            let fixed = "a fixed graph quantifier must be at least 1";
+            let upper = "a graph quantifier's upper bound must be at least 1";
+            let order = "a graph quantifier's lower bound must not be greater than its upper bound";
+            let range = "a graph quantifier bound must be at most 4294967295";
+            syntax_error_at(&quantified("{0}"), fixed, "{0}");
+            syntax_error_at(&quantified("{00}"), fixed, "{00}");
+            syntax_error_at(&quantified("{,0}"), upper, "{,0}");
+            syntax_error_at(&quantified("{0,0}"), upper, "{0,0}");
+            syntax_error_at(&quantified("{3,1}"), order, "{3,1}");
+            syntax_error_at(&quantified("{4294967296}"), range, "4294967296");
+            syntax_error_at(&quantified("{99999999999}"), range, "99999999999");
+            syntax_error_at(&quantified("{99999999999,}"), range, "99999999999");
+            syntax_error_at(&quantified("{,99999999999}"), range, "99999999999");
+            syntax_error_at(&quantified("{1,99999999999}"), range, "99999999999");
+            // A parenthesized path pattern takes the same quantifiers.
+            syntax_error_at(
+                "SELECT * FROM (g MATCH (a)((x)-[e]->(y)){0}(b))",
+                fixed,
+                "{0}",
+            );
+        }
+
+        /// SQL/PGQ 10.5 SR 2b: the number of paths or groups, when written as a literal, is
+        /// positive; the largest here is `u32::MAX`.
+        #[test]
+        fn search_prefix_counts() {
+            for (prefix, parsed) in [
+                ("ANY 1", "AnyK(1)"),
+                ("ANY 4294967295", "AnyK(4294967295)"),
+                ("SHORTEST 1", "ShortestK(1)"),
+                ("SHORTEST 2 TRAIL", "ShortestK(2)"),
+                ("SHORTEST 1 GROUP", "ShortestKGroup(Some(1))"),
+                ("SHORTEST 3 GROUPS", "ShortestKGroup(Some(3))"),
+                ("SHORTEST GROUP", "ShortestKGroup(None)"),
+                (
+                    "SHORTEST 4294967295 GROUP",
+                    "ShortestKGroup(Some(4294967295))",
+                ),
+            ] {
+                let q = prefixed(prefix);
+                assert!(debug(&q).contains(parsed), "{q}: {}", debug(&q));
+            }
+
+            let zero = "the number of paths or groups must be at least 1";
+            let range = "the number of paths or groups must be at most 4294967295";
+            syntax_error_at(&prefixed("ANY 0"), zero, "0");
+            syntax_error_at(&prefixed("SHORTEST 0"), zero, "0");
+            syntax_error_at(&prefixed("SHORTEST 0 GROUP"), zero, "0");
+            syntax_error_at(&prefixed("SHORTEST 00 TRAIL GROUPS"), zero, "00");
+            syntax_error_at(&prefixed("ANY 99999999999"), range, "99999999999");
+            syntax_error_at(&prefixed("SHORTEST 4294967296"), range, "4294967296");
+            syntax_error_at(&prefixed("SHORTEST 4294967296 GROUPS"), range, "4294967296");
+        }
+
+        /// No bound or count, however long, makes the parser panic: each one parses or is a
+        /// syntax error, as an exact integer check predicts.
+        #[test]
+        fn literal_bounds_never_panic() {
+            // A fixed seed keeps the test deterministic (xorshift64).
+            let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let mut numbers = vec![
+                "0".to_string(),
+                "1".to_string(),
+                u32::MAX.to_string(),
+                (u64::from(u32::MAX) + 1).to_string(),
+                u64::MAX.to_string(),
+                "0".repeat(40),
+                format!("{}1", "0".repeat(40)),
+                "9".repeat(40),
+            ];
+            for _ in 0..300 {
+                let len = 1 + (next() % 24) as usize;
+                let digits = (0..len)
+                    .map(|_| char::from(b'0' + (next() % 10) as u8))
+                    .collect::<String>();
+                numbers.push(digits);
+            }
+            let value = |n: &str| n.parse::<u128>().ok();
+            let fits = |n: &str| value(n).is_some_and(|v| v <= u128::from(u32::MAX));
+            let positive = |n: &str| fits(n) && value(n) != Some(0);
+            for (i, n) in numbers.iter().enumerate() {
+                let m = &numbers[(i * 7 + 3) % numbers.len()];
+                let cases = [
+                    (quantified(&format!("{{{n}}}")), positive(n)),
+                    (quantified(&format!("{{{n},}}")), fits(n)),
+                    (quantified(&format!("{{,{n}}}")), positive(n)),
+                    (
+                        quantified(&format!("{{{m},{n}}}")),
+                        fits(m) && positive(n) && value(m) <= value(n),
+                    ),
+                    (prefixed(&format!("ANY {n}")), positive(n)),
+                    (prefixed(&format!("SHORTEST {n}")), positive(n)),
+                    (prefixed(&format!("SHORTEST {n} GROUP")), positive(n)),
+                    (prefixed(&format!("SHORTEST {n} GROUPS")), positive(n)),
+                ];
+                for (q, ok) in cases {
+                    let parsed = std::panic::catch_unwind(|| parse_partiql(&q).is_ok());
+                    assert_eq!(parsed.ok(), Some(ok), "{q}");
+                }
+            }
+        }
+
         #[test]
         fn match_and_join() {
             parse!(
