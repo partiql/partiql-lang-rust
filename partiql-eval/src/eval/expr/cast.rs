@@ -796,7 +796,11 @@ mod tests {
         assert_eq!(ok(&ts(3, Some(-60)), Type::DateType), date());
         assert_eq!(ok(&ts(3, None), Type::TimeType), time());
         assert_eq!(ok(&ts(3, Some(-60)), Type::TimestampType), ts(3, None));
-        assert_eq!(ok(&ts(3, None), Type::ZonedTimestampType), ts(3, Some(0)));
+        // `==` compares the instant only; Debug also shows the offset.
+        assert_eq!(
+            format!("{:?}", ok(&ts(3, None), Type::ZonedTimestampType)),
+            format!("{:?}", ts(3, Some(0)))
+        );
         assert_eq!(ok(&time(), Type::TimeType), time());
         assert_eq!(ok(&date(), Type::StringType), Value::from("2020-01-02"));
         assert_eq!(ok(&time(), Type::StringType), Value::from("03:04:05.12"));

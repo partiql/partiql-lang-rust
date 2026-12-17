@@ -160,8 +160,8 @@ impl<'a> Node<'a> {
 
 /// The values that the variants in some values lower to, for a forest of the canonical order.
 /// Each variant that lowers, at any depth, is lowered once and becomes a [`Kind::Variant`] node
-/// over its lowered value. A variant that fails to lower stays a scalar; so does a variant that
-/// another variant lowers to.
+/// over its lowered value. A variant that fails to lower stays a scalar; so does one that lowers
+/// to another variant.
 ///
 /// A variant in the given values keeps its lowered value in `values`. A variant inside a
 /// lowered value is replaced there by its own lowered value, and its address goes in `inner`,

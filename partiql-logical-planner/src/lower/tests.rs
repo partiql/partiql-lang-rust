@@ -1213,16 +1213,20 @@ fn datetime_and_interval_literals() {
         lit_ok("DATE '2024-02-29'"),
         (Lit::DateTime(DateTime::from_ymd(2024, NonZeroU8::new(2).unwrap(), 29)))
     );
+    // `==` compares the UTC time only; Debug also shows the local time and offset.
     assert_eq!(
-        lit_ok("TIME WITH TIME ZONE '23:59:59.25+01:00'"),
-        (Lit::DateTime(DateTime::from_hms_nano_tz(
-            23,
-            59,
-            59,
-            250_000_000,
-            Some(1),
-            Some(0)
-        )))
+        format!("{:?}", lit_ok("TIME WITH TIME ZONE '23:59:59.25+01:00'")),
+        format!(
+            "{:?}",
+            Lit::DateTime(DateTime::from_hms_nano_tz(
+                23,
+                59,
+                59,
+                250_000_000,
+                Some(1),
+                Some(0)
+            ))
+        )
     );
     assert_eq!(
         lit_ok("TIMESTAMP(3) '2023-01-02 03:04:05'"),
