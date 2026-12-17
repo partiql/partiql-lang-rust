@@ -730,9 +730,13 @@ mod tests {
         assert!(datetime(&date, "2023-02-29").is_err());
         assert!(datetime(&date, "2023-1-1").is_err());
         let time_tz = [name("TIME"), name("WITH"), name("TIME"), name("ZONE")];
+        // `==` compares the UTC time only; Debug also shows the local time and offset.
         assert_eq!(
-            datetime(&time_tz, "12:30:00.5-05:30").unwrap(),
-            DateTime::from_hms_nano_tz(12, 30, 0, 500_000_000, Some(-5), Some(-30))
+            format!("{:?}", datetime(&time_tz, "12:30:00.5-05:30").unwrap()),
+            format!(
+                "{:?}",
+                DateTime::from_hms_nano_tz(12, 30, 0, 500_000_000, Some(-5), Some(-30))
+            )
         );
         assert!(datetime(&time_tz, "12:30:00").is_err());
         let ts = [name("TIMESTAMP")];
