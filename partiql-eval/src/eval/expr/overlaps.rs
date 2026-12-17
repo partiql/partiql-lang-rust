@@ -176,10 +176,8 @@ fn compare(a: &Point, b: &Point) -> Result<Option<Ordering>, String> {
     Ok(Some(match (a, b) {
         (D::Date(l), D::Date(r)) => l.cmp(r),
         (D::Time(l), D::Time(r)) => l.cmp(r),
-        (D::TimeWithTz(l, lo), D::TimeWithTz(r, ro)) => {
-            utc_time(l.as_hms_nano(), lo.whole_seconds())
-                .cmp(&utc_time(r.as_hms_nano(), ro.whole_seconds()))
-        }
+        // In UTC, wrapping at midnight (see `DateTime`'s `Ord`).
+        (D::TimeWithTz(..), D::TimeWithTz(..)) => a.cmp(b),
         (D::Timestamp(l), D::Timestamp(r)) => l.cmp(r),
         (D::TimestampWithTz(l), D::TimestampWithTz(r)) => l.cmp(r),
         _ => {
@@ -190,15 +188,6 @@ fn compare(a: &Point, b: &Point) -> Result<Option<Ordering>, String> {
             ))
         }
     }))
-}
-
-/// The nanoseconds since midnight UTC of a `TIME WITH TIME ZONE` of local time `(h, m, s, n)`
-/// (as `as_hms_nano` gives it) and an offset of `offset_seconds` east of UTC.
-fn utc_time((h, m, s, n): (u8, u8, u8, u32), offset_seconds: i32) -> i128 {
-    const NANOS_PER_DAY: i128 = 86_400_000_000_000;
-    let local =
-        ((i128::from(h) * 60 + i128::from(m)) * 60 + i128::from(s)) * 1_000_000_000 + i128::from(n);
-    (local - i128::from(offset_seconds) * 1_000_000_000).rem_euclid(NANOS_PER_DAY)
 }
 
 fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {

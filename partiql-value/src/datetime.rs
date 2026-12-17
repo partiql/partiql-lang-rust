@@ -2,11 +2,17 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt::{Debug, Formatter};
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU8;
-use time::{Duration, UtcOffset};
+use time::UtcOffset;
 
-#[derive(Hash, PartialEq, Eq, Clone)]
+/// A datetime value.
+///
+/// Equality, hashing and ordering follow `PartiQL`'s comparison of datetimes: a
+/// `TIME WITH TIME ZONE` compares by its time of day in UTC, so `10:00:00+01:00` equals
+/// `09:00:00+00:00`. A time of day wraps at midnight, so `23:30:00-02:00` equals
+/// `01:30:00+00:00`. A `TIMESTAMP WITH TIME ZONE` compares by its instant.
+#[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub enum DateTime {
@@ -99,6 +105,48 @@ impl DateTime {
     }
 }
 
+const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+
+/// The nanoseconds since midnight UTC of a `TIME WITH TIME ZONE` with local time `time` and
+/// offset `offset`, wrapped into one day: `23:30:00-02:00` is `01:30:00` UTC.
+fn utc_nanos(time: &time::Time, offset: &UtcOffset) -> i64 {
+    let (h, m, s, n) = time.as_hms_nano();
+    let local =
+        ((i64::from(h) * 60 + i64::from(m)) * 60 + i64::from(s)) * 1_000_000_000 + i64::from(n);
+    (local - i64::from(offset.whole_seconds()) * 1_000_000_000).rem_euclid(NANOS_PER_DAY)
+}
+
+impl PartialEq for DateTime {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DateTime::Date(l), DateTime::Date(r)) => l == r,
+            (DateTime::Time(l), DateTime::Time(r)) => l == r,
+            (DateTime::TimeWithTz(l, lo), DateTime::TimeWithTz(r, ro)) => {
+                utc_nanos(l, lo) == utc_nanos(r, ro)
+            }
+            (DateTime::Timestamp(l), DateTime::Timestamp(r)) => l == r,
+            (DateTime::TimestampWithTz(l), DateTime::TimestampWithTz(r)) => l == r,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DateTime {}
+
+impl Hash for DateTime {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            DateTime::Date(d) => d.hash(state),
+            DateTime::Time(t) => t.hash(state),
+            DateTime::TimeWithTz(t, o) => utc_nanos(t, o).hash(state),
+            DateTime::Timestamp(ts) => ts.hash(state),
+            // `OffsetDateTime` hashes by its instant, as it compares.
+            DateTime::TimestampWithTz(ts) => ts.hash(state),
+        }
+    }
+}
+
 fn time_from_hms_nano(hour: u8, minute: u8, second: u8, nanosecond: u32) -> time::Time {
     time::Time::from_hms_nano(hour, minute, second, nanosecond).expect("valid time value")
 }
@@ -144,11 +192,7 @@ impl Ord for DateTime {
             (_, DateTime::Time(_)) => Ordering::Greater,
 
             (DateTime::TimeWithTz(l, lo), DateTime::TimeWithTz(r, ro)) => {
-                let lod = Duration::new(i64::from(lo.whole_seconds()), 0);
-                let rod = Duration::new(i64::from(ro.whole_seconds()), 0);
-                let l_adjusted = *l + lod;
-                let r_adjusted = *r + rod;
-                l_adjusted.cmp(&r_adjusted)
+                utc_nanos(l, lo).cmp(&utc_nanos(r, ro))
             }
             (DateTime::TimeWithTz(_, _), _) => Ordering::Less,
             (_, DateTime::TimeWithTz(_, _)) => Ordering::Greater,
@@ -159,5 +203,58 @@ impl Ord for DateTime {
 
             (DateTime::TimestampWithTz(l), DateTime::TimestampWithTz(r)) => l.cmp(r),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::hash_map::DefaultHasher;
+
+    fn hash_of(d: &DateTime) -> u64 {
+        let mut h = DefaultHasher::new();
+        d.hash(&mut h);
+        h.finish()
+    }
+
+    fn tz(hour: u8, minute: u8, offset_hours: i8) -> DateTime {
+        DateTime::from_hms_nano_tz(hour, minute, 0, 0, Some(offset_hours), None)
+    }
+
+    #[track_caller]
+    fn assert_same(a: &DateTime, b: &DateTime) {
+        assert_eq!(a, b);
+        assert_eq!(a.cmp(b), Ordering::Equal);
+        assert_eq!(hash_of(a), hash_of(b), "{a:?} and {b:?} hash differently");
+    }
+
+    #[test]
+    fn time_with_tz_compares_in_utc() {
+        // `10:00+01:00` is `09:00Z`.
+        assert_same(&tz(10, 0, 1), &tz(9, 0, 0));
+        assert_ne!(tz(10, 0, 1), tz(10, 0, 0));
+        assert_eq!(tz(10, 0, 1).cmp(&tz(10, 30, 0)), Ordering::Less);
+        assert_eq!(tz(10, 0, 1).cmp(&tz(11, 0, 0)), Ordering::Less);
+        assert_eq!(tz(10, 0, 1).cmp(&tz(8, 30, 0)), Ordering::Greater);
+    }
+
+    #[test]
+    fn time_with_tz_wraps_at_midnight() {
+        // `23:30-02:00` is `01:30Z` on the next day, and `00:30+02:00` is `22:30Z` the day before.
+        assert_same(&tz(23, 30, -2), &tz(1, 30, 0));
+        assert_same(&tz(0, 30, 2), &tz(22, 30, 0));
+        assert_same(&tz(17, 0, -7), &tz(0, 0, 0));
+        assert_eq!(tz(23, 30, -2).cmp(&tz(23, 0, 0)), Ordering::Less);
+        assert_eq!(tz(0, 30, 2).cmp(&tz(1, 0, 0)), Ordering::Greater);
+    }
+
+    #[test]
+    fn other_kinds_are_unchanged() {
+        assert_ne!(DateTime::from_hms(9, 0, 0), tz(9, 0, 0));
+        assert_ne!(hash_of(&DateTime::from_hms(9, 0, 0)), hash_of(&tz(9, 0, 0)));
+        assert_eq!(
+            DateTime::from_hms(9, 0, 0).cmp(&tz(9, 0, 0)),
+            Ordering::Less
+        );
     }
 }

@@ -260,8 +260,6 @@ pub enum EdgeDirection {
 /// - Numbers compare by exact value: an integer past 2^53 does not equal the float it rounds
 ///   to, and a float with no exact decimal form (`1e-30`) does not equal the decimal it would
 ///   round to (`0`).
-/// - Two `TIME WITH TIME ZONE` values that `DateTime` orders as equal but that have different
-///   offsets are different.
 /// - Bags and tuples compare as multisets.
 ///
 /// Hashing and ordering agree with this equality. Graphs order by node count, then edge count,
