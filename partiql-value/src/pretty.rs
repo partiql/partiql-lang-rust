@@ -23,6 +23,7 @@ impl PrettyDoc for Value {
             Value::String(inner) => inner.pretty_doc(arena),
             Value::Blob(inner) => pretty_string(inner, arena),
             Value::DateTime(inner) => inner.pretty_doc(arena),
+            Value::Interval(inner) => arena.text(inner.to_string()),
             Value::List(inner) => inner.pretty_doc(arena),
             Value::Bag(inner) => inner.pretty_doc(arena),
             Value::Tuple(inner) => inner.as_ref().pretty_doc(arena),

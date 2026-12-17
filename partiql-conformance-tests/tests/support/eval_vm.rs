@@ -157,6 +157,7 @@ fn view_to_value(view: &mut ValueView<'_>) -> Value {
             timestamp_to_value(view.get_timestamp().unwrap())
                 .expect("a timestamp partiql-value holds"),
         )),
+        ValueType::Interval => Value::from(view.get_interval().unwrap()),
         ValueType::Variant => {
             use partiql_extension_ion::boxed_ion::BoxedIonType;
             use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
@@ -296,6 +297,7 @@ fn write_value_to_slot(
             Some(VmDateTime::Timestamp(t)) => writer.write_timestamp(slot, t),
             None => Err(unsupported_datetime(dt)),
         },
+        Value::Interval(i) => writer.write_interval(slot, **i),
         _ => writer.write_null(slot),
     }
 }
@@ -425,6 +427,7 @@ fn write_nested_value(vw: &mut ValueWriter<'_, '_>, value: &Value) -> partiql_vm
             Some(VmDateTime::Timestamp(t)) => vw.put_timestamp(t),
             None => Err(unsupported_datetime(dt)),
         },
+        Value::Interval(i) => vw.put_interval(**i),
         _ => vw.put_null(),
     }
 }

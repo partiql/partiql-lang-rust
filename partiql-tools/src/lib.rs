@@ -5,6 +5,7 @@ mod common;
 #[path = "../../partiql-parser/src/error.rs"]
 mod error;
 pub mod highlight;
+mod ingest;
 // `LexResult` keeps the raw lex error here, so the parser's `Into` is a no-op.
 #[allow(dead_code, clippy::useless_conversion)]
 mod lexer;

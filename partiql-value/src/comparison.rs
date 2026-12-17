@@ -25,6 +25,7 @@ impl Comparable for Value {
                 Value::Integer(_) | Value::Real(_) | Value::Decimal(_),
                 Value::Integer(_) | Value::Real(_) | Value::Decimal(_),
             )=> true,
+            (Value::Interval(lhs), Value::Interval(rhs)) => lhs.kind() == rhs.kind(),
             (Value::Variant(lhs), Value::Variant(rhs)) => {
                 lhs.is_comparable_to(rhs)
             }

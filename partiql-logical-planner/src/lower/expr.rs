@@ -13,8 +13,8 @@ use partiql_logical::AggFunc::{AggAny, AggAvg, AggCount, AggEvery, AggMax, AggMi
 use partiql_logical::{
     AggregateExpression, BagExpr, BetweenExpr, CastExpr, GraphColumn, GraphElementArg,
     GraphElementCallExpr, GraphMatchExpr, GraphMatchOutput, GraphPathVariable, IsTypeExpr,
-    LikeMatch, LikeNonStringNonLiteralMatch, ListExpr, PathComponent, Pattern, PatternMatchExpr,
-    TupleExpr, ValueExpr, VarRefType,
+    LikeMatch, LikeNonStringNonLiteralMatch, ListExpr, OverlapsExpr, PathComponent, Pattern,
+    PatternMatchExpr, TupleExpr, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
 use std::borrow::Cow;
@@ -68,13 +68,12 @@ impl Lowerer<'_> {
                 })
             }
             Expr::Overlaps(overlaps) => {
-                // Each side is a period, not a single value. Lowering is not implemented yet;
-                // the operands are lowered first, so an operand error takes precedence over
-                // the not-implemented error.
+                // Each side is a period, a collection of two values, not a single value.
                 let cx = cx.coerce(false);
-                self.lower_expr(&overlaps.node.lhs, cx)?;
-                self.lower_expr(&overlaps.node.rhs, cx)?;
-                return Err(nyi("OVERLAPS predicate"));
+                ValueExpr::OverlapsExpr(OverlapsExpr::new(
+                    Box::new(self.lower_expr(&overlaps.node.lhs, cx)?),
+                    Box::new(self.lower_expr(&overlaps.node.rhs, cx)?),
+                ))
             }
             Expr::In(in_expr) => {
                 // The right side is a collection; neither side is coerced.
@@ -317,6 +316,9 @@ impl Lowerer<'_> {
         // Any other call with a type argument (e.g. `CAN_CAST(x AS INT)`) has no lowering yet.
         // Lower its other arguments, so that errors in them are reported, then report the call
         // as not implemented and keep lowering, to report further errors too.
+        // TODO: once CAN_CAST, TRY_CAST, CAN_LOSSLESS_CAST and type arguments of other calls are
+        // lowered, a character string length of 0 there must be the lowering error it is in a
+        // CAST target (`cast::invalid_char_length`), as partiql-irgen's type walk reports it.
         if call
             .args
             .iter()
@@ -364,6 +366,14 @@ impl Lowerer<'_> {
     fn lower_cast(&mut self, operand: &Expr, target: &CallArg, cx: Cx<'_>) -> Result<ValueExpr> {
         // As a scalar position, a SQL `SELECT` subquery operand is coerced to its single value.
         let expr = self.lower_expr(operand, cx.coerce(true))?;
+        // a length outside 1 to 2147483647 is a lowering error (`Unknown`: no variant is added
+        // to the public `AstTransformError` for it)
+        // TODO: once MAP key and value types are lowered (`cast::target` reports them as not
+        // implemented), a character string length of 0 in them must be this lowering error too.
+        if let Some(why) = cast::invalid_char_length(target) {
+            self.errors.push(AstTransformError::Unknown(why));
+            return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
+        }
         Ok(match cast::target(target) {
             Ok(as_type) => ValueExpr::CastExpr(CastExpr::new(Box::new(expr), as_type)),
             Err(what) => {
@@ -666,7 +676,7 @@ pub(super) fn lit_to_lit(lit: &Lit) -> Result<logical::Lit> {
             let tuple: Result<_> = s.node.fields.iter().filter_map(tuple_pair).collect();
             logical::Lit::Struct(tuple?)
         }
-        Lit::TypedLit(_, _) => return Err(nyi("Lit::TypedLit")),
+        Lit::TypedLit(text, ty) => super::literal::typed_lit(text, ty)?,
         _ => return Err(nyi("literal variant")),
     };
     Ok(val)

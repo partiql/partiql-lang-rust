@@ -1,0 +1,819 @@
+# Graph queries
+
+PartiQL Rust can query property graphs with `GRAPH_TABLE`, the graph table of SQL/PGQ
+(ISO/IEC 9075-16). A query matches a pattern of nodes and edges in a graph value and returns
+one row per match.
+
+```sql
+SELECT r.who, r.knows
+FROM GRAPH_TABLE (g MATCH (a:Person) -[:Knows]-> (b:Person)
+                  COLUMNS (a.name AS who, b.name AS knows)) AS r
+```
+
+Graph queries run on `partiql-eval`. `pqlite` does not run them. This page describes the
+`main` branch: `GRAPH_TABLE` evaluation and the APIs shown here are listed under Unreleased in
+the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
+
+- [Graph values](#graph-values)
+- [Build a graph](#build-a-graph)
+- [Run a query](#run-a-query)
+- [COLUMNS and the correlation name](#columns-and-the-correlation-name)
+- [Labels](#labels)
+- [Edge directions](#edge-directions)
+- [WHERE clauses](#where-clauses)
+- [Element functions and predicates](#element-functions-and-predicates)
+- [Several path patterns](#several-path-patterns)
+- [Match modes](#match-modes)
+- [Quantifiers and path modes](#quantifiers-and-path-modes)
+- [Path variables](#path-variables)
+- [The work budget](#the-work-budget)
+- [The `(g MATCH ...)` form](#the-g-match--form)
+- [Common errors](#common-errors)
+- [Coming soon](#coming-soon)
+
+## Graph values
+
+A graph is a PartiQL value, like a bag or a tuple. It has nodes and edges. Each node and each
+edge has:
+
+- an id, a string that is unique across all nodes and edges of the graph;
+- a set of labels, which may be empty;
+- an optional payload, any PartiQL value. A tuple payload holds the element's properties. With
+  no payload, a `NULL` payload or a payload that is not a tuple, every property is `MISSING`,
+  with no error in either mode.
+
+An edge also has two end nodes. It is directed, from a source to a destination, or undirected.
+
+The examples on this page use this graph. Alice, Bob and Carol are people. Carol is also an
+admin. Seattle is a city. Edge `v1` has no label.
+
+```text
+alice --k1:Knows--> bob --k2:Knows--> carol
+alice ---f1:Friend--- carol           (undirected)
+alice --l1:LivesIn--> sea
+carol --l2:LivesIn--> sea
+bob   --v1--> sea                     (no label)
+```
+
+## Build a graph
+
+A query reads a graph from a name in its environment. The examples bind the graph to the global
+name `g`. You can build the graph from an Ion literal or in Rust code.
+
+### From an Ion literal
+
+The `partiql-extension-ion` crate decodes a `$graph::` Ion value into a graph:
+
+```ion
+$graph::{
+  nodes: [
+    { id: alice, labels: ["Person"], payload: { name: "Alice", age: 34 } },
+    { id: bob, labels: ["Person"], payload: { name: "Bob", age: 29 } },
+    { id: carol, labels: ["Person", "Admin"], payload: { name: "Carol" } },
+    { id: sea, labels: ["City"], payload: { name: "Seattle" } },
+  ],
+  edges: [
+    { id: k1, labels: ["Knows"], ends: (alice -> bob), payload: { since: 2019 } },
+    { id: k2, labels: ["Knows"], ends: (bob -> carol), payload: { since: 2021 } },
+    { id: f1, labels: ["Friend"], ends: (alice -- carol) },
+    { id: l1, labels: ["LivesIn"], ends: (alice -> sea) },
+    { id: l2, labels: ["LivesIn"], ends: (carol -> sea) },
+    { id: v1, ends: (bob -> sea) },
+  ],
+}
+```
+
+Both `nodes` and `edges` are required, even when empty. Each element needs an `id`. `labels`
+and `payload` are optional. `ends` is required on an edge and is one of:
+
+- `(a -> b)`: a directed edge from `a` to `b`;
+- `(a <- b)`: a directed edge from `b` to `a`;
+- `(a -- b)`: an undirected edge.
+
+Decode it with the PartiQL encoding of Ion:
+
+```rust
+use partiql_extension_ion::decode::{IonDecoderBuilder, IonDecoderConfig};
+use partiql_extension_ion::Encoding;
+use partiql_value::Value;
+
+fn graph_from_ion(text: &str) -> Value {
+    let reader = ion_rs::ReaderBuilder::new().build(text).expect("Ion text");
+    let config = IonDecoderConfig::default().with_mode(Encoding::PartiqlEncodedAsIon);
+    let mut values = IonDecoderBuilder::new(config).build(reader).expect("decoder");
+    values.next().expect("one value").expect("a valid graph")
+}
+```
+
+`ion_rs` here is the `ion-rs` crate at version 0.18, the version `partiql-extension-ion` reads
+from. A literal that breaks the rules fails to decode. For example, two elements with id `a`
+give `graph has two elements with id 'a'`, and an edge to an unknown node `z` gives
+`edge 'e' has endpoint 'z', which is not a node of the graph`.
+
+### With `GraphBuilder`
+
+`GraphBuilder` in `partiql-value` builds the same graph in code. `build` checks the ids and the
+edge ends and returns a `GraphBuildError` with the same messages.
+
+```rust
+use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Value};
+
+fn people_graph() -> Value {
+    use EdgeDirection::{Directed, Undirected};
+    let props = |t| Some(Value::from(t));
+    let graph = GraphBuilder::new()
+        .node("alice", ["Person"], props(tuple![("name", "Alice"), ("age", 34)]))
+        .node("bob", ["Person"], props(tuple![("name", "Bob"), ("age", 29)]))
+        .node("carol", ["Person", "Admin"], props(tuple![("name", "Carol")]))
+        .node("sea", ["City"], props(tuple![("name", "Seattle")]))
+        .edge("k1", "alice", "bob", ["Knows"], props(tuple![("since", 2019)]), Directed)
+        .edge("k2", "bob", "carol", ["Knows"], props(tuple![("since", 2021)]), Directed)
+        .edge("f1", "alice", "carol", ["Friend"], None, Undirected)
+        .edge("l1", "alice", "sea", ["LivesIn"], None, Directed)
+        .edge("l2", "carol", "sea", ["LivesIn"], None, Directed)
+        .edge("v1", "bob", "sea", Vec::<String>::new(), None, Directed)
+        .build()
+        .expect("a valid graph");
+    Value::from(Graph::from(graph))
+}
+```
+
+## Run a query
+
+Bind the graph to a name in the evaluation context, then parse, plan and evaluate as usual:
+
+```rust
+use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_catalog::context::SystemContext;
+use partiql_eval::eval::BasicContext;
+use partiql_eval::plan::{EvaluationMode, EvaluatorPlanner};
+use partiql_logical_planner::LogicalPlanner;
+use partiql_parser::Parser;
+use partiql_value::{tuple, DateTime, Value};
+
+fn run(query: &str, graph: Value) -> Value {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = Parser::default().parse(query).expect("parse");
+    let logical = LogicalPlanner::new(&catalog).lower(&parsed).expect("lower");
+    let plan = EvaluatorPlanner::new(EvaluationMode::Strict, &catalog)
+        .compile(&logical)
+        .expect("compile");
+
+    // The graph is the global `g`.
+    let sys = SystemContext { now: DateTime::from_system_now_utc() };
+    let ctx = BasicContext::new(tuple![("g", graph)].into(), sys);
+    plan.execute(&ctx).expect("evaluate").result
+}
+```
+
+A first query lists the people:
+
+```sql
+SELECT r.name FROM GRAPH_TABLE (g MATCH (p:Person) COLUMNS (p.name AS name)) AS r
+```
+
+```text
+<< { 'name': 'Alice' }, { 'name': 'Bob' }, { 'name': 'Carol' } >>
+```
+
+`(p:Person)` is a node pattern. It declares the element variable `p` and matches nodes with the
+label `Person`. An edge pattern such as `-[k:Knows]->` declares an edge variable:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH (a:Person) -[k:Knows]-> (b:Person)
+                  COLUMNS (a.name AS who, b.name AS knows, k.since AS since)) AS r
+```
+
+```text
+<<
+  { 'who': 'Alice', 'knows': 'Bob', 'since': 2019 },
+  { 'who': 'Bob', 'knows': 'Carol', 'since': 2021 }
+>>
+```
+
+Matches have no order (SQL/PGQ §9.1), so the result is a bag. Your rows may come in another
+order than the rows on this page.
+
+The graph can also come from an earlier `FROM` item, as in `t.gr` here:
+
+```sql
+SELECT r.n FROM << {'gr': g} >> AS t, GRAPH_TABLE (t.gr MATCH (c:City) COLUMNS (c.name AS n)) AS r
+```
+
+```text
+<< { 'n': 'Seattle' } >>
+```
+
+## COLUMNS and the correlation name
+
+`COLUMNS` lists the output columns, one row per match (SQL/PGQ §7.1). Each item is an expression
+with a name:
+
+- `p.name AS name` names the column explicitly.
+- A property reference such as `p.name` alone names its column after the property, `name`.
+- Any other expression needs `AS`.
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (p:Person) COLUMNS (p.name, p.age, p.name || '!' AS shout)) AS r
+```
+
+```text
+<<
+  { 'name': 'Bob', 'age': 29, 'shout': 'Bob!' },
+  { 'name': 'Alice', 'age': 34, 'shout': 'Alice!' },
+  { 'name': 'Carol', 'shout': 'Carol!' }
+>>
+```
+
+Carol has no `age`, so `p.age` is `MISSING` and her row has no `age` column. SQL/PGQ gives
+`NULL` here. PartiQL Rust gives `MISSING`, the same as path access on a tuple elsewhere in
+PartiQL. A property that is present with the value `NULL` stays `NULL`.
+
+In `COLUMNS` and in `WHERE`, an element variable can only appear in a property reference such as
+`p.name` or as an argument of an element function. The variables are not visible outside
+`GRAPH_TABLE`. Only the columns are.
+
+`AS r` names the result. `AS` is optional, and so is the name:
+
+```sql
+SELECT r.name FROM GRAPH_TABLE (g MATCH (p:Person) COLUMNS (p.name AS name)) r
+SELECT name FROM GRAPH_TABLE (g MATCH (p:Person) COLUMNS (p.name AS name))
+```
+
+Both give the same rows as the first query. You may also write `ONE ROW PER MATCH` before
+`COLUMNS`. It is the default.
+
+## Labels
+
+A label expression after `:` or `IS` filters elements by their labels (SQL/PGQ §9.4):
+
+| Pattern | Matches | Result |
+|---|---|---|
+| `(x)` | every node | `<< 'Alice', 'Bob', 'Carol', 'Seattle' >>` |
+| `(x:Person & Admin)` | nodes with both labels | `<< 'Carol' >>` |
+| `(x:Admin \| City)` | nodes with either label | `<< 'Carol', 'Seattle' >>` |
+| `(x IS Admin \| City)` | the same; `IS` is the same as `:` | `<< 'Carol', 'Seattle' >>` |
+| `(x:!Person)` | nodes without the label | `<< 'Seattle' >>` |
+
+Each row comes from `SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH <pattern> COLUMNS (x.name AS n)) AS r`.
+Group label expressions with parentheses, as in `(x:(Admin | City) & !Person)`.
+
+Labels compare by their exact text, case included, whether quoted or not. This differs from
+variable and property names, where an unquoted name ignores case. So `(x:person)` matches no
+node of this graph, and `(x:"Person")` matches the same nodes as `(x:Person)`. This rule may
+change in a later release.
+
+The wildcard `%` matches an element with at least one label, and `!%` matches an element with
+none. Edge `v1` has no label:
+
+```sql
+SELECT VALUE r.id FROM GRAPH_TABLE (g MATCH () -[e:%]-> () COLUMNS (ELEMENT_ID(e) AS id)) AS r
+```
+
+```text
+<< 'k1', 'k2', 'l1', 'l2' >>
+```
+
+```sql
+SELECT VALUE r.id FROM GRAPH_TABLE (g MATCH () -[e:!%]-> () COLUMNS (ELEMENT_ID(e) AS id)) AS r
+```
+
+```text
+<< 'v1' >>
+```
+
+`()` is a node pattern with no variable and no label. It matches any node.
+
+## Edge directions
+
+An edge pattern's arrows say which edges it matches:
+
+| Edge pattern | Short form | Matches |
+|---|---|---|
+| `-[e]->` | `->` | directed edges, left to right |
+| `<-[e]-` | `<-` | directed edges, right to left |
+| `~[e]~` | `~` | undirected edges |
+| `<~[e]~` | `<~` | undirected edges, or directed right to left |
+| `~[e]~>` | `~>` | undirected edges, or directed left to right |
+| `<-[e]->` | `<->` | directed edges in either direction |
+| `-[e]-` | `-` | any edge |
+
+The short forms have no variable and no label. For example, the edges at Alice:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[e]- (b)
+                           COLUMNS (ELEMENT_ID(e) AS e, b.name AS b)) AS r
+```
+
+```text
+<<
+  { 'e': 'k1', 'b': 'Bob' },
+  { 'e': 'f1', 'b': 'Carol' },
+  { 'e': 'l1', 'b': 'Seattle' }
+>>
+```
+
+With `~[e]~` in place of `-[e]-`, only the undirected edge matches:
+
+```text
+<< { 'e': 'f1', 'b': 'Carol' } >>
+```
+
+## WHERE clauses
+
+A `WHERE` inside a node or edge pattern filters that element:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH (a:Person WHERE a.age > 30) -[k:Knows WHERE k.since < 2020]-> (b)
+                  COLUMNS (a.name AS a, b.name AS b)) AS r
+```
+
+```text
+<< { 'a': 'Alice', 'b': 'Bob' } >>
+```
+
+An element's `WHERE` can read its own variable and the `FROM` items before the `GRAPH_TABLE`. It
+cannot read other pattern variables. Put a condition on several variables in the `WHERE` after
+the whole pattern, before `COLUMNS`:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a) -[k]-> (b) WHERE k.since > a.age COLUMNS (a.name AS a)) AS r
+```
+
+```text
+<< { 'a': 'Alice' }, { 'a': 'Bob' } >>
+```
+
+A `WHERE` can read an earlier `FROM` item, so a `GRAPH_TABLE` can run once per row:
+
+```sql
+SELECT t.who, r.knows
+FROM << {'who': 'Alice'}, {'who': 'Bob'} >> AS t,
+     GRAPH_TABLE (g MATCH (a WHERE a.name = t.who) -[:Knows]-> (b) COLUMNS (b.name AS knows)) AS r
+```
+
+```text
+<< { 'who': 'Alice', 'knows': 'Bob' }, { 'who': 'Bob', 'knows': 'Carol' } >>
+```
+
+## Element functions and predicates
+
+These take element variables as arguments. They work in `COLUMNS` and in the `WHERE` clauses of
+a `GRAPH_TABLE`.
+
+| Function or predicate | Result | SQL/PGQ |
+|---|---|---|
+| `ELEMENT_ID(x)` | the element's id, a string | §6.6 |
+| `x IS [NOT] LABELED <label expression>` | whether `x` has the labels | §8.3 |
+| `SAME(x, y, ...)` | whether all the arguments are the same element | §8.5 |
+| `ALL_DIFFERENT(x, y, ...)` | whether no two arguments are the same element | §8.6 |
+| `PROPERTY_EXISTS(x, name)` | whether `x` has the property, whatever its value | §8.8 |
+| `e IS [NOT] DIRECTED` | whether edge `e` is directed | §8.2 |
+| `x IS [NOT] SOURCE OF e` | whether node `x` is the source of edge `e` | §8.4 |
+| `x IS [NOT] DESTINATION OF e` | whether node `x` is the destination of edge `e` | §8.4 |
+
+### ELEMENT_ID
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a:Person) -[k:Knows]-> (b)
+                           COLUMNS (ELEMENT_ID(a) AS a, ELEMENT_ID(k) AS k)) AS r
+```
+
+```text
+<< { 'a': 'alice', 'k': 'k1' }, { 'a': 'bob', 'k': 'k2' } >>
+```
+
+### IS LABELED
+
+`IS LABELED` takes the same label expressions as a pattern.
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (p:Person) COLUMNS (p.name AS name, p IS LABELED Admin AS admin)) AS r
+```
+
+```text
+<<
+  { 'name': 'Alice', 'admin': false },
+  { 'name': 'Bob', 'admin': false },
+  { 'name': 'Carol', 'admin': true }
+>>
+```
+
+### SAME and ALL_DIFFERENT
+
+Both take two or more element variables.
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH (a:Person) ~[f]~ (b) ~[h]~ (c)
+                  COLUMNS (a.name AS a, c.name AS c,
+                           SAME(a, c) AS a_is_c, ALL_DIFFERENT(a, b, c) AS no_repeats)) AS r
+```
+
+```text
+<<
+  { 'a': 'Alice', 'c': 'Alice', 'a_is_c': true, 'no_repeats': false },
+  { 'a': 'Carol', 'c': 'Carol', 'a_is_c': true, 'no_repeats': false }
+>>
+```
+
+The only undirected edge is `f1`, so each match goes over it and back.
+
+### PROPERTY_EXISTS
+
+The second argument is a property name, not a string. An unquoted name ignores case, as in a
+path such as `p.age`.
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (p:Person) COLUMNS (p.name AS name, PROPERTY_EXISTS(p, age) AS has_age)) AS r
+```
+
+```text
+<<
+  { 'name': 'Carol', 'has_age': false },
+  { 'name': 'Alice', 'has_age': true },
+  { 'name': 'Bob', 'has_age': true }
+>>
+```
+
+### IS DIRECTED, IS SOURCE OF and IS DESTINATION OF
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[e]- (b)
+                  COLUMNS (ELEMENT_ID(e) AS e, e IS DIRECTED AS is_directed,
+                           a IS SOURCE OF e AS src, a IS DESTINATION OF e AS dst)) AS r
+```
+
+```text
+<<
+  { 'e': 'f1', 'is_directed': false, 'src': false, 'dst': false },
+  { 'e': 'k1', 'is_directed': true, 'src': true, 'dst': false },
+  { 'e': 'l1', 'is_directed': true, 'src': true, 'dst': false }
+>>
+```
+
+An undirected edge has no source and no destination. In a `WHERE`:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Bob') -[e]- (b) WHERE a IS DESTINATION OF e
+                           COLUMNS (ELEMENT_ID(e) AS e, b.name AS b)) AS r
+```
+
+```text
+<< { 'e': 'k1', 'b': 'Alice' } >>
+```
+
+## Several path patterns
+
+`MATCH` takes several path patterns, separated by commas. Each is matched on its own, and the
+results are joined on the variables they share (SQL/PGQ §4.7.6). Here `a` is in both:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH (a:Person) -[:Knows]-> (b), (a) -[:LivesIn]-> (c:City)
+                  COLUMNS (a.name AS person, b.name AS knows, c.name AS city)) AS r
+```
+
+```text
+<< { 'person': 'Alice', 'knows': 'Bob', 'city': 'Seattle' } >>
+```
+
+The `WHERE` after the last path pattern sees the variables of all of them:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH (a:Person) -[:LivesIn]-> (c), (b:Person) -[:LivesIn]-> (c)
+                  WHERE a.name < b.name
+                  COLUMNS (a.name AS a, b.name AS b, c.name AS city)) AS r
+```
+
+```text
+<< { 'a': 'Alice', 'b': 'Carol', 'city': 'Seattle' } >>
+```
+
+Path patterns that share no variable give every combination of their matches, a cross
+product. Write them with care: the work grows with the product of the match counts. See
+[the work budget](#the-work-budget).
+
+## Match modes
+
+A match mode after `MATCH` says whether a match may bind the same element twice (SQL/PGQ
+§10.4):
+
+- `REPEATABLE ELEMENTS`, the default: a match may bind the same node or edge more than once.
+- `DIFFERENT EDGES`: no edge is bound twice in one match. This includes edges with no variable
+  and edges in different path patterns. Nodes may still repeat.
+
+Two steps from Alice along any edge go back to Alice three ways, once over each of her edges:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') - (b) - (c) COLUMNS (b.name AS b, c.name AS c)) AS r
+```
+
+```text
+<<
+  { 'b': 'Bob', 'c': 'Alice' },
+  { 'b': 'Bob', 'c': 'Carol' },
+  { 'b': 'Bob', 'c': 'Seattle' },
+  { 'b': 'Carol', 'c': 'Alice' },
+  { 'b': 'Carol', 'c': 'Bob' },
+  { 'b': 'Carol', 'c': 'Seattle' },
+  { 'b': 'Seattle', 'c': 'Alice' },
+  { 'b': 'Seattle', 'c': 'Bob' },
+  { 'b': 'Seattle', 'c': 'Carol' }
+>>
+```
+
+With `MATCH DIFFERENT EDGES`, the second step cannot reuse the first edge:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH DIFFERENT EDGES (a WHERE a.name = 'Alice') - (b) - (c)
+                           COLUMNS (b.name AS b, c.name AS c)) AS r
+```
+
+```text
+<<
+  { 'b': 'Bob', 'c': 'Carol' },
+  { 'b': 'Bob', 'c': 'Seattle' },
+  { 'b': 'Carol', 'c': 'Bob' },
+  { 'b': 'Carol', 'c': 'Seattle' },
+  { 'b': 'Seattle', 'c': 'Bob' },
+  { 'b': 'Seattle', 'c': 'Carol' }
+>>
+```
+
+## Quantifiers and path modes
+
+A quantifier after an edge pattern or a parenthesized path repeats it (SQL/PGQ §10.7):
+`{m,n}` repeats it from `m` to `n` times, `{n}` exactly `n` times, and `{,n}` up to `n` times.
+`*`, `+` and `{m,}` have no upper bound. Every bound is at most 1,000.
+
+From Alice, one or two `Knows` edges reach Bob and Carol:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]->{1,2} (b) COLUMNS (b.name AS b)) AS r
+```
+
+```text
+<< { 'b': 'Bob' }, { 'b': 'Carol' } >>
+```
+
+Zero repetitions bind the nodes on both sides to one node, so `{,1}` also finds Alice herself:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]->{,1} (b) COLUMNS (b.name AS b)) AS r
+```
+
+```text
+<< { 'b': 'Alice' }, { 'b': 'Bob' } >>
+```
+
+A path mode says which paths may repeat an element:
+
+- `WALK`, the default: any path.
+- `TRAIL`: no edge twice.
+- `ACYCLIC`: no node twice.
+- `SIMPLE`: no node twice, except that the last may be the first.
+
+An unbounded quantifier needs `TRAIL`, `ACYCLIC` or `SIMPLE` before the path pattern, or around
+the quantified part, or `MATCH DIFFERENT EDGES`, so that the search ends:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH TRAIL (a WHERE a.name = 'Alice') -[:Knows]->* (b) COLUMNS (b.name AS b)) AS r
+```
+
+```text
+<< { 'b': 'Alice' }, { 'b': 'Bob' }, { 'b': 'Carol' } >>
+```
+
+A path mode inside parentheses applies to that part only, and to each repetition of it when the
+part is quantified:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]-> (ACYCLIC (b) -[:Knows]->{1,2} (c))
+                           COLUMNS (b.name AS b, c.name AS c)) AS r
+```
+
+```text
+<< { 'b': 'Bob', 'c': 'Carol' } >>
+```
+
+### Group variables
+
+A variable under a quantifier binds the list of its elements, in path order. In `COLUMNS` and
+in the `WHERE` clauses outside the quantifier, use it in an aggregate: `COUNT`, `SUM`, `AVG`,
+`MIN`, `MAX`, `ANY`, `SOME` or `EVERY`, with `DISTINCT` if you want. Each aggregate reads one
+variable's list for each match:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[k:Knows]->{1,2} (b)
+                           COLUMNS (b.name AS b, COUNT(k.since) AS hops, MIN(k.since) AS earliest)) AS r
+```
+
+```text
+<<
+  { 'b': 'Bob', 'hops': 1, 'earliest': 2019 },
+  { 'b': 'Carol', 'hops': 2, 'earliest': 2019 }
+>>
+```
+
+Over no repetitions, `COUNT` is 0 and the other aggregates are `NULL`, as in SQL. In the
+`(g MATCH ...)` form, a group variable is the list of its elements' payloads, `NULL` for an
+element with none:
+
+```sql
+SELECT m.k FROM (g MATCH (a WHERE a.name = 'Alice') -[k:Knows]->{2} (b)) AS m
+```
+
+```text
+<< { 'k': [ { 'since': 2019 }, { 'since': 2021 } ] } >>
+```
+
+## Path variables
+
+A path variable names the path that a path pattern matches (SQL/PGQ §10.4). Declare it before
+the path pattern, and before its path mode: `MATCH p = TRAIL (a) -> (b)`. In `COLUMNS`,
+`PATH_LENGTH(p)` returns the number of edges in the path, as an `INT`:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH p = (a WHERE a.name = 'Alice') -[:Knows]->{0,2} (b)
+                           COLUMNS (b.name AS b, PATH_LENGTH(p) AS hops)) AS r
+```
+
+```text
+<<
+  { 'b': 'Alice', 'hops': 0 },
+  { 'b': 'Bob', 'hops': 1 },
+  { 'b': 'Carol', 'hops': 2 }
+>>
+```
+
+A path of one node has length 0. With several path patterns, each path variable names the
+path of its own pattern, and a name can be declared only once.
+
+A path variable can appear only in `COLUMNS`, and only as the argument of `PATH_LENGTH`. It
+cannot appear in a `WHERE` clause of the pattern. To filter on the length, return it as a
+column and filter outside the `GRAPH_TABLE`:
+
+```sql
+SELECT r.b FROM GRAPH_TABLE (g MATCH p = (a WHERE a.name = 'Alice') -[:Knows]->{0,2} (b)
+                             COLUMNS (b.name AS b, PATH_LENGTH(p) AS hops)) AS r
+WHERE r.hops > 1
+```
+
+```text
+<< { 'b': 'Carol' } >>
+```
+
+## The work budget
+
+A graph pattern can have many more matches than the graph has elements. To keep a query from
+running too long, each query has a work budget for its graph matching, `max_graph_bindings`.
+Work is counted in units: nodes tested, edges read, paths kept, element `WHERE` clauses
+evaluated, join rows built and probed, and the lists that aggregates read. The default is 1,000,000 units
+(`partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS`).
+
+Set it on a `BasicContext` with `with_max_graph_bindings`. In `run` above, build the context
+like this:
+
+```rust
+let ctx = BasicContext::new(tuple![("g", graph)].into(), sys).with_max_graph_bindings(30);
+match plan.execute(&ctx) {
+    Ok(evaluated) => println!("{}", evaluated.result),
+    Err(err) => {
+        for e in err.errors {
+            println!("{e}");
+        }
+    }
+}
+```
+
+With a budget of 30, three unrelated path patterns run out:
+
+```sql
+SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a:Person), (b:Person), (c:Person) COLUMNS (1 AS k)) AS r
+```
+
+```text
+the query's graph matching passed its limit of 30 units of work (max_graph_bindings) at path pattern 2 of 3
+```
+
+With a budget of 1,000 the same query gives `<< { 'n': 27 } >>`.
+
+The error is `EvaluationError::GraphBindingLimitExceeded`, or
+`EvaluationError::GraphAggregateLimitExceeded` when an aggregate over a group variable passes
+the limit. Both are fatal: the query stops in both
+`Strict` and `Permissive` mode, since its result would be incomplete. `EvaluationError::is_fatal`
+returns `true` for them. To fix it, make the pattern more selective with labels and `WHERE`
+clauses, share variables between path patterns, or raise the budget.
+
+The budget is per query. A `GRAPH_TABLE` in a subquery, or one that reads an earlier `FROM`
+item and runs once per row of it, spends the same budget each time. With a budget of 40, two
+path patterns of people fit once, giving `<< { 'n': 9 } >>`, but three rows of them do not:
+
+```sql
+SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (b:Person) COLUMNS (1 AS k)) AS r
+```
+
+```text
+the query's graph matching passed its limit of 40 units of work (max_graph_bindings) at path pattern 2 of 2
+```
+
+`usize::MAX` is in effect no limit; use it only for trusted queries. `0` allows no work.
+
+If you have your own `EvalContext`, override `EvalContext::max_graph_bindings`, or wrap the
+context with `GraphLimitContext::new(ctx, limit)`.
+
+## The `(g MATCH ...)` form
+
+PartiQL Rust also supports the older graph match form of PartiQL RFC-0033, written
+`(g MATCH ...)` with no `GRAPH_TABLE` and no `COLUMNS`. Each row has one field per named
+variable, and its value is the element's payload:
+
+```sql
+SELECT * FROM (g MATCH (a:Person) -[k:Knows]-> (b))
+```
+
+```text
+<<
+  {
+    'a': { 'name': 'Bob', 'age': 29 },
+    'k': { 'since': 2021 },
+    'b': { 'name': 'Carol' }
+  },
+  {
+    'a': { 'name': 'Alice', 'age': 34 },
+    'k': { 'since': 2019 },
+    'b': { 'name': 'Bob', 'age': 29 }
+  }
+>>
+```
+
+The variables are payload values in the rest of the query:
+
+```sql
+SELECT a.name AS a, b.name AS b, k.since AS since FROM (g MATCH (a:Person) -[k:Knows]-> (b))
+```
+
+```text
+<<
+  { 'a': 'Alice', 'b': 'Bob', 'since': 2019 },
+  { 'a': 'Bob', 'b': 'Carol', 'since': 2021 }
+>>
+```
+
+With an alias, the fields are under it: `SELECT m.a.name AS a FROM (g MATCH (a:Admin)) AS m`
+gives `<< { 'a': 'Carol' } >>`.
+
+How it differs from `GRAPH_TABLE`:
+
+- It returns payloads, not columns. You cannot write `COLUMNS`.
+- Its variables are payloads, not elements, so the element functions and predicates are not
+  allowed. Use `GRAPH_TABLE` for them.
+- Patterns, labels, directions, several path patterns, match modes, quantifiers, path modes
+  and the work budget work the same way. Aggregates over group variables and path variables
+  are `GRAPH_TABLE` only.
+- An element `WHERE` that names any variable other than its own reads `MISSING` for it, so it
+  matches nothing, with no error. For example,
+  `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. Put such a condition in
+  the `WHERE` after the whole pattern: `(g MATCH (a) -[k]-> (b) WHERE k.since > a.age)` returns
+  Alice and Bob, as `GRAPH_TABLE` does.
+
+## Common errors
+
+All but the last error come from planning (`LogicalPlanner::lower`), before the query runs.
+
+| Query | Error | Fix |
+|---|---|---|
+| `GRAPH_TABLE (g MATCH (p:Person))` | ``Not yet implemented: GRAPH_TABLE without COLUMNS (SQL/PGQ feature G905); add `COLUMNS (...)`, or write `(g MATCH ...)` without GRAPH_TABLE`` | Add `COLUMNS (p.name AS name)`. |
+| `COLUMNS (p AS person)` | ``element variable `p` can only be used in a property reference, such as `p.name`, or in an element function, such as `ELEMENT_ID(p)` `` | Select properties, as in `p.name AS name`. |
+| `COLUMNS (p.name \|\| '!')` | ``COLUMNS item 1 needs a name: write `<expression> AS <name>` `` | Add `AS shout`. |
+| `MATCH (a) -> (b) COLUMNS (a.name, b.name)` | ``COLUMNS has two columns named `name`: rename one with AS `` | Write `a.name AS a, b.name AS b`. |
+| `(g MATCH (p WHERE ELEMENT_ID(p) = 'alice'))` | ``ELEMENT_ID needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Use `GRAPH_TABLE`. |
+| `(g MATCH (p:Person) COLUMNS (p.name AS name))` | ``COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Add `GRAPH_TABLE`, or drop `COLUMNS`. |
+| `MATCH (x) -[x]-> (y)` | ``variable `x` is declared as a node and as an edge: give the node variable and the edge variable different names `` | Rename the edge, as in `-[e]->`. |
+| `GRAPH_TABLE (g MATCH (a) -[k WHERE k.since > a.age]-> (b) ...)` | ``Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern `` | Write `MATCH (a) -[k]-> (b) WHERE k.since > a.age`. |
+| `COLUMNS (a IS DIRECTED AS d)`, with `a` a node | ``argument 1 of IS DIRECTED must be an edge variable, but `a` is a node variable `` | Pass an edge variable. |
+| `COLUMNS (ELEMENT_ID(p.name) AS i)` | ``argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is a path `` | Pass the variable, `ELEMENT_ID(p)`. |
+| `MATCH (p:Person) COLUMNS (COUNT(p.name) AS n)` | ``an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)` `` | Aggregate in the outer `SELECT`, or over a group variable. |
+| `MATCH (a) -[k:Knows]->{1,2} (b) COLUMNS (k.since AS s)` | ``variable `k` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(k.id)` `` | Aggregate it, as in `MIN(k.since) AS s`. |
+| `MATCH (a) -[:Knows]->* (b)` | ``the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}` `` | Write `MATCH TRAIL (a) -[:Knows]->* (b)`. |
+| `MATCH (a) -[:Knows]->{1,1001} (b)` | `the graph pattern quantifier bound 1001 is above the limit of 1000` | Use a bound of at most 1,000. |
+| `MATCH p = (a) -[:Knows]-> (b) WHERE PATH_LENGTH(p) > 1` | ``path variable `p` can only be used in COLUMNS: return `PATH_LENGTH(p) AS len` as a column and filter on `len` outside the GRAPH_TABLE`` | Return `PATH_LENGTH(p) AS len` and filter in the outer `WHERE`. |
+| `COLUMNS (p AS route)`, with `p` a path variable | ``path variable `p` can only be used as the argument of PATH_LENGTH, such as `PATH_LENGTH(p)` `` | Return `PATH_LENGTH(p) AS len`. |
+| `(g MATCH p = (a) -> (b))` | ``Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))` `` | Use `GRAPH_TABLE`. |
+| `('not a graph' MATCH (x))` | ``Illegal State: expected a graph, found `STRING` `` in `Strict` mode; `MISSING` in `Permissive` mode | Bind a graph value. |
+
+Two more things to check when a query returns fewer rows than you expect:
+
+- Labels are case-sensitive, so `:person` does not match `Person`.
+- Variable names ignore case, so `(x) -> (X)` is one variable and matches only edges from a node
+  to itself.
+
+## Coming soon
+
+Questioned paths such as `(a) -[e]->? (b)` and search prefixes such as `ANY SHORTEST` are coming
+soon.

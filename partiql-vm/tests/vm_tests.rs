@@ -3,6 +3,8 @@ use std::sync::Arc;
 // The `CAST` cases the legacy evaluator runs too.
 #[path = "../../partiql/tests/cast_cases/mod.rs"]
 mod cast_cases;
+#[path = "../../partiql/tests/overlaps_cases/mod.rs"]
+mod overlaps_cases;
 
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
 use partiql_common::catalog::EntryId;
@@ -176,7 +178,22 @@ fn write_value_to_slot(
             vw.step_out()?;
             vw.finish()
         }
+        Value::DateTime(dt) => match vm_date(dt) {
+            Some(d) => writer.write_date(slot, d),
+            None => writer.write_null(slot),
+        },
+        Value::Interval(i) => writer.write_interval(slot, **i),
         _ => writer.write_null(slot),
+    }
+}
+
+/// A `DATE` (`$date::...` in a table's Ion) as the VM holds it; other datetimes are not loaded.
+fn vm_date(dt: &partiql_value::DateTime) -> Option<partiql_vm::value::Date> {
+    match dt {
+        partiql_value::DateTime::Date(d) => {
+            partiql_vm::value::Date::from_ymd(d.year(), u8::from(d.month()), d.day())
+        }
+        _ => None,
     }
 }
 
@@ -214,6 +231,11 @@ fn write_nested_value(vw: &mut ValueWriter<'_, '_>, value: &Value) -> partiql_vm
             }
             vw.step_out()
         }
+        Value::DateTime(dt) => match vm_date(dt) {
+            Some(d) => vw.put_date(d),
+            None => vw.put_null(),
+        },
+        Value::Interval(i) => vw.put_interval(**i),
         _ => vw.put_null(),
     }
 }
@@ -434,6 +456,7 @@ fn view_to_value(view: &mut ValueView<'_>) -> Value {
             timestamp_to_value(view.get_timestamp().unwrap())
                 .expect("a timestamp partiql-value holds"),
         )),
+        ValueType::Interval => Value::from(view.get_interval().unwrap()),
         ValueType::Variant => {
             use partiql_extension_ion::boxed_ion::BoxedIonType;
             use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
@@ -874,16 +897,19 @@ fn strict_aggregate_inputs() {
 /// time zone of a timestamp without one), is an error (permissive mode gives MISSING).
 #[test]
 fn strict_extract_of_no_datetime() {
-    for query in ["EXTRACT(YEAR FROM 1)", "EXTRACT(HOUR FROM 'a')"] {
+    for (query, name) in [
+        ("EXTRACT(YEAR FROM 1)", "no datetime: INT\""),
+        ("EXTRACT(HOUR FROM 'a')", "no datetime: STRING\""),
+    ] {
         let err = strict_error(query);
-        assert!(err.contains("no datetime"), "{query}: {err}");
+        assert!(err.contains(name), "{query}: {err}");
     }
     for query in [
         "EXTRACT(TIMEZONE_HOUR FROM `2000T`)",
         "EXTRACT(TIMEZONE_MINUTE FROM `2000-01-01T00:00-00:00`)",
     ] {
         let err = strict_error(query);
-        assert!(err.contains("without it"), "{query}: {err}");
+        assert!(err.contains("without it: TIMESTAMP\""), "{query}: {err}");
     }
     assert_eq!(strict_error("EXTRACT(YEAR FROM `2000T`)"), "None");
 }
@@ -892,9 +918,14 @@ fn strict_extract_of_no_datetime() {
 /// gives MISSING).
 #[test]
 fn strict_comparison_of_incomparable_types() {
-    for query in ["1 < 'a'", "[1] >= 1", "'a' BETWEEN 1 AND 2"] {
+    for (query, types) in [
+        ("1 < 'a'", "INT and STRING"),
+        ("[1] >= 1", "LIST and INT"),
+        ("'a' BETWEEN 1 AND 2", "STRING and INT"),
+    ] {
         let err = strict_error(query);
         assert!(err.contains("don't compare"), "{query}: {err}");
+        assert!(err.contains(types), "{query}: {err}");
     }
 }
 
@@ -1369,6 +1400,127 @@ fn cast_cases() {
     }
 }
 
+/// `OVERLAPS`: the cases the legacy evaluator also runs (`partiql/tests/overlaps.rs`), in both
+/// modes (see `overlaps_cases`).
+#[test]
+fn overlaps_cases() {
+    for (group, cases) in overlaps_cases::VALUES {
+        for (query, expected) in cases {
+            let want = eval_vm(expected, &[]);
+            assert_eq!(eval_vm(query, &[]), want, "{group}: `{query}`");
+            let strict = eval_vm_mode(query, &[], &[None], EvaluationMode::Strict);
+            assert_eq!(strict, [want], "{group}: `{query}` (strict)");
+        }
+    }
+    for (query, _) in overlaps_cases::DATA_ERRORS {
+        assert_eq!(eval_vm(query, &[]), Value::Missing, "`{query}`");
+        let err = strict_error(query);
+        assert!(err.contains("OVERLAPS: "), "`{query}` (strict): {err}");
+    }
+    for (query, message) in overlaps_cases::MESSAGES {
+        let err = strict_error(query);
+        assert!(err.contains(message), "`{query}` (strict): {err}");
+    }
+}
+
+/// Below a microsecond the VM's datetimes round, so its results differ from the tree-walking
+/// evaluator's (see `overlaps_cases::SUB_MICROSECOND`, which `partiql/tests/overlaps.rs` runs
+/// too).
+#[test]
+fn overlaps_sub_microsecond_results() {
+    for (query, _tree_walking, vm) in overlaps_cases::SUB_MICROSECOND {
+        let want = eval_vm(vm, &[]);
+        assert_eq!(eval_vm(query, &[]), want, "`{query}`");
+        let strict = eval_vm_mode(query, &[], &[None], EvaluationMode::Strict);
+        assert_eq!(strict, [want], "`{query}` (strict)");
+    }
+    // The same query as the tree-walking evaluator's `a_period_keeps_its_nanoseconds`. Here
+    // every value is at the same microsecond (the interval's 2 ns dropped, the literals' 1 ns
+    // and 3 ns rounded away), so the starts are equal and the ends known: true, as there, but
+    // for another reason.
+    assert_eq!(
+        eval_vm(
+            "(TIMESTAMP '2023-01-01 00:00:00', INTERVAL '0.000000002' SECOND(2, 9)) OVERLAPS (TIMESTAMP '2023-01-01 00:00:00.000000001', TIMESTAMP '2023-01-01 00:00:00.000000003')",
+            &[]
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// `OVERLAPS` over the rows of a table, whose fields the VM reads by name, intervals among them.
+#[test]
+fn overlaps_over_rows() {
+    assert_vm_eval(
+        "SELECT t.id AS id FROM t WHERE (t.s, t.e) OVERLAPS (DATE '2023-01-15', INTERVAL '10' DAY)",
+        &[(
+            "t",
+            r#"[{id: 1, s: $date::2023-01-01, e: $date::2023-01-31},
+                {id: 2, s: $date::2023-02-01, e: $interval_dt::{days: 1}},
+                {id: 3, s: null, e: $date::2023-01-20},
+                {id: 4, s: $date::2023-01-24, e: $interval_ym::{sign: "-", months: 1}}]"#,
+        )],
+        "$bag::[{id: 1}, {id: 3}, {id: 4}]",
+    );
+}
+
+/// An interval literal's value, as the legacy evaluator has it.
+#[test]
+fn interval_literals() {
+    use partiql_value::Interval;
+    assert_eq!(
+        eval_vm("INTERVAL '-1-2' YEAR TO MONTH", &[]),
+        Value::from(Interval::from_months(-14))
+    );
+    assert_eq!(
+        eval_vm("[INTERVAL '1 02:03:04.5' DAY TO SECOND]", &[]),
+        Value::from(partiql_value::List::from(vec![Value::from(
+            Interval::from_nanos(((26 * 60 + 3) * 60 + 4) * 1_000_000_000 + 500_000_000).unwrap()
+        )]))
+    );
+    assert_eq!(
+        eval_vm("INTERVAL '1' DAY < INTERVAL '25' HOUR", &[]),
+        Value::Boolean(true)
+    );
+    assert_eq!(
+        eval_vm("INTERVAL '1' DAY < INTERVAL '1' MONTH", &[]),
+        Value::Missing
+    );
+    assert_eq!(
+        eval_vm("INTERVAL '1' YEAR = INTERVAL '12' MONTH", &[]),
+        Value::Boolean(true)
+    );
+}
+
+/// Intervals as keys: DISTINCT (the eqg key and its hash) and ORDER BY (the total order, year-
+/// month intervals before day-time ones), as in `partiql/tests/overlaps.rs`.
+#[test]
+fn interval_keys() {
+    assert_eq!(
+        eval_vm(
+            "SELECT DISTINCT VALUE t FROM << {'i': INTERVAL '1' YEAR}, {'i': INTERVAL '12' MONTH}, {'i': INTERVAL '1' DAY} >> AS t",
+            &[]
+        ),
+        eval_vm("<< {'i': INTERVAL '1' YEAR}, {'i': INTERVAL '1' DAY} >>", &[])
+    );
+    assert_eq!(
+        eval_vm(
+            "SELECT DISTINCT VALUE i FROM << INTERVAL '24' HOUR, INTERVAL '1' DAY, INTERVAL '0' DAY, INTERVAL '0' MONTH >> AS i",
+            &[]
+        ),
+        eval_vm("<< INTERVAL '1' DAY, INTERVAL '0' DAY, INTERVAL '0' MONTH >>", &[])
+    );
+    assert_eq!(
+        eval_vm(
+            "SELECT VALUE i FROM << INTERVAL '1' DAY, INTERVAL '1' YEAR, INTERVAL '2' HOUR, INTERVAL '-1' MONTH >> AS i ORDER BY i",
+            &[]
+        ),
+        eval_vm(
+            "[INTERVAL '-1' MONTH, INTERVAL '1' YEAR, INTERVAL '2' HOUR, INTERVAL '1' DAY]",
+            &[]
+        )
+    );
+}
+
 /// A VM datetime holds microseconds, so nanoseconds are rounded before a cast (the legacy
 /// evaluator keeps them).
 #[test]
@@ -1516,9 +1668,9 @@ fn strict_index_without_element() {
             "[1][9223372036854775808]",
             "index 9223372036854775808 is out of range",
         ),
-        ("[1, 2, 3][1.0]", "an index must be an integer, not decimal"),
-        ("<<1, 2>>[0]", "cannot index bag"),
-        ("{'a': 1}[0]", "cannot index tuple"),
+        ("[1, 2, 3][1.0]", "an index must be an integer, not DECIMAL"),
+        ("<<1, 2>>[0]", "cannot index BAG"),
+        ("{'a': 1}[0]", "cannot index STRUCT"),
     ] {
         let err = strict_error(query);
         assert!(err.contains(message), "{query}: {err}");

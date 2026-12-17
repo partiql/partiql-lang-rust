@@ -2049,17 +2049,17 @@ mod tests {
             }
         }
 
-        // A length is one integer from 1 to 2147483647, in every position.
+        // A length is one unsigned integer up to 2147483647, in every position.
         #[test]
         fn length_errors() {
             for ty in [
-                "VARCHAR(0)",
+                "VARCHAR(4294967296)",
                 "VARCHAR(2147483648)",
                 "VARCHAR(3, 4)",
                 "VARCHAR(a)",
                 "VARCHAR(1.5)",
-                "CHAR(0)",
-                "CHARACTER VARYING(0)",
+                "CHAR(2147483648)",
+                "CHARACTER VARYING(2147483648)",
                 "CHAR VARYING(2147483648)",
             ] {
                 for q in [
@@ -2073,7 +2073,7 @@ mod tests {
                     }
                     assert!(
                         errors.contains(
-                            "a character string length must be an integer from 1 to 2147483647"
+                            "a character string length must be an unsigned integer up to 2147483647"
                         ),
                         "{q}: {errors}"
                     );
@@ -2102,6 +2102,35 @@ mod tests {
             }
         }
 
+        // A length of 0 is of the form, so it parses, in every position; planning rejects it.
+        #[test]
+        fn zero_length_parses() {
+            assert_eq!(
+                cast_type("CAST(x AS VARCHAR(0))"),
+                CharacterVaryingType(Some(0))
+            );
+            assert_eq!(
+                cast_type("CAST(x AS CHAR VARYING(0))"),
+                CharacterVaryingType(Some(0))
+            );
+            match cast_type("CAST(x AS MAP<CHAR(0), INT>)") {
+                ast::Type::MapType(k, _) => assert_eq!(*k, CharacterType(Some(0))),
+                other => panic!("{other:?}"),
+            }
+            for q in [
+                "x IS VARCHAR(0)",
+                "x IS NOT CHAR(0)",
+                "TRY_CAST(x AS CHARACTER(0))",
+                "CAN_CAST(x AS VARCHAR(0))",
+                "CAN_LOSSLESS_CAST(x AS CHAR VARYING(0))",
+                "CAST(x AS MAP<STRING, VARCHAR(0)>)",
+                "CAST(x AS MAP<STRING, MAP<CHAR(0), INT>>)",
+                "f(t: VARCHAR(0))",
+            ] {
+                assert!(parse_partiql(q).is_ok(), "{q}");
+            }
+        }
+
         // The CAST special form keeps the spelling of `AS` and of the name CAST, so `as` in
         // any case and a quoted `"CAST"` make the same type, and the same length errors.
         #[test]
@@ -2117,14 +2146,14 @@ mod tests {
                 assert_eq!(cast_type(q), CharacterVaryingType(Some(3)), "{q}");
             }
             for q in [
-                "cast(x as varchar(0))",
+                "cast(x as varchar(2147483648))",
                 "cast(x as varchar(a))",
-                r#""CAST"(x AS VARCHAR(0))"#,
+                r#""CAST"(x AS VARCHAR(2147483648))"#,
             ] {
                 let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
                 assert!(
                     errors.contains(
-                        "a character string length must be an integer from 1 to 2147483647"
+                        "a character string length must be an unsigned integer up to 2147483647"
                     ),
                     "{q}: {errors}"
                 );
@@ -2172,10 +2201,16 @@ mod tests {
                 }
                 assert_round_trip(q);
             }
-            let errors = format!("{:?}", parse_partiql("x IS VARCHAR(0)").unwrap_err().errors);
+            let errors = format!(
+                "{:?}",
+                parse_partiql("x IS VARCHAR(2147483648)")
+                    .unwrap_err()
+                    .errors
+            );
             assert!(
-                errors
-                    .contains("a character string length must be an integer from 1 to 2147483647"),
+                errors.contains(
+                    "a character string length must be an unsigned integer up to 2147483647"
+                ),
                 "{errors}"
             );
             // a quoted name is still `IS <expr>`
@@ -2196,11 +2231,14 @@ mod tests {
             ] {
                 assert_eq!(cast_type(q), CharacterVaryingType(Some(3)), "{q}");
             }
-            for q in ["CAN_CAST(x AS VARCHAR(0))", "TRY_CAST(x AS CHAR(0))"] {
+            for q in [
+                "CAN_CAST(x AS VARCHAR(2147483648))",
+                "TRY_CAST(x AS CHAR(2147483648))",
+            ] {
                 let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
                 assert!(
                     errors.contains(
-                        "a character string length must be an integer from 1 to 2147483647"
+                        "a character string length must be an unsigned integer up to 2147483647"
                     ),
                     "{q}: {errors}"
                 );
@@ -2219,7 +2257,7 @@ mod tests {
                 let errors = format!("{:?}", parse_partiql(q).unwrap_err().errors);
                 assert!(
                     errors.contains(
-                        "a character string length must be an integer from 1 to 2147483647"
+                        "a character string length must be an unsigned integer up to 2147483647"
                     ),
                     "{q}: {errors}"
                 );
@@ -2231,16 +2269,25 @@ mod tests {
         #[test]
         fn length_error_location() {
             for (q, at) in [
-                ("CAST(some_long_operand AS VARCHAR(0))", "VARCHAR(0)"),
-                ("some_long_operand IS NOT VARCHAR(0)", "VARCHAR(0)"),
-                (r#"f(some_long_operand, "to": VARCHAR(0))"#, "VARCHAR(0)"),
                 (
-                    "CAST(some_long_operand AS MAP<STRING, VARCHAR(0)>)",
-                    "VARCHAR(0)",
+                    "CAST(some_long_operand AS VARCHAR(2147483648))",
+                    "VARCHAR(2147483648)",
                 ),
                 (
-                    "CAST(some_long_operand AS CHAR VARYING(0))",
-                    "CHAR VARYING(0)",
+                    "some_long_operand IS NOT VARCHAR(2147483648)",
+                    "VARCHAR(2147483648)",
+                ),
+                (
+                    r#"f(some_long_operand, "to": VARCHAR(2147483648))"#,
+                    "VARCHAR(2147483648)",
+                ),
+                (
+                    "CAST(some_long_operand AS MAP<STRING, VARCHAR(2147483648)>)",
+                    "VARCHAR(2147483648)",
+                ),
+                (
+                    "CAST(some_long_operand AS CHAR VARYING(2147483648))",
+                    "CHAR VARYING(2147483648)",
                 ),
             ] {
                 let err = parse_partiql(q).unwrap_err();
@@ -2277,13 +2324,14 @@ mod tests {
             }
             let errors = format!(
                 "{:?}",
-                parse_partiql(r#"f(x, "to": VARCHAR(0))"#)
+                parse_partiql(r#"f(x, "to": VARCHAR(2147483648))"#)
                     .unwrap_err()
                     .errors
             );
             assert!(
-                errors
-                    .contains("a character string length must be an integer from 1 to 2147483647"),
+                errors.contains(
+                    "a character string length must be an unsigned integer up to 2147483647"
+                ),
                 "{errors}"
             );
             // a quoted name stays an expression

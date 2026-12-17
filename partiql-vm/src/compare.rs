@@ -49,6 +49,8 @@ fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool) -> Ordering {
         (ValueRef::Date(a), ValueRef::Date(b)) => a.cmp(b),
         (ValueRef::Time(a), ValueRef::Time(b)) => a.key().cmp(&b.key()),
         (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => a.key().cmp(&b.key()),
+        // Year-month intervals before day-time ones, as in the legacy evaluator
+        (ValueRef::Interval(a), ValueRef::Interval(b)) => a.cmp(b),
         (ValueRef::List(_) | ValueRef::Tuple(_) | ValueRef::Bag(_), _) if same_type(a, b) => {
             // Nested values sort with the same NULL order; bags and tuples are put in a
             // canonical order first, which puts NULLs low
@@ -159,6 +161,10 @@ impl<'a> EqOperand<'a> {
             (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => {
                 ValueRef::Bool(a.compare(b) == Some(Ordering::Equal))
             }
+            // Intervals of the two kinds are never equal
+            (ValueRef::Interval(a), ValueRef::Interval(b)) => {
+                ValueRef::Bool(a.compare(&b) == Some(Ordering::Equal))
+            }
             // A list's or bag's key has its elements, so lengths that differ settle it
             (ValueRef::List(a), ValueRef::List(b)) | (ValueRef::Bag(a), ValueRef::Bag(b))
                 if a.len() != b.len() =>
@@ -180,24 +186,29 @@ impl<'a> EqOperand<'a> {
     }
 }
 
-/// The name of a value's type, for errors.
+/// The name of a value's type, for errors that must not show the value itself. Every error
+/// that names a value's type uses it, with the names [`crate::cast::type_name`] gives the cast
+/// targets, as the legacy evaluator's `value_type_name` does.
 pub(crate) fn type_name(value: &ValueRef<'_>) -> &'static str {
     match value {
         ValueRef::Missing => "MISSING",
         ValueRef::Null => "NULL",
-        ValueRef::Bool(_) => "bool",
-        ValueRef::I64(_) => "int",
-        ValueRef::F64(_) => "float",
-        ValueRef::Decimal(_) => "decimal",
-        ValueRef::Str(_) => "string",
-        ValueRef::Bytes(_) => "blob",
-        ValueRef::Date(_) => "date",
-        ValueRef::Time(_) => "time",
-        ValueRef::Timestamp(_) => "timestamp",
-        ValueRef::List(_) => "list",
-        ValueRef::Bag(_) => "bag",
-        ValueRef::Tuple(_) => "tuple",
-        ValueRef::Variant(..) => "Ion value",
+        ValueRef::Bool(_) => "BOOL",
+        ValueRef::I64(_) => "INT",
+        ValueRef::F64(_) => "DOUBLE PRECISION",
+        ValueRef::Decimal(_) => "DECIMAL",
+        ValueRef::Str(_) => "STRING",
+        ValueRef::Bytes(_) => "BLOB",
+        ValueRef::Date(_) => "DATE",
+        ValueRef::Time(t) if t.offset().get().is_some() => "TIME WITH TIME ZONE",
+        ValueRef::Time(_) => "TIME",
+        ValueRef::Timestamp(t) if t.offset().get().is_some() => "TIMESTAMP WITH TIME ZONE",
+        ValueRef::Timestamp(_) => "TIMESTAMP",
+        ValueRef::Interval(_) => "INTERVAL",
+        ValueRef::List(_) => "LIST",
+        ValueRef::Bag(_) => "BAG",
+        ValueRef::Tuple(_) => "STRUCT",
+        ValueRef::Variant(..) => "VARIANT",
     }
 }
 
@@ -247,6 +258,10 @@ pub(crate) fn order<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) ->
         }
         (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => {
             a.compare(b).map_or(Order::Incomparable, Order::Ordered)
+        }
+        // A year-month interval and a day-time one don't compare
+        (ValueRef::Interval(a), ValueRef::Interval(b)) => {
+            a.compare(&b).map_or(Order::Incomparable, Order::Ordered)
         }
         (ValueRef::List(_), ValueRef::List(_))
         | (ValueRef::Bag(_), ValueRef::Bag(_))
@@ -303,6 +318,7 @@ pub(crate) fn eqg_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
         (ValueRef::Date(a), ValueRef::Date(b)) => a.cmp(b),
         (ValueRef::Time(a), ValueRef::Time(b)) => a.key().cmp(&b.key()),
         (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => a.key().cmp(&b.key()),
+        (ValueRef::Interval(a), ValueRef::Interval(b)) => a.cmp(b),
         (ValueRef::Variant(a, a_type), ValueRef::Variant(b, b_type)) => {
             (a_type, a).cmp(&(b_type, b))
         }
@@ -421,6 +437,10 @@ fn write_key(key: &ValueRef<'_>, state: &mut impl Hasher) {
             state.write_u8(12);
             t.key().hash(state);
         }
+        ValueRef::Interval(i) => {
+            state.write_u8(13);
+            i.hash(state);
+        }
         ValueRef::Variant(bytes, type_name) => {
             state.write_u8(9);
             type_name.hash(state);
@@ -489,13 +509,14 @@ fn type_rank(v: &ValueRef<'_>) -> u8 {
         ValueRef::Date(_) => 3,
         ValueRef::Time(_) => 4,
         ValueRef::Timestamp(_) => 5,
-        ValueRef::Str(_) => 6,
-        ValueRef::Bytes(_) => 7,
-        ValueRef::List(_) => 8,
-        ValueRef::Tuple(_) => 9,
-        ValueRef::Bag(_) => 10,
+        ValueRef::Interval(_) => 6,
+        ValueRef::Str(_) => 7,
+        ValueRef::Bytes(_) => 8,
+        ValueRef::List(_) => 9,
+        ValueRef::Tuple(_) => 10,
+        ValueRef::Bag(_) => 11,
         // Not decoded: an Ion variant orders after every other type
-        ValueRef::Variant(_, _) => 11,
+        ValueRef::Variant(_, _) => 12,
     }
 }
 
@@ -709,7 +730,54 @@ fn shl_wide(m: u128, k: u32) -> (u128, u128) {
 mod tests {
     use super::*;
     use crate::arena::Arena;
+    use crate::cast;
+    use crate::value::{Date, Offset, Time, Timestamp};
+    use partiql_logical::Type;
+    use partiql_value::Interval;
     use std::str::FromStr;
+
+    /// A value's type has the name of its cast target, so that errors name a type one way.
+    #[test]
+    fn type_names() {
+        let arena = Arena::default();
+        let tuple = ValueRef::Tuple(arena.alloc_tuple_ref(TupleRef { fields: &[] }));
+        let utc = Offset::minutes(0).unwrap();
+        let date = Date::from_ymd(2000, 1, 1).unwrap();
+        let time = |offset| Time::from_hms_micro(0, 0, 0, 0, offset, 0).unwrap();
+        let timestamp = |offset| Timestamp::from_local(date, time(offset), offset, 0).unwrap();
+        for (value, target) in [
+            (ValueRef::Bool(true), Type::BooleanType),
+            (ValueRef::I64(1), Type::Integer4Type),
+            (ValueRef::F64(1.0), Type::DoublePrecisionType),
+            (dec("1"), Type::DecimalType),
+            (ValueRef::Str("a"), Type::StringType),
+            (ValueRef::Date(date), Type::DateType),
+            (ValueRef::Time(time(Offset::NONE)), Type::TimeType),
+            (
+                ValueRef::Timestamp(timestamp(Offset::NONE)),
+                Type::TimestampType,
+            ),
+            (
+                ValueRef::Timestamp(timestamp(utc)),
+                Type::ZonedTimestampType,
+            ),
+            (ValueRef::List(&[]), Type::ListType),
+            (ValueRef::Bag(&[]), Type::BagType),
+            (tuple, Type::StructType),
+        ] {
+            assert_eq!(type_name(&value), cast::type_name(&target), "{value:?}");
+        }
+        for (value, name) in [
+            (ValueRef::Missing, "MISSING"),
+            (ValueRef::Null, "NULL"),
+            (ValueRef::Bytes(b"a"), "BLOB"),
+            (ValueRef::Time(time(utc)), "TIME WITH TIME ZONE"),
+            (ValueRef::Interval(Interval::from_months(1)), "INTERVAL"),
+            (ValueRef::Variant(b"", "ion"), "VARIANT"),
+        ] {
+            assert_eq!(type_name(&value), name, "{value:?}");
+        }
+    }
 
     fn dec(s: &str) -> ValueRef<'static> {
         ValueRef::Decimal(Decimal::from_str(s).unwrap())
@@ -786,6 +854,18 @@ mod tests {
             ValueRef::Bytes(b"a"),
             ValueRef::Variant(b"2000T", "Ion"),
             ValueRef::Variant(b"2000-01-01T", "Ion"),
+        ]);
+        // Intervals of both kinds, alone and in bags in either order
+        let day = ValueRef::Interval(Interval::from_nanos(86_400_000_000_000).expect("in range"));
+        let month = ValueRef::Interval(Interval::from_months(1));
+        v.extend([
+            day,
+            month,
+            ValueRef::Interval(Interval::from_months(0)),
+            ValueRef::Interval(Interval::from_nanos(0).expect("in range")),
+            ValueRef::Interval(Interval::from_nanos(-1).expect("in range")),
+            ValueRef::Bag(arena.alloc_slice(&[day, month])),
+            ValueRef::Bag(arena.alloc_slice(&[month, day])),
         ]);
         for n in one {
             v.push(ValueRef::List(arena.alloc_slice(&[n, ValueRef::Null])));
@@ -920,6 +1000,17 @@ mod tests {
             list(&[ValueRef::I64(2), ValueRef::I64(1)]),
         );
         apart(list(&[ValueRef::I64(1)]), bag(&[ValueRef::I64(1)]));
+        // Intervals are eqg by kind and amount: a day is 24 hours, never a month
+        let hours =
+            |h: i128| ValueRef::Interval(Interval::from_nanos(h * 3_600_000_000_000).unwrap());
+        same(hours(24), hours(24));
+        same(bag(&[hours(24), hours(1)]), bag(&[hours(1), hours(24)]));
+        apart(hours(24), hours(25));
+        apart(
+            ValueRef::Interval(Interval::from_months(0)),
+            ValueRef::Interval(Interval::from_nanos(0).unwrap()),
+        );
+        apart(list(&[hours(1), hours(2)]), list(&[hours(2), hours(1)]));
         apart(list(&[ValueRef::Null]), list(&[ValueRef::Missing]));
         // An Ion value is the value it holds, its annotations dropped; one the VM has no type
         // for is its Ion value, however written
