@@ -1,18 +1,20 @@
 //! A [`GraphHost`] for tests, whose WHERE clauses are Rust closures.
 
-use crate::host::{ElementRef, GraphHost};
+use crate::host::GraphHost;
 use crate::plan::FilterId;
 use crate::work::GraphWork;
+use partiql_value::GElemRef;
 use std::fmt::{Debug, Formatter};
 
 /// One WHERE clause: whether it is true for the singles and groups it is given.
-pub(crate) type TestFilter = Box<dyn Fn(&[(&str, ElementRef)], &[(&str, &[ElementRef])]) -> bool>;
+pub(crate) type TestFilter = Box<dyn Fn(&[(&str, GElemRef)], &[(&str, &[GElemRef])]) -> bool>;
 
 /// A host with a limit of work, an optional query counter, and its filters by [`FilterId`].
 pub(crate) struct TestHost {
     pub(crate) limit: usize,
     pub(crate) work: Option<GraphWork>,
     pub(crate) filters: Vec<TestFilter>,
+    pub(crate) declared: usize,
 }
 
 impl TestHost {
@@ -21,6 +23,7 @@ impl TestHost {
             limit,
             work: None,
             filters: vec![],
+            declared: 0,
         }
     }
 
@@ -38,6 +41,10 @@ impl Debug for TestHost {
 }
 
 impl GraphHost for TestHost {
+    fn declared_variables(&self) -> usize {
+        self.declared
+    }
+
     fn max_graph_bindings(&self) -> usize {
         self.limit
     }
@@ -49,8 +56,8 @@ impl GraphHost for TestHost {
     fn filter(
         &self,
         filters: &[FilterId],
-        singles: &[(&str, ElementRef)],
-        groups: &[(&str, &[ElementRef])],
+        singles: &[(&str, GElemRef)],
+        groups: &[(&str, &[GElemRef])],
     ) -> bool {
         filters
             .iter()

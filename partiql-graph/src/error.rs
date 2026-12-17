@@ -30,7 +30,7 @@ pub enum GraphError {
 
 impl GraphError {
     /// Whether the error makes a result incomplete, so that evaluation stops with it in either
-    /// mode. An invalid plan stops a STRICT evaluation only.
+    /// mode. For an error that is not fatal, the host's mode decides.
     pub fn is_fatal(&self) -> bool {
         !matches!(self, GraphError::InvalidPlan(_))
     }

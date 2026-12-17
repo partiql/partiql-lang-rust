@@ -2,27 +2,17 @@
 
 use crate::plan::FilterId;
 use crate::work::GraphWork;
-use partiql_value::{GEdgeId, GElemRef, GNodeId};
-
-/// The element a variable binds to in one match.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ElementRef {
-    Node(GNodeId),
-    Edge(GEdgeId),
-}
-
-impl From<ElementRef> for GElemRef {
-    fn from(element: ElementRef) -> Self {
-        match element {
-            ElementRef::Node(id) => GElemRef::Node(id),
-            ElementRef::Edge(id) => GElemRef::Edge(id),
-        }
-    }
-}
+use partiql_value::GElemRef;
 
 /// The engine a graph match runs in: its budget, and the WHERE clauses of the pattern, which
-/// the plan names by [`FilterId`] and only the engine can evaluate.
+/// the plan names by [`FilterId`] and only the engine can evaluate. An element reaches the host
+/// as a [`GElemRef`], never as a value: expressions see an element only through its payload, or
+/// through functions that take the variable.
 pub trait GraphHost {
+    /// The number of variables the pattern declares, which every WHERE binds. Each WHERE
+    /// evaluated costs one unit of work for each, and at least one.
+    fn declared_variables(&self) -> usize;
+
     /// The most work a match may do when no query counter is set.
     fn max_graph_bindings(&self) -> usize;
 
@@ -32,11 +22,13 @@ pub trait GraphHost {
 
     /// Whether every WHERE clause in `filters` is true, in order, stopping at the first that is
     /// not. Each of `singles` binds its name to its element, and each of `groups` binds its
-    /// name to its list of elements, in path order. A WHERE that is not `TRUE` is false.
+    /// name to its list of elements, in path order. A WHERE that is not `TRUE` is false. A host
+    /// records its own errors, such as a STRICT error in a WHERE, and answers false; the search
+    /// goes on, and stops only at the budget.
     fn filter(
         &self,
         filters: &[FilterId],
-        singles: &[(&str, ElementRef)],
-        groups: &[(&str, &[ElementRef])],
+        singles: &[(&str, GElemRef)],
+        groups: &[(&str, &[GElemRef])],
     ) -> bool;
 }

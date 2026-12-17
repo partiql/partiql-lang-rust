@@ -71,7 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-graph: a new crate with graph pattern matching, which `partiql-eval` now runs through `GraphHost`. `partiql-eval` re-exports `GraphWork`, `GraphTypes`, `StringGraphTypes` and `DEFAULT_MAX_GRAPH_BINDINGS` at their old paths.
+- partiql-graph (EXPERIMENTAL): a new crate for graph pattern matching; partiql-eval runs it through `GraphHost`.
 - partiql-parser, partiql-logical-planner, partiql-eval: path variables, as in `MATCH p = (a) -[e]-> (b)` (G004), and `PATH_LENGTH(p)` (G802) in `GRAPH_TABLE` `COLUMNS`.
 - partiql-ast: `GraphElementFn::PathLength`; partiql-logical: `GraphPathVariable`, `GraphMatchExpr::paths` and `GraphElementFn::PathLength`; partiql-value: `RefTupleView::graph_path` and `GPathBinding`.
 - partiql-logical-planner, partiql-eval: graph quantifiers such as `{m,n}`, `*` and `+`, path modes on parenthesized paths, and aggregates over group variables, such as `SUM(e.w)` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).

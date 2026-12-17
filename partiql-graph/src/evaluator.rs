@@ -700,7 +700,7 @@ pub(crate) mod count_tests {
     ) -> (Option<usize>, crate::stats::MatchStats, Option<String>) {
         let graph = Rc::new(graph);
         let index = Rc::new(GraphIndex::build(&graph));
-        let engine = SimpleGraphEngine::new(graph, index, 0, host);
+        let engine = SimpleGraphEngine::new(graph, index, host);
         let evaluator = GraphEvaluator::new(engine);
         let rows = match evaluator.eval(&matcher) {
             Value::Bag(b) => Some(b.len()),

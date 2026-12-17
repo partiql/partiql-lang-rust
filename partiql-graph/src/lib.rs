@@ -4,6 +4,9 @@
 //! Graph pattern matching for PartiQL (SQL/PGQ): the plan of a graph pattern, the search and
 //! the joins that match it, and the budget of work they spend. An engine runs a match through
 //! [`GraphHost`], which evaluates the pattern's WHERE clauses and holds the budget.
+//!
+//! EXPERIMENTAL: the API of this crate may change in any release, as `partiql-vm` comes to
+//! share it.
 
 pub mod engine;
 pub mod error;
@@ -19,7 +22,7 @@ pub mod types;
 pub mod work;
 
 pub use error::GraphError;
-pub use host::{ElementRef, GraphHost};
+pub use host::GraphHost;
 pub use plan::FilterId;
 pub use work::{GraphWork, DEFAULT_MAX_GRAPH_BINDINGS};
 

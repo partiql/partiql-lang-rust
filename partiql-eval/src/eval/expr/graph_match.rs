@@ -1,6 +1,6 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
-use crate::eval::graph::binding::{ElementRef, MatchBindings};
+use crate::eval::graph::binding::MatchBindings;
 use crate::eval::graph::evaluator::GraphEvaluator;
 use crate::eval::graph::host::EvalHost;
 use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
@@ -9,7 +9,7 @@ use crate::eval::graph::plan::PathPatternMatch;
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{Graph, GraphIndex, SimpleGraph, Tuple, Value};
+use partiql_value::{GElemRef, Graph, GraphIndex, SimpleGraph, Tuple, Value};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -174,28 +174,23 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                         outer: bindings,
                         ctx,
                     };
-                    let engine = SimpleGraphEngine::new(
-                        g.clone(),
-                        index.clone(),
-                        self.declared.len(),
-                        &host,
-                    );
+                    let engine = SimpleGraphEngine::new(g.clone(), index.clone(), &host);
                     let evaluator = GraphEvaluator::new(engine);
                     let rows = match &self.output {
                         GraphOutput::Payloads => evaluator.eval(&self.pattern),
                         GraphOutput::Columns(columns) => {
                             evaluator.eval_rows(&self.pattern, |named, groups, lengths| {
-                                let lists: Vec<Vec<ElementRef>> = groups
+                                let lists: Vec<Vec<GElemRef>> = groups
                                     .iter()
                                     .map(|(_, elements)| {
-                                        elements.iter().map(ElementRef::from).collect()
+                                        elements.iter().map(GElemRef::from).collect()
                                     })
                                     .collect();
                                 let mut match_bindings =
                                     MatchBindings::new(g, &self.declared, bindings)
                                         .with_index(&index);
                                 for (name, element) in named {
-                                    match_bindings.bind(name, ElementRef::from(element));
+                                    match_bindings.bind(name, GElemRef::from(element));
                                 }
                                 for ((name, _), list) in groups.iter().zip(&lists) {
                                     match_bindings.bind_group(name, list);

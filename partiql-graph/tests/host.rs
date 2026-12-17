@@ -7,8 +7,10 @@ use partiql_graph::plan::{
 };
 use partiql_graph::simple_graph::engine::SimpleGraphEngine;
 use partiql_graph::string_graph::StringGraphTypes;
-use partiql_graph::{ElementRef, FilterId, GraphError, GraphHost, GraphWork};
-use partiql_value::{EdgeDirection, GNodeId, GraphBuilder, GraphIndex, SimpleGraph, Value};
+use partiql_graph::{FilterId, GraphError, GraphHost, GraphWork};
+use partiql_value::{
+    EdgeDirection, GElemRef, GNodeId, GraphBuilder, GraphIndex, SimpleGraph, Value,
+};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -18,10 +20,15 @@ struct EdgeCountHost {
     edges: usize,
     work: GraphWork,
     calls: Cell<usize>,
-    seen: RefCell<Vec<(ElementRef, ElementRef)>>,
+    seen: RefCell<Vec<(GElemRef, GElemRef)>>,
 }
 
 impl GraphHost for EdgeCountHost {
+    fn declared_variables(&self) -> usize {
+        // a, e and b; the anonymous nodes are not declared.
+        3
+    }
+
     fn max_graph_bindings(&self) -> usize {
         unreachable!("the query counter's limit applies")
     }
@@ -33,8 +40,8 @@ impl GraphHost for EdgeCountHost {
     fn filter(
         &self,
         filters: &[FilterId],
-        singles: &[(&str, ElementRef)],
-        groups: &[(&str, &[ElementRef])],
+        singles: &[(&str, GElemRef)],
+        groups: &[(&str, &[GElemRef])],
     ) -> bool {
         assert_eq!(filters, [FilterId(0)]);
         self.calls.set(self.calls.get() + 1);
@@ -115,7 +122,7 @@ fn pattern() -> PathPatternMatch<StringGraphTypes> {
 fn run(host: &EdgeCountHost) -> Result<Value, GraphError> {
     let graph = Rc::new(chain());
     let index = Rc::new(GraphIndex::build(&graph));
-    let engine = SimpleGraphEngine::new(graph, index, 3, host);
+    let engine = SimpleGraphEngine::new(graph, index, host);
     let evaluator = GraphEvaluator::new(engine);
     let rows = evaluator.eval(&pattern());
     match evaluator.engine().stop_error() {
@@ -140,7 +147,7 @@ fn the_search_asks_the_host_for_each_where() {
     assert_eq!(rows.len(), 2);
     // The WHERE is asked once per path the search finds: 3 of 1 edge, 2 of 2, 1 of 3.
     assert_eq!(host.calls.get(), 6);
-    let node = |i| ElementRef::Node(GNodeId(i));
+    let node = |i| GElemRef::Node(GNodeId(i));
     let mut seen = host.seen.borrow().clone();
     seen.sort_by_key(|(a, b)| format!("{a:?}{b:?}"));
     assert_eq!(
@@ -154,8 +161,10 @@ fn the_search_asks_the_host_for_each_where() {
             (node(2), node(3)),
         ]
     );
-    // The work is spent from the host's counter.
-    assert!(host.work.used() > 0);
+    // The work is spent from the host's counter. The 6 WHEREs
+    // cost 28 of it: 3 units each for the declared variables, and 1 for each edge of the
+    // group `e`, 1 + 1 + 1 + 2 + 2 + 3.
+    assert_eq!(host.work.used(), 302);
 }
 
 #[test]

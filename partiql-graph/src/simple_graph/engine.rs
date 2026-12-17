@@ -3,7 +3,7 @@ use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
 
 use crate::error::GraphError;
-use crate::host::{ElementRef, GraphHost};
+use crate::host::GraphHost;
 use crate::plan::{
     label_filter_matches, BindSpec, DirectionFilter, EdgeFilter, FilterId, GraphPlanConvert,
     LabelFilter, NodeFilter, NodeMatch, TripleStepFilter, TripleStepMatch, ValueFilter,
@@ -14,7 +14,9 @@ use crate::work::GraphWork;
 use delegate::delegate;
 use indexmap::IndexSet;
 use lasso::Rodeo;
-use partiql_value::{Adjacent, GEdgeId, GLabelId, GNodeId, GraphIndex, SimpleGraph, Value};
+use partiql_value::{
+    Adjacent, GEdgeId, GElemRef, GLabelId, GNodeId, GraphIndex, SimpleGraph, Value,
+};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -24,7 +26,7 @@ use std::rc::Rc;
 /// [`GraphEngine`] for [`SimpleGraph`], run by the engine `H`.
 pub struct SimpleGraphEngine<'o, H: GraphHost> {
     /// The graph.
-    pub graph: Rc<SimpleGraph>,
+    pub(crate) graph: Rc<SimpleGraph>,
     /// The graph's adjacency index.
     pub(crate) index: Rc<GraphIndex>,
     /// The work done so far.
@@ -39,7 +41,7 @@ pub struct SimpleGraphEngine<'o, H: GraphHost> {
     /// Why matching stopped, if it did.
     stopped: Cell<Option<StopReason>>,
     /// A string interner for turning string labels into interned labels.
-    pub binder: RefCell<Rodeo>,
+    pub(crate) binder: RefCell<Rodeo>,
     /// The number of variables the pattern declares.
     declared: usize,
     /// The engine that evaluates the pattern's WHERE clauses.
@@ -58,10 +60,10 @@ impl<H: GraphHost> Debug for SimpleGraphEngine<'_, H> {
 }
 
 impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
-    /// An engine over `g` that `host` runs, for a pattern that declares `declared` variables.
-    /// It spends the query's [`GraphHost::graph_work`] when there is one, under its limit, and
-    /// otherwise counts its own work against [`GraphHost::max_graph_bindings`].
-    pub fn new(g: Rc<SimpleGraph>, index: Rc<GraphIndex>, declared: usize, host: &'o H) -> Self {
+    /// An engine over `g` that `host` runs. It spends the query's [`GraphHost::graph_work`]
+    /// when there is one, under its limit, and otherwise counts its own work against
+    /// [`GraphHost::max_graph_bindings`].
+    pub fn new(g: Rc<SimpleGraph>, index: Rc<GraphIndex>, host: &'o H) -> Self {
         let shared = host.graph_work();
         Self {
             graph: g,
@@ -72,7 +74,7 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
             pattern: Cell::new((0, 1)),
             stopped: Cell::new(None),
             binder: Rodeo::default().into(),
-            declared,
+            declared: host.declared_variables(),
             host,
         }
     }
@@ -115,13 +117,13 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
     fn filter_matches<'n>(
         &'n self,
         exprs: &[FilterId],
-        bound: impl IntoIterator<Item = (&'n str, ElementRef)>,
+        bound: impl IntoIterator<Item = (&'n str, GElemRef)>,
     ) -> bool {
         // Evaluating a WHERE binds every declared variable, so it costs one unit for each.
         if self.charge(self.declared.max(1)).is_err() {
             return false;
         }
-        let singles: SmallVec<[(&str, ElementRef); 4]> = bound.into_iter().collect();
+        let singles: SmallVec<[(&str, GElemRef); 4]> = bound.into_iter().collect();
         self.host.filter(exprs, &singles, &[])
     }
 }
@@ -368,8 +370,8 @@ impl<H: GraphHost> GraphFilter<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
                 let names: Vec<&str> = binders.iter().map(|b| resolver.resolve(&b.0)).collect();
                 bindings.retain(|path_nodes| {
                     let elements = path_nodes.iter().map(|elt| match elt {
-                        GraphElement::Node(node_id) => ElementRef::Node(*node_id),
-                        GraphElement::Edge(edge_id) => ElementRef::Edge(*edge_id),
+                        GraphElement::Node(node_id) => GElemRef::Node(*node_id),
+                        GraphElement::Edge(edge_id) => GElemRef::Edge(*edge_id),
                     });
                     self.filter_matches(exprs, names.iter().copied().zip(elements))
                 });
@@ -405,15 +407,15 @@ impl<H: GraphHost> GraphFilter<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             return false;
         }
         let resolver = self.binder.borrow();
-        let lists: Vec<Vec<ElementRef>> = groups
+        let lists: Vec<Vec<GElemRef>> = groups
             .iter()
-            .map(|(_, elements)| elements.iter().map(ElementRef::from).collect())
+            .map(|(_, elements)| elements.iter().map(GElemRef::from).collect())
             .collect();
-        let singles: SmallVec<[(&str, ElementRef); 4]> = singles
+        let singles: SmallVec<[(&str, GElemRef); 4]> = singles
             .iter()
-            .map(|(binder, element)| (resolver.resolve(&binder.0), ElementRef::from(element)))
+            .map(|(binder, element)| (resolver.resolve(&binder.0), GElemRef::from(element)))
             .collect();
-        let groups: SmallVec<[(&str, &[ElementRef]); 2]> = groups
+        let groups: SmallVec<[(&str, &[GElemRef]); 2]> = groups
             .iter()
             .zip(&lists)
             .map(|((binder, _), list)| (resolver.resolve(&binder.0), list.as_slice()))
@@ -422,11 +424,11 @@ impl<H: GraphHost> GraphFilter<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     }
 }
 
-impl From<&GraphElement<'_, SimpleGraphTypes>> for ElementRef {
+impl From<&GraphElement<'_, SimpleGraphTypes>> for GElemRef {
     fn from(element: &GraphElement<'_, SimpleGraphTypes>) -> Self {
         match element {
-            GraphElement::Node(id) => ElementRef::Node(**id),
-            GraphElement::Edge(id) => ElementRef::Edge(**id),
+            GraphElement::Node(id) => GElemRef::Node(**id),
+            GraphElement::Edge(id) => GElemRef::Edge(**id),
         }
     }
 }
@@ -450,9 +452,9 @@ impl<H: GraphHost> SimpleGraphEngine<'_, H> {
                 let (bl, be, br) = binders;
                 let Triple { lhs, e, rhs } = triple;
                 let bound = [
-                    (resolver.resolve(&bl.0), ElementRef::Node(*lhs)),
-                    (resolver.resolve(&be.0), ElementRef::Edge(*e)),
-                    (resolver.resolve(&br.0), ElementRef::Node(*rhs)),
+                    (resolver.resolve(&bl.0), GElemRef::Node(*lhs)),
+                    (resolver.resolve(&be.0), GElemRef::Edge(*e)),
+                    (resolver.resolve(&br.0), GElemRef::Node(*rhs)),
                 ];
                 self.filter_matches(exprs, bound)
             }
@@ -498,7 +500,7 @@ impl<H: GraphHost> SimpleGraphEngine<'_, H> {
             ValueFilter::Always => true,
             ValueFilter::Filter(exprs) => {
                 let resolver = self.binder.borrow();
-                let bound = [(resolver.resolve(&binder.0), ElementRef::Node(*node))];
+                let bound = [(resolver.resolve(&binder.0), GElemRef::Node(*node))];
                 self.filter_matches(exprs, bound)
             }
         }
@@ -543,7 +545,7 @@ impl<H: GraphHost> SimpleGraphEngine<'_, H> {
             ValueFilter::Always => true,
             ValueFilter::Filter(exprs) => {
                 let resolver = self.binder.borrow();
-                let bound = [(resolver.resolve(&binder.0), ElementRef::Edge(*edge))];
+                let bound = [(resolver.resolve(&binder.0), GElemRef::Edge(*edge))];
                 self.filter_matches(exprs, bound)
             }
         }
@@ -561,7 +563,7 @@ mod tests {
         let graph = Rc::new(GraphBuilder::new().build().expect("graph"));
         let index = Rc::new(GraphIndex::build(&graph));
         let host = TestHost::new(usize::MAX);
-        let engine = SimpleGraphEngine::new(graph, index, 0, &host);
+        let engine = SimpleGraphEngine::new(graph, index, &host);
         assert!(engine.stop_error().is_none());
         engine.set_pattern(1, 3);
         let _ = engine.too_large();

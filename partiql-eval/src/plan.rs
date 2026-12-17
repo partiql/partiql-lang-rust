@@ -579,7 +579,10 @@ impl<'c> EvaluatorPlanner<'c> {
                     .push((variables.len() - paths.len(), variables.len()));
                 self.graph_filters.push(vec![]);
                 let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
-                let filters = self.graph_filters.pop().unwrap_or_default();
+                let filters = self
+                    .graph_filters
+                    .pop()
+                    .expect("graph filter table pushed for this match");
                 let expr = match (output, planned) {
                     (_, Err(e)) => Ok(self.err(e) as Box<dyn EvalExpr>),
                     (GraphMatchOutput::Payloads, Ok(pattern)) => {

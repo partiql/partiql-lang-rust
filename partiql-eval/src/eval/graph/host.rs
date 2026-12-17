@@ -3,11 +3,11 @@
 
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
-use crate::eval::graph::binding::{ElementRef, MatchBindings};
+use crate::eval::graph::binding::MatchBindings;
 use crate::eval::{EvalContext, GraphWork};
 use partiql_graph::{FilterId, GraphHost};
 use partiql_value::datum::RefTupleView;
-use partiql_value::{GraphIndex, SimpleGraph, Value};
+use partiql_value::{GElemRef, GraphIndex, SimpleGraph, Value};
 use std::fmt::{Debug, Formatter};
 
 /// One evaluation of a graph match: its graph, its WHERE clauses by [`FilterId`], and the row
@@ -34,6 +34,10 @@ impl Debug for EvalHost<'_, '_> {
 }
 
 impl GraphHost for EvalHost<'_, '_> {
+    fn declared_variables(&self) -> usize {
+        self.declared.len()
+    }
+
     fn max_graph_bindings(&self) -> usize {
         self.ctx.max_graph_bindings()
     }
@@ -45,8 +49,8 @@ impl GraphHost for EvalHost<'_, '_> {
     fn filter(
         &self,
         filters: &[FilterId],
-        singles: &[(&str, ElementRef)],
-        groups: &[(&str, &[ElementRef])],
+        singles: &[(&str, GElemRef)],
+        groups: &[(&str, &[GElemRef])],
     ) -> bool {
         let mut bindings =
             MatchBindings::new(self.graph, self.declared, self.outer).with_index(self.index);
@@ -69,5 +73,49 @@ impl GraphHost for EvalHost<'_, '_> {
                 Value::Boolean(true)
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::{BasicContext, MapBindings};
+    use partiql_catalog::context::SystemContext;
+    use partiql_value::datum::DatumTupleRef;
+    use partiql_value::{DateTime, GNodeId, GraphBuilder, Tuple};
+
+    #[test]
+    fn a_where_the_plan_does_not_have_is_false_with_an_error() {
+        let graph = GraphBuilder::new()
+            .node("n", Vec::<String>::new(), None)
+            .build()
+            .expect("graph");
+        let index = GraphIndex::build(&graph);
+        let outer = Tuple::new();
+        let outer = DatumTupleRef::Tuple(&outer);
+        let ctx = BasicContext::new(
+            MapBindings::default(),
+            SystemContext {
+                now: DateTime::from_system_now_utc(),
+            },
+        );
+        let declared = vec!["x".to_string()];
+        let host = EvalHost {
+            graph: &graph,
+            index: &index,
+            declared: &declared,
+            filters: &[],
+            outer: &outer,
+            ctx: &ctx,
+        };
+        let x = [("x", GElemRef::Node(GNodeId(0)))];
+        assert!(!host.filter(&[FilterId(0)], &x, &[]));
+        let errors: Vec<String> = ctx.errors().iter().map(|e| e.to_string()).collect();
+        assert_eq!(
+            errors,
+            ["Illegal State: invalid graph pattern plan: WHERE 0 is not in the plan"]
+        );
+        // No filter at all is true.
+        assert!(host.filter(&[], &x, &[]));
     }
 }

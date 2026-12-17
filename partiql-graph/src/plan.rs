@@ -208,6 +208,7 @@ pub struct EdgeStep<GT: GraphTypes> {
 
 /// A part of a [`PathGroup`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum PathElement<GT: GraphTypes> {
     Node(NodeMatch<GT>),
     Edge(EdgeStep<GT>),
