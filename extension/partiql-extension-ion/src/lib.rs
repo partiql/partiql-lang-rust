@@ -81,8 +81,10 @@ mod tests {
         Ok(out)
     }
 
-    /// `==` compares a TIME or TIMESTAMP WITH TIME ZONE by its UTC value only;
-    /// Debug also shows the local time and offset.
+    /// Checks `==` and then Debug equality, for every value. `==` compares a TIME or TIMESTAMP
+    /// WITH TIME ZONE by its UTC value only; Debug also shows the local time and offset. Debug
+    /// equality also pins what `==` ignores on purpose: tuple field order, bag element order
+    /// and decimal scale.
     #[track_caller]
     fn assert_same(actual: &Value, expected: &Value) {
         assert_eq!(actual, expected);
