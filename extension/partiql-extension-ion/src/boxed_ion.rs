@@ -1144,9 +1144,12 @@ mod tests {
 
     #[test]
     fn deep_ion_values_compare_and_hash() {
-        // Ion's reader, and `Value`'s and Ion's `Drop`, recurse, so this runs on a big stack.
-        // Comparing and hashing doesn't: `Lowered` lowers each nested Ion value in place,
-        // without recursion, and keeps one copy of each level.
+        // Ion's reader, and `Value`'s and Ion's `Drop`, recurse, so the values are built and
+        // dropped on a 512 MiB stack. `Lowered` doesn't recurse: it lowers each nested Ion
+        // value in place and keeps one copy of each level. So the compare and hash run on a
+        // smaller stack, which a recursive regression would overflow. That stack is 8 MiB,
+        // not 1 MiB, because `BoxedIon::lower` clones the Ion element, and Ion's `clone`
+        // recurses: at this depth it needs about 5 MiB.
         std::thread::Builder::new()
             .stack_size(512 << 20)
             .spawn(|| {
@@ -1156,8 +1159,26 @@ mod tests {
                     partiql_value::list![v]
                 };
                 let (a, b, c) = (nested("1"), nested("1e0"), nested("2"));
-                assert_same(&a, &b);
-                assert_ne!(a, c);
+                struct Lent<'a>(&'a List, &'a List, &'a List);
+                // SAFETY: a `List` is not `Sync` because its values can hold an `Rc`. This thread
+                // waits in `scope` while the other uses the values, so only one thread
+                // touches them at a time.
+                unsafe impl Send for Lent<'_> {}
+                let lent = Lent(&a, &b, &c);
+                std::thread::scope(|s| {
+                    std::thread::Builder::new()
+                        .stack_size(8 << 20)
+                        .spawn_scoped(s, move || {
+                            // Moves all of `lent`, not each field on its own.
+                            let lent = lent;
+                            let Lent(a, b, c) = lent;
+                            assert_same(a, b);
+                            assert_ne!(a, c);
+                        })
+                        .expect("spawn")
+                        .join()
+                        .expect("deep Ion values compare and hash on a small stack");
+                });
             })
             .expect("spawn")
             .join()

@@ -358,11 +358,15 @@ mod tests {
             )
         );
         // An offset makes it a TIME WITH TIME ZONE, as written or not.
+        // `==` compares the UTC time only; Debug also shows the local time and offset.
         assert_eq!(
-            literal(&t, "01:02:03-05:30").unwrap(),
-            (
-                DateTime::from_hms_nano_tz(1, 2, 3, 0, Some(-5), Some(-30)),
-                LitType::TimeTz(6)
+            format!("{:?}", literal(&t, "01:02:03-05:30").unwrap()),
+            format!(
+                "{:?}",
+                (
+                    DateTime::from_hms_nano_tz(1, 2, 3, 0, Some(-5), Some(-30)),
+                    LitType::TimeTz(6)
+                )
             )
         );
         let tz = [
@@ -416,20 +420,27 @@ mod tests {
                 LitType::Timestamp(6)
             )
         );
+        // `==` compares the instant only; Debug also shows the local time and offset.
         assert_eq!(
-            literal(&ts, "2024-01-01\t00:00:00.5+01:30").unwrap(),
-            (
-                DateTime::from_ymdhms_nano_offset_minutes(
-                    2024,
-                    NonZeroU8::new(1).unwrap(),
-                    1,
-                    0,
-                    0,
-                    0,
-                    500_000_000,
-                    Some(90)
-                ),
-                LitType::TimestampTz(6)
+            format!(
+                "{:?}",
+                literal(&ts, "2024-01-01\t00:00:00.5+01:30").unwrap()
+            ),
+            format!(
+                "{:?}",
+                (
+                    DateTime::from_ymdhms_nano_offset_minutes(
+                        2024,
+                        NonZeroU8::new(1).unwrap(),
+                        1,
+                        0,
+                        0,
+                        0,
+                        500_000_000,
+                        Some(90)
+                    ),
+                    LitType::TimestampTz(6)
+                )
             )
         );
         let tz = [name("TIMESTAMP"), name("WITH"), name("TIME"), name("ZONE")];

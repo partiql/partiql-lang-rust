@@ -20,6 +20,7 @@ use partiql_value::BindingsName;
 use std::borrow::Cow;
 
 use super::cast;
+use super::datetime::{self, DatetimeError};
 use super::scope::{BindingKind, Clause, Cx, Scope};
 use super::{nyi, symprim_to_binding, Lowerer, Result};
 use crate::functions::Function;
@@ -129,6 +130,23 @@ impl Lowerer<'_> {
                     subquery
                 }
             }
+            Expr::IsType(is_type) => {
+                // As for `IS NULL`, the operand is not coerced.
+                let expr = self.lower_expr(&is_type.node.value, cx.coerce(false))?;
+                let is_type_ty = match datetime::is_type(&is_type.node.ty) {
+                    Ok(ty) => ty,
+                    Err(DatetimeError::NotYetImplemented(what)) => return Err(nyi(&what)),
+                    // The parser rejects these forms; a query error, should one get here.
+                    Err(DatetimeError::Invalid(why)) => {
+                        return Err(AstTransformError::Unknown(why.to_string()))
+                    }
+                };
+                ValueExpr::IsTypeExpr(IsTypeExpr {
+                    not: is_type.node.not,
+                    expr: Box::new(expr),
+                    is_type: is_type_ty,
+                })
+            }
             Expr::Error => {
                 return Err(AstTransformError::IllegalState(
                     "error node in expression".into(),
@@ -178,6 +196,7 @@ impl Lowerer<'_> {
             BinOpKind::Lt => logical::BinaryOp::Lt,
             BinOpKind::Lte => logical::BinaryOp::Lteq,
             BinOpKind::Ne => logical::BinaryOp::Neq,
+            BinOpKind::Ampersand => logical::BinaryOp::BitwiseAnd,
             _ => return Err(nyi("Unsupported binary operator")),
         };
         Ok(ValueExpr::BinaryExpr(op, Box::new(lhs), Box::new(rhs)))

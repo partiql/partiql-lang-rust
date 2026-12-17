@@ -81,6 +81,14 @@ mod tests {
         Ok(out)
     }
 
+    /// `==` compares a TIME or TIMESTAMP WITH TIME ZONE by its UTC value only;
+    /// Debug also shows the local time and offset.
+    #[track_caller]
+    fn assert_same(actual: &Value, expected: &Value) {
+        assert_eq!(actual, expected);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    }
+
     #[track_caller]
     fn assert_decode_encode(
         ion: &str,
@@ -92,20 +100,20 @@ mod tests {
 
         // decode text
         let decoded_ion_text = decode_ion_text(ion, encoding).expect("decode text expected");
-        assert_eq!(decoded_ion_text, expected_value);
+        assert_same(&decoded_ion_text, &expected_value);
 
         // decode element
         let expected_element = element.into();
         let decoded_ion_element =
             decode_ion_element(expected_element, encoding).expect("decode element encoded");
-        assert_eq!(decoded_ion_element, expected_value);
+        assert_same(&decoded_ion_element, &expected_value);
 
         // round-trip value through text
         let encoded_text_value =
             encode_ion_text(&expected_value, encoding).expect("encode to text");
         let decoded_encoded_text_value =
             decode_ion_text(&encoded_text_value, encoding).expect("decode of encode to text");
-        assert_eq!(decoded_encoded_text_value, expected_value);
+        assert_same(&decoded_encoded_text_value, &expected_value);
 
         // round-trip value through element
         let mut encoded_element_value =
@@ -114,7 +122,7 @@ mod tests {
         let decoded_encoded_element_value =
             decode_ion_element(encoded_element_value.pop().unwrap(), encoding)
                 .expect("decode of encode to element");
-        assert_eq!(decoded_encoded_element_value, expected_value);
+        assert_same(&decoded_encoded_element_value, &expected_value);
     }
 
     #[track_caller]
