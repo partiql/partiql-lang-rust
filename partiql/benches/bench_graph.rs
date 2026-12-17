@@ -9,8 +9,9 @@ mod graph;
 
 use std::time::Duration;
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, SamplingMode};
-use partiql_value::GraphIndex;
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, SamplingMode,
+};
 
 use graph::{bindings, plan, run, target, GenGraph, Query, Start, SCALES};
 
@@ -38,14 +39,17 @@ fn bench_graph(c: &mut Criterion) {
             .measurement_time(Duration::from_secs(5))
             .sampling_mode(SamplingMode::Flat);
 
-        // B9 (T2): the adjacency index build. Its graph is dropped before the queries run, so
-        // only one copy of the graph is alive while B3 and B4 collect their rows.
-        let simple = generated.to_simple_graph();
-        drop(generated);
-        group.bench_function("b9_index_build", |b| {
-            b.iter(|| GraphIndex::build(black_box(&simple)))
+        // B9 (T2): the build of the graph value, which builds its adjacency index, the only
+        // place one is built, with its ids, labels and canonical order. The builders are made
+        // outside the timed part.
+        group.bench_function("b9_graph_build", |b| {
+            b.iter_batched(
+                || generated.to_builder(),
+                |builder| builder.build().expect("a generated graph is valid"),
+                BatchSize::LargeInput,
+            )
         });
-        drop(simple);
+        drop(generated);
 
         for query in Query::ALL {
             for &start in query.starts() {
@@ -63,8 +67,8 @@ fn bench_graph(c: &mut Criterion) {
             }
         }
 
-        // T1: B2 with a new plan for every query, so each one plans and builds the index again.
-        // Its gap to B2 is planning plus the index build; B9 times the build alone.
+        // T1: B2 with a new plan for every query over the same graph value. The value keeps its
+        // index, so the gap to B2 is planning alone.
         let t = target(edges, Query::TwoHop, Start::Median);
         let text = Query::TwoHop.partiql(Start::Median.node(starts));
         group.bench_function(BenchmarkId::new("t1_b2_new_plan", "median"), |b| {

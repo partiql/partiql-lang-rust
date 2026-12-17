@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: a graph with more than `u32::MAX` elements, adjacency entries, labeled entries, element labels or id bytes fails to build with `GraphBuildError::TooLarge` ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
 - *BREAKING* partiql-graph (EXPERIMENTAL): `SimpleGraphEngine::new` takes no index, and `GraphAccess::node` and `edge` return `Option<&Value>` ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
 - partiql-value, partiql-eval: a graph index takes 8 bytes per step, not 16, and `partiql-eval` no longer keeps an index cache per match ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
+- partiql: the graph benchmark B9 times the graph build, `b9_graph_build`, the only place an index is built ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
 - partiql-value, partiql-eval: drop the unused `lasso` dependency ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
 - partiql-logical: drops its unused `ion-rs` dependency.
 - *BREAKING* partiql-value: `PartialEq` and `Hash` on `DateTime`, and so on `Value`, follow its order: two `TIME WITH TIME ZONE` values at the same UTC time are now `==` whatever their offsets ([#876](https://github.com/partiql/partiql-lang-rust/issues/876)).
