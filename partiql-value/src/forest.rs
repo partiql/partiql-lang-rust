@@ -19,8 +19,9 @@
 //! `EqualityValue`, which each used their own.
 //!
 //! The canonical order of `PartialEq` and `Hash` (see `canonical.rs`) builds its forests with
-//! [`Lowered`]: each `Variant` that lowers is lowered once, all the way down, and its value
-//! becomes nodes like any other; and each scalar's canonical form is computed once.
+//! [`Lowered`]: each `Variant` that lowers, at any depth, is lowered once and becomes a node
+//! whose one child is its value, as `canonical::value_hash` sees it; and each scalar's
+//! canonical form is computed once.
 //!
 //! A list, or a bag or tuple that holds only scalars, takes a shorter path that builds no
 //! `Forest`: a list compares element by element and stops at the first difference.
@@ -29,7 +30,7 @@ use crate::canonical::{self, View};
 use crate::datum::DatumLower;
 use crate::{Bag, EqualityValue, List, NullSortedValue, NullableEq, Tuple, Value};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -111,6 +112,17 @@ impl Order for CanonicalOrder {
     }
 
     fn nodes(&self, _: Kind, l: &Node<'_>, r: &Node<'_>) -> Ordering {
+        // A lowered variant against a node of another kind. Its value may be the one it was
+        // lowered to in place, so order it by kind: after every other kind, but before a
+        // variant that failed to lower, as `canonical::variant_cmp` has it.
+        let unlowered = |n: &Node<'_>| n.view_now().rank() == canonical::VARIANT_RANK;
+        match (l.kind == Kind::Variant, r.kind == Kind::Variant) {
+            (true, false) if unlowered(r) => return Ordering::Less,
+            (true, false) => return Ordering::Greater,
+            (false, true) if unlowered(l) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            _ => {}
+        }
         match (&l.view, &r.view) {
             (Some(lv), Some(rv)) => canonical::view_cmp(lv, rv),
             // A collection or a lowered variant against a node of another kind: their ranks
@@ -146,11 +158,21 @@ impl<'a> Node<'a> {
     }
 }
 
-/// The values that the variants in some values lower to, each lowered all the way down, for
-/// a forest of the canonical order. A variant that fails to lower stays a scalar.
+/// The values that the variants in some values lower to, for a forest of the canonical order.
+/// Each variant that lowers, at any depth, is lowered once and becomes a [`Kind::Variant`] node
+/// over its lowered value. A variant that fails to lower stays a scalar; so does a variant that
+/// another variant lowers to.
+///
+/// A variant in the given values keeps its lowered value in `values`. A variant inside a
+/// lowered value is replaced there by its own lowered value, and its address goes in `inner`,
+/// so each variant's copy is dropped once it is lowered and memory stays linear in the input.
 pub(crate) struct Lowered {
-    values: Vec<Value>,
+    /// Boxed, so that each value, and the variants replaced inside it, keep the addresses
+    /// that `index` and `inner` are keyed by as `values` grows.
+    #[allow(clippy::vec_box)]
+    values: Vec<Box<Value>>,
     index: HashMap<*const Value, usize>,
+    inner: HashSet<*const Value>,
 }
 
 impl Lowered {
@@ -158,6 +180,7 @@ impl Lowered {
         let mut lowered = Lowered {
             values: vec![],
             index: HashMap::new(),
+            inner: HashSet::new(),
         };
         let mut stack: Vec<&Value> = roots.collect();
         while let Some(v) = stack.pop() {
@@ -167,10 +190,12 @@ impl Lowered {
                 Value::Tuple(t) => stack.extend(t.values()),
                 Value::Variant(x) => {
                     if let Ok(l) = x.lower() {
+                        let mut l = Box::new(l.into_owned());
+                        lower_inner(&mut l, &mut lowered.inner);
                         lowered
                             .index
                             .insert(v as *const Value, lowered.values.len());
-                        lowered.values.push(deep_lower(l.into_owned()));
+                        lowered.values.push(l);
                     }
                 }
                 _ => {}
@@ -179,26 +204,31 @@ impl Lowered {
         lowered
     }
 
-    fn get(&self, v: &Value) -> Option<&Value> {
-        self.index
-            .get(&(v as *const Value))
-            .map(|&i| &self.values[i])
+    /// The child of `v`'s [`Kind::Variant`] node, if `v` is a variant that lowered, and
+    /// whether that child is `v` itself, a variant replaced by its lowered value.
+    fn child<'s>(&'s self, v: &'s Value) -> Option<(&'s Value, bool)> {
+        let key = v as *const Value;
+        match self.index.get(&key) {
+            Some(&i) => Some((&*self.values[i], false)),
+            None if self.inner.contains(&key) => Some((v, true)),
+            None => None,
+        }
     }
 }
 
-/// Lowers every variant nested in `v` that lowers, without recursion.
-fn deep_lower(mut v: Value) -> Value {
-    let mut stack: Vec<&mut Value> = vec![&mut v];
+/// Replaces each variant in `v`, at any depth, that lowers to a value other than a variant
+/// with that value, without recursion, and records the address of each replaced value.
+fn lower_inner(v: &mut Value, inner: &mut HashSet<*const Value>) {
+    let mut stack: Vec<&mut Value> = vec![v];
     while let Some(v) = stack.pop() {
         if let Value::Variant(x) = v {
             match x.lower() {
                 Ok(l) if !matches!(l.as_ref(), Value::Variant(_)) => {
                     *v = l.into_owned();
-                    stack.push(v);
+                    inner.insert(&*v as *const Value);
                 }
-                _ => {}
+                _ => continue,
             }
-            continue;
         }
         match v {
             Value::List(l) => stack.extend(l.values_mut()),
@@ -207,7 +237,6 @@ fn deep_lower(mut v: Value) -> Value {
             _ => {}
         }
     }
-    v
 }
 
 /// A value's lists, bags and tuples, each bag's elements and each tuple's attributes sorted.
@@ -253,19 +282,23 @@ impl<'a> Forest<'a> {
             view: None,
         };
         let mut forest = Forest::new(root, lowered);
-        let mut pending: Vec<_> = children.map(|(name, v)| (0, name, v)).collect();
+        let mut pending: Vec<_> = children.map(|(name, v)| (0, name, v, false)).collect();
         pending.reverse();
         forest.build(pending, canon);
         forest
     }
 
     /// Adds the values in `pending` (a stack: the last is next) and everything nested in
-    /// them, then sorts every bag and tuple.
-    fn build<C: Order>(&mut self, mut pending: Vec<(usize, &'a str, &'a Value)>, canon: &C) {
+    /// them, then sorts every bag and tuple. A pending value marked as lowered here is the
+    /// child of its own [`Kind::Variant`] node, so it is not looked up as a variant again.
+    fn build<C: Order>(&mut self, mut pending: Vec<Pending<'a>>, canon: &C) {
         // Lay out the nodes top-down, parents before their children.
-        while let Some((parent, name, v)) = pending.pop() {
+        while let Some((parent, name, v, lowered_here)) = pending.pop() {
             let idx = self.nodes.len();
-            let lowered = self.lowered.and_then(|l| l.get(v));
+            let lowered = match (self.lowered, lowered_here) {
+                (Some(l), false) => l.child(v),
+                _ => None,
+            };
             let (kind, view) = match (lowered, kind(v), self.lowered) {
                 (Some(_), _, _) => (Kind::Variant, None),
                 (None, Kind::Scalar, Some(_)) => (Kind::Scalar, Some(View::of(v))),
@@ -279,7 +312,7 @@ impl<'a> Forest<'a> {
             });
             self.nodes[parent].children.push((name, idx));
             match lowered {
-                Some(l) => pending.push((idx, "", l)),
+                Some((l, same)) => pending.push((idx, "", l, same)),
                 None => push_children(&mut pending, idx, v),
             }
         }
@@ -305,14 +338,16 @@ impl<'a> Forest<'a> {
 
     /// Hashes the root's children as `canonical::value_hash` would: a scalar as its canonical
     /// form, a nested list, bag or tuple as its rank and length, then its children in order,
-    /// and a lowered variant as its rank, then the value it lowers to.
+    /// and a lowered variant, at any depth, as its rank and `canonical::VARIANT_LOWERED`, then
+    /// the value it lowers to.
     fn canonical_hash<H: Hasher>(&self, state: &mut H) {
         self.nodes[0].children.len().hash(state);
         self.walk_hash(state, |node, state| match node.kind {
             Kind::Scalar => canonical::value_hash(node.value(), state),
+            // The node's value is the variant, or, for one lowered in place, its lowered value.
             Kind::Variant => {
-                canonical::rank_of(node.value()).hash(state);
-                0u8.hash(state);
+                canonical::VARIANT_RANK.hash(state);
+                canonical::VARIANT_LOWERED.hash(state);
             }
             Kind::List | Kind::Bag | Kind::Tuple => {
                 canonical::rank_of(node.value()).hash(state);
@@ -351,13 +386,17 @@ impl<'a> Forest<'a> {
     }
 }
 
+/// A value to add to a forest: its parent's index, its attribute name, the value, and whether
+/// it is a variant already lowered in place (see [`Lowered`]).
+type Pending<'a> = (usize, &'a str, &'a Value, bool);
+
 /// Pushes the children of `v`, if it is a list, bag or tuple, onto `pending`, the first on top.
-fn push_children<'a>(pending: &mut Vec<(usize, &'a str, &'a Value)>, idx: usize, v: &'a Value) {
+fn push_children<'a>(pending: &mut Vec<Pending<'a>>, idx: usize, v: &'a Value) {
     let start = pending.len();
     match v {
-        Value::List(l) => pending.extend(l.iter().map(|c| (idx, "", c))),
-        Value::Bag(b) => pending.extend(b.iter().map(|c| (idx, "", c))),
-        Value::Tuple(t) => pending.extend(t.pairs().map(|(n, c)| (idx, n.as_str(), c))),
+        Value::List(l) => pending.extend(l.iter().map(|c| (idx, "", c, false))),
+        Value::Bag(b) => pending.extend(b.iter().map(|c| (idx, "", c, false))),
+        Value::Tuple(t) => pending.extend(t.pairs().map(|(n, c)| (idx, n.as_str(), c, false))),
         _ => return,
     }
     pending[start..].reverse();
@@ -811,6 +850,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// FNV-1a over the bytes a value writes to its hasher, integers in little-endian order,
+    /// so that the digest depends on neither std's hasher nor the platform.
+    struct Fnv(u64);
+
+    impl Hasher for Fnv {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            for b in bytes {
+                self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+
+        fn write_u16(&mut self, i: u16) {
+            self.write(&i.to_le_bytes());
+        }
+
+        fn write_u32(&mut self, i: u32) {
+            self.write(&i.to_le_bytes());
+        }
+
+        fn write_u64(&mut self, i: u64) {
+            self.write(&i.to_le_bytes());
+        }
+
+        fn write_u128(&mut self, i: u128) {
+            self.write(&i.to_le_bytes());
+        }
+
+        fn write_usize(&mut self, i: usize) {
+            self.write_u64(i as u64);
+        }
+
+        fn write_i16(&mut self, i: i16) {
+            self.write(&i.to_le_bytes());
+        }
+
+        fn write_i32(&mut self, i: i32) {
+            self.write(&i.to_le_bytes());
+        }
+
+        fn write_i64(&mut self, i: i64) {
+            self.write(&i.to_le_bytes());
+        }
+
+        fn write_i128(&mut self, i: i128) {
+            self.write(&i.to_le_bytes());
+        }
+
+        fn write_isize(&mut self, i: isize) {
+            self.write_i64(i as i64);
+        }
+    }
+
+    #[test]
+    fn hashes_of_values_without_variants_are_pinned() {
+        let mut g = Gen(11);
+        let mut state = Fnv(0xcbf2_9ce4_8422_2325);
+        for _ in 0..400 {
+            g.value(3).hash(&mut state);
+        }
+        for v in [
+            Value::from(bag![
+                tuple![("a", list![1, 1e0])],
+                bag![dec!(1.0), Value::Null]
+            ]),
+            Value::from(list![bag![0.1, dec!(0.1)], Value::Missing]),
+            Value::from(tuple![
+                ("b", bag![2, 1]),
+                ("a", tuple![("x", list![f64::NAN])])
+            ]),
+        ] {
+            v.hash(&mut state);
+        }
+        // The digest main gave before nested variants kept their own nodes. This guards only
+        // against changing these hashes by accident: the library promises no hash output, so
+        // update the digest when hashing changes on purpose.
+        assert_eq!(state.finish(), 0x4ab9_302e_5639_df2c);
     }
 
     #[test]

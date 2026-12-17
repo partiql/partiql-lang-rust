@@ -102,7 +102,10 @@ impl Lowerer<'_> {
             }),
             Expr::Path(path) => self.lower_path(&path.node, cx.coerce(false))?,
             Expr::Call(call) => self.lower_call(&call.node, cx.coerce(false))?,
-            Expr::CallAgg(call) => self.lower_call_agg(&call.node, cx.coerce(false))?,
+            Expr::CallAgg(call) => match self.graph_aggregates.get(&call.id).cloned() {
+                Some((name, index)) => self.lower_graph_aggregate(&call.node, name, index, cx)?,
+                None => self.lower_call_agg(&call.node, cx.coerce(false))?,
+            },
             Expr::GraphMatch(graph_match) => {
                 self.lower_graph_match(&graph_match.node, cx, GraphForm::Match)?
             }
@@ -399,6 +402,48 @@ impl Lowerer<'_> {
         })
     }
 
+    /// An aggregate over a group variable of a graph match, such as `SUM(e.w)`: a collection
+    /// aggregate over the list of its argument for each element of the group, in path order
+    /// (SQL/PGQ §6.3 SR 2c). It is per match, not per GROUP BY group.
+    fn lower_graph_aggregate(
+        &mut self,
+        call: &CallAgg,
+        variable: String,
+        index: usize,
+        cx: Cx<'_>,
+    ) -> Result<ValueExpr> {
+        let mut args = self.lower_call_args(&call.args, cx)?;
+        let (setq, expr) = match args.pop() {
+            Some(CallArgument::Positional(expr)) => (logical::SetQuantifier::All, expr),
+            Some(CallArgument::Named(quantifier, expr)) if quantifier == "all" => {
+                (logical::SetQuantifier::All, expr)
+            }
+            Some(CallArgument::Named(quantifier, expr)) if quantifier == "distinct" => {
+                (logical::SetQuantifier::Distinct, expr)
+            }
+            _ => return Err(nyi("this argument of an aggregate in a graph pattern")),
+        };
+        let name = call.func_name.value.to_lowercase();
+        let name = match aggregate(&name) {
+            Some(AggAvg) => logical::CallName::CollAvg(setq),
+            Some(AggCount) => logical::CallName::CollCount(setq),
+            Some(AggMax) => logical::CallName::CollMax(setq),
+            Some(AggMin) => logical::CallName::CollMin(setq),
+            Some(AggSum) => logical::CallName::CollSum(setq),
+            Some(AggAny) => logical::CallName::CollAny(setq),
+            Some(AggEvery) => logical::CallName::CollEvery(setq),
+            _ => return Err(AstTransformError::UnsupportedFunction(name)),
+        };
+        let group = ValueExpr::GraphGroup(Box::new(logical::GraphGroupExpr::new(
+            GraphElementArg::new(variable, index),
+            Box::new(expr),
+        )));
+        Ok(ValueExpr::Call(logical::CallExpr {
+            name,
+            arguments: vec![group],
+        }))
+    }
+
     /// Lowers an SQL aggregate call (`SUM(b)`, not the `COLL_` functions) to a reference to the
     /// value the GROUP BY computes for it: `SELECT a, SUM(b) FROM t GROUP BY a` becomes
     /// `SELECT a, $__agg_1 FROM t GROUP BY a` with `$__agg_1 = SUM(b)` on the GROUP BY.
@@ -444,15 +489,9 @@ impl Lowerer<'_> {
             Some(_) => return Err(nyi("Unsupported aggregate argument")),
             None => return Err(AstTransformError::IllegalState("env is empty".to_string())),
         };
-        let func = match name.as_str() {
-            "avg" => AggAvg,
-            "count" => AggCount,
-            "max" => AggMax,
-            "min" => AggMin,
-            "sum" => AggSum,
-            "any" | "some" => AggAny,
-            "every" => AggEvery,
-            _ => {
+        let func = match aggregate(&name) {
+            Some(func) => func,
+            None => {
                 // Report the error but keep lowering, to report further errors too.
                 self.errors
                     .push(AstTransformError::UnsupportedFunction(name));
@@ -487,6 +526,11 @@ impl Lowerer<'_> {
                 return Err(first);
             }
         };
+        for (id, aggregate) in &analysis.aggregates {
+            let name = analysis.variables[aggregate.variable].name.value.clone();
+            self.graph_aggregates
+                .insert(*id, (name, aggregate.variable));
+        }
         let value = Box::new(self.lower_expr(&graph_match.expr, cx)?);
         let mut pattern_scope = Scope::graph(cx.scope);
         let kind = match form {
@@ -629,4 +673,19 @@ pub(super) fn lit_to_lit(lit: &Lit) -> Result<logical::Lit> {
         _ => return Err(nyi("literal variant")),
     };
     Ok(val)
+}
+
+/// The SQL aggregate named `name`, in lowercase: one list for GROUP BY aggregates and for
+/// aggregates over a graph group variable.
+fn aggregate(name: &str) -> Option<logical::AggFunc> {
+    Some(match name {
+        "avg" => AggAvg,
+        "count" => AggCount,
+        "max" => AggMax,
+        "min" => AggMin,
+        "sum" => AggSum,
+        "any" | "some" => AggAny,
+        "every" => AggEvery,
+        _ => return None,
+    })
 }

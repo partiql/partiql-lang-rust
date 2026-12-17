@@ -239,14 +239,21 @@ pub enum EdgeDirection {
 /// Hashing and ordering agree with this equality. Graphs order by node count, then edge count,
 /// then their elements sorted by id; the order is total.
 ///
-/// The fields are public. A graph edited through them still compares, hashes and orders
-/// without panicking, but only graphs from [`GraphBuilder`] are sure to be well formed.
+/// [`GraphBuilder::build`] sorts the elements by id once and keeps that order in the graph, so
+/// comparing, hashing and ordering graphs does not sort the elements again.
+///
+/// The fields other than that order are public. A graph edited through them still compares,
+/// hashes and orders correctly and without panicking; when an edit makes the kept order stale,
+/// each comparison and hash sorts the elements again. Only graphs from [`GraphBuilder`] are
+/// sure to be well formed.
 pub struct SimpleGraph {
     pub nodes: Vec<GElem>,
     pub edges: Vec<GElem>,
     pub g_dir: Vec<(GNodeId, GEdgeId, GNodeId)>,
     pub g_undir: Vec<(GNodeId, GEdgeId, GNodeId)>,
     pub labels: RodeoReader,
+    /// The elements sorted by id, so that comparing and hashing graphs does not sort them.
+    order: canonical::CanonicalOrder,
 }
 
 impl Debug for SimpleGraph {
@@ -491,13 +498,16 @@ impl GraphBuilder {
             .map(|e| GElem::new(e.id, e.payload, intern(e.labels)))
             .collect();
 
-        Ok(SimpleGraph {
+        let mut graph = SimpleGraph {
             nodes,
             edges,
             g_dir,
             g_undir,
             labels: label_ids.into_reader(),
-        })
+            order: canonical::CanonicalOrder::default(),
+        };
+        graph.order = canonical::CanonicalOrder::new(&graph);
+        Ok(graph)
     }
 }
 

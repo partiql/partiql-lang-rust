@@ -46,6 +46,20 @@ pub trait GraphExpand<GT: GraphTypes> {
     /// Spends `units` units of work, for paths kept and join rows.
     fn charge(&self, units: usize) -> Result<(), Stop>;
 
+    /// Whether `node` matches `spec`, tested in place by a search, for one unit of work.
+    fn check_node(
+        &self,
+        spec: &NodeMatch<GT>,
+        node: &GT::NodeId,
+        ctx: &dyn EvalContext,
+    ) -> Result<bool, Stop>;
+
+    /// Counts the entries of a path a search stores; the caller has charged them.
+    fn count_stored(&self, entries: usize);
+
+    /// Notes the depth of a search's stack of choices.
+    fn note_depth(&self, depth: usize);
+
     /// Notes that matching or joining is now at path pattern `pattern` (from 0) of `patterns`,
     /// for the error if it stops.
     fn set_pattern(&self, pattern: usize, patterns: usize);
@@ -55,6 +69,9 @@ pub trait GraphExpand<GT: GraphTypes> {
 
     /// Stops because the current path pattern has more paths than a join can index.
     fn too_large(&self) -> Stop;
+
+    /// Stops because the plan is one the planner never builds; `what` says how.
+    fn invalid_plan(&self, what: &'static str) -> Stop;
 
     /// Counts a row inserted into a join's hash table.
     fn count_join_row_built(&self);
@@ -74,12 +91,13 @@ pub trait GraphFilter<GT: GraphTypes> {
         ctx: &dyn EvalContext,
     ) -> FxIndexSet<PathPatternNodes<GT>>;
 
-    /// Whether `spec` is true when each of `binders` binds the element at its position in
-    /// `elements`; the first element bound to a name wins.
-    fn filter_elements<'e>(
+    /// Whether `spec` is true when each binder of `singles` binds its element and each binder
+    /// of `groups` binds its list of elements.
+    #[allow(clippy::type_complexity)]
+    fn filter_bound<'e>(
         &self,
-        binders: &[BindSpec<GT>],
-        elements: impl Iterator<Item = GraphElement<'e, GT>>,
+        singles: &[(&BindSpec<GT>, GraphElement<'e, GT>)],
+        groups: &[(&BindSpec<GT>, Vec<GraphElement<'e, GT>>)],
         spec: &ValueFilter,
         ctx: &dyn EvalContext,
     ) -> bool

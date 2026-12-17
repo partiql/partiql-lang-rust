@@ -117,7 +117,8 @@ impl EvalExpr for EvalGraphElementCall {
                 Some(ends) => Value::Boolean(ends.direction == EdgeDirection::Directed),
                 None => Value::Null,
             },
-            ElementFn::IsSourceOf | ElementFn::IsDestinationOf => {
+            func @ (ElementFn::IsSourceOf | ElementFn::IsDestinationOf) => {
+                let source = matches!(func, ElementFn::IsSourceOf);
                 let edge = match found.get(1) {
                     Some(edge) => *edge,
                     None => return no_binding(ctx, "argument 2"),
@@ -126,11 +127,7 @@ impl EvalExpr for EvalGraphElementCall {
                     (Some(GElemRef::Node(node)), Some(ends)) => Value::Boolean(
                         // An undirected edge has no source or destination (§8.4 GR 2)b)i)).
                         ends.direction == EdgeDirection::Directed
-                            && node
-                                == match self.func {
-                                    ElementFn::IsSourceOf => ends.from,
-                                    _ => ends.to,
-                                },
+                            && node == if source { ends.from } else { ends.to },
                     ),
                     _ => Value::Null,
                 }
