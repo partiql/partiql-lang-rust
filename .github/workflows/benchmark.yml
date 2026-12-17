@@ -40,6 +40,8 @@ jobs:
           # memory per rustc. Cargo defaults to one job per vCPU, which ran out of memory on the CodeBuild runner
           # (8 vCPU, 15 GB), so cap it at 4 jobs, as on the previous 4-core runner.
           CARGO_BUILD_JOBS: 4
+          # The graph suite runs in the `graph` job below, in its own series.
+          PARTIQL_SKIP_GRAPH_BENCH: 1
         run: cargo bench -- --output-format bencher | tee output.txt
       # gh-pages branch is updated and pushed automatically with extracted benchmark data
       - name: Store benchmark result
@@ -58,3 +60,36 @@ jobs:
           alert-threshold: '150%'
           fail-on-alert: true
           alert-comment-cc-users: "${{ env.AUTHOR }},${{ env.ACTOR }},${{ env.REPO_OWNER }}"
+
+  graph:
+    name: Graph benchmarks
+    # The same runner as the job above, so the numbers are comparable from run to run.
+    runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
+    # Read-only: this job keeps its results as an artifact and pushes nothing.
+    permissions:
+      contents: read
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Rust Toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build graph benchmarks
+        env:
+          CARGO_BUILD_JOBS: 4
+        run: cargo bench -p partiql --bench bench_graph --no-run
+      # On one core, as in the comparison in benchmarks/graph/. `shell: bash` runs with `-eo pipefail`.
+      - name: Run graph benchmarks
+        shell: bash
+        run: |
+          pin=()
+          if command -v taskset > /dev/null; then pin=(taskset -c 2); else echo "::warning::no taskset; the run is not pinned"; fi
+          "${pin[@]}" cargo bench -p partiql --bench bench_graph -- --output-format bencher | tee graph-output.txt
+      - name: Keep the results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: graph-benchmarks
+          path: graph-output.txt
