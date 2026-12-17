@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797488626750,
+  "lastUpdate": 1797490333879,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -72451,6 +72451,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15836,
             "range": "± 162",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "27716912+am357@users.noreply.github.com",
+            "name": "Arash Maymandi",
+            "username": "am357"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8925a707060b45caf7d0b9bac970c17eceae8450",
+          "message": "feat(logical-planner, eval, vm): IS [NOT] DATE/TIME/TIMESTAMP and & (#855)\n\n* feat(logical-planner, eval, vm): IS [NOT] DATE/TIME/TIMESTAMP, datetime literals and &\n\nLower and evaluate `<expr> IS [NOT] DATE | TIME | TIMESTAMP`, following the\nreference results: WITHOUT TIME ZONE is the bare type; IS TIME and IS\nTIMESTAMP hold of values with or without a time zone; a NULL operand gives\nNULL for IS and IS NOT, a MISSING operand MISSING for IS and NULL for IS NOT.\nIS TIME/TIMESTAMP WITH TIME ZONE and a precision report NotYetImplemented.\n\nLower the typed literals DATE '..', TIME [(p)] [WITH|WITHOUT TIME ZONE] '..'\nand TIMESTAMP [(p)] [WITH|WITHOUT TIME ZONE] '..' to datetime values; text\nwith an offset is a value with a time zone, also without WITH TIME ZONE.\nMalformed text is an AstTransformError::Literal.\n\nLower `&` to the bitwise AND of two integers, NULL and MISSING propagating as\nfor the other arithmetic operators; other numeric operands report not\nimplemented.\n\nNew public items: partiql_logical::Lit::DateTime and\npartiql_logical::BinaryOp::BitwiseAnd.\n\nRefs #784\n\n* test(conformance): update partiql-tests to 7bfe4cb\n\nBrings in the IS [NOT] DATE/TIME/TIMESTAMP evaluation cases (partiql/partiql-tests#187) and the character string type cases (partiql/partiql-tests#186).\n\n* fix(eval, logical-planner): test an Ion value as what it decodes to; format\n\n- partiql-eval: `IS [NOT] DATE | TIME | TIMESTAMP` decodes an Ion value before\n  testing it, as partiql-vm does (`` `2021-02-28T12:30:45Z` IS TIMESTAMP `` was\n  false in partiql-eval and true in partiql-vm).\n- partiql-logical-planner: the typer types a datetime literal as a datetime;\n  a malformed datetime literal's error quotes at most 64 characters of it.\n- Tests: Ion operands in both evaluators, `&` of a DECIMAL in permissive\n  partiql-vm, `NULL & MISSING`; CHANGELOG states how each evaluator reports\n  `&` of a non-integer.\n- cargo fmt.\n\nRefs #784\n\n* fix(eval, logical-planner): no decoding of non-scalars in IS; escape literal errors\n\n- partiql-eval: `IS [NOT] DATE | TIME | TIMESTAMP` decodes only a scalar Ion\n  value; a struct, list or stream of several values is no datetime (a stream\n  of several values made decoding panic).\n- partiql-logical-planner: a malformed datetime literal's error escapes control\n  characters and marks a cut text with `...` after the closing quote.\n- Tests for both.\n\nRefs #784\n\n* fix(logical-planner, logical, vm): round to a literal's precision; review fixes\n\n- partiql-logical-planner: a datetime literal's written precision rounds its\n  fraction, half up (`TIME (2) '01:23:45.678'` is `01:23:45.68`), carrying\n  into the seconds and on; a TIMESTAMP rounded past 9999-12-31 is a literal\n  error. An invalid IS type is reported as a lowering error, not an illegal\n  state.\n- partiql-vm: a datetime literal with a fraction finer than microseconds is\n  `UnsupportedExpr` rather than rounded (rounding moved\n  `TIMESTAMP '2024-12-31 23:59:59.999999999'` into 2025). `&` of a non-integer\n  number is MISSING in permissive mode, as in partiql-eval.\n- partiql-logical: `From<Value> for Lit` converts a datetime to\n  `Lit::DateTime` instead of panicking.\n\nRefs #784\n\n* refactor(eval, logical-planner): address the second PR review\n\n- partiql-eval: the datetime test of `IS` is found once, when the plan is\n  built, not per row; an Ion value that cannot be read reports it as a CAST\n  does.\n- partiql-logical-planner: the not-implemented messages name the form\n  written (`IS TIMESTAMP WITH TIME ZONE`, `IS TIME (<precision>)`); the module\n  doc says which whitespace a TIMESTAMP literal takes between date and time.\n- Tests: the IS forms that do not parse, the TIMESTAMP separator, and\n  partiql-vm's handling of `` `1 2` IS DATE ``.\n- partiql-conformance-tests: build.rs records that the extended cases, the\n  IS ones among them, are not generated.\n- CHANGELOG: shorter entries, and a Fixed entry for `From<Value> for Lit`.\n\nRefs #784\n\n* fix(vm): a datetime literal's precision is its fraction's digits; tests\n\n- partiql-vm: a datetime literal's precision is the number of fraction\n  digits it has, to the last that is not zero, instead of 0 or 6, so\n  EXTRACT(SECOND FROM TIME (2) '01:23:45.678') is 45.68, not 45.680000.\n- Tests: the typer's datetime literal type, IS of a CHAR or MAP type, the\n  literal errors of TIME (10) and DATE (3), the same `&` inputs in both\n  evaluators, and the strict `'a' & 3` error message.\n- CHANGELOG: links on the datetime literal and `&` entries.\n\nRefs #784\n\n* fix(vm): count a literal's fraction digits without is_multiple_of\n\nclippy suggests u32::is_multiple_of, which needs Rust 1.87; the MSRV is 1.86.\n\n* test(vm): strict_error panics on a compile failure again; rewrap a doc\n\nOnly the tests that pin a compile-time rejection use error_in, so a runtime-error check can no longer pass on a compile failure. The datetime literal module doc no longer breaks mid-sentence.\n\n* test(logical-planner, eval): a literal's fraction is cut at nine digits, then rounded\n\nDigits past the ninth are dropped before a written precision rounds the fraction, as the reference results read the text, so TIME (9) '00:00:00.9999999995' is 00:00:00.999999999. A comment and tests in the planner and partiql-eval record it.\n\n* refactor(logical-planner): no placeholder word for a non-datetime type\n\nA quoted or parameterized word after a datetime type's name now returns Ok(None) directly, through let-else, instead of standing in a [\"\"] placeholder for the catch-all arm. A unit test builds both forms by hand, since the parser makes neither.\n\n* test(eval, vm): the same unknown-operand cases for & in both evaluators\n\nBoth bitwise_and tests now run NULL & 3, 3 & NULL, MISSING & 3, 3 & MISSING and NULL & MISSING.\n\n* test(logical-planner): more malformed TIME literals; reword a CHANGELOG entry\n\nmalformed_datetime_literals_are_literal_errors now covers an empty fraction, a minute or second out of range, an offset minute over 59 and a short offset. The IS entry names the forms that report NotYetImplemented.\n\n* test(logical-planner): month-end rounding carry and the century leap rule\n\nTIMESTAMP (0) '2023-02-28 23:59:59.5' rounds to 2023-03-01 00:00:00, the carry into the next month within a year; DATE '2000-02-29' is a value and DATE '1900-02-29' a literal error.\n\n* fix(logical-planner): round 12 review of the merge's resolution\n\nThe IS type's precision is a flag, as only its presence is read; DatetimeError::Invalid's doc says what it is; a test comment no longer implies that a precision changes a literal; and a planner test keeps the coverage the merge dropped: TIME (10) '..' is a literal error, and the error doubles a quote.\n\n* fix(vm): & reports a type mismatch before NULL or MISSING, as partiql-eval does\n\nNULL & 'a', MISSING & 'a' and 'a' & NULL are MISSING in permissive mode and an error in strict mode in both evaluators, as in the reference results; partiql-vm gave NULL. Its error now reads \"`&` expects integer operands, found ...\". Tests in both evaluators pin it. A planner test puts each row's time fields in its table, and a test comment says a precision error names only the type word.\n\n* refactor(eval, vm, logical-planner): TODOs at the unimplemented forms; & cleanup\n\nEach deliberately unimplemented form (& of a non-integer number in both evaluators, IS ... WITH TIME ZONE and IS ... (p)) has a TODO saying what the reference results expect. partiql-vm computes the & mismatch flag once and its last error arm is a plain strict check. Both & tests also run `5` & 3 and `1.5` & 3.\n\n* docs(logical-planner): the IS ... WITH TIME ZONE TODO claims no behaviour\n\nThe reference results plan it as a call that nothing defines yet; the TODO no longer says what that call would match.\n\n* docs(logical-planner): IS ... WITHOUT TIME ZONE is the bare type, and no case covers it\n\nThe is_type doc says that an explicit WITHOUT TIME ZONE on the tested type is the same test as the bare type, as the reference results plan it, so it matches a zoned value too, and that no shared case covers the form yet.\n\n* refactor(logical-planner): DatetimeError::Invalid holds a static message; test both\n\nEach Invalid message is fixed text, so the variant holds a &'static str and the lowering error allocates it. A unit test pins both messages: TIME with a precision of 12, and DATE WITH TIME ZONE.\n\n* fix(logical-planner): IS <type> reads a precision as a literal's type does\n\nThe IS type accepted only an Int64Lit precision; a literal's type accepts an integer literal of any width from 0 to 9. written now calls literal::precision (pub(super), not public), so a hand-built TIME with an Int32Lit(3) precision is NotYetImplemented under IS, as TIME (3) is, instead of Invalid. A unit test covers each width.",
+          "timestamp": "2026-12-16T22:36:10-08:00",
+          "tree_id": "796028807d49242d950b6f0d673acb1fc8dedb25",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/8925a707060b45caf7d0b9bac970c17eceae8450"
+        },
+        "date": 1797490331319,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 565198,
+            "range": "± 2013",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 873970,
+            "range": "± 2391",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 842915,
+            "range": "± 2641",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 871119,
+            "range": "± 2079",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 840698,
+            "range": "± 4813",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 869444,
+            "range": "± 1755",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 849336,
+            "range": "± 1845",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 877612,
+            "range": "± 2150",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 841547,
+            "range": "± 3591",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 871693,
+            "range": "± 1593",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1103897,
+            "range": "± 3245",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1425010,
+            "range": "± 8441",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1980559,
+            "range": "± 4343",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1257170,
+            "range": "± 2697",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1584249,
+            "range": "± 3509",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2143620,
+            "range": "± 8803",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4378,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 40608,
+            "range": "± 133",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 80379,
+            "range": "± 425",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1202,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16556,
+            "range": "± 56",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 33923,
+            "range": "± 280",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 49305,
+            "range": "± 135",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 809052,
+            "range": "± 1609",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1639163,
+            "range": "± 5442",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 15002351,
+            "range": "± 540824",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 86035542,
+            "range": "± 789871",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 166522144,
+            "range": "± 492168",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 558206766,
+            "range": "± 5976194",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 427301172,
+            "range": "± 819899",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8327,
+            "range": "± 42",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2426,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 298,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 627,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1896,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5750,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14460,
+            "range": "± 59",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21377,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17722,
+            "range": "± 46",
             "unit": "ns/iter"
           }
         ]
