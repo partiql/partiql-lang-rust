@@ -46,7 +46,7 @@ eval/primitives/json/accessor.ion	json accessor a step on a value whose type is 
 eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known gives NULL	permissive	success	fail	-	-	pass	pass	plr-accidental
 eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known gives NULL	strict	success	fail	-	-	pass	pass	plr-accidental
 eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known follows each row	permissive	success	fail	-	-	fail	fail	-
-eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known follows each row	strict	fail	pass	FEATURE_NOT_SUPPORTED	runtime	fail	fail	target
+eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known follows each row	strict	fail	pass	FEATURE_NOT_SUPPORTED	runtime	fail	fail	plk-refusal
 eval/primitives/json/clauses.ion	json FROM iterates an SQL/JSON array	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/clauses.ion	json FROM iterates an SQL/JSON array	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/clauses.ion	json FROM over a value that is not an array	permissive	success	pass	-	-	fail	fail	target
