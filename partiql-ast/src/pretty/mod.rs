@@ -6,6 +6,7 @@ use partiql_common::pretty::{
 };
 use pretty::{DocAllocator, DocBuilder};
 mod graph;
+mod graph_ddl;
 
 impl<T> PrettyDoc for AstNode<T>
 where
@@ -122,6 +123,8 @@ impl PrettyDoc for DdlOp {
             DdlOp::DropTable(_) => todo!("DdlOp::DropTable"),
             DdlOp::CreateIndex(_) => todo!("DdlOp::CreateIndex"),
             DdlOp::DropIndex(_) => todo!("DdlOp::DropIndex"),
+            DdlOp::CreatePropertyGraph(create) => create.pretty_doc(arena),
+            DdlOp::DropPropertyGraph(drop) => drop.pretty_doc(arena),
         }
     }
 }

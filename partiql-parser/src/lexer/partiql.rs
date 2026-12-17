@@ -593,6 +593,18 @@ pub enum Token<'input> {
     IsNotSourceOf,
     IsDestinationOf,
     IsNotDestinationOf,
+    // The words of `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` (SQL/PGQ §11.19, §11.27)
+    // that are not otherwise keywords. They lex as identifiers, so they still name tables,
+    // aliases and attributes; [`crate::lexer::KeywordJoinLexer`] turns one into its token only
+    // in its keyword position inside those two statements.
+    Drop,
+    Key,
+    References,
+    Source,
+    Restrict,
+    Cascade,
+    Default,
+    Are,
     // `INTERVAL` is reserved: `INTERVAL -'1' DAY` must not read as a
     // subtraction from a variable named `interval`
     #[regex("(?i:Interval)")]
