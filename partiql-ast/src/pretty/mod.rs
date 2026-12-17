@@ -463,6 +463,7 @@ impl PrettyDoc for Expr {
             Expr::WindowCall(inner) => inner.pretty_doc(arena),
             Expr::GraphMatch(inner) => inner.pretty_doc(arena),
             Expr::GraphElementCall(inner) => inner.pretty_doc(arena),
+            Expr::Json(inner) => inner.pretty_doc(arena),
             Expr::Query(inner) => {
                 let inner = inner.pretty_doc(arena).group();
                 arena
@@ -922,6 +923,39 @@ impl PrettyDoc for Overlaps {
     }
 }
 
+impl PrettyDoc for JsonExpr {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        match self {
+            JsonExpr::Parse(parse) => parse.pretty_doc(arena),
+        }
+    }
+}
+
+impl PrettyDoc for JsonParse {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let JsonParse { input, unique_keys } = self;
+        let mut inner = input.pretty_doc(arena);
+        if *unique_keys {
+            inner = inner.append(arena.text(" WITH UNIQUE KEYS"));
+        }
+        arena
+            .text("JSON(")
+            .append(inner.nest(PRETTY_INDENT_MINOR_NEST))
+            .append(arena.text(")"))
+            .group()
+    }
+}
+
 impl PrettyDoc for Between {
     fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
     where
@@ -1224,7 +1258,19 @@ impl PrettyDoc for Call {
         D::Doc: Clone,
         A: Clone,
     {
-        let name = self.func_name.pretty_doc(arena);
+        // An unquoted `json(x)` with one argument parses as the `JSON(...)` operator, so a call
+        // of a function named `json` with one argument prints its name quoted.
+        let shadowed = self.func_name.case == CaseSensitivity::CaseInsensitive
+            && self.func_name.value.eq_ignore_ascii_case("json")
+            && matches!(self.args.as_slice(), [arg] if !matches!(arg.node, CallArg::Star()));
+        let name = if shadowed {
+            arena
+                .text("\"")
+                .append(arena.text(self.func_name.value.as_str()))
+                .append(arena.text("\""))
+        } else {
+            self.func_name.pretty_doc(arena)
+        };
         let list = pretty_list(&self.args, 0, arena);
         name.append(arena.text("("))
             .append(list.nest(PRETTY_INDENT_MINOR_NEST))

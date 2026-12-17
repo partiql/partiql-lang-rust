@@ -97,6 +97,15 @@ where
 /// - `SOURCE` joins after an element table's name, alias or key;
 /// - `DEFAULT` joins before `LABEL`, and `ARE` between `PROPERTIES` and `ALL`;
 /// - `RESTRICT` and `CASCADE` join after the graph name of a `DROP`.
+///
+/// For `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` (SQL:2023 §6.40) it joins an
+/// unquoted `json` and the `(` after it into [`Token::JsonParen`], so `json`, `format`,
+/// `unique` and `keys` stay names everywhere else. Directly inside that `(`, it joins
+/// `FORMAT JSON` before `WITH`, `WITHOUT` or `)`, and `WITH | WITHOUT UNIQUE [KEYS]` before
+/// `)`. Outside the operator nothing changes: `WITH unique AS (...)` is still a CTE. A `json (`
+/// is not joined where a name and a column list or a parenthesized query follow it: after
+/// `INSERT INTO`, before a CTE's column list, and in property graph DDL outside property
+/// expressions.
 pub(crate) struct KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
@@ -104,6 +113,44 @@ where
     lexer: L,
     buffered: std::collections::VecDeque<LexResult<'input>>,
     ddl: DdlContext,
+    json: JsonContext,
+}
+
+/// Where the lexer is relative to the `JSON(...)` operators it has joined.
+#[derive(Debug, Default)]
+struct JsonContext {
+    /// The parenthesis depth, counting each `JsonParen` as a `(`.
+    depth: usize,
+    /// The depth just inside each open `JsonParen`, innermost last.
+    open: Vec<usize>,
+    /// Whether the last token was `INTO`, so a table name comes next.
+    after_into: bool,
+}
+
+impl JsonContext {
+    /// Records `tok`, the token just returned.
+    fn observe(&mut self, tok: &Token<'_>) {
+        self.after_into = matches!(tok, Token::Into);
+        match tok {
+            Token::OpenParen => self.depth += 1,
+            Token::JsonParen(_) => {
+                self.depth += 1;
+                self.open.push(self.depth);
+            }
+            Token::CloseParen => {
+                if self.open.last() == Some(&self.depth) {
+                    self.open.pop();
+                }
+                self.depth = self.depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the next token is directly inside a `JSON(`, not nested in another `(`.
+    fn in_operator(&self) -> bool {
+        self.depth > 0 && self.open.last() == Some(&self.depth)
+    }
 }
 
 /// The property graph DDL statement being lexed, if any.
@@ -204,7 +251,7 @@ impl DdlContext {
         }
         match tok {
             Token::Semicolon if self.depth == 0 => *self = DdlContext::default(),
-            Token::OpenParen => {
+            Token::OpenParen | Token::JsonParen(_) => {
                 self.depth += 1;
                 if self.depth == 1 {
                     self.prev = Some(DdlPrev::OpenParen);
@@ -241,6 +288,7 @@ where
             lexer,
             buffered: std::collections::VecDeque::with_capacity(4),
             ddl: DdlContext::default(),
+            json: JsonContext::default(),
         }
     }
 
@@ -431,6 +479,113 @@ where
     }
 }
 
+impl<'input, L> KeywordJoinLexer<'input, L>
+where
+    L: Iterator<Item = LexResult<'input>>,
+{
+    /// The words of `JSON(...)` next, as one token, when they are in their keyword position.
+    /// The type's documentation lists the positions.
+    fn join_json(&mut self) -> Option<LexResult<'input>> {
+        // Most tokens are none of these; decide that with one look.
+        let candidate = match self.peek(0) {
+            Some(Ok((_, Token::UnquotedIdent(id), _))) => {
+                id.eq_ignore_ascii_case("json") || id.eq_ignore_ascii_case("format")
+            }
+            Some(Ok((_, Token::With | Token::Without, _))) => self.json.in_operator(),
+            _ => false,
+        };
+        if !candidate {
+            return None;
+        }
+        let is_word =
+            |word: Option<&str>, w: &str| word.is_some_and(|word| word.eq_ignore_ascii_case(w));
+        let close = |t: &Token<'input>| matches!(t, Token::CloseParen);
+        let (joined, count) = match self.peek_word(0) {
+            Some(word) if word.eq_ignore_ascii_case("json") => {
+                if !self.peek_is(1, |t| matches!(t, Token::OpenParen)) || !self.json_paren_allowed()
+                {
+                    return None;
+                }
+                (Token::JsonParen(word), 2)
+            }
+            Some(word) if word.eq_ignore_ascii_case("format") => {
+                let joins = self.json.in_operator()
+                    && is_word(self.peek_word(1), "json")
+                    && self.peek_is(2, |t| {
+                        matches!(t, Token::With | Token::Without | Token::CloseParen)
+                    });
+                if !joins {
+                    return None;
+                }
+                (Token::FormatJson, 2)
+            }
+            Some(_) => return None,
+            None => {
+                let joined = match self.peek(0) {
+                    Some(Ok((_, Token::With, _))) => Token::WithUniqueKeys,
+                    Some(Ok((_, Token::Without, _))) => Token::WithoutUniqueKeys,
+                    _ => return None,
+                };
+                if !self.json.in_operator() || !is_word(self.peek_word(1), "unique") {
+                    return None;
+                }
+                let count = if self.peek_is(2, close) {
+                    2
+                } else if is_word(self.peek_word(2), "keys") && self.peek_is(3, close) {
+                    3
+                } else {
+                    return None;
+                };
+                (joined, count)
+            }
+        };
+        let start = match self.buffered.pop_front() {
+            Some(Ok((start, _, _))) => start,
+            other => return other,
+        };
+        let mut end = start;
+        for _ in 1..count {
+            match self.buffered.pop_front() {
+                Some(Ok((_, _, e))) => end = e,
+                other => return other,
+            }
+        }
+        Some(Ok((start, joined, end)))
+    }
+
+    /// With `json (` next, whether it may be `JSON(`: not where a table name comes next
+    /// (`INSERT INTO json (SELECT ...)`), not where a CTE name with a column list does
+    /// (`WITH json (a, b) AS (...)`), and not in property graph DDL outside a property
+    /// expression, where `REFERENCES json (id)` names a vertex table and its columns.
+    fn json_paren_allowed(&mut self) -> bool {
+        if self.json.after_into || (self.ddl.mode.is_some() && self.ddl.depth <= 1) {
+            return false;
+        }
+        !self.cte_column_list()
+    }
+
+    /// With `json (` next, whether a CTE column list follows: names and commas, `)`, `AS`
+    /// and `(`. `SELECT json(a) AS (` can't be valid, so nothing else matches.
+    fn cte_column_list(&mut self) -> bool {
+        let mut i = 2;
+        loop {
+            match self.peek(i) {
+                Some(Ok((
+                    _,
+                    Token::UnquotedIdent(_) | Token::QuotedIdent(_) | Token::Comma,
+                    _,
+                ))) => i += 1,
+                Some(Ok((_, Token::CloseParen, _))) => {
+                    return i > 2
+                        && self.peek_is(i + 1, |t| matches!(t, Token::As))
+                        && self.peek_is(i + 2, |t| matches!(t, Token::OpenParen))
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
 impl<'input, L> Iterator for KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
@@ -450,6 +605,7 @@ where
         };
         if let Some(Ok((_, tok, _))) = &item {
             self.ddl.observe(tok);
+            self.json.observe(tok);
         }
         item
     }
@@ -461,6 +617,9 @@ where
 {
     /// The next item, with `IS [NOT] ...` and `IGNORE | RESPECT NULLS` joined.
     fn next_joined(&mut self) -> Option<LexResult<'input>> {
+        if let Some(joined) = self.join_json() {
+            return Some(joined);
+        }
         if matches!(self.peek(0), Some(Ok((_, Token::Is, _)))) {
             return self.join_is_labeled();
         }

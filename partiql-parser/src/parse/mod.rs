@@ -4700,4 +4700,288 @@ mod tests {
             assert!(super::super::parse_partiql_statements(";").is_err());
         }
     }
+
+    // `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` (SQL:2023 §6.40), ported from
+    // PLK's `PartiQLParserJsonParseTests`, and the words staying names.
+    mod json {
+        use super::*;
+
+        /// The `JSON(...)` operator parsed from `q`.
+        fn json_parse(q: &str) -> ast::JsonParse {
+            match parse_expr(q) {
+                ast::Expr::Json(j) => match j.node {
+                    ast::JsonExpr::Parse(p) => p,
+                    other => panic!("{q}: {other:?}"),
+                },
+                other => panic!("{q}: not JSON(...): {other:?}"),
+            }
+        }
+
+        /// The ordinary call parsed from `q`.
+        fn call(q: &str) -> ast::Call {
+            match parse_expr(q) {
+                ast::Expr::Call(c) => c.node,
+                other => panic!("{q}: not a call: {other:?}"),
+            }
+        }
+
+        fn is_text(e: &ast::Expr, text: &str) -> bool {
+            matches!(e, ast::Expr::Lit(l) if matches!(&l.node, ast::Lit::CharStringLit(s) if s == text))
+        }
+
+        fn is_var(e: &ast::Expr, name: &str) -> bool {
+            matches!(e, ast::Expr::VarRef(v) if v.node.name.value == name)
+        }
+
+        #[test]
+        fn json_parse_forms() {
+            for (q, unique_keys) in [
+                ("JSON('{}')", false),
+                ("json('{}')", false),
+                ("Json('{}')", false),
+                ("JSON('{}' FORMAT JSON)", false),
+                ("JSON('{}' WITH UNIQUE KEYS)", true),
+                ("JSON('{}' WITH UNIQUE)", true),
+                ("JSON('{}' WITHOUT UNIQUE KEYS)", false),
+                ("JSON('{}' WITHOUT UNIQUE)", false),
+                ("JSON('{}' FORMAT JSON WITH UNIQUE KEYS)", true),
+                ("JSON('{}' FORMAT JSON WITHOUT UNIQUE KEYS)", false),
+                ("json('{}' format json with unique keys)", true),
+                (
+                    "JSON /* a comment */ ('{}' WITH /* another */ UNIQUE)",
+                    true,
+                ),
+            ] {
+                let p = json_parse(q);
+                assert!(is_text(&p.input, "{}"), "{q}: {p:?}");
+                assert_eq!(p.unique_keys, unique_keys, "{q}");
+            }
+        }
+
+        // The operator spans `JSON` to its `)`.
+        #[test]
+        fn json_parse_location() {
+            let q = "JSON('{}' WITH UNIQUE KEYS)";
+            let parsed = parse_partiql(q).unwrap();
+            let ast::Statement::Query(top) = &parsed.statements[0].node else {
+                panic!("{q}");
+            };
+            let ast::QuerySet::Expr(e) = &top.query.node.set.node else {
+                panic!("{q}");
+            };
+            let ast::Expr::Json(j) = e.as_ref() else {
+                panic!("{q}: {e:?}");
+            };
+            let loc = parsed.locations.get(&j.id).expect("a location");
+            assert_eq!((loc.start.0.to_usize(), loc.end.0.to_usize()), (0, q.len()));
+        }
+
+        #[test]
+        fn a_path_step_directly_after_json() {
+            match parse_expr("JSON('{}').customer") {
+                ast::Expr::Path(p) => {
+                    assert!(matches!(*p.node.root, ast::Expr::Json(_)));
+                    assert_eq!(p.node.steps.len(), 1);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // The operator's input is any expression; the joined words are its only clauses.
+        #[test]
+        fn hard_inputs() {
+            let p = json_parse("JSON(x IS TIME WITH UNIQUE KEYS)");
+            assert!(p.unique_keys && matches!(*p.input, ast::Expr::IsType(_)));
+            let p = json_parse("JSON(x IS DATE WITHOUT UNIQUE)");
+            assert!(!p.unique_keys && matches!(*p.input, ast::Expr::IsType(_)));
+            // `WITH TIME ZONE` is the type's, not a uniqueness clause.
+            let p = json_parse("JSON(x IS TIME WITH TIME ZONE)");
+            assert!(!p.unique_keys && matches!(*p.input, ast::Expr::IsType(_)));
+            let p = json_parse("JSON(JSON('1') WITH UNIQUE)");
+            assert!(p.unique_keys);
+            assert!(matches!(&*p.input, ast::Expr::Json(j)
+                if matches!(&j.node, ast::JsonExpr::Parse(i) if !i.unique_keys)));
+            let p = json_parse("JSON(JSON('1' WITH UNIQUE))");
+            assert!(!p.unique_keys);
+            assert!(matches!(&*p.input, ast::Expr::Json(j)
+                if matches!(&j.node, ast::JsonExpr::Parse(i) if i.unique_keys)));
+            for q in [
+                "JSON((x) WITH UNIQUE)",
+                "JSON(x || 'a' FORMAT JSON WITH UNIQUE KEYS)",
+                "JSON(f(x, JSON(y WITH UNIQUE)) WITH UNIQUE)",
+                "JSON((SELECT VALUE x FROM t) WITH UNIQUE)",
+                "JSON([1, 2] WITH UNIQUE)",
+            ] {
+                assert!(json_parse(q).unique_keys, "{q}");
+            }
+        }
+
+        // The preprocessor rewrites these forms before the words are joined.
+        #[test]
+        fn inside_special_forms() {
+            for q in [
+                "CAST(JSON('{}' WITH UNIQUE KEYS) AS STRING)",
+                "SUBSTRING(JSON('\"ab\"' WITHOUT UNIQUE) FROM 1)",
+                "SUBSTRING(JSON('\"ab\"') FROM 1 FOR JSON('1' WITH UNIQUE))",
+                "TRIM(LEADING 'a' FROM JSON('{}' FORMAT JSON))",
+                "TRIM(JSON('{}' WITH UNIQUE))",
+                "POSITION(JSON('1') IN JSON('2' WITH UNIQUE))",
+                "EXTRACT(YEAR FROM JSON('1' WITH UNIQUE KEYS))",
+                "OVERLAY(JSON('1' WITH UNIQUE) PLACING 'x' FROM 1)",
+                "SELECT COUNT(DISTINCT JSON(t.a WITH UNIQUE)) FROM t",
+                "SELECT JSON(t.a FORMAT JSON) AS j FROM t WHERE JSON(t.b WITH UNIQUE) IS NOT NULL",
+            ] {
+                let printed = format!("{:?}", parse!(q));
+                assert!(printed.contains("JsonParse"), "{q}");
+                if q.contains(" WITH UNIQUE") {
+                    assert!(printed.contains("unique_keys: true"), "{q}");
+                }
+            }
+        }
+
+        // Any other shape is an ordinary call of a function named `json`, as in PLK.
+        #[test]
+        fn another_shape_is_an_ordinary_call() {
+            for (q, args) in [
+                ("JSON()", 0),
+                ("JSON('{}', '{}')", 2),
+                ("json(a, b, c)", 3),
+                ("json(a, b: 1)", 2),
+                ("JSON(*)", 1),
+                ("JSON(SELECT a FROM t)", 1),
+                (r#""json"('{}')"#, 1),
+                (r#""JSON"('{}' || 'x')"#, 1),
+            ] {
+                let c = call(q);
+                assert!(c.func_name.value.eq_ignore_ascii_case("json"), "{q}");
+                assert_eq!(c.args.len(), args, "{q}");
+            }
+            assert_eq!(
+                call(r#""json"('{}')"#).func_name.case,
+                ast::CaseSensitivity::CaseSensitive
+            );
+            assert_eq!(call("Json()").func_name.value, "Json");
+        }
+
+        #[test]
+        fn malformed_json_parse_is_a_syntax_error() {
+            for q in [
+                "JSON('{}' FORMAT)",
+                "JSON('{}' WITH KEYS)",
+                "JSON('{}' UNIQUE KEYS)",
+                "JSON('{}' FORMAT JSON FORMAT JSON)",
+                "JSON('{}' WITH UNIQUE KEYS FORMAT JSON)",
+                "JSON('{}' WITH UNIQUE KEYS KEYS)",
+                "JSON('{}' WITH UNIQUE WITH UNIQUE)",
+                "JSON('{}', '{}' WITH UNIQUE)",
+                "JSON(a: 1)",
+                // as for any function that is not an aggregate
+                "JSON(DISTINCT x)",
+                "JSON(ALL x)",
+                "JSON(FORMAT JSON)",
+                "JSON(WITH UNIQUE)",
+                "JSON('{}'",
+            ] {
+                assert!(parse_partiql(q).is_err(), "{q}");
+            }
+        }
+
+        // `json`, `format`, `unique` and `keys` are not keywords.
+        #[test]
+        fn the_words_are_still_names() {
+            for name in ["json", "format", "unique", "keys", "JSON", "Keys"] {
+                assert!(is_var(&parse_expr(name), name), "{name}");
+            }
+            for q in [
+                "SELECT t.json, t.format, t.unique, t.keys FROM t",
+                "SELECT 1 AS json, 2 AS format, 3 AS unique, 4 AS keys FROM t",
+                "SELECT json.a FROM json",
+                "SELECT \"JSON\" FROM t",
+                "SELECT VALUE keys FROM t AS keys",
+                "SELECT json FROM t AS json AT format BY unique",
+                "SELECT x FROM t AS x, x.json AS keys",
+                "SELECT * EXCLUDE t.json, t.format, t.unique, t.keys FROM t",
+                "SELECT json, COUNT(*) FROM t GROUP BY json GROUP AS format ORDER BY keys",
+                "SELECT RANK() OVER json FROM t",
+                "SELECT RANK() OVER (json ORDER BY format) FROM t",
+                "SELECT json(x) AS json FROM json",
+                "SELECT x FROM (g MATCH (x:json)-[e:format]->(y:unique|keys))",
+                "SELECT x FROM (g MATCH (x) WHERE x IS LABELED json)",
+                "TRIM(LEADING json FROM format)",
+                "TRIM(json)",
+                "SUBSTRING(json FROM 1 FOR 2)",
+                "POSITION(json IN format)",
+                "EXTRACT(YEAR FROM json)",
+                "CAST(json AS STRING)",
+                "CAST(x AS JSON)",
+                "CREATE TABLE json",
+                "CREATE TABLE format AS (SELECT * FROM t)",
+                "INSERT INTO json SELECT * FROM t",
+                "INSERT INTO json (SELECT * FROM t)",
+                "INSERT INTO keys << {'a': 1} >>",
+                "WITH json AS (SELECT a FROM t) SELECT * FROM json",
+                "WITH json (a, b) AS (SELECT a, b FROM t) SELECT * FROM json",
+                "WITH x AS (SELECT a FROM t), json (a) AS (SELECT a FROM x) SELECT * FROM json",
+                "WITH RECURSIVE json (n) AS (SELECT 1 AS n FROM t) SELECT * FROM json",
+                "WITH unique AS (SELECT a FROM t) SELECT * FROM unique",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (json KEY (id) LABEL format PROPERTIES (unique, keys)) \
+                    EDGE TABLES (keys SOURCE KEY (src) REFERENCES json (id) DESTINATION json (id))",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (p KEY (id) PROPERTIES (json(p.doc) AS doc))",
+            ] {
+                parse!(q);
+            }
+        }
+
+        // Outside the operator, `format json` is a name and an alias, and `WITH unique` starts
+        // a CTE.
+        #[test]
+        fn the_words_keep_their_meaning_outside_json() {
+            let printed = format!("{:?}", parse!("SELECT format json FROM t"));
+            assert!(printed.contains("\"format\"") && printed.contains("as_alias: Some"));
+            assert!(!printed.contains("JsonParse"));
+            let printed = format!(
+                "{:?}",
+                parse!("WITH unique AS (SELECT a FROM t) SELECT * FROM unique")
+            );
+            assert!(printed.contains("query_name: SymbolPrimitive { value: \"unique\""));
+            // A CTE column list or an INSERT source is not `JSON(`.
+            for q in [
+                "WITH json (a) AS (SELECT a FROM t) SELECT * FROM json",
+                "INSERT INTO json (SELECT * FROM t)",
+            ] {
+                assert!(!format!("{:?}", parse!(q)).contains("JsonParse"), "{q}");
+            }
+        }
+
+        #[test]
+        fn round_trip() {
+            for q in [
+                "JSON('{}')",
+                "JSON('{}' WITH UNIQUE KEYS)",
+                "JSON('{}' FORMAT JSON WITHOUT UNIQUE)",
+                "JSON(JSON('1' WITH UNIQUE)).a",
+                "SELECT JSON(t.a) AS json FROM t AS json",
+                "json()",
+                "json(a, b)",
+                r#""json"('{}')"#,
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        // A one-argument call of a function named `json` prints its name quoted, so that it
+        // reads back as a call, not as the operator.
+        #[test]
+        fn a_one_argument_json_call_prints_quoted() {
+            use partiql_common::pretty::ToPretty;
+            let printed = parse!("JSON(SELECT a FROM t)")
+                .to_pretty_string(80)
+                .unwrap();
+            assert!(printed.starts_with("\"JSON\"("), "{printed}");
+            assert!(
+                !format!("{:?}", parse!(&printed)).contains("JsonParse"),
+                "{printed}"
+            );
+        }
+    }
 }

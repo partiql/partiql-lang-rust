@@ -1,0 +1,1 @@
+SELECT JSON(JSON('{"a": [1, 2]}' WITHOUT UNIQUE)), json(a, b), "json"('1') FROM json

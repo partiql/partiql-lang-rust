@@ -440,6 +440,8 @@ pub enum Expr {
     GraphMatch(Box<AstNode<GraphMatch>>),
     /// A graph element function or predicate, such as `ELEMENT_ID(x)` or `x IS LABELED L`
     GraphElementCall(AstNode<GraphElementCall>),
+    /// A JSON operator, such as `JSON(text WITH UNIQUE KEYS)` (EXPERIMENTAL)
+    Json(AstNode<JsonExpr>),
 
     /// Query, e.g. `UNION` | `EXCEPT` | `INTERSECT` | `SELECT` and their parts.
     Query(AstNode<Query>),
@@ -472,6 +474,7 @@ impl IdAnnotated<NodeId> for Expr {
             Expr::WindowCall(w) => w.id(),
             Expr::GraphMatch(g) => g.id(),
             Expr::GraphElementCall(g) => g.id(),
+            Expr::Json(j) => j.id(),
             Expr::Query(q) => q.id(),
             Expr::Error => unreachable!(),
         }
@@ -685,6 +688,29 @@ pub struct Between {
 pub struct Overlaps {
     pub lhs: Box<Expr>,
     pub rhs: Box<Expr>,
+}
+
+/// A JSON operator (EXPERIMENTAL). There is one variant per operator.
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum JsonExpr {
+    /// `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])`
+    Parse(JsonParse),
+}
+
+/// `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])`, SQL:2023's `<JSON parse>`
+/// (Subclause 6.40), which parses JSON text into a value of type JSON (EXPERIMENTAL).
+///
+/// `FORMAT JSON` is not kept: it is the default and only format.
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct JsonParse {
+    /// The JSON text.
+    pub input: Box<Expr>,
+    /// `true` for `WITH UNIQUE [KEYS]`; `false` for `WITHOUT UNIQUE [KEYS]` or no clause.
+    #[visit(skip)]
+    pub unique_keys: bool,
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]

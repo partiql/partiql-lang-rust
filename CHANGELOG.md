@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-parser: an unquoted `json(x)` with one argument is now the `JSON(...)` operator. Write `"json"(x)` to call a function named `json`.
+- *BREAKING* partiql-ast: a new `Expr::Json` variant holds `JSON(...)` (`JsonExpr::Parse`). A serialized AST may hold it.
+- partiql-ast: the pretty printer quotes `json` in a call with one argument, so it reads back as a call.
 - partiql-logical: drops its unused `ion-rs` dependency.
 - *BREAKING* partiql-value: `PartialEq` and `Hash` on `DateTime`, and so on `Value`, follow its order: two `TIME WITH TIME ZONE` values at the same UTC time are now `==` whatever their offsets ([#876](https://github.com/partiql/partiql-lang-rust/issues/876)).
 - *BREAKING* partiql-value: a new `Value::Interval(Box<Interval>)` variant holds an interval value (`partiql_value::Interval`, a year-month interval of months or a day-time interval of nanoseconds; `IntervalKind`). `Value` is `#[non_exhaustive]`, but code that matched every variant with a wildcard now sends intervals to that arm. `Value`'s order puts intervals after datetimes and before strings ([#765](https://github.com/partiql/partiql-lang-rust/issues/765)).
@@ -65,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names; lowering reports not yet implemented.
 - partiql-parser, partiql-ast: `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` parse and pretty-print (SQL/PGQ §11.19, §11.27). No keyword becomes reserved.
 - partiql-logical-planner: both statements report missing `KEY`, `KEY ... REFERENCES` or `RESTRICT`, then "not yet implemented"; `CASCADE` reports not yet implemented (G980).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] DATE | TIME | TIMESTAMP` lowers and evaluates; `IS TIME | TIMESTAMP WITH TIME ZONE` and `IS TIME | TIMESTAMP (p)` report `NotYetImplemented` ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).

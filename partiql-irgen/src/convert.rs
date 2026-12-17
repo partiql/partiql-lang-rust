@@ -1556,6 +1556,7 @@ impl<'p> Converter<'p> {
             ast::Expr::GraphElementCall(_) => self.not_implemented("graph element functions"),
             ast::Expr::WindowCall(w) => self.window_call(w),
             ast::Expr::Map(_) => self.not_implemented("MAP constructors"),
+            ast::Expr::Json(_) => self.not_implemented("JSON operators"),
             #[allow(unreachable_patterns)]
             _ => self.not_implemented("this expression"),
         }
