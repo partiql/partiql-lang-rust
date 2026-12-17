@@ -7,15 +7,14 @@
 //! stack, and undoing its state through an undo log when it backtracks. Every action spends
 //! work before it runs, so the budget bounds the search even past a planner bug.
 
-use crate::eval::graph::engine::{GraphEngine, Stop};
-use crate::eval::graph::plan::{
+use crate::engine::{GraphEngine, Stop};
+use crate::plan::{
     BindSpec, GraphPlanConvert, LabelFilter, NodeFilter, NodeMatch, PathElement, PathGroup,
     PathMode, TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
 };
-use crate::eval::graph::result::{GraphElement, PathPatternBinding, PathPatternNodes, PathSlots};
-use crate::eval::graph::string_graph::StringGraphTypes;
-use crate::eval::graph::types::GraphTypes;
-use crate::eval::EvalContext;
+use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes, PathSlots};
+use crate::string_graph::StringGraphTypes;
+use crate::types::GraphTypes;
 use indexmap::IndexSet;
 use partiql_common::MAX_GRAPH_GROUP_DEPTH;
 use partiql_logical::graph::bind_name::BindNameExt;
@@ -23,8 +22,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
-/// The index of a variable in a program's table of binders.
-pub(crate) type Slot = u16;
+pub(crate) use crate::result::Slot;
 
 /// The position of the first node test of a program, the path's head, just after the root's
 /// `Enter`. The node scan tests it, so the search does not test it again.
@@ -343,7 +341,6 @@ struct Frame<GT: GraphTypes> {
 pub(crate) struct Search<'p, GT: GraphTypes, G: GraphEngine<GT>> {
     program: &'p PathProgram<GT>,
     graph: &'p G,
-    ctx: &'p dyn EvalContext,
     /// Under `MATCH DIFFERENT EDGES`, no edge may repeat anywhere in the path.
     different_edges: bool,
     log: Vec<(Slot, Item<GT>)>,
@@ -360,16 +357,10 @@ pub(crate) struct Search<'p, GT: GraphTypes, G: GraphEngine<GT>> {
 }
 
 impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
-    pub(crate) fn new(
-        program: &'p PathProgram<GT>,
-        graph: &'p G,
-        ctx: &'p dyn EvalContext,
-        different_edges: bool,
-    ) -> Self {
+    pub(crate) fn new(program: &'p PathProgram<GT>, graph: &'p G, different_edges: bool) -> Self {
         Search {
             program,
             graph,
-            ctx,
             different_edges,
             log: vec![],
             bound: vec![None; program.binders.len()],
@@ -389,7 +380,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         let Some(Op::Node { node, .. }) = self.program.ops.get(HEAD).copied() else {
             return Err(self.graph.invalid_plan("a path pattern with no first node"));
         };
-        for head in self.graph.heads(&self.program.nodes[node], self.ctx)? {
+        for head in self.graph.heads(&self.program.nodes[node])? {
             self.reset();
             self.last_vertex.insert(head.clone(), 0);
             self.drive(head)?;
@@ -527,11 +518,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                 }
                 Op::Node { node, slot } => {
                     // The first node pattern is the head, which the node scan has tested.
-                    if pc != HEAD
-                        && !self
-                            .graph
-                            .check_node(&self.program.nodes[node], &vertex, self.ctx)?
-                    {
+                    if pc != HEAD && !self.graph.check_node(&self.program.nodes[node], &vertex)? {
                         continue;
                     }
                     if !self.bind(slot, Item::Node(vertex.clone())) {
@@ -542,9 +529,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                     current = Some((pc + 1, vertex));
                 }
                 Op::Edge { step, .. } => {
-                    let steps = self
-                        .graph
-                        .expand(&vertex, &self.program.steps[step], self.ctx)?;
+                    let steps = self.graph.expand(&vertex, &self.program.steps[step])?;
                     if !steps.is_empty() {
                         self.push_frame(Resume::Edge { pc, steps, next: 0 });
                     }
@@ -729,9 +714,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                 (&self.program.binders[usize::from(*slot)], elements)
             })
             .collect();
-        Ok(self
-            .graph
-            .filter_bound(&singles, &groups, &info.filter, self.ctx))
+        Ok(self.graph.filter_bound(&singles, &groups, &info.filter))
     }
 
     /// Stores the path found, reduced: consecutive nodes on one vertex become one position,

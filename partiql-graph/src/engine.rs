@@ -1,10 +1,7 @@
-use crate::eval::graph::plan::{
-    BindSpec, GraphPlanConvert, NodeMatch, TripleStepMatch, ValueFilter,
-};
-use crate::eval::graph::result::{GraphElement, PathPatternNodes};
-use crate::eval::graph::string_graph::StringGraphTypes;
-use crate::eval::graph::types::GraphTypes;
-use crate::eval::EvalContext;
+use crate::plan::{BindSpec, GraphPlanConvert, NodeMatch, TripleStepMatch, ValueFilter};
+use crate::result::{GraphElement, PathPatternNodes};
+use crate::string_graph::StringGraphTypes;
+use crate::types::GraphTypes;
 use indexmap::IndexSet;
 use partiql_value::Value;
 use rustc_hash::FxBuildHasher;
@@ -31,28 +28,18 @@ pub type Steps<GT> = Vec<(<GT as GraphTypes>::EdgeId, <GT as GraphTypes>::NodeId
 pub trait GraphExpand<GT: GraphTypes> {
     /// The nodes that match `spec`, in node order. Each node tested, and each node kept as a
     /// path of length 0, spends one unit of work.
-    fn heads(&self, spec: &NodeMatch<GT>, ctx: &dyn EvalContext) -> Result<Vec<GT::NodeId>, Stop>;
+    fn heads(&self, spec: &NodeMatch<GT>) -> Result<Vec<GT::NodeId>, Stop>;
 
     /// The steps from `from` that match `step`: its direction, its edge filter, its right-hand
     /// node filter and its triple filter. `from` already matches the left-hand node filter.
     /// Each step read from the graph spends one unit of work.
-    fn expand(
-        &self,
-        from: &GT::NodeId,
-        step: &TripleStepMatch<GT>,
-        ctx: &dyn EvalContext,
-    ) -> Result<Steps<GT>, Stop>;
+    fn expand(&self, from: &GT::NodeId, step: &TripleStepMatch<GT>) -> Result<Steps<GT>, Stop>;
 
     /// Spends `units` units of work, for paths kept and join rows.
     fn charge(&self, units: usize) -> Result<(), Stop>;
 
     /// Whether `node` matches `spec`, tested in place by a search, for one unit of work.
-    fn check_node(
-        &self,
-        spec: &NodeMatch<GT>,
-        node: &GT::NodeId,
-        ctx: &dyn EvalContext,
-    ) -> Result<bool, Stop>;
+    fn check_node(&self, spec: &NodeMatch<GT>, node: &GT::NodeId) -> Result<bool, Stop>;
 
     /// Counts the entries of a path a search stores; the caller has charged them.
     fn count_stored(&self, entries: usize);
@@ -88,7 +75,6 @@ pub trait GraphFilter<GT: GraphTypes> {
         binders: &[BindSpec<GT>],
         spec: &ValueFilter,
         bindings: FxIndexSet<PathPatternNodes<GT>>,
-        ctx: &dyn EvalContext,
     ) -> FxIndexSet<PathPatternNodes<GT>>;
 
     /// Whether `spec` is true when each binder of `singles` binds its element and each binder
@@ -99,7 +85,6 @@ pub trait GraphFilter<GT: GraphTypes> {
         singles: &[(&BindSpec<GT>, GraphElement<'e, GT>)],
         groups: &[(&BindSpec<GT>, Vec<GraphElement<'e, GT>>)],
         spec: &ValueFilter,
-        ctx: &dyn EvalContext,
     ) -> bool
     where
         GT: 'e;

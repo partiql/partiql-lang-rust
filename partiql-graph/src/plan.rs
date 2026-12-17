@@ -1,8 +1,8 @@
-use crate::eval::expr::EvalExpr;
-use crate::eval::graph::types::GraphTypes;
+use crate::string_graph::StringGraphTypes;
+use crate::types::GraphTypes;
+use partiql_logical::graph::bind_name::BindNameExt;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::rc::Rc;
 
 /// A plan specification for an edge's direction filtering.
 #[allow(clippy::upper_case_acronyms)]
@@ -54,7 +54,7 @@ pub enum LabelFilter<GT: GraphTypes> {
 
 /// Whether an element satisfies `filter` (SQL/PGQ §9.4), given whether it has any label and a
 /// test for each named label.
-pub(crate) fn label_filter_matches<GT: GraphTypes>(
+pub fn label_filter_matches<GT: GraphTypes>(
     filter: &LabelFilter<GT>,
     has_any_label: bool,
     has_label: &impl Fn(&GT::Label) -> bool,
@@ -71,13 +71,19 @@ pub(crate) fn label_filter_matches<GT: GraphTypes>(
     }
 }
 
+/// One expression of a WHERE clause, by its index in the table of the engine that compiled it.
+/// The plan holds no expression, so any engine can run it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FilterId(pub u32);
+
 /// A plan specification for value filtering.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub enum ValueFilter {
     #[default]
     Always,
-    Filter(Vec<Rc<dyn EvalExpr>>),
+    /// True when every expression is true, tested in order.
+    Filter(Box<[FilterId]>),
 }
 
 /// A plan specification for node label & value filtering.
@@ -138,6 +144,60 @@ pub enum PathPatternMatch<GT: GraphTypes> {
     Group(PathGroup<GT>),
 }
 
+impl<GT: GraphTypes> From<TripleStepMatch<GT>> for PathPatternMatch<GT> {
+    fn from(value: TripleStepMatch<GT>) -> Self {
+        Self::Match(value)
+    }
+}
+
+impl<GT: GraphTypes> From<NodeMatch<GT>> for PathPatternMatch<GT> {
+    fn from(value: NodeMatch<GT>) -> Self {
+        Self::Node(value)
+    }
+}
+
+impl PathPatternMatch<StringGraphTypes> {
+    /// Appends the named binders of this pattern that `declared` does not hold yet, in order of
+    /// first appearance.
+    pub fn declare_variables(&self, declared: &mut Vec<String>) {
+        let mut add = |name: &String| {
+            if !name.is_anon() && !declared.contains(name) {
+                declared.push(name.clone());
+            }
+        };
+        match self {
+            PathPatternMatch::Node(n) => add(&n.binder.0),
+            PathPatternMatch::Match(m) => {
+                let (l, e, r) = &m.binders;
+                add(&l.0);
+                add(&e.0);
+                add(&r.0);
+            }
+            PathPatternMatch::Concat(parts, _, _) => {
+                for part in parts {
+                    part.declare_variables(declared);
+                }
+            }
+            PathPatternMatch::Graph(g) => {
+                for part in &g.patterns {
+                    part.declare_variables(declared);
+                }
+            }
+            PathPatternMatch::Group(g) => group_variables(g, &mut add),
+        }
+    }
+}
+
+fn group_variables(group: &PathGroup<StringGraphTypes>, add: &mut impl FnMut(&String)) {
+    for element in &group.elements {
+        match element {
+            PathElement::Node(n) => add(&n.binder.0),
+            PathElement::Edge(e) => add(&e.binder.0),
+            PathElement::Group(g) => group_variables(g, add),
+        }
+    }
+}
+
 /// An edge pattern of a [`PathGroup`]: its binder, direction and filter.
 #[derive(Debug, Clone)]
 pub struct EdgeStep<GT: GraphTypes> {
@@ -148,6 +208,7 @@ pub struct EdgeStep<GT: GraphTypes> {
 
 /// A part of a [`PathGroup`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum PathElement<GT: GraphTypes> {
     Node(NodeMatch<GT>),
     Edge(EdgeStep<GT>),
@@ -288,7 +349,7 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::graph::string_graph::StringGraphTypes;
+    use crate::string_graph::StringGraphTypes;
 
     #[test]
     fn label_filters() {

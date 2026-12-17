@@ -1,10 +1,9 @@
+//! Graph pattern matching. The search, the joins and the budget live in `partiql-graph`; this
+//! module holds what reads values and evaluates expressions: the bindings of a match, and the
+//! [`partiql_graph::GraphHost`] that evaluates a pattern's WHERE clauses.
+
 pub(crate) mod binding;
-pub(crate) mod engine;
-pub(crate) mod evaluator;
-pub(crate) mod plan;
-pub(crate) mod result;
-pub(crate) mod search;
-pub(crate) mod simple_graph;
-pub(crate) mod stats;
-pub mod string_graph;
-pub mod types;
+pub(crate) mod host;
+
+pub(crate) use partiql_graph::{evaluator, plan, simple_graph};
+pub use partiql_graph::{string_graph, types};

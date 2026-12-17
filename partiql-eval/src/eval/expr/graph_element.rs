@@ -214,7 +214,7 @@ impl EvalExpr for EvalPathLength {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::graph::binding::{ElementRef, MatchBindings};
+    use crate::eval::graph::binding::MatchBindings;
     use crate::eval::{BasicContext, MapBindings};
     use partiql_catalog::context::SystemContext;
     use partiql_value::datum::DatumTupleRef;
@@ -274,13 +274,13 @@ mod tests {
             .collect();
         let outer = DatumTupleRef::Empty;
         let mut mb = MatchBindings::new(&g, &declared, &outer);
-        mb.bind("a", ElementRef::Node(GNodeId(0)));
-        mb.bind("b", ElementRef::Node(GNodeId(1)));
-        mb.bind("c", ElementRef::Node(GNodeId(2)));
-        mb.bind("d", ElementRef::Node(GNodeId(3)));
-        mb.bind("e", ElementRef::Edge(GEdgeId(0)));
-        mb.bind("f", ElementRef::Edge(GEdgeId(1)));
-        mb.bind("g", ElementRef::Edge(GEdgeId(2)));
+        mb.bind("a", GElemRef::Node(GNodeId(0)));
+        mb.bind("b", GElemRef::Node(GNodeId(1)));
+        mb.bind("c", GElemRef::Node(GNodeId(2)));
+        mb.bind("d", GElemRef::Node(GNodeId(3)));
+        mb.bind("e", GElemRef::Edge(GEdgeId(0)));
+        mb.bind("f", GElemRef::Edge(GEdgeId(1)));
+        mb.bind("g", GElemRef::Edge(GEdgeId(2)));
         let args = vars
             .iter()
             .map(|i| {
@@ -305,7 +305,7 @@ mod tests {
         let declared: Vec<String> = ["x", "p", "q"].iter().map(|s| s.to_string()).collect();
         let outer = DatumTupleRef::Empty;
         let mut mb = MatchBindings::new(&g, &declared, &outer);
-        mb.bind("x", ElementRef::Node(GNodeId(0)));
+        mb.bind("x", GElemRef::Node(GNodeId(0)));
         mb.bind_path(1, 2);
         let run = |var: usize| {
             let call = EvalPathLength::new(declared[var].clone(), GraphVarIndex(var));

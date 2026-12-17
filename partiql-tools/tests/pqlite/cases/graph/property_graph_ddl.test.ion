@@ -1,0 +1,66 @@
+// CREATE and DROP PROPERTY GRAPH parse, but do not run yet (SQL/PGQ §11.19, §11.27).
+"CREATE TABLE person; CREATE TABLE knows"
+
+{
+  sql: '''
+    CREATE PROPERTY GRAPH g
+      VERTEX TABLES (person KEY (id) LABEL Person PROPERTIES (name))
+      EDGE TABLES (
+        knows KEY (id)
+          SOURCE KEY (src) REFERENCES person (id)
+          DESTINATION KEY (dst) REFERENCES person (id)
+      )
+  ''',
+  expect: { error: "NotYetImplemented(\"CREATE PROPERTY GRAPH\")" }
+}
+
+// G924: the tables have no primary key, so KEY is required.
+{
+  sql: '''
+    CREATE PROPERTY GRAPH g VERTEX TABLES (person)
+  ''',
+  expect: { error: "vertex table `person` needs a KEY clause" }
+}
+
+// The tables have no foreign keys, so each edge end needs KEY (...) REFERENCES.
+{
+  sql: '''
+    CREATE PROPERTY GRAPH g
+      VERTEX TABLES (person KEY (id))
+      EDGE TABLES (knows KEY (id) SOURCE person DESTINATION person)
+  ''',
+  expect: { error: "SOURCE of edge table `knows` needs KEY (...) REFERENCES `person` (...)" }
+}
+
+{
+  sql: '''
+    DROP PROPERTY GRAPH g
+  ''',
+  expect: { error: "DROP PROPERTY GRAPH `g` needs RESTRICT" }
+}
+
+{
+  sql: '''
+    DROP PROPERTY GRAPH g RESTRICT
+  ''',
+  expect: { error: "NotYetImplemented(\"DROP PROPERTY GRAPH\")" }
+}
+
+// G980
+{
+  sql: '''
+    DROP PROPERTY GRAPH g CASCADE
+  ''',
+  expect: { error: "CASCADE (SQL/PGQ feature G980)" }
+}
+
+// The DDL words are not reserved: they still name tables and aliases.
+"CREATE TABLE source; INSERT INTO source SELECT * FROM << {'key': 1, 'default': 2} >>"
+
+{
+  sql: '''
+    SELECT s.key AS key, s.default AS drop
+    FROM source AS s
+  ''',
+  expect: $bag::[{ key: 1, drop: 2 }]
+}

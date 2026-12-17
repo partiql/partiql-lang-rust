@@ -65,3 +65,7 @@ harness = false
 [[bench]]
 name = "bench_join"
 harness = false
+
+[[bench]]
+name = "bench_graph"
+harness = false

@@ -155,6 +155,87 @@ pub trait Visitor<'ast> {
     fn exit_drop_index(&mut self, _drop_index: &'ast ast::DropIndex) -> Traverse {
         Traverse::Continue
     }
+    fn enter_create_property_graph(
+        &mut self,
+        _create_property_graph: &'ast ast::CreatePropertyGraph,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_create_property_graph(
+        &mut self,
+        _create_property_graph: &'ast ast::CreatePropertyGraph,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_drop_property_graph(
+        &mut self,
+        _drop_property_graph: &'ast ast::DropPropertyGraph,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_drop_property_graph(
+        &mut self,
+        _drop_property_graph: &'ast ast::DropPropertyGraph,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_element_table(&mut self, _element_table: &'ast ast::ElementTable) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_element_table(&mut self, _element_table: &'ast ast::ElementTable) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_element_table_source(
+        &mut self,
+        _element_table_source: &'ast ast::ElementTableSource,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_element_table_source(
+        &mut self,
+        _element_table_source: &'ast ast::ElementTableSource,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_element_labels(&mut self, _element_labels: &'ast ast::ElementLabels) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_element_labels(&mut self, _element_labels: &'ast ast::ElementLabels) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_label_and_properties(
+        &mut self,
+        _label_and_properties: &'ast ast::LabelAndProperties,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_label_and_properties(
+        &mut self,
+        _label_and_properties: &'ast ast::LabelAndProperties,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_element_properties(
+        &mut self,
+        _element_properties: &'ast ast::ElementProperties,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_element_properties(
+        &mut self,
+        _element_properties: &'ast ast::ElementProperties,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_derived_property(
+        &mut self,
+        _derived_property: &'ast ast::DerivedProperty,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_derived_property(&mut self, _derived_property: &'ast ast::DerivedProperty) -> Traverse {
+        Traverse::Continue
+    }
     fn enter_dml(&mut self, _dml: &'ast ast::Dml) -> Traverse {
         Traverse::Continue
     }
