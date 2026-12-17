@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797521170720,
+  "lastUpdate": 1797521590704,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -73507,6 +73507,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16034,
             "range": "± 64",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "122423248+XuechunHHH@users.noreply.github.com",
+            "name": "Xuechun Hua",
+            "username": "XuechunHHH"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "254a09f0f5f6b60eb8608ad51f491b64983adab0",
+          "message": "test(partiql): graph criterion suite with a pinned generator and count oracle (#883)\n\n* perf(partiql): graph benchmarks and a DuckDB and Neo4j comparison harness\n\nAdds a criterion suite over pinned power-law graphs of 10k, 100k and 1M\nedges, with a pinned count and budget per target, a harness that runs the\nsame graphs and queries in DuckDB with DuckPGQ and in Neo4j, a read-only\ngraph job in the Benchmark workflow, and a first baseline report.\n\n* test(partiql): keep only the graph criterion suite, and check its targets in a test\n\nRemoves the comparison harness and its examples from the repository. Adds\na test that checks the 10k-edge targets against the oracle and PartiQL, and\nthat the generator is pinned. The suite drops its second graph copy before\nthe queries run.",
+          "timestamp": "2026-12-17T07:17:42-08:00",
+          "tree_id": "85ad42a517f86083eae69eeb055f3c5a70220962",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/254a09f0f5f6b60eb8608ad51f491b64983adab0"
+        },
+        "date": 1797521588260,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 517367,
+            "range": "± 5902",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 797642,
+            "range": "± 4978",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 764083,
+            "range": "± 3631",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 793869,
+            "range": "± 3880",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 766383,
+            "range": "± 4109",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 796486,
+            "range": "± 5115",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 774455,
+            "range": "± 5243",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 800150,
+            "range": "± 4314",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 767639,
+            "range": "± 5404",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 795628,
+            "range": "± 3936",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1002977,
+            "range": "± 6033",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1295843,
+            "range": "± 8129",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1790306,
+            "range": "± 9279",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1145354,
+            "range": "± 11252",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1446669,
+            "range": "± 9308",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1948820,
+            "range": "± 11302",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3752,
+            "range": "± 31",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 35380,
+            "range": "± 184",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 70141,
+            "range": "± 729",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1099,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14958,
+            "range": "± 83",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 30519,
+            "range": "± 209",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 46769,
+            "range": "± 296",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 722398,
+            "range": "± 4411",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1464826,
+            "range": "± 9744",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12442296,
+            "range": "± 58272",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 75428104,
+            "range": "± 408802",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 149757666,
+            "range": "± 773706",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 498021837,
+            "range": "± 7149695",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 382682733,
+            "range": "± 1164633",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7413,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2287,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 256,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 555,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1893,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 6185,
+            "range": "± 44",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 16425,
+            "range": "± 141",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 23783,
+            "range": "± 173",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 20389,
+            "range": "± 124",
             "unit": "ns/iter"
           }
         ]
