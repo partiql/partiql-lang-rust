@@ -47,7 +47,8 @@ serde_json = "1"
 
 [features]
 default = []
-# Counters that tests in other crates read, such as how many graph indexes were built.
+# Counters that tests in other crates of this workspace read, such as how many graph indexes
+# were built. Unstable, and not for use outside the workspace.
 test-support = []
 serde = [
     "dep:serde",

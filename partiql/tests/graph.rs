@@ -175,10 +175,14 @@ fn a_graph_value_builds_its_index_once() {
     .expect("graph decode");
     assert_eq!(index_builds() - before, 1);
     let query = "SELECT r.x, s.y \
-                 FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (x.id AS x)) AS r, \
-                      GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (y.id AS y)) AS s";
+                 FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (ELEMENT_ID(x) AS x)) AS r, \
+                      GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (ELEMENT_ID(y) AS y)) AS s";
+    let want = Value::from(Bag::from(vec![Value::from(tuple![("x", "a"), ("y", "b")])]));
     for _ in 0..2 {
-        assert!(run_query_over(graph.clone(), mode(false), query).is_ok());
+        assert_eq!(
+            run_query_over(graph.clone(), mode(false), query),
+            Ok(want.clone())
+        );
     }
     assert_eq!(index_builds() - before, 1);
 }

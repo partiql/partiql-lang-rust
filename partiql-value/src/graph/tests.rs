@@ -299,43 +299,88 @@ fn ids_are_u32() {
 
 #[test]
 fn every_count_is_checked_against_the_limit() {
-    let err = |b: GraphBuilder, limit| b.build_within(limit).unwrap_err().to_string();
-    let ok = |b: GraphBuilder, limit| b.build_within(limit).is_ok();
-    // Three elements, with ids of 3 bytes in all.
-    let three = || {
-        GraphBuilder::new()
-            .node("a", NO_LABELS, None)
-            .node("b", NO_LABELS, None)
-            .edge("e", "a", "b", ["X"], None, D)
-    };
-    assert!(ok(three(), 3));
-    assert_eq!(
-        err(three(), 2),
-        "graph has more than 2 elements, more than a graph value can hold"
-    );
-    // Ids of 4 bytes, past a limit of 3.
-    let long = GraphBuilder::new().node("abcd", NO_LABELS, None);
-    assert!(err(long, 3).contains("bytes of element ids"));
-    // Two directed self-loops are 4 adjacency entries, and an undirected one is 1. Each
-    // graph below has 3 elements with ids of 3 bytes, within a limit of 3.
-    let two_loops = GraphBuilder::new()
-        .node("a", NO_LABELS, None)
-        .edge("e", "a", "a", NO_LABELS, None, D)
-        .edge("f", "a", "a", NO_LABELS, None, D);
-    assert!(err(two_loops, 3).contains("more than 3 adjacency entries"));
-    // An edge with two labels and 2 entries, and an undirected self-loop: 3 entries, 4 of them
-    // labeled.
-    let labeled = || {
-        GraphBuilder::new()
-            .node("a", NO_LABELS, None)
-            .edge("e", "a", "a", ["X", "Y"], None, D)
-            .edge("f", "a", "a", NO_LABELS, None, U)
-    };
-    assert!(err(labeled(), 3).contains("more than 3 labeled adjacency entries"));
-    assert!(ok(labeled(), 4));
-    // Labels of every element count.
-    let labels = GraphBuilder::new().node("a", ["A", "B", "C", "D"], None);
-    assert!(err(labels, 3).contains("more than 3 element labels"));
+    // Each graph has `count` of `what`, and fewer of every other count, so it builds at a limit
+    // of `count` and fails at `count - 1` with `what`.
+    let cases: [(GraphBuilder, &str, u64); 6] = [
+        (
+            GraphBuilder::new()
+                .node("a", NO_LABELS, None)
+                .node("b", NO_LABELS, None)
+                .node("c", NO_LABELS, None),
+            "elements",
+            3,
+        ),
+        (
+            GraphBuilder::new().node("abcd", NO_LABELS, None),
+            "bytes of element ids",
+            4,
+        ),
+        // Two directed self-loops are 4 adjacency entries.
+        (
+            GraphBuilder::new()
+                .node("a", NO_LABELS, None)
+                .edge("e", "a", "a", NO_LABELS, None, D)
+                .edge("f", "a", "a", NO_LABELS, None, D),
+            "adjacency entries",
+            4,
+        ),
+        // Three labels on each of 2 entries.
+        (
+            GraphBuilder::new().node("a", NO_LABELS, None).edge(
+                "e",
+                "a",
+                "a",
+                ["X", "Y", "Z"],
+                None,
+                D,
+            ),
+            "labeled adjacency entries",
+            6,
+        ),
+        (
+            GraphBuilder::new().node("a", ["A", "B", "C", "D"], None),
+            "element labels",
+            4,
+        ),
+        (
+            GraphBuilder::new().node("a", ["abcde"], None),
+            "bytes of label names",
+            5,
+        ),
+    ];
+    for (builder, what, count) in cases {
+        // A build consumes its builder, so each try builds from a copy of the parts.
+        let GraphBuilder { nodes, edges } = builder;
+        let copy = |nodes: &[PendingNode<Value>], edges: &[PendingEdge<Value>]| {
+            let mut b = GraphBuilder::new();
+            for n in nodes {
+                b = b.node(n.id.clone(), n.labels.clone(), None);
+            }
+            for e in edges {
+                b = b.edge(
+                    e.id.clone(),
+                    e.from.clone(),
+                    e.to.clone(),
+                    e.labels.clone(),
+                    None,
+                    e.direction,
+                );
+            }
+            b
+        };
+        assert!(copy(&nodes, &edges).build_within(count).is_ok(), "{what}");
+        let err = copy(&nodes, &edges)
+            .build_within(count - 1)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "graph has more than {} {what}, more than a graph value can hold",
+                count - 1
+            )
+        );
+    }
 }
 
 #[test]

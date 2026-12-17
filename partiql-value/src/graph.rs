@@ -17,7 +17,7 @@ mod serde_impl;
 mod tests;
 mod topology;
 
-/// Counters that tests outside this crate read. Not part of the API.
+/// Counters that this workspace's tests read. Unstable, and not part of the API.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod graph_test_support {
@@ -392,8 +392,8 @@ pub enum GraphBuildError {
     /// The parallel vectors given to [`SimpleGraph::try_from_spec`] have different lengths.
     #[error("graph spec vectors have different lengths")]
     SpecLengthMismatch,
-    /// The graph has more of something than a graph value can hold: elements, adjacency
-    /// entries, labeled adjacency entries, element labels or bytes of ids.
+    /// The graph has more of something than a graph value can hold: elements, bytes of ids,
+    /// adjacency entries, labeled adjacency entries, element labels or bytes of label names.
     #[error("graph has more than {limit} {what}, more than a graph value can hold")]
     TooLarge { what: &'static str, limit: u64 },
 }
@@ -581,6 +581,8 @@ impl<P> GraphBuilder<P> {
         }
         drop(ids);
 
+        // Labels are counted as given, before the topology drops an element's duplicate
+        // labels. That can only overcount, so a graph within the limits always fits.
         let (entries, labeled) =
             ends.iter()
                 .zip(&self.edges)
@@ -609,7 +611,7 @@ impl<P> GraphBuilder<P> {
             payloads.push(e.payload);
             elems.push((e.id, e.labels));
         }
-        let topology = GraphTopology::build(elems, ends)?;
+        let topology = GraphTopology::build(elems, ends, limit)?;
         Ok((Arc::new(topology), payloads.into_boxed_slice()))
     }
 }

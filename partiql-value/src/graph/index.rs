@@ -82,7 +82,7 @@ impl EdgeEnds {
 /// The topology builds it once, in O(V + E × labels per edge), and keeps it; read it with
 /// [`GraphTopology::index`]. Offsets and ids are `u32`, which the builder checks every count
 /// against.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub struct GraphIndex {
     /// `offsets[3 * node + slot]..offsets[3 * node + slot + 1]` is the range of `steps` for
@@ -102,6 +102,16 @@ fn offset(n: usize) -> u32 {
 }
 
 impl GraphIndex {
+    /// An index of no nodes, a placeholder until [`Self::build`] replaces it.
+    pub(crate) fn empty() -> Self {
+        GraphIndex {
+            offsets: Box::new([0]),
+            steps: Box::new([]),
+            label_ranges: HashMap::new(),
+            labeled: Box::new([]),
+        }
+    }
+
     /// Builds the index of `topology`, whose ends and labels are already set. Crate-private:
     /// only the builder makes one, after it checked the counts.
     pub(crate) fn build(topology: &GraphTopology) -> Self {

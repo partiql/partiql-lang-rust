@@ -7,8 +7,9 @@ use std::fmt::{Debug, Formatter};
 /// A graph's ids, labels, edge ends, adjacency index and canonical order, without its payloads.
 ///
 /// [`super::GraphBuilder`] builds it once per graph value, and it never changes, so the index
-/// and the order are never built again. It holds no payloads, so it is `Send + Sync` whatever
-/// payloads a graph has, and graphs that differ only in payloads can share it.
+/// and the order are never built again. They are built with the value by design, not on first
+/// use: every size check then fails when the graph is built, and a read of the index is a plain
+/// field. It holds no payloads, so it is `Send + Sync` whatever payloads a graph has.
 ///
 /// Elements are numbered from 0, nodes and edges apart, in the order they were added.
 /// Element ids are kept in one buffer, and labels in one table sorted by name.
@@ -45,10 +46,11 @@ fn offset(n: usize) -> u32 {
 impl GraphTopology {
     /// Builds the topology of elements given as `(id, labels)`, the nodes and then the edges,
     /// where the last `ends.len()` are the edges. The caller has checked ids, endpoints and
-    /// every count against `u32::MAX`.
+    /// every other count against `limit`, which is at most `u32::MAX`.
     pub(super) fn build(
         elems: Vec<(String, Vec<String>)>,
         ends: Vec<EdgeEnds>,
+        limit: u64,
     ) -> Result<GraphTopology, GraphBuildError> {
         let nodes = offset(elems.len() - ends.len());
 
@@ -61,10 +63,10 @@ impl GraphTopology {
         let name_bytes = names
             .iter()
             .fold(0usize, |sum, n| sum.saturating_add(n.len()));
-        if u32::try_from(name_bytes).is_err() {
+        if u64::try_from(name_bytes).map_or(true, |n| n > limit) {
             return Err(GraphBuildError::TooLarge {
                 what: "bytes of label names",
-                limit: u64::from(u32::MAX),
+                limit,
             });
         }
         let mut label_names = String::with_capacity(name_bytes);
@@ -114,7 +116,7 @@ impl GraphTopology {
             elem_label_offsets: elem_label_offsets.into_boxed_slice(),
             elem_labels: elem_labels.into_boxed_slice(),
             ends: ends.into_boxed_slice(),
-            index: GraphIndex::default(),
+            index: GraphIndex::empty(),
             order: CanonicalOrder::default(),
         };
         topology.index = GraphIndex::build(&topology);
@@ -146,9 +148,10 @@ impl GraphTopology {
     /// graph does not have.
     pub(crate) fn position(&self, elem: GElemRef) -> Option<usize> {
         match elem {
-            GElemRef::Node(n) if n.0 < self.nodes => Some(n.index()),
-            GElemRef::Edge(e) if e.index() < self.ends.len() => Some(self.node_count() + e.index()),
-            _ => None,
+            GElemRef::Node(n) => (n.0 < self.nodes).then(|| n.index()),
+            GElemRef::Edge(e) => {
+                (e.index() < self.ends.len()).then(|| self.node_count() + e.index())
+            }
         }
     }
 
