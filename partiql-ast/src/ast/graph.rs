@@ -182,19 +182,19 @@ pub enum GraphMatchLabel {
     Disjunction(Vec<AstNode<GraphMatchLabel>>),
 }
 
-/// A graph element function or predicate, which takes element variables rather than values:
-/// `ELEMENT_ID(x)` (SQL/PGQ §6.6), `e IS [NOT] DIRECTED` (§8.2), `x IS [NOT] LABELED <label>`
-/// (§8.3), `v IS [NOT] SOURCE OF e` and `v IS [NOT] DESTINATION OF e` (§8.4),
-/// `ALL_DIFFERENT(x, y, ...)` (§8.5), `SAME(x, y, ...)` (§8.6) and `PROPERTY_EXISTS(x, name)`
-/// (§8.8).
+/// A graph function or predicate, which takes graph pattern variables rather than values:
+/// `ELEMENT_ID(x)` (SQL/PGQ §6.6), `PATH_LENGTH(p)` (§6.10), `e IS [NOT] DIRECTED` (§8.2),
+/// `x IS [NOT] LABELED <label>` (§8.3), `v IS [NOT] SOURCE OF e` and
+/// `v IS [NOT] DESTINATION OF e` (§8.4), `ALL_DIFFERENT(x, y, ...)` (§8.5), `SAME(x, y, ...)`
+/// (§8.6) and `PROPERTY_EXISTS(x, name)` (§8.8).
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct GraphElementCall {
-    /// Which function or predicate it is, with what it takes besides the element references.
+    /// Which function or predicate it is, with what it takes besides the variable references.
     #[visit(skip)]
     pub func: GraphElementFn,
-    /// The element references as written. The graph analysis pass checks that each one names
-    /// an element variable.
+    /// The variable references as written. The graph analysis pass checks that each one names
+    /// an element variable, or for `PATH_LENGTH` a path variable.
     pub args: Vec<Box<Expr>>,
 }
 
@@ -226,6 +226,8 @@ pub enum GraphElementFn {
     /// `v IS [NOT] DESTINATION OF e`, with the node then the edge as arguments; `not` marks
     /// `IS NOT DESTINATION OF`
     IsDestinationOf { not: bool },
+    /// `PATH_LENGTH(p)`, whose argument is a path variable
+    PathLength,
 }
 
 impl GraphElementFn {
@@ -240,6 +242,7 @@ impl GraphElementFn {
             GraphElementFn::IsDirected { .. } => "IS DIRECTED",
             GraphElementFn::IsSourceOf { .. } => "IS SOURCE OF",
             GraphElementFn::IsDestinationOf { .. } => "IS DESTINATION OF",
+            GraphElementFn::PathLength => "PATH_LENGTH",
         }
     }
 }

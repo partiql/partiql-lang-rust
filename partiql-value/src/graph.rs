@@ -199,6 +199,34 @@ impl<'a> GElemBinding<'a> {
     }
 }
 
+/// What a path variable is bound to in one match of a graph pattern: the path its path pattern
+/// matched (SQL/PGQ §10.11). It borrows the graph, and only lives while an expression is
+/// evaluated. A path is never a value.
+#[derive(Copy, Clone, Debug)]
+#[non_exhaustive]
+pub struct GPathBinding<'a> {
+    graph: &'a SimpleGraph,
+    edges: usize,
+}
+
+impl<'a> GPathBinding<'a> {
+    /// A path of `graph` with `edges` edges.
+    pub fn new(graph: &'a SimpleGraph, edges: usize) -> Self {
+        GPathBinding { graph, edges }
+    }
+
+    /// The number of edges of the path (§6.10 GR 2).
+    pub fn edge_count(&self) -> usize {
+        self.edges
+    }
+
+    /// The graph the path is in, which a function that reads the path's elements, rather than
+    /// only its length, needs.
+    pub fn graph(&self) -> &'a SimpleGraph {
+        self.graph
+    }
+}
+
 impl Debug for GElemBinding<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GElemBinding")

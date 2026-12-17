@@ -734,9 +734,14 @@ pub struct GraphMatchExpr {
     pub pattern: graph::PathPatternMatch,
     /// How each match becomes a result row.
     pub output: GraphMatchOutput,
-    /// For a `GRAPH_TABLE`, the element variables in the order the pattern declares them. A
-    /// [`GraphElementArg::index`] is a position in this list.
+    /// For a `GRAPH_TABLE`, the element variables in the order the pattern declares them,
+    /// then the path variables of [`Self::paths`]: the first `variables.len() - paths.len()`
+    /// names are element variables. A [`GraphElementArg::index`] is a position in this list.
     pub variables: Vec<String>,
+    /// For a `GRAPH_TABLE`, its path variables (SQL/PGQ §10.4), in the order of their path
+    /// patterns. Empty for the `(g MATCH ...)` form.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub paths: Vec<GraphPathVariable>,
 }
 
 impl GraphMatchExpr {
@@ -752,13 +757,43 @@ impl GraphMatchExpr {
             pattern,
             output,
             variables: vec![],
+            paths: vec![],
         }
     }
 
-    /// The same match, with the element variables `variables` in declaration order.
+    /// The same match, with the element variables then the path variables `variables`, in
+    /// declaration order.
     pub fn with_variables(mut self, variables: Vec<String>) -> Self {
         self.variables = variables;
         self
+    }
+
+    /// The same match, with the path variables `paths`. Their names end
+    /// [`Self::variables`].
+    pub fn with_paths(mut self, paths: Vec<GraphPathVariable>) -> Self {
+        self.paths = paths;
+        self
+    }
+}
+
+/// A path variable of a `GRAPH_TABLE`, such as `p` in `MATCH p = (a) -[e]-> (b)`, which binds
+/// to the path its path pattern matches (SQL/PGQ §10.4, §10.11). Build one with
+/// [`GraphPathVariable::new`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct GraphPathVariable {
+    /// The variable's position in [`GraphMatchExpr::variables`], after the element variables.
+    pub variable: usize,
+    /// The path pattern that declares it, from 0.
+    pub pattern: usize,
+}
+
+impl GraphPathVariable {
+    /// The path variable at position `variable` of [`GraphMatchExpr::variables`], declared by
+    /// path pattern `pattern`, from 0.
+    pub fn new(variable: usize, pattern: usize) -> Self {
+        GraphPathVariable { variable, pattern }
     }
 }
 
@@ -770,7 +805,7 @@ impl GraphMatchExpr {
 pub struct GraphElementCallExpr {
     /// Which function or predicate it is, with what it takes besides the element variables.
     pub func: GraphElementFn,
-    /// The element variables it is applied to, in order.
+    /// The element variables it is applied to, in order; for `PATH_LENGTH`, its path variable.
     pub args: Vec<GraphElementArg>,
 }
 
@@ -842,6 +877,9 @@ pub enum GraphElementFn {
     /// `v IS DESTINATION OF e` (§8.4), with the node then the edge; the `NOT` form is a `NOT`
     /// around it
     IsDestinationOf,
+    /// `PATH_LENGTH(p)` (§6.10): the number of edges of the path a path variable binds. Its one
+    /// argument names a path variable.
+    PathLength,
 }
 
 /// How a [`GraphMatchExpr`] turns each match into a result row.

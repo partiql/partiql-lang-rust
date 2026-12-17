@@ -20,8 +20,11 @@ use std::rc::{Rc, Weak};
 #[derive(Debug)]
 pub(crate) struct EvalGraphMatch {
     pub(crate) pattern: PathPatternMatch<StringGraphTypes>,
-    /// The named variables of the pattern, in order of first appearance.
+    /// The named variables of the pattern, in order of first appearance, with the path
+    /// variables after the element variables.
     declared: Vec<String>,
+    /// Each path variable: its index in `declared`, and its path pattern, from 0.
+    paths: Vec<(usize, usize)>,
     output: GraphOutput,
 }
 
@@ -41,14 +44,18 @@ impl EvalGraphMatch {
     }
 
     /// A `GRAPH_TABLE` match whose rows hold `columns`, evaluated once per match. `variables`
-    /// are the element variables in declaration order, which the indexes of element function
-    /// arguments refer to.
+    /// are the element variables in declaration order, then the path variables, which the
+    /// indexes of graph function arguments refer to. Each of `paths` is a path variable's index
+    /// in `variables` and its path pattern; planning has checked both are in range.
     pub(crate) fn with_columns(
         pattern: PathPatternMatch<StringGraphTypes>,
         variables: Vec<String>,
+        paths: Vec<(usize, usize)>,
         columns: Vec<(String, Box<dyn EvalExpr>)>,
     ) -> Self {
-        Self::with_output(pattern, variables, GraphOutput::Columns(columns))
+        let mut graph_match = Self::with_output(pattern, variables, GraphOutput::Columns(columns));
+        graph_match.paths = paths;
+        graph_match
     }
 
     fn with_output(
@@ -61,6 +68,7 @@ impl EvalGraphMatch {
         EvalGraphMatch {
             pattern,
             declared,
+            paths: vec![],
             output,
         }
     }
@@ -119,6 +127,7 @@ impl BindEvalExpr for EvalGraphMatch {
             graph,
             pattern: self.pattern,
             declared: self.declared,
+            paths: self.paths,
             output: self.output,
             index: IndexCache::default(),
         }))
@@ -132,6 +141,7 @@ struct BoundGraphMatch<const STRICT: bool> {
     graph: Box<dyn EvalExpr>,
     pattern: PathPatternMatch<StringGraphTypes>,
     declared: Vec<String>,
+    paths: Vec<(usize, usize)>,
     output: GraphOutput,
     index: IndexCache,
 }
@@ -193,7 +203,7 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                     let rows = match &self.output {
                         GraphOutput::Payloads => evaluator.eval(&self.pattern, ctx),
                         GraphOutput::Columns(columns) => {
-                            evaluator.eval_rows(&self.pattern, ctx, |named, groups| {
+                            evaluator.eval_rows(&self.pattern, ctx, |named, groups, lengths| {
                                 let lists: Vec<Vec<ElementRef>> = groups
                                     .iter()
                                     .map(|(_, elements)| elements.iter().map(element_ref).collect())
@@ -206,6 +216,13 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                                 }
                                 for ((name, _), list) in groups.iter().zip(&lists) {
                                     match_bindings.bind_group(name, list);
+                                }
+                                // A path pattern with no path in the row leaves its path
+                                // variable unbound, so PATH_LENGTH reports it.
+                                for (variable, pattern) in &self.paths {
+                                    if let Some(Some(edges)) = lengths.get(*pattern) {
+                                        match_bindings.bind_path(*variable, *edges);
+                                    }
                                 }
                                 let mut row = Tuple::new();
                                 for (name, expr) in columns {
@@ -406,10 +423,14 @@ mod tests {
                     "p".to_string().into(),
                 ))],
             });
-            let eval =
-                EvalGraphMatch::with_columns(matcher.into(), vec![], vec![("p".into(), property)])
-                    .bind::<STRICT>(vec![graph_reference()])
-                    .expect("graph match bind");
+            let eval = EvalGraphMatch::with_columns(
+                matcher.into(),
+                vec![],
+                vec![],
+                vec![("p".into(), property)],
+            )
+            .bind::<STRICT>(vec![graph_reference()])
+            .expect("graph match bind");
             let bindings = tuple![("graph", graph())];
             let bindings = DatumTupleRef::Tuple(&bindings);
             let ctx = context();
@@ -435,6 +456,7 @@ mod tests {
             graph: graph_reference(),
             pattern: matcher,
             declared: vec![],
+            paths: vec![],
             output: super::GraphOutput::Payloads,
             index: super::IndexCache::default(),
         };

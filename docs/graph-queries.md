@@ -25,6 +25,7 @@ the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
 - [Several path patterns](#several-path-patterns)
 - [Match modes](#match-modes)
 - [Quantifiers and path modes](#quantifiers-and-path-modes)
+- [Path variables](#path-variables)
 - [The work budget](#the-work-budget)
 - [The `(g MATCH ...)` form](#the-g-match--form)
 - [Common errors](#common-errors)
@@ -631,6 +632,42 @@ SELECT m.k FROM (g MATCH (a WHERE a.name = 'Alice') -[k:Knows]->{2} (b)) AS m
 << { 'k': [ { 'since': 2019 }, { 'since': 2021 } ] } >>
 ```
 
+## Path variables
+
+A path variable names the path that a path pattern matches (SQL/PGQ §10.4). Declare it before
+the path pattern, and before its path mode: `MATCH p = TRAIL (a) -> (b)`. In `COLUMNS`,
+`PATH_LENGTH(p)` returns the number of edges in the path, as an `INT`:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH p = (a WHERE a.name = 'Alice') -[:Knows]->{0,2} (b)
+                           COLUMNS (b.name AS b, PATH_LENGTH(p) AS hops)) AS r
+```
+
+```text
+<<
+  { 'b': 'Alice', 'hops': 0 },
+  { 'b': 'Bob', 'hops': 1 },
+  { 'b': 'Carol', 'hops': 2 }
+>>
+```
+
+A path of one node has length 0. With several path patterns, each path variable names the
+path of its own pattern, and a name can be declared only once.
+
+A path variable can appear only in `COLUMNS`, and only as the argument of `PATH_LENGTH`. It
+cannot appear in a `WHERE` clause of the pattern. To filter on the length, return it as a
+column and filter outside the `GRAPH_TABLE`:
+
+```sql
+SELECT r.b FROM GRAPH_TABLE (g MATCH p = (a WHERE a.name = 'Alice') -[:Knows]->{0,2} (b)
+                             COLUMNS (b.name AS b, PATH_LENGTH(p) AS hops)) AS r
+WHERE r.hops > 1
+```
+
+```text
+<< { 'b': 'Carol' } >>
+```
+
 ## The work budget
 
 A graph pattern can have many more matches than the graph has elements. To keep a query from
@@ -737,7 +774,8 @@ How it differs from `GRAPH_TABLE`:
 - Its variables are payloads, not elements, so the element functions and predicates are not
   allowed. Use `GRAPH_TABLE` for them.
 - Patterns, labels, directions, several path patterns, match modes, quantifiers, path modes
-  and the work budget work the same way. Aggregates over group variables are `GRAPH_TABLE` only.
+  and the work budget work the same way. Aggregates over group variables and path variables
+  are `GRAPH_TABLE` only.
 - An element `WHERE` that names any variable other than its own reads `MISSING` for it, so it
   matches nothing, with no error. For example,
   `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. Put such a condition in
@@ -764,6 +802,9 @@ All but the last error come from planning (`LogicalPlanner::lower`), before the 
 | `MATCH (a) -[k:Knows]->{1,2} (b) COLUMNS (k.since AS s)` | ``variable `k` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(k.id)` `` | Aggregate it, as in `MIN(k.since) AS s`. |
 | `MATCH (a) -[:Knows]->* (b)` | ``the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}` `` | Write `MATCH TRAIL (a) -[:Knows]->* (b)`. |
 | `MATCH (a) -[:Knows]->{1,1001} (b)` | `the graph pattern quantifier bound 1001 is above the limit of 1000` | Use a bound of at most 1,000. |
+| `MATCH p = (a) -[:Knows]-> (b) WHERE PATH_LENGTH(p) > 1` | ``path variable `p` can only be used in COLUMNS: return `PATH_LENGTH(p) AS len` as a column and filter on `len` outside the GRAPH_TABLE`` | Return `PATH_LENGTH(p) AS len` and filter in the outer `WHERE`. |
+| `COLUMNS (p AS route)`, with `p` a path variable | ``path variable `p` can only be used as the argument of PATH_LENGTH, such as `PATH_LENGTH(p)` `` | Return `PATH_LENGTH(p) AS len`. |
+| `(g MATCH p = (a) -> (b))` | ``Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))` `` | Use `GRAPH_TABLE`. |
 | `('not a graph' MATCH (x))` | ``Illegal State: expected a graph, found `STRING` `` in `Strict` mode; `MISSING` in `Permissive` mode | Bind a graph value. |
 
 Two more things to check when a query returns fewer rows than you expect:
@@ -774,5 +815,5 @@ Two more things to check when a query returns fewer rows than you expect:
 
 ## Coming soon
 
-Questioned paths such as `(a) -> (b)?`, search prefixes such as `ANY SHORTEST`, and path
-variables such as `p = (a) -> (b)` are coming soon.
+Questioned paths such as `(a) -[e]->? (b)` and search prefixes such as `ANY SHORTEST` are coming
+soon.

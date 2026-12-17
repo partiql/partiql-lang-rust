@@ -11,8 +11,8 @@ use crate::eval::expr::{
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
     EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch, EvalIsTypeExpr,
     EvalLikeMatch, EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary,
-    EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn,
-    EvalTupleExpr, EvalVarRef,
+    EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalPathLength, EvalSearchedCaseExpr, EvalStringFn,
+    EvalTrimFn, EvalTupleExpr, EvalVarRef,
 };
 use crate::eval::graph::plan::ValueFilter;
 use crate::eval::graph::string_graph::StringGraphTypes;
@@ -67,6 +67,9 @@ pub struct EvaluatorPlanner<'c> {
     mode: EvaluationMode,
     catalog: &'c dyn SharedCatalog,
     errors: Vec<PlanningError>,
+    /// For each graph match being planned, innermost last: how many of its variables are
+    /// element variables, and how many it has with its path variables.
+    graph_scopes: Vec<(usize, usize)>,
 }
 
 impl From<(&str, BindError)> for PlanningError {
@@ -144,6 +147,7 @@ impl<'c> EvaluatorPlanner<'c> {
             mode,
             catalog,
             errors: vec![],
+            graph_scopes: vec![],
         }
     }
 
@@ -555,10 +559,23 @@ impl<'c> EvaluatorPlanner<'c> {
                     pattern,
                     output,
                     variables,
+                    paths,
                     ..
                 } = graph_match.as_ref();
+                let patterns = match pattern {
+                    logical::graph::PathPatternMatch::Graph(g) => g.patterns.len(),
+                    _ => 1,
+                };
+                if let Err(e) = check_graph_paths(variables, paths, patterns) {
+                    return self.err(e);
+                }
+                let paths: Vec<(usize, usize)> =
+                    paths.iter().map(|p| (p.variable, p.pattern)).collect();
                 let args = plan_args(&[value]);
-                let expr = match (output, self.plan_graph_plan::<{ STRICT }>(pattern)) {
+                self.graph_scopes
+                    .push((variables.len() - paths.len(), variables.len()));
+                let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
+                let expr = match (output, planned) {
                     (_, Err(e)) => Ok(self.err(e) as Box<dyn EvalExpr>),
                     (GraphMatchOutput::Payloads, Ok(pattern)) => {
                         EvalGraphMatch::new(pattern).bind::<{ STRICT }>(args)
@@ -568,14 +585,32 @@ impl<'c> EvaluatorPlanner<'c> {
                             .iter()
                             .map(|c| (c.name.clone(), self.plan_value::<{ STRICT }>(&c.expr)))
                             .collect();
-                        EvalGraphMatch::with_columns(pattern, variables.clone(), columns)
+                        EvalGraphMatch::with_columns(pattern, variables.clone(), paths, columns)
                             .bind::<{ STRICT }>(args)
                     }
-                    _ => return self.err_nyi("graph match output"),
+                    _ => {
+                        self.graph_scopes.pop();
+                        return self.err_nyi("graph match output");
+                    }
                 };
+                self.graph_scopes.pop();
                 ("graphmatch expr", expr)
             }
             ValueExpr::GraphElementCall(call) => {
+                if let Err(e) = check_graph_args(call, self.graph_scopes.last().copied()) {
+                    return self.err(e);
+                }
+                if call.func == logical::GraphElementFn::PathLength {
+                    let Some(arg) = call.args.first() else {
+                        return self.err(PlanningError::IllegalState(
+                            "invalid graph plan: PATH_LENGTH has no argument".into(),
+                        ));
+                    };
+                    return Box::new(EvalPathLength::new(
+                        arg.name.clone(),
+                        GraphVarIndex(arg.index),
+                    ));
+                }
                 let args = call
                     .args
                     .iter()
@@ -605,6 +640,14 @@ impl<'c> EvaluatorPlanner<'c> {
                 )
             }
             ValueExpr::GraphGroup(group) => {
+                if let Some(&(elements, _)) = self.graph_scopes.last() {
+                    if group.variable.index >= elements {
+                        return self.err(PlanningError::IllegalState(format!(
+                            "invalid graph plan: the aggregate over `{}` names a variable that is not an element variable",
+                            group.variable.name
+                        )));
+                    }
+                }
                 let element = self.plan_value::<{ STRICT }>(&group.element);
                 (
                     "graph group",
@@ -1266,6 +1309,118 @@ fn plan_path_mode(
         logical::graph::PathMode::Simple => physical::PathMode::Simple,
         _ => return Err(PlanningError::NotYetImplemented("graph path mode".into())),
     })
+}
+
+/// Checks a graph match's path variables, so that no plan built without the graph pass reaches
+/// evaluation with one out of range: each names a variable after the element variables of
+/// `variables`, and one of the match's `patterns` path patterns.
+fn check_graph_paths(
+    variables: &[String],
+    paths: &[logical::GraphPathVariable],
+    patterns: usize,
+) -> Result<(), PlanningError> {
+    let invalid = |msg: String| {
+        Err(PlanningError::IllegalState(format!(
+            "invalid graph plan: {msg}"
+        )))
+    };
+    let Some(elements) = variables.len().checked_sub(paths.len()) else {
+        return invalid(format!(
+            "the match has {} path variables but {} variables",
+            paths.len(),
+            variables.len()
+        ));
+    };
+    let mut last_pattern = None;
+    for (i, path) in paths.iter().enumerate() {
+        // Path variables follow the element variables, in the order of their patterns.
+        let expected = elements.saturating_add(i);
+        let Some(name) = variables
+            .get(path.variable)
+            .filter(|_| path.variable == expected)
+        else {
+            return invalid(format!(
+                "path variable {} is not at position {expected}, after the {elements} element variables of the match",
+                path.variable
+            ));
+        };
+        if path.pattern >= patterns {
+            return invalid(format!(
+                "path variable `{name}` names path pattern {}, but the match has {patterns}",
+                path.pattern.saturating_add(1)
+            ));
+        }
+        if last_pattern.is_some_and(|last| path.pattern <= last) {
+            return invalid(format!(
+                "path variable `{name}` names path pattern {}, which an earlier path variable names or follows",
+                path.pattern.saturating_add(1)
+            ));
+        }
+        last_pattern = Some(path.pattern);
+    }
+    Ok(())
+}
+
+/// Checks that each argument of a graph function names the kind of variable it takes:
+/// `PATH_LENGTH` one path variable, at or after position `elements` and before `total`, and every
+/// other function element variables, before position `elements`. `scope` is `(elements, total)`
+/// of the innermost graph match, if any; outside one, only the number of arguments is checked.
+fn check_graph_args(
+    call: &logical::GraphElementCallExpr,
+    scope: Option<(usize, usize)>,
+) -> Result<(), PlanningError> {
+    let invalid = |msg: String| {
+        Err(PlanningError::IllegalState(format!(
+            "invalid graph plan: {msg}"
+        )))
+    };
+    let path_length = call.func == logical::GraphElementFn::PathLength;
+    let name = graph_fn_name(&call.func);
+    if path_length && call.args.len() != 1 {
+        return invalid(format!(
+            "PATH_LENGTH takes one path variable, but has {} arguments",
+            call.args.len()
+        ));
+    }
+    let Some((elements, total)) = scope else {
+        return Ok(());
+    };
+    for (i, arg) in call.args.iter().enumerate() {
+        let fits = if path_length {
+            (elements..total).contains(&arg.index)
+        } else {
+            arg.index < elements
+        };
+        if !fits {
+            let kind = if path_length {
+                "a path variable"
+            } else {
+                "an element variable"
+            };
+            return invalid(format!(
+                "argument {} of {name} names `{}`, which is not {kind}",
+                i + 1,
+                arg.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The name of a graph function, as an error message writes it.
+fn graph_fn_name(func: &logical::GraphElementFn) -> &'static str {
+    match func {
+        logical::GraphElementFn::ElementId => "ELEMENT_ID",
+        logical::GraphElementFn::Same => "SAME",
+        logical::GraphElementFn::AllDifferent => "ALL_DIFFERENT",
+        logical::GraphElementFn::PropertyExists(_) => "PROPERTY_EXISTS",
+        logical::GraphElementFn::IsLabeled(_) => "IS LABELED",
+        logical::GraphElementFn::IsDirected => "IS DIRECTED",
+        logical::GraphElementFn::IsSourceOf => "IS SOURCE OF",
+        logical::GraphElementFn::IsDestinationOf => "IS DESTINATION OF",
+        logical::GraphElementFn::PathLength => "PATH_LENGTH",
+        _ => "a graph function",
+    }
 }
 
 fn plan_lit(lit: &Lit) -> Result<Value, PlanningError> {
