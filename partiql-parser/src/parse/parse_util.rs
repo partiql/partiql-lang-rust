@@ -6,6 +6,7 @@ use bitflags::bitflags;
 use partiql_ast::ast::{Expr, Lit};
 use partiql_common::node::{IdAnnotated, NodeId, NodeIdGenerator};
 use partiql_common::syntax::location::{ByteOffset, BytePosition};
+use std::num::NonZeroU32;
 
 bitflags! {
     /// Set of AST node attributes to use as synthesized attributes.
@@ -745,4 +746,21 @@ pub(crate) fn in_rhs<Id: NodeIdGenerator>(
             lo..hi,
         ))
     }
+}
+
+/// A graph pattern quantifier bound written as `text`, an unsigned integer (SQL/PGQ §10.7). The
+/// largest bound is implementation-defined (IL012); here it is `u32::MAX`.
+pub(crate) fn graph_quantifier_bound(text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .map_err(|_| format!("a graph quantifier bound must be at most {}", u32::MAX))
+}
+
+/// The number of paths or groups of a graph path search prefix (`ANY k`, `SHORTEST k`,
+/// `SHORTEST k GROUP`) written as `text`, an unsigned integer. SQL/PGQ §10.5 SR 2b requires a
+/// literal to be positive; the largest is `u32::MAX`.
+pub(crate) fn graph_path_count(text: &str) -> Result<NonZeroU32, String> {
+    let n = text
+        .parse::<u32>()
+        .map_err(|_| format!("the number of paths or groups must be at most {}", u32::MAX))?;
+    NonZeroU32::new(n).ok_or_else(|| "the number of paths or groups must be at least 1".to_string())
 }
