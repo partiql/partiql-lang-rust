@@ -243,53 +243,50 @@ fn datetime_checks() {
 
 #[test]
 fn misuse_is_an_error() {
-    let misuse = |f: &dyn Fn(&mut JsonBuilder) -> Result<(), BuildError>| {
+    // `setup` must work, and then `call` must fail with `Misuse(reason)`.
+    type Step = fn(&mut JsonBuilder) -> Result<(), BuildError>;
+    let misuse = |setup: Step, call: Step, reason: &'static str| {
         let mut b = JsonBuilder::new();
-        let r = f(&mut b).and_then(|()| b.finish().map(|_| ()));
-        assert!(matches!(r, Err(BuildError::Misuse(_))), "{r:?}");
+        setup(&mut b).expect("setup");
+        assert_eq!(Err(BuildError::Misuse(reason)), call(&mut b), "{reason}");
     };
-    // A value in an object with no key.
-    misuse(&|b| {
+    let none: Step = |_| Ok(());
+    let object: Step = |b| b.begin_object();
+    let array: Step = |b| b.begin_array();
+    let object_key: Step = |b| {
         b.begin_object()?;
-        b.int(1)
-    });
-    // A key outside an object.
-    misuse(&|b| b.key("a"));
-    misuse(&|b| {
-        b.begin_array()?;
         b.key("a")
-    });
-    // Two keys in a row.
-    misuse(&|b| {
-        b.begin_object()?;
-        b.key("a")?;
-        b.key("b")
-    });
-    // A key with no value.
-    misuse(&|b| {
-        b.begin_object()?;
-        b.key("a")?;
-        b.end()
-    });
-    // End with nothing open.
-    misuse(&|b| b.end());
-    misuse(&|b| {
-        b.null()?;
-        b.end()
-    });
-    // A second root value.
-    misuse(&|b| {
-        b.null()?;
-        b.null()
-    });
+    };
+    let root: Step = |b| b.null();
+    let needs_key = "a value in an object needs a key first";
+    misuse(object, |b| b.int(1), needs_key);
+    misuse(object, |b| b.begin_array(), needs_key);
     // A misplaced item is refused before its bytes are read, so even bad bytes give Misuse.
-    misuse(&|b| {
-        b.begin_object()?;
-        b.item(JsonView::from_trusted(&[0xFF; 8]))
-    });
+    misuse(
+        object,
+        |b| b.item(JsonView::from_trusted(&[0xFF; 8])),
+        needs_key,
+    );
+    let key_outside = "a key is only allowed in an object";
+    misuse(none, |b| b.key("a"), key_outside);
+    misuse(array, |b| b.key("a"), key_outside);
+    misuse(
+        object_key,
+        |b| b.key("b"),
+        "a key needs a value before the next key",
+    );
+    misuse(object_key, |b| b.end(), "a key has no value");
+    misuse(none, |b| b.end(), "no array or object is open");
+    misuse(root, |b| b.end(), "no array or object is open");
+    misuse(root, |b| b.null(), "the item already has a value");
+    misuse(root, |b| b.begin_object(), "the item already has a value");
     // Finish with an open container, or with no value.
-    misuse(&|b| b.begin_array());
-    misuse(&|_| Ok(()));
+    misuse(
+        array,
+        |b| b.finish().map(|_| ()),
+        "an array or object is still open",
+    );
+    misuse(none, |b| b.finish().map(|_| ()), "the item has no value");
 }
 
 #[test]

@@ -295,7 +295,7 @@ impl JsonBuilder {
     }
 
     /// A DOUBLE PRECISION. NaN and the infinities are refused, and `-0.0` is stored as `0.0`, as PLK's
-    /// `DatumDouble` does (`spij/value/DatumDouble.java:15-20`).
+    /// `DatumDouble` does (`partiql-spi/src/main/java/org/partiql/spi/value/DatumDouble.java:15-20`).
     pub fn double(&mut self, v: f64) -> Result<(), BuildError> {
         if !v.is_finite() {
             return Err(BuildError::NonFinite);

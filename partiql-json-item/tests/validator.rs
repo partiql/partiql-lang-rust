@@ -100,7 +100,8 @@ fn decimals() {
     invalid(&patch(exact.clone(), 5, &1001u16.to_le_bytes()), 5);
     invalid(&patch(exact.clone(), 9, b"0"), 9); // leading zero
     invalid(&patch(exact.clone(), 20, b"x"), 20); // not a digit
-                                                  // 38 digits must use DECIMAL.
+
+    // 38 digits must use DECIMAL.
     let mut short = exact.clone();
     short.pop();
     let short = patch(
@@ -339,6 +340,30 @@ fn hostile_trusted_tapes() {
     let v = JsonView::from_trusted(&exact);
     assert_eq!(None, v.scalar());
     poke(v);
+
+    // A DECIMAL with scale 0xFFFF, which would print 65,534 zeros.
+    let mut dec = vec![0x06];
+    dec.extend_from_slice(&1i128.to_le_bytes());
+    dec.extend_from_slice(&[0xFF, 0xFF, 1, 0]);
+    let v = JsonView::from_trusted(&dec);
+    assert_eq!(None, v.scalar());
+    assert!(v.to_string().len() < 32);
+    // Out-of-range fields in the other scalars.
+    let nan = [&[0x08][..], &f64::NAN.to_bits().to_le_bytes()].concat();
+    let neg_zero = [&[0x08][..], &(-0.0f64).to_bits().to_le_bytes()].concat();
+    for bad in [
+        &nan[..],
+        &neg_zero,
+        &[0x0A, 0, 0, 13, 1],
+        &[0x0B, 24, 0, 0, 0, 0, 0, 0],
+    ] {
+        assert_eq!(None, JsonView::from_trusted(bad).scalar(), "{bad:?}");
+    }
+
+    // Found by `fuzz_trusted`: an EXACT node whose digits hold a multibyte character, which made `Display` split it.
+    poke(JsonView::from_trusted(include_bytes!(
+        "inputs/trusted-exact-non-ascii-digits"
+    )));
 
     // Nesting past 255 stops every walk at the depth cap.
     let mut deep = vec![0x01];

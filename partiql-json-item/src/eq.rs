@@ -9,8 +9,9 @@
 //! object of two or more members is compared by ranks, level by level, as `partiql-value`'s `forest.rs` does for
 //! bags.
 
-use std::collections::hash_map::RandomState;
+use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::ptr;
 use std::sync::OnceLock;
 
 use crate::item::JsonItem;
@@ -19,7 +20,7 @@ use crate::view::JsonView;
 use crate::walk::{Token, Walker};
 
 /// The fingerprint key, drawn once per process, so that colliding objects can't be prepared in advance.
-fn hasher() -> std::collections::hash_map::DefaultHasher {
+fn hasher() -> DefaultHasher {
     static STATE: OnceLock<RandomState> = OnceLock::new();
     STATE.get_or_init(RandomState::new).build_hasher()
 }
@@ -42,7 +43,7 @@ fn scalar_fingerprint(node: &[u8]) -> u64 {
 enum FpFrame<'a> {
     Array {
         key: Option<&'a [u8]>,
-        hasher: std::collections::hash_map::DefaultHasher,
+        hasher: DefaultHasher,
     },
     Object {
         key: Option<&'a [u8]>,
@@ -299,7 +300,7 @@ pub(crate) fn json_eq(a: &[u8], b: &[u8]) -> bool {
         // Reordering members keeps every length, and the precision field has a fixed size.
         return false;
     }
-    if std::ptr::eq(a, b) || a == b {
+    if ptr::eq(a, b) || a == b {
         return true;
     }
     let (fa, wide_a) = fingerprint(a);

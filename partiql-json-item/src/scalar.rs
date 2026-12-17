@@ -1,7 +1,11 @@
+use std::hash::{Hash, Hasher};
+use std::str::from_utf8;
+
 use crate::tape::*;
+use crate::validate::check_scalar;
 use crate::{MAX_OFFSET_MINUTES, MAX_YEAR, MIN_YEAR};
 
-/// The kind of an SQL/JSON item, in the order of PLK's `JsonKind` (`spij/value/JsonKind.java:16-32`).
+/// The kind of an SQL/JSON item, in the order of PLK's `JsonKind` (`partiql-spi/src/main/java/org/partiql/spi/value/JsonKind.java:16-32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum JsonKind {
@@ -105,8 +109,8 @@ impl PartialEq for JsonDecimal<'_> {
 
 impl Eq for JsonDecimal<'_> {}
 
-impl std::hash::Hash for JsonDecimal<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+impl Hash for JsonDecimal<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
             JsonDecimal::Small {
                 mantissa, scale, ..
@@ -147,7 +151,7 @@ impl JsonDecimal<'_> {
     }
 }
 
-/// An SQL/JSON scalar. These are the 11 types PLK's `DatumJson` accepts (`spij/value/DatumJson.java:30-42`).
+/// An SQL/JSON scalar. These are the 11 types PLK's `DatumJson` accepts (`partiql-spi/src/main/java/org/partiql/spi/value/DatumJson.java:30-42`).
 /// An offset is in minutes east of UTC.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -238,11 +242,16 @@ pub(crate) fn read_time(b: &[u8], i: usize) -> Option<JsonTime> {
     })
 }
 
-/// Reads the scalar at the start of `node`. `None` for SQL/JSON null, a container, or bytes that don't hold a
-/// scalar. On bytes that were never validated, a field can be out of range, but this never panics.
+/// Reads the scalar at the start of `node`. `None` for SQL/JSON null, a container, or bytes that break a rule of
+/// the tape layout.
 pub(crate) fn read_scalar(node: &[u8]) -> Option<JsonScalar<'_>> {
     let tag = *node.first()?;
-    let len = node_len(node)?;
+    if is_container(tag) {
+        return None;
+    }
+    // The validator's rules for one scalar, so bytes that were never validated still give a scalar whose fields
+    // are in range, and `Display` stays a small multiple of the node.
+    let len = check_scalar(node).ok()?;
     let node = node.get(..len)?;
     Some(match tag {
         TAG_FALSE => JsonScalar::Bool(false),
@@ -261,7 +270,7 @@ pub(crate) fn read_scalar(node: &[u8]) -> Option<JsonScalar<'_>> {
             digits: exact_digits(node.get(EXACT_HEADER..)?)?,
         }),
         TAG_DOUBLE => JsonScalar::Double(f64::from_bits(u64_at(node, 1)?)),
-        TAG_STRING => JsonScalar::String(std::str::from_utf8(node.get(5..)?).ok()?),
+        TAG_STRING => JsonScalar::String(from_utf8(node.get(5..)?).ok()?),
         TAG_DATE => JsonScalar::Date(read_date(node, 1)?),
         TAG_TIME => JsonScalar::Time(read_time(node, 1)?),
         TAG_TIME_TZ => JsonScalar::TimeTz(read_time(node, 1)?, i16_at(node, 8)?),
@@ -278,7 +287,7 @@ fn exact_digits(b: &[u8]) -> Option<&str> {
     if !b.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    std::str::from_utf8(b).ok()
+    from_utf8(b).ok()
 }
 
 /// The number of decimal digits of `v`, where zero has one digit.

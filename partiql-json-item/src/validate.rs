@@ -1,5 +1,7 @@
 //! The validator: one pass from left to right with an explicit stack.
 
+use std::str::from_utf8;
+
 use crate::error::TapeError;
 use crate::scalar::*;
 use crate::tape::*;
@@ -58,7 +60,7 @@ pub(crate) fn validate_node(b: &[u8], max_depth: usize) -> Result<(), TapeError>
                     let rest = &b[pos..top.payload_end];
                     let (key, size) = member_key(rest)
                         .ok_or(TapeError::invalid(pos, "a key does not fit in its object"))?;
-                    if std::str::from_utf8(key).is_err() {
+                    if from_utf8(key).is_err() {
                         return Err(TapeError::invalid(pos + 4, "a key is not UTF-8"));
                     }
                     pos += size;
@@ -108,7 +110,7 @@ pub(crate) fn validate_node(b: &[u8], max_depth: usize) -> Result<(), TapeError>
 }
 
 /// Checks the scalar node at the start of `node` and returns its size. Positions are relative to the node.
-fn check_scalar(node: &[u8]) -> Result<usize, TapeError> {
+pub(crate) fn check_scalar(node: &[u8]) -> Result<usize, TapeError> {
     let tag = node[0];
     if fixed_size(tag).is_none() && tag != TAG_EXACT && tag != TAG_STRING {
         return Err(TapeError::invalid(0, "unknown tag"));
@@ -167,7 +169,7 @@ fn check_scalar(node: &[u8]) -> Result<usize, TapeError> {
             }
         }
         TAG_STRING => {
-            if std::str::from_utf8(&node[5..]).is_err() {
+            if from_utf8(&node[5..]).is_err() {
                 return Err(TapeError::invalid(5, "a string is not UTF-8"));
             }
         }

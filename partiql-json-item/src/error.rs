@@ -1,3 +1,4 @@
+use std::error::Error;
 use std::fmt;
 
 /// Why a tape failed validation. Each error names the byte position of the problem in the input that was handed
@@ -86,7 +87,7 @@ impl fmt::Display for TapeError {
     }
 }
 
-impl std::error::Error for TapeError {}
+impl Error for TapeError {}
 
 /// Why the builder refused a call. The builder's state is as it was before the call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,13 +124,13 @@ impl fmt::Display for BuildError {
             BuildError::NonFinite => f.write_str("an SQL/JSON item can't hold NaN or an infinity"),
             BuildError::Datetime(reason) => write!(f, "invalid datetime: {reason}"),
             BuildError::Misuse(reason) => write!(f, "invalid builder call: {reason}"),
-            BuildError::Tape(e) => e.fmt(f),
+            BuildError::Tape(_) => f.write_str("the copied item is not a valid tape"),
         }
     }
 }
 
-impl std::error::Error for BuildError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl Error for BuildError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             BuildError::Tape(e) => Some(e),
             _ => None,

@@ -1,3 +1,6 @@
+use std::fmt;
+use std::str::from_utf8;
+
 use crate::error::TapeError;
 use crate::scalar::{read_scalar, JsonKind, JsonScalar};
 use crate::tape::*;
@@ -23,8 +26,8 @@ impl<'a> JsonView<'a> {
 
     /// Wraps a bare node, without a version byte, that the caller copied out of a valid item, and skips validation.
     ///
-    /// On other bytes the accessors' results are unspecified, but they never panic, hang or allocate more than
-    /// the input. [`JsonBuilder::item`](crate::JsonBuilder::item) validates a view as it copies it.
+    /// On other bytes the accessors' results are unspecified, but they never panic or hang, and none allocates
+    /// more than a small multiple of the input. See the crate docs on equality for the largest multiple. [`JsonBuilder::item`](crate::JsonBuilder::item) validates a view as it copies it.
     #[doc(hidden)]
     pub fn from_trusted(node: &'a [u8]) -> Self {
         JsonView { node }
@@ -171,7 +174,7 @@ impl<'a> Children<'a> {
                 self.stop();
                 return None;
             };
-            let Ok(k) = std::str::from_utf8(k) else {
+            let Ok(k) = from_utf8(k) else {
                 self.stop();
                 return None;
             };
@@ -229,8 +232,8 @@ impl<'a> Iterator for Members<'a> {
     }
 }
 
-impl std::fmt::Debug for JsonView<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
+impl fmt::Debug for JsonView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
