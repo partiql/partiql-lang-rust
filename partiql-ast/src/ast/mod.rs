@@ -18,7 +18,9 @@ use std::fmt;
 use std::ops::Deref;
 
 mod graph;
+mod graph_ddl;
 pub use graph::*;
+pub use graph_ddl::*;
 
 /// Represents an AST node.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -70,6 +72,10 @@ pub enum DdlOp {
     /// DROP INDEX <Ident> ON <Ident>
     /// In Statement, first <Ident> represents keys, second represents table
     DropIndex(DropIndex),
+    /// `CREATE PROPERTY GRAPH <name> ...` (SQL/PGQ §11.19)
+    CreatePropertyGraph(CreatePropertyGraph),
+    /// `DROP PROPERTY GRAPH <name> [RESTRICT | CASCADE]` (SQL/PGQ §11.27)
+    DropPropertyGraph(DropPropertyGraph),
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]

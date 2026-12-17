@@ -119,6 +119,10 @@ fn category(tok: &Token<'_>) -> Category {
         | PropertyExists | Same | IgnoreNulls | RespectNulls | IsLabeled | IsNotLabeled
         | IsDirected | IsNotDirected | IsSourceOf | IsNotSourceOf | IsDestinationOf
         | IsNotDestinationOf => Category::Keyword,
+        // The raw lexer never makes these: `KeywordJoinLexer` joins them inside property graph DDL.
+        Drop | Key | References | Source | Restrict | Cascade | Default | Are => {
+            Category::NonReservedKeyword
+        }
         Any(_)
         | Simple(_)
         | To(_)

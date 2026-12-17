@@ -70,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-parser, partiql-ast: `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH ... RESTRICT` parse and pretty-print (SQL/PGQ §11.19, §11.27). No keyword becomes reserved.
+- partiql-logical-planner: both statements report missing `KEY`, `KEY ... REFERENCES` or `RESTRICT`, then "not yet implemented"; `CASCADE` is G980.
 - partiql-parser, partiql-logical-planner, partiql-eval: path variables, as in `MATCH p = (a) -[e]-> (b)` (G004), and `PATH_LENGTH(p)` (G802) in `GRAPH_TABLE` `COLUMNS`.
 - partiql-ast: `GraphElementFn::PathLength`; partiql-logical: `GraphPathVariable`, `GraphMatchExpr::paths` and `GraphElementFn::PathLength`; partiql-value: `RefTupleView::graph_path` and `GPathBinding`.
 - partiql-logical-planner, partiql-eval: graph quantifiers such as `{m,n}`, `*` and `+`, path modes on parenthesized paths, and aggregates over group variables, such as `SUM(e.w)` ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).

@@ -82,12 +82,138 @@ where
 /// parse two ways: as a label test, or as `x IS LABELED` with the alias `A`. For the same
 /// reason it joins `IS [NOT] DIRECTED`, `IS [NOT] SOURCE OF` and `IS [NOT] DESTINATION OF`;
 /// `SOURCE` and `OF` are not keywords, so they join only when unquoted.
+///
+/// In a statement that starts with `CREATE PROPERTY GRAPH` or `DROP PROPERTY GRAPH` (SQL/PGQ
+/// §11.19, §11.27), it also turns the words `DROP`, `KEY`, `REFERENCES`, `SOURCE`, `RESTRICT`,
+/// `CASCADE`, `DEFAULT` and `ARE` into keyword tokens, each only in its keyword position, so
+/// none of them is reserved and `SELECT x AS key` or `INSERT INTO source ...` still parse.
+/// Only unquoted words join, only at the level of the element table lists (or of the statement,
+/// for `DROP`), never inside a subquery or a property expression. A word is a name after `(`,
+/// `,`, `AS`, `LABEL`, `REFERENCES`, `SOURCE` or `DESTINATION`. Elsewhere:
+/// - `DROP` joins as the first word, before `PROPERTY GRAPH`;
+/// - `KEY` joins before `(`; after `SOURCE` or `DESTINATION` only when `REFERENCES` follows the
+///   column list, since `SOURCE key (id)` names a vertex table alias `key`;
+/// - `REFERENCES` joins after the `)` of a key column list;
+/// - `SOURCE` joins after an element table's name, alias or key;
+/// - `DEFAULT` joins before `LABEL`, and `ARE` between `PROPERTIES` and `ALL`;
+/// - `RESTRICT` and `CASCADE` join after the graph name of a `DROP`.
 pub(crate) struct KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
 {
     lexer: L,
     buffered: std::collections::VecDeque<LexResult<'input>>,
+    ddl: DdlContext,
+}
+
+/// The property graph DDL statement being lexed, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DdlMode {
+    Create,
+    Drop,
+}
+
+/// The last token at depth 0 or 1 of a DDL statement, as far as the keyword positions care.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DdlPrev {
+    OpenParen,
+    CloseParen,
+    Comma,
+    As,
+    Label,
+    References,
+    Source,
+    Destination,
+    Graph,
+    Properties,
+    Other,
+}
+
+impl DdlPrev {
+    fn of(tok: &Token<'_>) -> Self {
+        match tok {
+            Token::Comma => DdlPrev::Comma,
+            Token::As => DdlPrev::As,
+            Token::Label(_) => DdlPrev::Label,
+            Token::References => DdlPrev::References,
+            Token::Source => DdlPrev::Source,
+            Token::Destination(_) => DdlPrev::Destination,
+            Token::Graph => DdlPrev::Graph,
+            Token::Properties(_) => DdlPrev::Properties,
+            _ => DdlPrev::Other,
+        }
+    }
+
+    /// Whether a name, not a keyword, comes next: the start of an element table, an alias, a
+    /// label name or the vertex table alias of an edge end.
+    fn is_name_position(prev: Option<Self>) -> bool {
+        matches!(
+            prev,
+            None | Some(
+                DdlPrev::OpenParen
+                    | DdlPrev::Comma
+                    | DdlPrev::As
+                    | DdlPrev::Label
+                    | DdlPrev::References
+                    | DdlPrev::Source
+                    | DdlPrev::Destination
+            )
+        )
+    }
+}
+
+/// Where the lexer is in a statement, for the words that are keywords only in
+/// `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH`.
+#[derive(Debug)]
+struct DdlContext {
+    /// Whether the next token starts a statement.
+    at_start: bool,
+    mode: Option<DdlMode>,
+    /// The parenthesis depth inside a DDL statement. The element tables are at depth 1;
+    /// subqueries and property expressions are deeper, and nothing changes there.
+    depth: usize,
+    /// The last token at depth 0 or 1, or `None` at the start of the statement.
+    prev: Option<DdlPrev>,
+}
+
+impl Default for DdlContext {
+    fn default() -> Self {
+        Self {
+            at_start: true,
+            mode: None,
+            depth: 0,
+            prev: None,
+        }
+    }
+}
+
+impl DdlContext {
+    /// Records `tok`, the token just returned.
+    fn observe(&mut self, tok: &Token<'_>) {
+        if self.mode.is_none() {
+            if matches!(tok, Token::Semicolon) {
+                self.at_start = true;
+            }
+            return;
+        }
+        match tok {
+            Token::Semicolon if self.depth == 0 => *self = DdlContext::default(),
+            Token::OpenParen => {
+                self.depth += 1;
+                if self.depth == 1 {
+                    self.prev = Some(DdlPrev::OpenParen);
+                }
+            }
+            Token::CloseParen => {
+                self.depth = self.depth.saturating_sub(1);
+                if self.depth <= 1 {
+                    self.prev = Some(DdlPrev::CloseParen);
+                }
+            }
+            _ if self.depth <= 1 => self.prev = Some(DdlPrev::of(tok)),
+            _ => {}
+        }
+    }
 }
 
 impl<'input, L> KeywordJoinLexer<'input, L>
@@ -100,6 +226,115 @@ where
         Self {
             lexer,
             buffered: std::collections::VecDeque::with_capacity(4),
+            ddl: DdlContext::default(),
+        }
+    }
+
+    /// Whether the `i`th upcoming item is `tok`, compared by variant.
+    fn peek_is(&mut self, i: usize, tok: fn(&Token<'input>) -> bool) -> bool {
+        matches!(self.peek(i), Some(Ok((_, t, _))) if tok(t))
+    }
+
+    /// The text of the `i`th upcoming item when it is an unquoted identifier.
+    fn peek_word(&mut self, i: usize) -> Option<&'input str> {
+        match self.peek(i) {
+            Some(Ok((_, Token::UnquotedIdent(id), _))) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// At the start of a statement, enters DDL mode for `CREATE PROPERTY GRAPH` and
+    /// `DROP PROPERTY GRAPH`.
+    fn begin_statement(&mut self) {
+        if self.peek(0).is_none() {
+            return;
+        }
+        self.ddl.at_start = false;
+        let property_graph = self.peek_is(1, |t| matches!(t, Token::Property(_)))
+            && self.peek_is(2, |t| matches!(t, Token::Graph));
+        if !property_graph {
+            return;
+        }
+        if self.peek_is(0, |t| matches!(t, Token::Create)) {
+            self.ddl.mode = Some(DdlMode::Create);
+        } else if self
+            .peek_word(0)
+            .is_some_and(|w| w.eq_ignore_ascii_case("drop"))
+        {
+            self.ddl.mode = Some(DdlMode::Drop);
+        }
+    }
+
+    /// The DDL keyword the next item is, when it is an unquoted word in its keyword position.
+    /// The type's documentation lists the positions.
+    fn ddl_keyword(&mut self) -> Option<Token<'input>> {
+        let mode = self.ddl.mode?;
+        let word = self.peek_word(0)?;
+        let is = |w: &str| word.eq_ignore_ascii_case(w);
+        let prev = self.ddl.prev;
+        let name_position = DdlPrev::is_name_position(prev);
+        match (mode, self.ddl.depth) {
+            (DdlMode::Drop, 0) => {
+                if prev.is_none() && is("drop") {
+                    Some(Token::Drop)
+                } else if prev != Some(DdlPrev::Graph) && is("restrict") {
+                    Some(Token::Restrict)
+                } else if prev != Some(DdlPrev::Graph) && is("cascade") {
+                    Some(Token::Cascade)
+                } else {
+                    None
+                }
+            }
+            (DdlMode::Create, 1) => {
+                if is("key") && self.peek_is(1, |t| matches!(t, Token::OpenParen)) {
+                    match prev {
+                        // `SOURCE KEY (a) REFERENCES v` or `SOURCE key (a)`, an alias `key`
+                        Some(DdlPrev::Source | DdlPrev::Destination) => {
+                            self.references_after_list().then_some(Token::Key)
+                        }
+                        _ if name_position => None,
+                        _ => Some(Token::Key),
+                    }
+                } else if is("references") && prev == Some(DdlPrev::CloseParen) {
+                    Some(Token::References)
+                } else if is("source") && !name_position {
+                    Some(Token::Source)
+                } else if is("default")
+                    && !name_position
+                    && self.peek_is(1, |t| matches!(t, Token::Label(_)))
+                {
+                    Some(Token::Default)
+                } else if is("are")
+                    && prev == Some(DdlPrev::Properties)
+                    && self.peek_is(1, |t| matches!(t, Token::All))
+                {
+                    Some(Token::Are)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// With `key ( ... )` next, whether the word after the `)` is `REFERENCES`. A column list
+    /// holds only names and commas, so the scan stops at the first other token.
+    fn references_after_list(&mut self) -> bool {
+        let mut i = 2;
+        loop {
+            match self.peek(i) {
+                Some(Ok((
+                    _,
+                    Token::UnquotedIdent(_) | Token::QuotedIdent(_) | Token::Comma,
+                    _,
+                ))) => i += 1,
+                Some(Ok((_, Token::CloseParen, _))) => {
+                    return self
+                        .peek_word(i + 1)
+                        .is_some_and(|w| w.eq_ignore_ascii_case("references"))
+                }
+                _ => return false,
+            }
         }
     }
 
@@ -189,6 +424,29 @@ where
     type Item = LexResult<'input>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.ddl.at_start {
+            self.begin_statement();
+        }
+        let item = match self.ddl_keyword() {
+            Some(keyword) => match self.buffered.pop_front() {
+                Some(Ok((start, _, end))) => Some(Ok((start, keyword, end))),
+                other => other,
+            },
+            None => self.next_joined(),
+        };
+        if let Some(Ok((_, tok, _))) = &item {
+            self.ddl.observe(tok);
+        }
+        item
+    }
+}
+
+impl<'input, L> KeywordJoinLexer<'input, L>
+where
+    L: Iterator<Item = LexResult<'input>>,
+{
+    /// The next item, with `IS [NOT] ...` and `IGNORE | RESPECT NULLS` joined.
+    fn next_joined(&mut self) -> Option<LexResult<'input>> {
         if matches!(self.peek(0), Some(Ok((_, Token::Is, _)))) {
             return self.join_is_labeled();
         }
