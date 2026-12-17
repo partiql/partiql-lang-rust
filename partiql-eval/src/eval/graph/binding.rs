@@ -140,9 +140,9 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
     /// or the variable is not bound here. Any other name is looked up in the enclosing row.
     ///
     /// A property reference `x.name` is a path step on this payload, so a property the payload
-    /// does not have, or a payload that is not a struct, gives `MISSING`. SQL/PGQ §6.5
-    /// GR 2)b)i) gives the null value there; `MISSING` is a deliberate deviation that matches
-    /// path access everywhere else in PartiQL.
+    /// does not have, or a payload that is not a struct, gives `MISSING`, and in STRICT mode an
+    /// error, as path access does everywhere else in PartiQL. SQL/PGQ §6.5 GR 2)b)i) gives the
+    /// null value there; `MISSING` is a deliberate deviation.
     ///
     /// An element WHERE sees only its own element, so in the `(g MATCH ...)` form, which has no
     /// locality check, a reference there to another path pattern's variable is `MISSING`.
@@ -159,16 +159,13 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
             Some((_, VarBinding::Unbound | VarBinding::Path(_))) => {
                 Some(Cow::Owned(Value::Missing))
             }
-            // A group variable reads as the list of its payloads, NULL for an element with no
-            // payload. In GRAPH_TABLE the analysis pass allows it only inside an aggregate,
-            // which reads it through `graph_group` instead.
+            // A group variable reads as the list of its payloads, MISSING for an element with
+            // no payload, as a singleton variable reads. In GRAPH_TABLE the analysis pass allows
+            // it only inside an aggregate, which reads it through `graph_group` instead.
             Some((_, VarBinding::Group(elements))) => Some(Cow::Owned(Value::from(
                 elements
                     .iter()
-                    .map(|e| match self.payload(*e) {
-                        Some(Value::Missing) | None => Value::Null,
-                        Some(payload) => payload.clone(),
-                    })
+                    .map(|e| self.payload(*e).cloned().unwrap_or(Value::Missing))
                     .collect::<partiql_value::List>(),
             ))),
             None => self.outer.get_val(k),
@@ -294,7 +291,7 @@ mod tests {
         assert_eq!(mb.len(), 1);
     }
 
-    /// A group variable reads as the list of its payloads, NULL for an element with none or
+    /// A group variable reads as the list of its payloads, MISSING for an element with none or
     /// with a stored MISSING payload; `graph_group` gives its elements in order.
     #[test]
     fn a_group_reads_as_a_list_of_payloads() {
@@ -313,8 +310,8 @@ mod tests {
         let list = mb.get_val(&name("x")).expect("bound").into_owned();
         let expected: partiql_value::List = [
             Value::from(tuple![("p", 1)]),
-            Value::Null,
-            Value::Null,
+            Value::Missing,
+            Value::Missing,
             Value::Integer(4),
         ]
         .into_iter()

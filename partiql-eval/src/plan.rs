@@ -459,10 +459,11 @@ impl<'c> EvaluatorPlanner<'c> {
                 }
                 (
                     "path",
-                    Ok(Box::new(EvalPath {
+                    EvalPath {
                         expr,
                         components: planned_components,
-                    }) as Box<dyn EvalExpr>),
+                    }
+                    .bind::<{ STRICT }>(vec![]),
                 )
             }
             ValueExpr::VarRef(name, var_ref_type) => (
@@ -802,9 +803,12 @@ impl<'c> EvaluatorPlanner<'c> {
                 )
             }
             ValueExpr::DynamicLookup(lookups) => {
+                // Each candidate is a probe: one that finds no value is skipped for the next,
+                // so its path steps must not raise STRICT errors. The candidates are variable
+                // references and paths of one key on them, which the planner builds.
                 let lookups = lookups
                     .iter()
-                    .map(|lookup| self.plan_value::<{ STRICT }>(lookup))
+                    .map(|lookup| self.plan_value::<false>(lookup))
                     .collect_vec();
 
                 (

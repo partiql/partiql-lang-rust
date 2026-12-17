@@ -40,8 +40,10 @@ edge has:
 - an id, a string that is unique across all nodes and edges of the graph;
 - a set of labels, which may be empty;
 - an optional payload, any PartiQL value. A tuple payload holds the element's properties. With
-  no payload, a `NULL` payload or a payload that is not a tuple, every property is `MISSING`,
-  with no error in either mode.
+  no payload, a `NULL` payload or a payload that is not a tuple, the element has no properties.
+  A property the element does not have is `MISSING` in `Permissive` mode. In `Strict` mode it
+  is an error, as any PartiQL path step that finds no value is, even under `IS MISSING`. On a
+  `NULL` payload every property is `MISSING`, with no error in either mode.
 
 An edge also has two end nodes. It is directed, from a source to a destination, or undirected.
 
@@ -167,6 +169,9 @@ fn run(query: &str, graph: Value) -> Value {
 }
 ```
 
+`run` uses `Strict` mode. Three examples below read a property that some element does not
+have. They say so, and give their rows in `Permissive` mode only.
+
 A first query lists the people:
 
 ```sql
@@ -227,7 +232,9 @@ SELECT * FROM GRAPH_TABLE (g MATCH (p:Person) COLUMNS (p.name, p.age, p.name || 
 >>
 ```
 
-Carol has no `age`, so `p.age` is `MISSING` and her row has no `age` column. SQL/PGQ gives
+Carol has no `age`, so in `Permissive` mode `p.age` is `MISSING` and her row has no `age`
+column. In `Strict` mode the query fails with
+``Illegal State: path step `.age` found no value in a value of type `STRUCT` ``. SQL/PGQ gives
 `NULL` here. PartiQL Rust gives `MISSING`, the same as path access on a tuple elsewhere in
 PartiQL. A property that is present with the value `NULL` stays `NULL`.
 
@@ -323,7 +330,9 @@ With `~[e]~` in place of `-[e]-`, only the undirected edge matches:
 
 ## WHERE clauses
 
-A `WHERE` inside a node or edge pattern filters that element:
+A `WHERE` inside a node or edge pattern filters that element. The two queries in this section
+read properties that some elements do not have, such as Carol's `age`, so they give these rows
+in `Permissive` mode and fail in `Strict` mode:
 
 ```sql
 SELECT *
@@ -742,7 +751,7 @@ SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[k:Knows]->{1,2} 
 ```
 
 Over no repetitions, `COUNT` is 0 and the other aggregates are `NULL`, as in SQL. In the
-`(g MATCH ...)` form, a group variable is the list of its elements' payloads, `NULL` for an
+`(g MATCH ...)` form, a group variable is the list of its elements' payloads, `MISSING` for an
 element with none:
 
 ```sql
@@ -898,9 +907,10 @@ How it differs from `GRAPH_TABLE`:
 - Patterns, labels, directions, several path patterns, match modes, quantifiers, path modes
   and the work budget work the same way. Aggregates over group variables and path variables
   are `GRAPH_TABLE` only.
-- An element `WHERE` that names any variable other than its own reads `MISSING` for it, so it
-  matches nothing, with no error. For example,
-  `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. Put such a condition in
+- An element `WHERE` that names any variable other than its own reads `MISSING` for it. In
+  `Permissive` mode it matches nothing, with no error. For example,
+  `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. In `Strict` mode the
+  property reference on `MISSING` is an error. Put such a condition in
   the `WHERE` after the whole pattern: `(g MATCH (a) -[k]-> (b) WHERE k.since > a.age)` returns
   Alice and Bob, as `GRAPH_TABLE` does.
 

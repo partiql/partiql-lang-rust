@@ -51,15 +51,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     Some(v) => Some((*name, v.clone())),
                 })
                 .collect();
-            // A group variable is the list of its elements' payloads, in path order, NULL for
-            // an element with none (RFC-0033).
+            // A group variable is the list of its elements' payloads, in path order (RFC-0033),
+            // MISSING for an element with none, as PartiQL's absent value.
             for (name, elements) in groups {
                 let list: List = elements
                     .iter()
-                    .map(|elt| match payload(elt) {
-                        None | Some(Value::Missing) => Value::Null,
-                        Some(v) => v.clone(),
-                    })
+                    .map(|elt| payload(elt).clone().unwrap_or(Value::Missing))
                     .collect();
                 kvs.insert(name, Value::from(list));
             }

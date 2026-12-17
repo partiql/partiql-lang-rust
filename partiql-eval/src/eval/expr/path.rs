@@ -1,6 +1,7 @@
 pub use core::borrow::Borrow;
 
-use crate::eval::expr::{BindError, BindEvalExpr, EvalExpr};
+use crate::error::EvaluationError;
+use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::EvalContext;
 
 use partiql_value::Value::Missing;
@@ -15,6 +16,7 @@ use std::fmt::{Debug, Formatter};
 
 /// Represents an evaluation operator for path navigation expressions as outlined in Section `4` of
 /// [PartiQL Specification — August 1, 2019](https://partiql.org/assets/PartiQL-Specification.pdf).
+/// [`BindEvalExpr::bind`] binds it to an evaluation mode as a [`BoundEvalPath`].
 pub(crate) struct EvalPath {
     pub(crate) expr: Box<dyn EvalExpr>,
     pub(crate) components: Vec<EvalPathComponent>,
@@ -82,6 +84,17 @@ fn as_int(v: &Value) -> Option<i64> {
 }
 
 impl EvalPathComponent {
+    /// The step as an error message shows it: `.name` or `[3]`, or `[expression]` for a step
+    /// whose key or index an expression computes.
+    fn text(&self) -> String {
+        match self {
+            EvalPathComponent::Key(_) | EvalPathComponent::Index(_) => format!("{self:?}"),
+            EvalPathComponent::KeyExpr(_) | EvalPathComponent::IndexExpr(_) => {
+                "[expression]".to_string()
+            }
+        }
+    }
+
     #[inline]
     fn get_val<'a, 'c>(
         &'a self,
@@ -135,7 +148,39 @@ impl EvalPathComponent {
     }
 }
 
-impl EvalExpr for EvalPath {
+impl BindEvalExpr for EvalPath {
+    fn bind<const STRICT: bool>(
+        self,
+        _: Vec<Box<dyn EvalExpr>>,
+    ) -> Result<Box<dyn EvalExpr>, BindError> {
+        let EvalPath { expr, components } = self;
+        Ok(Box::new(BoundEvalPath::<STRICT> { expr, components }))
+    }
+}
+
+/// An [`EvalPath`] bound to an evaluation mode.
+///
+/// A step that finds no value gives `MISSING`. In STRICT mode it is also an error, as the
+/// specification's type checking mode requires for path navigation on wrongly typed data: a key
+/// step on a tuple without the attribute or on a value that is not a tuple, and an index step
+/// out of range or on a value that is not an array. A step on `NULL` gives `MISSING` with no
+/// error in either mode, so a `NULL`-padded outer join variable reads as before.
+pub(crate) struct BoundEvalPath<const STRICT: bool> {
+    expr: Box<dyn EvalExpr>,
+    components: Vec<EvalPathComponent>,
+}
+
+impl<const STRICT: bool> Debug for BoundEvalPath<STRICT> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        self.expr.fmt(f)?;
+        for cmp in &self.components {
+            cmp.fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
+impl<const STRICT: bool> EvalExpr for BoundEvalPath<STRICT> {
     fn evaluate<'a, 'c, 'o>(
         &'a self,
         bindings: &'a dyn RefTupleView<'a, Value>,
@@ -145,15 +190,29 @@ impl EvalExpr for EvalPath {
         'c: 'a,
         'a: 'o,
     {
-        let evaluated = self.expr.evaluate(bindings, ctx);
-        let mut path_componenents = self.components.iter();
-
-        path_componenents
-            .try_fold(evaluated, |value, path| match value {
-                Cow::Borrowed(borrowed) => path.get_val(borrowed, bindings, ctx),
-                Cow::Owned(owned) => path.take_val(owned, bindings, ctx),
-            })
-            .unwrap_or(Cow::Owned(Value::Missing))
+        let mut value = self.expr.evaluate(bindings, ctx);
+        for step in &self.components {
+            let base = value.as_ref();
+            let null_base = matches!(base.category(), DatumCategoryRef::Null);
+            let base_type = value_type_name(base);
+            let next = match value {
+                Cow::Borrowed(borrowed) => step.get_val(borrowed, bindings, ctx),
+                Cow::Owned(owned) => step.take_val(owned, bindings, ctx),
+            };
+            match next {
+                Some(next) => value = next,
+                None => {
+                    if STRICT && !null_base {
+                        ctx.add_error(EvaluationError::IllegalState(format!(
+                            "path step `{}` found no value in a value of type `{base_type}`",
+                            step.text()
+                        )));
+                    }
+                    return Cow::Owned(Value::Missing);
+                }
+            }
+        }
+        value
     }
 }
 
