@@ -23,7 +23,6 @@ bench = false
 [dependencies]
 partiql-common = { path = "../partiql-common", version = "0.15.*" }
 partiql-types = { path = "../partiql-types", version = "0.15.*" }
-lasso = "0.7"
 delegate = "0.13"
 ordered-float = "5"
 itertools = "0.14"
@@ -48,6 +47,9 @@ serde_json = "1"
 
 [features]
 default = []
+# Counters that tests in other crates of this workspace read, such as how many graph indexes
+# were built. Unstable, and not for use outside the workspace.
+test-support = []
 serde = [
     "dep:serde",
     "dep:typetag",

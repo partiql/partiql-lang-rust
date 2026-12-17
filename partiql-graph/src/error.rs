@@ -15,7 +15,8 @@ pub enum GraphError {
         patterns: usize,
     },
 
-    /// An aggregate over a group variable passed the query's limit of work.
+    /// An aggregate over a group variable passed the query's limit of work. The host raises
+    /// it, since it evaluates the aggregates, and the search never does.
     #[error("the query's graph matching passed its limit of {limit} units of work (max_graph_bindings) in an aggregate over a group variable")]
     AggregateLimitExceeded { limit: usize },
 

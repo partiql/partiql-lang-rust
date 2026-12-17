@@ -14,9 +14,7 @@ use crate::work::GraphWork;
 use delegate::delegate;
 use indexmap::IndexSet;
 use lasso::Rodeo;
-use partiql_value::{
-    Adjacent, GEdgeId, GElemRef, GLabelId, GNodeId, GraphIndex, SimpleGraph, Value,
-};
+use partiql_value::{Adjacent, GEdgeId, GElemRef, GNodeId, GraphIndex, SimpleGraph, Value};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -27,8 +25,6 @@ use std::rc::Rc;
 pub struct SimpleGraphEngine<'o, H: GraphHost> {
     /// The graph.
     pub(crate) graph: Rc<SimpleGraph>,
-    /// The graph's adjacency index.
-    pub(crate) index: Rc<GraphIndex>,
     /// The work done so far.
     pub(crate) stats: MatchStats,
     /// The most work allowed.
@@ -62,12 +58,12 @@ impl<H: GraphHost> Debug for SimpleGraphEngine<'_, H> {
 impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
     /// An engine over `g` that `host` runs. It spends the query's [`GraphHost::graph_work`]
     /// when there is one, under its limit, and otherwise counts its own work against
-    /// [`GraphHost::max_graph_bindings`].
-    pub fn new(g: Rc<SimpleGraph>, index: Rc<GraphIndex>, host: &'o H) -> Self {
+    /// [`GraphHost::max_graph_bindings`]. It reads the adjacency index the graph was built
+    /// with, so it builds nothing.
+    pub fn new(g: Rc<SimpleGraph>, host: &'o H) -> Self {
         let shared = host.graph_work();
         Self {
             graph: g,
-            index,
             stats: MatchStats::default(),
             limit: shared.map_or_else(|| host.max_graph_bindings(), GraphWork::limit),
             shared,
@@ -77,6 +73,10 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
             declared: host.declared_variables(),
             host,
         }
+    }
+
+    fn index(&self) -> &GraphIndex {
+        self.graph.topology().index()
     }
 
     /// The work the limit applies to: the query's, or this engine's own.
@@ -133,8 +133,8 @@ impl<H: GraphHost> GraphEngine<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {}
 impl<H: GraphHost> GraphAccess<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     delegate! {
         to self.graph {
-            fn node(&self, id: &GNodeId) -> &Option<Value>;
-            fn edge(&self, id: &GEdgeId) -> &Option<Value>;
+            fn node(&self, id: &GNodeId) -> Option<&Value>;
+            fn edge(&self, id: &GEdgeId) -> Option<&Value>;
         }
     }
 }
@@ -151,9 +151,9 @@ impl<H: GraphHost> GraphPlanConvert<StringGraphTypes, SimpleGraphTypes>
             LabelFilter::Never => LabelFilter::Never,
             LabelFilter::AnyLabel => LabelFilter::AnyLabel,
             LabelFilter::Named(l) => {
-                if let Some(l) = self.graph.labels.get(l) {
+                if let Some(l) = self.graph.topology().label_id(l) {
                     // If the label exists in the graph, filter by it
-                    LabelFilter::Named(GLabelId(l))
+                    LabelFilter::Named(l)
                 } else {
                     // If the label doesn't exist in the graph, it can never match
                     LabelFilter::Never
@@ -189,9 +189,11 @@ impl<H: GraphHost> GraphPlanConvert<SimpleGraphTypes, StringGraphTypes>
             LabelFilter::Always => LabelFilter::Always,
             LabelFilter::Never => LabelFilter::Never,
             LabelFilter::AnyLabel => LabelFilter::AnyLabel,
-            LabelFilter::Named(l) => {
-                LabelFilter::Named(self.graph.labels.resolve(&l.0).to_string())
-            }
+            LabelFilter::Named(l) => LabelFilter::Named(
+                (self.graph.topology().label_name(*l))
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
             LabelFilter::Negated(inner) => {
                 LabelFilter::Negated(Box::new(self.convert_label_filter(inner)))
             }
@@ -212,12 +214,12 @@ impl<H: GraphHost> GraphPlanConvert<SimpleGraphTypes, StringGraphTypes>
 }
 
 impl GraphAccess<SimpleGraphTypes> for SimpleGraph {
-    fn node(&self, id: &GNodeId) -> &Option<Value> {
-        &self.nodes[id.0].value
+    fn node(&self, id: &GNodeId) -> Option<&Value> {
+        self.payload(GElemRef::Node(*id))
     }
 
-    fn edge(&self, id: &GEdgeId) -> &Option<Value> {
-        &self.edges[id.0].value
+    fn edge(&self, id: &GEdgeId) -> Option<&Value> {
+        self.payload(GElemRef::Edge(*id))
     }
 }
 
@@ -225,7 +227,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     fn heads(&self, spec: &NodeMatch<SimpleGraphTypes>) -> Result<Vec<GNodeId>, Stop> {
         let NodeMatch { binder, spec } = spec;
         let mut heads = vec![];
-        for node in (0..self.graph.nodes.len()).map(GNodeId) {
+        for node in self.graph.topology().nodes() {
             MatchStats::add(&self.stats.nodes_tested, 1);
             self.charge(1)?;
             if self.node_matches(binder, spec, &node) {
@@ -268,8 +270,8 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
                 continue;
             }
             let steps = match &triple.e.label {
-                LabelFilter::Named(label) => self.index.labeled_steps(*from, adjacent, *label),
-                _ => self.index.steps(*from, adjacent),
+                LabelFilter::Named(label) => self.index().labeled_steps(*from, adjacent, *label),
+                _ => self.index().steps(*from, adjacent),
             };
             for step in steps {
                 MatchStats::add(&self.stats.steps_read, 1);
@@ -486,8 +488,10 @@ impl<H: GraphHost> SimpleGraphEngine<'_, H> {
         spec: &LabelFilter<SimpleGraphTypes>,
         node: &GNodeId,
     ) -> bool {
-        let labels = &self.graph.nodes[node.0].labels.0;
-        label_filter_matches(spec, !labels.is_empty(), &|l| labels.contains(l))
+        let labels = self.graph.topology().labels(GElemRef::Node(*node));
+        label_filter_matches(spec, !labels.is_empty(), &|l| {
+            labels.binary_search(l).is_ok()
+        })
     }
 
     fn node_value_matches(
@@ -531,8 +535,10 @@ impl<H: GraphHost> SimpleGraphEngine<'_, H> {
         spec: &LabelFilter<SimpleGraphTypes>,
         edge: &GEdgeId,
     ) -> bool {
-        let labels = &self.graph.edges[edge.0].labels.0;
-        label_filter_matches(spec, !labels.is_empty(), &|l| labels.contains(l))
+        let labels = self.graph.topology().labels(GElemRef::Edge(*edge));
+        label_filter_matches(spec, !labels.is_empty(), &|l| {
+            labels.binary_search(l).is_ok()
+        })
     }
 
     fn edge_value_matches(
@@ -561,9 +567,8 @@ mod tests {
     #[test]
     fn a_pattern_too_large_to_join_is_reported() {
         let graph = Rc::new(GraphBuilder::new().build().expect("graph"));
-        let index = Rc::new(GraphIndex::build(&graph));
         let host = TestHost::new(usize::MAX);
-        let engine = SimpleGraphEngine::new(graph, index, &host);
+        let engine = SimpleGraphEngine::new(graph, &host);
         assert!(engine.stop_error().is_none());
         engine.set_pattern(1, 3);
         let _ = engine.too_large();

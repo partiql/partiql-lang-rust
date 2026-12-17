@@ -92,6 +92,8 @@ pub trait GraphFilter<GT: GraphTypes> {
 
 /// A trait to retrieve named nodes and edges for a graph.
 pub trait GraphAccess<GT: GraphTypes> {
-    fn node(&self, id: &GT::NodeId) -> &Option<Value>;
-    fn edge(&self, id: &GT::EdgeId) -> &Option<Value>;
+    /// The payload of node `id`, if it has one.
+    fn node(&self, id: &GT::NodeId) -> Option<&Value>;
+    /// The payload of edge `id`, if it has one.
+    fn edge(&self, id: &GT::EdgeId) -> Option<&Value>;
 }

@@ -9,10 +9,8 @@ use crate::eval::graph::plan::PathPatternMatch;
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{GElemRef, Graph, GraphIndex, SimpleGraph, Tuple, Value};
+use partiql_value::{GElemRef, Graph, Tuple, Value};
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
 
 /// Represents an evaluation `MATCH` operator, e.g. in `graph MATCH () -> ()'`.
 #[derive(Debug)]
@@ -99,7 +97,6 @@ impl BindEvalExpr for EvalGraphMatch {
             declared: self.declared,
             paths: self.paths,
             output: self.output,
-            index: IndexCache::default(),
         }))
     }
 }
@@ -114,36 +111,6 @@ struct BoundGraphMatch<const STRICT: bool> {
     declared: Vec<String>,
     paths: Vec<(usize, usize)>,
     output: GraphOutput,
-    index: IndexCache,
-}
-
-/// The adjacency index of the last graph matched, so that a match evaluated once per row of
-/// an enclosing query over one graph builds it once.
-///
-/// It lives here, outside the graph value, because interior mutability inside `Value` would
-/// make every map keyed by `Value` a mutable key. It holds the graph weakly: while it does,
-/// `Rc::get_mut` on the graph fails, and `Rc::make_mut` either clones it or, for the only
-/// strong reference, disassociates the weak one. Either way the index never goes stale: a
-/// disassociated weak reference no longer upgrades, so the index is rebuilt.
-#[derive(Debug, Default)]
-struct IndexCache {
-    last: RefCell<Option<(Weak<SimpleGraph>, Rc<GraphIndex>)>>,
-    /// How many times an index was built.
-    builds: Cell<usize>,
-}
-
-impl IndexCache {
-    fn index(&self, graph: &Rc<SimpleGraph>) -> Rc<GraphIndex> {
-        if let Some((weak, index)) = self.last.borrow().as_ref() {
-            if weak.upgrade().is_some_and(|g| Rc::ptr_eq(&g, graph)) {
-                return index.clone();
-            }
-        }
-        let index = Rc::new(GraphIndex::build(graph));
-        self.builds.set(self.builds.get().saturating_add(1));
-        *self.last.borrow_mut() = Some((Rc::downgrade(graph), index.clone()));
-        index
-    }
 }
 
 impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
@@ -165,16 +132,15 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
             Value::Null => Value::Null,
             Value::Graph(graph) => match graph.as_ref() {
                 Graph::Simple(g) => {
-                    let index = self.index.index(g);
+                    // The graph's index was built with the graph, so no match builds one.
                     let host = EvalHost {
                         graph: g,
-                        index: &index,
                         declared: &self.declared,
                         filters: &self.filters,
                         outer: bindings,
                         ctx,
                     };
-                    let engine = SimpleGraphEngine::new(g.clone(), index.clone(), &host);
+                    let engine = SimpleGraphEngine::new(g.clone(), &host);
                     let evaluator = GraphEvaluator::new(engine);
                     let rows = match &self.output {
                         GraphOutput::Payloads => evaluator.eval(&self.pattern),
@@ -187,8 +153,7 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                                     })
                                     .collect();
                                 let mut match_bindings =
-                                    MatchBindings::new(g, &self.declared, bindings)
-                                        .with_index(&index);
+                                    MatchBindings::new(g, &self.declared, bindings);
                                 for (name, element) in named {
                                     match_bindings.bind(name, GElemRef::from(element));
                                 }
@@ -401,38 +366,6 @@ mod tests {
         }
         run::<false>();
         run::<true>();
-    }
-
-    #[test]
-    fn the_index_is_built_once_per_graph() {
-        // A match evaluated once per row of an enclosing query over one graph, as a lateral
-        // GRAPH_TABLE is, builds the graph's index once.
-        let matcher: PathPatternMatch<StringGraphTypes> = NodeMatch {
-            binder: BindSpec("x".to_string()),
-            spec: NodeFilter::labeled("a".to_string()),
-        }
-        .into();
-        let bound = super::BoundGraphMatch::<false> {
-            graph: graph_reference(),
-            pattern: matcher,
-            filters: vec![],
-            declared: vec![],
-            paths: vec![],
-            output: super::GraphOutput::Payloads,
-            index: super::IndexCache::default(),
-        };
-        let bindings = tuple![("graph", graph())];
-        let bindings = DatumTupleRef::Tuple(&bindings);
-        let ctx = context();
-        for _ in 0..10 {
-            let res = bound.evaluate(&bindings, &ctx);
-            assert!(matches!(res.as_ref(), Value::Bag(b) if b.len() == 2));
-        }
-        assert_eq!(bound.index.builds.get(), 1);
-        // Another graph value gets its own index.
-        let other = context();
-        bound.evaluate(&bindings, &other);
-        assert_eq!(bound.index.builds.get(), 2);
     }
 
     #[test]
