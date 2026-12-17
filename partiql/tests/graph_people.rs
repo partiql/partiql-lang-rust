@@ -16,12 +16,38 @@ fn people_graph() -> Value {
     use EdgeDirection::{Directed, Undirected};
     let props = |t| Some(Value::from(t));
     let graph = GraphBuilder::new()
-        .node("alice", ["Person"], props(tuple![("name", "Alice"), ("age", 34)]))
-        .node("bob", ["Person"], props(tuple![("name", "Bob"), ("age", 29)]))
-        .node("carol", ["Person", "Admin"], props(tuple![("name", "Carol")]))
+        .node(
+            "alice",
+            ["Person"],
+            props(tuple![("name", "Alice"), ("age", 34)]),
+        )
+        .node(
+            "bob",
+            ["Person"],
+            props(tuple![("name", "Bob"), ("age", 29)]),
+        )
+        .node(
+            "carol",
+            ["Person", "Admin"],
+            props(tuple![("name", "Carol")]),
+        )
         .node("sea", ["City"], props(tuple![("name", "Seattle")]))
-        .edge("k1", "alice", "bob", ["Knows"], props(tuple![("since", 2019)]), Directed)
-        .edge("k2", "bob", "carol", ["Knows"], props(tuple![("since", 2021)]), Directed)
+        .edge(
+            "k1",
+            "alice",
+            "bob",
+            ["Knows"],
+            props(tuple![("since", 2019)]),
+            Directed,
+        )
+        .edge(
+            "k2",
+            "bob",
+            "carol",
+            ["Knows"],
+            props(tuple![("since", 2021)]),
+            Directed,
+        )
         .edge("f1", "alice", "carol", ["Friend"], None, Undirected)
         .edge("l1", "alice", "sea", ["LivesIn"], None, Directed)
         .edge("l2", "carol", "sea", ["LivesIn"], None, Directed)
@@ -44,8 +70,8 @@ fn run(mode: EvaluationMode, query: &str, limit: usize) -> Result<Value, Vec<Str
     let sys = SystemContext {
         now: DateTime::from_system_now_utc(),
     };
-    let ctx = BasicContext::new(tuple![("g", people_graph())].into(), sys)
-        .with_max_graph_bindings(limit);
+    let ctx =
+        BasicContext::new(tuple![("g", people_graph())].into(), sys).with_max_graph_bindings(limit);
     plan.execute(&ctx)
         .map(|r| sorted(r.result))
         .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect())
@@ -160,7 +186,8 @@ fn simple_keeps_the_out_and_back_paths() {
             "SELECT * FROM GRAPH_TABLE (g MATCH {mode} (a WHERE a.name = 'Alice') -[e]- (b) -[f]- (c) WHERE SAME(a, c) COLUMNS (ELEMENT_ID(e) AS e, ELEMENT_ID(f) AS f)) AS r"
         ))
     };
-    let three = "<< { 'e': 'f1', 'f': 'f1' }, { 'e': 'k1', 'f': 'k1' }, { 'e': 'l1', 'f': 'l1' } >>";
+    let three =
+        "<< { 'e': 'f1', 'f': 'f1' }, { 'e': 'k1', 'f': 'k1' }, { 'e': 'l1', 'f': 'l1' } >>";
     assert_eq!(out_and_back("WALK"), literal(three));
     assert_eq!(out_and_back("SIMPLE"), literal(three));
     assert_eq!(out_and_back("TRAIL"), literal("<<  >>"));
@@ -244,7 +271,10 @@ fn planning_errors_in_the_common_errors_table() {
     }
     // The fixes the table gives run.
     assert_rows(
-        &gt("TRAIL (a WHERE a.name = 'Alice') (-[:Knows]->)* (b)", "b.name AS b"),
+        &gt(
+            "TRAIL (a WHERE a.name = 'Alice') (-[:Knows]->)* (b)",
+            "b.name AS b",
+        ),
         "<< { 'b': 'Alice' }, { 'b': 'Bob' }, { 'b': 'Carol' } >>",
     );
     assert_rows(
