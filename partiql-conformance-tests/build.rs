@@ -10,6 +10,11 @@ fn main() -> miette::Result<()> {
     println!("cargo:rerun-if-changed=partiql-tests");
     println!("cargo:rerun-if-changed={GENERATED}");
 
+    // Only the conformance suite is generated, not `partiql-tests-data-extended`, so the conformance
+    // report does not run the extended cases: among them, the `IS [NOT] DATE | TIME | TIMESTAMP`
+    // cases (`eval/primitives/operators/is-datetime-type.ion`), which the crates' own tests cover
+    // instead. Six of those (`{'a': 1}.b IS [NOT] <type>` in strict mode) expect an error that
+    // neither evaluator raises: strict navigation to an absent attribute gives MISSING.
     Config::new().process_dir("partiql-tests/partiql-tests-data", GENERATED)?;
 
     // The generated tests are formatted here: `cargo fmt` skips them (`tests/mod.rs`), so that it

@@ -598,6 +598,8 @@ pub enum BinaryOp {
     Div,
     Mod,
     Exp,
+    /// `&`: the bitwise AND of two integers.
+    BitwiseAnd,
 
     In,
 }
@@ -942,7 +944,8 @@ pub struct SearchedCase {
     pub default: Option<Box<ValueExpr>>,
 }
 
-/// Represents an `IS` expression, e.g. `IS TRUE`.
+/// Represents an `IS` expression, e.g. `IS TRUE`. In an `IS`, [`Type::TimeType`] and
+/// [`Type::TimestampType`] match a value with or without a time zone.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct IsTypeExpr {

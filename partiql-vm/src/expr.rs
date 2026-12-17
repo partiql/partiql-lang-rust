@@ -34,6 +34,14 @@ pub enum Expr {
     Pos(Box<Expr>),
     IsNull(Box<Expr>),
     IsMissing(Box<Expr>),
+    /// `<expr> IS [NOT] DATE | TIME | TIMESTAMP` (`not` for `IS NOT`).
+    IsDatetime {
+        expr: Box<Expr>,
+        ty: DatetimeType,
+        not: bool,
+    },
+    /// `a & b`: the bitwise AND of two integers.
+    BitwiseAnd(Box<Expr>, Box<Expr>),
     /// `CAST(<expr> AS <type>)` (see `cast`).
     Cast(Box<Expr>, partiql_logical::Type),
     Concat(Box<Expr>, Box<Expr>),
@@ -105,6 +113,7 @@ impl Expr {
             | Expr::Or(a, b)
             | Expr::Concat(a, b)
             | Expr::In(a, b)
+            | Expr::BitwiseAnd(a, b)
             | Expr::Index(a, b) => {
                 a.for_each_subquery(f);
                 b.for_each_subquery(f);
@@ -116,6 +125,7 @@ impl Expr {
             | Expr::CollToScalar(e)
             | Expr::IsNull(e)
             | Expr::IsMissing(e)
+            | Expr::IsDatetime { expr: e, .. }
             | Expr::Cast(e, _) => e.for_each_subquery(f),
             Expr::NullIf(a, b) | Expr::Overlaps(a, b) => {
                 a.for_each_subquery(f);
@@ -395,6 +405,23 @@ pub enum Inst {
     IsMissing {
         dst: u16,
         src: u16,
+    },
+    /// `src IS [NOT] <ty>` (`not` for `IS NOT`): NULL for NULL; for MISSING, MISSING, or NULL
+    /// for `IS NOT`, which is `NOT (src IS <ty>)`.
+    IsDatetime {
+        dst: u16,
+        src: u16,
+        ty: DatetimeType,
+        not: bool,
+    },
+    /// `a & b` of two integers. A value that is no number gives MISSING, or in `strict` mode an
+    /// error, even beside NULL or MISSING; otherwise NULL and MISSING pass on (MISSING over
+    /// NULL).
+    BitwiseAnd {
+        dst: u16,
+        a: u16,
+        b: u16,
+        strict: bool,
     },
     NegNum {
         dst: u16,
@@ -710,6 +737,27 @@ pub enum Inst {
         dst: u16,
         src: u16,
     },
+}
+
+/// The type `<expr> IS [NOT] <type>` tests: `DATE`, or `TIME` or `TIMESTAMP`, each with or
+/// without a time zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatetimeType {
+    Date,
+    Time,
+    Timestamp,
+}
+
+impl DatetimeType {
+    /// Whether `value`, neither NULL nor MISSING, is of the type.
+    fn holds(self, value: ValueRef<'_>) -> bool {
+        matches!(
+            (self, value),
+            (DatetimeType::Date, ValueRef::Date(_))
+                | (DatetimeType::Time, ValueRef::Time(_))
+                | (DatetimeType::Timestamp, ValueRef::Timestamp(_))
+        )
+    }
 }
 
 /// An ordering comparison.
@@ -1519,6 +1567,54 @@ impl Program {
                 regs[*dst as usize] =
                     ValueRef::Bool(matches!(regs[*src as usize], ValueRef::Missing));
             }
+            Inst::IsDatetime { dst, src, ty, not } => {
+                regs[*dst as usize] = match regs[*src as usize] {
+                    ValueRef::Null => ValueRef::Null,
+                    ValueRef::Missing if *not => ValueRef::Null,
+                    ValueRef::Missing => ValueRef::Missing,
+                    value => ValueRef::Bool(ty.holds(value) != *not),
+                };
+            }
+            Inst::BitwiseAnd { dst, a, b, strict } => {
+                let (av, bv) = (regs[*a as usize], regs[*b as usize]);
+                let number = |v: &ValueRef<'_>| {
+                    matches!(
+                        v,
+                        ValueRef::I64(_) | ValueRef::F64(_) | ValueRef::Decimal(_)
+                    )
+                };
+                // A value that is no number makes a type mismatch, even beside NULL or MISSING,
+                // as in the tree-walking evaluator and the reference results: MISSING, or in
+                // strict mode an error. Otherwise an unknown operand makes the result unknown,
+                // MISSING over NULL.
+                let mismatch = |v: &ValueRef<'_>| !(is_null_or_missing(*v) || number(v));
+                let mismatched = mismatch(&av) || mismatch(&bv);
+                regs[*dst as usize] = match (av, bv) {
+                    _ if mismatched && *strict => {
+                        return Err(EngineError::TypeError(format!(
+                            "`&` expects integer operands, found {} and {}",
+                            compare::type_name(&av),
+                            compare::type_name(&bv)
+                        )))
+                    }
+                    _ if mismatched => ValueRef::Missing,
+                    _ if is_missing(av) || is_missing(bv) => ValueRef::Missing,
+                    _ if is_null_or_missing(av) || is_null_or_missing(bv) => ValueRef::Null,
+                    (ValueRef::I64(x), ValueRef::I64(y)) => ValueRef::I64(x & y),
+                    // Two numbers, one of them no integer.
+                    // TODO: the reference results coerce a DECIMAL, REAL or DOUBLE PRECISION
+                    // operand to a BIGINT (a DECIMAL rounded half to even, out of range an
+                    // error) and AND the BIGINTs; until a case pins that, it is not implemented:
+                    // an error in strict mode, MISSING in permissive mode, as in the
+                    // tree-walking evaluator.
+                    _ if *strict => {
+                        return Err(EngineError::UnsupportedExpr(
+                            "`&` of a DECIMAL, REAL or DOUBLE PRECISION operand".to_string(),
+                        ))
+                    }
+                    _ => ValueRef::Missing,
+                };
+            }
             Inst::CastValue {
                 dst,
                 src,
@@ -2101,6 +2197,27 @@ impl ExprCompiler<'_> {
                 self.builder.insts.push(Inst::IsMissing { dst, src });
                 Ok(dst)
             }
+            Expr::IsDatetime { expr, ty, not } => {
+                let src = self.compile_expr(expr)?;
+                let dst = self.builder.alloc_reg()?;
+                self.builder.insts.push(Inst::IsDatetime {
+                    dst,
+                    src,
+                    ty: *ty,
+                    not: *not,
+                });
+                Ok(dst)
+            }
+            Expr::BitwiseAnd(left, right) => {
+                let a = self.compile_expr(left)?;
+                let b = self.compile_expr(right)?;
+                let dst = self.builder.alloc_reg()?;
+                let strict = self.builder.strict;
+                self.builder
+                    .insts
+                    .push(Inst::BitwiseAnd { dst, a, b, strict });
+                Ok(dst)
+            }
             Expr::Cast(expr, to) => {
                 let src = self.compile_expr(expr)?;
                 let dst = self.builder.alloc_reg()?;
@@ -2592,6 +2709,9 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                     partiql_logical::BinaryOp::Div => Ok(Expr::Div(left.into(), right.into())),
                     partiql_logical::BinaryOp::Exp => Ok(Expr::Exp(left.into(), right.into())),
                     partiql_logical::BinaryOp::In => Ok(Expr::In(left.into(), right.into())),
+                    partiql_logical::BinaryOp::BitwiseAnd => {
+                        Ok(Expr::BitwiseAnd(left.into(), right.into()))
+                    }
                     other => Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
                 }
             }
@@ -2692,6 +2812,21 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             ValueExpr::IsTypeExpr(is_type_expr) => {
                 use partiql_logical::Type;
                 let inner = self.lower_expr(&is_type_expr.expr)?;
+                // NULL and MISSING give NULL or MISSING, not a truth value; the instruction
+                // reads `IS NOT` itself.
+                let datetime = match &is_type_expr.is_type {
+                    Type::DateType => Some(DatetimeType::Date),
+                    Type::TimeType => Some(DatetimeType::Time),
+                    Type::TimestampType => Some(DatetimeType::Timestamp),
+                    _ => None,
+                };
+                if let Some(ty) = datetime {
+                    return Ok(Expr::IsDatetime {
+                        expr: inner.into(),
+                        ty,
+                        not: is_type_expr.not,
+                    });
+                }
                 let check = match &is_type_expr.is_type {
                     Type::NullType => Expr::IsNull(inner.into()),
                     Type::MissingType => Expr::IsMissing(inner.into()),
@@ -2930,6 +3065,7 @@ impl ValueOperands {
             | Inst::EqDynamic { dst, a, b, .. }
             | Inst::CompareDynamic { dst, a, b, .. }
             | Inst::ConcatDynamic { dst, a, b }
+            | Inst::BitwiseAnd { dst, a, b, .. }
             | Inst::AndBool { dst, a, b }
             | Inst::OrBool { dst, a, b } => ops(Some(dst), &[a, b]),
             Inst::InDynamic {
@@ -2944,6 +3080,7 @@ impl ValueOperands {
             | Inst::CollToScalar { dst, src }
             | Inst::IsNull { dst, src }
             | Inst::IsMissing { dst, src }
+            | Inst::IsDatetime { dst, src, .. }
             | Inst::CastValue { dst, src, .. }
             | Inst::CoerceToTuple { dst, src, .. } => ops(Some(dst), &[src]),
             Inst::Cast { dst, from, .. } => ops(Some(dst), &[from]),
