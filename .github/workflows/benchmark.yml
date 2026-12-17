@@ -81,7 +81,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 4
         run: cargo bench -p partiql --bench bench_graph --no-run
-      # On one core, as in the comparison in benchmarks/graph/. `shell: bash` runs with `-eo pipefail`.
+      # On one core, so the numbers are single-core. `shell: bash` runs with `-eo pipefail`.
       - name: Run graph benchmarks
         shell: bash
         run: |

@@ -1,10 +1,9 @@
 //! The graph benchmark suite: a pinned power-law graph generator, the queries, and the
 //! counts each query must return.
 //!
-//! `bench_graph.rs` times these queries with criterion, and the `graph_bench` example runs
-//! them for the comparison harness in `benchmarks/graph/`, which runs the same graphs and
-//! queries in DuckDB with DuckPGQ and in Neo4j. Both read this module, so all of them see
-//! the same graph and the same expected counts.
+//! `bench_graph.rs` times these queries with criterion. `tests/graph_bench_targets.rs` checks
+//! the pinned counts at 10k edges against the oracle and against PartiQL, and the criterion
+//! suite checks every count before it times anything.
 #![allow(dead_code)]
 
 use std::any::Any;
@@ -283,7 +282,7 @@ impl Query {
         Query::TwoHopElementId,
     ];
 
-    /// The name used by the criterion suite and the harness.
+    /// The name used by the criterion suite.
     pub fn name(self) -> &'static str {
         match self {
             Query::OneHop => "b1_one_hop",
@@ -401,9 +400,9 @@ pub struct Target {
 use Query as Q;
 use Start as S;
 
-/// Every target, with its pinned count and budget. `graph_bench check` prints this table
-/// from the generator, the oracle and the work each query uses, and the suite fails when a
-/// count no longer matches.
+/// Every target, with its pinned count and budget. Each count equals [`Query::oracle`]. Each
+/// budget is a round number at least twice the work PartiQL used when the table was made, and
+/// at least the default of 1,000,000.
 pub const TARGETS: &[Target] = &[
     t(10_000, Q::OneHop, S::Median, 3, 1_000_000),
     t(10_000, Q::OneHop, S::Max, 1_000, 1_000_000),

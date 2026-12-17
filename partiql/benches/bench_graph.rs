@@ -29,9 +29,7 @@ fn bench_graph(c: &mut Criterion) {
     for edges in SCALES {
         let generated = GenGraph::generate(edges);
         let starts = generated.starts();
-        let simple = generated.to_simple_graph();
         let value = generated.to_value();
-        drop(generated);
 
         let mut group = c.benchmark_group(format!("graph_{}", scale_name(edges)));
         group
@@ -40,10 +38,14 @@ fn bench_graph(c: &mut Criterion) {
             .measurement_time(Duration::from_secs(5))
             .sampling_mode(SamplingMode::Flat);
 
-        // B9 (T2): the adjacency index build.
+        // B9 (T2): the adjacency index build. Its graph is dropped before the queries run, so
+        // only one copy of the graph is alive while B3 and B4 collect their rows.
+        let simple = generated.to_simple_graph();
+        drop(generated);
         group.bench_function("b9_index_build", |b| {
             b.iter(|| GraphIndex::build(black_box(&simple)))
         });
+        drop(simple);
 
         for query in Query::ALL {
             for &start in query.starts() {
@@ -61,8 +63,8 @@ fn bench_graph(c: &mut Criterion) {
             }
         }
 
-        // T1: B2 with a new plan for every query, so each one builds the index again. Its gap
-        // to B2 is the index build that a stored index (T1) saves.
+        // T1: B2 with a new plan for every query, so each one plans and builds the index again.
+        // Its gap to B2 is planning plus the index build; B9 times the build alone.
         let t = target(edges, Query::TwoHop, Start::Median);
         let text = Query::TwoHop.partiql(Start::Median.node(starts));
         group.bench_function(BenchmarkId::new("t1_b2_new_plan", "median"), |b| {
