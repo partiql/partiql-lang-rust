@@ -1,6 +1,11 @@
 #![deny(rust_2018_idioms)]
 #![deny(clippy::all)]
 
+//! PartiQL runtime values.
+//!
+//! The `test-support` feature exposes counters for this workspace's own tests. It is unstable
+//! and not for use outside the workspace.
+
 mod bag;
 mod bindings;
 pub mod boxed_variant;

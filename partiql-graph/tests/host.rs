@@ -8,9 +8,7 @@ use partiql_graph::plan::{
 use partiql_graph::simple_graph::engine::SimpleGraphEngine;
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_graph::{FilterId, GraphError, GraphHost, GraphWork};
-use partiql_value::{
-    EdgeDirection, GElemRef, GNodeId, GraphBuilder, GraphIndex, SimpleGraph, Value,
-};
+use partiql_value::{EdgeDirection, GElemRef, GNodeId, GraphBuilder, SimpleGraph, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -121,8 +119,7 @@ fn pattern() -> PathPatternMatch<StringGraphTypes> {
 /// Runs the pattern with `host` and returns the rows, or the error that stopped them.
 fn run(host: &EdgeCountHost) -> Result<Value, GraphError> {
     let graph = Rc::new(chain());
-    let index = Rc::new(GraphIndex::build(&graph));
-    let engine = SimpleGraphEngine::new(graph, index, host);
+    let engine = SimpleGraphEngine::new(graph, host);
     let evaluator = GraphEvaluator::new(engine);
     let rows = evaluator.eval(&pattern());
     match evaluator.engine().stop_error() {
@@ -147,9 +144,9 @@ fn the_search_asks_the_host_for_each_where() {
     assert_eq!(rows.len(), 2);
     // The WHERE is asked once per path the search finds: 3 of 1 edge, 2 of 2, 1 of 3.
     assert_eq!(host.calls.get(), 6);
-    let node = |i| GElemRef::Node(GNodeId(i));
+    let node = |i| GElemRef::Node(GNodeId::new(i));
     let mut seen = host.seen.borrow().clone();
-    seen.sort_by_key(|(a, b)| format!("{a:?}{b:?}"));
+    seen.sort();
     assert_eq!(
         seen,
         [

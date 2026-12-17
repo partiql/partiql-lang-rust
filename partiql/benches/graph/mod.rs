@@ -195,6 +195,13 @@ impl GenGraph {
 
     /// The graph as a [`SimpleGraph`].
     pub fn to_simple_graph(&self) -> SimpleGraph {
+        self.to_builder()
+            .build()
+            .expect("a generated graph is valid")
+    }
+
+    /// A [`GraphBuilder`] with every node and edge of the graph added.
+    pub fn to_builder(&self) -> GraphBuilder {
         let mut g = GraphBuilder::new();
         for (i, node) in self.nodes.iter().enumerate() {
             let label = if node.label_a { "A" } else { "B" };
@@ -211,7 +218,7 @@ impl GenGraph {
                 EdgeDirection::Directed,
             );
         }
-        g.build().expect("a generated graph is valid")
+        g
     }
 }
 

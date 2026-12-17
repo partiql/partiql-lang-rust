@@ -1,4 +1,4 @@
-use crate::{Bag, DateTime, EdgeDirection, GElem, Graph, List, Tuple, Value};
+use crate::{Bag, DateTime, EdgeDirection, GElemRef, Graph, List, Tuple, Value};
 use partiql_common::pretty::{
     pretty_prefixed_doc, pretty_seq, pretty_seq_doc, pretty_surrounded, PrettyDoc,
     PRETTY_INDENT_MINOR_NEST,
@@ -116,21 +116,22 @@ impl PrettyDoc for Graph {
     {
         let Graph::Simple(g) = self;
         let symbol = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
-        let labels = |e: &'b GElem| {
-            let names: Vec<String> = g
-                .label_names(e)
-                .into_iter()
-                .map(|l| format!("{:?}", l.unwrap_or("")))
-                .collect();
+        let t = g.topology();
+        let labels = |e: GElemRef| {
+            let names: Vec<String> = t.label_names(e).map(|l| format!("{l:?}")).collect();
             format!("labels: [{}]", names.join(", "))
         };
-        let elem = |e: &'b GElem, ends: Option<String>| {
-            let mut head = format!("{{id: {}, {}", symbol(&e.id), labels(e));
+        let elem = |e: GElemRef, ends: Option<String>| {
+            let mut head = format!(
+                "{{id: {}, {}",
+                symbol(t.id(e).unwrap_or_default()),
+                labels(e)
+            );
             if let Some(ends) = ends {
                 head.push_str(", ends: ");
                 head.push_str(&ends);
             }
-            match &e.value {
+            match g.payload(e) {
                 Some(v) => arena
                     .text(head)
                     .append(arena.text(", payload: "))
@@ -139,25 +140,17 @@ impl PrettyDoc for Graph {
                 None => arena.text(head).append(arena.text("}")),
             }
         };
-        let (ends, _) = g.edge_ends();
-        let node_id = |idx: usize| match g.nodes.get(idx) {
-            Some(n) => symbol(&n.id),
-            None => format!("<node #{idx}>"),
-        };
-        let nodes = g.nodes.iter().map(|n| elem(n, None));
-        let edges = g.edges.iter().zip(ends).map(|(e, es)| {
-            let ends = es
-                .into_iter()
-                .map(|(d, from, to)| {
-                    let arrow = match d {
-                        EdgeDirection::Directed => "->",
-                        EdgeDirection::Undirected => "--",
-                    };
-                    format!("({} {arrow} {})", node_id(from), node_id(to))
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            elem(e, Some(ends))
+        let node_id = |n| symbol(t.id(GElemRef::Node(n)).unwrap_or_default());
+        let nodes = t.nodes().map(|n| elem(GElemRef::Node(n), None));
+        let edges = t.edges().map(|e| {
+            let ends = t.ends(e).map(|ends| {
+                let arrow = match ends.direction {
+                    EdgeDirection::Directed => "->",
+                    EdgeDirection::Undirected => "--",
+                };
+                format!("({} {arrow} {})", node_id(ends.from), node_id(ends.to))
+            });
+            elem(GElemRef::Edge(e), Some(ends.unwrap_or_default()))
         });
         let nodes = pretty_seq_doc(nodes, "[", None, "]", ",", PRETTY_INDENT_MINOR_NEST, arena);
         let edges = pretty_seq_doc(edges, "[", None, "]", ",", PRETTY_INDENT_MINOR_NEST, arena);

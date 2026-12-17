@@ -8,7 +8,9 @@ use crate::eval::graph::plan::{label_filter_matches, LabelFilter};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{BindingsName, EdgeDirection, GElemBinding, GElemRef, GraphVarIndex, Value};
+use partiql_value::{
+    BindingsName, EdgeDirection, GElemBinding, GElemRef, GraphPayload, GraphVarIndex, Value,
+};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -110,9 +112,8 @@ impl EvalExpr for EvalGraphElementCall {
                 )),
                 None => Value::Null,
             },
-            // An unbound argument gives the null value (§8.2 GR 2)a), §8.4 GR 2)a)). So does an
-            // edge with no ends, which only a graph edited by hand has: an implementation
-            // choice, since SQL/PGQ graphs are always well formed.
+            // An unbound argument gives the null value (§8.2 GR 2)a), §8.4 GR 2)a)). Every
+            // edge of a built graph has ends.
             ElementFn::IsDirected => match first.edge_ends() {
                 Some(ends) => Value::Boolean(ends.direction == EdgeDirection::Directed),
                 None => Value::Null,
@@ -136,10 +137,7 @@ impl EvalExpr for EvalGraphElementCall {
             // whose value is MISSING is present. A payload built by PartiQL never holds one, as
             // tuple construction drops it; one built by a caller may.
             ElementFn::PropertyExists(name) => match first.elem() {
-                Some(_) => Value::Boolean(match first.payload() {
-                    Some(Value::Tuple(tuple)) => tuple.get(name).is_some(),
-                    _ => false,
-                }),
+                Some(_) => Value::Boolean(first.payload().is_some_and(|p| p.has_field(name))),
                 None => Value::Null,
             },
             // The arguments are unconditional singletons (§8.5, §8.6 SR 1), so each is bound.
@@ -274,13 +272,13 @@ mod tests {
             .collect();
         let outer = DatumTupleRef::Empty;
         let mut mb = MatchBindings::new(&g, &declared, &outer);
-        mb.bind("a", GElemRef::Node(GNodeId(0)));
-        mb.bind("b", GElemRef::Node(GNodeId(1)));
-        mb.bind("c", GElemRef::Node(GNodeId(2)));
-        mb.bind("d", GElemRef::Node(GNodeId(3)));
-        mb.bind("e", GElemRef::Edge(GEdgeId(0)));
-        mb.bind("f", GElemRef::Edge(GEdgeId(1)));
-        mb.bind("g", GElemRef::Edge(GEdgeId(2)));
+        mb.bind("a", GElemRef::Node(GNodeId::new(0)));
+        mb.bind("b", GElemRef::Node(GNodeId::new(1)));
+        mb.bind("c", GElemRef::Node(GNodeId::new(2)));
+        mb.bind("d", GElemRef::Node(GNodeId::new(3)));
+        mb.bind("e", GElemRef::Edge(GEdgeId::new(0)));
+        mb.bind("f", GElemRef::Edge(GEdgeId::new(1)));
+        mb.bind("g", GElemRef::Edge(GEdgeId::new(2)));
         let args = vars
             .iter()
             .map(|i| {
@@ -305,7 +303,7 @@ mod tests {
         let declared: Vec<String> = ["x", "p", "q"].iter().map(|s| s.to_string()).collect();
         let outer = DatumTupleRef::Empty;
         let mut mb = MatchBindings::new(&g, &declared, &outer);
-        mb.bind("x", GElemRef::Node(GNodeId(0)));
+        mb.bind("x", GElemRef::Node(GNodeId::new(0)));
         mb.bind_path(1, 2);
         let run = |var: usize| {
             let call = EvalPathLength::new(declared[var].clone(), GraphVarIndex(var));
@@ -402,9 +400,9 @@ mod tests {
 
     #[test]
     fn all_different_small_and_large() {
-        let nodes = |ids: &[usize]| {
+        let nodes = |ids: &[u32]| {
             ids.iter()
-                .map(|i| GElemRef::Node(GNodeId(*i)))
+                .map(|i| GElemRef::Node(GNodeId::new(*i)))
                 .collect::<Vec<_>>()
         };
         assert!(all_different(&mut nodes(&[0, 1])));
@@ -414,9 +412,9 @@ mod tests {
         assert!(all_different(&mut nodes(&[0, 1, 2, 3, 4, 5, 6, 7, 8])));
         assert!(!all_different(&mut nodes(&[8, 1, 2, 3, 4, 5, 6, 7, 8])));
         let mut mixed = nodes(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        mixed.push(GElemRef::Edge(GEdgeId(0)));
+        mixed.push(GElemRef::Edge(GEdgeId::new(0)));
         assert!(all_different(&mut mixed));
-        mixed.push(GElemRef::Node(GNodeId(5)));
+        mixed.push(GElemRef::Node(GNodeId::new(5)));
         assert!(!all_different(&mut mixed));
     }
 }

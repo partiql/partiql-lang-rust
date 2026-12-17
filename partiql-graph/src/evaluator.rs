@@ -592,7 +592,7 @@ pub(crate) mod count_tests {
     };
     use crate::simple_graph::engine::SimpleGraphEngine;
     use crate::test_host::TestHost;
-    use partiql_value::{EdgeDirection, GraphBuilder, GraphIndex, SimpleGraph};
+    use partiql_value::{EdgeDirection, GraphBuilder, SimpleGraph};
     use std::rc::Rc;
 
     pub(crate) fn node(label: Option<&str>) -> NodeFilter<StringGraphTypes> {
@@ -699,8 +699,7 @@ pub(crate) mod count_tests {
         host: &TestHost,
     ) -> (Option<usize>, crate::stats::MatchStats, Option<String>) {
         let graph = Rc::new(graph);
-        let index = Rc::new(GraphIndex::build(&graph));
-        let engine = SimpleGraphEngine::new(graph, index, host);
+        let engine = SimpleGraphEngine::new(graph, host);
         let evaluator = GraphEvaluator::new(engine);
         let rows = match evaluator.eval(&matcher) {
             Value::Bag(b) => Some(b.len()),

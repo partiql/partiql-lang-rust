@@ -32,7 +32,7 @@ use crate::refs::RoutineRef;
 use crate::rel::{Collation, ExclusionItem, JoinType, Nulls, Order, Rel, RelOp, RelType};
 use crate::rex::{Comparison, MapEntry, Quantifier, Rex, RexOp, SubqueryTest};
 use partiql_types::{PartiqlShape, Static, StructConstraint, StructType};
-use partiql_value::{Graph, SimpleGraph, Value};
+use partiql_value::{EdgeDirection, GElemRef, Graph, SimpleGraph, Value};
 use std::collections::HashMap;
 
 /// Graphs already printed in one dump, by address, with the number they were printed under;
@@ -725,64 +725,55 @@ fn write_value(out: &mut String, v: &Value, seen: &mut SeenGraphs) {
 
 /// A simple graph: each node and edge by index with its labels (sorted, escaped) and value,
 /// then every directed and undirected connection as `(from -[edge]-> to)` / `(a -[edge]- b)`,
-/// so graphs that differ in labels or connectivity print differently. A label the graph's
-/// interner does not know prints as `<label #key>` (the interner's
-/// 1-based key) instead of panicking; a key from another interner that happens to be in range
-/// prints as that label, which cannot be detected here.
+/// so graphs that differ in labels or connectivity print differently.
 fn write_graph(out: &mut String, g: &SimpleGraph, seen: &mut SeenGraphs) {
-    let elem = |out: &mut String, seen: &mut SeenGraphs, i: usize, e: &partiql_value::GElem| {
-        let mut labels: Vec<String> = e
-            .labels
-            .0
-            .iter()
-            .map(|l| match g.labels.try_resolve(&l.0) {
-                Some(name) => format!("{name:?}"),
-                None => format!("<label #{}>", l.0.into_inner()),
-            })
-            .collect();
-        labels.sort_unstable();
+    let t = g.topology();
+    let elem = |out: &mut String, seen: &mut SeenGraphs, i: usize, e: GElemRef| {
+        let labels: Vec<String> = t.label_names(e).map(|name| format!("{name:?}")).collect();
         let _ = write!(out, "{i} [{}] ", labels.join(", "));
-        match &e.value {
+        match g.payload(e) {
             Some(x) => write_value(out, x, seen),
             None => out.push('_'),
         }
     };
-    let list =
-        |out: &mut String, seen: &mut SeenGraphs, name: &str, es: &[partiql_value::GElem]| {
-            let _ = write!(out, "{name}: [");
-            for (i, e) in es.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                elem(out, seen, i, e);
-            }
-            out.push(']');
-        };
-    let links = |out: &mut String,
-                 name: &str,
-                 ts: &[(
-        partiql_value::GNodeId,
-        partiql_value::GEdgeId,
-        partiql_value::GNodeId,
-    )],
-                 arrow: &str| {
+    let list = |out: &mut String, seen: &mut SeenGraphs, name: &str, es: Vec<GElemRef>| {
         let _ = write!(out, "{name}: [");
-        for (i, (a, e, b)) in ts.iter().enumerate() {
+        for (i, e) in es.into_iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = write!(out, "({} -[{}]{arrow} {})", a.0, e.0, b.0);
+            elem(out, seen, i, e);
+        }
+        out.push(']');
+    };
+    let links = |out: &mut String, name: &str, direction: EdgeDirection, arrow: &str| {
+        let _ = write!(out, "{name}: [");
+        let ends = t
+            .edges()
+            .filter_map(|e| Some((e, t.ends(e)?)))
+            .filter(|(_, ends)| ends.direction == direction);
+        for (i, (e, ends)) in ends.enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(
+                out,
+                "({} -[{}]{arrow} {})",
+                ends.from.index(),
+                e.index(),
+                ends.to.index()
+            );
         }
         out.push(']');
     };
     out.push('{');
-    list(out, seen, "nodes", &g.nodes);
+    list(out, seen, "nodes", t.nodes().map(GElemRef::Node).collect());
     out.push_str(", ");
-    list(out, seen, "edges", &g.edges);
+    list(out, seen, "edges", t.edges().map(GElemRef::Edge).collect());
     out.push_str(", ");
-    links(out, "directed", &g.g_dir, "->");
+    links(out, "directed", EdgeDirection::Directed, "->");
     out.push_str(", ");
-    links(out, "undirected", &g.g_undir, "-");
+    links(out, "undirected", EdgeDirection::Undirected, "-");
     out.push('}');
 }
 
