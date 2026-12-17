@@ -11,7 +11,7 @@ use crate::eval::graph::plan::{
 };
 use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
 use crate::eval::graph::string_graph::StringGraphTypes;
-use crate::eval::EvalContext;
+use crate::eval::{EvalContext, GraphWork};
 use delegate::delegate;
 use indexmap::IndexSet;
 use lasso::Rodeo;
@@ -32,6 +32,9 @@ pub struct SimpleGraphEngine<'o> {
     pub(crate) stats: MatchStats,
     /// The most work allowed.
     limit: usize,
+    /// The work counter of the whole query, when the engine runs inside one: its limit then
+    /// applies to the work of every graph match of the query together.
+    shared: Option<&'o GraphWork>,
     /// The path pattern being matched or joined, from 0, and the number of path patterns.
     pattern: Cell<(usize, usize)>,
     /// Why matching stopped, if it did.
@@ -56,6 +59,7 @@ impl<'o> SimpleGraphEngine<'o> {
             index,
             stats: MatchStats::default(),
             limit: usize::MAX,
+            shared: None,
             pattern: Cell::new((0, 1)),
             stopped: Cell::new(None),
             binder: Rodeo::default().into(),
@@ -70,6 +74,22 @@ impl<'o> SimpleGraphEngine<'o> {
         self
     }
 
+    /// This engine spending `work`, the counter of the query it runs in, when there is one.
+    /// Its limit replaces the engine's own.
+    pub(crate) fn with_work(mut self, work: Option<&'o GraphWork>) -> Self {
+        if let Some(work) = work {
+            self.limit = work.limit();
+        }
+        self.shared = work;
+        self
+    }
+
+    /// The work the limit applies to: the query's, or this engine's own.
+    fn used(&self) -> usize {
+        self.shared
+            .map_or_else(|| self.stats.work.get(), GraphWork::used)
+    }
+
     /// The error that stopped matching, if any.
     pub(crate) fn stop_error(&self) -> Option<EvaluationError> {
         Some(match self.stopped.get()? {
@@ -82,6 +102,9 @@ impl<'o> SimpleGraphEngine<'o> {
                 pattern: pattern + 1,
                 patterns,
             },
+            StopReason::InvalidPlan(what) => {
+                EvaluationError::IllegalState(format!("invalid graph pattern plan: {what}"))
+            }
         })
     }
 
@@ -291,7 +314,11 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
             return Err(Stop);
         }
         MatchStats::add(&self.stats.work, units);
-        if self.stats.work.get() > self.limit {
+        let over = match self.shared {
+            Some(work) => !work.charge(units),
+            None => self.stats.work.get() > self.limit,
+        };
+        if over {
             return Err(self.over_limit());
         }
         Ok(())
@@ -302,7 +329,7 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
     }
 
     fn reserve_product(&self, a: usize, b: usize) -> Result<(), Stop> {
-        if product_exceeds(self.stats.work.get(), a, b, self.limit) {
+        if product_exceeds(self.used(), a, b, self.limit) {
             return Err(self.over_limit());
         }
         Ok(())
@@ -311,6 +338,31 @@ impl GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_> {
     fn too_large(&self) -> Stop {
         let (pattern, patterns) = self.pattern.get();
         self.stop(StopReason::TooLarge { pattern, patterns })
+    }
+
+    fn invalid_plan(&self, what: &'static str) -> Stop {
+        self.stop(StopReason::InvalidPlan(what))
+    }
+
+    fn check_node(
+        &self,
+        spec: &NodeMatch<SimpleGraphTypes>,
+        node: &GNodeId,
+        ctx: &dyn EvalContext,
+    ) -> Result<bool, Stop> {
+        MatchStats::add(&self.stats.node_checks, 1);
+        self.charge(1)?;
+        Ok(self.node_matches(&spec.binder, &spec.spec, node, ctx))
+    }
+
+    fn count_stored(&self, entries: usize) {
+        MatchStats::add(&self.stats.entries_stored, entries);
+    }
+
+    fn note_depth(&self, depth: usize) {
+        if depth > self.stats.max_depth.get() {
+            self.stats.max_depth.set(depth);
+        }
     }
 
     fn count_join_row_built(&self) {
@@ -349,25 +401,56 @@ impl GraphFilter<SimpleGraphTypes> for SimpleGraphEngine<'_> {
         bindings
     }
 
-    fn filter_elements<'e>(
+    fn filter_bound<'e>(
         &self,
-        binders: &[BindSpec<SimpleGraphTypes>],
-        elements: impl Iterator<Item = GraphElement<'e, SimpleGraphTypes>>,
+        singles: &[(
+            &BindSpec<SimpleGraphTypes>,
+            GraphElement<'e, SimpleGraphTypes>,
+        )],
+        groups: &[(
+            &BindSpec<SimpleGraphTypes>,
+            Vec<GraphElement<'e, SimpleGraphTypes>>,
+        )],
         spec: &ValueFilter,
         ctx: &dyn EvalContext,
-    ) -> bool {
-        match spec {
-            ValueFilter::Always => true,
-            ValueFilter::Filter(exprs) => {
-                let resolver = self.binder.borrow();
-                let names = binders.iter().map(|b| resolver.resolve(&b.0));
-                let elements = elements.map(|elt| match elt {
-                    GraphElement::Node(node_id) => ElementRef::Node(*node_id),
-                    GraphElement::Edge(edge_id) => ElementRef::Edge(*edge_id),
-                });
-                self.filter_matches(exprs, names.zip(elements), ctx)
-            }
+    ) -> bool
+    where
+        SimpleGraphTypes: 'e,
+    {
+        let ValueFilter::Filter(exprs) = spec else {
+            return true;
+        };
+        // Evaluating a WHERE binds every declared variable, so it costs one unit for each, and
+        // each element of a group's list one more.
+        let entries = groups.iter().fold(self.declared.len().max(1), |n, (_, e)| {
+            n.saturating_add(e.len())
+        });
+        if self.charge(entries).is_err() {
+            return false;
         }
+        let resolver = self.binder.borrow();
+        let lists: Vec<Vec<ElementRef>> = groups
+            .iter()
+            .map(|(_, elements)| elements.iter().map(element_ref).collect())
+            .collect();
+        let mut bindings =
+            MatchBindings::new(&self.graph, self.declared, self.outer).with_index(&self.index);
+        for (binder, element) in singles {
+            bindings.bind(resolver.resolve(&binder.0), element_ref(element));
+        }
+        for ((binder, _), list) in groups.iter().zip(&lists) {
+            bindings.bind_group(resolver.resolve(&binder.0), list);
+        }
+        exprs
+            .iter()
+            .all(|expr| matches!(expr.evaluate(&bindings, ctx).as_ref(), Value::Boolean(true)))
+    }
+}
+
+fn element_ref(element: &GraphElement<'_, SimpleGraphTypes>) -> ElementRef {
+    match element {
+        GraphElement::Node(id) => ElementRef::Node(**id),
+        GraphElement::Edge(id) => ElementRef::Edge(**id),
     }
 }
 
@@ -496,5 +579,29 @@ impl SimpleGraphEngine<'_> {
                 self.filter_matches(exprs, bound, ctx)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use partiql_value::datum::DatumTupleRef;
+    use partiql_value::GraphBuilder;
+
+    #[test]
+    fn a_pattern_too_large_to_join_is_reported() {
+        let graph = Rc::new(GraphBuilder::new().build().expect("graph"));
+        let index = Rc::new(GraphIndex::build(&graph));
+        let outer = partiql_value::Tuple::new();
+        let outer = DatumTupleRef::Tuple(&outer);
+        let declared = vec![];
+        let engine = SimpleGraphEngine::new(graph, index, &declared, &outer);
+        assert!(engine.stop_error().is_none());
+        engine.set_pattern(1, 3);
+        let _ = engine.too_large();
+        assert_eq!(
+            engine.stop_error().map(|e| e.to_string()).as_deref(),
+            Some("path pattern 2 of 3 has more than 4294967295 matches, more than a graph pattern join can hold")
+        );
     }
 }

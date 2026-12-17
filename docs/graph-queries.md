@@ -25,6 +25,7 @@ the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
 - [Several path patterns](#several-path-patterns)
 - [Match modes](#match-modes)
 - [Path modes](#path-modes)
+- [Quantifiers and path modes](#quantifiers-and-path-modes)
 - [The work budget](#the-work-budget)
 - [The `(g MATCH ...)` form](#the-g-match--form)
 - [Common errors](#common-errors)
@@ -554,6 +555,10 @@ A path mode before a path pattern says which elements a match of that path may r
 - `ACYCLIC`: no node repeats.
 - `SIMPLE`: no node repeats, except that the last node may be the first.
 
+This section covers path patterns without quantifiers. For path modes with quantifiers, and
+for a path mode on part of a pattern, see
+[Quantifiers and path modes](#quantifiers-and-path-modes).
+
 Three steps from Alice along any edge give a different number of matches in each mode. The
 table comes from this query with `TRAIL` replaced by each mode:
 
@@ -634,7 +639,8 @@ FROM GRAPH_TABLE (g MATCH ACYCLIC (a WHERE a.name = 'Alice') - (b) - (c) - (d)
 ### SIMPLE
 
 `SIMPLE` allows a path that ends where it starts. With `SIMPLE`, the `TRAIL` query returns the
-same six rows. `SIMPLE` limits nodes, not edges, so the `WALK` query also keeps its rows:
+same six rows. `SIMPLE` lets the last node be the first and does not check edges, so the `WALK`
+query also keeps its rows:
 
 ```sql
 SELECT *
@@ -665,12 +671,93 @@ The element function `SAME` is not allowed in this form, so `a.name = d.name` ta
 It finds the same matches here because no two nodes of this graph share a name. The query
 returns the same six rows as the `TRAIL` example.
 
+## Quantifiers and path modes
+
+A quantifier after an edge pattern or a parenthesized path repeats it (SQL/PGQ §10.7):
+`{m,n}` repeats it from `m` to `n` times, `{n}` exactly `n` times, and `{,n}` up to `n` times.
+`*`, `+` and `{m,}` have no upper bound. Every bound is at most 1,000.
+
+From Alice, one or two `Knows` edges reach Bob and Carol:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]->{1,2} (b) COLUMNS (b.name AS b)) AS r
+```
+
+```text
+<< { 'b': 'Bob' }, { 'b': 'Carol' } >>
+```
+
+Zero repetitions bind the nodes on both sides to one node, so `{,1}` also finds Alice herself:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]->{,1} (b) COLUMNS (b.name AS b)) AS r
+```
+
+```text
+<< { 'b': 'Alice' }, { 'b': 'Bob' } >>
+```
+
+The [path modes](#path-modes) apply to quantified paths too. An unbounded quantifier needs
+`TRAIL`, `ACYCLIC` or `SIMPLE` before the path pattern, or around the quantified part, or
+`MATCH DIFFERENT EDGES`, so that the search ends:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH TRAIL (a WHERE a.name = 'Alice') -[:Knows]->* (b) COLUMNS (b.name AS b)) AS r
+```
+
+```text
+<< { 'b': 'Alice' }, { 'b': 'Bob' }, { 'b': 'Carol' } >>
+```
+
+A path mode inside parentheses applies to that part only, and to each repetition of it when the
+part is quantified:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]-> (ACYCLIC (b) -[:Knows]->{1,2} (c))
+                           COLUMNS (b.name AS b, c.name AS c)) AS r
+```
+
+```text
+<< { 'b': 'Bob', 'c': 'Carol' } >>
+```
+
+### Group variables
+
+A variable under a quantifier binds the list of its elements, in path order. In `COLUMNS` and
+in the `WHERE` clauses outside the quantifier, use it in an aggregate: `COUNT`, `SUM`, `AVG`,
+`MIN`, `MAX`, `ANY`, `SOME` or `EVERY`, with `DISTINCT` if you want. Each aggregate reads one
+variable's list for each match:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[k:Knows]->{1,2} (b)
+                           COLUMNS (b.name AS b, COUNT(k.since) AS hops, MIN(k.since) AS earliest)) AS r
+```
+
+```text
+<<
+  { 'b': 'Bob', 'hops': 1, 'earliest': 2019 },
+  { 'b': 'Carol', 'hops': 2, 'earliest': 2019 }
+>>
+```
+
+Over no repetitions, `COUNT` is 0 and the other aggregates are `NULL`, as in SQL. In the
+`(g MATCH ...)` form, a group variable is the list of its elements' payloads, `NULL` for an
+element with none:
+
+```sql
+SELECT m.k FROM (g MATCH (a WHERE a.name = 'Alice') -[k:Knows]->{2} (b)) AS m
+```
+
+```text
+<< { 'k': [ { 'since': 2019 }, { 'since': 2021 } ] } >>
+```
+
 ## The work budget
 
 A graph pattern can have many more matches than the graph has elements. To keep a query from
-running too long, each evaluation of a graph match has a work budget, `max_graph_bindings`. Work
-is counted in units: nodes tested, edges read, paths kept, element `WHERE` clauses evaluated,
-and join rows built and probed. The default is 1,000,000 units
+running too long, each query has a work budget for its graph matching, `max_graph_bindings`.
+Work is counted in units: nodes tested, edges read, paths kept, element `WHERE` clauses
+evaluated, join rows built and probed, and the lists that aggregates read. The default is 1,000,000 units
 (`partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS`).
 
 `BasicContext::with_max_graph_bindings` returns a `GraphLimitContext` that wraps the
@@ -696,18 +783,30 @@ SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a:Person), (b:Person), (c:Person
 ```
 
 ```text
-path pattern 2 of 3 used more than 30 units of graph matching work (max_graph_bindings)
+the query's graph matching passed its limit of 30 units of work (max_graph_bindings) at path pattern 2 of 3
 ```
 
 With a budget of 1,000 the same query gives `<< { 'n': 27 } >>`.
 
-The error is `EvaluationError::GraphBindingLimitExceeded`. It is fatal: the query stops in both
+The error is `EvaluationError::GraphBindingLimitExceeded`, or
+`EvaluationError::GraphAggregateLimitExceeded` when an aggregate over a group variable passes
+the limit. Both are fatal: the query stops in both
 `Strict` and `Permissive` mode, since its result would be incomplete. `EvaluationError::is_fatal`
-returns `true` for it. To fix it, make the pattern more selective with labels and `WHERE`
+returns `true` for them. To fix it, make the pattern more selective with labels and `WHERE`
 clauses, share variables between path patterns, or raise the budget.
 
-The budget is per evaluation of a graph match, not per query. A `GRAPH_TABLE` that reads an
-earlier `FROM` item runs once per row of that item, with the whole budget each time.
+The budget is per query. A `GRAPH_TABLE` in a subquery, or one that reads an earlier `FROM`
+item and runs once per row of it, spends the same budget each time. With a budget of 40, two
+path patterns of people fit once, giving `<< { 'n': 9 } >>`, but three rows of them do not:
+
+```sql
+SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (b:Person) COLUMNS (1 AS k)) AS r
+```
+
+```text
+the query's graph matching passed its limit of 40 units of work (max_graph_bindings) at path pattern 2 of 2
+```
+
 `usize::MAX` is in effect no limit; use it only for trusted queries. `0` allows no work.
 
 If you have your own `EvalContext`, override `EvalContext::max_graph_bindings`, or wrap the
@@ -759,8 +858,8 @@ How it differs from `GRAPH_TABLE`:
 - It returns payloads, not columns. You cannot write `COLUMNS`.
 - Its variables are payloads, not elements, so the element functions and predicates are not
   allowed. Use `GRAPH_TABLE` for them.
-- Patterns, labels, directions, several path patterns, match modes, path modes and the work
-  budget work the same way.
+- Patterns, labels, directions, several path patterns, match modes, quantifiers, path modes
+  and the work budget work the same way. Aggregates over group variables are `GRAPH_TABLE` only.
 - An element `WHERE` that names any variable other than its own reads `MISSING` for it, so it
   matches nothing, with no error. For example,
   `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. Put such a condition in
@@ -783,7 +882,10 @@ All but the last error come from planning (`LogicalPlanner::lower`), before the 
 | `GRAPH_TABLE (g MATCH (a) -[k WHERE k.since > a.age]-> (b) ...)` | ``Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern `` | Write `MATCH (a) -[k]-> (b) WHERE k.since > a.age`. |
 | `COLUMNS (a IS DIRECTED AS d)`, with `a` a node | ``argument 1 of IS DIRECTED must be an edge variable, but `a` is a node variable `` | Pass an edge variable. |
 | `COLUMNS (ELEMENT_ID(p.name) AS i)` | ``argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is a path `` | Pass the variable, `ELEMENT_ID(p)`. |
-| `COLUMNS (COUNT(p.name) AS n)` | `Not yet implemented: aggregate functions in GRAPH_TABLE COLUMNS` | Aggregate in the outer `SELECT`. |
+| `MATCH (p:Person) COLUMNS (COUNT(p.name) AS n)` | ``an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)` `` | Aggregate in the outer `SELECT`, or over a group variable. |
+| `MATCH (a) -[k:Knows]->{1,2} (b) COLUMNS (k.since AS s)` | ``variable `k` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(k.id)` `` | Aggregate it, as in `MIN(k.since) AS s`. |
+| `MATCH (a) -[:Knows]->* (b)` | ``the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}` `` | Write `MATCH TRAIL (a) -[:Knows]->* (b)`. |
+| `MATCH (a) -[:Knows]->{1,1001} (b)` | `the graph pattern quantifier bound 1001 is above the limit of 1000` | Use a bound of at most 1,000. |
 | `('not a graph' MATCH (x))` | ``Illegal State: expected a graph, found `STRING` `` in `Strict` mode; `MISSING` in `Permissive` mode | Bind a graph value. |
 
 Two more things to check when a query returns fewer rows than you expect:
@@ -794,5 +896,5 @@ Two more things to check when a query returns fewer rows than you expect:
 
 ## Coming soon
 
-Quantifiers such as `->{1,3}`, path modes over quantified patterns, and path variables such as
-`p = (a) -> (b)` are coming soon.
+Questioned paths such as `(a) -> (b)?`, search prefixes such as `ANY SHORTEST`, and path
+variables such as `p = (a) -> (b)` are coming soon.

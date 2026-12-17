@@ -1,7 +1,7 @@
 use itertools::Itertools;
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use delegate::delegate;
 use petgraph::algo::toposort;
@@ -79,7 +79,22 @@ impl EvalPlan {
 
     /// Executes the plan while mutating its state by changing the inputs and outputs of plan
     /// operators.
+    ///
+    /// Every graph pattern the plan matches, in subqueries and lateral items too, spends one
+    /// budget of [`EvalContext::max_graph_bindings`] for the whole query: the [`GraphWork`] of
+    /// `ctx`, or a new one when no context above it has one.
     pub fn execute(&self, ctx: &dyn EvalContext) -> Result<Evaluated, EvalErr> {
+        if ctx.graph_work().is_none() {
+            let query = QueryContext {
+                inner: ctx,
+                work: GraphWork::new(ctx.max_graph_bindings()),
+            };
+            return self.execute_in(&query);
+        }
+        self.execute_in(ctx)
+    }
+
+    fn execute_in(&self, ctx: &dyn EvalContext) -> Result<Evaluated, EvalErr> {
         // We are only interested in DAGs that can be used as execution plans, which leads to the
         // following definition.
         // A DAG is a directed, cycle-free graph G = (V, E) with a denoted root node v0 ∈ V such
@@ -203,18 +218,112 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
         fatal
     }
 
-    /// The most work one evaluation of a graph pattern may do before it stops with
-    /// [`EvaluationError::GraphBindingLimitExceeded`]. Work is counted in units: nodes tested,
-    /// edges read, paths kept, element WHERE clauses evaluated, and join rows built and probed
-    /// (a joined row costs one unit per path pattern in it). A node scan, as in `MATCH (x)`,
-    /// costs up to 2 units per node: one to test it and one to keep it.
+    /// The most work the graph patterns of one query may do, together, before it stops with
+    /// [`EvaluationError::GraphBindingLimitExceeded`], or with
+    /// [`EvaluationError::GraphAggregateLimitExceeded`] when an aggregate over a group passes it;
+    /// both are fatal ([`EvaluationError::is_fatal`]). Work is counted in units: nodes tested,
+    /// edges read, paths kept (a path costs its length), element WHERE clauses evaluated, and
+    /// join rows built and probed (a joined row costs one unit per path pattern in it). A node
+    /// scan, as in `MATCH (x)`, costs up to 2 units per node: one to test it and one to keep it.
     ///
-    /// The budget is per evaluation of a graph match, not per query: a graph match evaluated
-    /// once per row of an enclosing query, as in `FROM t, GRAPH_TABLE (t.g MATCH ...)`, gets
-    /// the whole budget for each row. `usize::MAX` is in effect no limit, for trusted callers
-    /// only; `0` allows no work.
+    /// The budget is per query: graph matches in subqueries and lateral items, as in
+    /// `FROM t, GRAPH_TABLE (t.g MATCH ...)`, share it through [`EvalContext::graph_work`].
+    /// `usize::MAX` is in effect no limit, for trusted callers only; `0` allows no work.
     fn max_graph_bindings(&self) -> usize {
         DEFAULT_MAX_GRAPH_BINDINGS
+    }
+
+    /// The work counter that every graph pattern of the current query spends, so that nested
+    /// and lateral graph matches share one budget. [`EvalPlan::execute`] creates it when no
+    /// context above it has one; a wrapping context passes it on from the context it wraps.
+    fn graph_work(&self) -> Option<&GraphWork> {
+        None
+    }
+}
+
+/// The work the graph patterns of one query have done, against one limit.
+#[derive(Debug)]
+pub struct GraphWork {
+    used: Cell<usize>,
+    limit: usize,
+}
+
+impl GraphWork {
+    /// A counter with `limit` as its most work: `usize::MAX` is in effect no limit, and `0`
+    /// allows no work.
+    pub fn new(limit: usize) -> Self {
+        GraphWork {
+            used: Cell::new(0),
+            limit,
+        }
+    }
+
+    /// Spends `units`, and returns whether the work is still within the limit. A total that
+    /// does not fit in `usize` counts as past it.
+    pub(crate) fn charge(&self, units: usize) -> bool {
+        match self.used.get().checked_add(units) {
+            Some(total) => {
+                self.used.set(total);
+                total <= self.limit
+            }
+            None => {
+                self.used.set(usize::MAX);
+                self.limit == usize::MAX
+            }
+        }
+    }
+
+    /// Whether the work has passed the limit.
+    pub fn exceeded(&self) -> bool {
+        self.used.get() > self.limit
+    }
+
+    /// The work spent so far.
+    pub fn used(&self) -> usize {
+        self.used.get()
+    }
+
+    /// The most work allowed.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+/// The context of one query: `inner`, with the query's [`GraphWork`].
+#[derive(Debug)]
+struct QueryContext<'c> {
+    inner: &'c dyn EvalContext,
+    work: GraphWork,
+}
+
+impl SessionContext for QueryContext<'_> {
+    delegate! {
+        to self.inner {
+            fn system_context(&self) -> &SystemContext;
+            fn user_context(&self, name: &str) -> Option<&dyn Any>;
+        }
+    }
+}
+
+impl Bindings<Value> for QueryContext<'_> {
+    fn get<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>> {
+        self.inner.get(name)
+    }
+}
+
+impl EvalContext for QueryContext<'_> {
+    delegate! {
+        to self.inner {
+            fn add_error(&self, error: EvaluationError);
+            fn has_errors(&self) -> bool;
+            fn errors(&self) -> Vec<EvaluationError>;
+            fn max_graph_bindings(&self) -> usize;
+            fn has_fatal_error(&self) -> bool;
+        }
+    }
+
+    fn graph_work(&self) -> Option<&GraphWork> {
+        Some(&self.work)
     }
 }
 
@@ -255,7 +364,9 @@ impl<'u> BasicContext<'u> {
 }
 
 /// A context that is `C` with its own [`EvalContext::max_graph_bindings`]. Build one with
-/// [`BasicContext::with_max_graph_bindings`].
+/// [`BasicContext::with_max_graph_bindings`]. The limit takes effect when a query starts
+/// with this context; inside a query that already counts its graph work (a context whose
+/// [`EvalContext::graph_work`] is set), the query's limit applies.
 #[derive(Debug)]
 pub struct GraphLimitContext<C> {
     inner: C,
@@ -298,6 +409,7 @@ impl<C: EvalContext> EvalContext for GraphLimitContext<C> {
             fn add_error(&self, error: EvaluationError);
             fn has_errors(&self) -> bool;
             fn errors(&self) -> Vec<EvaluationError>;
+            fn graph_work(&self) -> Option<&GraphWork>;
             fn has_fatal_error(&self) -> bool;
         }
     }
@@ -380,6 +492,99 @@ impl EvalContext for NestedContext<'_> {
             fn errors(&self) -> Vec<EvaluationError>;
             fn has_fatal_error(&self) -> bool;
             fn max_graph_bindings(&self) -> usize;
+            fn graph_work(&self) -> Option<&GraphWork>;
         }
+    }
+}
+
+#[cfg(test)]
+mod graph_work_tests {
+    use super::GraphWork;
+
+    #[test]
+    fn graph_work_counts_against_one_limit() {
+        let work = GraphWork::new(10);
+        assert!(work.charge(4));
+        assert!(work.charge(6));
+        assert!(!work.charge(1));
+        assert_eq!(work.used(), 11);
+        // A total that does not fit never wraps; under the largest limit, in effect none, it
+        // stays within it.
+        let work = GraphWork::new(usize::MAX);
+        assert!(work.charge(usize::MAX));
+        assert!(work.charge(1));
+        assert_eq!(work.used(), usize::MAX);
+        let work = GraphWork::new(usize::MAX - 1);
+        assert!(work.charge(usize::MAX - 1));
+        assert!(!work.charge(2));
+        // 0 allows no work.
+        let work = GraphWork::new(0);
+        assert!(work.charge(0));
+        assert!(!work.charge(1));
+    }
+}
+
+#[cfg(test)]
+mod query_context_tests {
+    use super::*;
+
+    /// A context whose `errors` returns a copy, so it overrides `has_fatal_error`.
+    #[derive(Debug)]
+    struct CopyingContext {
+        sys: SystemContext,
+        errors: RefCell<Vec<EvaluationError>>,
+    }
+
+    impl SessionContext for CopyingContext {
+        fn system_context(&self) -> &SystemContext {
+            &self.sys
+        }
+        fn user_context(&self, _name: &str) -> Option<&dyn Any> {
+            None
+        }
+    }
+
+    impl Bindings<Value> for CopyingContext {
+        fn get<'a>(&'a self, _name: &BindingsName<'_>) -> Option<Cow<'a, Value>> {
+            None
+        }
+    }
+
+    impl EvalContext for CopyingContext {
+        fn add_error(&self, error: EvaluationError) {
+            self.errors.borrow_mut().push(error);
+        }
+        fn has_errors(&self) -> bool {
+            !self.errors.borrow().is_empty()
+        }
+        // A copy: the errors stay recorded.
+        fn errors(&self) -> Vec<EvaluationError> {
+            self.errors
+                .borrow()
+                .iter()
+                .map(|e| EvaluationError::IllegalState(e.to_string()))
+                .collect()
+        }
+        fn has_fatal_error(&self) -> bool {
+            self.errors.borrow().iter().any(EvaluationError::is_fatal)
+        }
+    }
+
+    #[test]
+    fn the_query_context_keeps_its_callers_fatal_error_check() {
+        let inner = CopyingContext {
+            sys: SystemContext {
+                now: partiql_value::DateTime::from_system_now_utc(),
+            },
+            errors: RefCell::new(vec![EvaluationError::IllegalState("not fatal".into())]),
+        };
+        let query = QueryContext {
+            inner: &inner,
+            work: GraphWork::new(DEFAULT_MAX_GRAPH_BINDINGS),
+        };
+        for _ in 0..3 {
+            assert!(!query.has_fatal_error());
+        }
+        assert_eq!(inner.errors.borrow().len(), 1);
     }
 }
