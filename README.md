@@ -11,6 +11,9 @@
 A Rust implementation of [PartiQL][partiql], a SQL-compatible query language that also works with
 nested and semi-structured data.
 
+The conformance badges count the PartiQL conformance suite and part of the extended test data, which covers behavior
+beyond the specification (see [Extended Tests](partiql-conformance-tests/README.md#extended-tests)).
+
 ```sql
 SELECT e.name, p.title
 FROM employees AS e, e.projects AS p
