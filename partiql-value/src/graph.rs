@@ -270,8 +270,9 @@ pub enum EdgeDirection {
 ///
 /// The fields other than that order are public. A graph edited through them still compares,
 /// hashes and orders correctly and without panicking; when an edit makes the kept order stale,
-/// each comparison and hash sorts the elements again. Only graphs from [`GraphBuilder`] are
-/// sure to be well formed.
+/// each comparison and hash sorts the elements again. Rebuilding the graph with
+/// [`GraphBuilder`] restores the kept order. Only graphs from [`GraphBuilder`] are sure to be
+/// well formed.
 pub struct SimpleGraph {
     pub nodes: Vec<GElem>,
     pub edges: Vec<GElem>,
