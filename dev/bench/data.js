@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797462671878,
+  "lastUpdate": 1797466199751,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -70075,6 +70075,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 17955,
             "range": "± 39",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "122423248+XuechunHHH@users.noreply.github.com",
+            "name": "Xuechun Hua",
+            "username": "XuechunHHH"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e8c5dece4ed64d5b82df86d9c2a427ae86daa520",
+          "message": "feat(graph): quantifiers, path modes on parts, group variables and their aggregates, and one graph budget per query (#860)\n\n* feat(value): graph values keep element ids, compare, hash, order and serialize structurally (#843)\n\n* feat(value): graph element ids, GraphBuilder, and structural graph equality\n\nGraphs keep each node's and edge's caller id. GraphBuilder and\nSimpleGraph::try_from_spec build graphs and return an error for a\nduplicate id (nodes and edges share one id space) or an unknown\nendpoint; from_spec is deprecated. The Ion $graph:: decoder goes\nthrough the builder, so malformed literals are errors, not panics.\n\nGraph equality, hashing and ordering are structural and agree with\neach other: elements sorted by id, labels sorted, and payloads compared\nwith nulls equal, NaN equal, and numbers by value. Serde uses the shape\nof the Ion graph literal. Graph pretty-printing, Ion encoding of a\ngraph, and ordering a huge float against a decimal no longer panic.\n\nThe serde tests of partiql-value now run in `make test` and CI.\n\n* fix(value): keep NULL and MISSING apart in graphs; compare floats exactly\n\n- Graph payloads keep NULL and MISSING apart at every depth: they are\n  unequal, hash apart, and never order Equal.\n- A float is an exact decimal in the graph order only when\n  Decimal::from_f64 converts back to the same float, so 1.0 and\n  1.0 + 1ulp, or 1e-30 and 2e-30, stay apart. Every number goes\n  through one View, with no fallback case.\n- Value::cmp orders a float beyond the decimal range by its sign, so\n  the order stays transitive.\n- EdgeDirection is #[non_exhaustive]. from_spec is deprecated since\n  0.16.0. The rustdoc covers the serde shape and the equality\n  exceptions.\n- New tests cover edge payloads, edge label order, and serde errors for\n  hand-edited graphs.\n\n* refactor(extension-ion): report graph encoding as UnsupportedType\n\nDrop the new IonEncodeError::Unsupported variant and return the existing UnsupportedType(\"graph\"). The graph decode error tests match on the error variant.\n\n* docs(changelog): shorten graph entries and add a Deprecated section\n\n* feat(graph): GRAPH_TABLE correlation names and COLUMNS, element references, a shared graph analysis pass, and correlated graph WHERE (#852)\n\n* test(partiql): run graph snapshot tests in a given mode and assert exact error messages\n\n* test(partiql): run the payload snapshot tests in the (g MATCH ...) form\n\n* feat(ast,ast-passes): analyze graph matches in a shared pass: element variables, reference degrees and COLUMNS names\n\n* feat(logical)!: give graph matches an output shape and mark element variable references\n\n* fix(eval,logical-planner): let graph pattern WHERE clauses read earlier FROM items\n\n* feat(parser): accept a correlation name after GRAPH_TABLE (...)\n\n* feat(logical-planner)!: lower GRAPH_TABLE COLUMNS and reject GRAPH_TABLE without COLUMNS\n\n* feat(eval): evaluate GRAPH_TABLE COLUMNS once per match\n\n* docs(changelog): add GRAPH_TABLE COLUMNS, graph WHERE correlation fix and breaking changes\n\n* refactor(logical)!: make GraphMatchExpr and GraphColumn non-exhaustive, with constructors\n\n* refactor(ast-passes)!: mark the graph analysis types non-exhaustive and document them\n\n* fix(ast-passes): report GRAPH_TABLE without COLUMNS and non-local WHERE references as unsupported SQL/PGQ features\n\n* fix(ast-passes,logical-planner): treat graph variables that differ only in case as one variable\n\n* test(eval,partiql): cover properties of a payload that is not a struct, and document MISSING for absent properties\n\n* test(ast-passes,partiql): cover aggregates in a graph pattern WHERE, and MATCH over a graph from an earlier FROM item\n\n* docs(changelog): shorten the graph entries and note GraphMatchExpr::new and the WHERE name lookup\n\n* feat(graph): ELEMENT_ID, IS LABELED, SAME, ALL_DIFFERENT and PROPERTY_EXISTS in GRAPH_TABLE; the % wildcard needs a label (#856)\n\n* feat(ast,parser): parse ELEMENT_ID, SAME, ALL_DIFFERENT and PROPERTY_EXISTS\n\nThe four reserved words now parse into a GraphElementCall node, with the\narguments as expressions so that the graph analysis pass can check them.\nSAME and ALL_DIFFERENT need at least two arguments. Planning and irgen\nreport them as not yet implemented.\n\n* feat(parser)!: parse x IS [NOT] LABELED <label expression>\n\nLABELED is non-reserved, so `SELECT x IS LABELED A FROM t` could read as a\nlabel test or as `x IS LABELED` with the alias `A`. The lexer wrapper that\njoins IGNORE NULLS now also joins IS LABELED and IS NOT LABELED into one\ntoken, and the predicate takes the label expression of a pattern.\n\nBREAKING CHANGE: `(x IS LABELED)` in a pattern, a label named LABELED, is\nnow a syntax error. Write `(x:LABELED)`.\n\n* feat(ast-passes): check the arguments of graph element functions\n\nEach argument of ELEMENT_ID, SAME, ALL_DIFFERENT, PROPERTY_EXISTS and\nIS LABELED must name an element variable of the GRAPH_TABLE (SQL/PGQ\n§10.10); the error names the kind of a wrong argument, never its value.\nEach must be a single element, even inside an aggregate (§6.6 SR 1, §8.3\nSR 1, §8.5 and §8.6 SR 1, §8.8 SR 2). In the (g MATCH ...) form, whose\nvariables bind to payloads, element functions are an error.\n\n* fix(logical,logical-planner,eval)!: make the label wildcard % need a label\n\nSQL/PGQ §9.4 SR 2)b) and NOTE 58: a label set satisfies `%` only when it is\nnot empty. `%` lowered to the same filter as no label, so `(x:%)` matched\nelements with no labels. It now lowers to a new LabelFilter::AnyLabel;\nleaving the label out still matches every element.\n\nBREAKING CHANGE: `%` no longer matches an element with no labels. To match\nany element, leave out the label.\n\n* feat(value,eval): let expressions reach the element behind a graph variable\n\nRefTupleView gains graph_element, with a default of no element, so that the\ngraph element functions can read what a variable is bound to without the\nelement ever becoming a value. GElemBinding borrows the graph and exposes\nthe element's id, labels and payload. The bindings of a match implement it\nby variable index, and a dynamic tuple view forwards it. The engine's two\nlabel-matching recursions become one shared function.\n\n* feat(logical,logical-planner,eval): evaluate graph element functions in GRAPH_TABLE\n\nELEMENT_ID, IS [NOT] LABELED, SAME, ALL_DIFFERENT and PROPERTY_EXISTS now\nlower to ValueExpr::GraphElementCall, with each argument as the index of a\ndeclared variable, and evaluate in COLUMNS and pattern WHERE clauses\n(SQL/PGQ §6.6, §8.3, §8.5, §8.6, §8.8). ELEMENT_ID returns the caller's id\nas a string; an unbound argument gives NULL; PROPERTY_EXISTS tests whether\nthe payload has the attribute, whatever its value. GraphMatchExpr carries\nthe variables in declaration order so the indexes match the evaluator's\nbindings. Outside a GRAPH_TABLE the functions are an error.\n\n* refactor(parser,value,eval,logical-planner): tidy graph element functions after review\n\nRename the token joiner to KeywordJoinLexer, since it now joins IS LABELED\ntoo. Drop MatchBindings::element and GElemBinding::labels, which nothing\nused; order GElemRef so ALL_DIFFERENT sorts without a fallback key; name\nthe inline-argument limit; treat a bound element with no id as an internal\nerror rather than NULL; keep one planner map of element references. Add\ntests for quoted variable names, label case, IS LABELED precedence and\nexact syntax errors.\n\n* docs(changelog): add graph element functions, the % wildcard fix and the IS LABELED parse change\n\n* feat(graph): several path patterns joined by hash, a graph adjacency index, edge predicates, DIFFERENT EDGES, and a work budget (#859)\n\n* test(graph): compare graph match results as bags\n\nGraph matches have no order (SQL/PGQ §9.1). The graph test harness now sorts\na result bag by Value's total order before printing it, assert_rows compares\nagainst the expected literal as a bag, and the evaluator's unit tests compare\nbags as multisets. Three snapshots are re-recorded in sorted order; each old\nand new snapshot was checked to be equal as a bag.\n\n* feat(value): add GraphIndex, per-node adjacency and edge ends for a graph\n\nGraphIndex lists each node's edges by direction (out, in, undirected) and by\nedge label, and each edge's ends, so that expanding a node reads only its own\nedges and IS DIRECTED / IS SOURCE OF can look an edge up directly. It holds\nonly element ids, so other engines can share it. A graph edited by hand never\nmakes it panic: bad triples are skipped and such an edge has no ends.\n\nGElemBinding gains with_index and edge_ends. Nothing uses them yet.\n\n* perf(eval): expand graph paths through the adjacency index\n\nA path pattern now starts at the nodes that match its first node and extends\neach partial path from its last node, reading only that node's edges from the\ngraph's index, by direction and, for a named edge label, by label. Repeated\nvariables and the TRAIL, ACYCLIC and SIMPLE path modes are checked as each\nstep is added. This replaces a full scan of every edge per step and the\ncartesian join of neighboring steps. Results are the same bags.\n\nThe index is built once per graph value and cached by the match, outside the\nvalue, so a match evaluated once per row of an enclosing query builds it\nonce. The engine counts the nodes it tests, the steps it reads and the paths\nit keeps; tests check those counts rather than timings.\n\n* fix(logical-planner)!: plan consecutive node and edge patterns without panicking\n\nTwo consecutive node patterns bind one node (SQL/PGQ §4.7.3 NOTE 17): their\nlabels and WHERE clauses both apply, and they may name at most one variable.\nTwo consecutive edge patterns get a node between them (G047). The parts of a\npath pattern, such as a parenthesized path after an edge, now always join\ninto one path, and the WHERE of a parenthesized path applies to all of it.\n\nBefore, (a)(b), (a)-[e]->(b)(c) and -[e]->-[f]-> panicked; a parenthesized\npath after an edge, or a filtered parenthesized path with several parts,\nfailed an assertion in debug builds and lost a part in release builds.\n\nBREAKING CHANGE: two node patterns next to each other with different\nvariables are NotYetImplemented (G046), and a path mode on part of a path\npattern, such as (TRAIL (a)-[e]->(b))-[f]->(c), is NotYetImplemented (G049);\nrelease builds used to apply or drop that inner mode.\n\n* fix(ast-passes)!: a node and an edge variable cannot share a name\n\nSQL/PGQ §10.4 SR 5: the name of a node variable is not the name of an edge\nvariable of the same graph pattern. The graph pass now reports it in both the\nGRAPH_TABLE and (g MATCH ...) forms. Another graph pattern, such as one in a\nsubquery or another FROM item, may still use the name for the other kind.\n\nThe pass also checks §10.4 SR 3: a variable that several path patterns\ndeclare joins them, so none may declare it under a quantifier. Quantifiers do\nnot lower yet, so this is groundwork.\n\nBREAKING CHANGE: (x)-[x]->(y) is now an error. It returned rows that bound x\nto a node; rename one of the variables.\n\n* feat(logical,logical-planner,eval): several path patterns in one MATCH, and match modes\n\nA MATCH may now hold several comma-separated path patterns. Each is matched on\nits own, and the results are joined on the variables they share, or crossed\nwhen they share none (SQL/PGQ §4.7.6, §10.4 GR 6 and 7). The join is a hash\njoin keyed by element identity; it takes path patterns that share a variable\nfirst, and keeps the written order in its output. The graph pattern's WHERE\napplies to the joined match (GR 9b).\n\nREPEATABLE ELEMENTS is accepted and is the default. DIFFERENT EDGES drops a\nmatch that binds one edge at two positions, anonymous edges included (GR 4\nand 8).\n\npartiql-logical gains PathPatternMatch::Graph with GraphPatternMatch and\nMatchMode, and GraphPatternMatch::join_plan, which gives the join order and\nkeys so that other engines can share them. One path pattern with no match\nmode keeps today's plan.\n\n* feat(eval)!: stop a graph pattern after max_graph_bindings units of work\n\nA graph pattern now counts its work: each node it tests, each edge it reads\nfrom the index, each path it keeps, each row it puts in a join's hash table,\nand each joined row as it is emitted. Past EvalContext::max_graph_bindings,\nby default 1,000,000, it stops with GraphBindingLimitExceeded, which names\nthe path pattern by its position (\"path pattern 2 of 3\"), never the data. A\ncross product is checked before it is built, with checked arithmetic, so no\ncount wraps on 32-bit targets. 0 turns the limit off.\n\nThe error is fatal: execute checks every error it takes from the context and\nstops on a fatal one in either mode, so a PERMISSIVE query, or one with a\ncontext of its own, still stops. A path pattern with more matches than a join\ncan index stops with GraphTooLarge, also fatal.\n\nBasicContext::with_max_graph_bindings wraps a context with its own limit; no\nexisting type gains a field.\n\nBREAKING CHANGE: a graph query that does more than 1,000,000 units of work\nnow fails. Raise the limit with BasicContext::with_max_graph_bindings, or\nnarrow the pattern.\n\n* feat(parser,ast-passes,logical,eval)!: IS DIRECTED, IS SOURCE OF and IS DESTINATION OF\n\ne IS [NOT] DIRECTED (SQL/PGQ §8.2) and v IS [NOT] SOURCE OF e and\nv IS [NOT] DESTINATION OF e (§8.4) now parse and work inside GRAPH_TABLE, in\nCOLUMNS and pattern WHERE clauses. They read an edge's ends from the graph's\nindex. An undirected edge has no source or destination, a directed self-loop\nhas its node as both, and an unbound argument gives NULL.\n\nThe lexer joins the keywords into one token each, as it does IS LABELED, so\nthat a following name is not read as an alias; SOURCE and OF join only as\nunquoted words. The graph pass checks that IS DIRECTED takes an edge variable\nand the other two a node and then an edge.\n\nBREAKING CHANGE: (x IS DIRECTED), a node with a label named DIRECTED, is now\na syntax error. Write (x:DIRECTED).\n\n* docs(ast,logical,value): document graph element call fields and GElemRef variants\n\n* docs(changelog): several path patterns, edge predicates, the graph binding limit and planner fixes\n\nAlso shorten the IS LABELED entry and drop the section list from the element\nfunctions entry.\n\n* fix(eval,logical): charge graph work by width, and let a plan run again after the limit\n\nReview of the graph binding limit found two gaps.\n\n- Work grew with the width of a pattern without being charged: a kept path\n  is copied, a joined row has one slot per path pattern, a join key reads a\n  path up to its position, and a WHERE binds every declared variable. Each\n  now costs that many units, and building output rows is linear in a row's\n  width. join_plan no longer recomputes each pattern's names in nested loops.\n- A flag on the bound match that skipped work after the limit outlived one\n  execute, so running the plan again gave MISSING with no error. The match now\n  checks the context for a fatal error instead, and EvalContext::errors\n  documents that it takes the errors it returns.\n\nAlso tests for a rerun, path modes on one edge, IS NOT DESTINATION OF, the\npredicates on an edge with no ends, and the limit stopping a path expansion\nand a hash join in PERMISSIVE mode.\n\n* chore(graph): step 4 review leftovers\n\nTighten the step 4 tests and messages: nested graph patterns in a path are an\nIllegalState error, the E19 message names u32::MAX, the budget test charges an\nedge WHERE, and the limit tests compare messages in both modes. Rustdoc for the\nwork weighting and the join plan constructors, and CHANGELOG wording.\n\n* feat(ast-passes): check graph pattern quantifiers and aggregates over group variables\n\nThe graph pass now checks, in both forms, that quantifier bounds are at most\n1000, that an unbounded quantifier sits inside TRAIL, ACYCLIC or SIMPLE or under\nDIFFERENT EDGES and repeats at least one edge, that a path pattern cannot match\nan empty path, and that a variable under a quantifier is not declared again in\nits path pattern. An aggregate in a graph pattern must aggregate exactly one\ngroup variable, bounded where it is read; the analysis records each one.\n\n* feat(eval): one graph work budget per query\n\nEvalPlan::execute gives the query one GraphWork counter, which every graph match\nspends, in subqueries and lateral items too, so nesting can no longer multiply\nthe limit. A context passes the counter on through EvalContext::graph_work;\nNestedContext and GraphLimitContext delegate it, and a caller's context needs no\nchange.\n\n* feat(logical): plan quantified paths and inner path modes as groups\n\nA path pattern with a quantifier, or with a path mode on a parenthesized part,\nlowers to PathPatternMatch::Group: a tree of PathGroups, each with its parts,\npath mode, WHERE and quantifier. A quantified edge repeats (() -[e]-> ()), and\nevery edge gets a node pattern on each side. PathGroup::check repeats the\npass's quantifier rules for plans built another way. Evaluation does not run\ngroups yet, and aggregates over group variables are not lowered yet.\n\n* feat(eval): search quantified paths and path modes depth first\n\nA path pattern planned as a group compiles to a flat program of node tests,\nedge steps, and group entries and exits, which an iterative depth-first search\nruns over the adjacency index, with an undo log and an explicit stack of\nchoices. Quantifiers repeat a group from its lower to its upper bound, each\nrepetition binding its variables anew; TRAIL, ACYCLIC and SIMPLE apply within\neach instance of the group that declares them, and DIFFERENT EDGES to the whole\npath. Paths are stored reduced, once each, and charged per entry. A group\nvariable binds the list of its elements in path order; in the (g MATCH ...)\nform it is the list of their payloads. Evaluation planning checks every group\nagain and refuses one the planner could not have built.\n\n* feat(graph): aggregates over group variables in GRAPH_TABLE\n\nAn aggregate over a variable declared under a quantifier, such as SUM(e.w),\nlowers to a collection aggregate over ValueExpr::GraphGroup: its argument once\nfor each element of the group, in path order. It works in COLUMNS, the graph\npattern WHERE, and a parenthesized WHERE, which sees its own repetition only;\nCOUNT of no repetition is 0 and SUM is NULL. Reading a group's list costs its\nlength in graph work. In the (g MATCH ...) form an aggregate in a WHERE clause\nis an error, where it used to reach the GROUP BY lowering.\n\n* feat(eval): DIFFERENT EDGES over group variables, with its check charged\n\nUnder MATCH DIFFERENT EDGES each path pattern's search rejects an edge repeated\nin its own path, which makes unbounded quantifiers finite there. The check\nafter the join compares every edge of a match, the elements of group variables\nand anonymous edges included, and now spends one unit of graph work per edge.\n\n* docs(changelog): graph quantifiers, path modes on parts, group aggregates and the query budget\n\n* fix(graph): review fixes for quantified searches\n\n- A variable bound in two repetitions at one vertex is listed twice, so group\n  aggregates and reduced matches count every elementary binding (§9.6 GR 14).\n- Storing a path charges every log entry before it is copied, and each slot's\n  first position is kept, so join keys find it in one step.\n- Each aggregate over a group charges its list, with a fatal\n  GraphAggregateLimitExceeded past the limit.\n- Groups nest at most 256 deep, in the pass and in the plan check, which also\n  refuses a quantified root and an edge without a node on each side.\n- Building a search program is charged, and finds slots by hash.\n\n* test(graph): PR review fixes for quantified searches\n\n- Tests for a hand-built group refused at planning, the nesting cap at 256\n  and 257 in both forms and modes, a GRAPH_TABLE in a COLUMNS subquery sharing\n  the budget, aggregates over missing payloads, a stored MISSING payload in a\n  group list, and SUM(DISTINCT) lowering.\n- Work is asserted within one charge of the limit through a test context that\n  exposes the query's GraphWork, and limit errors are compared in full in\n  both modes.\n- Property tests use graphs of up to 6 nodes and 10 edges and {1,3} for\n  per-repetition and nested modes.\n- Past the limit an aggregate's list is empty, so it adds no error of its own.\n- search.rs: an explicit WALK arm, an invalid-plan error for a bad edge choice,\n  a named head position, and Option for unbound first positions. Rustdoc on\n  PathElement and Quantifier; CHANGELOG entries trimmed and the aggregate\n  changes marked breaking.\n\n* fix(eval): review round 1 for the per-query graph budget\n\n- QueryContext forwards has_fatal_error, so a caller's override survives the\n  per-query wrapper; a test checks a context whose errors() returns a copy.\n- The limit errors name the query's limit and where it was passed.\n- GraphWork::charge is crate-private.\n- CHANGELOG: the budget entry says it covers the whole query, and the new\n  entries link this PR.\n\n* fix(graph): review round 2 for quantified searches\n\n- A parenthesized WHERE in a search reads its repetition's log in one pass,\n  charged for its length before it runs.\n- The unbounded-quantifier error explains a path mode inside the repeated\n  part, which bounds one repetition only.\n- An aggregate with no node id is an IllegalState error, not a sentinel key.\n- GROUP BY and group aggregates share one list of aggregate names.\n- Tests: a group aggregate in STRICT and PERMISSIVE mode, NULL and absent\n  properties skipped, and the WHERE's charge on a chain.\n- Docs and CHANGELOG: the limit doc names both limit errors, and the\n  quantifier entry says \"such as\".\n\n* fix(graph): review round 3 follow-ups\n\n- A parenthesized WHERE in a search sizes its tables to the variables it sees,\n  not every binder of the program, and charges them.\n- A node or edge pattern that plans as another part is an IllegalState error\n  instead of being dropped.\n- The expansion TODO no longer mentions quantifiers, which plan as groups.\n\n* fix(graph): review round on the main merge\n\n- Keep main's partiql-tests submodule commit; the merge had kept the old one.\n- PathPatternBinding::bound indexes slots directly, one step per name, and\n  its callers charge the names and slots before reading them. A name the\n  program does not have is an invalid-plan error.\n- PathPatternNodes::names uses the Slot alias; GraphWork drops a\n  non_exhaustive that had no effect.\n\n* docs(graph): quantifiers, path modes, group variables and the per-query budget\n\nThe graph query guide gains a section on quantifiers, path modes on parts,\ngroup variables and their aggregates, each with a runnable example. The budget\nsection describes the per-query budget and the new error text, the error table\nlists the new errors, and Coming soon keeps what remains out of scope.",
+          "timestamp": "2026-12-16T15:54:27-08:00",
+          "tree_id": "0da3ed56532f92c7bca76ea1d82165b6213f8285",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/e8c5dece4ed64d5b82df86d9c2a427ae86daa520"
+        },
+        "date": 1797466197362,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 568363,
+            "range": "± 3654",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 883804,
+            "range": "± 3432",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 849748,
+            "range": "± 2337",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 880215,
+            "range": "± 2552",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 852111,
+            "range": "± 3992",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 881194,
+            "range": "± 4029",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 860205,
+            "range": "± 2594",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 889749,
+            "range": "± 2326",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 852629,
+            "range": "± 3264",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 881739,
+            "range": "± 2659",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1116396,
+            "range": "± 3683",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1439612,
+            "range": "± 4349",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1997946,
+            "range": "± 6199",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1269184,
+            "range": "± 4988",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1601518,
+            "range": "± 5320",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2168779,
+            "range": "± 6623",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4193,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 39923,
+            "range": "± 168",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 78418,
+            "range": "± 265",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1218,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 16559,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 33867,
+            "range": "± 200",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 51978,
+            "range": "± 264",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 815531,
+            "range": "± 2531",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1650481,
+            "range": "± 5808",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 13635848,
+            "range": "± 253819",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 85047329,
+            "range": "± 472392",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 167051905,
+            "range": "± 450133",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 503880652,
+            "range": "± 7821492",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 424461574,
+            "range": "± 570721",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 8295,
+            "range": "± 50",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2482,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 293,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 622,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1878,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5575,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14610,
+            "range": "± 52",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21855,
+            "range": "± 102",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 17772,
+            "range": "± 85",
             "unit": "ns/iter"
           }
         ]
