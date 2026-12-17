@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797466339734,
+  "lastUpdate": 1797467010735,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -70603,6 +70603,270 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 15442,
             "range": "± 16",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "122423248+XuechunHHH@users.noreply.github.com",
+            "name": "Xuechun Hua",
+            "username": "XuechunHHH"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "94def7c10d3470a14242957d621164496e3d46f4",
+          "message": "fix(value): hash nested Ion values with the variant prefix (#868)\n\n* fix(value): hash nested Ion values with the variant prefix\n\nBelow the first lowered level, `Lowered` lowered inner Ion values in\nplace, so they hashed as the values they lower to, without the rank and\ntag that `canonical::value_hash` writes for a variant. Each nested\nvariant now has its own entry in `Lowered`, and so its own\n`Kind::Variant` node in the forest.\n\nThe tag is now one named constant, `canonical::VARIANT_LOWERED`, which\nboth hash paths write. Hashes of values without variants are unchanged.\n\n* fix(value): lower nested Ion values in place, keeping their nodes\n\nRound 1 of review. `Lowered` kept a boxed copy of every nesting level, so\nthe memory it held grew with the square of the depth. It now lowers each\nnested variant in place, as `deep_lower` did on main, and records the\nreplaced value's address. The forest gives that value its own\n`Kind::Variant` node, so the hash keeps the variant prefix. Such a node\nhashes with `canonical::VARIANT_RANK`, and orders after every other kind\nbut before a variant that failed to lower.\n\nTests pin the exact bytes for Ion `[1]` and the tag of an element that\nfails to lower, and compare and hash a 3,000-level Ion list. The pinned\ndigest's comment says it guards only against accidental changes.",
+          "timestamp": "2026-12-16T16:08:37-08:00",
+          "tree_id": "19e400f6bc0927310d772f7c1178462d9cad6bdb",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/94def7c10d3470a14242957d621164496e3d46f4"
+        },
+        "date": 1797467008421,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 500755,
+            "range": "± 1670",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 777042,
+            "range": "± 1767",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 746433,
+            "range": "± 3734",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 772150,
+            "range": "± 2662",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 748000,
+            "range": "± 1675",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 774049,
+            "range": "± 2617",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 755004,
+            "range": "± 1286",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 781096,
+            "range": "± 1630",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 748610,
+            "range": "± 1534",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 774939,
+            "range": "± 1722",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 982255,
+            "range": "± 2104",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1264840,
+            "range": "± 3635",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1756195,
+            "range": "± 3676",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1117011,
+            "range": "± 2790",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1412431,
+            "range": "± 2938",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1897944,
+            "range": "± 5096",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3835,
+            "range": "± 27",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 35324,
+            "range": "± 87",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 70113,
+            "range": "± 157",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1096,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14742,
+            "range": "± 52",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 30098,
+            "range": "± 78",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 46090,
+            "range": "± 142",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 718539,
+            "range": "± 1676",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1456731,
+            "range": "± 3015",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12072027,
+            "range": "± 18045",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 75043820,
+            "range": "± 554590",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 147548118,
+            "range": "± 422280",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 487303374,
+            "range": "± 5080829",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 380963359,
+            "range": "± 448659",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7407,
+            "range": "± 39",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2198,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 230,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 551,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1958,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 6806,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 17563,
+            "range": "± 47",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 24941,
+            "range": "± 36",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 21347,
+            "range": "± 43",
             "unit": "ns/iter"
           }
         ]
