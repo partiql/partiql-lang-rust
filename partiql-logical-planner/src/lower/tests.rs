@@ -1517,84 +1517,6 @@ fn datetime_literals_lower_to_values() {
     }
 }
 
-#[test]
-fn malformed_datetime_literals_are_literal_errors() {
-    for expr in [
-        "DATE '2023-02-29'",
-        // a year divisible by 100 but not by 400 is not a leap year
-        "DATE '1900-02-29'",
-        "DATE '2021-2-28'",
-        "TIME '24:00:00'",
-        "TIME '12:30:45-00:00'",
-        "TIME '12:30:45+18:01'",
-        "TIME WITH TIME ZONE '12:30:45'",
-        "TIME WITHOUT TIME ZONE '12:30:45+05:00'",
-        "TIMESTAMP '2021-02-28T12:30:45'",
-        // an empty fraction, a field out of range, a short offset
-        "TIME '12:30:45.'",
-        "TIME '12:60:00'",
-        "TIME '12:30:60'",
-        "TIME '12:30:45+05:60'",
-        "TIME '12:30:45+5:00'",
-    ] {
-        let errs = lower_item(expr).expect_err(expr);
-        assert_matches!(
-            errs.as_slice(),
-            [AstTransformError::Literal { .. }],
-            "{expr}"
-        );
-    }
-}
-
-#[test]
-fn ampersand_lowers_to_bitwise_and() {
-    let lowered = lower_item("5 & 3").expect("lower");
-    assert_matches!(
-        lowered,
-        ValueExpr::BinaryExpr(logical::BinaryOp::BitwiseAnd, _, _)
-    );
-}
-
-// The text's fraction is cut at its ninth digit: digits past the ninth never round up.
-#[test]
-fn datetime_literal_fraction_past_nine_digits_is_cut() {
-    use partiql_value::DateTime;
-    for (expr, (h, m, s, nanos)) in [
-        ("TIME '12:30:45.1234567895'", (12, 30, 45, 123_456_789)),
-        ("TIME (9) '12:30:45.1234567895'", (12, 30, 45, 123_456_789)),
-        ("TIME (9) '00:00:00.9999999995'", (0, 0, 0, 999_999_999)),
-    ] {
-        assert_eq!(
-            lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}")),
-            ValueExpr::Lit(Box::new(logical::Lit::DateTime(DateTime::from_hms_nano(
-                h, m, s, nanos
-            )))),
-            "{expr}"
-        );
-    }
-}
-
-// A datetime literal's precision out of range is a literal error that names only the type word;
-// a text that is no value is one that quotes the text as written, a `'` doubled.
-#[test]
-fn datetime_literal_errors() {
-    for (expr, literal, error) in [
-        (
-            "TIME (10) '12:30:45'",
-            "TIME",
-            "the precision of a datetime literal is one integer from 0 to 9",
-        ),
-        ("DATE 'it''s'", "DATE 'it''s'", "not a DATE"),
-    ] {
-        let errs = lower_item(expr).expect_err(expr);
-        assert_matches!(
-            errs.as_slice(),
-            [AstTransformError::Literal { literal: l, error: e }] if l == literal && e == error,
-            "{expr}: {errs:?}"
-        );
-    }
-}
-
 // Path variables follow the element variables, each with its path pattern; PATH_LENGTH
 // lowers to its path variable by index, and the pattern's plan does not change.
 #[test]
@@ -1743,6 +1665,84 @@ fn graph_groups_pass_the_search_check() {
             group.check(1_000, 256, different_edges),
             Ok(()),
             "`{pattern}`"
+        );
+    }
+}
+
+#[test]
+fn malformed_datetime_literals_are_literal_errors() {
+    for expr in [
+        "DATE '2023-02-29'",
+        // a year divisible by 100 but not by 400 is not a leap year
+        "DATE '1900-02-29'",
+        "DATE '2021-2-28'",
+        "TIME '24:00:00'",
+        "TIME '12:30:45-00:00'",
+        "TIME '12:30:45+18:01'",
+        "TIME WITH TIME ZONE '12:30:45'",
+        "TIME WITHOUT TIME ZONE '12:30:45+05:00'",
+        "TIMESTAMP '2021-02-28T12:30:45'",
+        // an empty fraction, a field out of range, a short offset
+        "TIME '12:30:45.'",
+        "TIME '12:60:00'",
+        "TIME '12:30:60'",
+        "TIME '12:30:45+05:60'",
+        "TIME '12:30:45+5:00'",
+    ] {
+        let errs = lower_item(expr).expect_err(expr);
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::Literal { .. }],
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn ampersand_lowers_to_bitwise_and() {
+    let lowered = lower_item("5 & 3").expect("lower");
+    assert_matches!(
+        lowered,
+        ValueExpr::BinaryExpr(logical::BinaryOp::BitwiseAnd, _, _)
+    );
+}
+
+// The text's fraction is cut at its ninth digit: digits past the ninth never round up.
+#[test]
+fn datetime_literal_fraction_past_nine_digits_is_cut() {
+    use partiql_value::DateTime;
+    for (expr, (h, m, s, nanos)) in [
+        ("TIME '12:30:45.1234567895'", (12, 30, 45, 123_456_789)),
+        ("TIME (9) '12:30:45.1234567895'", (12, 30, 45, 123_456_789)),
+        ("TIME (9) '00:00:00.9999999995'", (0, 0, 0, 999_999_999)),
+    ] {
+        assert_eq!(
+            lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}")),
+            ValueExpr::Lit(Box::new(logical::Lit::DateTime(DateTime::from_hms_nano(
+                h, m, s, nanos
+            )))),
+            "{expr}"
+        );
+    }
+}
+
+// A datetime literal's precision out of range is a literal error that names only the type word;
+// a text that is no value is one that quotes the text as written, a `'` doubled.
+#[test]
+fn datetime_literal_errors() {
+    for (expr, literal, error) in [
+        (
+            "TIME (10) '12:30:45'",
+            "TIME",
+            "the precision of a datetime literal is one integer from 0 to 9",
+        ),
+        ("DATE 'it''s'", "DATE 'it''s'", "not a DATE"),
+    ] {
+        let errs = lower_item(expr).expect_err(expr);
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::Literal { literal: l, error: e }] if l == literal && e == error,
+            "{expr}: {errs:?}"
         );
     }
 }
