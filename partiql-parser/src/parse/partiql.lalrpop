@@ -3,6 +3,7 @@ use crate::error::ParseError;
 
 use lalrpop_util as lpop;
 
+use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use partiql_ast::ast;
@@ -23,6 +24,8 @@ use crate::parse::parse_util::{
     int_literal,
     is_i64_min_magnitude,
     in_rhs,
+    graph_path_count,
+    graph_quantifier_bound,
     unescape_quoted_ident,
     unescape_string,
     check_window_function,
@@ -544,23 +547,30 @@ GraphPathMode: ast::GraphPathMode = {
 
 #[inline]
 GraphPathSearchPrefix: (ast::GraphPathSearchPrefix, Option<ast::GraphPathMode>) = {
-    // TODO handle invalid number parse
     <lo:@L> "ALL" <mode:GraphPathModePrefix?> <hi:@R>
         => (ast::GraphPathSearchPrefix::All, mode),
     <lo:@L> "ANY" <mode:GraphPathModePrefix?> <hi:@R>
         => (ast::GraphPathSearchPrefix::Any, mode),
-    <lo:@L> "ANY" <k:"Int"> <mode:GraphPathModePrefix?> <hi:@R>
-        => (ast::GraphPathSearchPrefix::AnyK(std::num::NonZeroU32::new(k.parse().unwrap()).unwrap()), mode),
+    <lo:@L> "ANY" <k:GraphPathCount> <mode:GraphPathModePrefix?> <hi:@R>
+        => (ast::GraphPathSearchPrefix::AnyK(k), mode),
     <lo:@L> "ALL" "SHORTEST" <mode:GraphPathModePrefix?> <hi:@R>
         => (ast::GraphPathSearchPrefix::AllShortest, mode),
     <lo:@L> "ANY" "SHORTEST" <mode:GraphPathModePrefix?> <hi:@R>
         => (ast::GraphPathSearchPrefix::AnyShortest, mode),
-    <lo:@L> "SHORTEST" <k:"Int"> <mode:GraphPathModePrefix?> <hi:@R>
-        => (ast::GraphPathSearchPrefix::ShortestK(std::num::NonZeroU32::new(k.parse().unwrap()).unwrap()), mode),
-    <lo:@L> "SHORTEST" <k:"Int"?> <mode:GraphPathModePrefix?> "GROUP" <hi:@R>
-        => (ast::GraphPathSearchPrefix::ShortestKGroup(k.and_then(|n| std::num::NonZeroU32::new(n.parse().unwrap()))), mode),
-    <lo:@L> "SHORTEST" <k:"Int"?> <mode:GraphPathModePrefix?> "GROUPS" <hi:@R>
-        => (ast::GraphPathSearchPrefix::ShortestKGroup(k.and_then(|n| std::num::NonZeroU32::new(n.parse().unwrap()))), mode),
+    <lo:@L> "SHORTEST" <k:GraphPathCount> <mode:GraphPathModePrefix?> <hi:@R>
+        => (ast::GraphPathSearchPrefix::ShortestK(k), mode),
+    <lo:@L> "SHORTEST" <k:GraphPathCount?> <mode:GraphPathModePrefix?> "GROUP" <hi:@R>
+        => (ast::GraphPathSearchPrefix::ShortestKGroup(k), mode),
+    <lo:@L> "SHORTEST" <k:GraphPathCount?> <mode:GraphPathModePrefix?> "GROUPS" <hi:@R>
+        => (ast::GraphPathSearchPrefix::ShortestKGroup(k), mode),
+}
+
+// The number of paths or groups of a path search prefix: a positive integer (SQL/PGQ 10.5 SR 2b).
+GraphPathCount: NonZeroU32 = {
+    <lo:@L> <k:"Int"> <hi:@R> =>? graph_path_count(k)
+        .map_err(|msg| lpop::ParseError::User{
+            error: ParseError::SyntaxError(msg.to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        }),
 }
 
 // 10.6
@@ -709,25 +719,39 @@ GraphParenthesizedPathPatternWhereClause: Box<ast::Expr> = {
 GraphPatternQuantifier: ast::AstNode<ast::GraphMatchQuantifier> = {
     <lo:@L> "*" <hi:@R> => state.node(ast::GraphMatchQuantifier{ lower:0, upper:None }, lo..hi),
     <lo:@L> "+" <hi:@R> => state.node(ast::GraphMatchQuantifier{ lower:1, upper:None }, lo..hi),
-    <lo:@L> "{" <k:"Int"> "}" <hi:@R> => {
-         // TODO error on invalid literal
-         let k = std::num::NonZeroU32::new(k.parse().unwrap()).unwrap();
-         state.node(ast::GraphMatchQuantifier{ lower: k.into(), upper: Some(k) }, lo..hi)
-   },
-    <lo:@L> "{" <l:"Int"?> "," <u:"Int"?> "}" <hi:@R> => {
-         // TODO error on invalid literal
-         let lower = if let Some(l) = l {
-            l.parse().unwrap()
-         } else {
-            0
+    // `{k}` is `{k,k}` (SQL/PGQ 10.7 SR 2c), so `k` must be at least 1 (SR 3a).
+    <lo:@L> "{" <k:GraphQuantifierBound> "}" <hi:@R> =>? {
+         let Some(k) = NonZeroU32::new(k) else {
+            return Err(lpop::ParseError::User{
+                error: ParseError::SyntaxError(
+                    "a fixed graph quantifier must be at least 1".to_string()
+                        .to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+            });
          };
-         let upper = if let Some(n) = u {
-            Some(std::num::NonZeroU32::new(n.parse().unwrap()).expect("non-zero upper bound"))
-         } else {
-            None
-         };
-         state.node(ast::GraphMatchQuantifier{ lower, upper }, lo..hi)
+         Ok(state.node(ast::GraphMatchQuantifier{ lower: k.into(), upper: Some(k) }, lo..hi))
    },
+    // An upper bound must be at least 1 and at least the lower bound (SQL/PGQ 10.7 SR 3a).
+    <lo:@L> "{" <l:GraphQuantifierBound?> "," <u:GraphQuantifierBound?> "}" <hi:@R> =>? {
+         let lower = l.unwrap_or(0);
+         let upper = u.map(|u| match NonZeroU32::new(u) {
+            None => Err("a graph quantifier's upper bound must be at least 1"),
+            Some(u) if lower > u.get() =>
+               Err("a graph quantifier's lower bound must not be greater than its upper bound"),
+            Some(u) => Ok(u),
+         }).transpose().map_err(|msg| lpop::ParseError::User{
+            error: ParseError::SyntaxError(
+               msg.to_string().to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+         })?;
+         Ok(state.node(ast::GraphMatchQuantifier{ lower, upper }, lo..hi))
+   },
+}
+
+// A bound of a graph pattern quantifier: an unsigned integer up to `u32::MAX` (SQL/PGQ 10.7 SR 1).
+GraphQuantifierBound: u32 = {
+    <lo:@L> <n:"Int"> <hi:@R> =>? graph_quantifier_bound(n)
+        .map_err(|msg| lpop::ParseError::User{
+            error: ParseError::SyntaxError(msg.to_located(BytePosition::from(lo)..BytePosition::from(hi)))
+        }),
 }
 
 // 10.8
