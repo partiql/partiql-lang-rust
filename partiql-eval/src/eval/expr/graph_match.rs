@@ -2,14 +2,12 @@ use crate::error::EvaluationError;
 use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::graph::binding::{ElementRef, MatchBindings};
 use crate::eval::graph::evaluator::GraphEvaluator;
-use crate::eval::graph::result::GraphElement;
+use crate::eval::graph::host::EvalHost;
 use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
-use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
 
-use crate::eval::graph::plan::{PathElement, PathGroup, PathPatternMatch};
+use crate::eval::graph::plan::PathPatternMatch;
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
-use partiql_logical::graph::bind_name::BindNameExt;
 use partiql_value::datum::RefTupleView;
 use partiql_value::{Graph, GraphIndex, SimpleGraph, Tuple, Value};
 use std::borrow::Cow;
@@ -20,6 +18,8 @@ use std::rc::{Rc, Weak};
 #[derive(Debug)]
 pub(crate) struct EvalGraphMatch {
     pub(crate) pattern: PathPatternMatch<StringGraphTypes>,
+    /// The expressions of the pattern's WHERE clauses, which its filters name by index.
+    filters: Vec<Box<dyn EvalExpr>>,
     /// The named variables of the pattern, in order of first appearance, with the path
     /// variables after the element variables.
     declared: Vec<String>,
@@ -38,9 +38,13 @@ enum GraphOutput {
 }
 
 impl EvalGraphMatch {
-    /// A match whose rows hold each named variable's payload.
-    pub(crate) fn new(pattern: PathPatternMatch<StringGraphTypes>) -> Self {
-        Self::with_output(pattern, vec![], GraphOutput::Payloads)
+    /// A match whose rows hold each named variable's payload. `filters` are the expressions of
+    /// the pattern's WHERE clauses, which its filters name by index.
+    pub(crate) fn new(
+        pattern: PathPatternMatch<StringGraphTypes>,
+        filters: Vec<Box<dyn EvalExpr>>,
+    ) -> Self {
+        Self::with_output(pattern, filters, vec![], GraphOutput::Payloads)
     }
 
     /// A `GRAPH_TABLE` match whose rows hold `columns`, evaluated once per match. `variables`
@@ -49,66 +53,31 @@ impl EvalGraphMatch {
     /// in `variables` and its path pattern; planning has checked both are in range.
     pub(crate) fn with_columns(
         pattern: PathPatternMatch<StringGraphTypes>,
+        filters: Vec<Box<dyn EvalExpr>>,
         variables: Vec<String>,
         paths: Vec<(usize, usize)>,
         columns: Vec<(String, Box<dyn EvalExpr>)>,
     ) -> Self {
-        let mut graph_match = Self::with_output(pattern, variables, GraphOutput::Columns(columns));
+        let mut graph_match =
+            Self::with_output(pattern, filters, variables, GraphOutput::Columns(columns));
         graph_match.paths = paths;
         graph_match
     }
 
     fn with_output(
         pattern: PathPatternMatch<StringGraphTypes>,
+        filters: Vec<Box<dyn EvalExpr>>,
         variables: Vec<String>,
         output: GraphOutput,
     ) -> Self {
         let mut declared = variables;
-        declared_variables(&pattern, &mut declared);
+        pattern.declare_variables(&mut declared);
         EvalGraphMatch {
             pattern,
+            filters,
             declared,
             paths: vec![],
             output,
-        }
-    }
-}
-
-/// Appends the named binders of `pattern` that `declared` does not hold yet.
-fn declared_variables(pattern: &PathPatternMatch<StringGraphTypes>, declared: &mut Vec<String>) {
-    let mut add = |name: &String| {
-        if !name.is_anon() && !declared.contains(name) {
-            declared.push(name.clone());
-        }
-    };
-    match pattern {
-        PathPatternMatch::Node(n) => add(&n.binder.0),
-        PathPatternMatch::Match(m) => {
-            let (l, e, r) = &m.binders;
-            add(&l.0);
-            add(&e.0);
-            add(&r.0);
-        }
-        PathPatternMatch::Concat(parts, _, _) => {
-            for part in parts {
-                declared_variables(part, declared);
-            }
-        }
-        PathPatternMatch::Graph(g) => {
-            for part in &g.patterns {
-                declared_variables(part, declared);
-            }
-        }
-        PathPatternMatch::Group(g) => group_variables(g, &mut add),
-    }
-}
-
-fn group_variables(group: &PathGroup<StringGraphTypes>, add: &mut impl FnMut(&String)) {
-    for element in &group.elements {
-        match element {
-            PathElement::Node(n) => add(&n.binder.0),
-            PathElement::Edge(e) => add(&e.binder.0),
-            PathElement::Group(g) => group_variables(g, add),
         }
     }
 }
@@ -126,6 +95,7 @@ impl BindEvalExpr for EvalGraphMatch {
         Ok(Box::new(BoundGraphMatch::<STRICT> {
             graph,
             pattern: self.pattern,
+            filters: self.filters,
             declared: self.declared,
             paths: self.paths,
             output: self.output,
@@ -140,6 +110,7 @@ impl BindEvalExpr for EvalGraphMatch {
 struct BoundGraphMatch<const STRICT: bool> {
     graph: Box<dyn EvalExpr>,
     pattern: PathPatternMatch<StringGraphTypes>,
+    filters: Vec<Box<dyn EvalExpr>>,
     declared: Vec<String>,
     paths: Vec<(usize, usize)>,
     output: GraphOutput,
@@ -195,24 +166,36 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
             Value::Graph(graph) => match graph.as_ref() {
                 Graph::Simple(g) => {
                     let index = self.index.index(g);
-                    let engine =
-                        SimpleGraphEngine::new(g.clone(), index.clone(), &self.declared, bindings)
-                            .with_limit(ctx.max_graph_bindings())
-                            .with_work(ctx.graph_work());
+                    let host = EvalHost {
+                        graph: g,
+                        index: &index,
+                        declared: &self.declared,
+                        filters: &self.filters,
+                        outer: bindings,
+                        ctx,
+                    };
+                    let engine = SimpleGraphEngine::new(
+                        g.clone(),
+                        index.clone(),
+                        self.declared.len(),
+                        &host,
+                    );
                     let evaluator = GraphEvaluator::new(engine);
                     let rows = match &self.output {
-                        GraphOutput::Payloads => evaluator.eval(&self.pattern, ctx),
+                        GraphOutput::Payloads => evaluator.eval(&self.pattern),
                         GraphOutput::Columns(columns) => {
-                            evaluator.eval_rows(&self.pattern, ctx, |named, groups, lengths| {
+                            evaluator.eval_rows(&self.pattern, |named, groups, lengths| {
                                 let lists: Vec<Vec<ElementRef>> = groups
                                     .iter()
-                                    .map(|(_, elements)| elements.iter().map(element_ref).collect())
+                                    .map(|(_, elements)| {
+                                        elements.iter().map(ElementRef::from).collect()
+                                    })
                                     .collect();
                                 let mut match_bindings =
                                     MatchBindings::new(g, &self.declared, bindings)
                                         .with_index(&index);
                                 for (name, element) in named {
-                                    match_bindings.bind(name, element_ref(element));
+                                    match_bindings.bind(name, ElementRef::from(element));
                                 }
                                 for ((name, _), list) in groups.iter().zip(&lists) {
                                     match_bindings.bind_group(name, list);
@@ -238,7 +221,7 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                     };
                     match evaluator.engine().stop_error() {
                         Some(error) => {
-                            ctx.add_error(error);
+                            ctx.add_error(error.into());
                             Value::Missing
                         }
                         None => rows,
@@ -265,13 +248,6 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
     }
 }
 
-fn element_ref(element: &GraphElement<'_, SimpleGraphTypes>) -> ElementRef {
-    match element {
-        GraphElement::Node(id) => ElementRef::Node(**id),
-        GraphElement::Edge(id) => ElementRef::Edge(**id),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::eval::expr::{
@@ -291,18 +267,6 @@ mod tests {
     use partiql_logical::graph::bind_name::FreshBinder;
     use partiql_value::datum::DatumTupleRef;
     use partiql_value::{tuple, BindingsName, DateTime, Value};
-
-    impl<GT: GraphTypes> From<TripleStepMatch<GT>> for PathPatternMatch<GT> {
-        fn from(value: TripleStepMatch<GT>) -> Self {
-            Self::Match(value)
-        }
-    }
-
-    impl<GT: GraphTypes> From<NodeMatch<GT>> for PathPatternMatch<GT> {
-        fn from(value: NodeMatch<GT>) -> Self {
-            Self::Node(value)
-        }
-    }
 
     pub trait ElementFilterBuilder<GT: GraphTypes> {
         fn any() -> Self;
@@ -384,7 +348,7 @@ mod tests {
 
     #[track_caller]
     fn test_graph(matcher: PathPatternMatch<StringGraphTypes>, expected: &'static str) {
-        let eval = EvalGraphMatch::new(matcher)
+        let eval = EvalGraphMatch::new(matcher, vec![])
             .bind::<false>(vec![graph_reference()])
             .expect("graph match bind");
 
@@ -427,6 +391,7 @@ mod tests {
                 matcher.into(),
                 vec![],
                 vec![],
+                vec![],
                 vec![("p".into(), property)],
             )
             .bind::<STRICT>(vec![graph_reference()])
@@ -455,6 +420,7 @@ mod tests {
         let bound = super::BoundGraphMatch::<false> {
             graph: graph_reference(),
             pattern: matcher,
+            filters: vec![],
             declared: vec![],
             paths: vec![],
             output: super::GraphOutput::Payloads,

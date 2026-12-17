@@ -1,7 +1,7 @@
 use itertools::Itertools;
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use delegate::delegate;
 use petgraph::algo::toposort;
@@ -32,6 +32,8 @@ pub(crate) mod eval_expr_wrapper;
 pub mod evaluable;
 pub mod expr;
 pub mod graph;
+
+pub use partiql_graph::{GraphWork, DEFAULT_MAX_GRAPH_BINDINGS};
 
 /// Represents a `PartiQL` evaluation query plan which is a plan that can be evaluated to produce
 /// a result. The plan uses a directed `petgraph::StableGraph`.
@@ -241,54 +243,6 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
     }
 }
 
-/// The work the graph patterns of one query have done, against one limit.
-#[derive(Debug)]
-pub struct GraphWork {
-    used: Cell<usize>,
-    limit: usize,
-}
-
-impl GraphWork {
-    /// A counter with `limit` as its most work: `usize::MAX` is in effect no limit, and `0`
-    /// allows no work.
-    pub fn new(limit: usize) -> Self {
-        GraphWork {
-            used: Cell::new(0),
-            limit,
-        }
-    }
-
-    /// Spends `units`, and returns whether the work is still within the limit. A total that
-    /// does not fit in `usize` counts as past it.
-    pub(crate) fn charge(&self, units: usize) -> bool {
-        match self.used.get().checked_add(units) {
-            Some(total) => {
-                self.used.set(total);
-                total <= self.limit
-            }
-            None => {
-                self.used.set(usize::MAX);
-                self.limit == usize::MAX
-            }
-        }
-    }
-
-    /// Whether the work has passed the limit.
-    pub fn exceeded(&self) -> bool {
-        self.used.get() > self.limit
-    }
-
-    /// The work spent so far.
-    pub fn used(&self) -> usize {
-        self.used.get()
-    }
-
-    /// The most work allowed.
-    pub fn limit(&self) -> usize {
-        self.limit
-    }
-}
-
 /// The context of one query: `inner`, with the query's [`GraphWork`].
 #[derive(Debug)]
 struct QueryContext<'c> {
@@ -326,9 +280,6 @@ impl EvalContext for QueryContext<'_> {
         Some(&self.work)
     }
 }
-
-/// The default of [`EvalContext::max_graph_bindings`].
-pub const DEFAULT_MAX_GRAPH_BINDINGS: usize = 1_000_000;
 
 #[derive(Debug)]
 pub struct BasicContext<'u> {
@@ -494,33 +445,6 @@ impl EvalContext for NestedContext<'_> {
             fn max_graph_bindings(&self) -> usize;
             fn graph_work(&self) -> Option<&GraphWork>;
         }
-    }
-}
-
-#[cfg(test)]
-mod graph_work_tests {
-    use super::GraphWork;
-
-    #[test]
-    fn graph_work_counts_against_one_limit() {
-        let work = GraphWork::new(10);
-        assert!(work.charge(4));
-        assert!(work.charge(6));
-        assert!(!work.charge(1));
-        assert_eq!(work.used(), 11);
-        // A total that does not fit never wraps; under the largest limit, in effect none, it
-        // stays within it.
-        let work = GraphWork::new(usize::MAX);
-        assert!(work.charge(usize::MAX));
-        assert!(work.charge(1));
-        assert_eq!(work.used(), usize::MAX);
-        let work = GraphWork::new(usize::MAX - 1);
-        assert!(work.charge(usize::MAX - 1));
-        assert!(!work.charge(2));
-        // 0 allows no work.
-        let work = GraphWork::new(0);
-        assert!(work.charge(0));
-        assert!(!work.charge(1));
     }
 }
 

@@ -24,7 +24,6 @@ bench = false
 partiql-value = { path = "../partiql-value", version = "0.15.*" }
 partiql-common = { path = "../partiql-common", version = "0.15.*" }
 
-ion-rs_old = { version = "0.18", package = "ion-rs" }
 ordered-float = "5"
 itertools = "0.14"
 rust_decimal = { version = "1.36.0", default-features = false, features = ["std"] }

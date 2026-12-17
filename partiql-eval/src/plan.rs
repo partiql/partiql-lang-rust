@@ -14,7 +14,7 @@ use crate::eval::expr::{
     EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalPathLength, EvalSearchedCaseExpr, EvalStringFn,
     EvalTrimFn, EvalTupleExpr, EvalVarRef,
 };
-use crate::eval::graph::plan::ValueFilter;
+use crate::eval::graph::plan::{FilterId, ValueFilter};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalPlan;
 use eval::graph::plan as physical;
@@ -33,7 +33,6 @@ use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
 use partiql_value::{Bag, GraphVarIndex, List, Tuple, Value, Variant};
 use petgraph::prelude::StableGraph;
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
 
 #[macro_export]
 macro_rules! correct_num_args_or_err {
@@ -70,6 +69,9 @@ pub struct EvaluatorPlanner<'c> {
     /// For each graph match being planned, innermost last: how many of its variables are
     /// element variables, and how many it has with its path variables.
     graph_scopes: Vec<(usize, usize)>,
+    /// For each graph match being planned, innermost last, the expressions of its WHERE
+    /// clauses, which its plan names by [`partiql_graph::FilterId`].
+    graph_filters: Vec<Vec<Box<dyn EvalExpr>>>,
 }
 
 impl From<(&str, BindError)> for PlanningError {
@@ -148,6 +150,7 @@ impl<'c> EvaluatorPlanner<'c> {
             catalog,
             errors: vec![],
             graph_scopes: vec![],
+            graph_filters: vec![],
         }
     }
 
@@ -574,19 +577,27 @@ impl<'c> EvaluatorPlanner<'c> {
                 let args = plan_args(&[value]);
                 self.graph_scopes
                     .push((variables.len() - paths.len(), variables.len()));
+                self.graph_filters.push(vec![]);
                 let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
+                let filters = self.graph_filters.pop().unwrap_or_default();
                 let expr = match (output, planned) {
                     (_, Err(e)) => Ok(self.err(e) as Box<dyn EvalExpr>),
                     (GraphMatchOutput::Payloads, Ok(pattern)) => {
-                        EvalGraphMatch::new(pattern).bind::<{ STRICT }>(args)
+                        EvalGraphMatch::new(pattern, filters).bind::<{ STRICT }>(args)
                     }
                     (GraphMatchOutput::Columns(columns), Ok(pattern)) => {
                         let columns = columns
                             .iter()
                             .map(|c| (c.name.clone(), self.plan_value::<{ STRICT }>(&c.expr)))
                             .collect();
-                        EvalGraphMatch::with_columns(pattern, variables.clone(), paths, columns)
-                            .bind::<{ STRICT }>(args)
+                        EvalGraphMatch::with_columns(
+                            pattern,
+                            filters,
+                            variables.clone(),
+                            paths,
+                            columns,
+                        )
+                        .bind::<{ STRICT }>(args)
                     }
                     _ => {
                         self.graph_scopes.pop();
@@ -1123,8 +1134,25 @@ impl<'c> EvaluatorPlanner<'c> {
         Ok(match pattern {
             logical::graph::ValueFilter::Always => physical::ValueFilter::Always,
             logical::graph::ValueFilter::Filter(exprs) => {
-                let filters = self.plan_values::<{ STRICT }, _>(exprs.iter());
-                physical::ValueFilter::Filter(filters.into_iter().map(Rc::from).collect())
+                // A WHERE may hold a graph match of its own, which plans its filters into its
+                // own table, so this match's table is found after its expressions are planned.
+                let planned = self.plan_values::<{ STRICT }, _>(exprs.iter());
+                let Some(table) = self.graph_filters.last_mut() else {
+                    return Err(PlanningError::IllegalState(
+                        "a graph WHERE outside a graph match".into(),
+                    ));
+                };
+                let mut ids = Vec::with_capacity(planned.len());
+                for expr in planned {
+                    let id = u32::try_from(table.len()).map_err(|_| {
+                        PlanningError::IllegalState(
+                            "a graph match with too many WHERE clauses".into(),
+                        )
+                    })?;
+                    table.push(expr);
+                    ids.push(FilterId(id));
+                }
+                physical::ValueFilter::Filter(ids.into_boxed_slice())
             }
             _ => {
                 return Err(PlanningError::NotYetImplemented(

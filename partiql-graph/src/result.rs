@@ -1,10 +1,12 @@
-use crate::eval::graph::plan::BindSpec;
-use crate::eval::graph::search::Slot;
-use crate::eval::graph::types::GraphTypes;
+use crate::plan::BindSpec;
+use crate::types::GraphTypes;
 use indexmap::IndexSet;
 use rustc_hash::FxBuildHasher;
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
+
+/// The index of a variable in a searched path pattern's table of binders.
+pub type Slot = u16;
 
 /// A result that is a node,edge,node.
 #[derive(Debug, Clone)]

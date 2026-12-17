@@ -1,0 +1,27 @@
+#![deny(rust_2018_idioms)]
+#![deny(clippy::all)]
+
+//! Graph pattern matching for PartiQL (SQL/PGQ): the plan of a graph pattern, the search and
+//! the joins that match it, and the budget of work they spend. An engine runs a match through
+//! [`GraphHost`], which evaluates the pattern's WHERE clauses and holds the budget.
+
+pub mod engine;
+pub mod error;
+pub mod evaluator;
+pub mod host;
+pub mod plan;
+pub mod result;
+pub(crate) mod search;
+pub mod simple_graph;
+pub(crate) mod stats;
+pub mod string_graph;
+pub mod types;
+pub mod work;
+
+pub use error::GraphError;
+pub use host::{ElementRef, GraphHost};
+pub use plan::FilterId;
+pub use work::{GraphWork, DEFAULT_MAX_GRAPH_BINDINGS};
+
+#[cfg(test)]
+pub(crate) mod test_host;

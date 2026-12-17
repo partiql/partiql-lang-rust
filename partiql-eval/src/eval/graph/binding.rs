@@ -1,31 +1,14 @@
 //! The bindings of one graph match, as the expressions of a pattern's WHERE clauses and of a
 //! `GRAPH_TABLE`'s `COLUMNS` see them.
 
+pub(crate) use partiql_graph::ElementRef;
 use partiql_value::datum::{RefFieldView, RefTupleView, TupleDatum};
 use partiql_value::{
-    BindingsName, GEdgeId, GElemBinding, GElemRef, GNodeId, GPathBinding, GraphIndex,
-    GraphVarIndex, SimpleGraph, Value,
+    BindingsName, GElemBinding, GPathBinding, GraphIndex, GraphVarIndex, SimpleGraph, Value,
 };
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::fmt::{Debug, Formatter};
-
-/// The element a variable binds to in one match. It is never a [`Value`]: expressions see an
-/// element only through its payload, or through functions that take the variable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ElementRef {
-    Node(GNodeId),
-    Edge(GEdgeId),
-}
-
-impl From<ElementRef> for GElemRef {
-    fn from(element: ElementRef) -> Self {
-        match element {
-            ElementRef::Node(id) => GElemRef::Node(id),
-            ElementRef::Edge(id) => GElemRef::Edge(id),
-        }
-    }
-}
 
 /// What a declared variable binds to where an expression is evaluated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,7 +222,7 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
 mod tests {
     use super::*;
     use partiql_value::datum::DatumTupleRef;
-    use partiql_value::{tuple, EdgeDirection, GraphBuilder};
+    use partiql_value::{tuple, EdgeDirection, GEdgeId, GElemRef, GNodeId, GraphBuilder};
 
     fn graph() -> SimpleGraph {
         GraphBuilder::default()
