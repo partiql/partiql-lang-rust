@@ -11,6 +11,35 @@ const D: EdgeDirection = EdgeDirection::Directed;
 const U: EdgeDirection = EdgeDirection::Undirected;
 const NO_LABELS: [&str; 0] = [];
 
+fn node(i: u32) -> GElemRef {
+    GElemRef::Node(GNodeId::new(i))
+}
+
+fn edge(i: u32) -> GElemRef {
+    GElemRef::Edge(GEdgeId::new(i))
+}
+
+/// The ids of the nodes and of the edges, in order.
+fn ids(g: &SimpleGraph) -> (Vec<&str>, Vec<&str>) {
+    let t = g.topology();
+    let id = |e| t.id(e).expect("id");
+    (
+        t.nodes().map(|n| id(GElemRef::Node(n))).collect(),
+        t.edges().map(|e| id(GElemRef::Edge(e))).collect(),
+    )
+}
+
+/// Each edge's ends, as node positions, and direction.
+fn ends(g: &SimpleGraph) -> Vec<(usize, usize, EdgeDirection)> {
+    let t = g.topology();
+    t.edges()
+        .map(|e| {
+            let ends = t.ends(e).expect("ends");
+            (ends.from.index(), ends.to.index(), ends.direction)
+        })
+        .collect()
+}
+
 fn hash_of<T: Hash>(t: &T) -> u64 {
     let mut h = DefaultHasher::new();
     t.hash(&mut h);
@@ -157,7 +186,7 @@ fn builder_allows_edges_before_nodes() {
         .node("b", NO_LABELS, None)
         .build()
         .unwrap();
-    assert_eq!(g.g_dir, vec![(GNodeId(0), GEdgeId(0), GNodeId(1))]);
+    assert_eq!(ends(&g), vec![(0, 1, D)]);
 }
 
 #[test]
@@ -191,21 +220,122 @@ fn from_spec_panics_on_invalid_spec() {
 #[allow(deprecated)]
 fn from_spec_still_builds() {
     let g = SimpleGraph::from_spec(spec_nodes(&["a", "b"]), spec_edges(&[("e", "a", "b")]));
-    assert_eq!(g.edges[0].id, "e");
+    assert_eq!(ids(&g).1, ["e"]);
 }
 
 #[test]
 fn ids_are_kept() {
     let g = small().build().unwrap();
-    let nodes: Vec<_> = g.nodes.iter().map(|n| n.id.as_str()).collect();
-    let edges: Vec<_> = g.edges.iter().map(|e| e.id.as_str()).collect();
+    let (nodes, edges) = ids(&g);
     assert_eq!(nodes, ["a", "b", "c"]);
     assert_eq!(edges, ["e1", "e2"]);
     let g = SimpleGraph::try_from_spec(spec_nodes(&["x", "y"]), spec_edges(&[("k", "y", "x")]))
         .unwrap();
-    assert_eq!(g.nodes[1].id, "y");
-    assert_eq!(g.edges[0].id, "k");
-    assert_eq!(g.g_dir, vec![(GNodeId(1), GEdgeId(0), GNodeId(0))]);
+    assert_eq!(ids(&g), (vec!["x", "y"], vec!["k"]));
+    assert_eq!(ends(&g), vec![(1, 0, D)]);
+}
+
+#[test]
+fn accessors_read_the_topology_and_payloads() {
+    let g = small().build().unwrap();
+    let t = g.topology();
+    assert_eq!((t.node_count(), t.edge_count(), t.label_count()), (3, 2, 3));
+    // The label table is sorted by name, and each element's labels by id, so by name.
+    let names: Vec<_> = (0..3)
+        .map(|l| t.label_name(GLabelId::new(l)).unwrap())
+        .collect();
+    assert_eq!(names, ["Admin", "Knows", "Person"]);
+    assert_eq!(
+        t.label_names(node(0)).collect::<Vec<_>>(),
+        ["Admin", "Person"]
+    );
+    assert_eq!(t.label_id("Person"), Some(GLabelId::new(2)));
+    assert_eq!(t.label_id("person"), None);
+    assert!(t.has_label(node(1), GLabelId::new(2)));
+    assert!(!t.has_label(node(2), GLabelId::new(2)));
+    assert_eq!(t.label_name(GLabelId::new(3)), None);
+    assert_eq!(g.payload(node(0)), Some(&Value::from(1)));
+    assert_eq!(g.payload(node(1)), Some(&Value::Null));
+    assert_eq!(g.payload(node(2)), None);
+    assert_eq!(g.payload(edge(0)), Some(&Value::from("x")));
+    assert_eq!(g.payloads().len(), 5);
+    // An element the graph does not have has no id, labels, ends or payload.
+    assert_eq!(t.id(node(3)), None);
+    assert_eq!(t.id(edge(2)), None);
+    assert!(t.labels(edge(9)).is_empty());
+    assert_eq!(t.ends(GEdgeId::new(2)), None);
+    assert_eq!(g.payload(node(99)), None);
+    let b = GElemBinding::of(&g, Some(node(0)));
+    assert_eq!(b.id(), Some("a"));
+    assert!(b.has_label("Admin") && !b.has_label("Knows") && b.has_any_label());
+    assert!(!GElemBinding::of(&g, Some(node(2))).has_any_label());
+    assert_eq!(b.edge_ends(), None);
+    let e = GElemBinding::of(&g, Some(edge(1)));
+    assert_eq!(e.edge_ends().map(|e| e.direction), Some(U));
+    let unbound = GElemBinding::of(&g, None);
+    assert_eq!((unbound.id(), unbound.payload()), (None, None));
+}
+
+#[test]
+fn duplicate_labels_of_an_element_count_once() {
+    let g = GraphBuilder::new()
+        .node("a", ["L", "K", "L"], None)
+        .build()
+        .unwrap();
+    assert_eq!(g.topology().labels(node(0)).len(), 2);
+    assert_equal(
+        &Graph::from(g),
+        &graph(GraphBuilder::new().node("a", ["K", "L"], None)),
+    );
+}
+
+#[test]
+fn ids_are_u32() {
+    assert_eq!(std::mem::size_of::<GNodeId>(), 4);
+    assert_eq!(std::mem::size_of::<GEdgeId>(), 4);
+    assert_eq!(std::mem::size_of::<GLabelId>(), 4);
+    assert_eq!(GNodeId::new(7).index(), 7);
+}
+
+#[test]
+fn every_count_is_checked_against_the_limit() {
+    let err = |b: GraphBuilder, limit| b.build_within(limit).unwrap_err().to_string();
+    let ok = |b: GraphBuilder, limit| b.build_within(limit).is_ok();
+    // Three elements, with ids of 3 bytes in all.
+    let three = || {
+        GraphBuilder::new()
+            .node("a", NO_LABELS, None)
+            .node("b", NO_LABELS, None)
+            .edge("e", "a", "b", ["X"], None, D)
+    };
+    assert!(ok(three(), 3));
+    assert_eq!(
+        err(three(), 2),
+        "graph has more than 2 elements, more than a graph value can hold"
+    );
+    // Ids of 4 bytes, past a limit of 3.
+    let long = GraphBuilder::new().node("abcd", NO_LABELS, None);
+    assert!(err(long, 3).contains("bytes of element ids"));
+    // Two directed self-loops are 4 adjacency entries, and an undirected one is 1. Each
+    // graph below has 3 elements with ids of 3 bytes, within a limit of 3.
+    let two_loops = GraphBuilder::new()
+        .node("a", NO_LABELS, None)
+        .edge("e", "a", "a", NO_LABELS, None, D)
+        .edge("f", "a", "a", NO_LABELS, None, D);
+    assert!(err(two_loops, 3).contains("more than 3 adjacency entries"));
+    // An edge with two labels and 2 entries, and an undirected self-loop: 3 entries, 4 of them
+    // labeled.
+    let labeled = || {
+        GraphBuilder::new()
+            .node("a", NO_LABELS, None)
+            .edge("e", "a", "a", ["X", "Y"], None, D)
+            .edge("f", "a", "a", NO_LABELS, None, U)
+    };
+    assert!(err(labeled(), 3).contains("more than 3 labeled adjacency entries"));
+    assert!(ok(labeled(), 4));
+    // Labels of every element count.
+    let labels = GraphBuilder::new().node("a", ["A", "B", "C", "D"], None);
+    assert!(err(labels, 3).contains("more than 3 element labels"));
 }
 
 #[test]
@@ -511,19 +641,6 @@ fn value_cmp_past_the_decimal_range_is_transitive() {
     assert_eq!(min.cmp(&small), Ordering::Greater);
 }
 
-#[test]
-fn hand_edited_graph_compares_without_panicking() {
-    let mut bad = small().build().unwrap();
-    bad.g_dir.push((GNodeId(0), GEdgeId(7), GNodeId(9)));
-    bad.g_undir.push((GNodeId(42), GEdgeId(0), GNodeId(1)));
-    let bad = Graph::from(bad);
-    let good = graph(small());
-    assert_unequal(&bad, &good);
-    assert_eq!(bad, bad.clone());
-    let _ = hash_of(&bad);
-    let _ = format!("{bad:?}");
-}
-
 /// `n` graphs of three nodes and two edges, each element added in reverse id order.
 fn many_graphs(n: usize) -> Vec<Graph> {
     (0..n)
@@ -559,79 +676,19 @@ fn sorting_graphs_sorts_each_graph_once() {
 }
 
 #[test]
-fn edits_that_reorder_elements_are_seen() {
-    let built = |b: GraphBuilder| b.build().unwrap();
-    // Renaming a node changes where it sorts.
-    let mut g = built(small());
-    g.nodes[0].id = "z".to_string();
-    let want = graph(
+fn graphs_that_differ_only_in_payloads_share_no_sort() {
+    let a = graph(small());
+    let b = graph(
         GraphBuilder::new()
-            .node("z", ["Person", "Admin"], Some(Value::from(1)))
-            .node("b", ["Person"], Some(Value::Null))
-            .node("c", NO_LABELS, None)
-            .edge("e1", "z", "b", ["Knows"], Some(Value::from("x")), D)
-            .edge("e2", "c", "b", NO_LABELS, None, U),
-    );
-    let before = canonical::sorts();
-    let g = Graph::from(g);
-    assert_equal(&g, &want);
-    assert!(canonical::sorts() > before);
-
-    // Moving an edge's triple between the directed and undirected lists.
-    let mut g = built(small());
-    let t = g.g_undir.pop().unwrap();
-    g.g_dir.push(t);
-    let want = graph(
-        GraphBuilder::new()
-            .node("a", ["Person", "Admin"], Some(Value::from(1)))
+            .node("a", ["Person", "Admin"], Some(Value::from(2)))
             .node("b", ["Person"], Some(Value::Null))
             .node("c", NO_LABELS, None)
             .edge("e1", "a", "b", ["Knows"], Some(Value::from("x")), D)
-            .edge("e2", "c", "b", NO_LABELS, None, D),
+            .edge("e2", "c", "b", NO_LABELS, None, U),
     );
-    assert_equal(&Graph::from(g), &want);
-
-    // Swapping two triples in place, so each edge's triple is somewhere else.
-    let mut g = built(
-        GraphBuilder::new()
-            .node("a", NO_LABELS, None)
-            .node("b", NO_LABELS, None)
-            .edge("e1", "a", "b", NO_LABELS, None, D)
-            .edge("e2", "b", "a", NO_LABELS, None, D),
-    );
-    g.g_dir.swap(0, 1);
-    let same = graph(
-        GraphBuilder::new()
-            .node("a", NO_LABELS, None)
-            .node("b", NO_LABELS, None)
-            .edge("e1", "a", "b", NO_LABELS, None, D)
-            .edge("e2", "b", "a", NO_LABELS, None, D),
-    );
-    assert_equal(&Graph::from(g), &same);
-
-    // Swapping two nodes keeps the graph equal only when the triples follow them.
-    let mut g = built(small());
-    g.nodes.swap(0, 2);
-    for t in g.g_dir.iter_mut().chain(g.g_undir.iter_mut()) {
-        for n in [&mut t.0, &mut t.2] {
-            n.0 = match n.0 {
-                0 => 2,
-                2 => 0,
-                x => x,
-            };
-        }
-    }
-    assert_equal(&Graph::from(g), &graph(small()));
-}
-
-#[test]
-fn edits_that_keep_the_order_need_no_sort() {
-    let mut g = small().build().unwrap();
-    g.nodes[1].value = Some(Value::from(2));
-    let (g, other) = (Graph::from(g), graph(small()));
     let before = canonical::sorts();
-    assert_unequal(&g, &other);
-    let _ = hash_of(&g);
+    assert_unequal(&a, &b);
+    let _ = hash_of(&a);
     assert_eq!(canonical::sorts() - before, 0);
 }
 
@@ -688,7 +745,10 @@ mod serde {
 
     fn payloads(g: &Graph) -> Vec<Option<Value>> {
         let Graph::Simple(g) = g;
-        g.nodes.iter().map(|n| n.value.clone()).collect()
+        let t = g.topology();
+        t.nodes()
+            .map(|n| g.payload(GElemRef::Node(n)).cloned())
+            .collect()
     }
 
     #[test]
@@ -701,9 +761,8 @@ mod serde {
         assert_eq!(payloads(&back)[2], Some(Value::Missing));
         assert_eq!(payloads(&back)[3], None);
         let Graph::Simple(b) = &back;
-        let ids: Vec<_> = b.edges.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["d1", "u1", "self"]);
-        assert_eq!(b.g_undir, vec![(GNodeId(2), GEdgeId(1), GNodeId(3))]);
+        assert_eq!(ids(b).1, ["d1", "u1", "self"]);
+        assert_eq!(ends(b)[1], (2, 3, U));
     }
 
     #[test]
@@ -753,31 +812,6 @@ mod serde {
             assert!(serde_json::from_str::<Graph>(json).is_err(), "{json}");
         }
     }
-
-    #[test]
-    fn hand_edited_graph_fails_to_serialize() {
-        let err = |g: SimpleGraph| {
-            serde_json::to_string(&Graph::from(g))
-                .unwrap_err()
-                .to_string()
-        };
-        // Two connections for one edge.
-        let mut g = small().build().unwrap();
-        g.g_dir.push((GNodeId(0), GEdgeId(0), GNodeId(1)));
-        assert!(err(g).contains("edge 'e1' has 2 connections"));
-        // No connection for an edge.
-        let mut g = small().build().unwrap();
-        g.g_undir.clear();
-        assert!(err(g).contains("edge 'e2' has 0 connections"));
-        // A connection for an edge index that is not an edge.
-        let mut g = small().build().unwrap();
-        g.g_dir.push((GNodeId(0), GEdgeId(7), GNodeId(1)));
-        assert!(err(g).contains("edge index 7"));
-        // A connection to a node index that is not a node.
-        let mut g = small().build().unwrap();
-        g.g_dir[0].2 = GNodeId(9);
-        assert!(err(g).contains("node index 9"));
-    }
 }
 
 /// `[[…[0, last]…, [i, [i, NULL]]], …]`, `depth` lists deep, built without recursion.
@@ -804,7 +838,7 @@ fn bag_tree(depth: usize, last: i64) -> Value {
 fn dismantle(g: Graph) {
     let Graph::Simple(g) = g;
     let mut stack: Vec<Value> = match Rc::try_unwrap(g) {
-        Ok(mut g) => g.nodes.iter_mut().filter_map(|n| n.value.take()).collect(),
+        Ok(g) => g.payloads.into_vec().into_iter().flatten().collect(),
         Err(_) => panic!("the graph is shared"),
     };
     while let Some(v) = stack.pop() {

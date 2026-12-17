@@ -7,14 +7,13 @@ use crate::eval::graph::binding::MatchBindings;
 use crate::eval::{EvalContext, GraphWork};
 use partiql_graph::{FilterId, GraphHost};
 use partiql_value::datum::RefTupleView;
-use partiql_value::{GElemRef, GraphIndex, SimpleGraph, Value};
+use partiql_value::{GElemRef, SimpleGraph, Value};
 use std::fmt::{Debug, Formatter};
 
 /// One evaluation of a graph match: its graph, its WHERE clauses by [`FilterId`], and the row
 /// and context it is evaluated in.
 pub(crate) struct EvalHost<'a, 'o> {
     pub(crate) graph: &'a SimpleGraph,
-    pub(crate) index: &'a GraphIndex,
     /// The variables the pattern declares.
     pub(crate) declared: &'a [String],
     /// The expressions of the pattern's WHERE clauses; a [`FilterId`] is an index into it.
@@ -52,8 +51,7 @@ impl GraphHost for EvalHost<'_, '_> {
         singles: &[(&str, GElemRef)],
         groups: &[(&str, &[GElemRef])],
     ) -> bool {
-        let mut bindings =
-            MatchBindings::new(self.graph, self.declared, self.outer).with_index(self.index);
+        let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
         for (name, element) in singles {
             bindings.bind(name, *element);
         }
@@ -90,7 +88,6 @@ mod tests {
             .node("n", Vec::<String>::new(), None)
             .build()
             .expect("graph");
-        let index = GraphIndex::build(&graph);
         let outer = Tuple::new();
         let outer = DatumTupleRef::Tuple(&outer);
         let ctx = BasicContext::new(
@@ -102,13 +99,12 @@ mod tests {
         let declared = vec!["x".to_string()];
         let host = EvalHost {
             graph: &graph,
-            index: &index,
             declared: &declared,
             filters: &[],
             outer: &outer,
             ctx: &ctx,
         };
-        let x = [("x", GElemRef::Node(GNodeId(0)))];
+        let x = [("x", GElemRef::Node(GNodeId::new(0)))];
         assert!(!host.filter(&[FilterId(0)], &x, &[]));
         let errors: Vec<String> = ctx.errors().iter().map(|e| e.to_string()).collect();
         assert_eq!(

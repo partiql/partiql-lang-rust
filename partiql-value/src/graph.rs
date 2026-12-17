@@ -1,11 +1,13 @@
-use crate::Value;
-use lasso::{Key, Rodeo, RodeoReader, Spur};
+use crate::{BindingsName, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
+use std::sync::Arc;
 use thiserror::Error;
 
+pub use canonical::GraphPayload;
 pub use index::{Adjacent, EdgeEnds, GraphIndex, Step};
+pub use topology::GraphTopology;
 
 mod canonical;
 mod index;
@@ -13,6 +15,17 @@ mod index;
 mod serde_impl;
 #[cfg(test)]
 mod tests;
+mod topology;
+
+/// Counters that tests outside this crate read. Not part of the API.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod graph_test_support {
+    /// How many adjacency indexes this thread has built.
+    pub fn index_builds() -> usize {
+        super::index::builds()
+    }
+}
 
 /// A graph value.
 ///
@@ -32,8 +45,7 @@ mod tests;
 /// - A directed edge is written `->` from its source, so an edge read as `(a <- b)` is
 ///   written `["b", "->", "a"]`. An undirected edge is written `--`.
 /// - Reading accepts `->`, `<-` and `--`, and checks the graph as [`GraphBuilder::build`]
-///   does. Writing a graph whose edges were edited by hand to have no connection, several,
-///   or one to a missing node is an error.
+///   does.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Graph {
@@ -46,40 +58,54 @@ impl From<SimpleGraph> for Graph {
     }
 }
 
-/// The id of a node in the graph: its index in [`SimpleGraph::nodes`].
+/// The id of a node in a graph: its position among the graph's nodes, in the order they were
+/// added.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub struct GNodeId(pub usize);
+pub struct GNodeId(u32);
 
-/// The id of an edge in the graph: its index in [`SimpleGraph::edges`].
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub struct GEdgeId(pub usize);
+impl GNodeId {
+    /// The node at position `index`.
+    pub const fn new(index: u32) -> Self {
+        GNodeId(index)
+    }
 
-/// A label; backed by a [`Rodeo`] interner.
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub struct GLabelId(pub Spur);
-
-/// A set of labels applied to an element.
-///
-/// Equality compares interned label keys, so it is only meaningful between elements of the
-/// same graph.
-#[derive(Clone, PartialEq, Eq)]
-pub struct GLabels(pub HashSet<GLabelId>);
-
-/// An element's attributes: the id its caller gave it, its labels, and an optional payload.
-///
-/// Equality compares interned label keys, so it is only meaningful between elements of the
-/// same graph. To compare graphs, compare [`Graph`] values.
-#[derive(Clone, PartialEq, Eq)]
-pub struct GElem {
-    /// The caller's id for the element, unique among all nodes and edges of its graph.
-    pub id: String,
-    pub value: Option<Value>,
-    pub labels: GLabels,
+    /// The node's position among the graph's nodes.
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
 }
 
-impl GElem {
-    pub fn new(id: String, value: Option<Value>, labels: GLabels) -> Self {
-        GElem { id, value, labels }
+/// The id of an edge in a graph: its position among the graph's edges, in the order they were
+/// added.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GEdgeId(u32);
+
+impl GEdgeId {
+    /// The edge at position `index`.
+    pub const fn new(index: u32) -> Self {
+        GEdgeId(index)
+    }
+
+    /// The edge's position among the graph's edges.
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A label of a graph: its position in the graph's label table, which is sorted by name. So
+/// within one graph, label ids order as their names do. An id means nothing in another graph.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GLabelId(u32);
+
+impl GLabelId {
+    /// The label at position `index` of a label table.
+    pub const fn new(index: u32) -> Self {
+        GLabelId(index)
+    }
+
+    /// The label's position in its graph's label table.
+    pub const fn index(self) -> usize {
+        self.0 as usize
     }
 }
 
@@ -88,13 +114,13 @@ impl GElem {
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GraphVarIndex(pub usize);
 
-/// A node or an edge of a [`SimpleGraph`]. Nodes order before edges.
+/// A node or an edge of a graph. Nodes order before edges.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum GElemRef {
-    /// A node, by its index in [`SimpleGraph::nodes`].
+    /// A node, by its position among the graph's nodes.
     Node(GNodeId),
-    /// An edge, by its index in [`SimpleGraph::edges`].
+    /// An edge, by its position among the graph's edges.
     Edge(GEdgeId),
 }
 
@@ -103,63 +129,38 @@ pub enum GElemRef {
 #[derive(Copy, Clone)]
 #[non_exhaustive]
 pub struct GElemBinding<'a> {
-    graph: &'a SimpleGraph,
-    index: Option<&'a GraphIndex>,
+    topology: &'a GraphTopology,
+    payload: Option<&'a Value>,
     elem: Option<GElemRef>,
 }
 
 impl<'a> GElemBinding<'a> {
-    /// `elem` of `graph`, or no element (an unbound variable) when `elem` is `None`.
-    pub fn new(graph: &'a SimpleGraph, elem: Option<GElemRef>) -> Self {
-        GElemBinding {
-            graph,
-            index: None,
-            elem,
-        }
-    }
-
-    /// As [`GElemBinding::new`], with the [`GraphIndex`] of `graph`, which makes
-    /// [`edge_ends`](Self::edge_ends) a lookup instead of a scan.
-    pub fn with_index(
-        graph: &'a SimpleGraph,
-        index: &'a GraphIndex,
+    /// `elem` of the graph with `topology`, with its `payload`, or no element (an unbound
+    /// variable) when `elem` is `None`.
+    pub fn new(
+        topology: &'a GraphTopology,
         elem: Option<GElemRef>,
+        payload: Option<&'a Value>,
     ) -> Self {
         GElemBinding {
-            graph,
-            index: Some(index),
+            topology,
+            payload,
             elem,
         }
     }
 
-    /// The ends of the element when it is an edge. `None` for a node, for an unbound
-    /// variable, and for an edge whose endpoints were edited by hand so that it has no
-    /// triple or several.
+    /// `elem` of `graph`, with its payload, or no element when `elem` is `None`.
+    pub fn of(graph: &'a SimpleGraph, elem: Option<GElemRef>) -> Self {
+        let payload = elem.and_then(|e| graph.payload(e));
+        GElemBinding::new(graph.topology(), elem, payload)
+    }
+
+    /// The ends of the element when it is an edge. `None` for a node and for an unbound
+    /// variable.
     pub fn edge_ends(&self) -> Option<EdgeEnds> {
-        let GElemRef::Edge(edge) = self.elem? else {
-            return None;
-        };
-        if let Some(index) = self.index {
-            return index.ends(edge);
-        }
-        let dir = self
-            .graph
-            .g_dir
-            .iter()
-            .map(|t| (EdgeDirection::Directed, t));
-        let undir = self
-            .graph
-            .g_undir
-            .iter()
-            .map(|t| (EdgeDirection::Undirected, t));
-        let mut found = dir.chain(undir).filter(|(_, (_, e, _))| *e == edge);
-        match (found.next(), found.next()) {
-            (Some((direction, (from, _, to))), None) => Some(EdgeEnds {
-                from: *from,
-                to: *to,
-                direction,
-            }),
-            _ => None,
+        match self.elem? {
+            GElemRef::Edge(edge) => self.topology.ends(edge),
+            GElemRef::Node(_) => None,
         }
     }
 
@@ -168,34 +169,33 @@ impl<'a> GElemBinding<'a> {
         self.elem
     }
 
-    fn gelem(&self) -> Option<&'a GElem> {
-        match self.elem? {
-            GElemRef::Node(id) => self.graph.nodes.get(id.0),
-            GElemRef::Edge(id) => self.graph.edges.get(id.0),
-        }
+    /// The topology of the element's graph.
+    pub fn topology(&self) -> &'a GraphTopology {
+        self.topology
     }
 
     /// The id the caller gave the element.
     pub fn id(&self) -> Option<&'a str> {
-        self.gelem().map(|e| e.id.as_str())
+        self.topology.id(self.elem?)
     }
 
     /// Whether the element has the label `name`. Labels compare exactly.
     pub fn has_label(&self, name: &str) -> bool {
-        match (self.gelem(), self.graph.labels.get(name)) {
-            (Some(e), Some(key)) => e.labels.0.contains(&GLabelId(key)),
+        match (self.elem, self.topology.label_id(name)) {
+            (Some(elem), Some(label)) => self.topology.has_label(elem, label),
             _ => false,
         }
     }
 
     /// Whether the element has at least one label.
     pub fn has_any_label(&self) -> bool {
-        self.gelem().is_some_and(|e| !e.labels.0.is_empty())
+        self.elem
+            .is_some_and(|e| !self.topology.labels(e).is_empty())
     }
 
     /// The element's payload, if it has one.
     pub fn payload(&self) -> Option<&'a Value> {
-        self.gelem().and_then(|e| e.value.as_ref())
+        self.payload
     }
 }
 
@@ -246,9 +246,11 @@ pub enum EdgeDirection {
     Undirected,
 }
 
-/// A 'simple' graph of nodes and edges in both directed and undirected graphs.
+/// A 'simple' graph of nodes and edges in both directed and undirected graphs: a shared
+/// [`GraphTopology`] and one optional payload per element.
 ///
-/// Build one with [`GraphBuilder`] or [`SimpleGraph::try_from_spec`].
+/// Build one with [`GraphBuilder`] or [`SimpleGraph::try_from_spec`]. A graph never changes
+/// once built, so its topology, with its adjacency index, is built once.
 ///
 /// Two graphs are equal when they have the same node ids and edge ids, each element with a
 /// given id has the same set of labels and an equal payload, and each edge has the same
@@ -264,72 +266,88 @@ pub enum EdgeDirection {
 ///
 /// Hashing and ordering agree with this equality. Graphs order by node count, then edge count,
 /// then their elements sorted by id; the order is total.
-///
-/// [`GraphBuilder::build`] sorts the elements by id once and keeps that order in the graph, so
-/// comparing, hashing and ordering graphs does not sort the elements again.
-///
-/// The fields other than that order are public. A graph edited through them still compares,
-/// hashes and orders correctly and without panicking; when an edit makes the kept order stale,
-/// each comparison and hash sorts the elements again. Rebuilding the graph with
-/// [`GraphBuilder`] restores the kept order. Only graphs from [`GraphBuilder`] are sure to be
-/// well formed.
 pub struct SimpleGraph {
-    pub nodes: Vec<GElem>,
-    pub edges: Vec<GElem>,
-    pub g_dir: Vec<(GNodeId, GEdgeId, GNodeId)>,
-    pub g_undir: Vec<(GNodeId, GEdgeId, GNodeId)>,
-    pub labels: RodeoReader,
-    /// The elements sorted by id, so that comparing and hashing graphs does not sort them.
-    order: canonical::CanonicalOrder,
+    topology: Arc<GraphTopology>,
+    /// One payload per element: the nodes in order, then the edges.
+    payloads: Box<[Option<Value>]>,
+}
+
+impl SimpleGraph {
+    /// The graph's ids, labels, edge ends, adjacency index and order.
+    pub fn topology(&self) -> &Arc<GraphTopology> {
+        &self.topology
+    }
+
+    /// The payload of `elem`, if it has one. `None` also for an element the graph does not
+    /// have.
+    pub fn payload(&self, elem: GElemRef) -> Option<&Value> {
+        self.topology
+            .position(elem)
+            .and_then(|i| self.payloads.get(i))
+            .and_then(Option::as_ref)
+    }
+
+    /// Every element's payload: the nodes in order, then the edges.
+    pub fn payloads(&self) -> &[Option<Value>] {
+        &self.payloads
+    }
+
+    /// The payload slot of `elem`, `&None` for an element the graph does not have.
+    pub(crate) fn payload_slot(&self, elem: GElemRef) -> &Option<Value> {
+        const NONE: &Option<Value> = &None;
+        self.topology
+            .position(elem)
+            .and_then(|i| self.payloads.get(i))
+            .unwrap_or(NONE)
+    }
 }
 
 impl Debug for SimpleGraph {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let t = &self.topology;
+        let elem = |e: GElemRef| DebugGElem(self, e);
         f.debug_struct("SimpleGraph")
-            .field("nodes", &DebugGElems("node", &self.nodes, &self.labels))
-            .field("edges", &DebugGElems("edge", &self.edges, &self.labels))
-            .field("directed", &self.g_dir)
-            .field("undirected", &self.g_undir)
+            .field(
+                "nodes",
+                &DebugList(t.nodes().map(GElemRef::Node).map(elem).collect()),
+            )
+            .field(
+                "edges",
+                &DebugList(t.edges().map(GElemRef::Edge).map(elem).collect()),
+            )
             .finish()
     }
 }
 
-/// Wrapper to debug output elements.
-pub(crate) struct DebugGElems<'a>(&'a str, &'a Vec<GElem>, &'a RodeoReader);
+struct DebugList<'a>(Vec<DebugGElem<'a>>);
 
-/// Wrapper to debug output an element.
-pub(crate) struct DebugGElem<'a>(usize, &'a str, &'a GElem, &'a RodeoReader);
-
-impl Debug for DebugGElems<'_> {
+impl Debug for DebugList<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let mut l = f.debug_list();
-
-        for (idx, gelem) in self.1.iter().enumerate() {
-            l.entry(&DebugGElem(idx, self.0, gelem, self.2));
-        }
-
-        l.finish()
+        f.debug_list().entries(&self.0).finish()
     }
 }
+
+/// Wrapper to debug output an element.
+struct DebugGElem<'a>(&'a SimpleGraph, GElemRef);
 
 impl Debug for DebugGElem<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let DebugGElem(idx, name, GElem { id, value, labels }, reader) = self;
-        let mut labels = labels
-            .0
-            .iter()
-            .map(|l| match reader.try_resolve(&l.0) {
-                Some(name) => name.to_string(),
-                None => format!("<label #{}>", l.0.into_usize()),
-            })
-            .collect::<Vec<_>>();
-        labels.sort_unstable();
-        f.debug_struct(name)
-            .field("index", idx)
-            .field("id", id)
-            .field("value", value)
-            .field("labels", &labels)
-            .finish()
+        let DebugGElem(g, e) = *self;
+        let t = &g.topology;
+        let labels: Vec<_> = t.label_names(e).collect();
+        let (name, index) = match e {
+            GElemRef::Node(n) => ("node", n.index()),
+            GElemRef::Edge(e) => ("edge", e.index()),
+        };
+        let mut s = f.debug_struct(name);
+        s.field("index", &index)
+            .field("id", &t.id(e).unwrap_or_default())
+            .field("value", g.payload_slot(e))
+            .field("labels", &labels);
+        if let GElemRef::Edge(edge) = e {
+            s.field("ends", &t.ends(edge));
+        }
+        s.finish()
     }
 }
 
@@ -374,57 +392,92 @@ pub enum GraphBuildError {
     /// The parallel vectors given to [`SimpleGraph::try_from_spec`] have different lengths.
     #[error("graph spec vectors have different lengths")]
     SpecLengthMismatch,
+    /// The graph has more of something than a graph value can hold: elements, adjacency
+    /// entries, labeled adjacency entries, element labels or bytes of ids.
+    #[error("graph has more than {limit} {what}, more than a graph value can hold")]
+    TooLarge { what: &'static str, limit: u64 },
 }
 
 #[derive(Debug)]
-struct PendingNode {
+struct PendingNode<P> {
     id: String,
     labels: Vec<String>,
-    payload: Option<Value>,
+    payload: Option<P>,
 }
 
 #[derive(Debug)]
-struct PendingEdge {
+struct PendingEdge<P> {
     id: String,
     from: String,
     to: String,
     labels: Vec<String>,
-    payload: Option<Value>,
+    payload: Option<P>,
     direction: EdgeDirection,
 }
 
-/// Builds a [`SimpleGraph`].
+/// Builds a graph with payloads of type `P`: a [`SimpleGraph`] for `Value` payloads, or a
+/// [`GraphTopology`] and its payloads for any other.
 ///
-/// [`GraphBuilder::node`] and [`GraphBuilder::edge`] only record elements; [`GraphBuilder::build`]
-/// checks them, so edges may be added before their endpoints. Elements keep the order in which
-/// they were added.
+/// [`GraphBuilder::node`] and [`GraphBuilder::edge`] only record elements; the build checks
+/// them, so edges may be added before their endpoints. Elements keep the order in which they
+/// were added. The build makes the adjacency index and the canonical order once.
 ///
 /// ```
-/// use partiql_value::{EdgeDirection, GraphBuilder, Value};
+/// use partiql_value::{EdgeDirection, GElemRef, GNodeId, GraphBuilder, Value};
 /// let graph = GraphBuilder::new()
 ///     .node("a", ["Person"], Some(Value::from(1)))
 ///     .node("b", ["Person"], None)
 ///     .edge("e", "a", "b", ["Knows"], None, EdgeDirection::Directed)
 ///     .build()
 ///     .expect("a valid graph");
-/// assert_eq!(graph.nodes[0].id, "a");
+/// let a = GElemRef::Node(GNodeId::new(0));
+/// assert_eq!(graph.topology().id(a), Some("a"));
+/// assert_eq!(graph.payload(a), Some(&Value::from(1)));
 /// ```
-#[derive(Debug, Default)]
-pub struct GraphBuilder {
-    nodes: Vec<PendingNode>,
-    edges: Vec<PendingEdge>,
+#[derive(Debug)]
+pub struct GraphBuilder<P = Value> {
+    nodes: Vec<PendingNode<P>>,
+    edges: Vec<PendingEdge<P>>,
 }
 
-impl GraphBuilder {
+impl Default for GraphBuilder<Value> {
+    fn default() -> Self {
+        GraphBuilder::with_payload_type()
+    }
+}
+
+impl GraphBuilder<Value> {
     /// An empty builder; the same as [`GraphBuilder::default`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Checks the elements and builds the graph.
+    ///
+    /// # Errors
+    /// [`GraphBuildError::DuplicateId`] if two elements share an id,
+    /// [`GraphBuildError::UnknownEndpoint`] if an edge's endpoint is not a node, and
+    /// [`GraphBuildError::TooLarge`] for a graph past a `u32` limit.
+    pub fn build(self) -> Result<SimpleGraph, GraphBuildError> {
+        let (topology, payloads) = self.build_parts()?;
+        Ok(SimpleGraph { topology, payloads })
+    }
+}
+
+impl<P> GraphBuilder<P> {
+    /// An empty builder for payloads of type `P`.
+    #[must_use]
+    pub fn with_payload_type() -> Self {
+        GraphBuilder {
+            nodes: vec![],
+            edges: vec![],
+        }
+    }
+
     /// Adds a node.
     #[must_use]
-    pub fn node<I, L>(mut self, id: impl Into<String>, labels: I, payload: Option<Value>) -> Self
+    pub fn node<I, L>(mut self, id: impl Into<String>, labels: I, payload: Option<P>) -> Self
     where
         I: IntoIterator<Item = L>,
         L: Into<String>,
@@ -446,7 +499,7 @@ impl GraphBuilder {
         from: impl Into<String>,
         to: impl Into<String>,
         labels: I,
-        payload: Option<Value>,
+        payload: Option<P>,
         direction: EdgeDirection,
     ) -> Self
     where
@@ -464,16 +517,44 @@ impl GraphBuilder {
         self
     }
 
-    /// Checks the elements and builds the graph.
+    /// Checks the elements and builds the topology, with the payloads in element order: the
+    /// nodes, then the edges.
     ///
     /// # Errors
-    /// [`GraphBuildError::DuplicateId`] if two elements share an id, and
-    /// [`GraphBuildError::UnknownEndpoint`] if an edge's endpoint is not a node.
-    pub fn build(self) -> Result<SimpleGraph, GraphBuildError> {
-        // Node index for node ids, `None` for edge ids.
-        let mut ids: HashMap<&str, Option<usize>> =
+    /// As [`GraphBuilder::build`].
+    #[allow(clippy::type_complexity)]
+    pub fn build_parts(self) -> Result<(Arc<GraphTopology>, Box<[Option<P>]>), GraphBuildError> {
+        self.build_within(u64::from(u32::MAX))
+    }
+
+    /// As [`Self::build_parts`], with `limit` in place of `u32::MAX` for every count, so tests
+    /// can reach it.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn build_within(
+        self,
+        limit: u64,
+    ) -> Result<(Arc<GraphTopology>, Box<[Option<P>]>), GraphBuildError> {
+        let check = |what: &'static str, count: u64| {
+            if count > limit {
+                Err(GraphBuildError::TooLarge { what, limit })
+            } else {
+                Ok(())
+            }
+        };
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let elements = count(self.nodes.len()).saturating_add(count(self.edges.len()));
+        check("elements", elements)?;
+        let id_bytes = (self.nodes.iter().map(|n| n.id.len()))
+            .chain(self.edges.iter().map(|e| e.id.len()))
+            .fold(0u64, |sum, len| sum.saturating_add(count(len)));
+        check("bytes of element ids", id_bytes)?;
+
+        // Node position for node ids, `None` for edge ids.
+        let mut ids: HashMap<&str, Option<u32>> =
             HashMap::with_capacity(self.nodes.len() + self.edges.len());
         for (idx, node) in self.nodes.iter().enumerate() {
+            // `elements` is within `limit`, which is at most `u32::MAX`.
+            let idx = u32::try_from(idx).unwrap_or(u32::MAX);
             if ids.insert(&node.id, Some(idx)).is_some() {
                 return Err(GraphBuildError::DuplicateId(node.id.clone()));
             }
@@ -483,58 +564,53 @@ impl GraphBuilder {
                 return Err(GraphBuildError::DuplicateId(edge.id.clone()));
             }
         }
-        let endpoint = |edge: &PendingEdge, node: &str| match ids.get(node) {
+        let endpoint = |edge: &PendingEdge<P>, node: &str| match ids.get(node) {
             Some(Some(idx)) => Ok(GNodeId(*idx)),
             _ => Err(GraphBuildError::UnknownEndpoint {
                 edge: edge.id.clone(),
                 node: node.to_string(),
             }),
         };
-        let mut g_dir = vec![];
-        let mut g_undir = vec![];
-        for (idx, edge) in self.edges.iter().enumerate() {
-            let triple = (
-                endpoint(edge, &edge.from)?,
-                GEdgeId(idx),
-                endpoint(edge, &edge.to)?,
-            );
-            match edge.direction {
-                EdgeDirection::Directed => g_dir.push(triple),
-                EdgeDirection::Undirected => g_undir.push(triple),
-            }
+        let mut ends = Vec::with_capacity(self.edges.len());
+        for edge in &self.edges {
+            ends.push(EdgeEnds {
+                from: endpoint(edge, &edge.from)?,
+                to: endpoint(edge, &edge.to)?,
+                direction: edge.direction,
+            });
         }
         drop(ids);
 
-        let mut label_ids = Rodeo::default();
-        let mut intern = |labels: Vec<String>| {
-            GLabels(
-                labels
-                    .into_iter()
-                    .map(|l| GLabelId(label_ids.get_or_intern(l)))
-                    .collect(),
-            )
-        };
-        let nodes = self
-            .nodes
-            .into_iter()
-            .map(|n| GElem::new(n.id, n.payload, intern(n.labels)))
-            .collect();
-        let edges = self
-            .edges
-            .into_iter()
-            .map(|e| GElem::new(e.id, e.payload, intern(e.labels)))
-            .collect();
+        let (entries, labeled) =
+            ends.iter()
+                .zip(&self.edges)
+                .fold((0u64, 0u64), |(entries, labeled), (ends, edge)| {
+                    let n = ends.entries();
+                    let labels = count(edge.labels.len());
+                    (
+                        entries.saturating_add(n),
+                        labeled.saturating_add(n.saturating_mul(labels)),
+                    )
+                });
+        check("adjacency entries", entries)?;
+        check("labeled adjacency entries", labeled)?;
+        let elem_labels = (self.nodes.iter().map(|n| n.labels.len()))
+            .chain(self.edges.iter().map(|e| e.labels.len()))
+            .fold(0u64, |sum, len| sum.saturating_add(count(len)));
+        check("element labels", elem_labels)?;
 
-        let mut graph = SimpleGraph {
-            nodes,
-            edges,
-            g_dir,
-            g_undir,
-            labels: label_ids.into_reader(),
-            order: canonical::CanonicalOrder::default(),
-        };
-        graph.order = canonical::CanonicalOrder::new(&graph);
-        Ok(graph)
+        let mut payloads = Vec::with_capacity(self.nodes.len() + self.edges.len());
+        let mut elems = Vec::with_capacity(self.nodes.len() + self.edges.len());
+        for n in self.nodes {
+            payloads.push(n.payload);
+            elems.push((n.id, n.labels));
+        }
+        for e in self.edges {
+            payloads.push(e.payload);
+            elems.push((e.id, e.labels));
+        }
+        let topology = GraphTopology::build(elems, ends)?;
+        Ok((Arc::new(topology), payloads.into_boxed_slice()))
     }
 }
 
@@ -585,39 +661,21 @@ impl SimpleGraph {
             Err(e) => panic!("invalid graph spec: {e}"),
         }
     }
+}
 
-    /// For each edge (by index), the triples that name it, as
-    /// `(direction, from node index, to node index)`; built in one pass over the triples.
-    /// Triples whose edge index is out of range are returned separately.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn edge_ends(
-        &self,
-    ) -> (
-        Vec<Vec<(EdgeDirection, usize, usize)>>,
-        Vec<(usize, EdgeDirection, usize, usize)>,
-    ) {
-        let mut ends = vec![Vec::new(); self.edges.len()];
-        let mut stray = vec![];
-        let dir = self.g_dir.iter().map(|t| (EdgeDirection::Directed, t));
-        let undir = self.g_undir.iter().map(|t| (EdgeDirection::Undirected, t));
-        for (d, (from, edge, to)) in dir.chain(undir) {
-            match ends.get_mut(edge.0) {
-                Some(e) => e.push((d, from.0, to.0)),
-                None => stray.push((edge.0, d, from.0, to.0)),
-            }
-        }
-        (ends, stray)
+impl GraphPayload for Value {
+    fn payload_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        crate::canonical::value_cmp(self, other)
     }
 
-    /// The label names of an element, sorted. `None` for a label the interner does not know.
-    pub(crate) fn label_names<'a>(&'a self, elem: &'a GElem) -> Vec<Option<&'a str>> {
-        let mut names: Vec<_> = elem
-            .labels
-            .0
-            .iter()
-            .map(|l| self.labels.try_resolve(&l.0))
-            .collect();
-        names.sort_unstable();
-        names
+    fn payload_hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        crate::canonical::value_hash(self, state);
+    }
+
+    fn has_field(&self, name: &BindingsName<'_>) -> bool {
+        match self {
+            Value::Tuple(tuple) => tuple.get(name).is_some(),
+            _ => false,
+        }
     }
 }

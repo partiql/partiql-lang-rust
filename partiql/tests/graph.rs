@@ -162,6 +162,27 @@ fn repeated_identifers() {
     )
 }
 
+/// T1: a graph value's index is built once, when the value is built. Two GRAPH_TABLEs over
+/// it in one query, and two queries, build no other.
+#[test]
+fn a_graph_value_builds_its_index_once() {
+    use partiql_value::graph_test_support::index_builds;
+    let before = index_builds();
+    let graph = decode_ion_text(
+        "$graph::{ nodes: [ {id: a}, {id: b} ], edges: [ {id: e, ends: (a -> b)} ] }",
+        Encoding::PartiqlEncodedAsIon,
+    )
+    .expect("graph decode");
+    assert_eq!(index_builds() - before, 1);
+    let query = "SELECT r.x, s.y \
+                 FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (x.id AS x)) AS r, \
+                      GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (y.id AS y)) AS s";
+    for _ in 0..2 {
+        assert!(run_query_over(graph.clone(), mode(false), query).is_ok());
+    }
+    assert_eq!(index_builds() - before, 1);
+}
+
 /// The evaluation mode: strict, or permissive.
 fn mode(strict: bool) -> EvaluationMode {
     if strict {
@@ -1401,28 +1422,6 @@ fn is_directed_is_source_of_is_destination_of() {
             "SELECT VALUE r.e FROM GRAPH_TABLE (g MATCH (x) -[e WHERE e IS DIRECTED]- (y) WHERE x IS DESTINATION OF e COLUMNS (e.id AS e)) AS r",
         ),
         "<< 'ab', 'aa' >>",
-    );
-}
-
-#[test]
-fn edge_predicates_on_an_edge_with_no_ends() {
-    // A graph edited by hand so that an edge has no triple: the predicates give NULL, an
-    // implementation choice, since SQL/PGQ graphs are always well formed.
-    let g = || {
-        let mut g = edge_kinds();
-        // Give edge `ab` a second, undirected triple, so it has two and no ends.
-        let ab = g.g_dir[0];
-        g.g_undir.push(ab);
-        g
-    };
-    assert_rows(
-        rows_over(
-            g,
-            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x WHERE x.id = 'a') -[e WHERE e.id = 'ab']-> (y) \
-             COLUMNS (e IS DIRECTED AS d, e IS NOT DIRECTED AS nd, x IS SOURCE OF e AS s, \
-             x IS NOT DESTINATION OF e AS nt)) AS r",
-        ),
-        "<< { 'd': NULL, 'nd': NULL, 's': NULL, 'nt': NULL } >>",
     );
 }
 

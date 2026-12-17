@@ -1,9 +1,24 @@
-//! Per-node adjacency and per-edge ends of a [`SimpleGraph`].
+//! Per-node adjacency of a graph.
 
-use super::{EdgeDirection, GEdgeId, GLabelId, GNodeId, SimpleGraph};
-use lasso::Key;
+use super::{EdgeDirection, GEdgeId, GElemRef, GLabelId, GNodeId, GraphTopology};
 use std::collections::HashMap;
-use std::ops::Range;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// How many indexes this thread built.
+    static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many indexes this thread built.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn builds() -> usize {
+    BUILDS.with(std::cell::Cell::get)
+}
+
+fn count_build() {
+    #[cfg(any(test, feature = "test-support"))]
+    BUILDS.with(|b| b.set(b.get() + 1));
+}
 
 /// The edges at one node, seen from that node.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,52 +65,60 @@ pub struct EdgeEnds {
     pub direction: EdgeDirection,
 }
 
-/// An index over one [`SimpleGraph`]: for each node, its edges by direction and by edge label,
-/// and for each edge, its ends. Expanding a node through it reads only that node's edges.
+impl EdgeEnds {
+    /// The number of adjacency entries of the edge: one at each end, and one in all for an
+    /// undirected self-loop.
+    pub(super) fn entries(&self) -> u64 {
+        match self.direction {
+            EdgeDirection::Undirected if self.from == self.to => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// The adjacency index of a [`GraphTopology`]: for each node, its edges by direction and by
+/// edge label. Expanding a node through it reads only that node's edges.
 ///
-/// Build one with [`GraphIndex::build`], in O(V + E × labels per edge). It holds only element
-/// ids, so it stays valid exactly as long as the graph it was built from does not change.
-///
-/// A graph whose public fields were edited by hand never makes it panic: a triple with an
-/// index out of range is skipped, and an edge with no triple, or with more than one, has no
-/// [`ends`](Self::ends).
-#[derive(Debug)]
+/// The topology builds it once, in O(V + E × labels per edge), and keeps it; read it with
+/// [`GraphTopology::index`]. Offsets and ids are `u32`, which the builder checks every count
+/// against.
+#[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct GraphIndex {
     /// `offsets[3 * node + slot]..offsets[3 * node + slot + 1]` is the range of `steps` for
     /// that node and direction.
-    offsets: Vec<usize>,
+    offsets: Box<[u32]>,
     /// Steps sorted by node, direction and edge.
-    steps: Vec<Step>,
+    steps: Box<[Step]>,
     /// The range of `labeled` for each node, direction and edge label.
-    label_ranges: HashMap<(GNodeId, Adjacent, GLabelId), Range<usize>>,
+    label_ranges: HashMap<(GNodeId, Adjacent, GLabelId), (u32, u32)>,
     /// Steps sorted by node, direction, label and edge; an edge appears once per label.
-    labeled: Vec<Step>,
-    /// The ends of each edge, by edge index.
-    ends: Vec<Option<EdgeEnds>>,
+    labeled: Box<[Step]>,
+}
+
+/// A `u32` offset into an array whose length the builder checked against `u32::MAX`.
+fn offset(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 impl GraphIndex {
-    /// Builds the index of `graph`.
-    pub fn build(graph: &SimpleGraph) -> Self {
-        let nodes = graph.nodes.len();
-        let edges = graph.edges.len();
-        let valid = |(from, edge, to): &(GNodeId, GEdgeId, GNodeId)| {
-            from.0 < nodes && to.0 < nodes && edge.0 < edges
-        };
+    /// Builds the index of `topology`, whose ends and labels are already set. Crate-private:
+    /// only the builder makes one, after it checked the counts.
+    pub(crate) fn build(topology: &GraphTopology) -> Self {
+        count_build();
+        let nodes = topology.node_count();
 
-        // (node, direction, step) entries, and the ends of each edge.
+        // (node, direction, step) entries.
         let mut entries: Vec<(GNodeId, Adjacent, Step)> = vec![];
-        let mut triples = vec![0usize; edges];
-        let mut ends: Vec<Option<EdgeEnds>> = vec![None; edges];
-        let mut add = |direction, triple: &(GNodeId, GEdgeId, GNodeId)| {
-            let (from, edge, to) = *triple;
-            triples[edge.0] += 1;
-            ends[edge.0] = Some(EdgeEnds {
+        for edge in topology.edges() {
+            let Some(EdgeEnds {
                 from,
                 to,
                 direction,
-            });
+            }) = topology.ends(edge)
+            else {
+                continue;
+            };
             match direction {
                 EdgeDirection::Directed => {
                     entries.push((from, Adjacent::Out, Step { edge, other: to }));
@@ -108,23 +131,12 @@ impl GraphIndex {
                     }
                 }
             }
-        };
-        for triple in graph.g_dir.iter().filter(|t| valid(t)) {
-            add(EdgeDirection::Directed, triple);
-        }
-        for triple in graph.g_undir.iter().filter(|t| valid(t)) {
-            add(EdgeDirection::Undirected, triple);
-        }
-        for (edge, count) in triples.iter().enumerate() {
-            if *count != 1 {
-                ends[edge] = None;
-            }
         }
 
         entries.sort_by_key(|(node, dir, step)| (node.0, dir.slot(), step.edge.0, step.other.0));
-        let mut offsets = vec![0usize; 3 * nodes + 1];
+        let mut offsets = vec![0u32; 3 * nodes + 1];
         for (node, dir, _) in &entries {
-            offsets[3 * node.0 + dir.slot() + 1] += 1;
+            offsets[3 * node.index() + dir.slot() + 1] += 1;
         }
         for i in 1..offsets.len() {
             offsets[i] += offsets[i - 1];
@@ -133,38 +145,30 @@ impl GraphIndex {
         let mut labeled: Vec<(GNodeId, Adjacent, GLabelId, Step)> = entries
             .iter()
             .flat_map(|(node, dir, step)| {
-                graph.edges[step.edge.0]
-                    .labels
-                    .0
+                topology
+                    .labels(GElemRef::Edge(step.edge))
                     .iter()
                     .map(move |label| (*node, *dir, *label, *step))
             })
             .collect();
         labeled.sort_by_key(|(node, dir, label, step)| {
-            (
-                node.0,
-                dir.slot(),
-                label.0.into_usize(),
-                step.edge.0,
-                step.other.0,
-            )
+            (node.0, dir.slot(), label.0, step.edge.0, step.other.0)
         });
         let mut label_ranges = HashMap::new();
         let mut start = 0;
         for i in 1..=labeled.len() {
             let key = |j: usize| (labeled[j].0, labeled[j].1, labeled[j].2);
             if i == labeled.len() || key(i) != key(start) {
-                label_ranges.insert(key(start), start..i);
+                label_ranges.insert(key(start), (offset(start), offset(i)));
                 start = i;
             }
         }
 
         GraphIndex {
-            offsets,
+            offsets: offsets.into_boxed_slice(),
             steps: entries.into_iter().map(|(_, _, step)| step).collect(),
             label_ranges,
             labeled: labeled.into_iter().map(|(_, _, _, step)| step).collect(),
-            ends,
         }
     }
 
@@ -172,29 +176,26 @@ impl GraphIndex {
     /// does not have.
     pub fn steps(&self, node: GNodeId, dir: Adjacent) -> &[Step] {
         let slot = node
-            .0
+            .index()
             .checked_mul(3)
             .and_then(|i| i.checked_add(dir.slot()));
-        match slot {
-            Some(i) if i + 1 < self.offsets.len() => {
-                &self.steps[self.offsets[i]..self.offsets[i + 1]]
-            }
-            _ => &[],
-        }
+        let range = slot.and_then(|i| {
+            let start = *self.offsets.get(i)?;
+            let end = *self.offsets.get(i.checked_add(1)?)?;
+            Some(start as usize..end as usize)
+        });
+        range.and_then(|r| self.steps.get(r)).unwrap_or_default()
     }
 
     /// The steps at `node` in direction `dir` whose edge has `label`, sorted by edge.
     pub fn labeled_steps(&self, node: GNodeId, dir: Adjacent, label: GLabelId) -> &[Step] {
         match self.label_ranges.get(&(node, dir, label)) {
-            Some(range) => &self.labeled[range.clone()],
+            Some((start, end)) => self
+                .labeled
+                .get(*start as usize..*end as usize)
+                .unwrap_or_default(),
             None => &[],
         }
-    }
-
-    /// The ends of `edge`, or `None` for an edge the graph does not have, or one whose
-    /// endpoints were edited by hand so that it has no triple or several.
-    pub fn ends(&self, edge: GEdgeId) -> Option<EdgeEnds> {
-        self.ends.get(edge.0).copied().flatten()
     }
 
     /// The number of steps at `node`, over every direction.
@@ -209,7 +210,7 @@ impl GraphIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::GraphBuilder;
+    use crate::graph::{GraphBuilder, SimpleGraph};
 
     fn graph() -> SimpleGraph {
         GraphBuilder::new()
@@ -233,9 +234,11 @@ mod tests {
     }
 
     fn ids(g: &SimpleGraph, steps: &[Step]) -> Vec<(String, String)> {
+        let t = g.topology();
+        let id = |e| t.id(e).expect("id").to_string();
         steps
             .iter()
-            .map(|s| (g.edges[s.edge.0].id.clone(), g.nodes[s.other.0].id.clone()))
+            .map(|s| (id(GElemRef::Edge(s.edge)), id(GElemRef::Node(s.other))))
             .collect()
     }
 
@@ -248,7 +251,7 @@ mod tests {
     #[test]
     fn steps_by_direction() {
         let g = graph();
-        let index = GraphIndex::build(&g);
+        let index = g.topology().index();
         let (a, b, c) = (GNodeId(0), GNodeId(1), GNodeId(2));
         assert_eq!(
             ids(&g, index.steps(a, Adjacent::Out)),
@@ -270,13 +273,16 @@ mod tests {
         );
         assert_eq!(index.degree(a), 4);
         assert!(index.steps(GNodeId(99), Adjacent::Out).is_empty());
+        assert!(index
+            .steps(GNodeId(u32::MAX), Adjacent::Undirected)
+            .is_empty());
     }
 
     #[test]
     fn steps_by_label() {
         let g = graph();
-        let index = GraphIndex::build(&g);
-        let label = |name: &str| GLabelId(g.labels.get(name).expect("label"));
+        let index = g.topology().index();
+        let label = |name: &str| g.topology().label_id(name).expect("label");
         let a = GNodeId(0);
         // An edge with two labels is listed under each.
         assert_eq!(
@@ -298,59 +304,39 @@ mod tests {
         assert!(index
             .labeled_steps(a, Adjacent::Undirected, label("X"))
             .is_empty());
+        assert!(index
+            .labeled_steps(a, Adjacent::Out, GLabelId(99))
+            .is_empty());
     }
 
     #[test]
     fn edge_ends() {
         let g = graph();
-        let index = GraphIndex::build(&g);
-        let ends = index.ends(GEdgeId(1)).expect("ends");
+        let t = g.topology();
+        let ends = t.ends(GEdgeId(1)).expect("ends");
         assert_eq!(
             (ends.from, ends.to, ends.direction),
             (GNodeId(2), GNodeId(0), EdgeDirection::Directed)
         );
-        let ends = index.ends(GEdgeId(3)).expect("ends");
+        let ends = t.ends(GEdgeId(3)).expect("ends");
         assert_eq!(ends.direction, EdgeDirection::Undirected);
-        assert_eq!(index.ends(GEdgeId(99)), None);
+        assert_eq!(t.ends(GEdgeId(99)), None);
     }
 
     #[test]
-    fn hand_edited_graph_does_not_panic() {
-        let mut g = graph();
-        g.g_dir.push((GNodeId(7), GEdgeId(0), GNodeId(0)));
-        g.g_dir.push((GNodeId(0), GEdgeId(9), GNodeId(0)));
-        // Edge 1 gets a second triple, and edge 2 loses its only one.
-        g.g_dir.push((GNodeId(0), GEdgeId(1), GNodeId(1)));
-        g.g_dir.retain(|(_, e, _)| e.0 != 2);
-        let index = GraphIndex::build(&g);
-        assert!(index.ends(GEdgeId(0)).is_some());
-        assert_eq!(index.ends(GEdgeId(1)), None);
-        assert_eq!(index.ends(GEdgeId(2)), None);
-        assert_eq!(index.steps(GNodeId(0), Adjacent::Out).len(), 2);
+    fn steps_are_u32_pairs() {
+        assert_eq!(std::mem::size_of::<Step>(), 8);
     }
 
     #[test]
-    fn binding_edge_ends_with_and_without_the_index() {
-        use crate::graph::{GElemBinding, GElemRef};
-        let mut g = graph();
-        g.g_dir.retain(|(_, e, _)| e.0 != 2);
-        let index = GraphIndex::build(&g);
-        for elem in [
-            Some(GElemRef::Edge(GEdgeId(0))),
-            Some(GElemRef::Edge(GEdgeId(2))),
-            Some(GElemRef::Edge(GEdgeId(3))),
-            Some(GElemRef::Node(GNodeId(0))),
-            None,
-        ] {
-            let scanned = GElemBinding::new(&g, elem).edge_ends();
-            let indexed = GElemBinding::with_index(&g, &index, elem).edge_ends();
-            assert_eq!(scanned, indexed, "{elem:?}");
+    fn a_graph_builds_its_index_once() {
+        let before = builds();
+        let g = graph();
+        assert_eq!(builds() - before, 1);
+        for _ in 0..3 {
+            let _ = g.topology().index().degree(GNodeId(0));
         }
-        assert!(GElemBinding::new(&g, Some(GElemRef::Edge(GEdgeId(0))))
-            .edge_ends()
-            .is_some());
-        assert!(GElemBinding::new(&g, Some(GElemRef::Edge(GEdgeId(2))))
-            .edge_ends()
-            .is_none());
+        let _ = crate::Graph::from(g).clone();
+        assert_eq!(builds() - before, 1);
     }
 }

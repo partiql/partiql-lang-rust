@@ -890,13 +890,13 @@ fn case_chain_at_the_limit_fits() {
     assert!(plan.dump().lines().count() > 2 * MAX_DEPTH);
 }
 
-/// Undirected edges, and a connection whose edge id is not in the edge list, still print.
+/// Directed and undirected edges print as links.
 #[test]
 fn graph_links_print_in_full() {
-    use partiql_value::{EdgeSpec, GEdgeId, GNodeId, Graph, SimpleGraph, Value};
+    use partiql_value::{EdgeSpec, Graph, SimpleGraph, Value};
     use std::collections::HashSet;
-    let build = |extra: bool| {
-        let mut g = SimpleGraph::try_from_spec(
+    let build = |spec: EdgeSpec| {
+        let g = SimpleGraph::try_from_spec(
             (
                 vec!["a".to_string(), "b".to_string()],
                 vec![HashSet::new(), HashSet::new()],
@@ -905,22 +905,24 @@ fn graph_links_print_in_full() {
             (
                 vec!["e".to_string()],
                 vec![HashSet::new()],
-                vec![EdgeSpec::Undirected("a".to_string(), "b".to_string())],
+                vec![spec],
                 vec![None],
             ),
         )
         .expect("valid graph");
-        if extra {
-            g.g_dir.push((GNodeId(0), GEdgeId(7), GNodeId(1)));
-        }
         let v = Value::Graph(Box::new(Graph::Simple(std::rc::Rc::new(g))));
         Plan::query(Rex::lit(dynamic(), v)).dump()
     };
-    let plain = build(false);
-    assert!(plain.contains("undirected: [(0 -[0]- 1)]"), "{plain}");
-    let dangling = build(true);
-    assert!(dangling.contains("directed: [(0 -[7]-> 1)]"), "{dangling}");
-    assert_ne!(plain, dangling);
+    let undirected = build(EdgeSpec::Undirected("a".to_string(), "b".to_string()));
+    assert!(
+        undirected.contains("directed: [], undirected: [(0 -[0]- 1)]"),
+        "{undirected}"
+    );
+    let directed = build(EdgeSpec::Directed("b".to_string(), "a".to_string()));
+    assert!(
+        directed.contains("directed: [(1 -[0]-> 0)], undirected: []"),
+        "{directed}"
+    );
 }
 
 /// Graph literals share their graphs (`Rc`), so a small plan can hold exponentially many

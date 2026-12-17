@@ -69,6 +69,12 @@ pub enum EvaluationError {
     /// A path pattern has more matches than a join of path patterns can index.
     #[error("path pattern {pattern} of {patterns} has more than {max} matches, more than a graph pattern join can hold", max = u32::MAX)]
     GraphTooLarge { pattern: usize, patterns: usize },
+
+    /// A graph matching error with no variant of its own above, from a later `partiql-graph`.
+    /// It is fatal exactly when the graph error is, so a new limit stops a PERMISSIVE query
+    /// too.
+    #[error("{0}")]
+    Graph(GraphError),
 }
 
 impl From<GraphError> for EvaluationError {
@@ -89,7 +95,12 @@ impl From<GraphError> for EvaluationError {
             GraphError::TooLarge { pattern, patterns } => {
                 EvaluationError::GraphTooLarge { pattern, patterns }
             }
-            other => EvaluationError::IllegalState(other.to_string()),
+            invalid @ GraphError::InvalidPlan(_) => {
+                EvaluationError::IllegalState(invalid.to_string())
+            }
+            // `GraphError` is `#[non_exhaustive]`. No kind reaches this arm today; a later one
+            // keeps its own fatality.
+            other => EvaluationError::Graph(other),
         }
     }
 }
@@ -98,12 +109,13 @@ impl EvaluationError {
     /// Whether the error makes a result incomplete, so that evaluation stops with it in either
     /// mode. Other errors stop a STRICT evaluation only.
     pub fn is_fatal(&self) -> bool {
-        matches!(
-            self,
+        match self {
             EvaluationError::GraphBindingLimitExceeded { .. }
-                | EvaluationError::GraphAggregateLimitExceeded { .. }
-                | EvaluationError::GraphTooLarge { .. }
-        )
+            | EvaluationError::GraphAggregateLimitExceeded { .. }
+            | EvaluationError::GraphTooLarge { .. } => true,
+            EvaluationError::Graph(error) => error.is_fatal(),
+            _ => false,
+        }
     }
 }
 
@@ -161,6 +173,7 @@ mod graph_error_tests {
             let mapped = EvaluationError::from(error.clone());
             assert_eq!(mapped.to_string(), text);
             assert!(error.is_fatal() && mapped.is_fatal(), "{text}");
+            assert!(!matches!(mapped, EvaluationError::Graph(_)), "{text}");
         }
         let invalid = GraphError::InvalidPlan("a group inside a path of steps");
         let mapped = EvaluationError::from(invalid.clone());
@@ -169,5 +182,14 @@ mod graph_error_tests {
             "Illegal State: invalid graph pattern plan: a group inside a path of steps"
         );
         assert!(!invalid.is_fatal() && !mapped.is_fatal());
+        // A kind with no variant of its own keeps its text and its fatality.
+        for error in [
+            GraphError::AggregateLimitExceeded { limit: 3 },
+            GraphError::InvalidPlan("x"),
+        ] {
+            let wrapped = EvaluationError::Graph(error.clone());
+            assert_eq!(wrapped.to_string(), error.to_string());
+            assert_eq!(wrapped.is_fatal(), error.is_fatal());
+        }
     }
 }
