@@ -9,7 +9,9 @@
 //! [`super::GraphBuilder::build`] sorts the elements by id once and stores the result in the
 //! graph as a [`CanonicalOrder`]. A comparison or hash checks in one pass that the stored order
 //! still fits the graph, then reads labels, ends and payloads from the graph as it walks the
-//! elements. The order is a plain field, not a cache: a cache would need interior mutability,
+//! elements. Labels are a `HashSet` with no stored order, so this sorts an element's labels
+//! when it reads them: a comparison reads them only when two ids tie, and a hash reads them
+//! for each element. The order is a plain field, not a cache: a cache would need interior mutability,
 //! and clippy's `mutable_key_type` would then flag every map keyed by `Value`.
 //!
 //! A graph whose public fields were edited after it was built can stop fitting its stored
@@ -242,8 +244,8 @@ impl<'a> Canonical<'a> {
         let cmp = |es: &'a [GElem]| {
             move |a: &CanonElem<'a>, b: &CanonElem<'a>| {
                 parts_cmp(
-                    (&es[a.idx], &a.labels, &a.ends),
-                    (&es[b.idx], &b.labels, &b.ends),
+                    (&es[a.idx], Labels::Sorted(&a.labels), &a.ends),
+                    (&es[b.idx], Labels::Sorted(&b.labels), &b.ends),
                 )
             }
         };
@@ -257,8 +259,25 @@ impl<'a> Canonical<'a> {
     }
 }
 
-/// One element as a comparison sees it: the element, its sorted labels and its sorted ends.
-type Parts<'e, 'a> = (&'a GElem, &'e [LabelKey<'a>], &'e [End<'a>]);
+/// One element as a comparison sees it: the element, its labels and its sorted ends.
+type Parts<'e, 'a> = (&'a GElem, Labels<'e, 'a>, &'e [End<'a>]);
+
+/// The labels of one element: already sorted, or still to be read from the graph and sorted.
+#[derive(Clone, Copy)]
+enum Labels<'e, 'a> {
+    Sorted(&'e [LabelKey<'a>]),
+    Of(&'a SimpleGraph),
+}
+
+impl<'e, 'a> Labels<'e, 'a> {
+    /// The sorted labels of `e`.
+    fn of(self, e: &GElem) -> Cow<'e, [LabelKey<'a>]> {
+        match self {
+            Labels::Sorted(ls) => Cow::Borrowed(ls),
+            Labels::Of(g) => Cow::Owned(labels(g, e)),
+        }
+    }
+}
 
 /// A graph's canonical form: the stored order, or a full canonical form when the stored order
 /// does not fit.
@@ -281,11 +300,11 @@ impl<'a> Form<'a> {
         match self {
             Form::Stored(g) => {
                 let n = &g.nodes[g.order.nodes[i]];
-                f((n, &labels(g, n), &[]))
+                f((n, Labels::Of(g), &[]))
             }
             Form::Built(g, c) => {
                 let n = &c.nodes[i];
-                f((&g.nodes[n.idx], &n.labels, &n.ends))
+                f((&g.nodes[n.idx], Labels::Sorted(&n.labels), &n.ends))
             }
         }
     }
@@ -296,16 +315,14 @@ impl<'a> Form<'a> {
             Form::Stored(g) => {
                 let (idx, d, p) = g.order.edges[i];
                 let e = &g.edges[idx];
-                // `fits` checked that the triple exists.
-                let ends: Cow<'_, [End<'a>]> = match triple(g, d, p) {
-                    Some((from, _, to)) => Cow::Owned(vec![end(g, d, from.0, to.0)]),
-                    None => Cow::Borrowed(&[]),
-                };
-                f((e, &labels(g, e), &ends))
+                // `fits` checked that the triple exists, so `one` is never `None`. The `None`
+                // case is only a fallback that avoids a panic; it does not mean the edge has no ends.
+                let one = triple(g, d, p).map(|(from, _, to)| end(g, d, from.0, to.0));
+                f((e, Labels::Of(g), one.as_slice()))
             }
             Form::Built(g, c) => {
                 let e = &c.edges[i];
-                f((&g.edges[e.idx], &e.labels, &e.ends))
+                f((&g.edges[e.idx], Labels::Sorted(&e.labels), &e.ends))
             }
         }
     }
@@ -322,14 +339,14 @@ impl<'a> Form<'a> {
 fn parts_cmp((le, ll, lends): Parts<'_, '_>, (re, rl, rends): Parts<'_, '_>) -> Ordering {
     le.id
         .cmp(&re.id)
-        .then_with(|| ll.cmp(rl))
+        .then_with(|| ll.of(le).as_ref().cmp(rl.of(re).as_ref()))
         .then_with(|| lends.cmp(rends))
         .then_with(|| payload_cmp(le.value.as_ref(), re.value.as_ref()))
 }
 
 fn parts_hash<H: Hasher>((e, labels, ends): Parts<'_, '_>, state: &mut H) {
     e.id.hash(state);
-    labels.hash(state);
+    labels.of(e).as_ref().hash(state);
     ends.hash(state);
     match &e.value {
         None => 0u8.hash(state),

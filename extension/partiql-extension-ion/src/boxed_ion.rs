@@ -1147,9 +1147,13 @@ mod tests {
         // Ion's reader, and `Value`'s and Ion's `Drop`, recurse, so the values are built and
         // dropped on a 512 MiB stack. `Lowered` doesn't recurse: it lowers each nested Ion
         // value in place and keeps one copy of each level. So the compare and hash run on a
-        // smaller stack, which a recursive regression would overflow. That stack is 8 MiB,
-        // not 1 MiB, because `BoxedIon::lower` clones the Ion element, and Ion's `clone`
-        // recurses: at this depth it needs about 5 MiB.
+        // smaller stack. That stack is 8 MiB, not 1 MiB, because `BoxedIon::lower` clones the
+        // Ion element, and Ion's `clone` recurses: at this depth it needs about 5 MiB.
+        //
+        // What this catches: a recursive `Ord`, `Eq` or `Hash` that uses more than about 1 KiB
+        // of stack per level, since the clone leaves about 3 MiB for 3,000 levels. What it
+        // does not catch: a recursive `lower_inner`, which needs no more stack than the clone
+        // already uses, or a recursive compare or hash with smaller frames.
         std::thread::Builder::new()
             .stack_size(512 << 20)
             .spawn(|| {
@@ -1160,9 +1164,12 @@ mod tests {
                 };
                 let (a, b, c) = (nested("1"), nested("1e0"), nested("2"));
                 struct Lent<'a>(&'a List, &'a List, &'a List);
-                // SAFETY: a `List` is not `Sync` because its values can hold an `Rc`. This thread
-                // waits in `scope` while the other uses the values, so only one thread
-                // touches them at a time.
+                // SAFETY: a `List` is neither `Sync` nor `Send`: a `BoxedIon` in it holds an
+                // `Rc<RefCell<..>>`, and the scoped thread clones those `Rc`s and borrows the
+                // `RefCell`s. Lending the values is sound only while both of these hold:
+                // - this thread stays blocked in `scope` until the scoped thread ends, and
+                //   touches none of `a`, `b` and `c` after `spawn_scoped`;
+                // - no `Rc` clone or `RefCell` borrow made by the scoped thread outlives it.
                 unsafe impl Send for Lent<'_> {}
                 let lent = Lent(&a, &b, &c);
                 std::thread::scope(|s| {
