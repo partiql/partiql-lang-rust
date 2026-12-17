@@ -1,15 +1,14 @@
-use crate::eval::graph::engine::{GraphEngine, Stop};
-use crate::eval::graph::result::{GraphElement, PathPatternBinding, PathPatternNodes};
+use crate::engine::{GraphEngine, Stop};
+use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes};
 use partiql_logical::graph::bind_name::BindNameExt;
 
-use crate::eval::graph::plan::{
+use crate::plan::{
     BindSpec, GraphPatternMatch, MatchMode, NodeMatch, PathMode, PathPatternMatch, TripleStepMatch,
     ValueFilter,
 };
-use crate::eval::graph::search::{PathProgram, Search};
-use crate::eval::graph::string_graph::StringGraphTypes;
-use crate::eval::graph::types::GraphTypes;
-use crate::eval::EvalContext;
+use crate::search::{PathProgram, Search};
+use crate::string_graph::StringGraphTypes;
+use crate::types::GraphTypes;
 use indexmap::IndexSet;
 use partiql_value::{Bag, List, Tuple, Value};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -34,16 +33,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
     /// Matches `matcher` and returns one tuple per match, from each named variable to its
     /// payload. A variable whose element has no payload, or a `MISSING` one, is left out.
-    pub fn eval(
-        &self,
-        matcher: &PathPatternMatch<StringGraphTypes>,
-        ctx: &dyn EvalContext,
-    ) -> Value {
+    pub fn eval(&self, matcher: &PathPatternMatch<StringGraphTypes>) -> Value {
         let payload = |elt: &GraphElement<'_, GT>| match elt {
             GraphElement::Node(n) => self.graph.node(n),
             GraphElement::Edge(e) => self.graph.edge(e),
         };
-        self.eval_rows(matcher, ctx, |named, groups, _| {
+        self.eval_rows(matcher, |named, groups, _| {
             let mut kvs: Tuple = named
                 .iter()
                 .filter_map(|(name, elt)| match payload(elt) {
@@ -72,12 +67,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// its group variables, each with its elements in path order, and from the number of edges
     /// of each path pattern's path, in pattern order, `None` when the row has no path for it
     /// (for path variables, SQL/PGQ §6.10).
-    pub fn eval_rows<F>(
-        &self,
-        matcher: &PathPatternMatch<StringGraphTypes>,
-        ctx: &dyn EvalContext,
-        mut row: F,
-    ) -> Value
+    pub fn eval_rows<F>(&self, matcher: &PathPatternMatch<StringGraphTypes>, mut row: F) -> Value
     where
         F: FnMut(
             &[(&str, GraphElement<'_, GT>)],
@@ -88,7 +78,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         // encode plan
         let matcher = self.graph.convert_pathpattern_match(matcher);
         // query for the matches
-        let Ok(matches) = self.eval_matches(matcher, ctx) else {
+        let Ok(matches) = self.eval_matches(matcher) else {
             // The engine has recorded why it stopped.
             return Value::Missing;
         };
@@ -207,16 +197,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
     /// The matches of `matcher`: for one path pattern, each of its paths; for several, each
     /// joined row of their paths.
-    fn eval_matches(
-        &self,
-        matcher: PathPatternMatch<GT>,
-        ctx: &dyn EvalContext,
-    ) -> Result<Matches<GT>, Stop> {
+    fn eval_matches(&self, matcher: PathPatternMatch<GT>) -> Result<Matches<GT>, Stop> {
         match matcher {
-            PathPatternMatch::Graph(g) => self.eval_graph_pattern(g, ctx),
+            PathPatternMatch::Graph(g) => self.eval_graph_pattern(g),
             other => {
                 self.graph.set_pattern(0, 1);
-                let path = self.eval_path_pattern(other, false, ctx)?;
+                let path = self.eval_path_pattern(other, false)?;
                 let rows = (0..path.bindings.len())
                     .map(|i| Ok(smallvec![self.row_index(i)?]))
                     .collect::<Result<_, Stop>>()?;
@@ -231,11 +217,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// Matches each path pattern of `g` on its own, then joins them on the variables they
     /// share with a hash join, or crosses them when they share none (SQL/PGQ §4.7.6, §10.4
     /// GR 6 and 7). Then the match mode and the graph pattern's WHERE reduce the rows.
-    fn eval_graph_pattern(
-        &self,
-        g: GraphPatternMatch<GT>,
-        ctx: &dyn EvalContext,
-    ) -> Result<Matches<GT>, Stop> {
+    fn eval_graph_pattern(&self, g: GraphPatternMatch<GT>) -> Result<Matches<GT>, Stop> {
         let GraphPatternMatch {
             patterns,
             filter,
@@ -247,7 +229,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let different_edges = match_mode == MatchMode::DifferentEdges;
         for (i, pattern) in patterns.into_iter().enumerate() {
             self.graph.set_pattern(i, count);
-            paths.push(self.eval_path_pattern(pattern, different_edges, ctx)?);
+            paths.push(self.eval_path_pattern(pattern, different_edges)?);
         }
 
         // A row holds, for each path pattern in written order, the index of its path.
@@ -390,7 +372,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     singles.extend(singles_at.drain(..).map(|(i, e)| (&binding.binders[i], e)));
                     groups.extend(groups_at.drain(..).map(|(i, e)| (&binding.binders[i], e)));
                 }
-                self.graph.filter_bound(&singles, &groups, &filter, ctx)
+                self.graph.filter_bound(&singles, &groups, &filter)
             });
             if stopped {
                 return Err(Stop);
@@ -404,17 +386,16 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         &self,
         matcher: PathPatternMatch<GT>,
         different_edges: bool,
-        ctx: &dyn EvalContext,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         match matcher {
             PathPatternMatch::Group(group) => {
                 let program = PathProgram::compile(&group, &self.graph)
                     .map_err(|what| self.graph.invalid_plan(what))?;
                 self.graph.charge(program.size())?;
-                Search::new(&program, &self.graph, ctx, different_edges).run()
+                Search::new(&program, &self.graph, different_edges).run()
             }
             PathPatternMatch::Node(n) => {
-                let binding = self.graph.heads(&n, ctx)?;
+                let binding = self.graph.heads(&n)?;
                 Ok(PathPatternBinding {
                     slots: None,
                     binders: vec![n.binder],
@@ -431,7 +412,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             }
             PathPatternMatch::Match(m) => {
                 let mode = m.path_mode;
-                self.eval_series(vec![m], vec![], mode, ctx)
+                self.eval_series(vec![m], vec![], mode)
             }
             PathPatternMatch::Concat(parts, filter, path_mode) => {
                 // Each part is a series of steps that starts where the one before it ends;
@@ -440,7 +421,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 let mut filters = vec![filter];
                 flatten_series(parts, &mut steps, &mut filters)
                     .map_err(|what| self.graph.invalid_plan(what))?;
-                self.eval_series(steps, filters, path_mode, ctx)
+                self.eval_series(steps, filters, path_mode)
             }
             // Planning rejects a graph pattern nested in another (see `plan.rs`), so only a
             // hand-built eval plan reaches this.
@@ -459,7 +440,6 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         steps: Vec<TripleStepMatch<GT>>,
         filters: Vec<ValueFilter>,
         path_mode: PathMode,
-        ctx: &dyn EvalContext,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         let Some(first) = steps.first() else {
             return Ok(PathPatternBinding {
@@ -490,7 +470,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
         let mut paths: Vec<PathPatternNodes<GT>> = self
             .graph
-            .heads(&head, ctx)?
+            .heads(&head)?
             .into_iter()
             .map(|head| PathPatternNodes {
                 head,
@@ -505,7 +485,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             let mut extended = vec![];
             for path in &paths {
                 let from = path.tail.last().map(|(_, n)| n).unwrap_or(&path.head);
-                for (e, n) in self.graph.expand(from, step, ctx)? {
+                for (e, n) in self.graph.expand(from, step)? {
                     let elements = || path.iter();
                     let same = |pos: Option<usize>, elt: GraphElement<'_, GT>| match pos {
                         Some(p) => elements().nth(p).is_some_and(|x| x == elt),
@@ -550,9 +530,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
         let mut bindings: FxIndexSet<PathPatternNodes<GT>> = paths.into_iter().collect();
         for filter in &filters {
-            bindings = self
-                .graph
-                .filter_path_nodes(&binders, filter, bindings, ctx);
+            bindings = self.graph.filter_path_nodes(&binders, filter, bindings);
         }
         Ok(PathPatternBinding {
             binders,
@@ -600,7 +578,7 @@ fn flatten_series<GT: GraphTypes>(
 
 impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// The engine, which knows why matching stopped and how much work it did.
-    pub(crate) fn engine(&self) -> &G {
+    pub fn engine(&self) -> &G {
         &self.graph
     }
 }
@@ -609,22 +587,13 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 #[cfg(test)]
 pub(crate) mod count_tests {
     use super::*;
-    use crate::eval::graph::plan::{
+    use crate::plan::{
         DirectionFilter, EdgeFilter, LabelFilter, NodeFilter, TripleFilter, TripleStepFilter,
     };
-    use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
-    use crate::eval::{BasicContext, MapBindings};
-    use partiql_catalog::context::SystemContext;
-    use partiql_value::datum::DatumTupleRef;
-    use partiql_value::{DateTime, EdgeDirection, GraphBuilder, GraphIndex, SimpleGraph};
+    use crate::simple_graph::engine::SimpleGraphEngine;
+    use crate::test_host::TestHost;
+    use partiql_value::{EdgeDirection, GraphBuilder, GraphIndex, SimpleGraph};
     use std::rc::Rc;
-
-    pub(crate) fn context() -> BasicContext<'static> {
-        let sys = SystemContext {
-            now: DateTime::from_system_now_utc(),
-        };
-        BasicContext::new(MapBindings::default(), sys)
-    }
 
     pub(crate) fn node(label: Option<&str>) -> NodeFilter<StringGraphTypes> {
         NodeFilter {
@@ -706,7 +675,7 @@ pub(crate) mod count_tests {
     pub(crate) fn run(
         graph: SimpleGraph,
         matcher: PathPatternMatch<StringGraphTypes>,
-    ) -> (usize, crate::eval::graph::stats::MatchStats) {
+    ) -> (usize, crate::stats::MatchStats) {
         let (rows, stats, error) = run_with_limit(graph, matcher, usize::MAX);
         assert!(error.is_none(), "{error:?}");
         (rows.expect("rows"), stats)
@@ -718,20 +687,22 @@ pub(crate) mod count_tests {
         graph: SimpleGraph,
         matcher: PathPatternMatch<StringGraphTypes>,
         limit: usize,
-    ) -> (
-        Option<usize>,
-        crate::eval::graph::stats::MatchStats,
-        Option<String>,
-    ) {
+    ) -> (Option<usize>, crate::stats::MatchStats, Option<String>) {
+        run_with_host(graph, matcher, &TestHost::new(limit))
+    }
+
+    /// Matches `matcher` over `graph`, run by `host`, and returns the number of rows (`None`
+    /// when it stopped), the engine's counts and the error.
+    pub(crate) fn run_with_host(
+        graph: SimpleGraph,
+        matcher: PathPatternMatch<StringGraphTypes>,
+        host: &TestHost,
+    ) -> (Option<usize>, crate::stats::MatchStats, Option<String>) {
         let graph = Rc::new(graph);
         let index = Rc::new(GraphIndex::build(&graph));
-        let outer = partiql_value::Tuple::new();
-        let outer = DatumTupleRef::Tuple(&outer);
-        let declared = vec![];
-        let engine = SimpleGraphEngine::new(graph, index, &declared, &outer).with_limit(limit);
+        let engine = SimpleGraphEngine::new(graph, index, host);
         let evaluator = GraphEvaluator::new(engine);
-        let ctx = context();
-        let rows = match evaluator.eval(&matcher, &ctx) {
+        let rows = match evaluator.eval(&matcher) {
             Value::Bag(b) => Some(b.len()),
             _ => None,
         };
@@ -804,7 +775,7 @@ pub(crate) mod count_tests {
     #[test]
     fn a_join_probes_once_per_row() {
         // (d) -[:X]-> (f), (f) -[:Y]-> (s): 1,000 paths each, joined on f.
-        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode};
+        use crate::plan::{GraphPatternMatch, MatchMode};
         use partiql_logical::graph::{JoinKey, JoinStep};
         let matcher = PathPatternMatch::Graph(GraphPatternMatch {
             patterns: vec![
@@ -859,12 +830,12 @@ pub(crate) mod count_tests {
                 EdgeDirection::Directed,
             );
         }
-        use crate::eval::expr::EvalLitExpr;
+        let mut host = TestHost::new(150_000);
+        let never = host.add(Box::new(|_, _| false));
         let mut last = step(("h", "e", "t"), None, None);
-        last.spec.triple.e.filter =
-            ValueFilter::Filter(vec![Rc::new(EvalLitExpr::new(Value::Boolean(false)))]);
+        last.spec.triple.e.filter = ValueFilter::Filter(Box::new([never]));
         let matcher = path(vec![step(("s", "d", "h"), Some("Src"), None), last]);
-        let (rows, stats, error) = run_with_limit(g.build().expect("graph"), matcher, 150_000);
+        let (rows, stats, error) = run_with_host(g.build().expect("graph"), matcher, &host);
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
@@ -889,8 +860,8 @@ pub(crate) mod count_tests {
     fn a_cross_product_is_checked_before_it_is_built() {
         // (a), (b) on 2,000 nodes: each pattern costs 2,000 nodes tested and 2,000 paths, and
         // the 4,000,000-row product is refused before any row is built.
-        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode, NodeMatch};
-        use crate::eval::DEFAULT_MAX_GRAPH_BINDINGS;
+        use crate::plan::{GraphPatternMatch, MatchMode, NodeMatch};
+        use crate::DEFAULT_MAX_GRAPH_BINDINGS;
         use partiql_logical::graph::JoinStep;
         let mut g = GraphBuilder::new();
         for i in 0..2_000 {
@@ -924,7 +895,7 @@ pub(crate) mod count_tests {
     #[test]
     fn a_node_scan_costs_two_units_per_matching_node() {
         // (x) on 1,000 nodes: one unit to test each node and one to keep it.
-        use crate::eval::graph::plan::NodeMatch;
+        use crate::plan::NodeMatch;
         let scan = || {
             let mut g = GraphBuilder::new();
             for i in 0..1_000 {
@@ -960,8 +931,8 @@ pub(crate) mod count_tests {
     fn a_hot_join_key_stops_partway() {
         // (d) -[:X]-> (f), (f) -[:Y]-> (s), where all 2,000 paths of each meet at one f: the
         // join would emit 4,000,000 rows, and stops as each is emitted.
-        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode};
-        use crate::eval::DEFAULT_MAX_GRAPH_BINDINGS;
+        use crate::plan::{GraphPatternMatch, MatchMode};
+        use crate::DEFAULT_MAX_GRAPH_BINDINGS;
         use partiql_logical::graph::{JoinKey, JoinStep};
         let none = Vec::<String>::new;
         let mut g = GraphBuilder::new().node("f", none(), None);
@@ -1022,7 +993,7 @@ pub(crate) mod count_tests {
     fn a_row_costs_its_width() {
         // (a), (b), (c) on 10 nodes: each pattern costs 10 nodes tested and 10 paths; the
         // first cross product builds 100 rows of width 3, and the second 1,000.
-        use crate::eval::graph::plan::{GraphPatternMatch, MatchMode, NodeMatch};
+        use crate::plan::{GraphPatternMatch, MatchMode, NodeMatch};
         use partiql_logical::graph::JoinStep;
         let mut g = GraphBuilder::new();
         for i in 0..10 {
@@ -1054,12 +1025,12 @@ pub(crate) mod count_tests {
 #[cfg(test)]
 mod search_count_tests {
     use super::count_tests::{node, run, run_with_limit};
-    use crate::eval::graph::plan::{
+    use crate::plan::{
         BindSpec, DirectionFilter, EdgeFilter, EdgeStep, LabelFilter, NodeMatch, PathElement,
         PathGroup, PathMode, PathPatternMatch, ValueFilter,
     };
-    use crate::eval::graph::string_graph::StringGraphTypes;
-    use crate::eval::DEFAULT_MAX_GRAPH_BINDINGS;
+    use crate::string_graph::StringGraphTypes;
+    use crate::DEFAULT_MAX_GRAPH_BINDINGS;
     use partiql_value::{EdgeDirection, GraphBuilder, SimpleGraph};
 
     type Element = PathElement<StringGraphTypes>;

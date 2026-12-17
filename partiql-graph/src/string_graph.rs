@@ -1,4 +1,4 @@
-use crate::eval::graph::types::GraphTypes;
+use crate::types::GraphTypes;
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct StringGraphTypes;

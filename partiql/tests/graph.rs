@@ -580,6 +580,30 @@ fn graph_pattern_where_on_one_node() {
 }
 
 #[test]
+fn a_graph_match_inside_an_element_where() {
+    // The node WHERE of `a` holds a match with WHERE clauses of its own, and the
+    // pattern has filtered elements after it. Mike has phone 222 and is in Zembla; Aretha has
+    // phone 222 but is in Ankh-Morpork.
+    let mike = "<< { 'o': 'Mike' } >>";
+    let inner = "a.owner IN (SELECT VALUE b.owner FROM (g MATCH (p:Phone WHERE p.number = '222') \
+                 -[h]- (b WHERE b.owner <> 'Jay')))";
+    assert_rows(
+        gpml_rows(&format!(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE {inner}) -[l:isLocatedIn WHERE ELEMENT_ID(l) IS NOT NULL]-> \
+             (c WHERE c.name = 'Zembla') COLUMNS (a.owner AS o)) AS r"
+        )),
+        mike,
+    );
+    assert_rows(
+        gpml_rows(&format!(
+            "SELECT a.owner AS o FROM (g MATCH (a:Account WHERE {inner}) -[l:isLocatedIn]-> \
+             (c WHERE c.name = 'Zembla'))"
+        )),
+        mike,
+    );
+}
+
+#[test]
 fn graph_table_reads_earlier_from_items() {
     // §7.1 SR 1): the graph expression, the pattern's WHERE and COLUMNS can all read earlier
     // FROM items. An outer name in an element WHERE is not a pattern variable, so it is allowed.

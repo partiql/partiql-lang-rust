@@ -22,6 +22,7 @@ members = [
     "partiql-logical-planner",
     "partiql-logical",
     "partiql-eval",
+    "partiql-graph",
     "partiql-ir",
     "partiql-irgen",
     "partiql-parser",

@@ -1,0 +1,32 @@
+[package]
+name = "partiql-graph"
+description = "PartiQL graph pattern matching"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+readme = "../README.md"
+keywords = ["sql", "graph", "query", "compilers", "interpreters"]
+categories = ["database", "compilers"]
+exclude = [
+    "**/.git/**",
+    "**/.github/**",
+    "**/.travis.yml",
+    "**/.appveyor.yml",
+]
+version.workspace = true
+edition.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+partiql-common = { path = "../partiql-common", version = "0.15.*" }
+partiql-logical = { path = "../partiql-logical", version = "0.15.*" }
+partiql-value = { path = "../partiql-value", version = "0.15.*" }
+lasso = "0.7"
+indexmap = "2"
+rustc-hash = "2"
+smallvec = "1.13"
+delegate = "0.13"
+thiserror = "1"

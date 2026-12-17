@@ -2,6 +2,7 @@ use crate::eval::evaluable::Evaluable;
 use crate::eval::expr::EvalExpr;
 use crate::eval::EvalContext;
 use partiql_catalog::extension::ExtensionResultError;
+use partiql_graph::GraphError;
 use partiql_value::datum::RefTupleView;
 use partiql_value::Value;
 use std::borrow::Cow;
@@ -70,6 +71,29 @@ pub enum EvaluationError {
     GraphTooLarge { pattern: usize, patterns: usize },
 }
 
+impl From<GraphError> for EvaluationError {
+    fn from(error: GraphError) -> Self {
+        match error {
+            GraphError::LimitExceeded {
+                limit,
+                pattern,
+                patterns,
+            } => EvaluationError::GraphBindingLimitExceeded {
+                limit,
+                pattern,
+                patterns,
+            },
+            GraphError::AggregateLimitExceeded { limit } => {
+                EvaluationError::GraphAggregateLimitExceeded { limit }
+            }
+            GraphError::TooLarge { pattern, patterns } => {
+                EvaluationError::GraphTooLarge { pattern, patterns }
+            }
+            other => EvaluationError::IllegalState(other.to_string()),
+        }
+    }
+}
+
 impl EvaluationError {
     /// Whether the error makes a result incomplete, so that evaluation stops with it in either
     /// mode. Other errors stop a STRICT evaluation only.
@@ -111,5 +135,39 @@ impl EvalExpr for ErrorNode {
         'a: 'o,
     {
         panic!("ErrorNode will not be evaluated")
+    }
+}
+
+#[cfg(test)]
+mod graph_error_tests {
+    use super::*;
+
+    #[test]
+    fn graph_errors_keep_their_texts_and_fatality() {
+        let errors = [
+            GraphError::LimitExceeded {
+                limit: 10,
+                pattern: 2,
+                patterns: 3,
+            },
+            GraphError::AggregateLimitExceeded { limit: 10 },
+            GraphError::TooLarge {
+                pattern: 1,
+                patterns: 2,
+            },
+        ];
+        for error in errors {
+            let text = error.to_string();
+            let mapped = EvaluationError::from(error.clone());
+            assert_eq!(mapped.to_string(), text);
+            assert!(error.is_fatal() && mapped.is_fatal(), "{text}");
+        }
+        let invalid = GraphError::InvalidPlan("a group inside a path of steps");
+        let mapped = EvaluationError::from(invalid.clone());
+        assert_eq!(
+            mapped.to_string(),
+            "Illegal State: invalid graph pattern plan: a group inside a path of steps"
+        );
+        assert!(!invalid.is_fatal() && !mapped.is_fatal());
     }
 }

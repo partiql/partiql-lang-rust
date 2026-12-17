@@ -1,6 +1,6 @@
 use lasso::Spur;
 
-use crate::eval::graph::types::GraphTypes;
+use crate::types::GraphTypes;
 use partiql_value::{GEdgeId, GLabelId, GNodeId};
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
