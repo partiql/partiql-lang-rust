@@ -172,7 +172,7 @@ impl<'a> View<'a> {
     }
 
     /// The order of kinds, as in `Value`'s ordering, but with `NULL` and `MISSING` apart.
-    fn rank(&self) -> u8 {
+    pub(crate) fn rank(&self) -> u8 {
         match self {
             View::Null => 0,
             View::Missing => 1,
@@ -187,7 +187,7 @@ impl<'a> View<'a> {
             View::Tuple(_) => 9,
             View::Bag(_) => 10,
             View::Graph(_) => 11,
-            View::Variant(_) => 12,
+            View::Variant(_) => VARIANT_RANK,
         }
     }
 }
@@ -228,14 +228,24 @@ fn variant_cmp(a: &Variant, b: &Variant) -> Ordering {
     }
 }
 
+/// The rank of a variant, last in the order of kinds.
+pub(crate) const VARIANT_RANK: u8 = 12;
+
+/// The tag a variant's hash writes after its rank when it lowers, before the lowered value.
+/// `forest.rs` writes it too, so that both paths hash a variant alike.
+pub(crate) const VARIANT_LOWERED: u8 = 0;
+
+/// The tag a variant's hash writes after its rank when it fails to lower, before the variant.
+const VARIANT_UNLOWERED: u8 = 1;
+
 fn variant_hash<H: Hasher>(x: &Variant, state: &mut H) {
     match x.lower() {
         Ok(v) => {
-            0u8.hash(state);
+            VARIANT_LOWERED.hash(state);
             value_hash(&v, state);
         }
         Err(_) => {
-            1u8.hash(state);
+            VARIANT_UNLOWERED.hash(state);
             x.hash(state);
         }
     }
