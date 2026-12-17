@@ -6,7 +6,7 @@ use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::EvalContext;
 use partiql_value::datum::{RefFieldView, RefTupleView, TupleDatum};
-use partiql_value::{BindingsName, GElemBinding, GraphVarIndex, List, Value};
+use partiql_value::{BindingsName, GElemBinding, GPathBinding, GraphVarIndex, List, Value};
 use std::borrow::Cow;
 use std::fmt::{Debug, Formatter};
 
@@ -114,6 +114,10 @@ impl<'b, 'a: 'b> RefTupleView<'b, Value> for OneElement<'a, '_> {
             return Some(self.element);
         }
         self.inner.graph_element(var)
+    }
+
+    fn graph_path(&self, var: GraphVarIndex) -> Option<GPathBinding<'b>> {
+        self.inner.graph_path(var)
     }
 
     /// The variable bound to its element; an expression reaches other names only by name.

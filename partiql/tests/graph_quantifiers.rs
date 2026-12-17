@@ -366,3 +366,83 @@ fn a_limited_search_succeeds_or_stops_with_the_limit() {
         }
     }
 }
+
+#[test]
+fn path_length_matches_the_oracle() {
+    // §6.10 GR 2: on every match of `p = M (a) -[e]->{0,3} (b)`, PATH_LENGTH(p) is the number of
+    // edges of the path, which here is the length of the group `e`; and the (a, b, length)
+    // triples are the oracle's.
+    for (i, shape) in shapes(11).enumerate() {
+        let graph = shape.value();
+        for mode in ["WALK", "TRAIL", "ACYCLIC", "SIMPLE"] {
+            for direction in ["->", "-"] {
+                let edge = match direction {
+                    "->" => "-[e]->",
+                    _ => "-[e]-",
+                };
+                let query = format!(
+                    "SELECT VALUE [r.a, r.b, r.n, r.c] FROM GRAPH_TABLE (g MATCH p = {mode} (a) {edge}{{0,3}} (b) COLUMNS (a.id AS a, b.id AS b, PATH_LENGTH(p) AS n, COUNT(e.id) AS c)) AS r"
+                );
+                let strict = i % 2 == 0;
+                let mut actual = vec![];
+                for row in rows(&graph, &query, strict) {
+                    let Value::List(row) = row else {
+                        panic!("`{query}`: {row}");
+                    };
+                    let row: Vec<Value> = row.into_iter().collect();
+                    assert_eq!(row[2], row[3], "{shape:?} `{query}`");
+                    actual.push((row[0].clone(), row[1].clone(), row[2].clone()));
+                }
+                actual.sort();
+                actual.dedup();
+                let mut expected: Vec<(Value, Value, Value)> = (0..=3)
+                    .flat_map(|k| shape.walks(k, direction))
+                    .filter(|(nodes, edges)| keeps(mode, nodes, edges))
+                    .map(|(nodes, edges)| {
+                        (
+                            Value::from(format!("n{}", nodes[0])),
+                            Value::from(format!("n{}", nodes.last().expect("a node"))),
+                            Value::Integer(i64::try_from(edges.len()).expect("a short walk")),
+                        )
+                    })
+                    .collect();
+                expected.sort();
+                expected.dedup();
+                assert_eq!(actual, expected, "{shape:?} `{query}`");
+            }
+        }
+    }
+}
+
+#[test]
+fn path_length_adds_no_graph_work() {
+    // PATH_LENGTH reads the length of a path the search already stored and charged, so a query
+    // that returns it spends exactly the work of the same query without it.
+    let cycle = Value::from(Graph::from(
+        GraphBuilder::new()
+            .node("n0", ["N"], Some(id("n", 0)))
+            .node("n1", ["N"], Some(id("n", 1)))
+            .edge("e0", "n0", "n1", ["E"], None, EdgeDirection::Directed)
+            .edge("e1", "n1", "n0", ["E"], None, EdgeDirection::Directed)
+            .build()
+            .expect("graph"),
+    ));
+    let work = |query: &str| {
+        let parsed = parse(query).expect("parse");
+        let catalog = PartiqlCatalog::default().to_shared_catalog();
+        let lowered = lower(&catalog, &parsed).expect("lower");
+        let plan = compile(EvaluationMode::Permissive, &catalog, lowered).expect("compile");
+        let ctx = CountingContext::new(tuple![("g", cycle.clone())].into(), usize::MAX);
+        let result = plan.execute(&ctx).expect("execute");
+        (sorted(result.result).len(), ctx.used())
+    };
+    let without = work(
+        "SELECT VALUE r.a FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,100} (b) COLUMNS (a.id AS a)) AS r",
+    );
+    let with = work(
+        "SELECT VALUE r.a FROM GRAPH_TABLE (g MATCH p = (a) -[e]->{1,100} (b) COLUMNS (a.id AS a, PATH_LENGTH(p) AS n)) AS r",
+    );
+    assert_eq!(without.0, 200);
+    assert!(without.1 > 0);
+    assert_eq!(with, without);
+}

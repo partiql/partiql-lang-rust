@@ -276,9 +276,8 @@ where
         if prefix.is_some() {
             not_yet_implemented_result!("MATCH pattern SEARCH prefix are not yet supported.");
         }
-        if pattern.variable.is_some() {
-            not_yet_implemented_result!("MATCH pattern path variables are not yet supported.");
-        }
+        // A path variable changes nothing in the pattern's plan: the match binds it to the
+        // path the pattern finds.
 
         let elts = self.plan_graph_match_path_pattern(&pattern.path, mode)?;
         let mode = plan_path_mode(mode)?;
@@ -294,7 +293,7 @@ where
         let mode = pattern.mode.as_ref().or(mode);
 
         if pattern.variable.is_some() {
-            not_yet_implemented_result!("MATCH pattern path variables are not yet supported.");
+            not_yet_implemented_result!("subpath variables `(q = ...)` (SQL/PGQ feature G048)");
         }
 
         let filter = self.filter(pattern.where_clause.as_deref())?;
@@ -403,9 +402,8 @@ where
             }
             _ => return Err(nyi("Unsupported MATCH path prefix")),
         };
-        if pattern.variable.is_some() {
-            not_yet_implemented_result!("MATCH pattern path variables are not yet supported.");
-        }
+        // A path variable changes nothing in the pattern's plan: the match binds it to the
+        // path the pattern finds.
         let elements = self.group_elements(&pattern.path.node)?;
         let elements = self.normalize_group(elements, true)?;
         Ok(PathPatternMatch::Group(PathGroup::new(
@@ -484,7 +482,7 @@ where
     /// A parenthesized path as a group, with its own path mode and WHERE.
     fn sub_group(&mut self, sub: &ast::GraphPathSubPattern) -> Result<PathGroup> {
         if sub.variable.is_some() {
-            not_yet_implemented_result!("MATCH pattern path variables are not yet supported.");
+            not_yet_implemented_result!("subpath variables `(q = ...)` (SQL/PGQ feature G048)");
         }
         let filter = self.filter(sub.where_clause.as_deref())?;
         let elements = self.group_elements(&sub.path.node)?;
@@ -579,7 +577,10 @@ where
         let path_mode = path_pattern.mode;
 
         if path_pattern.tail.is_empty() {
-            Ok(PathPatternMatch::Node(path_pattern.head.clone()))
+            // A path of one node: the path's WHERE sees only that node, so it joins the node's.
+            let mut node = path_pattern.head;
+            node.spec.filter.extend(path_pattern.filter);
+            Ok(PathPatternMatch::Node(node))
         } else {
             let mut triples = vec![];
             let mut head = &path_pattern.head;

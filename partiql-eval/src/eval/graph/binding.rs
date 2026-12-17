@@ -3,8 +3,8 @@
 
 use partiql_value::datum::{RefFieldView, RefTupleView, TupleDatum};
 use partiql_value::{
-    BindingsName, GEdgeId, GElemBinding, GElemRef, GNodeId, GraphIndex, GraphVarIndex, SimpleGraph,
-    Value,
+    BindingsName, GEdgeId, GElemBinding, GElemRef, GNodeId, GPathBinding, GraphIndex,
+    GraphVarIndex, SimpleGraph, Value,
 };
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -38,6 +38,8 @@ pub(crate) enum VarBinding<'g> {
     /// A variable declared under a quantifier, seen from outside it: the elements it binds,
     /// in path order (SQL/PGQ §4.7.5).
     Group(&'g [ElementRef]),
+    /// A path variable: the number of edges of its path pattern's path (SQL/PGQ §10.11).
+    Path(usize),
 }
 
 /// One match: every variable the pattern declares, then the row of the enclosing query.
@@ -98,6 +100,14 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
         }
     }
 
+    /// Binds the `var`th declared variable, a path variable, to a path of `edges` edges. An
+    /// index past the declared variables binds nothing; planning checks every index.
+    pub(crate) fn bind_path(&mut self, var: usize, edges: usize) {
+        if let Some((_, binding)) = self.vars.get_mut(var) {
+            *binding = VarBinding::Path(edges);
+        }
+    }
+
     fn payload(&self, element: ElementRef) -> Option<&'g Value> {
         let graph = self.graph;
         match element {
@@ -145,7 +155,10 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
                 Some(payload) => Cow::Borrowed(payload),
                 None => Cow::Owned(Value::Missing),
             }),
-            Some((_, VarBinding::Unbound)) => Some(Cow::Owned(Value::Missing)),
+            // A path is never a value, and the analysis pass lets no name reach it.
+            Some((_, VarBinding::Unbound | VarBinding::Path(_))) => {
+                Some(Cow::Owned(Value::Missing))
+            }
             // A group variable reads as the list of its payloads, NULL for an element with no
             // payload. In GRAPH_TABLE the analysis pass allows it only inside an aggregate,
             // which reads it through `graph_group` instead.
@@ -169,8 +182,9 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
         let elem = match binding {
             VarBinding::One(element) => Some((*element).into()),
             VarBinding::Unbound => None,
-            // An element function takes a single element; the analysis pass rejects a group.
-            VarBinding::Group(_) => return None,
+            // An element function takes a single element; the analysis pass rejects a group
+            // and a path.
+            VarBinding::Group(_) | VarBinding::Path(_) => return None,
         };
         Some(match self.index {
             Some(index) => GElemBinding::with_index(self.graph, index, elem),
@@ -191,7 +205,7 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
                             value: Cow::Borrowed(payload),
                         })
                     }
-                    VarBinding::Unbound | VarBinding::Group(_) => None,
+                    VarBinding::Unbound | VarBinding::Group(_) | VarBinding::Path(_) => None,
                 }),
         )
     }
@@ -210,6 +224,14 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
                 })
                 .collect(),
         )
+    }
+
+    /// The path the `var`th declared variable binds, when it is a path variable.
+    fn graph_path(&self, var: GraphVarIndex) -> Option<GPathBinding<'x>> {
+        match self.vars.get(var.0)? {
+            (_, VarBinding::Path(edges)) => Some(GPathBinding::new(self.graph, *edges)),
+            _ => None,
+        }
     }
 }
 
@@ -243,6 +265,33 @@ mod tests {
 
     fn name(n: &str) -> BindingsName<'static> {
         BindingsName::CaseInsensitive(Cow::Owned(n.to_string()))
+    }
+
+    /// A path variable is never a value: it reads as MISSING, is no element and no field, and
+    /// gives its edge count only through `graph_path`.
+    #[test]
+    fn a_path_binding_is_reached_only_through_graph_path() {
+        let g = graph();
+        let declared = vec!["x".to_string(), "p".to_string()];
+        let outer_tuple = tuple![("p", 1)];
+        let outer = DatumTupleRef::Tuple(&outer_tuple);
+        let mut mb = MatchBindings::new(&g, &declared, &outer);
+        mb.bind("x", ElementRef::Node(GNodeId(0)));
+        mb.bind_path(1, 3);
+        assert_eq!(
+            mb.get_val(&name("p")).expect("declared").into_owned(),
+            Value::Missing
+        );
+        assert!(mb.graph_element(GraphVarIndex(1)).is_none());
+        assert_eq!(
+            mb.graph_path(GraphVarIndex(1)).map(|p| p.edge_count()),
+            Some(3)
+        );
+        assert!(mb.graph_path(GraphVarIndex(0)).is_none());
+        assert!(mb.graph_path(GraphVarIndex(2)).is_none());
+        let fields: Vec<_> = mb.tuple_fields_iter().filter_map(|f| f.name).collect();
+        assert_eq!(fields, vec!["x"]);
+        assert_eq!(mb.len(), 1);
     }
 
     /// A group variable reads as the list of its payloads, NULL for an element with none or

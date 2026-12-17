@@ -163,6 +163,54 @@ impl EvalExpr for EvalGraphElementCall {
     }
 }
 
+/// `PATH_LENGTH(p)` (§6.10): the number of edges of the path that the path variable `p` of the
+/// current match binds.
+///
+/// SQL/PGQ leaves its type to the implementation (IV123), as an exact numeric with scale 0
+/// (§6.10 SR 2). PartiQL uses INT8, as `COUNT` does. A path pattern always matches a vertex
+/// (§10.6 SR 15), so the null value of §6.10 GR 2)b) never arises.
+#[derive(Debug)]
+pub(crate) struct EvalPathLength {
+    /// The path variable's name, for errors, and its index among the match's variables.
+    name: String,
+    var: GraphVarIndex,
+}
+
+impl EvalPathLength {
+    pub(crate) fn new(name: String, var: GraphVarIndex) -> Self {
+        EvalPathLength { name, var }
+    }
+}
+
+impl EvalExpr for EvalPathLength {
+    fn evaluate<'a, 'c, 'o>(
+        &'a self,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'o, Value>
+    where
+        'c: 'a,
+        'a: 'o,
+    {
+        let name = &self.name;
+        let Some(path) = bindings.graph_path(self.var) else {
+            ctx.add_error(EvaluationError::IllegalState(format!(
+                "path variable `{name}` has no path binding"
+            )));
+            return Cow::Owned(Value::Missing);
+        };
+        match i64::try_from(path.edge_count()) {
+            Ok(edges) => Cow::Owned(Value::Integer(edges)),
+            Err(_) => {
+                ctx.add_error(EvaluationError::IllegalState(format!(
+                    "path variable `{name}` has more edges than PATH_LENGTH can count"
+                )));
+                Cow::Owned(Value::Missing)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +292,40 @@ mod tests {
         let ctx = context();
         let value = call.evaluate(&mb, &ctx).into_owned();
         (value, ctx.errors().len())
+    }
+
+    /// PATH_LENGTH reads a path binding. A variable that is not one, which only a plan built
+    /// without the planner can name, is an error, not a value.
+    #[test]
+    fn path_length_needs_a_path_binding() {
+        let g = GraphBuilder::default()
+            .node("n1", Vec::<String>::new(), None)
+            .build()
+            .expect("graph");
+        let declared: Vec<String> = ["x", "p", "q"].iter().map(|s| s.to_string()).collect();
+        let outer = DatumTupleRef::Empty;
+        let mut mb = MatchBindings::new(&g, &declared, &outer);
+        mb.bind("x", ElementRef::Node(GNodeId(0)));
+        mb.bind_path(1, 2);
+        let run = |var: usize| {
+            let call = EvalPathLength::new(declared[var].clone(), GraphVarIndex(var));
+            let ctx = context();
+            let value = call.evaluate(&mb, &ctx).into_owned();
+            let errors: Vec<String> = ctx.errors().iter().map(|e| e.to_string()).collect();
+            (value, errors)
+        };
+        assert_eq!(run(1), (Value::Integer(2), vec![]));
+        for (var, name) in [(0, "x"), (2, "q")] {
+            assert_eq!(
+                run(var),
+                (
+                    Value::Missing,
+                    vec![format!(
+                        "Illegal State: path variable `{name}` has no path binding"
+                    )]
+                )
+            );
+        }
     }
 
     #[test]

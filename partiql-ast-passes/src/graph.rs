@@ -77,6 +77,22 @@ pub struct GraphAnalysis {
     pub references: HashMap<NodeId, ElementReference>,
     /// For a `GRAPH_TABLE`, each aggregate over a group variable, by the id of its `CallAgg`.
     pub aggregates: HashMap<NodeId, GraphAggregate>,
+    /// For a `GRAPH_TABLE`, the path variables, in the order of their path patterns.
+    pub paths: Vec<GraphPathVariable>,
+    /// For a `GRAPH_TABLE`, each reference to a path variable, by the id of its `VarRef`: the
+    /// index of the variable in [`Self::paths`].
+    pub path_references: HashMap<NodeId, usize>,
+}
+
+/// A path variable, such as `p` in `MATCH p = (a) -[e]-> (b)` (SQL/PGQ §10.4). It binds to the
+/// path its path pattern matches.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct GraphPathVariable {
+    /// The name as declared, with its case sensitivity.
+    pub name: SymbolPrimitive,
+    /// The path pattern that declares it, from 0.
+    pub pattern: usize,
 }
 
 /// An aggregate over the list of elements a variable declared under a quantifier binds, such
@@ -111,6 +127,46 @@ pub fn analyze_graph_match(
         variables: collector.vars.iter().map(|d| d.var.clone()).collect(),
         ..GraphAnalysis::default()
     };
+
+    // A path variable binds to a path, which the `(g MATCH ...)` form has no result for
+    // (RFC-0033). Its other errors would only follow from that one.
+    if form == GraphForm::Match && !collector.paths.is_empty() {
+        errors.push(AstTransformError::NotYetImplemented(
+            "path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))`".into(),
+        ));
+        return Err(errors);
+    }
+    for (i, path) in collector.paths.iter().enumerate() {
+        // §4.7.4: a path variable may only be declared once.
+        if let Some(earlier) = collector.paths[..i]
+            .iter()
+            .find(|e| names_clash(&path.name, &e.name))
+        {
+            errors.push(invalid(format!(
+                "path variable `{}` is declared by path patterns {} and {}; a path variable names one path pattern, so rename one",
+                earlier.name.value,
+                earlier.pattern + 1,
+                path.pattern + 1
+            )));
+        }
+        // §4.7.4: in a GRAPH_TABLE an identifier names at most one graph pattern variable, and
+        // path and element variables are both graph pattern variables.
+        if let Some(element) = collector
+            .vars
+            .iter()
+            .find(|d| names_clash(&path.name, &d.var.name))
+        {
+            let kind = match element.var.kind {
+                GraphElementKind::Node => "a node variable",
+                GraphElementKind::Edge => "an edge variable",
+            };
+            errors.push(invalid(format!(
+                "variable `{}` is declared as a path variable and as {kind}: give them different names",
+                path.name.value
+            )));
+        }
+    }
+    analysis.paths = collector.paths.clone();
 
     let columns = match (form, &shape.cols) {
         (GraphForm::Match, None) => {
@@ -151,6 +207,7 @@ pub fn analyze_graph_match(
     for site in &collector.wheres {
         let mut check = RefCheck::new(
             &collector.vars,
+            &collector.paths,
             &collector.unrestricted,
             site,
             &mut analysis,
@@ -172,6 +229,7 @@ pub fn analyze_graph_match(
         };
         let mut check = RefCheck::new(
             &collector.vars,
+            &collector.paths,
             &collector.unrestricted,
             &all,
             &mut analysis,
@@ -214,6 +272,11 @@ fn invalid(msg: impl Into<String>) -> AstTransformError {
 /// `GRAPH_TABLE`: in the `(g MATCH ...)` form, whose variables bind to payloads, or outside any
 /// graph match. Element functions take element variables, which only a `GRAPH_TABLE` has.
 pub fn element_call_outside_graph_table(func: &ast::GraphElementFn) -> AstTransformError {
+    if *func == ast::GraphElementFn::PathLength {
+        return invalid(
+            "PATH_LENGTH needs a path variable, so it is only allowed in GRAPH_TABLE COLUMNS: write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))`",
+        );
+    }
     invalid(format!(
         "{} needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))`",
         func.name()
@@ -447,6 +510,10 @@ struct Collector<'a> {
     /// nested too deep has been reported.
     depth: usize,
     too_deep: bool,
+    /// The path variables, in the order of their path patterns.
+    paths: Vec<GraphPathVariable>,
+    /// Whether a subpath variable has been reported.
+    subpath_reported: bool,
 }
 
 impl<'a> Collector<'a> {
@@ -457,6 +524,12 @@ impl<'a> Collector<'a> {
         );
         for (i, path) in pattern.patterns.iter().enumerate() {
             self.path = i;
+            if let Some(name) = &path.node.variable {
+                self.paths.push(GraphPathVariable {
+                    name: name.clone(),
+                    pattern: i,
+                });
+            }
             let restrictive = match &path.node.prefix {
                 Some(ast::GraphPathPrefix::Mode(mode))
                 | Some(ast::GraphPathPrefix::Search(_, Some(mode))) => is_restrictive(mode),
@@ -656,6 +729,14 @@ impl<'a> Collector<'a> {
                 self.scopes.pop();
             }
             P::Sub(sub) => {
+                // Subpath variables only tell operands of a path multiset alternation apart
+                // (§4.7.4 NOTE 21), which is not supported yet.
+                if sub.node.variable.is_some() && !self.subpath_reported {
+                    self.subpath_reported = true;
+                    self.errors.push(AstTransformError::NotYetImplemented(
+                        "subpath variables `(q = ...)` (SQL/PGQ feature G048)".into(),
+                    ));
+                }
                 let restrictive = sub.node.mode.as_ref().is_some_and(is_restrictive);
                 self.restrictive += u32::from(restrictive);
                 self.declaring.push(vec![]);
@@ -690,6 +771,7 @@ impl<'a> Collector<'a> {
 /// records them.
 struct RefCheck<'s, 'a> {
     vars: &'s [Declared],
+    paths: &'s [GraphPathVariable],
     /// For each quantifier, whether it is unbounded with no restrictive path mode around it.
     unrestricted: &'s [bool],
     site: &'s WhereSite<'a>,
@@ -704,6 +786,10 @@ struct RefCheck<'s, 'a> {
     /// `VarRef`s that are arguments of an element function, with their position from 1 and
     /// the function's name.
     element_args: HashMap<NodeId, (usize, &'static str)>,
+    /// `VarRef`s that are the argument of `PATH_LENGTH` and name a path variable.
+    path_args: HashSet<NodeId>,
+    /// `VarRef`s whose error a function call already reported.
+    reported: HashSet<NodeId>,
     subqueries: u32,
     /// The aggregates entered and not yet exited, outside subqueries: each with its node id and
     /// the group variables its argument references.
@@ -713,6 +799,7 @@ struct RefCheck<'s, 'a> {
 impl<'s, 'a> RefCheck<'s, 'a> {
     fn new(
         vars: &'s [Declared],
+        paths: &'s [GraphPathVariable],
         unrestricted: &'s [bool],
         site: &'s WhereSite<'a>,
         analysis: &'s mut GraphAnalysis,
@@ -720,6 +807,7 @@ impl<'s, 'a> RefCheck<'s, 'a> {
     ) -> Self {
         RefCheck {
             vars,
+            paths,
             unrestricted,
             site,
             analysis,
@@ -728,6 +816,8 @@ impl<'s, 'a> RefCheck<'s, 'a> {
             attribute_names: HashSet::new(),
             property_roots: HashSet::new(),
             element_args: HashMap::new(),
+            path_args: HashSet::new(),
+            reported: HashSet::new(),
             subqueries: 0,
             aggregates: vec![],
         }
@@ -737,6 +827,44 @@ impl<'s, 'a> RefCheck<'s, 'a> {
         self.vars
             .iter()
             .position(|d| refers_to(name, &d.var.name.value))
+    }
+
+    fn lookup_path(&self, name: &SymbolPrimitive) -> Option<usize> {
+        self.paths
+            .iter()
+            .position(|p| refers_to(name, &p.name.value))
+    }
+
+    /// Marks the variable an argument names, bare or as the root of a path such as `p.x`, as
+    /// reported, so that one wrong argument gives one error.
+    fn mark_reported(&mut self, arg: &Expr) {
+        let root = match arg {
+            Expr::Path(path) => &*path.node.root,
+            other => other,
+        };
+        if let Expr::VarRef(var) = root {
+            self.reported.insert(var.id);
+        }
+    }
+
+    /// What an argument of a graph function is, for an error message: as [`argument_kind`],
+    /// but naming the pattern's path and element variables.
+    fn arg_kind(&self, arg: &Expr) -> String {
+        if let Expr::VarRef(var) = arg {
+            if var.node.qualifier == ast::ScopeQualifier::Unqualified {
+                if let Some(p) = self.lookup_path(&var.node.name) {
+                    return format!("the path variable `{}`", self.paths[p].name.value);
+                }
+                if let Some(v) = self.lookup(&var.node.name) {
+                    let kind = match self.vars[v].var.kind {
+                        GraphElementKind::Node => "node",
+                        GraphElementKind::Edge => "edge",
+                    };
+                    return format!("the {kind} variable `{}`", self.vars[v].var.name.value);
+                }
+            }
+        }
+        argument_kind(arg)
     }
 
     fn degree(&self, var: usize) -> Degree {
@@ -782,7 +910,27 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
         let Some(&id) = self.nodes.last() else {
             return Traverse::Continue;
         };
-        if self.attribute_names.contains(&id) {
+        if self.attribute_names.contains(&id) || self.reported.contains(&id) {
+            return Traverse::Continue;
+        }
+        if let Some(path) = self.lookup_path(&var_ref.name) {
+            let name = &self.paths[path].name.value;
+            if self.site.expr.is_some() {
+                // §4.7.5, §6.10 SR 1, §10.6 SR 23: only COLUMNS can reference a path variable.
+                self.errors.push(invalid(format!(
+                    "path variable `{name}` can only be used in COLUMNS: return `PATH_LENGTH({name}) AS len` as a column and filter on `len` outside the GRAPH_TABLE"
+                )));
+            } else if !self.path_args.contains(&id) {
+                self.errors.push(invalid(format!(
+                    "path variable `{name}` can only be used as the argument of PATH_LENGTH, such as `PATH_LENGTH({name})`"
+                )));
+            } else if self.subqueries > 0 {
+                self.errors.push(AstTransformError::NotYetImplemented(
+                    "path variables in a subquery".into(),
+                ));
+            } else {
+                self.analysis.path_references.insert(id, path);
+            }
             return Traverse::Continue;
         }
         let Some(variable) = self.lookup(&var_ref.name) else {
@@ -857,6 +1005,27 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
 
     fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
         let func = call.func.name();
+        // §6.10, §10.11: PATH_LENGTH takes a path variable.
+        if call.func == ast::GraphElementFn::PathLength {
+            for arg in &call.args {
+                match &**arg {
+                    Expr::VarRef(var)
+                        if var.node.qualifier == ast::ScopeQualifier::Unqualified
+                            && self.lookup_path(&var.node.name).is_some() =>
+                    {
+                        self.path_args.insert(var.id);
+                    }
+                    other => {
+                        self.mark_reported(other);
+                        self.errors.push(invalid(format!(
+                            "the argument of PATH_LENGTH must be a path variable, declared as `p = ...` before a path pattern, but it is {}",
+                            self.arg_kind(other)
+                        )));
+                    }
+                }
+            }
+            return Traverse::Continue;
+        }
         // §8.2 SR 1, §8.4 SR 1 and 2: the kind of element each argument must be.
         let kinds: &[GraphElementKind] = match call.func {
             ast::GraphElementFn::IsDirected { .. } => &[GraphElementKind::Edge],
@@ -890,11 +1059,14 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
                         }
                     }
                 }
-                other => self.errors.push(invalid(format!(
-                    "argument {} of {func} must be an element variable, such as `x`, but it is {}",
-                    i + 1,
-                    argument_kind(other)
-                ))),
+                other => {
+                    self.mark_reported(other);
+                    self.errors.push(invalid(format!(
+                        "argument {} of {func} must be an element variable, such as `x`, but it is {}",
+                        i + 1,
+                        self.arg_kind(other)
+                    )));
+                }
             }
         }
         Traverse::Continue
@@ -1527,5 +1699,150 @@ mod tests {
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,3} (b) WHERE e.w > 1 COLUMNS (a.id AS id))",
             "variable `e` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(e.id)`",
         );
+    }
+
+    /// `SELECT 1 FROM GRAPH_TABLE (g MATCH <pattern> COLUMNS (<columns>))`.
+    fn gt(pattern: &str, columns: &str) -> String {
+        format!("SELECT 1 FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS ({columns}))")
+    }
+
+    fn outside_path_length(p: &str) -> String {
+        format!("path variable `{p}` can only be used as the argument of PATH_LENGTH, such as `PATH_LENGTH({p})`")
+    }
+
+    fn in_a_where(p: &str) -> String {
+        format!("path variable `{p}` can only be used in COLUMNS: return `PATH_LENGTH({p}) AS len` as a column and filter on `len` outside the GRAPH_TABLE")
+    }
+
+    fn not_a_path_variable(kind: &str) -> String {
+        format!("the argument of PATH_LENGTH must be a path variable, declared as `p = ...` before a path pattern, but it is {kind}")
+    }
+
+    /// Path variables (G004) are declared before a path pattern, and `PATH_LENGTH` (G802)
+    /// reads them in COLUMNS (§10.4, §6.10).
+    #[test]
+    fn path_variables() {
+        let analysis = table(&gt(
+            "p = TRAIL (a) -[e]->{0,3} (b), q = (b) -[f]-> (c)",
+            "PATH_LENGTH(p) AS n, PATH_LENGTH(Q) AS m, a.id AS id",
+        ))
+        .expect("ok");
+        let paths: Vec<_> = analysis
+            .paths
+            .iter()
+            .map(|p| (p.name.value.as_str(), p.pattern))
+            .collect();
+        assert_eq!(paths, vec![("p", 0), ("q", 1)]);
+        let mut refs: Vec<_> = analysis.path_references.values().copied().collect();
+        refs.sort_unstable();
+        assert_eq!(refs, vec![0, 1]);
+        // A path variable hides an outer name, and is an unconditional singleton: an
+        // aggregate over it aggregates no group variable.
+        table(&gt("p = (a)", "PATH_LENGTH(p) + 1 AS n")).expect("ok");
+        fails_with(
+            &gt("p = (a) -[e]->{1,3} (b)", "SUM(PATH_LENGTH(p)) AS n"),
+            "an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)`",
+        );
+        table(&gt(
+            "p = (a) -[e]->{1,3} (b)",
+            "SUM(e.w) + PATH_LENGTH(p) AS n",
+        ))
+        .expect("ok");
+    }
+
+    /// §4.7.4: a path variable is declared once, and an identifier names at most one graph
+    /// pattern variable.
+    #[test]
+    fn path_variable_names() {
+        fails_with(
+            &gt("p = (a), P = (b)", "a.id AS id"),
+            "path variable `p` is declared by path patterns 1 and 2; a path variable names one path pattern, so rename one",
+        );
+        // A quoted name clashes with an unquoted one in either order (§5.2).
+        fails_with(
+            &gt("p = (a), \"P\" = (b)", "a.id AS id"),
+            "path variable `p` is declared by path patterns 1 and 2; a path variable names one path pattern, so rename one",
+        );
+        fails_with(
+            &gt("\"P\" = (a), p = (b)", "a.id AS id"),
+            "path variable `P` is declared by path patterns 1 and 2; a path variable names one path pattern, so rename one",
+        );
+        table(&gt("\"p\" = (a), \"P\" = (b)", "a.id AS id")).expect("distinct quoted names");
+        fails_with(
+            &gt("\"P\" = (p)", "1 AS c"),
+            "variable `P` is declared as a path variable and as a node variable: give them different names",
+        );
+        for pattern in ["p = (p)", "(p), p = (a)", "p = (a), (p)"] {
+            fails_with(
+                &gt(pattern, "1 AS c"),
+                "variable `p` is declared as a path variable and as a node variable: give them different names",
+            );
+        }
+        fails_with(
+            &gt("p = (a) -[p]-> (b)", "1 AS c"),
+            "variable `p` is declared as a path variable and as an edge variable: give them different names",
+        );
+    }
+
+    /// §4.7.5, §6.10 SR 1, §10.6 SR 23: a path variable is used only in COLUMNS, and only as
+    /// the argument of PATH_LENGTH.
+    #[test]
+    fn path_variable_references() {
+        for column in ["p AS c", "p.x AS c", "p['x'] AS c", "COUNT(p) AS c"] {
+            fails_with(&gt("p = (a) -[e]-> (b)", column), &outside_path_length("p"));
+        }
+        fails_with(
+            &gt("p = (a) -[e]-> (b)", "ELEMENT_ID(p) AS c"),
+            "argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is the path variable `p`",
+        );
+        for pattern in [
+            "p = (a WHERE PATH_LENGTH(p) > 1) -[e]-> (b)",
+            "p = ((a) -[e]-> (b) WHERE PATH_LENGTH(p) > 1)",
+            "p = (a) -[e]-> (b) WHERE PATH_LENGTH(p) > 1",
+            "p = (a) -[e]-> (b) WHERE p IS NULL",
+        ] {
+            fails_with(&gt(pattern, "a.id AS id"), &in_a_where("p"));
+        }
+        fails_with(
+            &gt("p = (a) -[e]-> (b)", "PATH_LENGTH(e) AS n"),
+            &not_a_path_variable("the edge variable `e`"),
+        );
+        fails_with(
+            &gt("p = (a)", "PATH_LENGTH(1) AS n"),
+            &not_a_path_variable("a literal"),
+        );
+        fails_with(
+            &gt("p = (a)", "PATH_LENGTH(t) AS n"),
+            &not_a_path_variable("`t`, which the pattern does not declare"),
+        );
+        fails_with(
+            &gt("p = (a)", "(SELECT VALUE PATH_LENGTH(p) FROM <<1>>) AS n"),
+            "Not yet implemented: path variables in a subquery",
+        );
+        // Each mistake is reported once.
+        let errors = table(&gt("p = (a)", "PATH_LENGTH(a) AS n")).expect_err("an error");
+        assert_eq!(errors, vec![not_a_path_variable("the node variable `a`")]);
+        let errors = table(&gt("p = (a)", "PATH_LENGTH(p.x) AS n")).expect_err("an error");
+        assert_eq!(errors, vec![not_a_path_variable("a path")]);
+    }
+
+    /// The `(g MATCH ...)` form has no path results (RFC-0033), and no form has subpath
+    /// variables yet (G048).
+    #[test]
+    fn path_variables_by_form() {
+        let e33 = "Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))`";
+        let errors = analyze(
+            "SELECT 1 FROM (g MATCH p = (x WHERE PATH_LENGTH(p) > 0))",
+            GraphForm::Match,
+        )
+        .expect_err("an error");
+        assert_eq!(errors, vec![e33.to_string()]);
+        match_fails_with(
+            "SELECT 1 FROM (g MATCH (x WHERE PATH_LENGTH(x) > 0))",
+            "PATH_LENGTH needs a path variable, so it is only allowed in GRAPH_TABLE COLUMNS: write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))`",
+        );
+        let g048 = "Not yet implemented: subpath variables `(q = ...)` (SQL/PGQ feature G048)";
+        match_fails_with("SELECT 1 FROM (g MATCH (q = (a) -> (b)))", g048);
+        fails_with(&gt("(q = (a) -> (b))", "a.id AS id"), g048);
     }
 }

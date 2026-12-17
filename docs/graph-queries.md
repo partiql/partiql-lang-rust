@@ -24,7 +24,9 @@ the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
 - [Element functions and predicates](#element-functions-and-predicates)
 - [Several path patterns](#several-path-patterns)
 - [Match modes](#match-modes)
+- [Path modes](#path-modes)
 - [Quantifiers and path modes](#quantifiers-and-path-modes)
+- [Path variables](#path-variables)
 - [The work budget](#the-work-budget)
 - [The `(g MATCH ...)` form](#the-g-match--form)
 - [Common errors](#common-errors)
@@ -544,6 +546,132 @@ SELECT * FROM GRAPH_TABLE (g MATCH DIFFERENT EDGES (a WHERE a.name = 'Alice') - 
 >>
 ```
 
+## Path modes
+
+A path mode before a path pattern says which elements a match of that path may repeat
+(SQL/PGQ §4.7.7):
+
+- `WALK`, the default: nodes and edges may repeat.
+- `TRAIL`: no edge repeats.
+- `ACYCLIC`: no node repeats.
+- `SIMPLE`: no node repeats, except that the last node may be the first.
+
+This section covers path patterns without quantifiers. For path modes with quantifiers, and
+for a path mode on part of a pattern, see
+[Quantifiers and path modes](#quantifiers-and-path-modes).
+
+Three steps from Alice along any edge give a different number of matches in each mode. The
+table comes from this query with `TRAIL` replaced by each mode:
+
+```sql
+SELECT COUNT(*) AS n
+FROM GRAPH_TABLE (g MATCH TRAIL (a WHERE a.name = 'Alice') - (b) - (c) - (d) COLUMNS (1 AS k)) AS r
+```
+
+| Path mode | `n` |
+|---|---|
+| `WALK` | 27 |
+| `TRAIL` | 12 |
+| `ACYCLIC` | 6 |
+| `SIMPLE` | 12 |
+
+### WALK
+
+Two steps from Alice and back to Alice go out and back over each of her edges:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH WALK (a WHERE a.name = 'Alice') -[e]- (b) -[f]- (c) WHERE SAME(a, c)
+                  COLUMNS (ELEMENT_ID(e) AS e, ELEMENT_ID(f) AS f)) AS r
+```
+
+```text
+<<
+  { 'e': 'f1', 'f': 'f1' },
+  { 'e': 'k1', 'f': 'k1' },
+  { 'e': 'l1', 'f': 'l1' }
+>>
+```
+
+### TRAIL
+
+With `TRAIL`, the query above returns `<<  >>`, since each match uses one edge twice. Three
+steps can come back to Alice without a repeated edge:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH TRAIL (a WHERE a.name = 'Alice') - (b) - (c) - (d) WHERE SAME(a, d)
+                  COLUMNS (b.name AS b, c.name AS c)) AS r
+```
+
+```text
+<<
+  { 'b': 'Carol', 'c': 'Seattle' },
+  { 'b': 'Carol', 'c': 'Bob' },
+  { 'b': 'Bob', 'c': 'Carol' },
+  { 'b': 'Bob', 'c': 'Seattle' },
+  { 'b': 'Seattle', 'c': 'Carol' },
+  { 'b': 'Seattle', 'c': 'Bob' }
+>>
+```
+
+### ACYCLIC
+
+With `ACYCLIC`, the `TRAIL` query returns `<<  >>`, since each match visits Alice twice. Three
+steps from Alice with no repeated node visit every node once:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH ACYCLIC (a WHERE a.name = 'Alice') - (b) - (c) - (d)
+                  COLUMNS (b.name AS b, c.name AS c, d.name AS d)) AS r
+```
+
+```text
+<<
+  { 'b': 'Carol', 'c': 'Seattle', 'd': 'Bob' },
+  { 'b': 'Carol', 'c': 'Bob', 'd': 'Seattle' },
+  { 'b': 'Bob', 'c': 'Carol', 'd': 'Seattle' },
+  { 'b': 'Bob', 'c': 'Seattle', 'd': 'Carol' },
+  { 'b': 'Seattle', 'c': 'Carol', 'd': 'Bob' },
+  { 'b': 'Seattle', 'c': 'Bob', 'd': 'Carol' }
+>>
+```
+
+### SIMPLE
+
+`SIMPLE` allows a path that ends where it starts. With `SIMPLE`, the `TRAIL` query returns the
+same six rows. `SIMPLE` lets the last node be the first and does not check edges, so the `WALK`
+query also keeps its rows:
+
+```sql
+SELECT *
+FROM GRAPH_TABLE (g MATCH SIMPLE (a WHERE a.name = 'Alice') -[e]- (b) -[f]- (c) WHERE SAME(a, c)
+                  COLUMNS (ELEMENT_ID(e) AS e, ELEMENT_ID(f) AS f)) AS r
+```
+
+```text
+<<
+  { 'e': 'f1', 'f': 'f1' },
+  { 'e': 'k1', 'f': 'k1' },
+  { 'e': 'l1', 'f': 'l1' }
+>>
+```
+
+### Writing a path mode
+
+You may write `PATH` or `PATHS` after the mode, as in `TRAIL PATH`. Each path pattern has its
+own mode, so `MATCH TRAIL (a) - (b), ACYCLIC (b) - (c)` checks each pattern on its own. A path
+mode works the same way in the `(g MATCH ...)` form:
+
+```sql
+SELECT b.name AS b, c.name AS c
+FROM (g MATCH TRAIL (a WHERE a.name = 'Alice') - (b) - (c) - (d) WHERE a.name = d.name)
+```
+
+The element function `SAME` is not allowed in this form, so `a.name = d.name` takes its place.
+It finds the same matches here because no two nodes of this graph share a name. The query
+returns the same six rows as the `TRAIL` example.
+
 ## Quantifiers and path modes
 
 A quantifier after an edge pattern or a parenthesized path repeats it (SQL/PGQ §10.7):
@@ -570,15 +698,9 @@ SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]->{,1} (b
 << { 'b': 'Alice' }, { 'b': 'Bob' } >>
 ```
 
-A path mode says which paths may repeat an element:
-
-- `WALK`, the default: any path.
-- `TRAIL`: no edge twice.
-- `ACYCLIC`: no node twice.
-- `SIMPLE`: no node twice, except that the last may be the first.
-
-An unbounded quantifier needs `TRAIL`, `ACYCLIC` or `SIMPLE` before the path pattern, or around
-the quantified part, or `MATCH DIFFERENT EDGES`, so that the search ends:
+The [path modes](#path-modes) apply to quantified paths too. An unbounded quantifier needs
+`TRAIL`, `ACYCLIC` or `SIMPLE` before the path pattern, or around the quantified part, or
+`MATCH DIFFERENT EDGES`, so that the search ends:
 
 ```sql
 SELECT * FROM GRAPH_TABLE (g MATCH TRAIL (a WHERE a.name = 'Alice') -[:Knows]->* (b) COLUMNS (b.name AS b)) AS r
@@ -631,6 +753,42 @@ SELECT m.k FROM (g MATCH (a WHERE a.name = 'Alice') -[k:Knows]->{2} (b)) AS m
 << { 'k': [ { 'since': 2019 }, { 'since': 2021 } ] } >>
 ```
 
+## Path variables
+
+A path variable names the path that a path pattern matches (SQL/PGQ §10.4). Declare it before
+the path pattern, and before its path mode: `MATCH p = TRAIL (a) -> (b)`. In `COLUMNS`,
+`PATH_LENGTH(p)` returns the number of edges in the path, as an `INT`:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH p = (a WHERE a.name = 'Alice') -[:Knows]->{0,2} (b)
+                           COLUMNS (b.name AS b, PATH_LENGTH(p) AS hops)) AS r
+```
+
+```text
+<<
+  { 'b': 'Alice', 'hops': 0 },
+  { 'b': 'Bob', 'hops': 1 },
+  { 'b': 'Carol', 'hops': 2 }
+>>
+```
+
+A path of one node has length 0. With several path patterns, each path variable names the
+path of its own pattern, and a name can be declared only once.
+
+A path variable can appear only in `COLUMNS`, and only as the argument of `PATH_LENGTH`. It
+cannot appear in a `WHERE` clause of the pattern. To filter on the length, return it as a
+column and filter outside the `GRAPH_TABLE`:
+
+```sql
+SELECT r.b FROM GRAPH_TABLE (g MATCH p = (a WHERE a.name = 'Alice') -[:Knows]->{0,2} (b)
+                             COLUMNS (b.name AS b, PATH_LENGTH(p) AS hops)) AS r
+WHERE r.hops > 1
+```
+
+```text
+<< { 'b': 'Carol' } >>
+```
+
 ## The work budget
 
 A graph pattern can have many more matches than the graph has elements. To keep a query from
@@ -639,8 +797,9 @@ Work is counted in units: nodes tested, edges read, paths kept, element `WHERE` 
 evaluated, join rows built and probed, and the lists that aggregates read. The default is 1,000,000 units
 (`partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS`).
 
-Set it on a `BasicContext` with `with_max_graph_bindings`. In `run` above, build the context
-like this:
+`BasicContext::with_max_graph_bindings` returns a `GraphLimitContext` that wraps the
+`BasicContext` with the given budget. It does not change the `BasicContext`. In `run` above,
+build the context like this:
 
 ```rust
 let ctx = BasicContext::new(tuple![("g", graph)].into(), sys).with_max_graph_bindings(30);
@@ -737,7 +896,8 @@ How it differs from `GRAPH_TABLE`:
 - Its variables are payloads, not elements, so the element functions and predicates are not
   allowed. Use `GRAPH_TABLE` for them.
 - Patterns, labels, directions, several path patterns, match modes, quantifiers, path modes
-  and the work budget work the same way. Aggregates over group variables are `GRAPH_TABLE` only.
+  and the work budget work the same way. Aggregates over group variables and path variables
+  are `GRAPH_TABLE` only.
 - An element `WHERE` that names any variable other than its own reads `MISSING` for it, so it
   matches nothing, with no error. For example,
   `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. Put such a condition in
@@ -764,15 +924,18 @@ All but the last error come from planning (`LogicalPlanner::lower`), before the 
 | `MATCH (a) -[k:Knows]->{1,2} (b) COLUMNS (k.since AS s)` | ``variable `k` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(k.id)` `` | Aggregate it, as in `MIN(k.since) AS s`. |
 | `MATCH (a) -[:Knows]->* (b)` | ``the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}` `` | Write `MATCH TRAIL (a) -[:Knows]->* (b)`. |
 | `MATCH (a) -[:Knows]->{1,1001} (b)` | `the graph pattern quantifier bound 1001 is above the limit of 1000` | Use a bound of at most 1,000. |
+| `MATCH p = (a) -[:Knows]-> (b) WHERE PATH_LENGTH(p) > 1` | ``path variable `p` can only be used in COLUMNS: return `PATH_LENGTH(p) AS len` as a column and filter on `len` outside the GRAPH_TABLE`` | Return `PATH_LENGTH(p) AS len` and filter in the outer `WHERE`. |
+| `COLUMNS (p AS route)`, with `p` a path variable | ``path variable `p` can only be used as the argument of PATH_LENGTH, such as `PATH_LENGTH(p)` `` | Return `PATH_LENGTH(p) AS len`. |
+| `(g MATCH p = (a) -> (b))` | ``Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))` `` | Use `GRAPH_TABLE`. |
 | `('not a graph' MATCH (x))` | ``Illegal State: expected a graph, found `STRING` `` in `Strict` mode; `MISSING` in `Permissive` mode | Bind a graph value. |
 
 Two more things to check when a query returns fewer rows than you expect:
 
 - Labels are case-sensitive, so `:person` does not match `Person`.
-- Variable names ignore case, so `(x) -> (X)` is one variable and matches only edges from a node
-  to itself.
+- Unquoted variable names ignore case, so `(x) -> (X)` is one variable and matches only edges
+  from a node to itself. Quoted names match exactly, so `("x") -> ("X")` is two variables.
 
 ## Coming soon
 
-Questioned paths such as `(a) -> (b)?`, search prefixes such as `ANY SHORTEST`, and path
-variables such as `p = (a) -> (b)` are coming soon.
+Questioned paths such as `(a) -[e]->? (b)` and search prefixes such as `ANY SHORTEST` are coming
+soon.
