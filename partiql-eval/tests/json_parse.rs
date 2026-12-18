@@ -9,10 +9,24 @@ use partiql_eval::error::EvaluationError;
 use partiql_eval::eval::BasicContext;
 use partiql_eval::plan::{EvaluationMode, EvaluatorPlanner};
 use partiql_logical_planner::LogicalPlanner;
+use partiql_value::json::JsonBuilder;
 use partiql_value::{DateTime, Value};
 
 /// The result of `query` in strict or permissive mode, or the codes of its evaluation errors.
 fn eval(query: &str, strict: bool) -> Result<Value, Vec<String>> {
+    run(query, strict).map_err(|errors| {
+        errors
+            .iter()
+            .map(|e| match e {
+                EvaluationError::Json(e) => e.code().name().to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    })
+}
+
+/// The result of `query` in strict or permissive mode, or its evaluation errors.
+fn run(query: &str, strict: bool) -> Result<Value, Vec<EvaluationError>> {
     let mode = match strict {
         true => EvaluationMode::Strict,
         false => EvaluationMode::Permissive,
@@ -31,15 +45,7 @@ fn eval(query: &str, strict: bool) -> Result<Value, Vec<String>> {
         now: DateTime::from_system_now_utc(),
     };
     let ctx = BasicContext::new(MapBindings::default(), sys);
-    plan.execute(&ctx).map(|e| e.result).map_err(|e| {
-        e.errors
-            .iter()
-            .map(|e| match e {
-                EvaluationError::Json(e) => e.code().name().to_string(),
-                other => format!("{other:?}"),
-            })
-            .collect()
-    })
+    plan.execute(&ctx).map(|e| e.result).map_err(|e| e.errors)
 }
 
 /// `text` parsed as a value of type JSON.
@@ -84,14 +90,40 @@ fn parses_an_object_in_both_modes() {
     both(&format!("JSON('{text}' FORMAT JSON)"), json(text, false));
 }
 
+// The expected value is built without the parser under test. Equality counts repeated keys, and the members are
+// checked too, as PLK's test does.
 #[test]
 fn keeps_repeated_keys_by_default() {
+    let mut b = JsonBuilder::new();
+    b.begin_object().expect("object");
+    for v in [1, 2] {
+        b.key("a").expect("key");
+        b.int(v).expect("value");
+    }
+    b.end().expect("end");
+    let expected = Value::from(b.finish().expect("finish"));
     let text = r#"{"a": 1, "a": 2}"#;
-    both(&format!("JSON('{text}')"), json(text, false));
-    both(
-        &format!("JSON('{text}' WITHOUT UNIQUE KEYS)"),
-        json(text, false),
-    );
+    for query in [
+        format!("JSON('{text}')"),
+        format!("JSON('{text}' WITHOUT UNIQUE KEYS)"),
+    ] {
+        both(&query, expected.clone());
+        let Ok(Value::Json(item)) = eval(&query, true) else {
+            panic!("{query} must give a value of type JSON");
+        };
+        let members: Vec<_> = item
+            .members()
+            .map(|(k, v)| (k.to_string(), v.scalar().map(|s| format!("{s:?}"))))
+            .collect();
+        assert_eq!(
+            members,
+            [
+                ("a".to_string(), Some("Int(1)".to_string())),
+                ("a".to_string(), Some("Int(2)".to_string())),
+            ],
+            "{query}"
+        );
+    }
 }
 
 #[test]
@@ -168,6 +200,19 @@ fn an_ion_string_parses_and_another_ion_value_does_not() {
     both(r#"JSON(`"[1, true]"`)"#, json("[1, true]", false));
     missing_or("JSON(`7`)", "FUNCTION_TYPE_MISMATCH");
     both("JSON(`null`)", Value::Null);
+}
+
+// An Ion decimal out of range fails to lower, so it is FUNCTION_TYPE_MISMATCH like any other value that isn't a
+// string. The message names the Ion value's type, VARIANT, since it never became a DECIMAL.
+#[test]
+fn an_ion_value_that_fails_to_lower_is_function_type_mismatch() {
+    let query = "JSON(`1d100000`)";
+    missing_or(query, "FUNCTION_TYPE_MISMATCH");
+    let errors = run(query, true).expect_err(query);
+    assert_eq!(
+        errors.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["Function reference JSON(VARIANT) cannot resolve to one of: JSON(CHAR), JSON(VARCHAR), JSON(CLOB), JSON(STRING)."]
+    );
 }
 
 // After a fatal error, the other rows are not parsed, so the query reports one error.

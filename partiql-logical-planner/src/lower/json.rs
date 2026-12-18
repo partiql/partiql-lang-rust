@@ -12,6 +12,9 @@ use partiql_value::DateTime;
 use super::scope::Cx;
 use super::{Lowerer, Result};
 
+/// The name of `JSON(...)` in [`AstTransformError::JsonTypeUnexpected`].
+const JSON_PARSE_OPERATOR: &str = "JSON(...)";
+
 /// The types `JSON(...)` takes, with PLK's names (`PType.CHAR`, `VARCHAR`, `CLOB` and `STRING`).
 const JSON_PARSE_EXPECTED: [&str; 4] = ["CHAR", "VARCHAR", "CLOB", "STRING"];
 
@@ -168,6 +171,7 @@ impl Lowerer<'_> {
                 let input = self.lower_expr(&parse.input, cx.coerce(true))?;
                 if let Some(actual) = known_type(&input).filter(|t| *t != Known::String) {
                     self.errors.push(AstTransformError::JsonTypeUnexpected {
+                        operator: JSON_PARSE_OPERATOR,
                         actual: actual.name().to_string(),
                         expected: JSON_PARSE_EXPECTED.to_vec(),
                     });
@@ -290,7 +294,7 @@ mod tests {
             let errs = errors(text);
             assert_matches!(
                 errs.as_slice(),
-                [AstTransformError::JsonTypeUnexpected { actual: a, expected }]
+                [AstTransformError::JsonTypeUnexpected { operator: "JSON(...)", actual: a, expected }]
                     if a == actual && expected == &["CHAR", "VARCHAR", "CLOB", "STRING"],
                 "{text}: {errs:?}"
             );
@@ -377,6 +381,14 @@ mod tests {
             ("JSON(x IN [1, 2])", "BOOL"),
             ("JSON(EXISTS(SELECT VALUE 1 FROM <<1>> AS y))", "BOOL"),
             ("JSON(x AND y)", "BOOL"),
+            ("JSON((a, b) OVERLAPS (c, d))", "BOOL"),
+            ("JSON(2 ^ 3)", "INT"),
+            ("JSON(2 ^ 0.5)", "DECIMAL"),
+            ("JSON(CAST(x AS SMALLINT) + 1)", "INT"),
+            ("JSON(CAST(x AS BIGINT) + 1.5e0)", "DOUBLE PRECISION"),
+            ("JSON(CAST(x AS REAL) * 1.5)", "REAL"),
+            ("JSON(CAST(x AS NUMERIC) + CAST(y AS DECIMAL))", "NUMERIC"),
+            ("JSON(CAST(y AS DECIMAL) - CAST(x AS NUMERIC))", "NUMERIC"),
         ] {
             let errs = errors(text);
             assert_matches!(
@@ -385,6 +397,40 @@ mod tests {
                 "{text}: {errs:?}"
             );
         }
+    }
+
+    // The message is PLK's, which doesn't name the operator. The `operator` field does.
+    #[test]
+    fn type_unexpected_has_plks_message_and_names_the_operator() {
+        let errs =
+            errors("SELECT VALUE JSON(t.a + 1) FROM <<{'a': 1}>> AS t WHERE JSON(42) IS NULL");
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::JsonTypeUnexpected {
+                operator: "JSON(...)",
+                ..
+            }],
+            "{errs:?}"
+        );
+        assert_eq!(
+            errs[0].to_string(),
+            "Unexpected type encountered: INT. Allowed types: CHAR, VARCHAR, CLOB, STRING."
+        );
+    }
+
+    // `CAST(x AS BLOB)` is not implemented, so the BLOB arm of `cast_type` waits for it.
+    #[test]
+    fn a_blob_input_waits_for_cast_to_blob() {
+        assert_eq!(
+            super::cast_type(&partiql_logical::Type::BlobType),
+            Some(super::Known::Other("BLOB"))
+        );
+        let errs = errors("JSON(CAST(x AS BLOB))");
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::NotYetImplemented(m)] if m.contains("CAST to BLOB"),
+            "{errs:?}"
+        );
     }
 
     // Arithmetic or a sign on an operand of unknown type has no known type.

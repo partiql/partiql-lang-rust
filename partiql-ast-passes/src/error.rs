@@ -60,10 +60,15 @@ pub enum AstTransformError {
     #[error("HAVING clause provided without GROUP BY")]
     HavingWithoutGroupBy,
 
-    /// The input of `JSON(...)` has a type that lowering knows and that is not a string, as in `JSON(42)`.
-    /// This is PLK's TYPE_UNEXPECTED. `expected` lists the types `JSON(...)` takes (EXPERIMENTAL).
+    /// The input of a JSON operator has a type that lowering knows and that the operator doesn't take, as in
+    /// `JSON(42)`. This is PLK's TYPE_UNEXPECTED, with PLK's message (EXPERIMENTAL).
+    ///
+    /// PLK's message starts with the location of the input, which names the expression that failed. PLR's lowering
+    /// errors have no location, so `operator` names the operator instead, such as `JSON(...)`. It is not part of
+    /// the message, which stays PLK's. `expected` lists the types the operator takes.
     #[error("Unexpected type encountered: {actual}. Allowed types: {}.", expected.join(", "))]
     JsonTypeUnexpected {
+        operator: &'static str,
         actual: String,
         expected: Vec<&'static str>,
     },
