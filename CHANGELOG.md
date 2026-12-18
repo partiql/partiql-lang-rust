@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-extension-ion (EXPERIMENTAL): in PartiQL-encoded Ion, a `$json` value decodes to `Value::Json` and encodes back, and `$json` that is not the first annotation is an error. `IonDecodeError::InvalidJson` is new.
 - *BREAKING* partiql-value (EXPERIMENTAL): a new `Value::Json(Box<JsonItem>)` variant holds a value of type JSON. A wildcard arm that matched every `Value` now catches JSON.
 - *BREAKING* partiql-value (EXPERIMENTAL): `DatumCategoryRef::Json` and `DatumCategoryOwned::Json` are new categories, so a value of type JSON is not a scalar, sequence or tuple.
 - *BREAKING* partiql-parser: an unquoted `json(x)` with one argument is now the `JSON(...)` operator. Write `"json"(x)` to call a function named `json` ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).

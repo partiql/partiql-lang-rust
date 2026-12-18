@@ -16,6 +16,10 @@ pub(crate) const BOXED_ION_ANNOT: &str = "$ion";
 pub(crate) const BAG_ANNOT: &str = "$bag";
 pub(crate) const TIME_ANNOT: &str = "$time";
 pub(crate) const DATE_ANNOT: &str = "$date";
+/// A timestamp struct inside `$json`.
+pub(crate) const TIMESTAMP_ANNOT: &str = "$timestamp";
+/// A value of type JSON, `$json::{a: 1}`, as partiql-tests writes one.
+pub(crate) const JSON_ANNOT: &str = "$json";
 pub(crate) const MISSING_ANNOT: &str = "$missing";
 pub(crate) const GRAPH_ANNOT: &str = "$graph";
 /// A year-month interval, `$interval_ym::{sign: "+", years: 1, months: 2}`, as partiql-tests

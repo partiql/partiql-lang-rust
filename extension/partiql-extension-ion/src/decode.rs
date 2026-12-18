@@ -16,6 +16,7 @@ use crate::common::{
     RE_SET_TIME_PARTS, TIME_ANNOT, TIME_PARTS_HOUR, TIME_PARTS_MINUTE, TIME_PARTS_SECOND,
     TIME_PARTS_TZ_HOUR, TIME_PARTS_TZ_MINUTE,
 };
+use crate::json;
 use std::num::NonZeroU8;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -44,6 +45,10 @@ pub enum IonDecodeError {
     /// Stream error.
     #[error("Ion read error: stream error `{}`", .0)]
     StreamError(String),
+
+    /// A value annotated `$json` that is not a valid value of type JSON. EXPERIMENTAL.
+    #[error("Invalid $json value: {}", .0)]
+    InvalidJson(String),
 
     /// Any other reading error.
     #[error("Ion read error: unknown error")]
@@ -844,7 +849,9 @@ where
     R: IonReader<Item = StreamItem, Symbol = Symbol>,
 {
     fn decode_value(&self, reader: &mut R, typ: IonType) -> IonDecodeResult {
-        if has_annotation(reader, BOXED_ION_ANNOT) {
+        if json::has_json_annotation(reader)? {
+            json::decode_json(reader, StreamItem::Value(typ))
+        } else if has_annotation(reader, BOXED_ION_ANNOT) {
             self.decode_boxed(reader)
         } else {
             dispatch_decode_value(self, reader, typ)
@@ -853,7 +860,9 @@ where
 
     #[inline]
     fn decode_null(&self, reader: &mut R) -> IonDecodeResult {
-        if has_annotation(reader, BOXED_ION_ANNOT) {
+        if json::has_json_annotation(reader)? {
+            json::decode_json(reader, reader.current())
+        } else if has_annotation(reader, BOXED_ION_ANNOT) {
             self.decode_boxed(reader)
         } else if has_annotation(reader, MISSING_ANNOT) {
             Ok(Value::Missing)

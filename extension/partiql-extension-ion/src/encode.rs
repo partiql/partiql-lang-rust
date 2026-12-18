@@ -4,6 +4,7 @@ use ion_rs_old::element::reader::ElementReader;
 use ion_rs_old::element::writer::ElementWriter;
 use ion_rs_old::{IonError, IonType, IonWriter};
 use ordered_float::OrderedFloat;
+use partiql_value::json::JsonItem;
 use partiql_value::{Bag, DateTime, Interval, IntervalKind, List, Tuple, Value, Variant};
 use rust_decimal::Decimal;
 
@@ -13,6 +14,7 @@ use crate::common::{
     INTERVAL_YM_ANNOT, INTERVAL_YM_KEYS, MISSING_ANNOT, TIME_ANNOT, TIME_PART_HOUR_KEY,
     TIME_PART_MINUTE_KEY, TIME_PART_SECOND_KEY, TIME_PART_TZ_HOUR_KEY, TIME_PART_TZ_MINUTE_KEY,
 };
+use crate::json;
 use crate::Encoding;
 use thiserror::Error;
 use time::{Date, Duration, Time, UtcOffset};
@@ -139,8 +141,7 @@ where
             Value::Tuple(t) => self.encode_tuple(t.as_ref()),
             Value::Graph(_) => Err(IonEncodeError::UnsupportedType("graph")),
             Value::Variant(v) => self.encode_variant(v),
-            // The `$json` form of PartiQL-encoded Ion is not written yet.
-            Value::Json(_) => Err(IonEncodeError::UnsupportedType("json")),
+            Value::Json(j) => self.encode_json(j),
             _ => Err(IonEncodeError::UnsupportedType("unknown value variant")),
         }
     }
@@ -159,6 +160,7 @@ where
     fn encode_bag(&mut self, val: &Bag) -> IonEncodeResult;
     fn encode_tuple(&mut self, val: &Tuple) -> IonEncodeResult;
     fn encode_variant(&mut self, val: &Variant) -> IonEncodeResult;
+    fn encode_json(&mut self, val: &JsonItem) -> IonEncodeResult;
 }
 
 impl<'a, W, I> ValueEncoder<W, I> for SimpleIonValueEncoder<'a, W, I>
@@ -301,6 +303,11 @@ where
 
     fn encode_variant(&mut self, _: &Variant) -> IonEncodeResult {
         Err(IonEncodeError::UnsupportedType("variant"))
+    }
+
+    fn encode_json(&mut self, _: &JsonItem) -> IonEncodeResult {
+        // Plain Ion has no JSON type.
+        Err(IonEncodeError::UnsupportedType("json"))
     }
 }
 
@@ -493,6 +500,10 @@ where
             self.inner.writer.write_element(&element)?;
             Ok(())
         }
+    }
+
+    fn encode_json(&mut self, val: &JsonItem) -> IonEncodeResult {
+        json::encode_json(self.inner.writer, val)
     }
 
     delegate! {
