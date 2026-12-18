@@ -52,6 +52,26 @@ fn each_new_scalar_kind_constructs_displays_and_is_scalar() {
     }
 }
 
+/// `JSON` is neither a scalar nor a container type: it has a category of its own.
+#[test]
+fn json_constructs_displays_and_has_its_own_category() {
+    let mut bld = PartiqlNoIdShapeBuilder::default();
+    let shape = bld.new_static(Static::Json);
+    assert_eq!(format!("{shape}"), "Json");
+    assert_eq!(format!("{}", Static::Json), "Json");
+    let st = shape.expect_static().unwrap();
+    assert_eq!(st.ty(), &Static::Json);
+    assert!(!st.is_scalar());
+    assert!(!st.is_sequence());
+    assert!(!st.is_struct());
+    assert!(st.params().is_default());
+    assert!(matches!(Static::Json.category(), StaticCategory::Json()));
+    let not_null = bld.new_non_nullable_static(Static::Json);
+    assert_eq!(format!("{not_null}"), "NOT NULL Json");
+    assert_ne!(Static::Json, Static::String);
+    assert_ne!(Static::Json, Static::Variant(VariantType::new("json")));
+}
+
 #[test]
 fn new_kinds_are_pairwise_distinct_and_distinct_from_existing_kinds() {
     let mut kinds: Vec<Static> = new_scalar_kinds().into_iter().map(|(k, _)| k).collect();

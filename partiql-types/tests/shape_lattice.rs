@@ -189,6 +189,9 @@ fn rows() -> Vec<KindRow> {
             vec![IntervalDt],
         ),
         row(Map, "MAP", F::Map, Some(25), None, vec![Map]),
+        // `JSON` casts to nothing, has no precedence, and is alone in its family. The text
+        // rows above still cast to it.
+        row(Json, "JSON", F::Json, None, None, vec![]),
     ]
 }
 
@@ -196,7 +199,7 @@ fn rows() -> Vec<KindRow> {
 fn rows_cover_every_kind_in_order() {
     let kinds: Vec<K> = rows().iter().map(|r| r.kind).collect();
     assert_eq!(kinds, K::ALL.to_vec());
-    assert_eq!(K::ALL.iter().collect::<HashSet<_>>().len(), 29);
+    assert_eq!(K::ALL.iter().collect::<HashSet<_>>().len(), 30);
 }
 
 #[test]
@@ -313,6 +316,52 @@ fn coercion_rules() {
     assert!(can_coerce(K::Variant, K::Unknown));
     assert!(!can_coerce(K::Variant, K::Integer));
     assert!(!can_coerce(K::Integer, K::Variant));
+}
+
+/// `JSON` has a family of its own and casts to nothing, while the text kinds cast to it.
+#[test]
+fn json_rules() {
+    assert_eq!(K::Json.name(), "JSON");
+    assert!(K::ALL.contains(&K::Json));
+    assert_eq!(K::ALL[K::Json as usize], K::Json);
+    assert_eq!(coercion_family(K::Json), F::Json);
+    assert!(can_coerce(K::Json, K::Json));
+    assert!(can_coerce(K::Json, K::Dynamic));
+    assert!(can_coerce(K::Unknown, K::Json));
+    for k in [
+        K::String,
+        K::Varchar,
+        K::Clob,
+        K::Struct,
+        K::Array,
+        K::Variant,
+    ] {
+        assert!(!can_coerce(k, K::Json), "{k}");
+        assert!(!can_coerce(K::Json, k), "{k}");
+    }
+    for k in K::ALL.iter().copied() {
+        assert!(!can_cast(K::Json, k), "CAST(JSON AS {k})");
+    }
+    for k in [
+        K::Char,
+        K::Varchar,
+        K::String,
+        K::Clob,
+        K::Unknown,
+        K::Variant,
+        K::Dynamic,
+    ] {
+        assert!(can_cast(k, K::Json), "CAST({k} AS JSON)");
+    }
+    assert!(!can_cast(K::Integer, K::Json));
+    assert_eq!(fn_precedence(K::Json), None);
+    assert_eq!(type_precedence(K::Json), None);
+    assert_eq!(
+        compare_fn_precedence(K::Json, K::Json),
+        Some(Ordering::Equal)
+    );
+    assert_eq!(compare_fn_precedence(K::Json, K::String), None);
+    assert_eq!(SqlTypeFamily::of(K::Json).members(), &[K::Json]);
 }
 
 #[test]
@@ -475,6 +524,7 @@ fn kind_per_static_type() {
         (Static::Bag(BagType::new_any()), Some(K::Bag)),
         (Static::Array(ArrayType::new_any()), Some(K::Array)),
         (Static::Map(map), Some(K::Map)),
+        (Static::Json, Some(K::Json)),
         (Static::Graph(), None),
     ];
     for (ty, kind) in cases {
@@ -578,7 +628,7 @@ fn closed_structs_are_rows_open_structs_are_structs() {
 /// kinds.
 #[test]
 fn compare_fn_precedence_is_a_partial_order() {
-    let unranked = |k: K| matches!(k, K::Unknown | K::Variant);
+    let unranked = |k: K| matches!(k, K::Unknown | K::Variant | K::Json);
     for a in K::ALL.iter().copied() {
         assert_eq!(compare_fn_precedence(a, a), Some(Ordering::Equal), "{a}");
         for b in K::ALL.iter().copied() {
