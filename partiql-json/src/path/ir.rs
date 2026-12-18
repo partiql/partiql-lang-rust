@@ -95,7 +95,9 @@ impl fmt::Debug for JsonPath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PathMode {
+    /// `lax`: structural errors are relaxed (SQL:2023 §9.46 GR 1).
     Lax,
+    /// `strict`: structural errors are errors.
     Strict,
 }
 
@@ -104,6 +106,7 @@ pub enum PathMode {
 pub struct VarSlot(pub(crate) u32);
 
 impl VarSlot {
+    /// The slot's index in [`JsonPath::variables`].
     pub fn index(self) -> usize {
         self.0 as usize
     }
@@ -114,6 +117,7 @@ impl VarSlot {
 pub struct LiteralRef(pub(crate) u32);
 
 impl LiteralRef {
+    /// The literal's index in the path's literal tape, in source order.
     pub fn index(self) -> usize {
         self.0 as usize
     }
@@ -172,6 +176,7 @@ pub struct Subscript {
 }
 
 impl Subscript {
+    /// The index, or the start of a range.
     pub fn from(&self) -> &PathExpr {
         &self.from
     }
@@ -221,28 +226,43 @@ pub enum StartsWithInitial {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CompOp {
+    /// `==`.
     Eq,
+    /// `!=` or `<>`.
     Ne,
+    /// `<`.
     Lt,
+    /// `>`.
     Gt,
+    /// `<=`.
     Le,
+    /// `>=`.
     Ge,
 }
 
+/// The operator of [`PathExpr::Unary`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum UnaryOp {
+    /// Prefix `+`.
     Plus,
+    /// Prefix `-`.
     Minus,
 }
 
+/// The operator of [`PathExpr::Binary`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum BinaryOp {
+    /// `+`.
     Add,
+    /// `-`.
     Subtract,
+    /// `*`.
     Multiply,
+    /// `/`.
     Divide,
+    /// `%`.
     Modulo,
 }
 

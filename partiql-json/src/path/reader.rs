@@ -284,7 +284,11 @@ fn build_error(e: BuildError) -> PathError {
             PathError::limit_exceeded(PathLimit::NumberLength, MAX_NUMBER_LENGTH)
         }
         BuildError::TapeSize { max } => PathError::limit_exceeded(PathLimit::TapeSize, max),
-        _ => PathError::limit_exceeded(PathLimit::TapeSize, partiql_json_item::MAX_TAPE_BYTES),
+        // The literal tape is one array of scalars, built in order, and a DOUBLE literal is finite, so no other
+        // error can happen.
+        _ => PathError::Internal {
+            reason: "the literal tape refused a literal",
+        },
     }
 }
 
@@ -360,6 +364,8 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A token's kind, text and code point offset. Every index in the raw tree comes from a location the grammar
+    /// gave, so it is in range. An index out of range would be a reader bug, and reads as an empty token.
     fn token(&self, i: usize) -> (Tok, &'a str, usize) {
         match self.tokens.get(i) {
             Some(t) => (t.tok, slice(self.path, t), t.offset),
@@ -513,7 +519,7 @@ impl<'a> Checker<'a> {
 
     fn primary(&mut self, p: &raw::Primary) -> Checked<PathExpr> {
         let e = match p {
-            raw::Primary::Literal(t) => PathExpr::Literal(self.literal(*t)?),
+            raw::Primary::Literal(kind, t) => PathExpr::Literal(self.literal(*kind, *t)?),
             raw::Primary::Dollar => PathExpr::Context,
             raw::Primary::NamedVariable(t) => PathExpr::Variable(self.variable(*t)?),
             raw::Primary::AtSign(t) => {
@@ -539,19 +545,18 @@ impl<'a> Checker<'a> {
         Ok((e, 1))
     }
 
-    fn literal(&mut self, t: usize) -> Result<LiteralRef, PathError> {
-        let (tok, text, at) = self.token(t);
-        match tok {
-            Tok::Null => self.literals.null(),
-            Tok::True => self.literals.bool(true),
-            Tok::False => self.literals.bool(false),
-            Tok::String => {
+    fn literal(&mut self, kind: raw::LiteralKind, t: usize) -> Result<LiteralRef, PathError> {
+        let (_, text, at) = self.token(t);
+        match kind {
+            raw::LiteralKind::Null => self.literals.null(),
+            raw::LiteralKind::True => self.literals.bool(true),
+            raw::LiteralKind::False => self.literals.bool(false),
+            raw::LiteralKind::String => {
                 let s = self.string(t)?;
                 self.literals.string(&s)
             }
-            Tok::Number => self.number(text, at)?,
-            Tok::HexNumber => self.hex(text)?,
-            _ => self.literals.null(),
+            raw::LiteralKind::Number => self.number(text, at)?,
+            raw::LiteralKind::HexNumber => self.hex(text)?,
         }
         .map_err(build_error)?;
         let r = LiteralRef(self.literal_count);
@@ -626,7 +631,7 @@ impl<'a> Checker<'a> {
         Ok(tok.key_word_text().unwrap_or(text).into())
     }
 
-    /// A named variable's slot. `$name` and `$name` are both written with an identifier after the dollar sign,
+    /// A named variable's slot. `$name` and `\u0024name` are both written with an identifier after the dollar sign,
     /// so `$1` is a syntax error and `$$` is the variable named `$` (`JsonPathReader.kt:549-558`).
     fn variable(&mut self, t: usize) -> Result<VarSlot, PathError> {
         let (_, text, at) = self.token(t);
@@ -795,21 +800,7 @@ impl<'a> Checker<'a> {
 
     fn method(&mut self, m: &raw::Method) -> Result<ItemMethod, PathError> {
         Ok(match m {
-            raw::Method::NoArgs(t) => match self.token(*t).0 {
-                Tok::Type => ItemMethod::Type,
-                Tok::Size => ItemMethod::Size,
-                Tok::Double => ItemMethod::Double,
-                Tok::Ceiling => ItemMethod::Ceiling,
-                Tok::Floor => ItemMethod::Floor,
-                Tok::Abs => ItemMethod::Abs,
-                Tok::Keyvalue => ItemMethod::KeyValue,
-                Tok::Bigint => ItemMethod::BigInt,
-                Tok::Boolean => ItemMethod::Boolean,
-                Tok::Date => ItemMethod::Date,
-                Tok::Integer => ItemMethod::Integer,
-                Tok::NumberKw => ItemMethod::Number,
-                _ => ItemMethod::String,
-            },
+            raw::Method::NoArgs(m) => *m,
             raw::Method::Datetime => {
                 self.unsupported("the .datetime() item method in an SQL/JSON path");
                 // A stand-in, so the rest of the path is still checked.

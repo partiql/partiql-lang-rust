@@ -10,7 +10,7 @@
 //
 // Locations are token indices into the lexer's output.
 
-use crate::path::ir::{BinaryOp, CompOp, DatetimeKind, PathMode, UnaryOp};
+use crate::path::ir::{BinaryOp, CompOp, DatetimeKind, ItemMethod, PathMode, UnaryOp};
 use crate::path::lexer::Tok;
 use crate::path::raw::*;
 
@@ -146,7 +146,7 @@ Subscript: Subscript = <from:PathWff> <to:("to" <PathWff>)?> => Subscript { from
 
 // pathPrimary
 PathPrimary: Primary = {
-    <l:Literal> => Primary::Literal(l),                                           // PrimaryLiteral
+    <l:Literal> => Primary::Literal(l.0, l.1),                                           // PrimaryLiteral
     "$" => Primary::Dollar,                                                       // PrimaryContextVariable
     <v:@L> "NAMED_VARIABLE" => Primary::NamedVariable(v),                         // PrimaryNamedVariable
     <a:@L> "@" => Primary::AtSign(a),                                             // PrimaryAtSign
@@ -154,14 +154,14 @@ PathPrimary: Primary = {
     "(" <w:PathWff> ")" => Primary::Parenthesized(Box::new(w)),                   // PrimaryParenthesized
 };
 
-// literal: the token, which the checker reads.
-Literal: usize = {
-    <@L> "null",
-    <@L> "true",
-    <@L> "false",
-    <@L> "NUMBER",
-    <@L> "HEX_NUMBER",
-    <@L> "STRING",
+// literal: its label and its token, which the checker reads.
+Literal: (LiteralKind, usize) = {
+    <t:@L> "null" => (LiteralKind::Null, t),
+    <t:@L> "true" => (LiteralKind::True, t),
+    <t:@L> "false" => (LiteralKind::False, t),
+    <t:@L> "NUMBER" => (LiteralKind::Number, t),
+    <t:@L> "HEX_NUMBER" => (LiteralKind::HexNumber, t),
+    <t:@L> "STRING" => (LiteralKind::String, t),
 };
 
 // method
@@ -175,20 +175,20 @@ Method: Method = {
     <kind:DatetimeName> "(" <p:@L> "NUMBER" ")" => Method::DatetimePrecision { kind, precision: Some(p) },
 };
 
-NoArgsName: usize = {
-    <@L> "type",
-    <@L> "size",
-    <@L> "double",
-    <@L> "ceiling",
-    <@L> "floor",
-    <@L> "abs",
-    <@L> "keyvalue",
-    <@L> "bigint",
-    <@L> "boolean",
-    <@L> "date",
-    <@L> "integer",
-    <@L> "number",
-    <@L> "string",
+NoArgsName: ItemMethod = {
+    "type" => ItemMethod::Type,
+    "size" => ItemMethod::Size,
+    "double" => ItemMethod::Double,
+    "ceiling" => ItemMethod::Ceiling,
+    "floor" => ItemMethod::Floor,
+    "abs" => ItemMethod::Abs,
+    "keyvalue" => ItemMethod::KeyValue,
+    "bigint" => ItemMethod::BigInt,
+    "boolean" => ItemMethod::Boolean,
+    "date" => ItemMethod::Date,
+    "integer" => ItemMethod::Integer,
+    "number" => ItemMethod::Number,
+    "string" => ItemMethod::String,
 };
 
 DatetimeName: DatetimeKind = {

@@ -33,10 +33,8 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(back.to_sexp(), p.to_sexp());
         }
         Err(e) => {
-            assert!(matches!(
-                e.code(),
-                PathErrorCode::InvalidJsonPath | PathErrorCode::JsonLimitExceeded | PathErrorCode::FeatureNotSupported
-            ));
+            // INTERNAL_ERROR is a reader bug, never a property of the path.
+            assert_ne!(e.code(), PathErrorCode::InternalError, "{e}");
             if let Some(o) = e.offset() {
                 assert!(o <= path.chars().count() as u64, "{e}");
             }

@@ -363,7 +363,7 @@ fn string(lex: &mut logos::Lexer<'_, Raw>) -> Tok {
     Tok::Unrecognized
 }
 
-/// Scans the identifier parts and escapes after `$` or `$`. With none, the token is `DOLLAR`
+/// Scans the identifier parts and escapes after `$` or `\u0024`. With none, the token is `DOLLAR`
 /// (`JsonPath.g4:279-280`).
 fn variable_rest(lex: &mut logos::Lexer<'_, Raw>) -> Tok {
     let n = IDENTIFIER_REST.find(lex.remainder()).map_or(0, |m| m.end());

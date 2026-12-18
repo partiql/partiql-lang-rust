@@ -7,7 +7,7 @@
 //!
 //! Every `usize` is the index of a token in the lexer's output.
 
-use super::ir::{BinaryOp, CompOp, DatetimeKind, PathMode, UnaryOp};
+use super::ir::{BinaryOp, CompOp, DatetimeKind, ItemMethod, PathMode, UnaryOp};
 
 pub(crate) struct RawPath {
     pub(crate) mode: PathMode,
@@ -40,13 +40,24 @@ pub(crate) struct Accessor {
 
 /// `pathPrimary`.
 pub(crate) enum Primary {
-    /// `literal`: the token of `null`, `true`, `false`, `NUMBER`, `HEX_NUMBER` or `STRING`.
-    Literal(usize),
+    /// `literal`: its label and its token.
+    Literal(LiteralKind, usize),
     Dollar,
     NamedVariable(usize),
     AtSign(usize),
     Last(usize),
     Parenthesized(Box<Wff>),
+}
+
+/// The labels of `literal`.
+#[derive(Clone, Copy)]
+pub(crate) enum LiteralKind {
+    Null,
+    True,
+    False,
+    Number,
+    HexNumber,
+    String,
 }
 
 /// `accessorOp`, one variant per label of `JsonPath.g4`.
@@ -70,8 +81,8 @@ pub(crate) struct Subscript {
 
 /// `method`. Precisions and scales are the tokens the grammar matched, which the checker reads.
 pub(crate) enum Method {
-    /// `MethodNoArgs`: the method name's token.
-    NoArgs(usize),
+    /// `MethodNoArgs`.
+    NoArgs(ItemMethod),
     /// `MethodDatetime`.
     Datetime,
     /// `MethodDecimal`.

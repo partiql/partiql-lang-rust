@@ -8,6 +8,11 @@
 //! The reader runs in PLK's order: a lexer, the token checks, an LR parser that builds a flat raw tree, and a
 //! checker that applies the rules a grammar can't state and builds the IR. Its work is linear in the path's
 //! length, and its stack use is bounded by [`MAX_NESTING`], whatever the input.
+//!
+//! Identifier characters are classified by Unicode general category: here with the tables of the `regex` crate,
+//! and in PLK with the JDK's `Character.getType`. The two can follow different Unicode versions, so a code point
+//! assigned in only one of them can start an identifier in one and be INVALID_JSON_PATH in the other. No PLK test
+//! uses such a code point.
 
 mod error;
 pub mod ir;
@@ -20,6 +25,8 @@ mod serde_impl;
 
 pub use error::{PathError, PathErrorCode, PathLimit};
 pub use ir::JsonPath;
+
+use std::collections::{HashMap, HashSet};
 
 use ir::VarSlot;
 
@@ -54,22 +61,32 @@ pub const MAX_FRACTIONAL_SECONDS_PRECISION: u8 = 9;
 /// A `PASSING` name binds the variable with the same text: `AS foo` binds `$foo`, and `AS FOO` and `AS "FOO"`
 /// bind `$FOO`.
 pub fn compile(path: &str, passing: &[&str]) -> Result<JsonPath, PathError> {
-    let mut seen = std::collections::HashSet::new();
-    for name in passing {
-        if !seen.insert(*name) {
-            return Err(PathError::FeatureNotSupported {
-                feature: format!("two PASSING arguments named {name}"),
-            });
-        }
-    }
+    let positions = passing_positions(passing)?;
     let compiled = reader::read(path)?;
-    if let Some(v) = compiled.variables.iter().find(|v| !seen.contains(&***v)) {
-        return Err(PathError::InvalidJsonPath {
-            reason: format!("no PASSING argument is named {v}"),
-            offset: None,
-        });
+    if let Some(v) = compiled
+        .variables
+        .iter()
+        .find(|v| !positions.contains_key(&***v))
+    {
+        return Err(PathError::unbound(v));
     }
     Ok(compiled)
+}
+
+/// The position of each `PASSING` name. Two arguments with one name are FEATURE_NOT_SUPPORTED, naming the first
+/// such name in the order of first occurrence, as PLK's `groupingBy` does: `[a, b, b, a]` names `a`.
+fn passing_positions<'a>(passing: &[&'a str]) -> Result<HashMap<&'a str, usize>, PathError> {
+    let mut positions: HashMap<&str, usize> = HashMap::with_capacity(passing.len());
+    let mut repeated: HashSet<&str> = HashSet::new();
+    for (i, name) in passing.iter().enumerate() {
+        if positions.insert(name, i).is_some() {
+            repeated.insert(name);
+        }
+    }
+    if let Some(name) = passing.iter().find(|n| repeated.contains(**n)) {
+        return Err(PathError::duplicate_passing(name));
+    }
+    Ok(positions)
 }
 
 /// The binding of a path's variable slots to `PASSING` arguments, made once at plan time by [`JsonPath::bind`].
@@ -94,20 +111,20 @@ impl Bound {
 
 impl JsonPath {
     /// Binds each variable slot to the `PASSING` argument of the same name. A `PASSING` argument the path doesn't
-    /// use has no slot. It fails with INVALID_JSON_PATH, as [`compile`] does, if a variable has no argument.
+    /// use has no slot. It fails as [`compile`] does: FEATURE_NOT_SUPPORTED for two arguments with one name, and
+    /// INVALID_JSON_PATH if a variable has no argument.
     pub fn bind(&self, passing: &[&str]) -> Result<Bound, PathError> {
-        let passing_of_slot =
-            self.variables
-                .iter()
-                .map(|v| {
-                    passing.iter().position(|p| *p == &**v).ok_or_else(|| {
-                        PathError::InvalidJsonPath {
-                            reason: format!("no PASSING argument is named {v}"),
-                            offset: None,
-                        }
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+        let positions = passing_positions(passing)?;
+        let passing_of_slot = self
+            .variables
+            .iter()
+            .map(|v| {
+                positions
+                    .get(&**v)
+                    .copied()
+                    .ok_or_else(|| PathError::unbound(v))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Bound {
             passing_of_slot: passing_of_slot.into_boxed_slice(),
         })

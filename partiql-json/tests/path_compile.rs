@@ -40,6 +40,17 @@ fn two_passing_arguments_with_the_same_name_are_not_supported_yet() {
         error("lax $.", &["a", "a"]).code(),
         PathErrorCode::FeatureNotSupported
     );
+    // PLK names the first name, in the order of first occurrence, that occurs twice.
+    let e = error("lax $", &["a", "b", "b", "a"]);
+    assert_eq!(
+        e.to_string(),
+        "Feature not supported: two PASSING arguments named a."
+    );
+    let e = error("lax $", &["c", "b", "a", "b", "a"]);
+    assert_eq!(
+        e.to_string(),
+        "Feature not supported: two PASSING arguments named b."
+    );
 }
 
 #[test]
@@ -79,6 +90,9 @@ fn bind_maps_each_slot_to_its_passing_argument() {
     );
     assert_eq!(p.variable(*x), Some("x"));
     assert!(p.bind(&["x"]).is_err());
+    // As in `compile`, two arguments with one name are not supported.
+    let e = p.bind(&["x", "y", "x"]).expect_err("a repeated name");
+    assert_eq!(e.code(), PathErrorCode::FeatureNotSupported);
 }
 
 #[test]
@@ -139,7 +153,12 @@ mod serde_round_trip {
         let json = serde_json::json!({ "source": deep, "variables": [] }).to_string();
         let e = serde_json::from_str::<JsonPath>(&json).expect_err("too deep");
         assert!(e.to_string().contains("path depth"), "{e}");
-        let json = r#"{"source":"lax $x","variables":[]}"#;
-        assert!(serde_json::from_str::<JsonPath>(json).is_err());
+        for json in [
+            r#"{"source":"lax $x","variables":[]}"#,
+            r#"{"source":"lax $x","variables":["x","y"]}"#,
+            r#"{"source":"lax $x + $y","variables":["y","x"]}"#,
+        ] {
+            assert!(serde_json::from_str::<JsonPath>(json).is_err(), "{json}");
+        }
     }
 }

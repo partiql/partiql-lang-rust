@@ -2,7 +2,7 @@
 //!
 //! - [`path`]: the SQL/JSON path language of SQL:2023 §9.45 and §9.46, compiled to an IR.
 //!
-//! PLK 1.9.0 is the reference for every behavior here. Untrusted input never panics: the crate forbids `unsafe`,
+//! PLK (partiql-lang-kotlin) 1.9.0 is the reference for every behavior here. Untrusted input never panics: the crate forbids `unsafe`,
 //! and the hand-written modules deny `unwrap`, `expect`, slice indexing, unchecked arithmetic and truncating casts.
 
 #![deny(rust_2018_idioms)]

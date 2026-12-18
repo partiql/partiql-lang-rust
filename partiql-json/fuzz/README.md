@@ -14,7 +14,7 @@ cargo install cargo-fuzz
 ## Targets
 
 - `fuzz_path_compile`: any string as a path, with the variables it names bound. `compile` must not panic, and may
-  fail only with INVALID_JSON_PATH, JSON_LIMIT_EXCEEDED or FEATURE_NOT_SUPPORTED, at an offset inside the path. A
+  fail only with INVALID_JSON_PATH, JSON_LIMIT_EXCEEDED or FEATURE_NOT_SUPPORTED, never INTERNAL_ERROR, at an offset inside the path. A
   path that compiles must print, bind, and compile again from its serialized form.
 
 ## Running
