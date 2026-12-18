@@ -1,35 +1,24 @@
 //! Structural equality, hashing and ordering of graphs.
 //!
 //! All three work on a canonical form: elements sorted by id, labels sorted by name, and each
-//! edge with the sorted list of its ends. Payloads compare and hash with the crate's nested
-//! value order, [`crate::canonical::value_cmp`] and [`crate::canonical::value_hash`], so that
-//! `Eq`, `Hash` and `Ord` agree by construction. That order sorts each nested bag and tuple
-//! once and walks deep values without recursion.
+//! edge with its ends. Payloads compare and hash through [`GraphPayload`]; for `Value` that is
+//! the crate's nested value order, [`crate::canonical::value_cmp`] and
+//! [`crate::canonical::value_hash`], so that `Eq`, `Hash` and `Ord` agree by construction.
 //!
-//! [`super::GraphBuilder::build`] sorts the elements by id once and stores the result in the
-//! graph as a [`CanonicalOrder`]. A comparison or hash checks in one pass that the stored order
-//! still fits the graph, then reads labels, ends and payloads from the graph as it walks the
-//! elements. Labels are a `HashSet` with no stored order, so this sorts an element's labels
-//! when it reads them: a comparison reads them only when two ids tie, and a hash reads them
-//! for each element. The order is a plain field, not a cache: a cache would need interior mutability,
-//! and clippy's `mutable_key_type` would then flag every map keyed by `Value`.
-//!
-//! A graph whose public fields were edited after it was built can stop fitting its stored
-//! order. Such a graph gets its canonical form built in full for each comparison and hash.
+//! [`super::GraphBuilder`] sorts the elements by id once and keeps the result in the topology as
+//! a [`CanonicalOrder`]. A graph never changes after it is built, so comparisons and hashes
+//! read that order and never sort elements again. The label table is sorted by name, so an
+//! element's labels, kept sorted by id, are already sorted by name.
 
-use super::{EdgeDirection, GEdgeId, GElem, GNodeId, Graph, SimpleGraph};
-use crate::canonical::{value_cmp, value_hash};
-use crate::Value;
-use lasso::Key;
-use std::borrow::Cow;
+use super::{EdgeDirection, GEdgeId, GElemRef, GNodeId, Graph, GraphTopology};
+use crate::BindingsName;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 #[cfg(test)]
 thread_local! {
-    /// How many times this thread sorted the elements of a graph, to build a stored order or
-    /// a full canonical form.
+    /// How many times this thread sorted the elements of a graph to build its order.
     static SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -44,355 +33,200 @@ fn count_sort() {
     SORTS.with(|s| s.set(s.get() + 1));
 }
 
-/// The elements of a graph sorted by id, with where each edge's triple is. Built once by
-/// [`super::GraphBuilder::build`].
+/// A payload of a graph element: what graph equality, hashing and ordering need from it, and
+/// what `PROPERTY_EXISTS` reads.
+///
+/// `payload_cmp` must be a total order, and `payload_hash` must agree with it: payloads that
+/// compare equal hash equally.
+pub trait GraphPayload {
+    /// Compares two payloads.
+    fn payload_cmp(&self, other: &Self) -> Ordering;
+    /// Hashes a payload, in agreement with [`Self::payload_cmp`].
+    fn payload_hash<H: Hasher>(&self, state: &mut H);
+    /// Whether the payload is a struct with an attribute `name`, whatever its value.
+    fn has_field(&self, name: &BindingsName<'_>) -> bool;
+}
+
+/// The elements of a graph sorted by id. Built once by [`super::GraphBuilder`].
 #[derive(Debug, Default)]
 pub(super) struct CanonicalOrder {
-    /// Node indices, sorted by node id.
-    nodes: Vec<usize>,
-    /// Edge indices sorted by edge id, each with the direction of its triple and the
-    /// triple's index in `g_dir` or `g_undir`.
-    edges: Vec<(usize, EdgeDirection, usize)>,
+    /// Node positions, sorted by node id.
+    nodes: Box<[u32]>,
+    /// Edge positions, sorted by edge id.
+    edges: Box<[u32]>,
 }
 
 impl CanonicalOrder {
-    /// The order of a graph from [`super::GraphBuilder`]: unique ids, and one triple per edge.
-    pub(super) fn new(g: &SimpleGraph) -> Self {
+    /// The order of `t`, whose ids are unique.
+    pub(super) fn new(t: &GraphTopology) -> Self {
         count_sort();
-        let mut nodes: Vec<usize> = (0..g.nodes.len()).collect();
-        nodes.sort_unstable_by(|&a, &b| g.nodes[a].id.cmp(&g.nodes[b].id));
-
-        let mut at = vec![None; g.edges.len()];
-        let dir = (g.g_dir.iter().enumerate()).map(|t| (EdgeDirection::Directed, t));
-        let undir = (g.g_undir.iter().enumerate()).map(|t| (EdgeDirection::Undirected, t));
-        for (d, (p, (_, edge, _))) in dir.chain(undir) {
-            if let Some(slot) = at.get_mut(edge.0) {
-                *slot = Some((d, p));
-            }
+        let id = |e: GElemRef| t.id(e).unwrap_or_default();
+        let mut nodes: Vec<GNodeId> = t.nodes().collect();
+        nodes.sort_unstable_by(|a, b| id(GElemRef::Node(*a)).cmp(id(GElemRef::Node(*b))));
+        let mut edges: Vec<GEdgeId> = t.edges().collect();
+        edges.sort_unstable_by(|a, b| id(GElemRef::Edge(*a)).cmp(id(GElemRef::Edge(*b))));
+        CanonicalOrder {
+            nodes: nodes.into_iter().map(|n| n.0).collect(),
+            edges: edges.into_iter().map(|e| e.0).collect(),
         }
-        let mut edges: Vec<_> = at
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, at)| at.map(|(d, p)| (idx, d, p)))
-            .collect();
-        edges.sort_unstable_by(|a, b| g.edges[a.0].id.cmp(&g.edges[b.0].id));
-        CanonicalOrder { nodes, edges }
-    }
-
-    /// Whether this order is still the canonical order of `g`: it covers every element, ids
-    /// increase strictly along it, and each edge has exactly the one triple recorded for it.
-    /// Linear in the size of the graph; it sorts nothing.
-    fn fits(&self, g: &SimpleGraph) -> bool {
-        let triples = g.g_dir.len() + g.g_undir.len();
-        if self.nodes.len() != g.nodes.len()
-            || self.edges.len() != g.edges.len()
-            || triples != g.edges.len()
-        {
-            return false;
-        }
-        // Distinct in-range indices with strictly increasing ids are a sorted permutation.
-        let node_ids = self
-            .nodes
-            .iter()
-            .map(|&i| g.nodes.get(i).map(|n| n.id.as_str()));
-        let edge_ids = self
-            .edges
-            .iter()
-            .map(|&(i, _, _)| g.edges.get(i).map(|e| e.id.as_str()));
-        if !increasing(node_ids) || !increasing(edge_ids) {
-            return false;
-        }
-        // `triples` equals the edge count and each edge names a different triple, so these are
-        // all the triples.
-        self.edges
-            .iter()
-            .all(|&(idx, d, p)| matches!(triple(g, d, p), Some((_, e, _)) if e.0 == idx))
     }
 }
 
-/// Whether every id is present and each is greater than the one before.
-fn increasing<'a>(mut ids: impl Iterator<Item = Option<&'a str>>) -> bool {
-    let mut prev: Option<&str> = None;
-    ids.all(|id| match (prev, id) {
-        (_, None) => false,
-        (Some(p), Some(id)) if p >= id => false,
-        (_, id) => {
-            prev = id;
-            true
-        }
-    })
-}
-
-fn triple(
-    g: &SimpleGraph,
-    direction: EdgeDirection,
-    pos: usize,
-) -> Option<(GNodeId, GEdgeId, GNodeId)> {
-    match direction {
-        EdgeDirection::Directed => g.g_dir.get(pos).copied(),
-        EdgeDirection::Undirected => g.g_undir.get(pos).copied(),
-    }
-}
-
-/// A label of an element: its name, or for a key the graph's interner does not know (only
-/// possible in a graph edited through its public fields), the raw key. Names sort first.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum LabelKey<'a> {
-    Name(&'a str),
-    Unknown(usize),
-}
-
-/// An endpoint of an edge: the node's id, or for a node index out of range, the index.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum NodeKey<'a> {
-    Id(&'a str),
-    Index(usize),
-}
-
-/// One end of an edge. For an undirected edge, `from` is the smaller endpoint.
+/// One end of an edge, by node ids. For an undirected edge, `from` is the smaller endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct End<'a> {
     direction: EdgeDirection,
-    from: NodeKey<'a>,
-    to: NodeKey<'a>,
+    from: &'a str,
+    to: &'a str,
 }
 
-/// The labels of `e`, sorted.
-fn labels<'a>(g: &'a SimpleGraph, e: &GElem) -> Vec<LabelKey<'a>> {
-    let mut ls: Vec<_> = e
-        .labels
-        .0
-        .iter()
-        .map(|l| match g.labels.try_resolve(&l.0) {
-            Some(name) => LabelKey::Name(name),
-            None => LabelKey::Unknown(l.0.into_usize()),
-        })
-        .collect();
-    ls.sort_unstable();
-    ls
-}
-
-fn end(g: &SimpleGraph, direction: EdgeDirection, from: usize, to: usize) -> End<'_> {
-    let node_key = |idx: usize| match g.nodes.get(idx) {
-        Some(n) => NodeKey::Id(n.id.as_str()),
-        None => NodeKey::Index(idx),
-    };
-    let (mut from, mut to) = (node_key(from), node_key(to));
-    if direction == EdgeDirection::Undirected && to < from {
+fn end(t: &GraphTopology, edge: GEdgeId) -> Option<End<'_>> {
+    let ends = t.ends(edge)?;
+    let id = |n: GNodeId| t.id(GElemRef::Node(n)).unwrap_or_default();
+    let (mut from, mut to) = (id(ends.from), id(ends.to));
+    if ends.direction == EdgeDirection::Undirected && to < from {
         std::mem::swap(&mut from, &mut to);
     }
-    End {
-        direction,
+    Some(End {
+        direction: ends.direction,
         from,
         to,
+    })
+}
+
+/// One graph as a comparison sees it.
+struct Side<'a, P> {
+    t: &'a GraphTopology,
+    payloads: &'a [Option<P>],
+}
+
+impl<P> Clone for Side<'_, P> {
+    fn clone(&self) -> Self {
+        *self
     }
 }
 
-/// A node or an edge in canonical form. `ends` is empty for a node; for an edge of a graph
-/// from [`super::GraphBuilder`] it has exactly one entry.
-#[derive(Debug)]
-struct CanonElem<'a> {
-    idx: usize,
-    labels: Vec<LabelKey<'a>>,
-    ends: Vec<End<'a>>,
-}
+impl<P> Copy for Side<'_, P> {}
 
-/// The full canonical form of a graph that does not fit its stored order.
-#[derive(Debug)]
-struct Canonical<'a> {
-    nodes: Vec<CanonElem<'a>>,
-    edges: Vec<CanonElem<'a>>,
-    /// Triples whose edge index is out of range (`(edge index, end)`), sorted.
-    stray: Vec<(usize, End<'a>)>,
-}
-
-impl<'a> Canonical<'a> {
-    fn build(g: &'a SimpleGraph) -> Self {
-        count_sort();
-        let (ends, stray) = g.edge_ends();
-        let mut nodes: Vec<_> = g
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(idx, n)| CanonElem {
-                idx,
-                labels: labels(g, n),
-                ends: vec![],
-            })
-            .collect();
-        let mut edges: Vec<_> = g
-            .edges
-            .iter()
-            .zip(ends)
-            .enumerate()
-            .map(|(idx, (e, es))| {
-                let mut ends: Vec<_> = es.into_iter().map(|(d, f, t)| end(g, d, f, t)).collect();
-                ends.sort_unstable();
-                CanonElem {
-                    idx,
-                    labels: labels(g, e),
-                    ends,
-                }
-            })
-            .collect();
-        let mut stray: Vec<_> = stray
-            .into_iter()
-            .map(|(e, d, f, t)| (e, end(g, d, f, t)))
-            .collect();
-        stray.sort_unstable();
-
-        let cmp = |es: &'a [GElem]| {
-            move |a: &CanonElem<'a>, b: &CanonElem<'a>| {
-                parts_cmp(
-                    (&es[a.idx], Labels::Sorted(&a.labels), &a.ends),
-                    (&es[b.idx], Labels::Sorted(&b.labels), &b.ends),
-                )
-            }
-        };
-        nodes.sort_by(cmp(&g.nodes));
-        edges.sort_by(cmp(&g.edges));
-        Canonical {
-            nodes,
-            edges,
-            stray,
-        }
-    }
-}
-
-/// One element as a comparison sees it: the element, its labels and its sorted ends.
-type Parts<'e, 'a> = (&'a GElem, Labels<'e, 'a>, &'e [End<'a>]);
-
-/// The labels of one element: already sorted, or still to be read from the graph and sorted.
-#[derive(Clone, Copy)]
-enum Labels<'e, 'a> {
-    Sorted(&'e [LabelKey<'a>]),
-    Of(&'a SimpleGraph),
-}
-
-impl<'e, 'a> Labels<'e, 'a> {
-    /// The sorted labels of `e`.
-    fn of(self, e: &GElem) -> Cow<'e, [LabelKey<'a>]> {
-        match self {
-            Labels::Sorted(ls) => Cow::Borrowed(ls),
-            Labels::Of(g) => Cow::Owned(labels(g, e)),
-        }
-    }
-}
-
-/// A graph's canonical form: the stored order, or a full canonical form when the stored order
-/// does not fit.
-enum Form<'a> {
-    Stored(&'a SimpleGraph),
-    Built(&'a SimpleGraph, Canonical<'a>),
-}
-
-impl<'a> Form<'a> {
-    fn of(g: &'a SimpleGraph) -> Self {
-        if g.order.fits(g) {
-            Form::Stored(g)
-        } else {
-            Form::Built(g, Canonical::build(g))
-        }
+impl<'a, P> Side<'a, P> {
+    /// The `i`-th node in canonical order.
+    fn node(&self, i: usize) -> GElemRef {
+        GElemRef::Node(GNodeId(self.t.order().nodes[i]))
     }
 
-    /// Calls `f` with the `i`-th node in canonical order.
-    fn node<R>(&self, i: usize, f: impl FnOnce(Parts<'_, 'a>) -> R) -> R {
-        match self {
-            Form::Stored(g) => {
-                let n = &g.nodes[g.order.nodes[i]];
-                f((n, Labels::Of(g), &[]))
-            }
-            Form::Built(g, c) => {
-                let n = &c.nodes[i];
-                f((&g.nodes[n.idx], Labels::Sorted(&n.labels), &n.ends))
-            }
-        }
+    /// The `i`-th edge in canonical order.
+    fn edge(&self, i: usize) -> GElemRef {
+        GElemRef::Edge(GEdgeId(self.t.order().edges[i]))
     }
 
-    /// Calls `f` with the `i`-th edge in canonical order.
-    fn edge<R>(&self, i: usize, f: impl FnOnce(Parts<'_, 'a>) -> R) -> R {
-        match self {
-            Form::Stored(g) => {
-                let (idx, d, p) = g.order.edges[i];
-                let e = &g.edges[idx];
-                // `fits` checked that the triple exists, so `one` is never `None`. The `None`
-                // case is only a fallback that avoids a panic; it does not mean the edge has no ends.
-                let one = triple(g, d, p).map(|(from, _, to)| end(g, d, from.0, to.0));
-                f((e, Labels::Of(g), one.as_slice()))
-            }
-            Form::Built(g, c) => {
-                let e = &c.edges[i];
-                f((&g.edges[e.idx], Labels::Sorted(&e.labels), &e.ends))
-            }
-        }
+    fn payload(&self, e: GElemRef) -> Option<&'a P> {
+        let i = self.t.position(e)?;
+        self.payloads.get(i)?.as_ref()
     }
 
-    fn stray(&self) -> &[(usize, End<'a>)] {
-        match self {
-            Form::Stored(_) => &[],
-            Form::Built(_, c) => &c.stray,
+    fn end(&self, e: GElemRef) -> Option<End<'a>> {
+        match e {
+            GElemRef::Edge(edge) => end(self.t, edge),
+            GElemRef::Node(_) => None,
         }
     }
 }
 
 /// Compares two elements: id, then labels, then ends, then payload.
-fn parts_cmp((le, ll, lends): Parts<'_, '_>, (re, rl, rends): Parts<'_, '_>) -> Ordering {
-    le.id
-        .cmp(&re.id)
-        .then_with(|| ll.of(le).as_ref().cmp(rl.of(re).as_ref()))
-        .then_with(|| lends.cmp(rends))
-        .then_with(|| payload_cmp(le.value.as_ref(), re.value.as_ref()))
+fn elem_cmp<P: GraphPayload>(
+    a: Side<'_, P>,
+    ae: GElemRef,
+    b: Side<'_, P>,
+    be: GElemRef,
+) -> Ordering {
+    a.t.id(ae)
+        .cmp(&b.t.id(be))
+        .then_with(|| a.t.label_names(ae).cmp(b.t.label_names(be)))
+        .then_with(|| a.end(ae).cmp(&b.end(be)))
+        .then_with(|| payload_cmp(a.payload(ae), b.payload(be)))
 }
 
-fn parts_hash<H: Hasher>((e, labels, ends): Parts<'_, '_>, state: &mut H) {
-    e.id.hash(state);
-    labels.of(e).as_ref().hash(state);
-    ends.hash(state);
-    match &e.value {
+fn elem_hash<P: GraphPayload, H: Hasher>(s: Side<'_, P>, e: GElemRef, state: &mut H) {
+    s.t.id(e).unwrap_or_default().hash(state);
+    let labels = s.t.labels(e);
+    labels.len().hash(state);
+    for name in s.t.label_names(e) {
+        name.hash(state);
+    }
+    s.end(e).hash(state);
+    match s.payload(e) {
         None => 0u8.hash(state),
         Some(v) => {
             1u8.hash(state);
-            value_hash(v, state);
+            v.payload_hash(state);
         }
     }
 }
 
 /// An absent payload equals only another absent payload, and sorts first.
-fn payload_cmp(l: Option<&Value>, r: Option<&Value>) -> Ordering {
+fn payload_cmp<P: GraphPayload>(l: Option<&P>, r: Option<&P>) -> Ordering {
     match (l, r) {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Less,
         (Some(_), None) => Ordering::Greater,
-        (Some(l), Some(r)) => value_cmp(l, r),
+        (Some(l), Some(r)) => l.payload_cmp(r),
     }
 }
 
-fn simple_graph_cmp(a: &Rc<SimpleGraph>, b: &Rc<SimpleGraph>) -> Ordering {
-    if Rc::ptr_eq(a, b) {
-        return Ordering::Equal;
-    }
-    let ord = a
-        .nodes
-        .len()
-        .cmp(&b.nodes.len())
-        .then_with(|| a.edges.len().cmp(&b.edges.len()));
-    if ord != Ordering::Equal {
-        return ord;
-    }
-    let (fa, fb) = (Form::of(a), Form::of(b));
-    for i in 0..a.nodes.len() {
-        let ord = fa.node(i, |l| fb.node(i, |r| parts_cmp(l, r)));
+impl GraphTopology {
+    /// Compares the graph of this topology and `payloads` with the graph of `other` and
+    /// `other_payloads`, by the rules of [`super::SimpleGraph`]. Payloads are in element
+    /// order, the nodes and then the edges; a missing one reads as absent.
+    pub fn cmp_with_payloads<P: GraphPayload>(
+        &self,
+        payloads: &[Option<P>],
+        other: &GraphTopology,
+        other_payloads: &[Option<P>],
+    ) -> Ordering {
+        let ord = (self.node_count().cmp(&other.node_count()))
+            .then_with(|| self.edge_count().cmp(&other.edge_count()));
         if ord != Ordering::Equal {
             return ord;
         }
+        let (a, b) = (
+            Side { t: self, payloads },
+            Side {
+                t: other,
+                payloads: other_payloads,
+            },
+        );
+        for i in 0..self.node_count() {
+            let ord = elem_cmp(a, a.node(i), b, b.node(i));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        for i in 0..self.edge_count() {
+            let ord = elem_cmp(a, a.edge(i), b, b.edge(i));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
     }
-    for i in 0..a.edges.len() {
-        let ord = fa.edge(i, |l| fb.edge(i, |r| parts_cmp(l, r)));
-        if ord != Ordering::Equal {
-            return ord;
+
+    /// Hashes the graph of this topology and `payloads`, in agreement with
+    /// [`Self::cmp_with_payloads`].
+    pub fn hash_with_payloads<P: GraphPayload, H: Hasher>(
+        &self,
+        payloads: &[Option<P>],
+        state: &mut H,
+    ) {
+        let s = Side { t: self, payloads };
+        self.node_count().hash(state);
+        self.edge_count().hash(state);
+        for i in 0..self.node_count() {
+            elem_hash(s, s.node(i), state);
+        }
+        for i in 0..self.edge_count() {
+            elem_hash(s, s.edge(i), state);
         }
     }
-    fa.stray().cmp(fb.stray())
 }
 
 impl PartialEq for Graph {
@@ -412,7 +246,13 @@ impl PartialOrd for Graph {
 impl Ord for Graph {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (Graph::Simple(a), Graph::Simple(b)) => simple_graph_cmp(a, b),
+            (Graph::Simple(a), Graph::Simple(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return Ordering::Equal;
+                }
+                a.topology()
+                    .cmp_with_payloads(a.payloads(), b.topology(), b.payloads())
+            }
         }
     }
 }
@@ -420,18 +260,7 @@ impl Ord for Graph {
 impl Hash for Graph {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
-            Graph::Simple(g) => {
-                let form = Form::of(g);
-                g.nodes.len().hash(state);
-                g.edges.len().hash(state);
-                for i in 0..g.nodes.len() {
-                    form.node(i, |n| parts_hash(n, state));
-                }
-                for i in 0..g.edges.len() {
-                    form.edge(i, |e| parts_hash(e, state));
-                }
-                form.stray().hash(state);
-            }
+            Graph::Simple(g) => g.topology().hash_with_payloads(g.payloads(), state),
         }
     }
 }

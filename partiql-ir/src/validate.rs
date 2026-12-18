@@ -377,11 +377,7 @@ fn value_height(
                 if let Some(h) = heights.get(&key) {
                     return *h;
                 }
-                let mut values = g
-                    .nodes
-                    .iter()
-                    .chain(&g.edges)
-                    .filter_map(|e| e.value.as_ref());
+                let mut values = g.payloads().iter().flatten();
                 let h = children_height(&mut values, child_cap, heights);
                 heights.insert(key, h);
                 h

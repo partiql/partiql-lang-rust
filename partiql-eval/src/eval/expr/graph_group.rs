@@ -5,6 +5,7 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::EvalContext;
+use partiql_graph::GraphError;
 use partiql_value::datum::{RefFieldView, RefTupleView, TupleDatum};
 use partiql_value::{BindingsName, GElemBinding, GPathBinding, GraphVarIndex, List, Value};
 use std::borrow::Cow;
@@ -53,9 +54,12 @@ impl EvalExpr for EvalGraphGroup {
                 return Cow::Owned(Value::from(List::default()));
             }
             if !work.charge(elements.len()) {
-                ctx.add_error(EvaluationError::GraphAggregateLimitExceeded {
-                    limit: work.limit(),
-                });
+                ctx.add_error(
+                    GraphError::AggregateLimitExceeded {
+                        limit: work.limit(),
+                    }
+                    .into(),
+                );
                 return Cow::Owned(Value::from(List::default()));
             }
         }

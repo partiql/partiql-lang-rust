@@ -1,0 +1,38 @@
+[package]
+name = "partiql-json-item-fuzz"
+# Not published, so its version never moves with the crate's.
+version = "0.0.0"
+publish = false
+license = "Apache-2.0"
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.partiql-json-item]
+path = ".."
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_validate"
+path = "fuzz_targets/fuzz_validate.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_trusted"
+path = "fuzz_targets/fuzz_trusted.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_build"
+path = "fuzz_targets/fuzz_build.rs"
+test = false
+doc = false

@@ -8,9 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-parser: an unquoted `json(x)` with one argument is now the `JSON(...)` operator. Write `"json"(x)` to call a function named `json`.
-- *BREAKING* partiql-ast: a new `Expr::Json` variant holds `JSON(...)` (`JsonExpr::Parse`). A serialized AST may hold it.
-- partiql-ast: the pretty printer quotes `json` in a call with one argument, so it reads back as a call.
+- *BREAKING* partiql-parser: an unquoted `json(x)` with one argument is now the `JSON(...)` operator. Write `"json"(x)` to call a function named `json` ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
+- *BREAKING* partiql-ast: a new `Expr::Json` variant holds `JSON(...)` (`JsonExpr::Parse`). A serialized AST may hold it ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
+- partiql-ast: the pretty printer quotes `json` in a call with one argument, so it reads back as a call ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
+- *BREAKING* partiql-value: `SimpleGraph` is a shared `GraphTopology` plus one payload per element, with private fields. Read it with `topology()`, `payload(elem)` and `payloads()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- *BREAKING* partiql-value: `GNodeId` and `GEdgeId` hold a private `u32`, not a public `usize`. Use `new(u32)` and `index()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- *BREAKING* partiql-value: `GLabelId(pub Spur)` and `GLabels` are replaced by `GLabelId(u32)` and the topology's sorted label table (`labels`, `label_id`, `label_name`) ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- *BREAKING* partiql-value: `GElem` and `GElem::new` are removed. Read ids and labels through `GraphTopology`, and payloads through `SimpleGraph` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql-value, partiql-eval: a graph index takes 8 bytes per step, not 16, and `partiql-eval` no longer keeps an index cache per match ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql-value, partiql-eval: no longer depend on `lasso` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-logical: drops its unused `ion-rs` dependency.
 - *BREAKING* partiql-value: `PartialEq` and `Hash` on `DateTime`, and so on `Value`, follow its order: two `TIME WITH TIME ZONE` values at the same UTC time are now `==` whatever their offsets ([#876](https://github.com/partiql/partiql-lang-rust/issues/876)).
 - *BREAKING* partiql-value: a new `Value::Interval(Box<Interval>)` variant holds an interval value (`partiql_value::Interval`, a year-month interval of months or a day-time interval of nanoseconds; `IntervalKind`). `Value` is `#[non_exhaustive]`, but code that matched every variant with a wildcard now sends intervals to that arm. `Value`'s order puts intervals after datetimes and before strings ([#765](https://github.com/partiql/partiql-lang-rust/issues/765)).
@@ -68,7 +74,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names; lowering reports not yet implemented.
+- partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names; lowering reports not yet implemented ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
+- partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
+- partiql-value: `GraphTopology` holds a graph's ids, labels, edge ends, adjacency index and order, built once per graph; read it with `SimpleGraph::topology()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql-value: `GraphBuilder<P>` builds graphs of any payload type that implements `GraphPayload`, and rejects one past a `u32` limit with `GraphBuildError::TooLarge` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql-eval: `EvaluationError::Graph` holds a graph error kind with no variant of its own, and is fatal when that kind is ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-parser, partiql-ast: `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` parse and pretty-print (SQL/PGQ §11.19, §11.27). No keyword becomes reserved.
 - partiql-logical-planner: both statements report missing `KEY`, `KEY ... REFERENCES` or `RESTRICT`, then "not yet implemented"; `CASCADE` reports not yet implemented (G980).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] DATE | TIME | TIMESTAMP` lowers and evaluates; `IS TIME | TIMESTAMP WITH TIME ZONE` and `IS TIME | TIMESTAMP (p)` report `NotYetImplemented` ([#784](https://github.com/partiql/partiql-lang-rust/issues/784)).
@@ -80,11 +90,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-parser, partiql-logical-planner, partiql-eval: the graph functions `ELEMENT_ID`, `SAME`, `ALL_DIFFERENT` and `PROPERTY_EXISTS`, and the predicates `IS [NOT] LABELED`, `IS [NOT] DIRECTED`, `IS [NOT] SOURCE OF` and `IS [NOT] DESTINATION OF`, in `GRAPH_TABLE` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856), [#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - partiql-logical-planner, partiql-eval: several path patterns in one MATCH, joined on shared variables, and the match modes `REPEATABLE ELEMENTS` and `DIFFERENT EDGES` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859)).
 - partiql-eval: a graph work budget, `EvalContext::max_graph_bindings`. Set it with `BasicContext::with_max_graph_bindings` ([#859](https://github.com/partiql/partiql-lang-rust/pull/859), [#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
-- partiql-graph (EXPERIMENTAL): a new crate for graph pattern matching; partiql-eval runs it through `GraphHost`.
+- partiql-graph (EXPERIMENTAL): a new crate for graph pattern matching; partiql-eval runs it through `GraphHost` ([#881](https://github.com/partiql/partiql-lang-rust/pull/881)).
 - partiql-logical-planner, partiql-eval: graph quantifiers such as `{m,n}`, `*` and `+`, path modes on parenthesized paths, and aggregates over group variables, such as `SUM(e.w)`. Bounds are at most 1000 ([#860](https://github.com/partiql/partiql-lang-rust/pull/860)).
 - partiql-parser, partiql-logical-planner, partiql-eval: path variables, as in `MATCH p = (a) -[e]-> (b)`, and `PATH_LENGTH(p)` in `GRAPH_TABLE` `COLUMNS` (G004, G802). Path variables in `(g MATCH ...)` and subpath variables are errors ([#872](https://github.com/partiql/partiql-lang-rust/pull/872)).
 - partiql-ast, partiql-common, partiql-logical, partiql-value, partiql-eval: public types for graph syntax, plans, bindings and limits, such as `ast::Expr::GraphElementCall`, `MAX_GRAPH_QUANTIFIER_BOUND`, `PathPatternMatch::Graph`, `PathPatternMatch::Group`, `ValueExpr::GraphElementCall`, `GraphPathVariable`, `RefTupleView::graph_element`, `GraphIndex` and `GraphLimitContext` ([#856](https://github.com/partiql/partiql-lang-rust/pull/856), [#859](https://github.com/partiql/partiql-lang-rust/pull/859), [#860](https://github.com/partiql/partiql-lang-rust/pull/860), [#872](https://github.com/partiql/partiql-lang-rust/pull/872)).
-- partiql: a graph criterion suite over pinned power-law graphs of 10k, 100k and 1M edges, with a pinned count and budget per query, checked against an oracle.
+- partiql: a graph criterion suite over pinned power-law graphs of 10k, 100k and 1M edges, with a pinned count and budget per query, checked against an oracle. B9 times the graph build, which builds the index ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - pqlite: table functions `read(path)`, `stdin()`, `exec(command)` and `curl(url)` read JSON or Ion rows from a file, stdin, a shell command or an HTTP GET; queries can run commands and make network requests through them ([#851](https://github.com/partiql/partiql-lang-rust/pull/851)).
 - partiql-vm: index paths, `a[0]` and `a[expr]`, on lists; a missing element is MISSING, or an error in strict mode ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).
 - partiql-vm: `FROM ... AT i`, each row's position in a list source ([#751](https://github.com/partiql/partiql-lang-rust/pull/751)).

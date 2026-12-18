@@ -9,7 +9,7 @@
 //! A directed edge is written `->` from its source, so an edge read as `(a <- b)` is written
 //! `["b", "->", "a"]`.
 
-use super::{EdgeDirection, GElem, Graph, GraphBuilder, SimpleGraph};
+use super::{EdgeDirection, GElemRef, Graph, GraphBuilder};
 use crate::Value;
 use serde::de::Error as _;
 use serde::ser::Error as _;
@@ -61,65 +61,45 @@ struct GraphIn {
     edges: Vec<EdgeIn>,
 }
 
-fn labels<'a, E: serde::ser::Error>(g: &'a SimpleGraph, e: &'a GElem) -> Result<Vec<&'a str>, E> {
-    g.label_names(e)
-        .into_iter()
-        .map(|l| l.ok_or_else(|| E::custom(format!("element '{}' has an unknown label", e.id))))
-        .collect()
-}
-
 impl Serialize for Graph {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         let Graph::Simple(g) = self;
-        let nodes = g
-            .nodes
-            .iter()
+        let t = g.topology();
+        let id = |e: GElemRef| t.id(e).unwrap_or_default();
+        let nodes = t
+            .nodes()
             .map(|n| {
-                Ok(NodeOut {
-                    id: &n.id,
-                    labels: labels::<S::Error>(g, n)?,
-                    payload: &n.value,
-                })
+                let e = GElemRef::Node(n);
+                NodeOut {
+                    id: id(e),
+                    labels: t.label_names(e).collect(),
+                    payload: g.payload_slot(e),
+                }
             })
-            .collect::<Result<Vec<_>, S::Error>>()?;
-
-        let (ends, stray) = g.edge_ends();
-        if let Some((e, ..)) = stray.first() {
-            return Err(S::Error::custom(format!(
-                "graph has a connection for edge index {e}, which is not an edge"
-            )));
-        }
-        let node_id = |idx: usize| {
-            g.nodes.get(idx).map(|n| n.id.as_str()).ok_or_else(|| {
-                S::Error::custom(format!(
-                    "graph has a connection to node index {idx}, which is not a node"
-                ))
-            })
-        };
-        let edges = g
-            .edges
-            .iter()
-            .zip(ends)
-            .map(|(e, es)| {
-                let [(direction, from, to)] = es[..] else {
-                    return Err(S::Error::custom(format!(
-                        "edge '{}' has {} connections; it must have exactly one",
-                        e.id,
-                        es.len()
-                    )));
-                };
-                let arrow = match direction {
+            .collect();
+        let edges = t
+            .edges()
+            .map(|edge| {
+                let e = GElemRef::Edge(edge);
+                let ends = t
+                    .ends(edge)
+                    .ok_or_else(|| S::Error::custom(format!("edge '{}' has no ends", id(e))))?;
+                let arrow = match ends.direction {
                     EdgeDirection::Directed => "->",
                     EdgeDirection::Undirected => "--",
                 };
                 Ok(EdgeOut {
-                    id: &e.id,
-                    labels: labels::<S::Error>(g, e)?,
-                    ends: (node_id(from)?, arrow, node_id(to)?),
-                    payload: &e.value,
+                    id: id(e),
+                    labels: t.label_names(e).collect(),
+                    ends: (
+                        id(GElemRef::Node(ends.from)),
+                        arrow,
+                        id(GElemRef::Node(ends.to)),
+                    ),
+                    payload: g.payload_slot(e),
                 })
             })
             .collect::<Result<Vec<_>, S::Error>>()?;
