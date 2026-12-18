@@ -52,6 +52,10 @@ pub enum JsonErrorCode {
     NumericValueOutOfRange,
     FeatureNotSupported,
     InternalError,
+    /// A cast that is not defined, such as a string to DATE.
+    UndefinedCast,
+    /// A string that isn't a value of the cast's type.
+    InvalidCharValueForCast,
 }
 
 impl JsonErrorCode {
@@ -64,6 +68,8 @@ impl JsonErrorCode {
             JsonErrorCode::NumericValueOutOfRange => "NUMERIC_VALUE_OUT_OF_RANGE",
             JsonErrorCode::FeatureNotSupported => "FEATURE_NOT_SUPPORTED",
             JsonErrorCode::InternalError => "INTERNAL_ERROR",
+            JsonErrorCode::UndefinedCast => "UNDEFINED_CAST",
+            JsonErrorCode::InvalidCharValueForCast => "INVALID_CHAR_VALUE_FOR_CAST",
         }
     }
 }

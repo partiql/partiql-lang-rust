@@ -69,3 +69,26 @@ java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.PlkDoubleOracle r
 
 PLK's digits don't depend on the JDK version: `NumberUtils.decimalOf` finds them with `BigDecimal`, not
 `Double.toString`.
+
+# The cast oracle
+
+`../data/cast_golden.tsv` holds 13,442 casts and the answer of PLK 1.9.0's `JsonValueCast.cast`, the cast of
+`JSON_VALUE ... RETURNING`. `../cast_golden.rs` checks that PLR gives the same answer. Each line is
+`scalar <tab> type <tab> answer`. `PlkCastOracle.java` documents the forms. The scalars are PLK's 29
+`JsonQueryOperatorsTest` literals, type boundaries, datetimes, and strings that probe PLK's `normalize` and Ion's
+number syntax. Every scalar is cast to all 26 types in `gen_casts.py`.
+
+PLK throws for 254 of the casts, with `IllegalArgumentException` or `ArithmeticException`, and 30 give a DECIMAL
+whose unscaled value needs more than 96 bits. `../data/cast_differences.tsv` gives PLR's answer for each, with the
+reason. The test fails if a PLK exception has no line there.
+
+To make the file again, with the classpath of step 2 above:
+
+```sh
+python3 gen_casts.py > /tmp/casts.txt
+javac -d /tmp/oracle -cp "$CP" PlkCastOracle.java
+java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.PlkCastOracle < /tmp/casts.txt > /tmp/answers.txt
+paste /tmp/casts.txt /tmp/answers.txt > ../data/cast_golden.tsv
+```
+
+A TIMESTAMP cast from a TIME takes today's date, which the oracle writes as `today`.

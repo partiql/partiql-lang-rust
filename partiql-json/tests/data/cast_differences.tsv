@@ -1,0 +1,286 @@
+# PLR's answer where PLK 1.9.0 throws an exception that is not a cast error, or returns a DECIMAL PLR can't hold.
+# scalar	type	PLR answer	reason
+l:9223372036854775807	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+l:-9223372036854775808	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+d:-123456789012345678905:1	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+d:12345678901234567890123456789012345678:0	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+d:99999999999999999999999999999999999999:0	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+d:79228162514264337593543950336:0	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+d:92233720368547758075:1	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+d:92233720368547758065:1	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+d:-92233720368547758085:1	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+d:-92233720368547758084:1	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+f:43e0000000000000	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+f:43e02207973f6440	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+f:c3e0000000000000	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+f:c3e02207973f6440	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+f:44b52d02c7e14af6	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:	TINYINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	SMALLINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	INT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	BIGINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	DECIMAL(1,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	DECIMAL(5,2)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	DECIMAL(3,3)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	DECIMAL(10,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	DECIMAL(28,28)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	DECIMAL(38,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	DECIMAL(38,10)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	REAL	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:	DOUBLE	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	TINYINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	SMALLINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	INT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	BIGINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	DECIMAL(1,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	DECIMAL(5,2)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	DECIMAL(3,3)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	DECIMAL(10,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	DECIMAL(28,28)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	DECIMAL(38,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	DECIMAL(38,10)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	REAL	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:20	DOUBLE	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2d696e66	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d696e66	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d696e66	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d696e66	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d696e66	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d696e66	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d696e66	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:6e616e	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:6e616e	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:6e616e	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:6e616e	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:6e616e	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:6e616e	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:6e616e	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2b6e616e	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2b6e616e	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2b6e616e	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2b6e616e	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2b6e616e	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2b6e616e	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2b6e616e	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:307837666666666666666666666666666666	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:307838303030303030303030303030303030	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:2d307838303030303030303030303030303030	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:3165343030	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:3165343030	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:3165343030	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:3165343030	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:3165343030	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:3165343030	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:3165343030	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d3165343030	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d3165343030	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d3165343030	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d3165343030	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d3165343030	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d3165343030	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:2d3165343030	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:312e3739373639333133343836323331353965333038	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:312e3739373639333133343836323331353965333038	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:312e3739373639333133343836323331353965333038	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:312e3739373639333133343836323331353965333038	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:312e3739373639333133343836323331353965333038	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:312e3739373639333133343836323331353965333038	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:312e3739373639333133343836323331353965333038	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:31643337	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:392e39643337	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:31643139	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:392e33643138	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:316432313437343833363437	TINYINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363437	SMALLINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363437	INT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363437	BIGINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363437	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363437	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363437	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363437	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363437	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363437	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363437	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	TINYINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	SMALLINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	INT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	BIGINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316432313437343833363438	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:31642d32313437343833363437	TINYINT	n:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:31642d32313437343833363437	SMALLINT	n:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:31642d32313437343833363437	INT	n:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:31642d32313437343833363437	BIGINT	n:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:31642d32313437343833363437	DECIMAL(1,0)	d:0:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:31642d32313437343833363437	DECIMAL(5,2)	d:0:2	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:31642d32313437343833363437	DECIMAL(3,3)	d:0:3	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:31642d32313437343833363437	DECIMAL(10,0)	d:0:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:31642d32313437343833363437	DECIMAL(28,28)	d:0:28	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:31642d32313437343833363437	DECIMAL(38,0)	d:0:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:31642d32313437343833363437	DECIMAL(38,10)	d:0:10	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	TINYINT	n:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	SMALLINT	n:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	INT	n:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	BIGINT	n:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	DECIMAL(1,0)	d:0:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	DECIMAL(5,2)	d:0:2	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	DECIMAL(3,3)	d:0:3	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	DECIMAL(10,0)	d:0:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	DECIMAL(28,28)	d:0:28	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	DECIMAL(38,0)	d:0:0	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e35642d32313437343833363436	DECIMAL(38,10)	d:0:10	PLK throws ArithmeticException: the exponent is beyond setScale, and the number rounds to zero
+s:312e356432313437343833363438	TINYINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363438	SMALLINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363438	INT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363438	BIGINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363438	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363438	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363438	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363438	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363438	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363438	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363438	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	TINYINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	SMALLINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	INT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	BIGINT	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:312e356432313437343833363439	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws ArithmeticException: the exponent is beyond setScale
+s:316532313437343833363438	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:316532313437343833363438	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:316532313437343833363438	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:316532313437343833363438	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:316532313437343833363438	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:316532313437343833363438	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:316532313437343833363438	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:31653939393939393939393939393939393939393939	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:31653939393939393939393939393939393939393939	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:31653939393939393939393939393939393939393939	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:31653939393939393939393939393939393939393939	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:31653939393939393939393939393939393939393939	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:31653939393939393939393939393939393939393939	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:31653939393939393939393939393939393939393939	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:39323233333732303336383534373735383037	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:39323233333732303336383534373735383038	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:2d39323233333732303336383534373735383038	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:2d39323233333732303336383534373735383039	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:3939393939393939393939393939393939393939393939393939393939393939393939393939	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:3130303030303030303030303030303030303030303030303030303030303030303030303030	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:3739323238313632353134323634333337353933353433393530333336	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:313233343536373839303132333435363738393031323334353637383930	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	the unscaled value needs more than 96 bits, which PLR's DECIMAL can't hold
+s:2f2a2063202a2f	TINYINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	SMALLINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	INT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	BIGINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	DECIMAL(1,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	DECIMAL(5,2)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	DECIMAL(3,3)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	DECIMAL(10,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	DECIMAL(28,28)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	DECIMAL(38,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	DECIMAL(38,10)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	REAL	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2063202a2f	DOUBLE	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	TINYINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	SMALLINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	INT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	BIGINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	DECIMAL(1,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	DECIMAL(5,2)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	DECIMAL(3,3)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	DECIMAL(10,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	DECIMAL(28,28)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	DECIMAL(38,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	DECIMAL(38,10)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	REAL	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2f2063	DOUBLE	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	TINYINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	SMALLINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	INT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	BIGINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	DECIMAL(1,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	DECIMAL(5,2)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	DECIMAL(3,3)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	DECIMAL(10,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	DECIMAL(28,28)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	DECIMAL(38,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	DECIMAL(38,10)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	REAL	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:2f2a2a2f	DOUBLE	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:613a3a2b696e66	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2b696e66	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2b696e66	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2b696e66	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2b696e66	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2b696e66	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2b696e66	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2d696e66	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2d696e66	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2d696e66	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2d696e66	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2d696e66	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2d696e66	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a2d696e66	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a6e616e	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a6e616e	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a6e616e	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a6e616e	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a6e616e	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a6e616e	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a6e616e	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a3165343030	DECIMAL(1,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a3165343030	DECIMAL(5,2)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a3165343030	DECIMAL(3,3)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a3165343030	DECIMAL(10,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a3165343030	DECIMAL(28,28)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a3165343030	DECIMAL(38,0)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:613a3a3165343030	DECIMAL(38,10)	E:NUMERIC_VALUE_OUT_OF_RANGE	PLK throws IllegalArgumentException: a NaN or an infinity has no DECIMAL value
+s:24696f6e5f315f30	TINYINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	SMALLINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	INT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	BIGINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	DECIMAL(1,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	DECIMAL(5,2)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	DECIMAL(3,3)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	DECIMAL(10,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	DECIMAL(28,28)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	DECIMAL(38,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	DECIMAL(38,10)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	REAL	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30	DOUBLE	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	TINYINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	SMALLINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	INT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	BIGINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	DECIMAL(1,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	DECIMAL(5,2)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	DECIMAL(3,3)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	DECIMAL(10,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	DECIMAL(28,28)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	DECIMAL(38,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	DECIMAL(38,10)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	REAL	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:24696f6e5f315f30782035	DOUBLE	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	TINYINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	SMALLINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	INT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	BIGINT	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	DECIMAL(1,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	DECIMAL(5,2)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	DECIMAL(3,3)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	DECIMAL(10,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	DECIMAL(28,28)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	DECIMAL(38,0)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	DECIMAL(38,10)	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	REAL	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
+s:352036	DOUBLE	E:INVALID_CHAR_VALUE_FOR_CAST	PLK throws IllegalArgumentException: the string holds no Ion value, or more than one
