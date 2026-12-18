@@ -1,6 +1,6 @@
 [package]
 name = "partiql-json"
-description = "SQL/JSON for PartiQL: the SQL/JSON path language (EXPERIMENTAL)"
+description = "SQL/JSON for PartiQL: a JSON text parser and the SQL/JSON path language (EXPERIMENTAL)"
 authors.workspace = true
 homepage.workspace = true
 repository.workspace = true
