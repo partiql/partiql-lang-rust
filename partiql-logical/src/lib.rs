@@ -538,6 +538,8 @@ pub enum ValueExpr {
     /// current match, in path order: the argument of an aggregate over the group, such as
     /// `SUM(e.w)` (SQL/PGQ §6.3 SR 2c).
     GraphGroup(Box<GraphGroupExpr>),
+    /// A JSON operator, such as `JSON(text WITH UNIQUE KEYS)` (EXPERIMENTAL).
+    Json(JsonExpr),
 }
 
 /// Represents a `PartiQL` literal value.
@@ -688,6 +690,38 @@ impl OverlapsExpr {
     /// `lhs OVERLAPS rhs`.
     pub fn new(lhs: Box<ValueExpr>, rhs: Box<ValueExpr>) -> Self {
         OverlapsExpr { lhs, rhs }
+    }
+}
+
+/// A JSON operator (EXPERIMENTAL). There is one variant per operator.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum JsonExpr {
+    /// `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])`
+    Parse(JsonParseExpr),
+}
+
+/// `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])`, SQL:2023's `<JSON parse>` (Subclause 6.40), which
+/// parses JSON text into a value of type JSON (EXPERIMENTAL). Built with [`JsonParseExpr::new`].
+///
+/// MISSING gives MISSING and NULL gives NULL. A string that is not JSON text, and a value that is not a string,
+/// give MISSING in permissive mode and an error in strict mode. A limit of the JSON text parser and a feature it
+/// doesn't support are errors in both modes.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct JsonParseExpr {
+    /// The JSON text.
+    pub input: Box<ValueExpr>,
+    /// `true` for `WITH UNIQUE [KEYS]`: an object that repeats a key is an error.
+    pub unique_keys: bool,
+}
+
+impl JsonParseExpr {
+    /// `JSON(input)`, with `WITH UNIQUE KEYS` when `unique_keys` is `true`.
+    pub fn new(input: Box<ValueExpr>, unique_keys: bool) -> Self {
+        JsonParseExpr { input, unique_keys }
     }
 }
 

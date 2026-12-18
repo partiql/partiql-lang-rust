@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-logical (EXPERIMENTAL): a new `ValueExpr::Json(JsonExpr)` holds `JSON(...)` as `JsonExpr::Parse(JsonParseExpr)`. A serialized plan may hold it.
+- *BREAKING* partiql-ast-passes (EXPERIMENTAL): new `AstTransformError::JsonTypeUnexpected` and `AstTransformError::JsonTypeMismatch` variants.
+- *BREAKING* partiql-eval (EXPERIMENTAL): a new `EvaluationError::Json(JsonError)` variant. It is fatal when the JSON error is.
+- *BREAKING* partiql-eval: `BasicContext` has a private field, so build it with `BasicContext::new`.
+- *BREAKING* partiql-json (EXPERIMENTAL): new `JsonError::FunctionTypeMismatch` and `JsonErrorCode::FunctionTypeMismatch` for a runtime input of `JSON(...)` that isn't a string.
 - *BREAKING* partiql-types (EXPERIMENTAL): new `Static::Json`, `StaticCategory::Json`, `ShapeKind::Json` and `CoercionFamily::Json` for the JSON type. `ShapeKind::ALL` has 30 kinds ([#895](https://github.com/partiql/partiql-lang-rust/pull/895)).
 - *BREAKING* partiql-value (EXPERIMENTAL): a new `Value::Json(Box<JsonItem>)` variant holds a value of type JSON. A wildcard arm that matched every `Value` now catches JSON.
 - *BREAKING* partiql-value (EXPERIMENTAL): `DatumCategoryRef::Json` and `DatumCategoryOwned::Json` are new categories, so a value of type JSON is not a scalar, sequence or tuple.
@@ -78,8 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-logical-planner, partiql-eval: EXPERIMENTAL `JSON(...)` lowers and runs on the legacy engine. A limit or a lone surrogate stops the query in both modes. The VM refuses it.
+- partiql-logical-planner: `JSON(...)` on a known non-string type is a lowering error, and so is mixing `JSON(...)` with another known type in `CAST`, `COALESCE`, `CASE`, `NULLIF`, a set operation, `SUM` or `AVG`.
 - partiql-json (EXPERIMENTAL): a new crate whose `path::compile` reads an SQL/JSON path into an IR ([#894](https://github.com/partiql/partiql-lang-rust/pull/894)), and whose `parse` reads JSON text into SQL/JSON items, both with partiql-lang-kotlin's error codes, reasons and offsets.
-- partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names; lowering reports not yet implemented ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
+- partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
 - partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
 - partiql-json-item (EXPERIMENTAL): `Ord` on SQL/JSON items, a canonical order that agrees with `==`. It is not an SQL order.
 - partiql-value: `GraphTopology` holds a graph's ids, labels, edge ends, adjacency index and order, built once per graph; read it with `SimpleGraph::topology()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).

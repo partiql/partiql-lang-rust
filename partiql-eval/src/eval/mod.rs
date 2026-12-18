@@ -1,7 +1,7 @@
 use itertools::Itertools;
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use delegate::delegate;
 use petgraph::algo::toposort;
@@ -289,6 +289,10 @@ pub struct BasicContext<'u> {
     pub user: FxHashMap<UniCase<String>, &'u dyn Any>,
 
     pub errors: RefCell<Vec<EvaluationError>>,
+
+    /// The position in `errors` of the first fatal error [`EvalContext::add_error`] added, so that
+    /// [`EvalContext::has_fatal_error`] needs no scan.
+    first_fatal: Cell<Option<usize>>,
 }
 
 impl BasicContext<'_> {
@@ -299,6 +303,7 @@ impl BasicContext<'_> {
             sys,
             user: Default::default(),
             errors: RefCell::new(vec![]),
+            first_fatal: Cell::new(None),
         }
     }
 }
@@ -389,7 +394,11 @@ impl Bindings<Value> for BasicContext<'_> {
 
 impl EvalContext for BasicContext<'_> {
     fn add_error(&self, error: EvaluationError) {
-        self.errors.borrow_mut().push(error);
+        let mut errors = self.errors.borrow_mut();
+        if error.is_fatal() && self.first_fatal.get().is_none() {
+            self.first_fatal.set(Some(errors.len()));
+        }
+        errors.push(error);
     }
 
     fn has_errors(&self) -> bool {
@@ -397,11 +406,22 @@ impl EvalContext for BasicContext<'_> {
     }
 
     fn errors(&self) -> Vec<EvaluationError> {
+        self.first_fatal.set(None);
         self.errors.take()
     }
 
+    /// O(1) for errors added with [`EvalContext::add_error`]. The public `errors` can also be changed
+    /// directly, so a recorded position that no longer holds a fatal error falls back to a scan.
     fn has_fatal_error(&self) -> bool {
-        self.errors.borrow().iter().any(EvaluationError::is_fatal)
+        let errors = self.errors.borrow();
+        if let Some(at) = self.first_fatal.get() {
+            if errors.get(at).is_some_and(EvaluationError::is_fatal) {
+                return true;
+            }
+        }
+        let first = errors.iter().position(EvaluationError::is_fatal);
+        self.first_fatal.set(first);
+        first.is_some()
     }
 }
 
@@ -510,5 +530,40 @@ mod query_context_tests {
             assert!(!query.has_fatal_error());
         }
         assert_eq!(inner.errors.borrow().len(), 1);
+    }
+
+    fn basic() -> BasicContext<'static> {
+        BasicContext::new(
+            MapBindings::default(),
+            SystemContext {
+                now: partiql_value::DateTime::from_system_now_utc(),
+            },
+        )
+    }
+
+    fn fatal() -> EvaluationError {
+        EvaluationError::GraphAggregateLimitExceeded { limit: 1 }
+    }
+
+    #[test]
+    fn the_basic_context_finds_a_fatal_error_however_it_was_recorded() {
+        let ctx = basic();
+        assert!(!ctx.has_fatal_error());
+        ctx.add_error(EvaluationError::IllegalState("not fatal".into()));
+        assert!(!ctx.has_fatal_error());
+        ctx.add_error(fatal());
+        assert!(ctx.has_fatal_error());
+        assert_eq!(ctx.errors().len(), 2);
+        assert!(!ctx.has_fatal_error());
+
+        // The public field can change the errors behind the cached position.
+        ctx.add_error(fatal());
+        ctx.errors.take();
+        ctx.errors
+            .borrow_mut()
+            .push(EvaluationError::IllegalState("not fatal".into()));
+        assert!(!ctx.has_fatal_error());
+        ctx.errors.borrow_mut().push(fatal());
+        assert!(ctx.has_fatal_error());
     }
 }

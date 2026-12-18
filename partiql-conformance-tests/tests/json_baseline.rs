@@ -47,7 +47,7 @@ const PLK_CODES: &[&str] = &[
     "NUMERIC_VALUE_OUT_OF_RANGE",
 ];
 
-/// A case PLR passes today without supporting JSON.
+/// A case PLR passes without supporting what it tests.
 const PLR_ACCIDENTAL: &str = "plr-accidental";
 
 /// The totals in the README. A PR that changes a row updates both.
@@ -58,9 +58,9 @@ const COUNTS: &[(&str, usize)] = &[
     ("note plk-refusal", 11),
     ("note plk-lacks-feature", 13),
     ("note plk-cast-bug", 1),
-    ("note plr-accidental", 17),
-    ("legacy pass", 18),
-    ("vm pass", 18),
+    ("note plr-accidental", 29),
+    ("legacy pass", 64),
+    ("vm pass", 28),
     ("code FEATURE_NOT_SUPPORTED compile", 10),
     ("code FEATURE_NOT_SUPPORTED runtime", 1),
     ("code UNEXPECTED_TOKEN compile", 10),

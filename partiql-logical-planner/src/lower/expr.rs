@@ -147,8 +147,7 @@ impl Lowerer<'_> {
                     is_type: is_type_ty,
                 })
             }
-            // EXPERIMENTAL: the parser reads `JSON(...)`, but nothing lowers it yet.
-            Expr::Json(_) => return Err(nyi("JSON(...)")),
+            Expr::Json(json) => self.lower_json(&json.node, cx)?,
             Expr::Error => {
                 return Err(AstTransformError::IllegalState(
                     "error node in expression".into(),
@@ -238,6 +237,12 @@ impl Lowerer<'_> {
     }
 
     fn lower_case(&mut self, case: &Case, cx: Cx<'_>) -> Result<ValueExpr> {
+        let case = self.lower_case_unchecked(case, cx)?;
+        self.check_json_mix(&case);
+        Ok(case)
+    }
+
+    fn lower_case_unchecked(&mut self, case: &Case, cx: Cx<'_>) -> Result<ValueExpr> {
         let (operand, pairs, default) = match case {
             Case::SimpleCase(c) => (Some(&c.expr), &c.cases, &c.default),
             Case::SearchedCase(c) => (None, &c.cases, &c.default),
@@ -375,10 +380,12 @@ impl Lowerer<'_> {
             .map(|res| res.map_err(Into::into))
             .unwrap_or_else(|| Err(AstTransformError::UnsupportedFunction(name.clone())));
         // Report the error but keep lowering, to report further errors too.
-        Ok(expr.unwrap_or_else(|err| {
+        let expr = expr.unwrap_or_else(|err| {
             self.errors.push(err);
             ValueExpr::Lit(Box::new(logical::Lit::Missing))
-        }))
+        });
+        self.check_json_mix(&expr);
+        Ok(expr)
     }
 
     /// Lowers `CAST(operand AS target)`. A target with no plan yet is reported as not
@@ -396,7 +403,11 @@ impl Lowerer<'_> {
             return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
         }
         Ok(match cast::target(target) {
-            Ok(as_type) => ValueExpr::CastExpr(CastExpr::new(Box::new(expr), as_type)),
+            Ok(as_type) => {
+                let cast = ValueExpr::CastExpr(CastExpr::new(Box::new(expr), as_type));
+                self.check_json_cast(&cast);
+                cast
+            }
             Err(what) => {
                 self.errors.push(AstTransformError::NotYetImplemented(what));
                 ValueExpr::Lit(Box::new(logical::Lit::Missing))
@@ -500,6 +511,7 @@ impl Lowerer<'_> {
                 AggAvg
             }
         };
+        self.check_json_aggregate(&func, &expr);
         self.aggs.push(AggregateExpression {
             name: new_name.clone(),
             expr,

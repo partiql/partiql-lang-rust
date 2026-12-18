@@ -10,9 +10,9 @@ use crate::eval::expr::{
     EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
     EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch, EvalIsTypeExpr,
-    EvalLikeMatch, EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary,
-    EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalPathLength, EvalSearchedCaseExpr, EvalStringFn,
-    EvalTrimFn, EvalTupleExpr, EvalVarRef,
+    EvalJsonParse, EvalLikeMatch, EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr,
+    EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalPathLength, EvalSearchedCaseExpr,
+    EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
 };
 use crate::eval::graph::plan::{FilterId, ValueFilter};
 use crate::eval::graph::string_graph::StringGraphTypes;
@@ -529,6 +529,14 @@ impl<'c> EvaluatorPlanner<'c> {
                 let args = plan_args(&[value, from, to]);
                 ("between", EvalBetweenExpr {}.bind::<{ STRICT }>(args))
             }
+            ValueExpr::Json(logical::JsonExpr::Parse(parse)) => (
+                "json parse",
+                Ok(Box::new(EvalJsonParse::new(
+                    self.plan_value::<{ STRICT }>(parse.input.as_ref()),
+                    parse.unique_keys,
+                    STRICT,
+                )) as Box<dyn EvalExpr>),
+            ),
             ValueExpr::OverlapsExpr(o) => (
                 "overlaps",
                 Ok(Box::new(EvalOverlapsExpr {
