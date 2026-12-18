@@ -1,0 +1,282 @@
+// The SQL/JSON path language: a port of PLK 1.9.0's JsonPath.g4 (partiql-spi/src/main/antlr/JsonPath.g4), rule by
+// rule. Each nonterminal names the rule it ports. In the order of JsonPath.g4:
+//   path, pathWff, additiveExpr, multiplicativeExpr, unaryExpr, accessorExpr, accessorOp, subscript, pathPrimary,
+//   literal, method, pathPredicate, booleanDisjunction, booleanConjunction, booleanNegation, predicatePrimary,
+//   delimitedPredicate, nonDelimitedPredicate, compOp, keyName.
+//
+// The differences are in shape only. The left-recursive rules and the prefix recursion of unaryExpr are lists, so a
+// chain of n steps or operators is one list and not n nested nodes. Labeled alternatives are one raw-tree variant per
+// label. The actions never fail and never check: the checker applies the rules a grammar can't state.
+//
+// Locations are token indices into the lexer's output.
+
+use crate::path::ir::{BinaryOp, CompOp, DatetimeKind, ItemMethod, PathMode, UnaryOp};
+use crate::path::lexer::Tok;
+use crate::path::raw::*;
+
+grammar;
+
+extern {
+    type Location = usize;
+    type Error = std::convert::Infallible;
+
+    enum Tok {
+        "abs" => Tok::Abs,
+        "bigint" => Tok::Bigint,
+        "boolean" => Tok::Boolean,
+        "ceiling" => Tok::Ceiling,
+        "date" => Tok::Date,
+        "datetime" => Tok::Datetime,
+        "decimal" => Tok::Decimal,
+        "double" => Tok::Double,
+        "exists" => Tok::Exists,
+        "false" => Tok::False,
+        "flag" => Tok::Flag,
+        "floor" => Tok::Floor,
+        "integer" => Tok::Integer,
+        "is" => Tok::Is,
+        "keyvalue" => Tok::Keyvalue,
+        "last" => Tok::Last,
+        "lax" => Tok::Lax,
+        "like_regex" => Tok::LikeRegex,
+        "null" => Tok::Null,
+        "number" => Tok::NumberKw,
+        "size" => Tok::Size,
+        "starts" => Tok::Starts,
+        "strict" => Tok::Strict,
+        "string" => Tok::StringKw,
+        "time" => Tok::Time,
+        "time_tz" => Tok::TimeTz,
+        "timestamp" => Tok::Timestamp,
+        "timestamp_tz" => Tok::TimestampTz,
+        "to" => Tok::To,
+        "true" => Tok::True,
+        "type" => Tok::Type,
+        "unknown" => Tok::Unknown,
+        "with" => Tok::With,
+        "!=" => Tok::AltNotEquals,
+        "<>" => Tok::NotEquals,
+        "==" => Tok::DoubleEquals,
+        "&&" => Tok::DoubleAmpersand,
+        "||" => Tok::DoubleVerticalBar,
+        "<=" => Tok::LessThanOrEquals,
+        ">=" => Tok::GreaterThanOrEquals,
+        "<" => Tok::LessThan,
+        ">" => Tok::GreaterThan,
+        "!" => Tok::ExclamationMark,
+        "@" => Tok::AtSign,
+        "*" => Tok::Asterisk,
+        "," => Tok::Comma,
+        "[" => Tok::LeftBracket,
+        "]" => Tok::RightBracket,
+        "(" => Tok::LeftParen,
+        ")" => Tok::RightParen,
+        "-" => Tok::Minus,
+        "+" => Tok::Plus,
+        "%" => Tok::Percent,
+        "?" => Tok::QuestionMark,
+        "/" => Tok::Solidus,
+        "ECMASCRIPT_PUNCTUATOR" => Tok::EcmaPunctuator,
+        "NUMBER" => Tok::Number,
+        "HEX_NUMBER" => Tok::HexNumber,
+        "INVALID_NUMBER" => Tok::InvalidNumber,
+        "." => Tok::Period,
+        "STRING" => Tok::String,
+        "NAMED_VARIABLE" => Tok::NamedVariable,
+        "$" => Tok::Dollar,
+        "IDENTIFIER" => Tok::Identifier,
+        "UNRECOGNIZED" => Tok::Unrecognized,
+    }
+}
+
+// path : pathMode=( STRICT | LAX ) pathWff EOF
+pub Path: RawPath = {
+    "strict" <wff:PathWff> => RawPath { mode: PathMode::Strict, wff },
+    "lax" <wff:PathWff> => RawPath { mode: PathMode::Lax, wff },
+};
+
+// pathWff : additiveExpr
+// additiveExpr : multiplicativeExpr | additiveExpr op=( PLUS | MINUS ) multiplicativeExpr
+PathWff: Wff = <first:MultiplicativeExpr> <rest:(AdditiveOp MultiplicativeExpr)*> => Wff { first, rest };
+
+AdditiveOp: BinaryOp = {
+    "+" => BinaryOp::Add,
+    "-" => BinaryOp::Subtract,
+};
+
+// multiplicativeExpr : unaryExpr | multiplicativeExpr op=( ASTERISK | SOLIDUS | PERCENT ) unaryExpr
+MultiplicativeExpr: Multiplicative =
+    <first:UnaryExpr> <rest:(MultiplicativeOp UnaryExpr)*> => Multiplicative { first, rest };
+
+MultiplicativeOp: BinaryOp = {
+    "*" => BinaryOp::Multiply,
+    "/" => BinaryOp::Divide,
+    "%" => BinaryOp::Modulo,
+};
+
+// unaryExpr : accessorExpr | op=( PLUS | MINUS ) unaryExpr
+UnaryExpr: Unary = <prefix:PrefixOp*> <accessor:AccessorExpr> => Unary { prefix, accessor };
+
+PrefixOp: UnaryOp = {
+    "+" => UnaryOp::Plus,
+    "-" => UnaryOp::Minus,
+};
+
+// accessorExpr : pathPrimary | accessorExpr accessorOp
+AccessorExpr: Accessor = <primary:PathPrimary> <steps:AccessorOp*> => Accessor { primary, steps };
+
+// accessorOp, one alternative per label.
+AccessorOp: Step = {
+    "." <k:KeyName> => Step::MemberKey(k),                                        // MemberAccessorKey
+    "." <s:@L> "STRING" => Step::MemberString(s),                                 // MemberAccessorString
+    "." "*" => Step::WildcardMember,                                              // WildcardMemberAccessor
+    "[" <first:Subscript> <rest:("," <Subscript>)*> "]" => {                      // ArrayAccessor
+        let mut v = Vec::with_capacity(rest.len().saturating_add(1));
+        v.push(first);
+        v.extend(rest);
+        Step::ArrayAccessor(v)
+    },
+    "[" "*" "]" => Step::WildcardArray,                                           // WildcardArrayAccessor
+    "?" "(" <p:PathPredicate> ")" => Step::Filter(Box::new(p)),                   // FilterExpression
+    "." <m:Method> => Step::Method(m),                                            // ItemMethod
+};
+
+// subscript : from=pathWff ( TO to=pathWff )?
+Subscript: Subscript = <from:PathWff> <to:("to" <PathWff>)?> => Subscript { from, to };
+
+// pathPrimary
+PathPrimary: Primary = {
+    <l:Literal> => Primary::Literal(l.0, l.1),                                           // PrimaryLiteral
+    "$" => Primary::Dollar,                                                       // PrimaryContextVariable
+    <v:@L> "NAMED_VARIABLE" => Primary::NamedVariable(v),                         // PrimaryNamedVariable
+    <a:@L> "@" => Primary::AtSign(a),                                             // PrimaryAtSign
+    <l:@L> "last" => Primary::Last(l),                                            // PrimaryLast
+    "(" <w:PathWff> ")" => Primary::Parenthesized(Box::new(w)),                   // PrimaryParenthesized
+};
+
+// literal: its label and its token, which the checker reads.
+Literal: (LiteralKind, usize) = {
+    <t:@L> "null" => (LiteralKind::Null, t),
+    <t:@L> "true" => (LiteralKind::True, t),
+    <t:@L> "false" => (LiteralKind::False, t),
+    <t:@L> "NUMBER" => (LiteralKind::Number, t),
+    <t:@L> "HEX_NUMBER" => (LiteralKind::HexNumber, t),
+    <t:@L> "STRING" => (LiteralKind::String, t),
+};
+
+// method
+Method: Method = {
+    <n:NoArgsName> "(" ")" => Method::NoArgs(n),                                  // MethodNoArgs
+    "datetime" "(" "STRING"? ")" => Method::Datetime,                             // MethodDatetime
+    "decimal" "(" ")" => Method::Decimal { precision: None, scale: None },        // MethodDecimal
+    "decimal" "(" <p:@L> "NUMBER" ")" => Method::Decimal { precision: Some(p), scale: None },
+    "decimal" "(" <p:@L> "NUMBER" "," <s:@L> "NUMBER" ")" => Method::Decimal { precision: Some(p), scale: Some(s) },
+    <kind:DatetimeName> "(" ")" => Method::DatetimePrecision { kind, precision: None }, // MethodDatetimePrecision
+    <kind:DatetimeName> "(" <p:@L> "NUMBER" ")" => Method::DatetimePrecision { kind, precision: Some(p) },
+};
+
+NoArgsName: ItemMethod = {
+    "type" => ItemMethod::Type,
+    "size" => ItemMethod::Size,
+    "double" => ItemMethod::Double,
+    "ceiling" => ItemMethod::Ceiling,
+    "floor" => ItemMethod::Floor,
+    "abs" => ItemMethod::Abs,
+    "keyvalue" => ItemMethod::KeyValue,
+    "bigint" => ItemMethod::BigInt,
+    "boolean" => ItemMethod::Boolean,
+    "date" => ItemMethod::Date,
+    "integer" => ItemMethod::Integer,
+    "number" => ItemMethod::Number,
+    "string" => ItemMethod::String,
+};
+
+DatetimeName: DatetimeKind = {
+    "time" => DatetimeKind::Time,
+    "time_tz" => DatetimeKind::TimeTz,
+    "timestamp" => DatetimeKind::Timestamp,
+    "timestamp_tz" => DatetimeKind::TimestampTz,
+};
+
+// pathPredicate : booleanDisjunction
+// booleanDisjunction : booleanConjunction | booleanDisjunction DOUBLE_VERTICAL_BAR booleanConjunction
+PathPredicate: Predicate = <first:BooleanConjunction> <rest:("||" <BooleanConjunction>)*> => Predicate { first, rest };
+
+// booleanConjunction : booleanNegation | booleanConjunction DOUBLE_AMPERSAND booleanNegation
+BooleanConjunction: Conjunction = <first:BooleanNegation> <rest:("&&" <BooleanNegation>)*> => Conjunction { first, rest };
+
+// booleanNegation : predicatePrimary | EXCLAMATION_MARK delimitedPredicate
+BooleanNegation: Negation = {
+    <p:PredicatePrimary> => Negation::Primary(p),                                 // NegationBase
+    "!" <d:DelimitedPredicate> => Negation::Not(d),                               // NegationNot
+};
+
+// predicatePrimary : delimitedPredicate | nonDelimitedPredicate
+// nonDelimitedPredicate's labels are inline.
+PredicatePrimary: PredicatePrimary = {
+    <d:DelimitedPredicate> => PredicatePrimary::Delimited(d),
+    <l:PathWff> <op:CompOp> <r:PathWff> => PredicatePrimary::Comparison(Box::new(l), op, Box::new(r)),
+    <w:PathWff> "like_regex" "STRING" ("flag" "STRING")? => PredicatePrimary::LikeRegex(Box::new(w)),
+    <w:PathWff> "starts" "with" <i:StartsWithInitial> => PredicatePrimary::StartsWith(Box::new(w), i),
+    "(" <p:PathPredicate> ")" "is" "unknown" => PredicatePrimary::Unknown(Box::new(p)),
+};
+
+StartsWithInitial: usize = {
+    <@L> "STRING",
+    <@L> "NAMED_VARIABLE",
+};
+
+// delimitedPredicate : EXISTS LEFT_PAREN pathWff RIGHT_PAREN | LEFT_PAREN pathPredicate RIGHT_PAREN
+DelimitedPredicate: Delimited = {
+    "exists" "(" <w:PathWff> ")" => Delimited::Exists(Box::new(w)),               // ExistsPredicate
+    "(" <p:PathPredicate> ")" => Delimited::Parenthesized(Box::new(p)),           // ParenthesizedPredicate
+};
+
+// compOp
+CompOp: CompOp = {
+    "==" => CompOp::Eq,
+    "<>" => CompOp::Ne,
+    "!=" => CompOp::Ne,
+    "<" => CompOp::Lt,
+    ">" => CompOp::Gt,
+    "<=" => CompOp::Le,
+    ">=" => CompOp::Ge,
+};
+
+// keyName : IDENTIFIER | every key word (9.45 Syntax Rule 2d).
+KeyName: usize = {
+    <@L> "IDENTIFIER",
+    <@L> "abs",
+    <@L> "bigint",
+    <@L> "boolean",
+    <@L> "ceiling",
+    <@L> "date",
+    <@L> "datetime",
+    <@L> "decimal",
+    <@L> "double",
+    <@L> "exists",
+    <@L> "false",
+    <@L> "flag",
+    <@L> "floor",
+    <@L> "integer",
+    <@L> "is",
+    <@L> "keyvalue",
+    <@L> "last",
+    <@L> "lax",
+    <@L> "like_regex",
+    <@L> "null",
+    <@L> "number",
+    <@L> "size",
+    <@L> "starts",
+    <@L> "strict",
+    <@L> "string",
+    <@L> "time",
+    <@L> "time_tz",
+    <@L> "timestamp",
+    <@L> "timestamp_tz",
+    <@L> "to",
+    <@L> "true",
+    <@L> "type",
+    <@L> "unknown",
+    <@L> "with",
+};
