@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-eval: in STRICT mode, a path step that finds no value, graph property reads included, is now an error. A `(g MATCH ...)` group variable lists `MISSING`, not `NULL`, for an element with no payload ([#874](https://github.com/partiql/partiql-lang-rust/issues/874)).
 - *BREAKING* partiql-logical (EXPERIMENTAL): a new `ValueExpr::Json(JsonExpr)` holds `JSON(...)` as `JsonExpr::Parse(JsonParseExpr)`. A serialized plan may hold it ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - *BREAKING* partiql-ast-passes (EXPERIMENTAL): a new `AstTransformError::JsonTypeUnexpected` variant, whose `operator` field names the operator, such as `JSON(...)` ([#900](https://github.com/partiql/partiql-lang-rust/pull/900), [#906](https://github.com/partiql/partiql-lang-rust/pull/906)).
 - *BREAKING* partiql-eval (EXPERIMENTAL): a new `EvaluationError::Json(JsonError)` variant. It is fatal when the JSON error is ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).

@@ -333,20 +333,23 @@ mod tests {
     #[test]
     fn column_property_of_a_payload_that_is_not_a_struct() {
         // Query: GRAPH_TABLE (graph MATCH (x:a) COLUMNS (x.p AS p)). The payloads are integers,
-        // so `x.p` is MISSING and the column is left out, with no error in either mode.
+        // so `x.p` is MISSING and the column is left out. STRICT mode also reports an error
+        // for each match, as for any path step that finds no value.
         fn run<const STRICT: bool>() {
             let matcher = NodeMatch {
                 binder: BindSpec("x".to_string()),
                 spec: NodeFilter::labeled("a".to_string()),
             };
-            let property: Box<dyn EvalExpr> = Box::new(EvalPath {
+            let property = EvalPath {
                 expr: Box::new(EvalLocalVarRef {
                     name: BindingsName::CaseInsensitive("x".to_string().into()),
                 }),
                 components: vec![EvalPathComponent::Key(BindingsName::CaseInsensitive(
                     "p".to_string().into(),
                 ))],
-            });
+            }
+            .bind::<STRICT>(vec![])
+            .expect("path bind");
             let eval = EvalGraphMatch::with_columns(
                 matcher.into(),
                 vec![],
@@ -362,7 +365,7 @@ mod tests {
             let res = eval.evaluate(&bindings, &ctx);
             let expected = crate::test_value::parse_partiql_value_str("<< {}, {} >>");
             assert_eq!(&expected, res.as_ref(), "strict: {STRICT}");
-            assert!(!ctx.has_errors(), "strict: {STRICT}: {:?}", ctx.errors());
+            assert_eq!(ctx.has_errors(), STRICT, "strict: {STRICT}");
         }
         run::<false>();
         run::<true>();
