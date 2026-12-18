@@ -1104,6 +1104,12 @@ pub enum Static {
     /// [`VariantType`]). EXPERIMENTAL: see [`VariantType`].
     Variant(VariantType),
 
+    /// `JSON`, SQL:2023's JSON type (T801). A value of this type is one SQL/JSON item: SQL/JSON
+    /// null, a scalar, an array of items, or an object of members. It is neither a scalar nor a
+    /// container type (see [`StaticCategory::Json`]). EXPERIMENTAL: may change until JSON support
+    /// is complete.
+    Json,
+
     // Container Types
     Struct(StructType),
     Bag(BagType),
@@ -1124,13 +1130,16 @@ pub enum StaticCategory<'a> {
     Map(&'a MapType),
     Sequence(&'a PartiqlShape),
     Scalar(&'a Static),
+    /// `JSON` ([`Static::Json`]). EXPERIMENTAL: see [`Static::Json`].
+    Json(),
 }
 
 impl Static {
+    /// Whether this is a scalar type: neither a container nor `JSON` ([`Static::Json`]).
     pub fn is_scalar(&self) -> bool {
         !matches!(
             self,
-            Static::Struct(_) | Static::Bag(_) | Static::Array(_) | Static::Map(_)
+            Static::Struct(_) | Static::Bag(_) | Static::Array(_) | Static::Map(_) | Static::Json
         )
     }
 
@@ -1149,6 +1158,7 @@ impl Static {
             Static::Array(b) => StaticCategory::Sequence(b.element_type()),
             Static::Graph() => StaticCategory::Graph(),
             Static::Map(m) => StaticCategory::Map(m),
+            Static::Json => StaticCategory::Json(),
             _ => StaticCategory::Scalar(self),
         }
     }
@@ -1184,6 +1194,7 @@ impl Display for Static {
             Static::TimestampTz(p) => write!(f, "TimestampTz({p})"),
             Static::Interval(i) => std::fmt::Display::fmt(i, f),
             Static::Variant(v) => std::fmt::Display::fmt(v, f),
+            Static::Json => write!(f, "Json"),
             Static::Map(m) => std::fmt::Display::fmt(m, f),
             Static::Struct(inner) => std::fmt::Display::fmt(inner, f),
             Static::Bag(inner) => std::fmt::Display::fmt(inner, f),

@@ -249,6 +249,7 @@ impl Types {
                     .map(|(n, s)| StructField::new(n, s.clone())),
             )),
             "STRUCT" => Static::Struct(StructType::new_any()),
+            "JSON" => Static::Json,
             "MAP" => {
                 let k = self.earlier(get(e, "key", what)?, what)?;
                 let v = self.earlier(get(e, "value", what)?, what)?;
@@ -1442,6 +1443,7 @@ pub fn canonical_shape(shape: &PartiqlShape) -> J {
             ("code", "VARIANT".into()),
             ("encoding", J::from(v.encoding())),
         ],
+        Static::Json => vec![("code", "JSON".into())],
         other => vec![("unmapped", J::from(format!("{other:?}")))],
     };
     let p = st.params();

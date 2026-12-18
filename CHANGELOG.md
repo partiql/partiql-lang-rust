@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-extension-ion (EXPERIMENTAL): in PartiQL-encoded Ion, a `$json` value decodes to `Value::Json` and encodes back, and `$json` that is not the first annotation is an error. `IonDecodeError::InvalidJson` is new.
+- *BREAKING* partiql-types (EXPERIMENTAL): new `Static::Json`, `StaticCategory::Json`, `ShapeKind::Json` and `CoercionFamily::Json` for the JSON type. `ShapeKind::ALL` has 30 kinds ([#895](https://github.com/partiql/partiql-lang-rust/pull/895)).
 - *BREAKING* partiql-value (EXPERIMENTAL): a new `Value::Json(Box<JsonItem>)` variant holds a value of type JSON. A wildcard arm that matched every `Value` now catches JSON.
 - *BREAKING* partiql-value (EXPERIMENTAL): `DatumCategoryRef::Json` and `DatumCategoryOwned::Json` are new categories, so a value of type JSON is not a scalar, sequence or tuple.
 - *BREAKING* partiql-parser: an unquoted `json(x)` with one argument is now the `JSON(...)` operator. Write `"json"(x)` to call a function named `json` ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
@@ -78,6 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-json (EXPERIMENTAL): a new crate whose `path::compile` reads an SQL/JSON path into an IR, with partiql-lang-kotlin's error codes, reasons and offsets ([#894](https://github.com/partiql/partiql-lang-rust/pull/894)).
 - partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names; lowering reports not yet implemented ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
 - partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
 - partiql-json-item (EXPERIMENTAL): `Ord` on SQL/JSON items, a canonical order that agrees with `==`. It is not an SQL order.

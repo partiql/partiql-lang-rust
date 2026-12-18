@@ -43,6 +43,8 @@ pub enum CoercionFamily {
     Time,
     Collection,
     Map,
+    /// The family of `JSON` alone. EXPERIMENTAL: see [`Static::Json`].
+    Json,
     /// The family of `UNKNOWN` and of `VARIANT`, which has no family of its own.
     Unknown,
     Dynamic,
@@ -50,8 +52,8 @@ pub enum CoercionFamily {
     IntervalDt,
 }
 
-/// The coercion family of a kind. `CLOB` is a `String` (not a `Binary`) and `VARIANT` is in the
-/// `Unknown` family.
+/// The coercion family of a kind. `CLOB` is a `String` (not a `Binary`), `VARIANT` is in the
+/// `Unknown` family, and `JSON` is alone in its own family, so no other kind coerces to it.
 pub fn coercion_family(kind: ShapeKind) -> CoercionFamily {
     match kind {
         ShapeKind::TinyInt
@@ -73,6 +75,7 @@ pub fn coercion_family(kind: ShapeKind) -> CoercionFamily {
         ShapeKind::Struct | ShapeKind::Row => CoercionFamily::Structure,
         ShapeKind::Array | ShapeKind::Bag => CoercionFamily::Collection,
         ShapeKind::Map => CoercionFamily::Map,
+        ShapeKind::Json => CoercionFamily::Json,
         ShapeKind::Dynamic => CoercionFamily::Dynamic,
         ShapeKind::Blob => CoercionFamily::Binary,
         ShapeKind::Unknown | ShapeKind::Variant => CoercionFamily::Unknown,
@@ -131,7 +134,7 @@ pub fn implicit_coercion(from: ShapeKind, to: ShapeKind) -> Option<Coercion> {
 }
 
 /// The precedence of parameter kinds when ordering function overloads, lowest first. It has no
-/// `UNKNOWN` and no `VARIANT`, which have no precedence.
+/// `UNKNOWN`, no `VARIANT` and no `JSON`, which have no precedence.
 ///
 /// It is not part of the PartiQL specification and does not imply that a `CAST` exists.
 pub const FN_PRECEDENCE: &[ShapeKind] = &[
@@ -166,9 +169,9 @@ pub const FN_PRECEDENCE: &[ShapeKind] = &[
 
 /// The precedence of operand kinds used by the builtin operators to pick the wider operand
 /// (e.g. `INTEGER + BIGINT` is computed as `BIGINT`), lowest first. Unlike [`FN_PRECEDENCE`] it
-/// starts with `UNKNOWN` and has no `MAP` (and no `VARIANT`). It orders every kind it lists and
-/// is not a supertype relation: it ranks `TIME` above `DATE`, which have no common supertype
-/// (see [`common_supertype`]).
+/// starts with `UNKNOWN` and has no `MAP` (and no `VARIANT` or `JSON`). It orders every kind it
+/// lists and is not a supertype relation: it ranks `TIME` above `DATE`, which have no common
+/// supertype (see [`common_supertype`]).
 pub const TYPE_PRECEDENCE: &[ShapeKind] = &[
     ShapeKind::Unknown,
     ShapeKind::Bool,
@@ -199,26 +202,27 @@ pub const TYPE_PRECEDENCE: &[ShapeKind] = &[
     ShapeKind::Dynamic,
 ];
 
-/// The position of `kind` in [`FN_PRECEDENCE`], or `None` for `UNKNOWN` and `VARIANT`.
+/// The position of `kind` in [`FN_PRECEDENCE`], or `None` for `UNKNOWN`, `VARIANT` and `JSON`.
 pub fn fn_precedence(kind: ShapeKind) -> Option<usize> {
     FN_PRECEDENCE.iter().position(|k| *k == kind)
 }
 
-/// The position of `kind` in [`TYPE_PRECEDENCE`], or `None` for `MAP` and `VARIANT`.
+/// The position of `kind` in [`TYPE_PRECEDENCE`], or `None` for `MAP`, `VARIANT` and `JSON`.
 pub fn type_precedence(kind: ShapeKind) -> Option<usize> {
     TYPE_PRECEDENCE.iter().position(|k| *k == kind)
 }
 
 /// Compares two parameter kinds of function overloads by [`FN_PRECEDENCE`]: equal kinds are
 /// `Equal`, otherwise the order of their precedences. `None` when the kinds differ and one has
-/// no precedence (`UNKNOWN` or `VARIANT`).
+/// no precedence (`UNKNOWN`, `VARIANT` or `JSON`).
 ///
 /// This is not a total order over all kinds: a caller that sorts with it must leave out
-/// `UNKNOWN` and `VARIANT` (no builtin signature uses them as parameters) or handle `None`.
+/// `UNKNOWN`, `VARIANT` and `JSON` (no builtin signature uses them as parameters) or handle
+/// `None`.
 /// Mapping `None` to `Equal` is not a total order either (`VARIANT` would equal both `BOOL` and
 /// `DOUBLE`), and `sort_by` may panic on it. For a total order, sort by the key
-/// `fn_precedence(k).unwrap_or(FN_PRECEDENCE.len())`, a total preorder that places `UNKNOWN` and
-/// `VARIANT` last (tied with each other).
+/// `fn_precedence(k).unwrap_or(FN_PRECEDENCE.len())`, a total preorder that places `UNKNOWN`,
+/// `VARIANT` and `JSON` last (tied with each other).
 /// Equal kinds give `Equal`, whatever their parameters.
 ///
 /// A resolver orders overloads by arity first, then by this comparison of their parameters,
@@ -338,6 +342,10 @@ impl SqlTypeFamily {
 ///
 /// A cast is either allowed or not. Only `UNKNOWN`, `VARIANT` and `DYNAMIC` cast to `DYNAMIC`.
 ///
+/// `JSON` casts to nothing. `CHAR`, `VARCHAR`, `STRING` and `CLOB` still cast to `JSON` here,
+/// since they cast to every kind but six. No `CAST` can name `JSON` as its target type yet, so
+/// no query reaches these entries.
+///
 /// Known limits, kept as they are for now: `BLOB` casts to nothing, not even to `BLOB`, and
 /// `DATE` casts to `TIMEZ` but not to `TIME`. SQL:2023 6.13 SR 7 allows `BLOB` to `BLOB` and
 /// allows neither `DATE` to `TIME` nor `DATE` to `TIMEZ`.
@@ -405,13 +413,15 @@ pub fn can_cast(operand: ShapeKind, target: ShapeKind) -> bool {
         | K::Real
         | K::Double => BOOL_AND_NUMBERS,
         // Every kind except `BLOB`, `UNKNOWN`, `DYNAMIC`, `ARRAY`, `BAG`, `ROW`.
+        // TODO: decide whether text casts to `JSON` when a `CAST` can name `JSON` as its target.
+        // The evaluator has no cast to `JSON`.
         K::Char | K::String | K::Varchar | K::Clob => {
             return !matches!(
                 target,
                 K::Blob | K::Unknown | K::Dynamic | K::Array | K::Bag | K::Row
             )
         }
-        K::Blob => &[],
+        K::Blob | K::Json => &[],
         K::Date => DATE,
         K::Time | K::TimeTz => TIMES,
         K::Timestamp | K::TimestampTz => TIMESTAMPS,
@@ -719,7 +729,8 @@ fn merge_parameterized(a: &PartiqlShape, b: &PartiqlShape, depth: usize) -> Opti
         | (Static::Float32, _)
         | (Static::Float64, _)
         | (Static::String, _)
-        | (Static::Date, _) => sa.clone(),
+        | (Static::Date, _)
+        | (Static::Json, _) => sa.clone(),
         (Static::DecimalP(p1, s1), Static::DecimalP(p2, s2)) => {
             let (p, s) = decimal((*p1, *s1), (*p2, *s2));
             Static::DecimalP(p, s)
@@ -819,6 +830,6 @@ mod tests {
         for (i, k) in ShapeKind::ALL.iter().enumerate() {
             assert_eq!(*k as usize, i, "{k}");
         }
-        assert_eq!(ShapeKind::ALL.len(), 29);
+        assert_eq!(ShapeKind::ALL.len(), 30);
     }
 }
