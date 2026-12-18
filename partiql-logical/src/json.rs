@@ -67,14 +67,7 @@ impl JsonPathPlan {
     /// Compiles `path` with the `PASSING` names `names`, and binds its slots to them.
     pub fn compile(path: &str, names: &[&str]) -> Result<Self, PathError> {
         let path = partiql_json::path::compile(path, names)?;
-        let bound = path.bind(names)?;
-        let slots = (0..bound.slot_count())
-            .filter_map(|i| {
-                path.variables()
-                    .get(i)
-                    .and_then(|v| names.iter().position(|n| **n == **v))
-            })
-            .collect();
+        let slots = path.bind(names)?.passing_indexes().to_vec();
         Ok(JsonPathPlan { path, slots })
     }
 }

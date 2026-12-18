@@ -1409,11 +1409,12 @@ impl PrettyDoc for Call {
         A: Clone,
     {
         // An unquoted `json(x)` with one argument parses as the `JSON(...)` operator, and an
-        // unquoted query operator name with a string literal second argument as that operator.
+        // unquoted query operator name with two arguments, the second a string literal, as that
+        // operator.
         let shadowed = if self.func_name.value.eq_ignore_ascii_case("json") {
             matches!(self.args.as_slice(), [arg] if !matches!(arg.node, CallArg::Star()))
         } else {
-            matches!(self.args.as_slice(), [_, path, ..]
+            matches!(self.args.as_slice(), [_, path]
                 if matches!(&path.node, CallArg::Positional(e)
                     if matches!(&**e, Expr::Lit(l) if matches!(l.node, Lit::CharStringLit(_)))))
         };

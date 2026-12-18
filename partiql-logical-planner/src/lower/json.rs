@@ -12,6 +12,7 @@
 use partiql_ast::ast;
 use partiql_ast_passes::error::AstTransformError;
 use partiql_common::pretty::ToPretty;
+use partiql_json::path::PathError;
 use partiql_json::JsonErrorCode;
 use partiql_logical as logical;
 use partiql_logical::{
@@ -57,8 +58,12 @@ const JSON_VALUE_RETURNING: [&str; 17] = [
     "TIMESTAMP WITH TIME ZONE",
 ];
 
-/// The names of the query operators, as a user writes them.
-const QUERY_OPERATOR_NAMES: [&str; 3] = ["json_value", "json_query", "json_exists"];
+/// The names of the query operators: as lowering's lowercased call names, and as reported.
+const QUERY_OPERATOR_NAMES: [(&str, &str); 3] = [
+    ("json_value", "JSON_VALUE"),
+    ("json_query", "JSON_QUERY"),
+    ("json_exists", "JSON_EXISTS"),
+];
 
 /// The error of a call of `name` that no function matches. A call of an unquoted query operator name parses as a
 /// call only when its path is not a string literal, so the error says what the operator needs, as PLK's
@@ -68,19 +73,12 @@ pub(super) fn function_not_found(
     name: &str,
 ) -> AstTransformError {
     let unquoted = func_name.case == ast::CaseSensitivity::CaseInsensitive;
-    match QUERY_OPERATOR_NAMES.iter().find(|n| **n == name) {
-        Some(op) if unquoted => {
-            let operator = match *op {
-                "json_value" => "JSON_VALUE",
-                "json_query" => "JSON_QUERY",
-                _ => "JSON_EXISTS",
-            };
-            AstTransformError::Json {
-                operator,
-                code: JsonErrorCode::InvalidJsonPath,
-                message: format!("the path of {operator} must be a character string literal"),
-            }
-        }
+    match QUERY_OPERATOR_NAMES.iter().find(|(n, _)| *n == name) {
+        Some((_, operator)) if unquoted => AstTransformError::Json {
+            operator,
+            code: JsonErrorCode::InvalidJsonPath,
+            message: format!("the path of {operator} must be a character string literal"),
+        },
         _ => AstTransformError::UnsupportedFunction(name.to_string()),
     }
 }
@@ -97,7 +95,7 @@ impl Refusal {
     fn not_supported(feature: impl Into<String>) -> Self {
         Refusal {
             code: JsonErrorCode::FeatureNotSupported,
-            message: format!("Feature not supported: {}.", feature.into()),
+            message: feature.into(),
             types: None,
         }
     }
@@ -127,10 +125,16 @@ impl Refusal {
 }
 
 impl From<JsonPlanError> for Refusal {
+    /// The message names the feature of a FEATURE_NOT_SUPPORTED once, after its code.
     fn from(e: JsonPlanError) -> Self {
+        let message = match &e {
+            JsonPlanError::NotSupported(feature) => feature.clone(),
+            JsonPlanError::Path(PathError::FeatureNotSupported { feature, .. }) => feature.clone(),
+            other => other.to_string(),
+        };
         Refusal {
             code: e.code(),
-            message: e.to_string(),
+            message,
             types: None,
         }
     }
@@ -462,9 +466,9 @@ pub(super) fn known_type(expr: &ValueExpr) -> Option<Known> {
         },
         ValueExpr::Json(json) => match json {
             logical::JsonExpr::Parse(_) => Known::Json,
-            logical::JsonExpr::Value(v) => returning_known(&v.returning),
+            logical::JsonExpr::Value(v) => returning_known(&v.returning)?,
             logical::JsonExpr::Query(q) => match &q.returning {
-                Some(ty) => returning_known(ty),
+                Some(ty) => returning_known(ty)?,
                 // PLK types the result from the input: JSON for JSON, STRING for a string, and the input's own
                 // kind per row when its type isn't known.
                 None if q.api.input_json => Known::Json,
@@ -478,9 +482,10 @@ pub(super) fn known_type(expr: &ValueExpr) -> Option<Known> {
     })
 }
 
-/// The known type of a `JSON_VALUE` or `JSON_QUERY` result of type `ty`.
-fn returning_known(ty: &SqlJsonType) -> Known {
-    match ty {
+/// The known type of a `JSON_VALUE` or `JSON_QUERY` result of type `ty`, or `None` for a type this version doesn't
+/// know.
+fn returning_known(ty: &SqlJsonType) -> Option<Known> {
+    Some(match ty {
         SqlJsonType::String | SqlJsonType::Char(_) | SqlJsonType::Varchar(_) => Known::String,
         SqlJsonType::TinyInt | SqlJsonType::SmallInt => Known::Number(Num::SmallInt),
         SqlJsonType::Integer => Known::Number(Num::Int),
@@ -494,8 +499,8 @@ fn returning_known(ty: &SqlJsonType) -> Known {
         SqlJsonType::TimeTz => Known::Other("TIME WITH TIME ZONE"),
         SqlJsonType::Timestamp => Known::Other("TIMESTAMP"),
         SqlJsonType::TimestampTz => Known::Other("TIMESTAMP WITH TIME ZONE"),
-        _ => Known::Other("UNKNOWN"),
-    }
+        _ => return None,
+    })
 }
 
 /// The known type of a `CAST` to `ty`. `CAST(x AS ANY)` has none.
@@ -638,7 +643,7 @@ impl Lowerer<'_> {
             // §6.35 SR 3: OMIT QUOTES needs a string result, and without RETURNING an input of type JSON gives
             // JSON (`PlanTyper.kt:1550-1553`).
             if quotes == logical::JsonQuotes::Omit && returning.is_none() && api.input_json {
-                return Err(Refusal::type_unexpected("JSON", &JSON_PARSE_EXPECTED));
+                return Err(Refusal::type_unexpected("JSON", &JSON_QUERY_RETURNING));
             }
             let wrapper = match q.wrapper {
                 None | Some(ast::JsonWrapper::Without) => logical::JsonWrapper::Without,
@@ -1247,6 +1252,14 @@ mod tests {
     // PLK's notSupportedYet, and PLR's refusal of RETURNING CLOB.
     #[test]
     fn refusals_are_feature_not_supported() {
+        assert_eq!(
+            errors("JSON_VALUE('{}', 'lax $' ERROR ON ERROR)")[0].to_string(),
+            "FEATURE_NOT_SUPPORTED: ERROR ON ERROR in JSON_VALUE"
+        );
+        assert_eq!(
+            errors("JSON_VALUE('{}', 'lax $' PASSING 1 AS a, 2 AS a)")[0].to_string(),
+            "FEATURE_NOT_SUPPORTED: two PASSING arguments named a"
+        );
         use partiql_json::JsonErrorCode::FeatureNotSupported;
         for text in [
             "JSON_VALUE('{}', 'lax $' ERROR ON ERROR)",

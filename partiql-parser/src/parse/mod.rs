@@ -4871,6 +4871,12 @@ mod tests {
             assert!(
                 matches!(&v.on_error, Some(ast::JsonValueBehavior::Default(e)) if matches!(**e, ast::Expr::Lit(_)))
             );
+            let v = json_value(
+                "JSON_VALUE(p, 'lax $' PASSING a > returning AS v, b > default AS w, c >= error AS x)",
+            );
+            assert_eq!(v.common.passing.len(), 3);
+            assert!(matches!(&*v.common.passing[0].value, ast::Expr::BinOp(_)));
+            assert!(matches!(&*v.common.passing[1].value, ast::Expr::BinOp(_)));
             let q = json_query("JSON_QUERY(format, 'lax $' PASSING omit AS quotes)");
             assert!(is_var(&q.common.input, "format"));
             assert!(is_var(&q.common.passing[0].value, "omit"));
@@ -4934,6 +4940,7 @@ mod tests {
                 "JSON_EXISTS(JSON_QUERY(p, 'lax $.a'), 'lax $.b' PASSING JSON_VALUE(q, 'lax $') AS v)",
                 "json_value(p, x)",
                 r#""json_value"(p, 'lax $')"#,
+                "JSON_EXISTS(p, 'lax $', 1)",
             ] {
                 assert_round_trip(q);
             }
@@ -4952,6 +4959,11 @@ mod tests {
             let printed = expr.to_pretty_string(80).unwrap();
             assert_eq!(printed, r#""json_exists"(p, 'lax $')"#);
             assert!(matches!(parse_expr(&printed), ast::Expr::Call(_)));
+            // With a third argument the call can't read as the operator, so the name stays unquoted.
+            let printed = parse_expr("JSON_EXISTS(p, 'lax $', 1)")
+                .to_pretty_string(80)
+                .unwrap();
+            assert_eq!(printed, "JSON_EXISTS(p, 'lax $', 1)");
         }
 
         // PLK's theNewWordsAreStillNames, with every word.

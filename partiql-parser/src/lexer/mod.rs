@@ -223,7 +223,8 @@ fn query_operator_paren(id: &str) -> Option<Token<'_>> {
 
 /// Whether `tok` can end an operand or a clause of a query operator, so that the words of the
 /// next clause may follow it: a name, a literal, a closing bracket, a type word, or a joined
-/// clause.
+/// clause. `>` is not one: as a comparison an operand follows it, so `PASSING a > default AS v`
+/// keeps the name.
 fn ends_operand(tok: &Token<'_>) -> bool {
     matches!(
         tok,
@@ -239,7 +240,6 @@ fn ends_operand(tok: &Token<'_>) -> bool {
             | Token::CloseSquare
             | Token::CloseCurly
             | Token::CloseDblAngle
-            | Token::GreaterThan
             | Token::Null
             | Token::Missing
             | Token::True
