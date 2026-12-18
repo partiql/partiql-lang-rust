@@ -4877,6 +4877,13 @@ mod tests {
             assert_eq!(v.common.passing.len(), 3);
             assert!(matches!(&*v.common.passing[0].value, ast::Expr::BinOp(_)));
             assert!(matches!(&*v.common.passing[1].value, ast::Expr::BinOp(_)));
+            // `CASE ... END` ends an operand, so `FORMAT JSON` may follow it.
+            let q = json_query("JSON_QUERY(CASE WHEN b THEN x ELSE y END FORMAT JSON, 'lax $')");
+            assert!(q.common.input_format_json);
+            let v = json_value(
+                "JSON_VALUE(p, 'lax $' PASSING CASE WHEN b THEN x END FORMAT JSON AS v)",
+            );
+            assert!(v.common.passing[0].format_json);
             let q = json_query("JSON_QUERY(format, 'lax $' PASSING omit AS quotes)");
             assert!(is_var(&q.common.input, "format"));
             assert!(is_var(&q.common.passing[0].value, "omit"));
@@ -5012,6 +5019,9 @@ mod tests {
                 "JSON_VALUE(p)",
                 "JSON_QUERY()",
                 "JSON_EXISTS(p, 'lax $', 1)",
+                "JSON_EXISTS(p, 1, 'lax $')",
+                "JSON_VALUE(a, b, 'x')",
+                "JSON_EXISTS(p, 'a', 'b')",
                 "JSON_VALUE(p, 'lax ' || '$.a')",
                 "json_exists('{}', CAST('lax $' AS STRING))",
                 r#""json_value"(p, 'lax $')"#,

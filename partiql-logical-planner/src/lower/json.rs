@@ -645,6 +645,20 @@ impl Lowerer<'_> {
             if quotes == logical::JsonQuotes::Omit && returning.is_none() && api.input_json {
                 return Err(Refusal::type_unexpected("JSON", &JSON_QUERY_RETURNING));
             }
+            // §6.35 SR 8: the parser refuses a quotes clause after a WITH wrapper, so only a hand-built tree has it.
+            if q.quotes.is_some()
+                && matches!(
+                    q.wrapper,
+                    Some(ast::JsonWrapper::Conditional | ast::JsonWrapper::Unconditional)
+                )
+            {
+                return Err(Refusal {
+                    code: JsonErrorCode::InternalError,
+                    message: "a quotes clause with WITH WRAPPER, which the parser refuses (SQL:2023 §6.35 SR 8)"
+                        .to_string(),
+                    types: None,
+                });
+            }
             let wrapper = match q.wrapper {
                 None | Some(ast::JsonWrapper::Without) => logical::JsonWrapper::Without,
                 Some(ast::JsonWrapper::Conditional) => logical::JsonWrapper::Conditional,
@@ -1531,6 +1545,12 @@ mod tests {
         let mut bad = q.clone();
         bad.api.path.slots = vec![];
         assert!(JsonExpr::Query(bad).validate().is_err());
+        let JsonExpr::Query(w) = json_op("JSON_QUERY('{}', 'lax $' WITH WRAPPER)") else {
+            panic!()
+        };
+        let mut bad = w.clone();
+        bad.quotes = partiql_logical::JsonQuotes::Omit;
+        assert!(JsonExpr::Query(bad).validate().is_err());
 
         let JsonExpr::Exists(e) = json_op("JSON_EXISTS('{}', 'lax $v' PASSING 1 AS v)") else {
             panic!()
@@ -1538,6 +1558,40 @@ mod tests {
         let mut bad = e.clone();
         bad.api.passing.clear();
         assert!(JsonExpr::Exists(bad).validate().is_err());
+    }
+
+    // The parser refuses a quotes clause after a WITH wrapper; lowering refuses a hand-built tree that has one.
+    #[test]
+    fn a_hand_built_quotes_clause_after_a_with_wrapper_is_refused() {
+        use partiql_ast::ast;
+        let catalog = PartiqlCatalog::default().to_shared_catalog();
+        let mut parsed = partiql_parser::Parser::default()
+            .parse("JSON_QUERY('{}', 'lax $' WITH WRAPPER)")
+            .unwrap();
+        let ast::Statement::Query(top) = &mut parsed.statements[0].node else {
+            panic!()
+        };
+        let ast::QuerySet::Expr(e) = &mut top.query.node.set.node else {
+            panic!()
+        };
+        let ast::Expr::Json(j) = e.as_mut() else {
+            panic!()
+        };
+        let ast::JsonExpr::Query(q) = &mut j.node else {
+            panic!()
+        };
+        q.quotes = Some(ast::JsonQuotes::Keep);
+        let errs = LogicalPlanner::new(&catalog as &dyn SharedCatalog)
+            .lower(&parsed)
+            .expect_err("refused")
+            .errors;
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::Json {
+                code: partiql_json::JsonErrorCode::InternalError,
+                ..
+            }]
+        );
     }
 
     // A query operator reports one error, the first in PLK's order.

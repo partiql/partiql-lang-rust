@@ -439,7 +439,8 @@ fn lit_of(v: CastValue<'_>) -> Result<Lit, JsonPlanError> {
 impl crate::JsonExpr {
     /// Checks the node as lowering does, for a plan that lowering did not build, such as a deserialized one. It
     /// recompiles the path from its text and requires the same variables and slots, checks the `RETURNING` type
-    /// and the operator's set of `RETURNING` types, refuses `OMIT QUOTES` with no `RETURNING` over a JSON input,
+    /// and the operator's set of `RETURNING` types, refuses `OMIT QUOTES` with no `RETURNING` over a JSON input or
+    /// with a `WITH` wrapper,
     /// and requires each `DEFAULT` to be a value of the `RETURNING` type, which it casts to itself.
     ///
     /// No engine runs these nodes yet, so none calls this. Until they do, a caller that deserializes a plan must
@@ -469,6 +470,11 @@ impl crate::JsonExpr {
                             "a JSON_QUERY RETURNING type that is not a character string type",
                         ));
                     }
+                }
+                if q.quotes == JsonQuotes::Omit && q.wrapper != JsonWrapper::Without {
+                    return Err(JsonPlanError::Invalid(
+                        "a quotes clause with WITH WRAPPER (SQL:2023 §6.35 SR 8)",
+                    ));
                 }
                 if q.quotes == JsonQuotes::Omit && q.returning.is_none() && q.api.input_json {
                     return Err(JsonPlanError::Invalid(

@@ -157,6 +157,9 @@ enum JsonFrame {
     Parse,
     /// `JSON_VALUE(`, `JSON_QUERY(` or `JSON_EXISTS(`; `clauses` once its path is read.
     Query { clauses: bool },
+    /// A `JSON_VALUE(`, `JSON_QUERY(` or `JSON_EXISTS(` whose first `,` did not join with a path: an
+    /// ordinary call, where nothing more joins.
+    Call,
 }
 
 impl JsonContext {
@@ -179,6 +182,14 @@ impl JsonContext {
             Token::JsonPath(_) => {
                 if let Some((_, JsonFrame::Query { clauses })) = self.open.last_mut() {
                     *clauses = true;
+                }
+            }
+            Token::Comma => {
+                if let Some((d, frame @ JsonFrame::Query { clauses: false })) = self.open.last_mut()
+                {
+                    if *d == self.depth {
+                        *frame = JsonFrame::Call;
+                    }
                 }
             }
             Token::CloseParen => {
@@ -240,6 +251,7 @@ fn ends_operand(tok: &Token<'_>) -> bool {
             | Token::CloseSquare
             | Token::CloseCurly
             | Token::CloseDblAngle
+            | Token::End
             | Token::Null
             | Token::Missing
             | Token::True
