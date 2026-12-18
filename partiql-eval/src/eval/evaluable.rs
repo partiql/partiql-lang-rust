@@ -1013,8 +1013,15 @@ impl Evaluable for EvalOrderBy {
 
         let values: DatumLowerResult<Vec<_>> =
             input_value.into_iter().map(|v| v.into_lower()).collect();
-        // TODO handle lowering error
-        let mut values = values.expect("lower");
+        let mut values = match values {
+            Ok(values) => values,
+            Err(e) => {
+                ctx.add_error(EvaluationError::IllegalState(format!(
+                    "ORDER BY: the Ion literal cannot be read: {e}"
+                )));
+                return Missing;
+            }
+        };
         values.sort_by(|l, r| self.compare(l, r, ctx));
         Value::from(List::from(values))
     }
