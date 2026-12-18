@@ -147,6 +147,8 @@ impl Lowerer<'_> {
                     is_type: is_type_ty,
                 })
             }
+            // EXPERIMENTAL: the parser reads `JSON(...)`, but nothing lowers it yet.
+            Expr::Json(_) => return Err(nyi("JSON(...)")),
             Expr::Error => {
                 return Err(AstTransformError::IllegalState(
                     "error node in expression".into(),

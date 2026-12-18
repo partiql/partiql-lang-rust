@@ -1,0 +1,1 @@
+SELECT JSON(t.doc FORMAT JSON WITH UNIQUE KEYS).a AS json FROM t AS format
