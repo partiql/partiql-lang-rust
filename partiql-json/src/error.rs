@@ -13,7 +13,8 @@ pub enum JsonError {
     /// The text is not JSON text. SQLSTATE 22032.
     ///
     /// `offset` counts UTF-16 code units from the start of the text, as PLK does. It is `None` when PLK reports
-    /// none: for an empty text, a text of only whitespace, and bytes that are not UTF-8.
+    /// none: for an empty text, a text of only whitespace, bytes that are not UTF-8, and an item that
+    /// [`write`](crate::write) can't write.
     #[non_exhaustive]
     InvalidJsonText {
         reason: InvalidTextReason,
@@ -98,6 +99,9 @@ pub enum InvalidTextReason {
     Comment,
     /// "the text is not valid UTF-8".
     NotUtf8,
+    /// "an SQL/JSON item that holds a datetime has no JSON text": the writer's reason
+    /// (`JsonTextWriter.kt:99`). It has no offset.
+    DatetimeHasNoText,
 }
 
 impl InvalidTextReason {
@@ -116,6 +120,9 @@ impl InvalidTextReason {
             }
             InvalidTextReason::Comment => "comments are not allowed in JSON text",
             InvalidTextReason::NotUtf8 => "the text is not valid UTF-8",
+            InvalidTextReason::DatetimeHasNoText => {
+                "an SQL/JSON item that holds a datetime has no JSON text"
+            }
         }
     }
 }
