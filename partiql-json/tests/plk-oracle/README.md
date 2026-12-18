@@ -24,6 +24,32 @@ java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.path.PlkPathOracl
 python3 build_golden.py /tmp/paths.hex /tmp/answers.hex > ../data/reader_golden.tsv
 ```
 
+# The numeric oracle
+
+`../data/num_golden.tsv` holds 26,961 numeric operations and PLK 1.9.0's answer for each. `../num_golden.rs`
+checks that PLR gives the same answer. Each line is `op <tab> a <tab> b <tab> answer`, with `-` for no `b`. A number
+is `i:<int>` (INTEGER), `l:<long>` (BIGINT), `d:<unscaled>:<scale>:<precision>` (DECIMAL) or `f:<hex of the bits>`
+(DOUBLE PRECISION). The ops are:
+
+- `add`, `sub`, `mul`, `div` and `mod`, run by the path evaluator's own `arithmetic`, which widens the operands and
+  calls PartiQL's operator;
+- `neg`, the evaluator's `negate`;
+- `cmp`, the sign of the exact comparison of `JsonPathItems.exact` values;
+- `dbl`, the double a DECIMAL widens to, and `dec`, `NumberUtils.decimalOf` of a double;
+- `idx`, a subscript's index.
+
+An answer is a number, `E:<SQLSTATE>`, or -1, 0 or 1 for `cmp`. The cases are type boundaries, decimals of 1 to 100
+digits with scales above and below their precision, and random numbers, with a fixed seed in `gen_numbers.py`.
+
+To make the file again, with the classpath of step 2 above (JDK 17 is enough, because doubles are written as bits):
+
+```sh
+python3 gen_numbers.py > /tmp/numbers.txt
+javac -d /tmp/oracle -cp "$CP" PlkNumberOracle.java
+java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.path.PlkNumberOracle < /tmp/numbers.txt > /tmp/answers.txt
+paste /tmp/numbers.txt /tmp/answers.txt | awk -F'\t' 'BEGIN{OFS="\t"} NF==3{print $1,$2,"-",$3} NF==4{print}' > ../data/num_golden.tsv
+```
+
 # The writer's double oracle
 
 `../data/double_cases.tsv` and `../data/double_random.txt` hold PLK 1.9.0's JSON text for doubles, from its own
