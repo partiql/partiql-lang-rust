@@ -290,9 +290,9 @@ pub struct BasicContext<'u> {
 
     pub errors: RefCell<Vec<EvaluationError>>,
 
-    /// The position in `errors` of the first fatal error [`EvalContext::add_error`] added, so that
-    /// [`EvalContext::has_fatal_error`] needs no scan.
-    first_fatal: Cell<Option<usize>>,
+    /// What [`EvalContext::has_fatal_error`] has learned of `errors`: how many it has checked, and the
+    /// position of the first fatal one. Each error is checked once while errors are only added.
+    fatal_scan: Cell<FatalScan>,
 }
 
 impl BasicContext<'_> {
@@ -303,7 +303,7 @@ impl BasicContext<'_> {
             sys,
             user: Default::default(),
             errors: RefCell::new(vec![]),
-            first_fatal: Cell::new(None),
+            fatal_scan: Cell::new(FatalScan::default()),
         }
     }
 }
@@ -392,13 +392,16 @@ impl Bindings<Value> for BasicContext<'_> {
     }
 }
 
+/// How far [`BasicContext::has_fatal_error`] has checked the errors.
+#[derive(Debug, Default, Clone, Copy)]
+struct FatalScan {
+    checked: usize,
+    first_fatal: Option<usize>,
+}
+
 impl EvalContext for BasicContext<'_> {
     fn add_error(&self, error: EvaluationError) {
-        let mut errors = self.errors.borrow_mut();
-        if error.is_fatal() && self.first_fatal.get().is_none() {
-            self.first_fatal.set(Some(errors.len()));
-        }
-        errors.push(error);
+        self.errors.borrow_mut().push(error);
     }
 
     fn has_errors(&self) -> bool {
@@ -406,22 +409,33 @@ impl EvalContext for BasicContext<'_> {
     }
 
     fn errors(&self) -> Vec<EvaluationError> {
-        self.first_fatal.set(None);
+        self.fatal_scan.set(FatalScan::default());
         self.errors.take()
     }
 
-    /// O(1) for errors added with [`EvalContext::add_error`]. The public `errors` can also be changed
-    /// directly, so a recorded position that no longer holds a fatal error falls back to a scan.
+    /// Checks only the errors added since the last call, so a query pays once per error. The public
+    /// `errors` can also be changed directly: if it is shorter than what was checked, or the fatal
+    /// error found is gone, the check starts again from the first error.
     fn has_fatal_error(&self) -> bool {
         let errors = self.errors.borrow();
-        if let Some(at) = self.first_fatal.get() {
-            if errors.get(at).is_some_and(EvaluationError::is_fatal) {
-                return true;
-            }
+        let mut scan = self.fatal_scan.get();
+        let stale = errors.len() < scan.checked
+            || scan
+                .first_fatal
+                .is_some_and(|at| !errors.get(at).is_some_and(EvaluationError::is_fatal));
+        if stale {
+            scan = FatalScan::default();
         }
-        let first = errors.iter().position(EvaluationError::is_fatal);
-        self.first_fatal.set(first);
-        first.is_some()
+        if scan.first_fatal.is_none() {
+            scan.first_fatal = errors
+                .iter()
+                .skip(scan.checked)
+                .position(EvaluationError::is_fatal)
+                .map(|at| at + scan.checked);
+        }
+        scan.checked = errors.len();
+        self.fatal_scan.set(scan);
+        scan.first_fatal.is_some()
     }
 }
 
@@ -565,5 +579,19 @@ mod query_context_tests {
         assert!(!ctx.has_fatal_error());
         ctx.errors.borrow_mut().push(fatal());
         assert!(ctx.has_fatal_error());
+    }
+
+    // Each error is checked once, so a check per row stays linear when every row adds an error.
+    #[test]
+    fn the_basic_context_checks_each_error_once() {
+        let ctx = basic();
+        for _ in 0..10_000 {
+            ctx.add_error(EvaluationError::IllegalState("not fatal".into()));
+            assert!(!ctx.has_fatal_error());
+            assert_eq!(ctx.fatal_scan.get().checked, ctx.errors.borrow().len());
+        }
+        ctx.add_error(fatal());
+        assert!(ctx.has_fatal_error());
+        assert_eq!(ctx.fatal_scan.get().first_fatal, Some(10_000));
     }
 }

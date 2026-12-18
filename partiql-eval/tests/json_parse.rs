@@ -179,3 +179,13 @@ fn rows_after_a_fatal_error_are_skipped() {
     );
     fails_in_both(&query, "JSON_LIMIT_EXCEEDED");
 }
+
+// In strict mode, the first error stops the query, so the other rows are not parsed either.
+#[test]
+fn rows_after_an_error_in_strict_mode_are_skipped() {
+    let query = "SELECT VALUE JSON(r.v) FROM <<{'v': 'abc'}, {'v': '[1,]'}, {'v': '1 2'}>> AS r";
+    assert_eq!(
+        eval(query, true),
+        Err(vec!["INVALID_JSON_TEXT".to_string()])
+    );
+}

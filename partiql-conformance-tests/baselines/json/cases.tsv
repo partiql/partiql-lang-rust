@@ -27,8 +27,8 @@ eval/primitives/json/accessor.ion	json accessor lax member step on an array	perm
 eval/primitives/json/accessor.ion	json accessor lax member step on an array	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor lax array step on a non-array	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor lax array step on a non-array	strict	success	fail	-	-	fail	fail	-
-eval/primitives/json/accessor.ion	json accessor SQL/JSON null member	permissive	success	fail	-	-	pass	fail	plr-accidental
-eval/primitives/json/accessor.ion	json accessor SQL/JSON null member	strict	success	fail	-	-	pass	fail	plr-accidental
+eval/primitives/json/accessor.ion	json accessor SQL/JSON null member	permissive	success	fail	-	-	fail	fail	-
+eval/primitives/json/accessor.ion	json accessor SQL/JSON null member	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor SQL/JSON null member IS NULL is false	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor SQL/JSON null member IS NULL is false	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor on a NULL of type JSON	permissive	success	fail	-	-	fail	fail	-
@@ -41,8 +41,8 @@ eval/primitives/json/accessor.ion	json accessor a step directly after JSON(...)	
 eval/primitives/json/accessor.ion	json accessor a step directly after JSON(...)	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor a step directly after JSON_SCALAR(...)	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor a step directly after JSON_SCALAR(...)	strict	success	fail	-	-	fail	fail	-
-eval/primitives/json/accessor.ion	json accessor a step on a value whose type is not known follows each row	permissive	success	fail	-	-	fail	fail	-
-eval/primitives/json/accessor.ion	json accessor a step on a value whose type is not known follows each row	strict	success	fail	-	-	fail	fail	-
+eval/primitives/json/accessor.ion	json accessor a step on a value whose type is not known follows each row	permissive	success	fail	-	-	pass	pass	plr-accidental
+eval/primitives/json/accessor.ion	json accessor a step on a value whose type is not known follows each row	strict	success	fail	-	-	pass	pass	plr-accidental
 eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known gives NULL	permissive	success	fail	-	-	pass	pass	plr-accidental
 eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known gives NULL	strict	success	fail	-	-	pass	pass	plr-accidental
 eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known follows each row	permissive	success	fail	-	-	fail	fail	-
@@ -65,20 +65,20 @@ eval/primitives/json/clauses.ion	json IS LIST is false	permissive	success	fail	-
 eval/primitives/json/clauses.ion	json IS LIST is false	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/clauses.ion	json IS STRING is false	permissive	success	pass	-	-	fail	fail	target
 eval/primitives/json/clauses.ion	json IS STRING is false	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json a value of type JSON is never converted	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json a value of type JSON is never converted	strict	fail	pass	FUNCTION_TYPE_MISMATCH	runtime	fail	fail	target
-eval/primitives/json/clauses.ion	json COALESCE with a NULL literal	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json COALESCE with a NULL literal	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json CASE with a MISSING literal	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json CASE with a MISSING literal	strict	success	pass	-	-	fail	fail	target
+eval/primitives/json/clauses.ion	json a value of type JSON is never converted	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/clauses.ion	json a value of type JSON is never converted	strict	fail	pass	FUNCTION_TYPE_MISMATCH	runtime	pass	fail	target
+eval/primitives/json/clauses.ion	json COALESCE with a NULL literal	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/clauses.ion	json COALESCE with a NULL literal	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/clauses.ion	json CASE with a MISSING literal	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/clauses.ion	json CASE with a MISSING literal	strict	success	pass	-	-	pass	fail	target
 eval/primitives/json/clauses.ion	json COALESCE of JSON_VALUE and a string	permissive	success	pass	-	-	fail	fail	target
 eval/primitives/json/clauses.ion	json COALESCE of JSON_VALUE and a string	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json an array constructor accepts a mix	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json an array constructor accepts a mix	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json a tuple constructor accepts a mix	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json a tuple constructor accepts a mix	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json a bag constructor accepts a mix	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json a bag constructor accepts a mix	strict	success	pass	-	-	fail	fail	target
+eval/primitives/json/clauses.ion	json an array constructor accepts a mix	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/clauses.ion	json an array constructor accepts a mix	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/clauses.ion	json a tuple constructor accepts a mix	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/clauses.ion	json a tuple constructor accepts a mix	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/clauses.ion	json a bag constructor accepts a mix	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/clauses.ion	json a bag constructor accepts a mix	strict	success	pass	-	-	pass	fail	target
 eval/primitives/json/constructors.ion	json object returns a STRING by default	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/constructors.ion	json object returns a STRING by default	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/constructors.ion	json object text parses back	permissive	success	fail	-	-	fail	fail	-
@@ -185,46 +185,46 @@ eval/primitives/json/constructors.ion	json objectagg WITH UNIQUE KEYS and a repe
 eval/primitives/json/constructors.ion	json objectagg WITH UNIQUE KEYS and a repeated key	strict	fail	pass	UNEXPECTED_TOKEN	compile	fail	fail	plk-lacks-feature
 eval/primitives/json/constructors.ion	json objectagg over no rows is NULL	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/constructors.ion	json objectagg over no rows is NULL	strict	success	fail	-	-	fail	fail	-
-eval/primitives/json/parse.ion	json parse an object	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse an object	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse a string scalar	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse a string scalar	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse null is an SQL/JSON null	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse null is an SQL/JSON null	strict	success	pass	-	-	fail	fail	target
+eval/primitives/json/parse.ion	json parse an object	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse an object	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse a string scalar	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse a string scalar	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse null is an SQL/JSON null	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse null is an SQL/JSON null	strict	success	pass	-	-	pass	fail	target
 eval/primitives/json/parse.ion	json parse null IS NULL is false	permissive	success	pass	-	-	pass	fail	target
 eval/primitives/json/parse.ion	json parse null IS NULL is false	strict	success	pass	-	-	pass	fail	target
-eval/primitives/json/parse.ion	json parse an empty object	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse an empty object	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse an empty array	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse an empty array	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse number types	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse number types	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse the largest INT	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse the largest INT	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse the smallest INT	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse the smallest INT	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse one more than the largest INT is BIGINT	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse one more than the largest INT is BIGINT	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse one less than the smallest INT is BIGINT	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse one less than the smallest INT is BIGINT	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse the largest BIGINT	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse the largest BIGINT	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse one more than the largest BIGINT is DECIMAL	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse one more than the largest BIGINT is DECIMAL	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse FORMAT JSON changes nothing	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse FORMAT JSON changes nothing	strict	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse WITH UNIQUE KEYS and no duplicate	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse WITH UNIQUE KEYS and no duplicate	strict	success	pass	-	-	fail	fail	target
+eval/primitives/json/parse.ion	json parse an empty object	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse an empty object	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse an empty array	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse an empty array	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse number types	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse number types	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse the largest INT	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse the largest INT	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse the smallest INT	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse the smallest INT	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse one more than the largest INT is BIGINT	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse one more than the largest INT is BIGINT	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse one less than the smallest INT is BIGINT	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse one less than the smallest INT is BIGINT	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse the largest BIGINT	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse the largest BIGINT	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse one more than the largest BIGINT is DECIMAL	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse one more than the largest BIGINT is DECIMAL	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse FORMAT JSON changes nothing	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse FORMAT JSON changes nothing	strict	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse WITH UNIQUE KEYS and no duplicate	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse WITH UNIQUE KEYS and no duplicate	strict	success	pass	-	-	pass	fail	target
 eval/primitives/json/parse.ion	json parse WITH UNIQUE KEYS and a duplicate key	permissive	success	pass	-	-	pass	fail	target
 eval/primitives/json/parse.ion	json parse WITH UNIQUE KEYS and a duplicate key	strict	fail	pass	JSON_DUPLICATE_KEY	runtime	pass	pass	target
 eval/primitives/json/parse.ion	json parse WITH UNIQUE KEYS and a nested duplicate key	permissive	success	pass	-	-	pass	fail	target
 eval/primitives/json/parse.ion	json parse WITH UNIQUE KEYS and a nested duplicate key	strict	fail	pass	JSON_DUPLICATE_KEY	runtime	pass	pass	target
-eval/primitives/json/parse.ion	json parse keeps every member of a duplicate key	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse keeps every member of a duplicate key	strict	success	pass	-	-	fail	fail	target
+eval/primitives/json/parse.ion	json parse keeps every member of a duplicate key	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse keeps every member of a duplicate key	strict	success	pass	-	-	pass	fail	target
 eval/primitives/json/parse.ion	json parse a number too large for DOUBLE PRECISION	permissive	success	pass	-	-	pass	fail	target
 eval/primitives/json/parse.ion	json parse a number too large for DOUBLE PRECISION	strict	fail	pass	NUMERIC_VALUE_OUT_OF_RANGE	runtime	pass	pass	target
-eval/primitives/json/parse.ion	json parse a number too close to zero becomes 0	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/parse.ion	json parse a number too close to zero becomes 0	strict	success	pass	-	-	fail	fail	target
+eval/primitives/json/parse.ion	json parse a number too close to zero becomes 0	permissive	success	pass	-	-	pass	fail	target
+eval/primitives/json/parse.ion	json parse a number too close to zero becomes 0	strict	success	pass	-	-	pass	fail	target
 eval/primitives/json/parse.ion	json parse an exact number beyond 38 digits stays exact	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/parse.ion	json parse an exact number beyond 38 digits stays exact	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/parse.ion	json parse NULL	permissive	success	pass	-	-	pass	fail	target

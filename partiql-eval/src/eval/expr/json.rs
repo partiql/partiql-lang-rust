@@ -84,15 +84,15 @@ impl EvalExpr for EvalJsonParse {
             return Cow::Owned(Value::Missing);
         }
         let input = self.input.evaluate(bindings, ctx);
+        // An Ion value that fails to lower can come from data, and it isn't a string, so it is FUNCTION_TYPE_MISMATCH
+        // like any other value that isn't one.
         let input = match input.as_ref().lower() {
             Ok(lowered) => lowered,
-            Err(err) => {
-                if self.strict {
-                    ctx.add_error(EvaluationError::IllegalState(format!(
-                        "JSON(...): the input could not be read: {err}"
-                    )));
-                }
-                return Cow::Owned(Value::Missing);
+            Err(_) => {
+                return self.fail(
+                    JsonError::function_type_mismatch(value_type_name(input.as_ref())),
+                    ctx,
+                )
             }
         };
         match input.as_ref() {

@@ -290,7 +290,7 @@ impl fmt::Display for JsonError {
             JsonError::Internal { detail } => write!(f, "Internal error: {detail}"),
             JsonError::FunctionTypeMismatch { actual } => write!(
                 f,
-                "Function reference JSON({actual}) cannot resolve to one of: JSON(STRING)."
+                "Function reference JSON({actual}) cannot resolve to one of: JSON(CHAR), JSON(VARCHAR), JSON(CLOB), JSON(STRING)."
             ),
         }
     }

@@ -46,13 +46,12 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
 - 9 static-analysis cases. PLK's runner does not run `fail/`, so they can't be `target` rows. "JSON(...) rejects an
   INT" passes for the reason it tests: lowering reports TYPE_UNEXPECTED, as PLK does. The other 8 pass because
   lowering fails on a function, a `CAST` or a clause PLR does not know.
-- "json accessor no member on a value whose type is not known gives NULL" passes in both modes. PLR reads the
-  `$json` value as a tuple, so `x.age` gives MISSING, and the matcher counts MISSING as equal to the expected
-  `null`.
-- Six more accessor cases pass in both modes on the legacy engine, for the same reason: a path step on a value of
-  type JSON gives MISSING, and the expected value is `null` or `$json::null`. They are "unquoted key matches exact
+- 14 accessor rows, on the legacy engine, pass because a path step on a value of type JSON gives MISSING, and the
+  matcher counts MISSING as equal to an expected `null` that holds no JSON. They are "unquoted key matches exact
   case", "no member gives NULL in both modes", "bracket key matches exact case", "index out of range gives NULL",
-  "index that is not a number gives NULL" and "SQL/JSON null member".
+  "index that is not a number gives NULL", "a step on a value whose type is not known follows each row" and "no
+  member on a value whose type is not known gives NULL", in both modes. The VM passes the last two, whose values of
+  type JSON come from the environment.
 
 `plk-parity-drop` marks 6 static-analysis rows that PLR passed only by accident and now fails, because PLR follows
 PLK 1.9.0, which compiles them: `CAST` from JSON to STRING (a warning on PLK), and the `COALESCE`, `CASE`, `NULLIF`,
@@ -60,14 +59,11 @@ PLK 1.9.0, which compiles them: `CAST` from JSON to STRING (a warning on PLK), a
 accidental pass. They pass again once PLK rejects them and PLR follows.
 
 The other PLR passes are real. On the legacy engine, they are "json accessor a string is not parsed" in permissive
-mode, a path step on a string, which gives MISSING, and 34 `target` rows that use `JSON(...)`: 26 in `parse.ion`
-and 8 in `clauses.ion`. The `parse.ion` rows whose output is a value of type JSON wait for the `$json` reader and
-the matcher.
+mode, a path step on a string, which gives MISSING, and 78 `target` rows that use `JSON(...)`.
 
-The VM runs no JSON operator yet. It passes the 12 rows the legacy engine passed before `JSON(...)` was lowered,
-other than the 6 `plk-parity-drop` rows. It also passes 10 strict EvaluationFail rows in `parse.ion`, because it
-refuses the plan with `UnsupportedExpr`. The legacy engine passes those 10 rows for the reason they test, so they
-keep the `target` note.
+The VM runs no JSON operator yet. Besides the accidental rows above and "a string is not parsed", it passes 10
+strict EvaluationFail rows in `parse.ion`, because it refuses the plan with `UnsupportedExpr`. The legacy engine
+passes those 10 rows for the reason they test, so they keep the `target` note.
 
 When neither the result nor the expected value holds a value of type JSON, the matcher counts MISSING as equal to
 an expected `null`, at the top and nested (`tests/test_value.rs`). So a row that expects `null` with no `$json`
@@ -80,8 +76,8 @@ passes whether PLR returns NULL or MISSING. When either side holds JSON, `result
 |---|---|
 | All rows | 479 |
 | PLK passes | 225 |
-| PLR passes, legacy | 58 |
-| PLR passes, VM | 22 |
+| PLR passes, legacy | 102 |
+| PLR passes, VM | 24 |
 
 The EvaluationFail cases PLK passes, by error code:
 

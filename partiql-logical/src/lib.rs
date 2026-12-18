@@ -708,6 +708,9 @@ pub enum JsonExpr {
 /// MISSING gives MISSING and NULL gives NULL. A string that is not JSON text, and a value that is not a string,
 /// give MISSING in permissive mode and an error in strict mode. A limit of the JSON text parser and a feature it
 /// doesn't support are errors in both modes.
+///
+/// A path step on the result, as in `JSON('{"a": 1}').a`, gives MISSING with no error for now, in both modes.
+/// PLK 1.9.0 refuses it with FEATURE_NOT_SUPPORTED, and PLR will too.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]

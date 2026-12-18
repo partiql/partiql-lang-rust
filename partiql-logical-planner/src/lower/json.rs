@@ -22,10 +22,22 @@ pub(super) enum Known {
     String,
     /// The JSON type.
     Json,
-    /// A number, with its type's name.
-    Number(&'static str),
+    /// A number.
+    Number(Num),
     /// Any other type, by name.
     Other(&'static str),
+}
+
+/// A number type, from the narrowest to the widest, so that arithmetic on two of them has the larger one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Num {
+    SmallInt,
+    Int,
+    BigInt,
+    Decimal,
+    Numeric,
+    Real,
+    Double,
 }
 
 impl Known {
@@ -33,7 +45,14 @@ impl Known {
         match self {
             Known::String => "STRING",
             Known::Json => "JSON",
-            Known::Number(name) | Known::Other(name) => name,
+            Known::Number(Num::SmallInt) => "SMALLINT",
+            Known::Number(Num::Int) => "INT",
+            Known::Number(Num::BigInt) => "BIGINT",
+            Known::Number(Num::Decimal) => "DECIMAL",
+            Known::Number(Num::Numeric) => "NUMERIC",
+            Known::Number(Num::Real) => "REAL",
+            Known::Number(Num::Double) => "DOUBLE PRECISION",
+            Known::Other(name) => name,
         }
     }
 }
@@ -44,17 +63,20 @@ impl Known {
 /// a constructor, a `CAST` to a type other than `ANY`, a predicate or logical operator, arithmetic on known numbers,
 /// and a JSON operator. PLK's typer knows more, such as the result of `UPPER(x)`. Until PLR has a typer in the
 /// pipeline, such an input is checked at runtime.
+///
+/// TODO: replace this with the static type from a typing pass, once the pipeline has one. Until then, only the
+/// input check of `JSON(...)` uses it.
 pub(super) fn known_type(expr: &ValueExpr) -> Option<Known> {
     Some(match expr {
         ValueExpr::Lit(lit) => match lit.as_ref() {
             Lit::Null | Lit::Missing | Lit::Variant(..) => return None,
             Lit::String(_) => Known::String,
-            Lit::Int8(_) | Lit::Int16(_) => Known::Number("SMALLINT"),
-            Lit::Int32(_) => Known::Number("INT"),
-            Lit::Int64(i) if i32::try_from(*i).is_ok() => Known::Number("INT"),
-            Lit::Int64(_) => Known::Number("BIGINT"),
-            Lit::Decimal(_) => Known::Number("DECIMAL"),
-            Lit::Double(_) => Known::Number("DOUBLE PRECISION"),
+            Lit::Int8(_) | Lit::Int16(_) => Known::Number(Num::SmallInt),
+            Lit::Int32(_) => Known::Number(Num::Int),
+            Lit::Int64(i) if i32::try_from(*i).is_ok() => Known::Number(Num::Int),
+            Lit::Int64(_) => Known::Number(Num::BigInt),
+            Lit::Decimal(_) => Known::Number(Num::Decimal),
+            Lit::Double(_) => Known::Number(Num::Double),
             Lit::Bool(_) => Known::Other("BOOL"),
             Lit::Struct(_) => Known::Other("STRUCT"),
             Lit::Bag(_) => Known::Other("BAG"),
@@ -96,7 +118,7 @@ pub(super) fn known_type(expr: &ValueExpr) -> Option<Known> {
             | BinaryOp::Div
             | BinaryOp::Mod
             | BinaryOp::Exp => match (known_type(lhs)?, known_type(rhs)?) {
-                (Known::Number(l), Known::Number(r)) => Known::Number(wider(l, r)),
+                (Known::Number(l), Known::Number(r)) => Known::Number(l.max(r)),
                 _ => return None,
             },
             _ => return None,
@@ -117,13 +139,13 @@ fn cast_type(ty: &Type) -> Option<Known> {
         | Type::CharacterVaryingType(_)
         | Type::StringType
         | Type::ClobType => Known::String,
-        Type::Integer2Type => Known::Number("SMALLINT"),
-        Type::Integer4Type => Known::Number("INT"),
-        Type::Integer8Type => Known::Number("BIGINT"),
-        Type::DecimalType => Known::Number("DECIMAL"),
-        Type::NumericType => Known::Number("NUMERIC"),
-        Type::RealType => Known::Number("REAL"),
-        Type::DoublePrecisionType => Known::Number("DOUBLE PRECISION"),
+        Type::Integer2Type => Known::Number(Num::SmallInt),
+        Type::Integer4Type => Known::Number(Num::Int),
+        Type::Integer8Type => Known::Number(Num::BigInt),
+        Type::DecimalType => Known::Number(Num::Decimal),
+        Type::NumericType => Known::Number(Num::Numeric),
+        Type::RealType => Known::Number(Num::Real),
+        Type::DoublePrecisionType => Known::Number(Num::Double),
         Type::BooleanType => Known::Other("BOOL"),
         Type::DateType => Known::Other("DATE"),
         Type::TimeType => Known::Other("TIME"),
@@ -135,25 +157,6 @@ fn cast_type(ty: &Type) -> Option<Known> {
         Type::BagType => Known::Other("BAG"),
         _ => return None,
     })
-}
-
-/// The wider of two number types, by SMALLINT < INT < BIGINT < DECIMAL and NUMERIC < REAL < DOUBLE PRECISION.
-fn wider(l: &'static str, r: &'static str) -> &'static str {
-    const ORDER: [&str; 7] = [
-        "SMALLINT",
-        "INT",
-        "BIGINT",
-        "DECIMAL",
-        "NUMERIC",
-        "REAL",
-        "DOUBLE PRECISION",
-    ];
-    let rank = |name| ORDER.iter().position(|n| *n == name).unwrap_or(0);
-    if rank(r) > rank(l) {
-        r
-    } else {
-        l
-    }
 }
 
 impl Lowerer<'_> {
