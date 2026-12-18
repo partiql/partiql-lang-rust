@@ -12,8 +12,9 @@
 //! [`NumericCause::DivisionByZero`] (22012). Rust panics on `i32::MIN / -1` and `i32::MIN % -1` where Kotlin
 //! doesn't, so both are checked first: the quotient is out of range, and the remainder is 0, as in PLK.
 //!
-//! Each operation adds its cost to a [`Meter`]: one step per 64-bit limb of each `BigInt` operation it runs. The
-//! `i128` and primitive paths cost nothing, as PLK's evaluator charges nothing for an operator.
+//! Each operation adds its cost to a [`Meter`]: one step per 64-bit limb of each linear `BigInt` operation, and the
+//! product of the limb counts for a multiplication, division, remainder, parse or decimal print. The `i128` and
+//! primitive paths cost nothing, as PLK's evaluator charges nothing for an operator.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -38,7 +39,8 @@ const INTEGER_PRECISION: i64 = 10;
 /// The DECIMAL type a BIGINT widens to (`DiadicOperator.kt:42`).
 const BIGINT_PRECISION: i64 = 19;
 
-/// The work an operation did beyond constant time: one step per 64-bit limb of each `BigInt` operation. The path
+/// The work an operation did beyond constant time: one step per 64-bit limb of a linear `BigInt` operation, and
+/// the product of the limb counts for a quadratic one, such as a multiplication. The path
 /// evaluator adds it to its budget.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Meter {
@@ -123,15 +125,6 @@ pub enum Num {
     Double(f64),
 }
 
-/// The widening order of `JsonPathEvaluator.kt:503-506`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Rank {
-    Int,
-    BigInt,
-    Dec,
-    Double,
-}
-
 impl Num {
     /// A DOUBLE PRECISION, with `-0.0` as `0.0`, as PLK's `DatumDouble` stores it. `None` for a double that isn't
     /// finite, which no SQL/JSON scalar holds.
@@ -162,28 +155,12 @@ impl Num {
         }
     }
 
-    fn rank(&self) -> Rank {
-        match self {
-            Num::Int(_) => Rank::Int,
-            Num::BigInt(_) => Rank::BigInt,
-            Num::Dec(_) => Rank::Dec,
-            Num::Double(_) => Rank::Double,
-        }
-    }
-
-    fn to_i64(&self) -> Option<i64> {
-        match self {
-            Num::Int(v) => Some(i64::from(*v)),
-            Num::BigInt(v) => Some(*v),
-            _ => None,
-        }
-    }
-
     /// The number as DECIMAL: INTEGER as DECIMAL(10,0) and BIGINT as DECIMAL(19,0) (`JsonPathEvaluator.kt:520-524`).
-    fn to_dec(&self) -> Option<Dec> {
+    #[cfg(test)]
+    pub(crate) fn to_dec(&self) -> Option<Dec> {
         match self {
-            Num::Int(v) => Dec::from_i128(i128::from(*v), 0, INTEGER_PRECISION),
-            Num::BigInt(v) => Dec::from_i128(i128::from(*v), 0, BIGINT_PRECISION),
+            Num::Int(v) => Some(Dec::integer(i64::from(*v), INTEGER_PRECISION)),
+            Num::BigInt(v) => Some(Dec::integer(*v, BIGINT_PRECISION)),
             Num::Dec(d) => Some(d.clone()),
             Num::Double(_) => None,
         }
@@ -202,29 +179,21 @@ impl Num {
 
     /// `+ - * / %` on two numbers, after widening both to the wider of their types (`JsonPathEvaluator.kt:478-500`).
     pub fn binary(op: BinaryOp, a: &Num, b: &Num, meter: &mut Meter) -> Result<Num, NumericCause> {
-        match a.rank().max(b.rank()) {
-            Rank::Int => match (a, b) {
-                (Num::Int(x), Num::Int(y)) => int_op(op, *x, *y).map(Num::Int),
-                _ => Err(NumericCause::OutOfRange),
-            },
-            Rank::BigInt => match (a.to_i64(), b.to_i64()) {
-                (Some(x), Some(y)) => int_op(op, x, y).map(Num::BigInt),
-                _ => Err(NumericCause::OutOfRange),
-            },
-            Rank::Dec => match (a.to_dec(), b.to_dec()) {
-                (Some(x), Some(y)) => {
-                    let r = match op {
-                        BinaryOp::Add => x.add(&y, meter),
-                        BinaryOp::Subtract => x.sub(&y, meter),
-                        BinaryOp::Multiply => x.mul(&y, meter),
-                        BinaryOp::Divide => x.div(&y, meter),
-                        BinaryOp::Modulo => x.rem(&y, meter),
-                    };
-                    r.map(Num::Dec)
-                }
-                _ => Err(NumericCause::OutOfRange),
-            },
-            Rank::Double => double_op(op, a.to_f64(meter), b.to_f64(meter)),
+        use Num::{BigInt as Long, Dec as D, Double, Int};
+        let int = |v: i32| Dec::integer(i64::from(v), INTEGER_PRECISION);
+        let long = |v: i64| Dec::integer(v, BIGINT_PRECISION);
+        match (a, b) {
+            (Int(x), Int(y)) => int_op(op, *x, *y).map(Int),
+            (Int(x), Long(y)) => int_op(op, i64::from(*x), *y).map(Long),
+            (Long(x), Int(y)) => int_op(op, *x, i64::from(*y)).map(Long),
+            (Long(x), Long(y)) => int_op(op, *x, *y).map(Long),
+            (D(x), D(y)) => dec_op(op, x, y, meter),
+            (D(x), Int(y)) => dec_op(op, x, &int(*y), meter),
+            (D(x), Long(y)) => dec_op(op, x, &long(*y), meter),
+            (Int(x), D(y)) => dec_op(op, &int(*x), y, meter),
+            (Long(x), D(y)) => dec_op(op, &long(*x), y, meter),
+            (Double(x), y) => double_op(op, *x, y.to_f64(meter)),
+            (x, Double(y)) => double_op(op, x.to_f64(meter), *y),
         }
     }
 
@@ -265,10 +234,10 @@ impl Num {
             (Int(i), Double(y)) => cmp::cmp_double_int(*y, long(i), meter).reverse(),
             (Long(i), Double(y)) => cmp::cmp_double_int(*y, *i, meter).reverse(),
             (D(a), D(b)) => cmp::cmp_dec(a, b, meter),
-            (D(a), Int(i)) => cmp::cmp_dec(a, &Dec::of_i64(long(i)), meter),
-            (D(a), Long(i)) => cmp::cmp_dec(a, &Dec::of_i64(*i), meter),
-            (Int(i), D(b)) => cmp::cmp_dec(&Dec::of_i64(long(i)), b, meter),
-            (Long(i), D(b)) => cmp::cmp_dec(&Dec::of_i64(*i), b, meter),
+            (D(a), Int(i)) => cmp::cmp_dec(a, &Dec::integer(long(i), INTEGER_PRECISION), meter),
+            (D(a), Long(i)) => cmp::cmp_dec(a, &Dec::integer(*i, BIGINT_PRECISION), meter),
+            (Int(i), D(b)) => cmp::cmp_dec(&Dec::integer(long(i), INTEGER_PRECISION), b, meter),
+            (Long(i), D(b)) => cmp::cmp_dec(&Dec::integer(*i, BIGINT_PRECISION), b, meter),
         }
     }
 
@@ -287,12 +256,13 @@ impl Num {
 }
 
 impl Dec {
-    /// An integer as an exact number at scale 0, for comparison, which doesn't read the precision.
-    fn of_i64(v: i64) -> Dec {
+    /// An integer as DECIMAL(`precision`,0), as INTEGER and BIGINT widen. `precision` is 10 or 19, which holds
+    /// every value of the type.
+    fn integer(v: i64, precision: i64) -> Dec {
         Dec {
             unscaled: int::Int::from_i128(i128::from(v)),
             scale: 0,
-            precision: BIGINT_PRECISION,
+            precision,
         }
     }
 
@@ -328,8 +298,9 @@ fn from_json_decimal(d: &JsonDecimal<'_>, meter: &mut Meter) -> Result<Dec, Unsu
             precision,
             ..
         } => {
-            // About 19 digits per limb.
-            meter.charge(u64::try_from(digits.len().div_ceil(19)).unwrap_or(u64::MAX));
+            // About 19 digits per limb, and parsing costs about the square of the limb count.
+            let n = u64::try_from(digits.len().div_ceil(19)).unwrap_or(u64::MAX);
+            meter.charge(n.saturating_mul(n));
             let magnitude = BigInt::parse_bytes(digits.as_bytes(), 10).ok_or(UnsupportedNumber)?;
             let sign = if *negative { Sign::Minus } else { Sign::Plus };
             let v = BigInt::from_biguint(sign, magnitude.into_parts().1);
@@ -337,6 +308,18 @@ fn from_json_decimal(d: &JsonDecimal<'_>, meter: &mut Meter) -> Result<Dec, Unsu
         }
         _ => Err(UnsupportedNumber),
     }
+}
+
+/// The DECIMAL operators.
+fn dec_op(op: BinaryOp, x: &Dec, y: &Dec, meter: &mut Meter) -> Result<Num, NumericCause> {
+    let r = match op {
+        BinaryOp::Add => x.add(y, meter),
+        BinaryOp::Subtract => x.sub(y, meter),
+        BinaryOp::Multiply => x.mul(y, meter),
+        BinaryOp::Divide => x.div(y, meter),
+        BinaryOp::Modulo => x.rem(y, meter),
+    };
+    r.map(Num::Dec)
 }
 
 /// The integer operators of `FnPlus.kt:54-65`, `FnMinus.kt:58-69`, `FnTimes.kt:47-71`, `FnDivide.kt:47-71` and

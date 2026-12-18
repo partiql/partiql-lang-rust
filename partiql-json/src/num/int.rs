@@ -1,7 +1,9 @@
 //! The unscaled value of a DECIMAL: an `i128`, or a `BigInt` when it doesn't fit.
 //!
 //! Every operation takes the `i128` path when both operands fit and the result can't overflow, and falls back to
-//! `BigInt` otherwise. Each `BigInt` operation charges the [`Meter`] one step per 64-bit limb of its operands.
+//! `BigInt` otherwise. A `BigInt` addition, subtraction or comparison charges the [`Meter`] one step per 64-bit limb
+//! of its operands. A multiplication, division or remainder charges the product of the two limb counts, the cost of
+//! the schoolbook method.
 
 // `BigInt` arithmetic can't overflow. Its only panic is division by zero, and every division here has a nonzero
 // divisor: a power of ten, or a divisor the caller checked.
@@ -38,8 +40,9 @@ pub(crate) fn pow10_big(k: u64, meter: &mut Meter) -> BigInt {
     match pow10_small(k) {
         Some(p) => BigInt::from(p),
         None => {
-            // 10^k has about k / 19 limbs.
-            meter.charge(k / 19 + 1);
+            // 10^k has about k / 19 limbs, and squaring up to it costs about the square of that.
+            let n = k / 19 + 1;
+            meter.charge(n.saturating_mul(n));
             // A u32 exponent covers every scale a Dec can have.
             BigInt::from(10u8).pow(u32::try_from(k).unwrap_or(u32::MAX))
         }
@@ -70,7 +73,7 @@ pub(crate) enum Int {
     Big(Arc<BigInt>),
 }
 
-fn limbs(v: &BigInt) -> u64 {
+pub(crate) fn limbs(v: &BigInt) -> u64 {
     v.bits().div_ceil(64).max(1)
 }
 
@@ -192,7 +195,9 @@ impl Int {
                 return Int::Small(r);
             }
         }
-        Int::from_big(self.to_big(meter) * other.to_big(meter))
+        let (a, b) = (self.to_big(meter), other.to_big(meter));
+        meter.charge(limbs(&a).saturating_mul(limbs(&b)));
+        Int::from_big(a * b)
     }
 
     /// The value times 10^k.
@@ -206,7 +211,9 @@ impl Int {
             }
         }
         let p = pow10_big(k, meter);
-        Int::from_big(self.to_big(meter) * p)
+        let v = self.to_big(meter);
+        meter.charge(limbs(&v).saturating_mul(limbs(&p)));
+        Int::from_big(v * p)
     }
 
     /// The value divided by 10^k, rounded half up: to the nearer integer, and away from zero at a tie.
@@ -249,7 +256,7 @@ impl Int {
                 }
                 let p = pow10_big(k, meter);
                 let v = self.to_big(meter);
-                meter.charge(limbs(&v) + limbs(&p));
+                meter.charge(limbs(&v).saturating_mul(limbs(&p)));
                 Int::from_big(v / p)
             }
         }
@@ -282,7 +289,7 @@ impl Int {
             }
         }
         let (a, b) = (self.to_big(meter), other.to_big(meter));
-        meter.charge(limbs(&a) + limbs(&b));
+        meter.charge(limbs(&a).saturating_mul(limbs(&b)));
         if b.is_zero() {
             return Int::from_i128(0);
         }
@@ -331,7 +338,7 @@ fn div_half_up_i128(a: i128, p: i128) -> i128 {
 }
 
 fn div_half_up_big(a: &BigInt, b: &BigInt, meter: &mut Meter) -> Int {
-    meter.charge(limbs(a) + limbs(b));
+    meter.charge(limbs(a).saturating_mul(limbs(b)));
     if b.is_zero() {
         return Int::from_i128(0);
     }

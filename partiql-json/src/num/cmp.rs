@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use num_bigint::BigInt;
 
 use super::dec::Dec;
-use super::int::{pow10_big, Int};
+use super::int::{limbs, pow10_big, Int};
 use super::Meter;
 
 /// 2^53: every integer of smaller magnitude is a double exactly.
@@ -123,12 +123,15 @@ pub(crate) fn cmp_double_dec(x: f64, d: &Dec, meter: &mut Meter) -> Ordering {
     let (s, u) = (d.scale, d.unscaled.to_big(meter));
     let mut left = BigInt::from(m) << e.max(0).unsigned_abs();
     let mut right = BigInt::from(u.magnitude().clone()) << (-e).max(0).unsigned_abs();
+    let p = pow10_big(s.unsigned_abs(), meter);
     if s > 0 {
-        left *= pow10_big(s.unsigned_abs(), meter);
+        meter.charge(limbs(&left).saturating_mul(limbs(&p)));
+        left *= p;
     } else {
-        right *= pow10_big(s.unsigned_abs(), meter);
+        meter.charge(limbs(&right).saturating_mul(limbs(&p)));
+        right *= p;
     }
-    meter.charge(left.bits().div_ceil(64) + right.bits().div_ceil(64));
+    meter.charge(limbs(&left).saturating_add(limbs(&right)));
     flip(left.cmp(&right))
 }
 
@@ -165,7 +168,10 @@ pub(crate) fn dec_to_f64(d: &Dec, meter: &mut Meter) -> f64 {
         }
     }
     // Rust's parser rounds correctly, as Java's `Double.parseDouble` does.
-    let text = format!("{}e{}", d.unscaled.to_big(meter), d.scale.saturating_neg());
+    let u = d.unscaled.to_big(meter);
+    // Writing a BigInt in decimal costs about the square of its limb count.
+    meter.charge(limbs(&u).saturating_mul(limbs(&u)));
+    let text = format!("{u}e{}", d.scale.saturating_neg());
     text.parse::<f64>().unwrap_or(f64::NAN)
 }
 
@@ -233,6 +239,10 @@ fn even_at_tie(x: f64, u: i128, scale: i64) -> i128 {
 
 /// The value truncated toward zero and clamped to `i64`, as a subscript is (`JsonPathEvaluator.kt:304-313`).
 pub(crate) fn dec_to_index(d: &Dec, meter: &mut Meter) -> i64 {
+    // A zero counts one digit, so a zero at a large negative scale would look too large for i64.
+    if d.is_zero() {
+        return 0;
+    }
     let clamp = |sign: i32| if sign < 0 { i64::MIN } else { i64::MAX };
     let whole = if d.scale >= 0 {
         d.unscaled.div_pow10_down(d.scale.unsigned_abs(), meter)

@@ -70,7 +70,10 @@ fuzz_target!(|data: &[u8]| {
     let ab = a.compare(&b, &mut meter);
     assert_eq!(ab, b.compare(&a, &mut meter).reverse());
     assert_eq!(a.compare(&a, &mut meter), Ordering::Equal);
-    let _ = a.to_index(&mut meter);
+    // A subscript truncates toward zero, so it is 0 or has the sign of the number.
+    let index = a.to_index(&mut meter);
+    let sign = a.compare(&Num::Int(0), &mut meter);
+    assert!(index == 0 || index.cmp(&0) == sign, "{a:?} gives {index}");
     let f = a.to_f64(&mut meter);
     if let Some(d) = Dec::from_f64(f) {
         // The shortest decimal reads back as the same double.

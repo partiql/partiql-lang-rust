@@ -52,6 +52,14 @@ impl Dec {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
+        // Check the length before parsing, which takes more than linear time. All zeros is zero, one digit.
+        let digits = match digits.trim_start_matches('0') {
+            "" => "0",
+            d => d,
+        };
+        if i64::try_from(digits.len()).map_or(true, |n| n > precision.min(MAX_DEC_PRECISION)) {
+            return None;
+        }
         let magnitude = BigInt::parse_bytes(digits.as_bytes(), 10)?;
         let sign = if negative { Sign::Minus } else { Sign::Plus };
         Dec::from_bigint(

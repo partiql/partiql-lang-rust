@@ -417,6 +417,9 @@ fn subscripts() {
     assert_eq!(idx(lit("9223372036854775807.9")), i64::MAX);
     assert_eq!(idx(Num::Dec(Dec::from_i128(5, -3, 1).unwrap())), 5000);
     assert_eq!(idx(Num::Dec(Dec::from_i128(5, -30, 1).unwrap())), i64::MAX);
+    // A zero at any scale is 0, as PLK truncates 0E+20.
+    assert_eq!(idx(Num::Dec(Dec::from_i128(0, -30, 1).unwrap())), 0);
+    assert_eq!(idx(Num::Dec(Dec::from_i128(0, 40, 1).unwrap())), 0);
 }
 
 /// Conversions to and from DOUBLE, with `NumberUtils.decimalOf`'s examples (`NumberUtils.kt:29-42`).
@@ -456,6 +459,10 @@ fn from_tape() {
         .unwrap();
     b.int(3).unwrap();
     b.string("3").unwrap();
+    b.bigint(-7).unwrap();
+    b.double(-0.0).unwrap();
+    b.double(2.5).unwrap();
+    b.bool(true).unwrap();
     b.end().unwrap();
     let item = b.finish().unwrap();
     let view = item.view();
@@ -470,6 +477,47 @@ fn from_tape() {
     assert!(meter.steps() > 0, "parsing 45 digits charges limbs");
     assert_eq!(render(&num(2, &mut meter).unwrap()), "3");
     assert!(num(3, &mut meter).is_none());
+    assert_eq!(render(&num(4, &mut meter).unwrap()), "-7L");
+    assert_eq!(render(&num(5, &mut meter).unwrap()), "0.0e");
+    assert_eq!(render(&num(6, &mut meter).unwrap()), "2.5e");
+    assert!(num(7, &mut meter).is_none());
+}
+
+/// Each arm of `from_scalar`, on scalars built directly, so a `-0.0` reaches it too.
+#[test]
+fn from_scalar_arms() {
+    use partiql_json_item::{JsonDate, JsonTime};
+    let mut m = Meter::new();
+    let mut read = |s: JsonScalar<'_>| Num::from_scalar(&s, &mut m).map(|n| n.map(|n| render(&n)));
+    assert_eq!(read(JsonScalar::Int(-1)), Ok(Some("-1".to_string())));
+    assert_eq!(
+        read(JsonScalar::BigInt(i64::MIN)),
+        Ok(Some("-9223372036854775808L".to_string()))
+    );
+    assert_eq!(read(JsonScalar::Double(-0.0)), Ok(Some("0.0e".to_string())));
+    assert_eq!(read(JsonScalar::Double(f64::NAN)), Err(UnsupportedNumber));
+    let date = JsonDate {
+        year: 2026,
+        month: 12,
+        day: 17,
+    };
+    let time = JsonTime {
+        hour: 1,
+        minute: 2,
+        second: 3,
+        nanosecond: 0,
+    };
+    for s in [
+        JsonScalar::String("1"),
+        JsonScalar::Bool(false),
+        JsonScalar::Date(date),
+        JsonScalar::Time(time),
+        JsonScalar::TimeTz(time, 60),
+        JsonScalar::Timestamp(date, time),
+        JsonScalar::TimestampTz(date, time, -60),
+    ] {
+        assert_eq!(read(s), Ok(None), "{s:?}");
+    }
 }
 
 /// The `i128` paths charge nothing. A `BigInt` operation charges a step per limb.
@@ -488,6 +536,10 @@ fn meter_charges_bigint_limbs() {
         one_add >= 2 * 16,
         "two 300-digit operands are 16 limbs each, got {one_add}"
     );
+    // A multiplication charges the product of the limb counts: 16 by 16 limbs is at least 256 steps.
+    let mut m = Meter::new();
+    Num::binary(Multiply, &big, &big, &mut m).unwrap_err();
+    assert!(m.steps() >= 256, "got {}", m.steps());
     let mut m = Meter::new();
     lit("0.1e0").compare(&lit("0.2"), &mut m);
     lit("1e300").compare(&lit("0.2"), &mut m);
