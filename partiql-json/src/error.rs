@@ -62,6 +62,10 @@ pub enum JsonErrorCode {
     /// A string that isn't a value of the cast's type.
     InvalidCharValueForCast,
     FunctionTypeMismatch,
+    /// A path that is not a `<JSON path expression>`, or that is not a character string literal.
+    InvalidJsonPath,
+    /// An operand of a type the operator doesn't take, known when the query compiles.
+    TypeUnexpected,
 }
 
 impl JsonErrorCode {
@@ -77,6 +81,8 @@ impl JsonErrorCode {
             JsonErrorCode::UndefinedCast => "UNDEFINED_CAST",
             JsonErrorCode::InvalidCharValueForCast => "INVALID_CHAR_VALUE_FOR_CAST",
             JsonErrorCode::FunctionTypeMismatch => "FUNCTION_TYPE_MISMATCH",
+            JsonErrorCode::InvalidJsonPath => "INVALID_JSON_PATH",
+            JsonErrorCode::TypeUnexpected => "TYPE_UNEXPECTED",
         }
     }
 }

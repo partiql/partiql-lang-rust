@@ -2,11 +2,23 @@
 //!
 //! PLR has no typer in the pipeline, so lowering decides when an expression's type is known ([`known_type`]). A
 //! JSON operator's input of a known type that it doesn't take is a compile error, as in PLK.
+//!
+//! `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` follow PLK 1.9.0's `RexConverter` and `PlanTyper`
+//! (`RexConverter.kt:1072-1248`, `PlanTyper.kt:270-312`): the path compiles now, a `DEFAULT` literal is cast to the
+//! `RETURNING` type now, and everything PLK refuses at compile time is refused here with the same code. Beyond PLK,
+//! `RETURNING CLOB`, a `DECIMAL` precision above 38 or scale above 28, and a `DEFAULT` embedded Ion literal are
+//! FEATURE_NOT_SUPPORTED, and a `CHAR(n)` or `VARCHAR(n)` above 20,000,000 is JSON_LIMIT_EXCEEDED.
 
 use partiql_ast::ast;
 use partiql_ast_passes::error::AstTransformError;
+use partiql_common::pretty::ToPretty;
+use partiql_json::JsonErrorCode;
+use partiql_json_item::JsonDate;
 use partiql_logical as logical;
-use partiql_logical::{BinaryOp, CallName, Lit, Type, UnaryOp, ValueExpr};
+use partiql_logical::{
+    BinaryOp, CallName, IntWidth, JsonApiExpr, JsonPassingExpr, JsonPathPlan, JsonPlanError,
+    JsonValueOn, Lit, SqlJsonType, Type, UnaryOp, ValueExpr,
+};
 use partiql_value::DateTime;
 
 use super::scope::Cx;
@@ -17,6 +29,341 @@ const JSON_PARSE_OPERATOR: &str = "JSON(...)";
 
 /// The types `JSON(...)` takes, with PLK's names (`PType.CHAR`, `VARCHAR`, `CLOB` and `STRING`).
 const JSON_PARSE_EXPECTED: [&str; 4] = ["CHAR", "VARCHAR", "CLOB", "STRING"];
+
+/// The types the input of a query operator takes: a string or a value of type JSON (SQL:2023 §10.14 SR 1), with
+/// PLK's names (`PlanTyper.kt:279-281`).
+const QUERY_INPUT_EXPECTED: [&str; 5] = ["CHAR", "VARCHAR", "CLOB", "STRING", "JSON"];
+
+/// The types `JSON_QUERY ... RETURNING` takes, with PLK's names (`RexConverter.kt:1637`).
+const JSON_QUERY_RETURNING: [&str; 4] = ["CHAR", "VARCHAR", "CLOB", "STRING"];
+
+/// The types `JSON_VALUE ... RETURNING` takes, with PLK's names (`RexConverter.kt:1638-1641`).
+const JSON_VALUE_RETURNING: [&str; 17] = [
+    "CHAR",
+    "VARCHAR",
+    "CLOB",
+    "STRING",
+    "TINYINT",
+    "SMALLINT",
+    "INTEGER",
+    "BIGINT",
+    "DECIMAL",
+    "REAL",
+    "DOUBLE PRECISION",
+    "BOOL",
+    "DATE",
+    "TIME",
+    "TIME WITH TIME ZONE",
+    "TIMESTAMP",
+    "TIMESTAMP WITH TIME ZONE",
+];
+
+/// The names of the query operators, as a user writes them.
+const QUERY_OPERATOR_NAMES: [&str; 3] = ["json_value", "json_query", "json_exists"];
+
+/// The error of a call of `name` that no function matches. A call of an unquoted query operator name parses as a
+/// call only when its path is not a string literal, so the error says what the operator needs, as PLK's
+/// `PlanTyper.notFound` does (`PlanTyper.kt:293-302`). A quoted name is an ordinary call.
+pub(super) fn function_not_found(
+    func_name: &ast::SymbolPrimitive,
+    name: &str,
+) -> AstTransformError {
+    let unquoted = func_name.case == ast::CaseSensitivity::CaseInsensitive;
+    match QUERY_OPERATOR_NAMES.iter().find(|n| **n == name) {
+        Some(op) if unquoted => {
+            let operator = match *op {
+                "json_value" => "JSON_VALUE",
+                "json_query" => "JSON_QUERY",
+                _ => "JSON_EXISTS",
+            };
+            AstTransformError::Json {
+                operator,
+                code: JsonErrorCode::InvalidJsonPath,
+                message: format!("the path of {operator} must be a character string literal"),
+            }
+        }
+        _ => AstTransformError::UnsupportedFunction(name.to_string()),
+    }
+}
+
+/// A compile error of a query operator.
+struct Refusal {
+    code: JsonErrorCode,
+    message: String,
+    /// For TYPE_UNEXPECTED: the type found and the types expected.
+    types: Option<(String, Vec<&'static str>)>,
+}
+
+impl Refusal {
+    fn not_supported(feature: impl Into<String>) -> Self {
+        Refusal {
+            code: JsonErrorCode::FeatureNotSupported,
+            message: format!("Feature not supported: {}.", feature.into()),
+            types: None,
+        }
+    }
+
+    fn type_unexpected(actual: impl Into<String>, expected: &[&'static str]) -> Self {
+        Refusal {
+            code: JsonErrorCode::TypeUnexpected,
+            message: String::new(),
+            types: Some((actual.into(), expected.to_vec())),
+        }
+    }
+
+    fn into_error(self, operator: &'static str) -> AstTransformError {
+        match self.types {
+            Some((actual, expected)) => AstTransformError::JsonTypeUnexpected {
+                operator,
+                actual,
+                expected,
+            },
+            None => AstTransformError::Json {
+                operator,
+                code: self.code,
+                message: self.message,
+            },
+        }
+    }
+}
+
+impl From<JsonPlanError> for Refusal {
+    fn from(e: JsonPlanError) -> Self {
+        Refusal {
+            code: e.code(),
+            message: e.to_string(),
+            types: None,
+        }
+    }
+}
+
+/// Which query operator a `RETURNING` clause belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Returning {
+    Value,
+    Query,
+}
+
+impl Returning {
+    fn name(self) -> &'static str {
+        match self {
+            Returning::Value => "JSON_VALUE",
+            Returning::Query => "JSON_QUERY",
+        }
+    }
+
+    fn expected(self) -> &'static [&'static str] {
+        match self {
+            Returning::Value => &JSON_VALUE_RETURNING,
+            Returning::Query => &JSON_QUERY_RETURNING,
+        }
+    }
+}
+
+/// The `RETURNING` type `ty` of `op`, as PLK's `jsonReturning` and `visitType` read it (`RexConverter.kt:1238-1248`,
+/// `:1366-1442`): `JSON` is FEATURE_NOT_SUPPORTED, a type outside the operator's set is TYPE_UNEXPECTED, and the
+/// parameters are checked by [`SqlJsonType::check`]. `CLOB` is FEATURE_NOT_SUPPORTED, because PartiQL Rust has no
+/// CLOB value; PLK accepts it.
+fn returning_type(ty: &ast::Type, op: Returning) -> std::result::Result<SqlJsonType, Refusal> {
+    use ast::Type as T;
+    let unexpected = || {
+        let written = ty
+            .to_pretty_string(usize::MAX)
+            .unwrap_or_else(|_| "this type".to_string());
+        Refusal::type_unexpected(written.to_ascii_uppercase(), op.expected())
+    };
+    let clob = || Refusal::not_supported(format!("RETURNING CLOB in {}", op.name()));
+    let sql = match ty {
+        T::CharacterType(n) => SqlJsonType::Char(n.unwrap_or(1)),
+        T::CharacterVaryingType(n) => SqlJsonType::Varchar(*n),
+        T::StringType => SqlJsonType::String,
+        T::ClobType => return Err(clob()),
+        T::BooleanType => SqlJsonType::Boolean,
+        T::Integer2Type => SqlJsonType::SmallInt,
+        T::Integer4Type => SqlJsonType::Integer,
+        T::Integer8Type => SqlJsonType::BigInt,
+        T::DecimalType | T::NumericType => SqlJsonType::Decimal {
+            precision: 38,
+            scale: 0,
+        },
+        T::RealType => SqlJsonType::Real,
+        T::DoublePrecisionType => SqlJsonType::Double,
+        T::DateType => SqlJsonType::Date,
+        T::TimeType => SqlJsonType::Time,
+        T::TimestampType => SqlJsonType::Timestamp,
+        T::ZonedTimestampType => SqlJsonType::TimestampTz,
+        T::CustomType(c) => match custom_returning(&c.parts) {
+            Some(Ok(sql)) => sql,
+            Some(Err(r)) => return Err(r.with_operator(op)),
+            None => return Err(unexpected()),
+        },
+        _ => return Err(unexpected()),
+    };
+    let allowed = match op {
+        Returning::Value => true,
+        Returning::Query => matches!(
+            sql,
+            SqlJsonType::String | SqlJsonType::Char(_) | SqlJsonType::Varchar(_)
+        ),
+    };
+    if !allowed {
+        return Err(unexpected());
+    }
+    sql.check()
+        .map_err(|e| Refusal::from(JsonPlanError::Type(e)))?;
+    Ok(sql)
+}
+
+/// What a type written as words reads as.
+enum CustomRefusal {
+    Json,
+    Clob,
+}
+
+impl CustomRefusal {
+    fn with_operator(self, op: Returning) -> Refusal {
+        match self {
+            CustomRefusal::Json => {
+                Refusal::not_supported(format!("RETURNING JSON in {}", op.name()))
+            }
+            CustomRefusal::Clob => {
+                Refusal::not_supported(format!("RETURNING CLOB in {}", op.name()))
+            }
+        }
+    }
+}
+
+/// A `RETURNING` type written as words, with optional parameters: `None` for a type no query operator returns.
+fn custom_returning(
+    parts: &[ast::CustomTypePart],
+) -> Option<std::result::Result<SqlJsonType, CustomRefusal>> {
+    use ast::CustomTypePart as P;
+    let word = |p: &P| match p {
+        P::Name(n) | P::Parameterized(n, _) => n.value.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    let params = |p: &P| -> Option<Vec<u32>> {
+        match p {
+            P::Name(_) => Some(vec![]),
+            P::Parameterized(_, args) => args
+                .iter()
+                .map(|a| match a {
+                    ast::CustomTypeParam::Lit(ast::Lit::Int8Lit(n)) => u32::try_from(*n).ok(),
+                    ast::CustomTypeParam::Lit(ast::Lit::Int16Lit(n)) => u32::try_from(*n).ok(),
+                    ast::CustomTypeParam::Lit(ast::Lit::Int32Lit(n)) => u32::try_from(*n).ok(),
+                    ast::CustomTypeParam::Lit(ast::Lit::Int64Lit(n)) => {
+                        u32::try_from(*n).ok().or((*n > 0).then_some(u32::MAX))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    };
+    let (head, rest) = parts.split_first()?;
+    let name = word(head);
+    let ps = params(head)?;
+    let rest: Vec<String> = rest.iter().map(word).collect();
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let zone = match rest.as_slice() {
+        [] => None,
+        ["WITH", "TIME", "ZONE"] => Some(true),
+        ["WITHOUT", "TIME", "ZONE"] => Some(false),
+        _ => return None,
+    };
+    let datetime = matches!(name.as_str(), "TIME" | "TIMESTAMP");
+    if zone.is_some() && !datetime {
+        return None;
+    }
+    // A datetime precision is read and dropped: PLK keeps every digit (`Datum.java:853-856`).
+    if datetime && ps.len() > 1 {
+        return None;
+    }
+    Some(Ok(match (name.as_str(), ps.as_slice()) {
+        ("TIME", _) if zone == Some(true) => SqlJsonType::TimeTz,
+        ("TIME", _) => SqlJsonType::Time,
+        ("TIMESTAMP", _) if zone == Some(true) => SqlJsonType::TimestampTz,
+        ("TIMESTAMP", _) => SqlJsonType::Timestamp,
+        ("JSON", []) => return Some(Err(CustomRefusal::Json)),
+        ("CLOB", [] | [_]) => return Some(Err(CustomRefusal::Clob)),
+        ("STRING", []) => SqlJsonType::String,
+        ("CHAR" | "CHARACTER", []) => SqlJsonType::Char(1),
+        ("CHAR" | "CHARACTER", [n]) => SqlJsonType::Char(*n),
+        ("VARCHAR", []) => SqlJsonType::Varchar(None),
+        ("VARCHAR", [n]) => SqlJsonType::Varchar(Some(*n)),
+        ("TINYINT", []) => SqlJsonType::TinyInt,
+        ("SMALLINT" | "INT2" | "INTEGER2", []) => SqlJsonType::SmallInt,
+        ("INT" | "INTEGER" | "INT4" | "INTEGER4", []) => SqlJsonType::Integer,
+        ("BIGINT" | "INT8" | "INTEGER8", []) => SqlJsonType::BigInt,
+        ("DECIMAL" | "DEC" | "NUMERIC", []) => SqlJsonType::Decimal {
+            precision: 38,
+            scale: 0,
+        },
+        ("DECIMAL" | "DEC" | "NUMERIC", [p]) => SqlJsonType::Decimal {
+            precision: *p,
+            scale: 0,
+        },
+        ("DECIMAL" | "DEC" | "NUMERIC", [p, s]) => SqlJsonType::Decimal {
+            precision: *p,
+            scale: *s,
+        },
+        ("REAL" | "FLOAT", []) => SqlJsonType::Real,
+        ("DOUBLE", []) => SqlJsonType::Double,
+        ("BOOL" | "BOOLEAN", []) => SqlJsonType::Boolean,
+        ("DATE", []) => SqlJsonType::Date,
+        _ => return None,
+    }))
+}
+
+/// The value of a `DEFAULT` that is a literal, or a sign on a numeric literal, as PLK's `literalOf` reads it
+/// (`RexConverter.kt:1209-1230`); `None` for any other expression.
+fn literal_of(e: &ValueExpr) -> Option<Lit> {
+    match e {
+        ValueExpr::Lit(l) => Some(l.as_ref().clone()),
+        ValueExpr::UnExpr(op @ (UnaryOp::Neg | UnaryOp::Pos), operand) => {
+            let ValueExpr::Lit(l) = operand.as_ref() else {
+                return None;
+            };
+            let neg = matches!(op, UnaryOp::Neg);
+            Some(match l.as_ref() {
+                Lit::Int8(i) => Lit::Int64(if neg { -i64::from(*i) } else { i64::from(*i) }),
+                Lit::Int16(i) => Lit::Int64(if neg { -i64::from(*i) } else { i64::from(*i) }),
+                Lit::Int32(i) => Lit::Int64(if neg { -i64::from(*i) } else { i64::from(*i) }),
+                // As Kotlin's `-Long.MIN_VALUE`, which wraps.
+                Lit::Int64(i) => Lit::Int64(if neg { i.wrapping_neg() } else { *i }),
+                Lit::Decimal(d) => Lit::Decimal(if neg { -*d } else { *d }),
+                Lit::Double(d) => Lit::Double(if neg { -*d } else { *d }),
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The integer width of a `PASSING` value, where lowering knows it.
+fn int_width(value: &ValueExpr) -> Option<IntWidth> {
+    match known_type(value)? {
+        Known::Number(Num::SmallInt | Num::Int) => Some(IntWidth::Int),
+        Known::Number(Num::BigInt) => Some(IntWidth::BigInt),
+        _ => None,
+    }
+}
+
+/// Today's date in UTC, from the planner's clock, for a `DEFAULT` TIME cast to a TIMESTAMP.
+fn today() -> JsonDate {
+    match DateTime::from_system_now_utc() {
+        DateTime::TimestampWithTz(now) => JsonDate {
+            year: i16::try_from(now.year()).unwrap_or(i16::MAX),
+            month: u8::from(now.month()),
+            day: now.day(),
+        },
+        _ => JsonDate {
+            year: 1970,
+            month: 1,
+            day: 1,
+        },
+    }
+}
 
 /// A type that lowering knows an expression has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +418,7 @@ impl Known {
 /// pipeline, such an input is checked at runtime.
 ///
 /// TODO: replace this with the static type from a typing pass, once the pipeline has one. Until then, only the
-/// input check of `JSON(...)` uses it.
+/// input checks of the JSON operators and the `PASSING` flags use it.
 pub(super) fn known_type(expr: &ValueExpr) -> Option<Known> {
     Some(match expr {
         ValueExpr::Lit(lit) => match lit.as_ref() {
@@ -133,9 +480,42 @@ pub(super) fn known_type(expr: &ValueExpr) -> Option<Known> {
             number @ Known::Number(_) => number,
             _ => return None,
         },
-        ValueExpr::Json(_) => Known::Json,
+        ValueExpr::Json(json) => match json {
+            logical::JsonExpr::Parse(_) => Known::Json,
+            logical::JsonExpr::Value(v) => returning_known(&v.returning),
+            logical::JsonExpr::Query(q) => match &q.returning {
+                Some(ty) => returning_known(ty),
+                // PLK types the result from the input: JSON for JSON, STRING for a string, and the input's own
+                // kind per row when its type isn't known.
+                None if q.api.input_json => Known::Json,
+                None if known_type(&q.api.input) == Some(Known::String) => Known::String,
+                None => return None,
+            },
+            logical::JsonExpr::Exists(_) => Known::Other("BOOL"),
+            _ => return None,
+        },
         _ => return None,
     })
+}
+
+/// The known type of a `JSON_VALUE` or `JSON_QUERY` result of type `ty`.
+fn returning_known(ty: &SqlJsonType) -> Known {
+    match ty {
+        SqlJsonType::String | SqlJsonType::Char(_) | SqlJsonType::Varchar(_) => Known::String,
+        SqlJsonType::TinyInt | SqlJsonType::SmallInt => Known::Number(Num::SmallInt),
+        SqlJsonType::Integer => Known::Number(Num::Int),
+        SqlJsonType::BigInt => Known::Number(Num::BigInt),
+        SqlJsonType::Decimal { .. } => Known::Number(Num::Decimal),
+        SqlJsonType::Real => Known::Number(Num::Real),
+        SqlJsonType::Double => Known::Number(Num::Double),
+        SqlJsonType::Boolean => Known::Other("BOOL"),
+        SqlJsonType::Date => Known::Other("DATE"),
+        SqlJsonType::Time => Known::Other("TIME"),
+        SqlJsonType::TimeTz => Known::Other("TIME WITH TIME ZONE"),
+        SqlJsonType::Timestamp => Known::Other("TIMESTAMP"),
+        SqlJsonType::TimestampTz => Known::Other("TIMESTAMP WITH TIME ZONE"),
+        _ => Known::Other("UNKNOWN"),
+    }
 }
 
 /// The known type of a `CAST` to `ty`. `CAST(x AS ANY)` has none.
@@ -166,10 +546,11 @@ fn cast_type(ty: &Type) -> Option<Known> {
 }
 
 impl Lowerer<'_> {
-    /// Lowers `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])`. An input of a known type that isn't a
-    /// string is TYPE_UNEXPECTED. It is reported, and lowering goes on with MISSING in its place.
+    /// Lowers a JSON operator. A compile error is reported, and lowering goes on with MISSING in the operator's
+    /// place. A query operator reports at most one error, the first in PLK's order: the `RETURNING` type, the
+    /// path, the behaviors, and then the input's type.
     pub(super) fn lower_json(&mut self, json: &ast::JsonExpr, cx: Cx<'_>) -> Result<ValueExpr> {
-        match json {
+        let (operator, lowered) = match json {
             ast::JsonExpr::Parse(parse) => {
                 let input = self.lower_expr(&parse.input, cx.coerce(true))?;
                 if let Some(actual) = known_type(&input).filter(|t| *t != Known::String) {
@@ -180,12 +561,188 @@ impl Lowerer<'_> {
                     });
                     return Ok(ValueExpr::Lit(Box::new(Lit::Missing)));
                 }
-                Ok(ValueExpr::Json(logical::JsonExpr::Parse(
+                return Ok(ValueExpr::Json(logical::JsonExpr::Parse(
                     logical::JsonParseExpr::new(Box::new(input), parse.unique_keys),
-                )))
+                )));
             }
-            _ => Err(super::nyi("JSON operator")),
+            ast::JsonExpr::Value(v) => ("JSON_VALUE", self.lower_json_value(v, cx)?),
+            ast::JsonExpr::Query(q) => ("JSON_QUERY", self.lower_json_query(q, cx)?),
+            ast::JsonExpr::Exists(e) => ("JSON_EXISTS", self.lower_json_exists(e, cx)?),
+            _ => return Err(super::nyi("JSON operator")),
+        };
+        match lowered {
+            Ok(expr) => Ok(ValueExpr::Json(expr)),
+            Err(refusal) => {
+                self.errors.push(refusal.into_error(operator));
+                Ok(ValueExpr::Lit(Box::new(Lit::Missing)))
+            }
         }
+    }
+
+    fn lower_json_value(
+        &mut self,
+        v: &ast::JsonValue,
+        cx: Cx<'_>,
+    ) -> Result<std::result::Result<logical::JsonExpr, Refusal>> {
+        let returning = match &v.returning {
+            None => Ok(SqlJsonType::String),
+            Some(ty) => returning_type(ty, Returning::Value),
+        };
+        let api = self.lower_json_api(&v.common, cx)?;
+        let mut defaults = Vec::with_capacity(2);
+        for (behavior, clause) in [(&v.on_empty, "ON EMPTY"), (&v.on_error, "ON ERROR")] {
+            defaults.push(match behavior {
+                None | Some(ast::JsonValueBehavior::Null) => None,
+                Some(ast::JsonValueBehavior::Error) => Some(Err(Refusal::not_supported(format!(
+                    "ERROR {clause} in JSON_VALUE"
+                )))),
+                Some(ast::JsonValueBehavior::Default(e)) => {
+                    let lowered = self.lower_expr(e, cx.coerce(true))?;
+                    Some(literal_of(&lowered).ok_or_else(|| {
+                        Refusal::not_supported(format!(
+                            "DEFAULT {clause} with an expression that isn't a literal in JSON_VALUE"
+                        ))
+                    }))
+                }
+                Some(_) => Some(Err(Refusal::not_supported("this JSON_VALUE behavior"))),
+            });
+        }
+        Ok((|| {
+            let returning = returning?;
+            let api = api?;
+            let mut on = [JsonValueOn::Null, JsonValueOn::Null];
+            for (slot, default) in on.iter_mut().zip(defaults) {
+                if let Some(lit) = default {
+                    *slot = logical::cast_default(&lit?, &returning, today())?;
+                }
+            }
+            check_input(&api)?;
+            let [on_empty, on_error] = on;
+            let mut node = logical::JsonValueExpr::new(api, returning);
+            node.on_empty = on_empty;
+            node.on_error = on_error;
+            Ok(logical::JsonExpr::Value(Box::new(node)))
+        })())
+    }
+
+    fn lower_json_query(
+        &mut self,
+        q: &ast::JsonQuery,
+        cx: Cx<'_>,
+    ) -> Result<std::result::Result<logical::JsonExpr, Refusal>> {
+        let returning = q
+            .returning
+            .as_ref()
+            .map(|ty| returning_type(ty, Returning::Query))
+            .transpose();
+        let api = self.lower_json_api(&q.common, cx)?;
+        let behavior = |b: Option<ast::JsonQueryBehavior>, clause: &str| match b {
+            None | Some(ast::JsonQueryBehavior::Null) => Ok(logical::JsonQueryOn::Null),
+            Some(ast::JsonQueryBehavior::EmptyArray) => Ok(logical::JsonQueryOn::EmptyArray),
+            Some(ast::JsonQueryBehavior::EmptyObject) => Ok(logical::JsonQueryOn::EmptyObject),
+            Some(_) => Err(Refusal::not_supported(format!(
+                "ERROR {clause} in JSON_QUERY"
+            ))),
+        };
+        Ok((|| {
+            let returning = returning?;
+            let api = api?;
+            let on_empty = behavior(q.on_empty, "ON EMPTY")?;
+            let on_error = behavior(q.on_error, "ON ERROR")?;
+            let quotes = match q.quotes {
+                Some(ast::JsonQuotes::Omit) => logical::JsonQuotes::Omit,
+                _ => logical::JsonQuotes::Keep,
+            };
+            // §6.35 SR 3: OMIT QUOTES needs a string result, and without RETURNING an input of type JSON gives
+            // JSON (`PlanTyper.kt:1550-1553`).
+            if quotes == logical::JsonQuotes::Omit && returning.is_none() && api.input_json {
+                return Err(Refusal::type_unexpected("JSON", &JSON_PARSE_EXPECTED));
+            }
+            check_input(&api)?;
+            let mut node = logical::JsonQueryExpr::new(api);
+            node.returning = returning;
+            node.wrapper = match q.wrapper {
+                Some(ast::JsonWrapper::Conditional) => logical::JsonWrapper::Conditional,
+                Some(ast::JsonWrapper::Unconditional) => logical::JsonWrapper::Unconditional,
+                _ => logical::JsonWrapper::Without,
+            };
+            node.quotes = quotes;
+            node.on_empty = on_empty;
+            node.on_error = on_error;
+            Ok(logical::JsonExpr::Query(Box::new(node)))
+        })())
+    }
+
+    fn lower_json_exists(
+        &mut self,
+        e: &ast::JsonExists,
+        cx: Cx<'_>,
+    ) -> Result<std::result::Result<logical::JsonExpr, Refusal>> {
+        let api = self.lower_json_api(&e.common, cx)?;
+        Ok((|| {
+            let api = api?;
+            // Without ON ERROR, it is FALSE ON ERROR (§8.23 SR 1).
+            let on_error = match e.on_error {
+                None | Some(ast::JsonExistsBehavior::False) => logical::JsonExistsOn::False,
+                Some(ast::JsonExistsBehavior::True) => logical::JsonExistsOn::True,
+                Some(ast::JsonExistsBehavior::Unknown) => logical::JsonExistsOn::Unknown,
+                Some(_) => {
+                    return Err(Refusal::not_supported("ERROR ON ERROR in JSON_EXISTS"));
+                }
+            };
+            check_input(&api)?;
+            let mut node = logical::JsonExistsExpr::new(api);
+            node.on_error = on_error;
+            Ok(logical::JsonExpr::Exists(Box::new(node)))
+        })())
+    }
+
+    /// Lowers the input and the `PASSING` values, and compiles the path with the `PASSING` names, as PLK's
+    /// `jsonCommon` checks it when the query compiles (`RexConverter.kt:1142-1173`). A name binds the variable
+    /// spelled the same, quoted or not.
+    fn lower_json_api(
+        &mut self,
+        common: &ast::JsonApiCommon,
+        cx: Cx<'_>,
+    ) -> Result<std::result::Result<JsonApiExpr, Refusal>> {
+        let input = self.lower_expr(&common.input, cx.coerce(true))?;
+        let mut passing = Vec::with_capacity(common.passing.len());
+        for p in &common.passing {
+            let value = self.lower_expr(&p.value, cx.coerce(true))?;
+            let typed_json = known_type(&value) == Some(Known::Json);
+            let width = int_width(&value);
+            passing.push(JsonPassingExpr::new(
+                value,
+                p.name.value.clone(),
+                p.format_json,
+                typed_json,
+                width,
+            ));
+        }
+        let names: Vec<&str> = passing.iter().map(|p| p.name.as_str()).collect();
+        let path = match JsonPathPlan::compile(&common.path, &names) {
+            Ok(path) => path,
+            Err(e) => return Ok(Err(JsonPlanError::Path(e).into())),
+        };
+        let input_json = known_type(&input) == Some(Known::Json);
+        Ok(Ok(JsonApiExpr::new(
+            Box::new(input),
+            input_json,
+            path,
+            passing,
+        )))
+    }
+}
+
+/// The input of a known type that is neither a string nor JSON is TYPE_UNEXPECTED, as PLK's typer reports it
+/// (`PlanTyper.kt:275-285`).
+fn check_input(api: &JsonApiExpr) -> std::result::Result<(), Refusal> {
+    match known_type(&api.input) {
+        Some(Known::String | Known::Json) | None => Ok(()),
+        Some(actual) => Err(Refusal::type_unexpected(
+            actual.name(),
+            &QUERY_INPUT_EXPECTED,
+        )),
     }
 }
 
@@ -445,5 +1002,501 @@ mod tests {
         for text in ["JSON(x + 1)", "JSON(1 - x)", "JSON(-x)", "JSON('a' * 2)"] {
             lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
         }
+    }
+
+    /// The query operator node of a query that is one expression, or the errors.
+    fn json_op(text: &str) -> JsonExpr {
+        let plan = lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        json_node(&plan)
+            .cloned()
+            .unwrap_or_else(|| panic!("{text}: no JSON node"))
+    }
+
+    /// The code of the one error lowering `text` reports.
+    fn json_code(text: &str) -> partiql_json::JsonErrorCode {
+        let errs = errors(text);
+        match errs.as_slice() {
+            [AstTransformError::Json { code, .. }] => *code,
+            [AstTransformError::JsonTypeUnexpected { .. }] => {
+                partiql_json::JsonErrorCode::TypeUnexpected
+            }
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+
+    fn known(text: &str) -> Option<super::Known> {
+        let plan = lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        let expr = plan.operators().iter().find_map(|op| match op {
+            BindingsOp::ExprQuery(q) => Some(q.expr.clone()),
+            _ => None,
+        });
+        super::known_type(&expr.expect("an expression"))
+    }
+
+    // PLK's planner JsonQueryOperatorsTest, resultTypes.
+    #[test]
+    fn result_types() {
+        use super::{Known, Num};
+        for (text, ty) in [
+            ("JSON_VALUE('{}', 'lax $.a')", Some(Known::String)),
+            (
+                "JSON_VALUE('{}', 'lax $.a' RETURNING INT DEFAULT 0 ON EMPTY)",
+                Some(Known::Number(Num::Int)),
+            ),
+            (
+                "JSON_VALUE(JSON('{}'), 'lax $.a' RETURNING DECIMAL(5, 2))",
+                Some(Known::Number(Num::Decimal)),
+            ),
+            ("JSON_QUERY(JSON('{}'), 'lax $.a')", Some(Known::Json)),
+            ("JSON_QUERY('{}', 'lax $.a')", Some(Known::String)),
+            (
+                "JSON_QUERY(JSON('{}'), 'lax $.a' RETURNING VARCHAR(10))",
+                Some(Known::String),
+            ),
+            ("JSON_QUERY(x, 'lax $.a')", None),
+            (
+                "JSON_EXISTS('{}', 'lax $.a ? (@ == $x)' PASSING 1 AS x)",
+                Some(Known::Other("BOOL")),
+            ),
+        ] {
+            assert_eq!(known(text), ty, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_nodes_keep_every_option() {
+        use partiql_logical::{
+            IntWidth, JsonExistsOn, JsonQueryOn, JsonQuotes, JsonValueOn, JsonWrapper, Lit,
+            SqlJsonType,
+        };
+        let JsonExpr::Value(v) = json_op(
+            "JSON_VALUE(JSON('{}'), 'lax $.a[$i] + $j' PASSING 1 AS i, CAST(x AS BIGINT) AS j, y FORMAT JSON AS k \
+             RETURNING INT DEFAULT -1 ON EMPTY DEFAULT TRUE ON ERROR)",
+        ) else {
+            panic!()
+        };
+        assert!(v.api.input_json);
+        assert_eq!(v.returning, SqlJsonType::Integer);
+        assert_eq!(v.on_empty, JsonValueOn::Default(Lit::Int64(-1)));
+        // PLK: `DEFAULT TRUE` cast to INT is 1.
+        assert_eq!(v.on_error, JsonValueOn::Default(Lit::Int64(1)));
+        let names: Vec<_> = v.api.passing.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["i", "j", "k"]);
+        assert_eq!(v.api.passing[0].int_width, Some(IntWidth::Int));
+        assert_eq!(v.api.passing[1].int_width, Some(IntWidth::BigInt));
+        assert_eq!(v.api.passing[2].int_width, None);
+        assert!(v.api.passing[2].format_json && !v.api.passing[2].typed_json);
+        // Slots follow the path's variables in the order of first use: $i, then $j.
+        assert_eq!(v.api.path.slots, [0, 1]);
+
+        let JsonExpr::Query(q) = json_op(
+            "JSON_QUERY('{}', 'lax $' PASSING JSON('1') AS a, JSON_QUERY(JSON('1'), 'lax $') AS b, \
+             JSON_QUERY('1', 'lax $') AS c WITH CONDITIONAL WRAPPER EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR)",
+        ) else {
+            panic!()
+        };
+        let typed: Vec<_> = q.api.passing.iter().map(|p| p.typed_json).collect();
+        assert_eq!(typed, [true, true, false]);
+        assert!(!q.api.input_json && q.returning.is_none());
+        assert_eq!(q.wrapper, JsonWrapper::Conditional);
+        assert_eq!(q.quotes, JsonQuotes::Keep);
+        assert_eq!(q.on_empty, JsonQueryOn::EmptyArray);
+        assert_eq!(q.on_error, JsonQueryOn::EmptyObject);
+
+        let JsonExpr::Query(q) = json_op("JSON_QUERY('{}', 'lax $' RETURNING CHAR OMIT QUOTES)")
+        else {
+            panic!()
+        };
+        assert_eq!(q.returning, Some(SqlJsonType::Char(1)));
+        assert_eq!(q.quotes, JsonQuotes::Omit);
+        assert_eq!(q.wrapper, JsonWrapper::Without);
+
+        for (clause, on) in [
+            ("", JsonExistsOn::False),
+            ("FALSE ON ERROR", JsonExistsOn::False),
+            ("TRUE ON ERROR", JsonExistsOn::True),
+            ("UNKNOWN ON ERROR", JsonExistsOn::Unknown),
+        ] {
+            let JsonExpr::Exists(e) = json_op(&format!("JSON_EXISTS('{{}}', 'lax $' {clause})"))
+            else {
+                panic!()
+            };
+            assert_eq!(e.on_error, on, "{clause}");
+        }
+    }
+
+    #[test]
+    fn returning_types_map_to_sql_json_types() {
+        use partiql_logical::SqlJsonType as T;
+        for (ty, expected) in [
+            ("STRING", T::String),
+            ("CHAR", T::Char(1)),
+            ("CHAR(3)", T::Char(3)),
+            ("CHARACTER(3)", T::Char(3)),
+            ("VARCHAR", T::Varchar(None)),
+            ("VARCHAR(10)", T::Varchar(Some(10))),
+            ("CHAR VARYING(4)", T::Varchar(Some(4))),
+            ("TINYINT", T::TinyInt),
+            ("SMALLINT", T::SmallInt),
+            ("INT", T::Integer),
+            ("INTEGER", T::Integer),
+            ("BIGINT", T::BigInt),
+            (
+                "DECIMAL",
+                T::Decimal {
+                    precision: 38,
+                    scale: 0,
+                },
+            ),
+            (
+                "NUMERIC(5)",
+                T::Decimal {
+                    precision: 5,
+                    scale: 0,
+                },
+            ),
+            (
+                "DECIMAL(5, 2)",
+                T::Decimal {
+                    precision: 5,
+                    scale: 2,
+                },
+            ),
+            ("FLOAT", T::Real),
+            ("REAL", T::Real),
+            ("DOUBLE PRECISION", T::Double),
+            ("BOOL", T::Boolean),
+            ("BOOLEAN", T::Boolean),
+            ("DATE", T::Date),
+            ("TIME", T::Time),
+            ("TIME(3)", T::Time),
+            ("TIME WITH TIME ZONE", T::TimeTz),
+            ("TIME(3) WITH TIME ZONE", T::TimeTz),
+            ("TIME WITHOUT TIME ZONE", T::Time),
+            ("TIMESTAMP", T::Timestamp),
+            ("TIMESTAMP(6)", T::Timestamp),
+            ("TIMESTAMP WITH TIME ZONE", T::TimestampTz),
+            ("TIMESTAMP WITHOUT TIME ZONE", T::Timestamp),
+        ] {
+            let JsonExpr::Value(v) = json_op(&format!("JSON_VALUE('1', 'lax $' RETURNING {ty})"))
+            else {
+                panic!()
+            };
+            assert_eq!(v.returning, expected, "{ty}");
+        }
+    }
+
+    // PLK's anInputOfAnotherKnownTypeIsACompileError.
+    #[test]
+    fn a_query_operator_input_of_another_known_type_is_type_unexpected() {
+        for (text, actual) in [
+            ("JSON_VALUE(1, 'lax $')", "INT"),
+            ("JSON_QUERY(DATE '2024-01-01', 'lax $')", "DATE"),
+            ("JSON_EXISTS(true, 'lax $')", "BOOL"),
+            ("JSON_EXISTS(JSON_EXISTS('1', 'lax $'), 'lax $')", "BOOL"),
+            (
+                "JSON_VALUE(JSON_VALUE('1', 'lax $' RETURNING INT), 'lax $')",
+                "INT",
+            ),
+        ] {
+            let errs = errors(text);
+            assert_matches!(
+                errs.as_slice(),
+                [AstTransformError::JsonTypeUnexpected { actual: a, expected, .. }]
+                    if a == actual && expected == &["CHAR", "VARCHAR", "CLOB", "STRING", "JSON"],
+                "{text}: {errs:?}"
+            );
+        }
+        for text in [
+            "JSON_VALUE(JSON('1'), 'lax $')",
+            "JSON_VALUE(JSON_QUERY('1', 'lax $'), 'lax $')",
+            "JSON_VALUE(CAST(x AS VARCHAR(3)), 'lax $')",
+            "JSON_VALUE(x, 'lax $')",
+            "JSON_VALUE(NULL, 'lax $')",
+            "JSON_VALUE(MISSING, 'lax $')",
+        ] {
+            lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        }
+    }
+
+    // PLK's aBadPathIsACompileError and aPathThatIsNotALiteralIsReportedAsSuch.
+    #[test]
+    fn a_bad_path_is_invalid_json_path() {
+        use partiql_json::JsonErrorCode::InvalidJsonPath;
+        for text in [
+            "JSON_VALUE('{}', 'lax $.')",
+            "JSON_VALUE('{}', 'lax $x')",
+            "JSON_VALUE('{}', 'lax $FOO' PASSING 1 AS foo)",
+            "JSON_VALUE('{}', 'lax $v' PASSING 1 AS V)",
+            "SELECT JSON_EXISTS(t.x, 'lax $[') FROM <<>> AS t WHERE false",
+            "JSON_VALUE('{\"a\": 1}', 'lax ' || '$.a')",
+            "SELECT JSON_QUERY(t.doc, t.p) FROM <<>> AS t",
+            "json_exists('{}', CAST('lax $' AS STRING))",
+            "JSON_VALUE('{}')",
+        ] {
+            assert_eq!(json_code(text), InvalidJsonPath, "{text}");
+        }
+        assert_eq!(
+            errors("JSON_QUERY(p, x)")[0].to_string(),
+            "INVALID_JSON_PATH: the path of JSON_QUERY must be a character string literal"
+        );
+    }
+
+    // PLK's aQuotedOperatorNameIsAnOrdinaryCall and aQuotedPassingNameIsMatchedAsWritten.
+    #[test]
+    fn quoted_names() {
+        for text in [
+            "\"json_value\"('{\"a\": 1}', 'lax $.a')",
+            "\"JSON_VALUE\"('{\"a\": 1}', 'lax $.a')",
+        ] {
+            let errs = errors(text);
+            assert_matches!(
+                errs.as_slice(),
+                [AstTransformError::UnsupportedFunction(_)],
+                "{text}"
+            );
+        }
+        lower("JSON_VALUE('{}', 'lax $FOO' PASSING 1 AS \"FOO\")").unwrap();
+    }
+
+    // PLK's notSupportedYet, and PLR's refusal of RETURNING CLOB.
+    #[test]
+    fn refusals_are_feature_not_supported() {
+        use partiql_json::JsonErrorCode::FeatureNotSupported;
+        for text in [
+            "JSON_VALUE('{}', 'lax $' ERROR ON ERROR)",
+            "JSON_VALUE('{}', 'lax $' ERROR ON EMPTY)",
+            "JSON_QUERY('{}', 'lax $' ERROR ON EMPTY)",
+            "JSON_QUERY('{}', 'lax $' ERROR ON ERROR)",
+            "JSON_EXISTS('{}', 'lax $' ERROR ON ERROR)",
+            "JSON_VALUE('{}', 'lax $' DEFAULT 1 + 1 ON EMPTY)",
+            "JSON_VALUE('{}', 'lax $' DEFAULT x ON EMPTY)",
+            "JSON_VALUE('{}', 'lax $' DEFAULT MISSING ON ERROR)",
+            "JSON_VALUE('{}', 'lax $' DEFAULT [1] ON ERROR)",
+            "JSON_QUERY('{}', 'lax $' RETURNING JSON)",
+            "JSON_VALUE('{}', 'lax $' RETURNING JSON)",
+            "JSON_VALUE('{}', 'lax $' PASSING 1 AS a, 2 AS a)",
+            "JSON_QUERY('{}', 'lax $' RETURNING CLOB)",
+            "JSON_VALUE('{}', 'lax $' RETURNING CLOB(5))",
+            "JSON_VALUE('{}', 'lax $' RETURNING DECIMAL(38, 29))",
+            "JSON_VALUE('{}', 'lax $' RETURNING DECIMAL(39, 2))",
+            "JSON_VALUE('{}', 'lax $ ? (@ like_regex \"a\")')",
+        ] {
+            assert_eq!(json_code(text), FeatureNotSupported, "{text}");
+        }
+    }
+
+    // PLK's aReturningTypeThatIsNotAllowedIsACompileError.
+    #[test]
+    fn a_returning_type_that_is_not_allowed_is_type_unexpected() {
+        use partiql_json::JsonErrorCode::TypeUnexpected;
+        for text in [
+            "JSON_VALUE('{}', 'lax $' RETURNING BAG)",
+            "JSON_QUERY('{}', 'lax $' RETURNING INT)",
+            "JSON_QUERY('{}', 'lax $' RETURNING BOOLEAN)",
+            "JSON_VALUE('{}', 'lax $' RETURNING INTERVAL DAY)",
+            "JSON_VALUE('{}', 'lax $' RETURNING STRUCT)",
+            "JSON_VALUE('{}', 'lax $' RETURNING FOO)",
+            "JSON_VALUE('{}', 'lax $' RETURNING MAP<STRING, INT>)",
+            "JSON_QUERY(JSON('{}'), 'lax $' OMIT QUOTES)",
+        ] {
+            assert_eq!(json_code(text), TypeUnexpected, "{text}");
+        }
+        // PLK's omitQuotesWithAStringResultIsFine.
+        for text in [
+            "JSON_QUERY('{}', 'lax $' OMIT QUOTES)",
+            "JSON_QUERY(JSON('{}'), 'lax $' RETURNING STRING OMIT QUOTES)",
+            "JSON_QUERY(x, 'lax $' OMIT QUOTES)",
+        ] {
+            lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        }
+    }
+
+    // A precision or length of 0, or a scale above the precision, is INTERNAL_ERROR, and a length above the text
+    // limit is JSON_LIMIT_EXCEEDED.
+    #[test]
+    fn returning_parameters_are_checked() {
+        use partiql_json::JsonErrorCode::{InternalError, JsonLimitExceeded};
+        for (text, code) in [
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING DECIMAL(0))",
+                InternalError,
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING DECIMAL(2, 3))",
+                InternalError,
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING CHAR(20000001))",
+                JsonLimitExceeded,
+            ),
+            (
+                "JSON_QUERY('{}', 'lax $' RETURNING VARCHAR(20000001))",
+                JsonLimitExceeded,
+            ),
+        ] {
+            assert_eq!(json_code(text), code, "{text}");
+        }
+        lower("JSON_VALUE('{}', 'lax $' RETURNING CHAR(20000000))").unwrap();
+    }
+
+    // PLK's aDefaultThatIsNotAValueOfTheTypeIsACompileError and aDefaultCastFailsAtCompileTime.
+    #[test]
+    fn a_default_that_fails_its_cast_is_a_compile_error() {
+        use partiql_json::JsonErrorCode::{
+            InvalidCharValueForCast, NumericValueOutOfRange, UndefinedCast,
+        };
+        for (text, code) in [
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING INT DEFAULT 'x' ON EMPTY)",
+                InvalidCharValueForCast,
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING BOOLEAN DEFAULT 'maybe' ON ERROR)",
+                InvalidCharValueForCast,
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING TINYINT DEFAULT 300 ON EMPTY)",
+                NumericValueOutOfRange,
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING DATE DEFAULT '2024-01-01' ON EMPTY)",
+                UndefinedCast,
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING INT DEFAULT INTERVAL '1' DAY ON EMPTY)",
+                UndefinedCast,
+            ),
+        ] {
+            assert_eq!(json_code(text), code, "{text}");
+        }
+        // The message names the code's cause, not the literal.
+        let message = errors("JSON_VALUE('{}', 'lax $' RETURNING INT DEFAULT 'secret' ON EMPTY)")
+            [0]
+        .to_string();
+        assert!(!message.contains("secret"), "{message}");
+    }
+
+    #[test]
+    fn defaults_are_cast_when_the_query_compiles() {
+        use partiql_logical::{JsonValueOn, Lit};
+        use rust_decimal::Decimal;
+        let on_empty = |text: &str| match json_op(text) {
+            JsonExpr::Value(v) => v.on_empty,
+            other => panic!("{other:?}"),
+        };
+        for (text, expected) in [
+            (
+                "JSON_VALUE('{}', 'lax $' DEFAULT 'none' ON EMPTY)",
+                JsonValueOn::Default(Lit::String("none".into())),
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' DEFAULT 7 ON EMPTY)",
+                JsonValueOn::Default(Lit::String("7".into())),
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING DECIMAL(5, 2) DEFAULT 1.5 ON EMPTY)",
+                JsonValueOn::Default(Lit::Decimal(Decimal::new(150, 2))),
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING DOUBLE PRECISION DEFAULT -2 ON EMPTY)",
+                JsonValueOn::Default(Lit::Double((-2.0).into())),
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING CHAR(3) DEFAULT 'a' ON EMPTY)",
+                JsonValueOn::Default(Lit::String("a  ".into())),
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING INT DEFAULT NULL ON EMPTY)",
+                JsonValueOn::Null,
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING INT DEFAULT 'null.int' ON EMPTY)",
+                JsonValueOn::Null,
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING STRING DEFAULT DATE '2024-01-31' ON EMPTY)",
+                JsonValueOn::Default(Lit::String("2024-01-31".into())),
+            ),
+        ] {
+            assert_eq!(on_empty(text), expected, "{text}");
+        }
+        // A TIME cast to a TIMESTAMP takes today's date in UTC.
+        let JsonValueOn::Default(Lit::DateTime(ts)) = on_empty(
+            "JSON_VALUE('{}', 'lax $' RETURNING TIMESTAMP DEFAULT TIME '12:00:00' ON EMPTY)",
+        ) else {
+            panic!()
+        };
+        let printed = format!("{ts:?}");
+        assert!(printed.contains("12:00"), "{printed}");
+    }
+
+    // A deserialized plan is checked again; a node lowering built passes.
+    #[test]
+    fn validate_checks_each_node() {
+        use partiql_logical::{JsonPathPlan, JsonValueOn, Lit, SqlJsonType};
+        for text in [
+            "JSON_VALUE('{}', 'lax $.a + $b' PASSING 1 AS b RETURNING INT DEFAULT 2 ON EMPTY)",
+            "JSON_QUERY('{}', 'lax $' RETURNING VARCHAR(3) WITH WRAPPER)",
+            "JSON_EXISTS('{}', 'lax $v' PASSING 1 AS v TRUE ON ERROR)",
+            "JSON('{}')",
+        ] {
+            json_op(text)
+                .validate()
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
+        }
+        let JsonExpr::Value(v) =
+            json_op("JSON_VALUE('{}', 'lax $.a + $b' PASSING 1 AS b, 2 AS c RETURNING INT)")
+        else {
+            panic!()
+        };
+        let mut bad = v.clone();
+        bad.api.path.slots = vec![1];
+        assert!(JsonExpr::Value(bad).validate().is_err());
+        // A path whose variable has no PASSING argument.
+        let mut bad = v.clone();
+        bad.api.path = JsonPathPlan::compile("lax $d", &["d"]).unwrap();
+        assert!(JsonExpr::Value(bad).validate().is_err());
+        let mut bad = v.clone();
+        bad.api.passing[0].name = "c".into();
+        assert!(JsonExpr::Value(bad).validate().is_err());
+        let mut bad = v.clone();
+        bad.on_empty = JsonValueOn::Default(Lit::String("x".into()));
+        assert!(JsonExpr::Value(bad).validate().is_err());
+        let mut bad = v.clone();
+        bad.on_error = JsonValueOn::Default(Lit::Null);
+        assert!(JsonExpr::Value(bad).validate().is_err());
+        let mut bad = v.clone();
+        bad.returning = SqlJsonType::Char(20_000_001);
+        assert!(JsonExpr::Value(bad).validate().is_err());
+    }
+
+    // A query operator reports one error, the first in PLK's order.
+    #[test]
+    fn one_error_per_operator_in_plks_order() {
+        use partiql_json::JsonErrorCode::{FeatureNotSupported, InvalidJsonPath, TypeUnexpected};
+        for (text, code) in [
+            // RETURNING before the path
+            (
+                "JSON_VALUE(1, 'lax $.' RETURNING JSON ERROR ON ERROR)",
+                FeatureNotSupported,
+            ),
+            ("JSON_QUERY(1, 'lax $.' RETURNING INT)", TypeUnexpected),
+            // the path before the behaviors and the input
+            ("JSON_VALUE(1, 'lax $.' ERROR ON ERROR)", InvalidJsonPath),
+            // the behaviors before the input
+            (
+                "JSON_EXISTS(1, 'lax $' ERROR ON ERROR)",
+                FeatureNotSupported,
+            ),
+            ("JSON_VALUE(1, 'lax $')", TypeUnexpected),
+        ] {
+            assert_eq!(json_code(text), code, "{text}");
+        }
+        // Two operators report one error each.
+        let errs = errors(
+            "SELECT JSON_VALUE(1, 'lax $') AS a, JSON_EXISTS('1', 'lax $.') AS b FROM <<1>> AS t",
+        );
+        assert_eq!(errs.len(), 2, "{errs:?}");
     }
 }

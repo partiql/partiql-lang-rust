@@ -42,7 +42,7 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
 | `plk-lacks-feature` | 13 | PLK 1.9.0 lacks the feature, so it fails to parse (UNEXPECTED_TOKEN) or to find a function (FUNCTION_NOT_FOUND) |
 | `plk-cast-bug` | 1 | `CAST(x AS JSON)` fails with INTERNAL_ERROR at compile time for every `x`, a PLK bug |
 
-`plr-accidental` marks the 23 rows PLR passes without supporting what they test:
+`plr-accidental` marks the 27 rows PLR passes without supporting what they test:
 - 9 static-analysis cases. PLK's runner does not run `fail/`, so they can't be `target` rows. "JSON(...) rejects an
   INT" passes for the reason it tests: lowering reports TYPE_UNEXPECTED, as PLK does. The other 8 pass because
   lowering fails on a function, a `CAST` or a clause PLR does not know.
@@ -52,6 +52,9 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
   "index that is not a number gives NULL", "a step on a value whose type is not known follows each row" and "no
   member on a value whose type is not known gives NULL", in both modes. The VM passes the last two, whose values of
   type JSON come from the environment.
+- 4 strict EvaluationFail `target` rows, on both engines, pass because neither engine runs `JSON_VALUE`,
+  `JSON_QUERY` or `JSON_EXISTS` yet and both refuse the plan: "input whose type is not known and is not a string or
+  JSON" for each operator, and "json FROM over a value that is not an array".
 
 `plk-parity-drop` marks 6 static-analysis rows that PLR passed only by accident and now fails, because PLR follows
 PLK 1.9.0, which compiles them: `CAST` from JSON to STRING (a warning on PLK), and the `COALESCE`, `CASE`, `NULLIF`,
@@ -76,8 +79,8 @@ passes whether PLR returns NULL or MISSING. When either side holds JSON, `result
 |---|---|
 | All rows | 479 |
 | PLK passes | 225 |
-| PLR passes, legacy | 102 |
-| PLR passes, VM | 24 |
+| PLR passes, legacy | 106 |
+| PLR passes, VM | 28 |
 
 The EvaluationFail cases PLK passes, by error code:
 

@@ -50,7 +50,7 @@ eval/primitives/json/accessor.ion	json accessor no member on a value whose type 
 eval/primitives/json/clauses.ion	json FROM iterates an SQL/JSON array	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/clauses.ion	json FROM iterates an SQL/JSON array	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/clauses.ion	json FROM over a value that is not an array	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/clauses.ion	json FROM over a value that is not an array	strict	fail	pass	TYPE_UNEXPECTED	runtime	fail	fail	target
+eval/primitives/json/clauses.ion	json FROM over a value that is not an array	strict	fail	pass	TYPE_UNEXPECTED	runtime	pass	pass	target,plr-accidental
 eval/primitives/json/clauses.ion	json WHERE an SQL/JSON true leaves the row out	permissive	success	pass	-	-	pass	fail	target
 eval/primitives/json/clauses.ion	json WHERE an SQL/JSON true leaves the row out	strict	success	pass	-	-	pass	fail	target
 eval/primitives/json/clauses.ion	json HAVING an SQL/JSON true leaves the group out	permissive	success	pass	-	-	pass	fail	target
@@ -312,7 +312,7 @@ eval/primitives/json/query-operators.ion	json value NULL input	strict	success	pa
 eval/primitives/json/query-operators.ion	json value MISSING input	permissive	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json value MISSING input	strict	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json value input whose type is not known and is not a string or JSON	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/query-operators.ion	json value input whose type is not known and is not a string or JSON	strict	fail	pass	FUNCTION_TYPE_MISMATCH	runtime	fail	fail	target
+eval/primitives/json/query-operators.ion	json value input whose type is not known and is not a string or JSON	strict	fail	pass	FUNCTION_TYPE_MISMATCH	runtime	pass	pass	target,plr-accidental
 eval/primitives/json/query-operators.ion	json query JSON input returns JSON	permissive	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json query JSON input returns JSON	strict	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json query string input returns a STRING	permissive	success	pass	-	-	fail	fail	target
@@ -364,7 +364,7 @@ eval/primitives/json/query-operators.ion	json query NULL input	strict	success	pa
 eval/primitives/json/query-operators.ion	json query MISSING input	permissive	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json query MISSING input	strict	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json query input whose type is not known and is not a string or JSON	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/query-operators.ion	json query input whose type is not known and is not a string or JSON	strict	fail	pass	FUNCTION_TYPE_MISMATCH	runtime	fail	fail	target
+eval/primitives/json/query-operators.ion	json query input whose type is not known and is not a string or JSON	strict	fail	pass	FUNCTION_TYPE_MISMATCH	runtime	pass	pass	target,plr-accidental
 eval/primitives/json/query-operators.ion	json exists a member holding SQL/JSON null	permissive	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json exists a member holding SQL/JSON null	strict	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json exists no member	permissive	success	pass	-	-	fail	fail	target
@@ -384,7 +384,7 @@ eval/primitives/json/query-operators.ion	json exists NULL input	strict	success	p
 eval/primitives/json/query-operators.ion	json exists MISSING input	permissive	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json exists MISSING input	strict	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json exists input whose type is not known and is not a string or JSON	permissive	success	pass	-	-	fail	fail	target
-eval/primitives/json/query-operators.ion	json exists input whose type is not known and is not a string or JSON	strict	fail	pass	FUNCTION_TYPE_MISMATCH	runtime	fail	fail	target
+eval/primitives/json/query-operators.ion	json exists input whose type is not known and is not a string or JSON	strict	fail	pass	FUNCTION_TYPE_MISMATCH	runtime	pass	pass	target,plr-accidental
 eval/primitives/json/query-operators.ion	json passing a number	permissive	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json passing a number	strict	success	pass	-	-	fail	fail	target
 eval/primitives/json/query-operators.ion	json passing a string	permissive	success	pass	-	-	fail	fail	target

@@ -16,10 +16,17 @@
 mod util;
 
 pub mod graph;
+mod json;
 
 use ordered_float::OrderedFloat;
 use partiql_common::catalog::ObjectId;
 use partiql_value::{BindingsName, DateTime, Interval};
+
+pub use json::{
+    cast_default, IntWidth, JsonApiExpr, JsonExistsExpr, JsonExistsOn, JsonPassingExpr, JsonPath,
+    JsonPathPlan, JsonPlanError, JsonQueryExpr, JsonQueryOn, JsonQuotes, JsonValueExpr,
+    JsonValueOn, JsonWrapper, SqlJsonType,
+};
 /// # Examples
 /// ```
 /// use partiql_logical::{BinaryOp, BindingsOp, LogicalPlan, PathComponent, ProjectValue, Scan, ValueExpr, VarRefType};
@@ -700,6 +707,12 @@ impl OverlapsExpr {
 pub enum JsonExpr {
     /// `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])`
     Parse(JsonParseExpr),
+    /// `JSON_VALUE(...)`
+    Value(Box<JsonValueExpr>),
+    /// `JSON_QUERY(...)`
+    Query(Box<JsonQueryExpr>),
+    /// `JSON_EXISTS(...)`
+    Exists(Box<JsonExistsExpr>),
 }
 
 /// `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])`, SQL:2023's `<JSON parse>` (Subclause 6.40), which

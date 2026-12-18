@@ -108,6 +108,22 @@ where
 /// expressions. The lexer can't tell a `JSON(` that the grammar reads as a call, so
 /// `JSON(SELECT format json)` joins `FORMAT JSON` and is a syntax error; write
 /// `JSON(SELECT format AS json)`.
+///
+/// For `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` (SQL:2023 §6.28, §6.35 and §8.23) it joins an
+/// unquoted name and the `(` after it into [`Token::JsonValueParen`], [`Token::JsonQueryParen`]
+/// or [`Token::JsonExistsParen`], where `JSON(` may join. Directly inside that `(`, a `,` and a
+/// string literal join into [`Token::JsonPath`] when `)` or a clause follows the literal, so
+/// any other second argument leaves an ordinary call, as in PLK. After the path, it joins each
+/// clause word where the clause may start:
+/// - `PASSING` directly after the path;
+/// - `RETURNING`, `DEFAULT`, `FORMAT JSON`, and the behaviors `ERROR`, `EMPTY ARRAY`,
+///   `EMPTY OBJECT` and `UNKNOWN` before `ON`, only after a token that ends an operand or a
+///   clause, so `DEFAULT error ON EMPTY` and `PASSING returning AS v` keep the names;
+/// - `ON EMPTY` and `ON ERROR`;
+/// - `WITH | WITHOUT ... WRAPPER` and `KEEP | OMIT QUOTES [ON SCALAR STRING]`, each a whole
+///   clause.
+///
+/// Before the path, `FORMAT JSON` joins after an operand, as it does after a `PASSING` value.
 pub(crate) struct KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
@@ -121,26 +137,52 @@ where
 /// Where the lexer is relative to the `JSON(...)` operators it has joined.
 #[derive(Debug, Default)]
 struct JsonContext {
-    /// The parenthesis depth, counting each `JsonParen` as a `(`.
+    /// The parenthesis depth, counting each joined operator `(` as a `(`.
     depth: usize,
-    /// The depth just inside each open `JsonParen`, innermost last.
-    open: Vec<usize>,
+    /// The depth just inside each open operator, innermost last, with its kind.
+    open: Vec<(usize, JsonFrame)>,
     /// Whether the last token was `INTO`, so a table name comes next.
     after_into: bool,
+    /// Whether the last token ends an operand or a clause, so a clause of a query operator may
+    /// start next.
+    after_operand: bool,
+    /// Whether the last token was [`Token::JsonPath`].
+    after_path: bool,
+}
+
+/// The kind of an open `JSON(...)` operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonFrame {
+    /// `JSON(`.
+    Parse,
+    /// `JSON_VALUE(`, `JSON_QUERY(` or `JSON_EXISTS(`; `clauses` once its path is read.
+    Query { clauses: bool },
 }
 
 impl JsonContext {
     /// Records `tok`, the token just returned.
     fn observe(&mut self, tok: &Token<'_>) {
         self.after_into = matches!(tok, Token::Into);
+        self.after_path = matches!(tok, Token::JsonPath(_));
+        self.after_operand = ends_operand(tok);
         match tok {
             Token::OpenParen => self.depth += 1,
             Token::JsonParen(_) => {
                 self.depth += 1;
-                self.open.push(self.depth);
+                self.open.push((self.depth, JsonFrame::Parse));
+            }
+            Token::JsonValueParen(_) | Token::JsonQueryParen(_) | Token::JsonExistsParen(_) => {
+                self.depth += 1;
+                self.open
+                    .push((self.depth, JsonFrame::Query { clauses: false }));
+            }
+            Token::JsonPath(_) => {
+                if let Some((_, JsonFrame::Query { clauses })) = self.open.last_mut() {
+                    *clauses = true;
+                }
             }
             Token::CloseParen => {
-                if self.open.last() == Some(&self.depth) {
+                if self.open.last().map(|(d, _)| *d) == Some(self.depth) {
                     self.open.pop();
                 }
                 self.depth = self.depth.saturating_sub(1);
@@ -151,8 +193,72 @@ impl JsonContext {
 
     /// Whether the next token is directly inside a `JSON(`, not nested in another `(`.
     fn in_operator(&self) -> bool {
-        self.depth > 0 && self.open.last() == Some(&self.depth)
+        self.depth > 0 && self.open.last() == Some(&(self.depth, JsonFrame::Parse))
     }
+
+    /// Whether the next token is directly inside a `JSON_VALUE(`, `JSON_QUERY(` or
+    /// `JSON_EXISTS(`, and whether its path has been read.
+    fn in_query_operator(&self) -> Option<bool> {
+        match self.open.last() {
+            Some((d, JsonFrame::Query { clauses })) if self.depth > 0 && *d == self.depth => {
+                Some(*clauses)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The joined `(` token of a query operator named `id`, if it names one.
+fn query_operator_paren(id: &str) -> Option<Token<'_>> {
+    if id.eq_ignore_ascii_case("json_value") {
+        Some(Token::JsonValueParen(id))
+    } else if id.eq_ignore_ascii_case("json_query") {
+        Some(Token::JsonQueryParen(id))
+    } else if id.eq_ignore_ascii_case("json_exists") {
+        Some(Token::JsonExistsParen(id))
+    } else {
+        None
+    }
+}
+
+/// Whether `tok` can end an operand or a clause of a query operator, so that the words of the
+/// next clause may follow it: a name, a literal, a closing bracket, a type word, or a joined
+/// clause.
+fn ends_operand(tok: &Token<'_>) -> bool {
+    matches!(
+        tok,
+        Token::UnquotedIdent(_)
+            | Token::QuotedIdent(_)
+            | Token::Int(_)
+            | Token::Real(_)
+            | Token::ExpReal(_)
+            | Token::String(_)
+            | Token::EmbeddedDocQuote
+            | Token::EmptyEmbeddedDocQuote
+            | Token::CloseParen
+            | Token::CloseSquare
+            | Token::CloseCurly
+            | Token::CloseDblAngle
+            | Token::GreaterThan
+            | Token::Null
+            | Token::Missing
+            | Token::True
+            | Token::False
+            | Token::Date
+            | Token::Time
+            | Token::Timestamp
+            | Token::Zone
+            | Token::Any(_)
+            | Token::JsonPath(_)
+            | Token::FormatJson
+            | Token::OnEmpty
+            | Token::OnError
+            | Token::WithoutWrapper
+            | Token::WithConditionalWrapper
+            | Token::WithUnconditionalWrapper
+            | Token::KeepQuotes
+            | Token::OmitQuotes
+    )
 }
 
 /// The property graph DDL statement being lexed, if any.
@@ -253,7 +359,11 @@ impl DdlContext {
         }
         match tok {
             Token::Semicolon if self.depth == 0 => *self = DdlContext::default(),
-            Token::OpenParen | Token::JsonParen(_) => {
+            Token::OpenParen
+            | Token::JsonParen(_)
+            | Token::JsonValueParen(_)
+            | Token::JsonQueryParen(_)
+            | Token::JsonExistsParen(_) => {
                 self.depth += 1;
                 if self.depth == 1 {
                     self.prev = Some(DdlPrev::OpenParen);
@@ -555,6 +665,201 @@ where
         Some(Ok((start, joined, end)))
     }
 
+    /// The words of `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` next, as one token, when they
+    /// are in their keyword position. The type's documentation lists the positions.
+    fn join_json_query(&mut self) -> Option<LexResult<'input>> {
+        let (joined, count) = match self.peek(0) {
+            Some(Ok((_, Token::UnquotedIdent(id), _))) => {
+                let id: &'input str = id;
+                if let Some(joined) = query_operator_paren(id) {
+                    if !self.peek_is(1, |t| matches!(t, Token::OpenParen))
+                        || !self.json_paren_allowed()
+                    {
+                        return None;
+                    }
+                    (joined, 2)
+                } else {
+                    self.query_clause_word(id)?
+                }
+            }
+            Some(Ok((_, Token::Comma, _))) => {
+                if self.json.in_query_operator() != Some(false) {
+                    return None;
+                }
+                let path = match self.peek(1) {
+                    Some(Ok((_, Token::String(s), _))) => *s,
+                    _ => return None,
+                };
+                if !self.clause_starts(2) {
+                    return None;
+                }
+                (Token::JsonPath(path), 2)
+            }
+            Some(Ok((_, Token::On, _))) => {
+                if self.json.in_query_operator() != Some(true) {
+                    return None;
+                }
+                match self.peek_word(1) {
+                    Some(w) if w.eq_ignore_ascii_case("empty") => (Token::OnEmpty, 2),
+                    Some(w) if w.eq_ignore_ascii_case("error") => (Token::OnError, 2),
+                    _ => return None,
+                }
+            }
+            Some(Ok((_, Token::With | Token::Without, _))) => {
+                if self.json.in_query_operator() != Some(true) {
+                    return None;
+                }
+                self.wrapper_clause()?
+            }
+            Some(Ok((_, Token::Keep, _))) => {
+                if self.json.in_query_operator() != Some(true) {
+                    return None;
+                }
+                self.quotes_clause(Token::KeepQuotes)?
+            }
+            _ => return None,
+        };
+        self.take_joined(joined, count)
+    }
+
+    /// The clause word `id`, the next item, as a token with the number of items it takes, when
+    /// it is in its keyword position inside a query operator.
+    fn query_clause_word(&mut self, id: &'input str) -> Option<(Token<'input>, usize)> {
+        let clauses = self.json.in_query_operator()?;
+        let is = |w: &str| id.eq_ignore_ascii_case(w);
+        let next_is = |this: &mut Self, i: usize, w: &str| {
+            this.peek_word(i)
+                .is_some_and(|word| word.eq_ignore_ascii_case(w))
+        };
+        let operand = self.json.after_operand;
+        if is("format") {
+            return (operand && next_is(self, 1, "json")).then_some((Token::FormatJson, 2));
+        }
+        if !clauses {
+            return None;
+        }
+        if is("passing") {
+            return self.json.after_path.then_some((Token::Passing, 1));
+        }
+        if is("omit") {
+            return self.quotes_clause(Token::OmitQuotes);
+        }
+        if !operand {
+            return None;
+        }
+        let before_on = |this: &mut Self, i: usize, words: &[&str]| {
+            this.peek_is(i, |t| matches!(t, Token::On))
+                && words.iter().any(|w| next_is(this, i + 1, w))
+        };
+        if is("returning") {
+            Some((Token::Returning, 1))
+        } else if is("default") {
+            Some((Token::Default, 1))
+        } else if is("error") {
+            before_on(self, 1, &["empty", "error"]).then_some((Token::JsonError, 1))
+        } else if is("unknown") {
+            before_on(self, 1, &["error"]).then_some((Token::JsonUnknown, 1))
+        } else if is("empty") {
+            let joined = if next_is(self, 1, "array") {
+                Token::JsonEmptyArray
+            } else if next_is(self, 1, "object") {
+                Token::JsonEmptyObject
+            } else {
+                return None;
+            };
+            before_on(self, 2, &["empty", "error"]).then_some((joined, 2))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the `i`th upcoming item can start a clause of a query operator, or is its `)`.
+    fn clause_starts(&mut self, i: usize) -> bool {
+        match self.peek(i) {
+            Some(Ok((
+                _,
+                Token::CloseParen
+                | Token::Null
+                | Token::True
+                | Token::False
+                | Token::With
+                | Token::Without
+                | Token::Keep,
+                _,
+            ))) => true,
+            Some(Ok((_, Token::UnquotedIdent(w), _))) => [
+                "passing",
+                "returning",
+                "default",
+                "error",
+                "empty",
+                "unknown",
+                "omit",
+            ]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)),
+            _ => false,
+        }
+    }
+
+    /// With `WITH` or `WITHOUT` next, `WITHOUT [ARRAY] WRAPPER` or
+    /// `WITH [CONDITIONAL | UNCONDITIONAL] [ARRAY] WRAPPER` as a token and its item count.
+    fn wrapper_clause(&mut self) -> Option<(Token<'input>, usize)> {
+        let with = matches!(self.peek(0), Some(Ok((_, Token::With, _))));
+        let word = |this: &mut Self, i: usize, w: &str| {
+            this.peek_word(i)
+                .is_some_and(|word| word.eq_ignore_ascii_case(w))
+        };
+        let mut i = 1;
+        let mut joined = if with {
+            Token::WithUnconditionalWrapper
+        } else {
+            Token::WithoutWrapper
+        };
+        if with && word(self, i, "conditional") {
+            joined = Token::WithConditionalWrapper;
+            i += 1;
+        } else if with && word(self, i, "unconditional") {
+            i += 1;
+        }
+        if word(self, i, "array") {
+            i += 1;
+        }
+        word(self, i, "wrapper").then_some((joined, i + 1))
+    }
+
+    /// With `KEEP` or `omit` next, `KEEP | OMIT QUOTES [ON SCALAR STRING]` as `joined` and its
+    /// item count.
+    fn quotes_clause(&mut self, joined: Token<'input>) -> Option<(Token<'input>, usize)> {
+        let word = |this: &mut Self, i: usize, w: &str| {
+            this.peek_word(i)
+                .is_some_and(|word| word.eq_ignore_ascii_case(w))
+        };
+        if !word(self, 1, "quotes") {
+            return None;
+        }
+        let scalar = self.peek_is(2, |t| matches!(t, Token::On))
+            && word(self, 3, "scalar")
+            && word(self, 4, "string");
+        Some((joined, if scalar { 5 } else { 2 }))
+    }
+
+    /// The next `count` items as one `joined` token, spanning them.
+    fn take_joined(&mut self, joined: Token<'input>, count: usize) -> Option<LexResult<'input>> {
+        let start = match self.buffered.pop_front() {
+            Some(Ok((start, _, end))) => (start, end),
+            other => return other,
+        };
+        let (start, mut end) = start;
+        for _ in 1..count {
+            match self.buffered.pop_front() {
+                Some(Ok((_, _, e))) => end = e,
+                other => return other,
+            }
+        }
+        Some(Ok((start, joined, end)))
+    }
+
     /// The grammar rules for `CREATE TABLE` and `INSERT INTO` point here: a new rule that puts a
     /// name before `(` needs a case below.
     ///
@@ -622,6 +927,9 @@ where
 {
     /// The next item, with `IS [NOT] ...` and `IGNORE | RESPECT NULLS` joined.
     fn next_joined(&mut self) -> Option<LexResult<'input>> {
+        if let Some(joined) = self.join_json_query() {
+            return Some(joined);
+        }
         if let Some(joined) = self.join_json() {
             return Some(joined);
         }
