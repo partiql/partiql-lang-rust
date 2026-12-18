@@ -51,9 +51,10 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
 One more PLR pass is real: "json accessor a string is not parsed" in permissive mode, a path step on a string, which
 gives MISSING. The legacy engine and the VM pass the same 18 rows.
 
-The matcher counts a top-level MISSING as equal to an expected `null` in every case, not only the JSON ones
-(`tests/test_value.rs`). So a row that expects `null` passes whether PLR returns NULL or MISSING, until the matcher
-tells them apart.
+When neither the result nor the expected value holds a value of type JSON, the matcher counts MISSING as equal to
+an expected `null`, at the top and nested (`tests/test_value.rs`). So a row that expects `null` with no `$json`
+passes whether PLR returns NULL or MISSING. When either side holds JSON, `result_matches` (a port of PLK's
+`ResultMatch.kt`) keeps NULL and MISSING apart at every depth.
 
 ## Totals
 
