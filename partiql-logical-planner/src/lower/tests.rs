@@ -1772,18 +1772,6 @@ fn graph_aggregates_lower_to_collection_aggregates() {
 
 // --- `JSON(...)` (EXPERIMENTAL) ---
 
-// The parser reads `JSON(...)`, but lowering does not support it yet.
-#[test]
-fn json_parse_is_not_yet_implemented() {
-    for expr in [
-        "JSON('{}')",
-        "JSON('{}' FORMAT JSON WITH UNIQUE KEYS)",
-        "JSON('{}').a",
-    ] {
-        assert_eq!(nyi_message(expr), "JSON(...)", "{expr}");
-    }
-}
-
 // The other shapes of `json(...)` are calls, and no built-in function is named `json`.
 #[test]
 fn other_json_shapes_are_calls() {

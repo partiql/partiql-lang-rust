@@ -47,8 +47,12 @@ const PLK_CODES: &[&str] = &[
     "NUMERIC_VALUE_OUT_OF_RANGE",
 ];
 
-/// A case PLR passes today without supporting JSON.
+/// A case PLR passes without supporting what it tests.
 const PLR_ACCIDENTAL: &str = "plr-accidental";
+
+/// A case PLR passed only by accident and now fails, because PLR follows PLK 1.9.0, which also fails it. The owner
+/// allows these drops as an exception to the rule that a change never drops an accidental pass.
+const PLK_PARITY_DROP: &str = "plk-parity-drop";
 
 /// The totals in the README. A PR that changes a row updates both.
 const COUNTS: &[(&str, usize)] = &[
@@ -58,9 +62,10 @@ const COUNTS: &[(&str, usize)] = &[
     ("note plk-refusal", 11),
     ("note plk-lacks-feature", 13),
     ("note plk-cast-bug", 1),
-    ("note plr-accidental", 17),
-    ("legacy pass", 18),
-    ("vm pass", 18),
+    ("note plr-accidental", 23),
+    ("note plk-parity-drop", 6),
+    ("legacy pass", 102),
+    ("vm pass", 24),
     ("code FEATURE_NOT_SUPPORTED compile", 10),
     ("code FEATURE_NOT_SUPPORTED runtime", 1),
     ("code UNEXPECTED_TOKEN compile", 10),
@@ -202,7 +207,8 @@ fn check_row(cols: &[&str]) -> Result<Vec<String>, String> {
     };
     let not_target = |n: &str| PLK_NOT_TARGET.iter().find(|(name, _)| *name == n);
     for n in &notes {
-        if *n != TARGET && *n != PLR_ACCIDENTAL && not_target(n).is_none() {
+        if *n != TARGET && *n != PLR_ACCIDENTAL && *n != PLK_PARITY_DROP && not_target(n).is_none()
+        {
             return Err(format!("unknown note `{n}`"));
         }
     }
@@ -230,6 +236,11 @@ fn check_row(cols: &[&str]) -> Result<Vec<String>, String> {
     let accidental = notes.contains(&PLR_ACCIDENTAL);
     if accidental && !plr_pass {
         return Err(format!("`{PLR_ACCIDENTAL}` is only for a case PLR passes"));
+    }
+    if notes.contains(&PLK_PARITY_DROP) && (plr_pass || *plk == "pass") {
+        return Err(format!(
+            "`{PLK_PARITY_DROP}` is only for a case that neither PLR nor PLK passes"
+        ));
     }
     if plr_pass && !accidental && !notes.contains(&TARGET) {
         return Err(format!(

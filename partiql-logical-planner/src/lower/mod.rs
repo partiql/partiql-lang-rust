@@ -8,6 +8,7 @@
 mod cast;
 mod datetime;
 mod expr;
+mod json;
 mod literal;
 mod scope;
 #[cfg(test)]
