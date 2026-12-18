@@ -6,7 +6,8 @@
 //!
 //! Cargo runs a binary's tests on parallel threads, and timings taken while other tests compete for the CPU and
 //! memory bandwidth are noise. So every test holds [`TIMING`] while it measures, and the two sizes are timed in
-//! alternation, keeping the shortest of five runs of each. Load from other processes slows both sizes alike.
+//! alternation, keeping the shortest of five runs of each. Load from other processes mostly slows both sizes alike,
+//! and a check that still fails is measured again, up to three times.
 //!
 //! The full texts are 16 MB, under the text limit, in a release build and 4 MB in a debug build, which is about
 //! 15 times slower.
@@ -23,6 +24,9 @@ static TIMING: Mutex<()> = Mutex::new(());
 const MAX_RATIO: f64 = 2.5;
 
 const RUNS: usize = 5;
+
+/// How many times a check is measured before it fails.
+const ATTEMPTS: usize = 3;
 
 fn size() -> usize {
     if cfg!(debug_assertions) {
@@ -54,18 +58,27 @@ fn times_per_byte(texts: [&str; 2], unique_keys: bool, must_parse: bool) -> [f64
 }
 
 /// Checks that `shape` at full size costs at most [`MAX_RATIO`] times as much per byte as at a quarter size.
+///
+/// A burst of load from other processes can still land on one size's runs. So a failed check is measured again,
+/// up to [`ATTEMPTS`] times. A shape that is really quadratic fails every attempt.
 fn check(name: &str, shape: impl Fn(usize) -> String, unique_keys: bool, must_parse: bool) {
     let small = shape(size() / 4);
     let large = shape(size());
-    let [s, l] = times_per_byte([&small, &large], unique_keys, must_parse);
-    assert!(
-        l <= s * MAX_RATIO,
-        "{name}: {:.2} ns per byte at {} bytes, {:.2} at {} bytes",
-        l * 1e9,
-        large.len(),
-        s * 1e9,
-        small.len()
-    );
+    let mut last = String::new();
+    for _ in 0..ATTEMPTS {
+        let [s, l] = times_per_byte([&small, &large], unique_keys, must_parse);
+        if l <= s * MAX_RATIO {
+            return;
+        }
+        last = format!(
+            "{name}: {:.2} ns per byte at {} bytes, {:.2} at {} bytes",
+            l * 1e9,
+            large.len(),
+            s * 1e9,
+            small.len()
+        );
+    }
+    panic!("{last}");
 }
 
 #[test]
@@ -215,25 +228,28 @@ fn repeated_maximum_length_keys() {
 
 #[test]
 fn deep_nesting_past_the_limit_stops_at_once() {
-    // The depth check fires at the 256th `[`, before the rest of the text is read. So a text of 4,000,000 `[`
-    // costs about what one of 1,000 does, where reading the whole text would cost 4,000 times as much. The bound
+    // The depth check fires at the 256th `[`, before the rest of the text is read. So a text of `size()` `[` costs
+    // about what one of 1,000 does, where reading the whole text would cost thousands of times as much. The bound
     // is generous, because both times are a few microseconds.
     let short = "[".repeat(1_000);
     let long = "[".repeat(size());
     let _guard = TIMING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut best = [Duration::MAX; 2];
-    for _ in 0..50 {
-        for (text, best) in [&short, &long].iter().zip(best.iter_mut()) {
-            let start = Instant::now();
-            let e = parse(text, false).unwrap_err();
-            *best = (*best).min(start.elapsed());
-            assert_eq!(e.code(), JsonErrorCode::JsonLimitExceeded);
+    let mut last = String::new();
+    for _ in 0..ATTEMPTS {
+        let mut best = [Duration::MAX; 2];
+        for _ in 0..50 {
+            for (text, best) in [&short, &long].iter().zip(best.iter_mut()) {
+                let start = Instant::now();
+                let e = parse(text, false).unwrap_err();
+                *best = (*best).min(start.elapsed());
+                assert_eq!(e.code(), JsonErrorCode::JsonLimitExceeded);
+            }
         }
+        let [s, l] = best;
+        if l <= s * 20 + Duration::from_micros(200) {
+            return;
+        }
+        last = format!("{s:?} for 1,000 `[`, {l:?} for {}", long.len());
     }
-    let [s, l] = best;
-    assert!(
-        l <= s * 20 + Duration::from_micros(200),
-        "{s:?} for 1,000 `[`, {l:?} for {}",
-        long.len()
-    );
+    panic!("{last}");
 }

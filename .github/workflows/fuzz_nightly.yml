@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [ fuzz_json_text, fuzz_json_text_oracle, fuzz_json_write, fuzz_path_compile ]
+        target: [ fuzz_json_text, fuzz_json_text_oracle, fuzz_json_write, fuzz_path_compile, fuzz_num_ops ]
     steps:
       - name: Git Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -49,7 +49,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           dict=()
-          if [ "$TARGET" != fuzz_path_compile ]; then dict=(-dict=fuzz/json.dict); fi
+          case "$TARGET" in fuzz_json_*) dict=(-dict=fuzz/json.dict) ;; esac
           cargo fuzz run -O "$TARGET" -- "${dict[@]}" -max_total_time=300 -timeout=10
       - name: Keep the crashing input
         if: failure()
