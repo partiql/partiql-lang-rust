@@ -1,0 +1,42 @@
+[package]
+name = "partiql-json"
+description = "SQL/JSON for PartiQL: the SQL/JSON path language (EXPERIMENTAL)"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+readme = "../README.md"
+keywords = ["sql", "json", "query", "partiql"]
+categories = ["database", "parser-implementations"]
+exclude = [
+    "**/.git/**",
+    "**/.github/**",
+    "fuzz/**",
+    "tests/data/**",
+    "tests/plk-oracle/**",
+]
+version.workspace = true
+edition.workspace = true
+
+[lib]
+bench = false
+
+[build-dependencies]
+lalrpop = "0.22"
+
+[dependencies]
+partiql-json-item = { path = "../partiql-json-item", version = "0.15.*" }
+
+lalrpop-util = "0.22"
+# `forbid_unsafe` makes logos generate code without `unsafe`, so the whole crate can forbid it.
+logos = { version = "0.15", features = ["forbid_unsafe"] }
+regex = "1.10"
+
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[features]
+default = []
+serde = ["dep:serde"]

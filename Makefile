@@ -13,6 +13,7 @@ test:
 	@echo "Running tests..."
 	cargo test --workspace
 	cargo test -p partiql-json-item --features serde
+	cargo test -p partiql-json --features serde
 	cargo test -p partiql-value --features serde
 
 fmt:

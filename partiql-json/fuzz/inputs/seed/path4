@@ -1,0 +1,1 @@
+lax $x[$y] ? (@ starts with $z && @ == $x)
