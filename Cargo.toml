@@ -25,6 +25,7 @@ members = [
     "partiql-graph",
     "partiql-ir",
     "partiql-irgen",
+    "partiql-json",
     "partiql-json-item",
     "partiql-parser",
     "partiql-rewriter",

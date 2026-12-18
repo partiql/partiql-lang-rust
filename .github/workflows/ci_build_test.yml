@@ -100,6 +100,8 @@ jobs:
         run: cargo test --verbose -p partiql-value --features serde
       - name: Cargo Test of partiql-json-item with serde
         run: cargo test --verbose -p partiql-json-item --features serde
+      - name: Cargo Test of partiql-json with serde
+        run: cargo test --verbose -p partiql-json --features serde
       - name: Cargo Test of experimental features (partiql-catalog typed module)
         run: cargo test --verbose -p partiql-catalog --features experimental
 

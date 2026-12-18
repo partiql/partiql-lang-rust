@@ -1,0 +1,1 @@
+lax $.decimal(5, 0x1)
