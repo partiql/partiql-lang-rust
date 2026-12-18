@@ -149,6 +149,8 @@ pub(crate) struct Lexeme {
 }
 
 /// The tokens logos matches. A callback returns the token it scanned, so one rule can make several kinds.
+// Several rules share one callback, which clippy reads as a repeated attribute.
+#[allow(clippy::duplicated_attributes)]
 #[derive(Logos, Debug, Clone, Copy, PartialEq, Eq)]
 enum Raw {
     // Whitespace is a token, dropped by `Lexer`, not a logos skip: a skip makes logos call itself again.

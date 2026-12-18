@@ -26,6 +26,7 @@ use super::{
 #[allow(clippy::arithmetic_side_effects)]
 #[allow(clippy::cast_possible_truncation)]
 #[allow(unused_variables)]
+#[allow(unreachable_code)] // the parser's error type is `Infallible`
 #[allow(unused_imports)]
 #[allow(dead_code)]
 #[allow(unused_extern_crates)]
