@@ -452,6 +452,18 @@ pub trait Visitor<'ast> {
     fn exit_overlaps(&mut self, _overlaps: &'ast ast::Overlaps) -> Traverse {
         Traverse::Continue
     }
+    fn enter_json_expr(&mut self, _json_expr: &'ast ast::JsonExpr) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_json_expr(&mut self, _json_expr: &'ast ast::JsonExpr) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_json_parse(&mut self, _json_parse: &'ast ast::JsonParse) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_json_parse(&mut self, _json_parse: &'ast ast::JsonParse) -> Traverse {
+        Traverse::Continue
+    }
     fn enter_in(&mut self, _in: &'ast ast::In) -> Traverse {
         Traverse::Continue
     }
