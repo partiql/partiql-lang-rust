@@ -7,9 +7,10 @@ use ion_rs_old::IonWriter;
 use partiql_extension_ion::decode::{IonDecodeError, IonDecoderBuilder, IonDecoderConfig};
 use partiql_extension_ion::Encoding;
 use partiql_value::{tuple, Value};
+use std::mem::{discriminant, Discriminant};
 
 /// Every top-level value of `ion`, decoded in `encoding`, from a text reader and from a binary reader. Both must
-/// give the same results.
+/// give the same values and the same kinds of error.
 fn decode_all(ion: &str, encoding: Encoding) -> Vec<Result<Value, IonDecodeError>> {
     let decode = |reader| -> Vec<_> {
         IonDecoderBuilder::new(IonDecoderConfig::default().with_mode(encoding))
@@ -34,8 +35,22 @@ fn decode_all(ion: &str, encoding: Encoding) -> Vec<Result<Value, IonDecodeError
             .build(binary.as_slice())
             .expect("reader"),
     );
-    assert_eq!(text, binary, "text and binary Ion decode differently");
+    // The two readers word some errors differently, so errors compare by kind.
+    assert_eq!(
+        shape(&text),
+        shape(&binary),
+        "text and binary Ion decode differently"
+    );
     text
+}
+
+fn shape(
+    results: &[Result<Value, IonDecodeError>],
+) -> Vec<Result<&Value, Discriminant<IonDecodeError>>> {
+    results
+        .iter()
+        .map(|r| r.as_ref().map_err(discriminant))
+        .collect()
 }
 
 /// Asserts that `ion` decodes to an error, then to `rest`, and then ends.
@@ -90,6 +105,7 @@ fn plain_ion_error_at_depth_1() {
             "[1, 99999999999999999999999, 7, 8]",
             "{a: 1, b: 99999999999999999999999, c: 7}",
             "[1, (a b), 7]",
+            "{a: 1, b: $0, c: 7}",
         ] {
             let ion = format!("{bad} 2 {{k: 3}}");
             assert_error_then(&ion, encoding, &after());
@@ -121,6 +137,11 @@ fn partiql_encoded_error_inside_container() {
         "{a: [$time::{hour: 1, minute: 2, bogus: 3}, 7], b: 8}",
         "$bag::[[$interval_dt::{days: 1, hours: sym}, 7], 8]",
         "$graph::{nodes: [{id: n1, labels: [\"a\", 1]}], edges: []}",
+        // valid Ion of the wrong shape, which the decoder reports as an `IonReaderError`
+        "$graph::{nodes: [{id: a}], edges: [{id: e, ends: ()}]}",
+        "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a ->)}]}",
+        "{a: [{b: $0}, 7], c: 8}",
+        "[1, {$0: 2}, 7]",
     ] {
         let ion = format!("{bad} 2 {{k: 3}}");
         assert_error_then(&ion, Encoding::PartiqlEncodedAsIon, &after());
@@ -147,6 +168,7 @@ fn error_in_the_last_value_ends_the_stream() {
 
 #[test]
 fn top_level_scalar_error_is_unchanged() {
+    assert_error_then("$0 2 {k: 3}", Encoding::Ion, &after());
     assert_error_then("99999999999999999999999 2 {k: 3}", Encoding::Ion, &after());
     assert_error_then(
         "$json::nan 2 {k: 3}",
@@ -211,5 +233,45 @@ fn bad_ion_after_a_decode_error_ends_the_stream() {
             matches!(results[1], Err(IonDecodeError::IonReaderError(_))),
             "{ion}: {results:?}"
         );
+    }
+}
+
+/// The decoder reports some valid Ion of the wrong shape as an `IonReaderError`. The reader is fine, so decoding goes
+/// on with the next top-level value.
+#[test]
+fn reader_error_for_valid_ion_recovers() {
+    for (encoding, bad) in [
+        (
+            Encoding::PartiqlEncodedAsIon,
+            "$graph::{nodes: [{id: a}], edges: [{id: e, ends: ()}]}",
+        ),
+        (Encoding::Ion, "{a: [{b: $0}, 7], c: 8}"),
+        (Encoding::Ion, "$0"),
+    ] {
+        let ion = format!("{bad} 2 {{k: 3}}");
+        let results = decode_all(&ion, encoding);
+        assert!(
+            matches!(results[0], Err(IonDecodeError::IonReaderError(_))),
+            "{ion}: {results:?}"
+        );
+        assert_eq!(
+            results[1..],
+            after().into_iter().map(Ok).collect::<Vec<_>>(),
+            "{ion}"
+        );
+    }
+}
+
+#[test]
+fn ended_stream_stays_ended() {
+    for ion in ["1", "1 ] 2", "[99999999999999999999999, ,] 2"] {
+        let reader = ion_rs_old::ReaderBuilder::new().build(ion).expect("reader");
+        let mut iter = IonDecoderBuilder::new(IonDecoderConfig::default())
+            .build(reader)
+            .expect("decoder");
+        while iter.next().is_some() {}
+        for _ in 0..3 {
+            assert!(iter.next().is_none(), "{ion}");
+        }
     }
 }

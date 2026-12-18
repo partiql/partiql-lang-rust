@@ -209,3 +209,18 @@ fn custom_ion_read_data_error_inside_a_container() {
     .into();
     assert_eq!(out, expected);
 }
+
+#[test]
+fn custom_ion_read_reader_error_inside_a_container() {
+    // The second value holds a symbol with no text, inside a list. The decoder reports it as an Ion reader error,
+    // which `read_ion` treats as an error for the whole read, not for one row.
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("resources/test/read_ion_symbol_no_text.ion");
+    let path = path.as_path().display();
+
+    let query = format!("SELECT fel.Program FROM read_ion('{path}') AS fel");
+    let (out, errs) = evaluate_with_ion_scan(&query, &None);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    // The whole read is MISSING, and a SELECT over MISSING gives one empty row.
+    assert_eq!(out, Value::from(bag![tuple![]]));
+}
