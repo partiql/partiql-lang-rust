@@ -334,4 +334,64 @@ mod tests {
             lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
         }
     }
+
+    // The name of each known type in TYPE_UNEXPECTED.
+    #[test]
+    fn type_unexpected_names_each_known_type() {
+        for (text, actual) in [
+            ("JSON(CAST(x AS SMALLINT))", "SMALLINT"),
+            ("JSON(CAST(x AS BIGINT))", "BIGINT"),
+            ("JSON(CAST(x AS DECIMAL))", "DECIMAL"),
+            ("JSON(CAST(x AS NUMERIC))", "NUMERIC"),
+            ("JSON(CAST(x AS REAL))", "REAL"),
+            ("JSON(CAST(x AS DOUBLE PRECISION))", "DOUBLE PRECISION"),
+            ("JSON(CAST(x AS BOOL))", "BOOL"),
+            ("JSON(CAST(x AS DATE))", "DATE"),
+            ("JSON(CAST(x AS TIME))", "TIME"),
+            ("JSON(CAST(x AS TIMESTAMP))", "TIMESTAMP"),
+            (
+                "JSON(CAST(x AS TIMESTAMP WITH TIME ZONE))",
+                "TIMESTAMP WITH TIME ZONE",
+            ),
+            ("JSON(CAST(x AS STRUCT))", "STRUCT"),
+            ("JSON(CAST(x AS TUPLE))", "STRUCT"),
+            ("JSON(CAST(x AS LIST))", "LIST"),
+            ("JSON(CAST(x AS BAG))", "BAG"),
+            ("JSON(3000000000)", "BIGINT"),
+            ("JSON(1.5)", "DECIMAL"),
+            ("JSON(1e0)", "DOUBLE PRECISION"),
+            ("JSON(1 + 1e0)", "DOUBLE PRECISION"),
+            ("JSON(+1.5)", "DECIMAL"),
+            ("JSON(TIME '12:00:00')", "TIME"),
+            (
+                "JSON(TIME WITH TIME ZONE '12:00:00+01:00')",
+                "TIME WITH TIME ZONE",
+            ),
+            ("JSON(TIMESTAMP '2024-01-01 12:00:00')", "TIMESTAMP"),
+            (
+                "JSON(TIMESTAMP WITH TIME ZONE '2024-01-01 12:00:00+01:00')",
+                "TIMESTAMP WITH TIME ZONE",
+            ),
+            ("JSON(INTERVAL '1' DAY)", "INTERVAL"),
+            ("JSON(x BETWEEN 1 AND 2)", "BOOL"),
+            ("JSON(x IN [1, 2])", "BOOL"),
+            ("JSON(EXISTS(SELECT VALUE 1 FROM <<1>> AS y))", "BOOL"),
+            ("JSON(x AND y)", "BOOL"),
+        ] {
+            let errs = errors(text);
+            assert_matches!(
+                errs.as_slice(),
+                [AstTransformError::JsonTypeUnexpected { actual: a, .. }] if a == actual,
+                "{text}: {errs:?}"
+            );
+        }
+    }
+
+    // Arithmetic or a sign on an operand of unknown type has no known type.
+    #[test]
+    fn arithmetic_on_an_unknown_operand_is_not_known() {
+        for text in ["JSON(x + 1)", "JSON(1 - x)", "JSON(-x)", "JSON('a' * 2)"] {
+            lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        }
+    }
 }

@@ -109,3 +109,36 @@ impl EvalExpr for EvalJsonParse {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::expr::EvalLitExpr;
+
+    fn node() -> EvalJsonParse {
+        EvalJsonParse::new(
+            Box::new(EvalLitExpr {
+                val: Value::from("[1]"),
+            }),
+            true,
+            false,
+        )
+    }
+
+    #[test]
+    fn debug_shows_the_input_and_the_options() {
+        let debug = format!("{:?}", node());
+        assert!(debug.starts_with("EvalJsonParse"), "{debug}");
+        assert!(debug.contains("unique_keys: true"), "{debug}");
+        assert!(debug.contains("strict: false"), "{debug}");
+    }
+
+    // A reentrant evaluation finds the parser in use and parses with a fresh one.
+    #[test]
+    fn a_parser_in_use_falls_back_to_a_fresh_one() {
+        let node = node();
+        let expected = node.parse("[1]").expect("JSON text");
+        let _held = node.parser.borrow_mut();
+        assert_eq!(node.parse("[1]").expect("JSON text"), expected);
+    }
+}
