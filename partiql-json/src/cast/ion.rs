@@ -1,6 +1,8 @@
 //! The reader of a number in a string, for a cast to a numeric type. PLK drops a `+` and leading zeros
 //! (`normalize`, `JsonValueCast.kt:231-249`), then loads one Ion text value with `ion-element`
-//! (`JsonValueCast.kt:215-228`). This reads the Ion text the same way, without `ion-rs`:
+//! (`JsonValueCast.kt:215-228`). This reads the Ion text the same way, without `ion-rs`. The cast needs only
+//! Ion's numbers and typed nulls, and a small reader keeps `ion-rs` out of the crate's dependencies and reads each
+//! character once:
 //!
 //! - Space, tab, line feed and carriage return, `//` and `/* */` comments, and the Ion version marker `$ion_1_0`
 //!   may come before and after the value.
@@ -9,8 +11,9 @@
 //! - The value is a typed null, an integer (decimal, `0x` hex or `0b` binary), a decimal with an optional `d`
 //!   exponent, a float with an `e` exponent, `nan`, `+inf` or `-inf`. Underscores may separate digits.
 //!
-//! Anything else, valid Ion or not, is no number, which the cast reports as 22018. The reader doesn't recurse,
-//! and it reads each character once.
+//! Anything else, valid Ion or not, is no number, which the cast reports as 22018, as in PLK. That covers, on
+//! purpose, every other Ion type: strings, symbols, timestamps, blobs, clobs, lists, s-expressions and structs.
+//! The reader doesn't recurse.
 
 use std::borrow::Cow;
 
@@ -130,7 +133,7 @@ enum Item {
 }
 
 /// The type names of a typed null.
-const NULL_TYPES: [&[u8]; 14] = [
+const NULL_TYPES: [&[u8]; 13] = [
     b"null",
     b"bool",
     b"int",
@@ -144,7 +147,6 @@ const NULL_TYPES: [&[u8]; 14] = [
     b"struct",
     b"list",
     b"sexp",
-    b"null",
 ];
 
 struct Reader<'s> {
