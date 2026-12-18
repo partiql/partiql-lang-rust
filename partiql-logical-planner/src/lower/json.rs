@@ -32,13 +32,16 @@ pub(super) enum Known {
 }
 
 /// A number type, from the narrowest to the widest, so that arithmetic on two of them has the larger one.
+///
+/// The order is partiql-lang-kotlin's `TypePrecedence`, which puts NUMERIC below DECIMAL. Its `DiadicOperator`
+/// also gives DECIMAL for NUMERIC op DECIMAL in either order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Num {
     SmallInt,
     Int,
     BigInt,
-    Decimal,
     Numeric,
+    Decimal,
     Real,
     Double,
 }
@@ -382,13 +385,16 @@ mod tests {
             ("JSON(EXISTS(SELECT VALUE 1 FROM <<1>> AS y))", "BOOL"),
             ("JSON(x AND y)", "BOOL"),
             ("JSON((a, b) OVERLAPS (c, d))", "BOOL"),
+            // partiql-lang-kotlin has no `^`. Typing it as the wider operand, as with `+`, is this crate's own
+            // provisional choice.
             ("JSON(2 ^ 3)", "INT"),
             ("JSON(2 ^ 0.5)", "DECIMAL"),
             ("JSON(CAST(x AS SMALLINT) + 1)", "INT"),
+            ("JSON(1 + CAST(x AS NUMERIC))", "NUMERIC"),
             ("JSON(CAST(x AS BIGINT) + 1.5e0)", "DOUBLE PRECISION"),
             ("JSON(CAST(x AS REAL) * 1.5)", "REAL"),
-            ("JSON(CAST(x AS NUMERIC) + CAST(y AS DECIMAL))", "NUMERIC"),
-            ("JSON(CAST(y AS DECIMAL) - CAST(x AS NUMERIC))", "NUMERIC"),
+            ("JSON(CAST(x AS NUMERIC) + CAST(y AS DECIMAL))", "DECIMAL"),
+            ("JSON(CAST(y AS DECIMAL) - CAST(x AS NUMERIC))", "DECIMAL"),
         ] {
             let errs = errors(text);
             assert_matches!(

@@ -9,7 +9,7 @@ use partiql_eval::error::EvaluationError;
 use partiql_eval::eval::BasicContext;
 use partiql_eval::plan::{EvaluationMode, EvaluatorPlanner};
 use partiql_logical_planner::LogicalPlanner;
-use partiql_value::json::JsonBuilder;
+use partiql_value::json::{JsonBuilder, JsonScalar};
 use partiql_value::{DateTime, Value};
 
 /// The result of `query` in strict or permissive mode, or the codes of its evaluation errors.
@@ -108,21 +108,21 @@ fn keeps_repeated_keys_by_default() {
         format!("JSON('{text}' WITHOUT UNIQUE KEYS)"),
     ] {
         both(&query, expected.clone());
-        let Ok(Value::Json(item)) = eval(&query, true) else {
-            panic!("{query} must give a value of type JSON");
-        };
-        let members: Vec<_> = item
-            .members()
-            .map(|(k, v)| (k.to_string(), v.scalar().map(|s| format!("{s:?}"))))
-            .collect();
-        assert_eq!(
-            members,
-            [
-                ("a".to_string(), Some("Int(1)".to_string())),
-                ("a".to_string(), Some("Int(2)".to_string())),
-            ],
-            "{query}"
-        );
+        for strict in [false, true] {
+            let Ok(Value::Json(item)) = eval(&query, strict) else {
+                panic!("{query} must give a value of type JSON (strict: {strict})");
+            };
+            let members: Vec<_> = item.members().collect();
+            let members: Vec<_> = members.iter().map(|(k, v)| (*k, v.scalar())).collect();
+            assert_eq!(
+                members,
+                [
+                    ("a", Some(JsonScalar::Int(1))),
+                    ("a", Some(JsonScalar::Int(2)))
+                ],
+                "{query} (strict: {strict})"
+            );
+        }
     }
 }
 
