@@ -16,6 +16,10 @@
 //!   `IllegalArgumentException`.
 //! - An exponent that PLK's `setScale` can't apply, such as `'1d2147483647'` cast to INT, is
 //!   [`CastError::OutOfRange`], or zero when the number is below one. PLK throws `ArithmeticException`.
+//! - A scalar of a kind this version doesn't know, from a newer `partiql-json-item`, is [`CastError::Internal`] for
+//!   every type. PLK has a fixed set of kinds, so it has no such case: its `textOf` throws for an unknown source,
+//!   and its BOOLEAN and numeric branches call it undefined. INTERNAL_ERROR keeps `ON ERROR` from taking a missing
+//!   implementation for a cast rule.
 //! - A DECIMAL result whose unscaled value needs more than 96 bits is [`CastError::OutOfRange`], because PartiQL
 //!   Rust's DECIMAL can't hold it. PLK returns it.
 //!
@@ -207,29 +211,24 @@ impl SqlJsonTypeError {
 
 impl fmt::Display for SqlJsonTypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            SqlJsonTypeError::ZeroLength => "a character string length must be above 0",
-            SqlJsonTypeError::LengthTooLarge => {
-                return write!(
-                    f,
-                    "a character string length cannot be above {MAX_RETURNING_LENGTH}"
-                );
-            }
-            SqlJsonTypeError::ZeroPrecision => "a DECIMAL precision must be above 0",
+        match self {
+            SqlJsonTypeError::ZeroLength => write!(f, "a character string length must be above 0"),
+            SqlJsonTypeError::LengthTooLarge => write!(
+                f,
+                "a character string length cannot be above {MAX_RETURNING_LENGTH}"
+            ),
+            SqlJsonTypeError::ZeroPrecision => write!(f, "a DECIMAL precision must be above 0"),
             SqlJsonTypeError::ScaleAbovePrecision => {
-                "a DECIMAL scale cannot be greater than its precision"
+                write!(f, "a DECIMAL scale cannot be greater than its precision")
             }
-            SqlJsonTypeError::PrecisionTooLarge => {
-                return write!(
-                    f,
-                    "a DECIMAL precision cannot be above {MAX_RETURNING_PRECISION}"
-                );
-            }
+            SqlJsonTypeError::PrecisionTooLarge => write!(
+                f,
+                "a DECIMAL precision cannot be above {MAX_RETURNING_PRECISION}"
+            ),
             SqlJsonTypeError::ScaleTooLarge => {
-                return write!(f, "a DECIMAL scale cannot be above {MAX_RETURNING_SCALE}");
+                write!(f, "a DECIMAL scale cannot be above {MAX_RETURNING_SCALE}")
             }
-        };
-        f.write_str(s)
+        }
     }
 }
 
@@ -249,8 +248,9 @@ pub enum CastError {
     /// The type fails [`SqlJsonType::check`]. Lowering refuses such a type, so a cast never sees one from a checked
     /// plan.
     Type(SqlJsonTypeError),
-    /// A broken invariant, such as a scalar of a kind this version doesn't know, from a newer `partiql-json-item`.
-    /// It is a missing implementation, not a cast rule, so `ON ERROR` should not treat it as one. INTERNAL_ERROR.
+    /// A broken invariant: for example, a scalar of a kind this version doesn't know, from a newer
+    /// `partiql-json-item`, or a numeric cast to a type that isn't numeric. It is a missing implementation, not a
+    /// cast rule, so `ON ERROR` should not treat it as one. INTERNAL_ERROR.
     Internal,
 }
 
@@ -394,19 +394,19 @@ pub fn json_value_cast<'a>(
             JsonScalar::Date(d)
             | JsonScalar::Timestamp(d, _)
             | JsonScalar::TimestampTz(d, _, _) => Ok(CastValue::Date(d)),
-            _ => Err(CastError::Undefined),
+            _ => Err(unhandled(v)),
         },
         SqlJsonType::Time => match *v {
             JsonScalar::Time(t)
             | JsonScalar::TimeTz(t, _)
             | JsonScalar::Timestamp(_, t)
             | JsonScalar::TimestampTz(_, t, _) => Ok(CastValue::Time(t)),
-            _ => Err(CastError::Undefined),
+            _ => Err(unhandled(v)),
         },
         SqlJsonType::TimeTz => match *v {
             JsonScalar::Time(t) => Ok(CastValue::TimeTz(t, 0)),
             JsonScalar::TimeTz(t, o) => Ok(CastValue::TimeTz(t, o)),
-            _ => Err(CastError::Undefined),
+            _ => Err(unhandled(v)),
         },
         SqlJsonType::Timestamp => match *v {
             JsonScalar::Date(d) => Ok(CastValue::Timestamp(d, MIDNIGHT)),
@@ -414,7 +414,7 @@ pub fn json_value_cast<'a>(
             JsonScalar::Timestamp(d, t) | JsonScalar::TimestampTz(d, t, _) => {
                 Ok(CastValue::Timestamp(d, t))
             }
-            _ => Err(CastError::Undefined),
+            _ => Err(unhandled(v)),
         },
         SqlJsonType::TimestampTz => match *v {
             JsonScalar::Date(d) => Ok(CastValue::TimestampTz(d, MIDNIGHT, 0)),
@@ -422,7 +422,7 @@ pub fn json_value_cast<'a>(
             JsonScalar::TimeTz(t, o) => Ok(CastValue::TimestampTz(today, t, o)),
             JsonScalar::Timestamp(d, t) => Ok(CastValue::TimestampTz(d, t, 0)),
             JsonScalar::TimestampTz(d, t, o) => Ok(CastValue::TimestampTz(d, t, o)),
-            _ => Err(CastError::Undefined),
+            _ => Err(unhandled(v)),
         },
     }
 }
@@ -443,6 +443,25 @@ fn is_datetime(v: &JsonScalar<'_>) -> bool {
             | JsonScalar::Timestamp(..)
             | JsonScalar::TimestampTz(..)
     )
+}
+
+/// The error for a scalar a cast has no rule for: [`CastError::Undefined`] for a kind this version knows, and
+/// [`CastError::Internal`] for one from a newer `partiql-json-item`.
+fn unhandled(v: &JsonScalar<'_>) -> CastError {
+    match v {
+        JsonScalar::String(_)
+        | JsonScalar::Bool(_)
+        | JsonScalar::Int(_)
+        | JsonScalar::BigInt(_)
+        | JsonScalar::Decimal(_)
+        | JsonScalar::Double(_)
+        | JsonScalar::Date(_)
+        | JsonScalar::Time(_)
+        | JsonScalar::TimeTz(..)
+        | JsonScalar::Timestamp(..)
+        | JsonScalar::TimestampTz(..) => CastError::Undefined,
+        _ => CastError::Internal,
+    }
 }
 
 /// The text `CAST(v AS STRING)` writes (`JsonValueCast.kt:100-112`).
@@ -490,12 +509,7 @@ fn to_bool<'a>(v: &JsonScalar<'a>) -> Result<CastValue<'a>, CastError> {
                 return Err(CastError::InvalidCharValue);
             }
         }
-        JsonScalar::Date(_)
-        | JsonScalar::Time(_)
-        | JsonScalar::TimeTz(..)
-        | JsonScalar::Timestamp(..)
-        | JsonScalar::TimestampTz(..) => return Err(CastError::Undefined),
-        _ => return Err(CastError::Internal),
+        _ => return Err(unhandled(v)),
     };
     Ok(CastValue::Boolean(b))
 }
@@ -523,13 +537,9 @@ impl<'a> Number<'a> {
                 Number::Exact(Exact::from_json_decimal(&d).ok_or(CastError::Internal)?)
             }
             JsonScalar::Double(x) => Number::Double(x),
-            JsonScalar::String(_)
-            | JsonScalar::Date(_)
-            | JsonScalar::Time(_)
-            | JsonScalar::TimeTz(..)
-            | JsonScalar::Timestamp(..)
-            | JsonScalar::TimestampTz(..) => return Err(CastError::Undefined),
-            _ => return Err(CastError::Internal),
+            // `json_value_cast` reads a string itself, so one here is a broken invariant.
+            JsonScalar::String(_) => return Err(CastError::Internal),
+            _ => return Err(unhandled(v)),
         })
     }
 
@@ -542,7 +552,8 @@ impl<'a> Number<'a> {
             SqlJsonType::Decimal { precision, scale } => self.decimal(precision, scale),
             SqlJsonType::Real => self.real(),
             SqlJsonType::Double => Ok(CastValue::Double(normal_f64(self.to_f64()))),
-            // `json_value_cast` sends only the numeric types here. PLK throws for a type it doesn't know.
+            // `json_value_cast` sends only the numeric types here, so another type is a broken invariant. PLK's
+            // `cast` throws for a type it doesn't know (`JsonValueCast.kt:95`).
             _ => Err(CastError::Internal),
         }
     }

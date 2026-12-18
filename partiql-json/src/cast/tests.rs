@@ -263,8 +263,35 @@ fn a_number_to_a_type_it_does_not_know_is_internal() {
         Number::Long(1).cast(&SqlJsonType::Boolean),
         Err(CastError::Internal)
     );
+    let s = string("1");
+    assert_eq!(
+        Number::from_scalar(&s.scalar().expect("a scalar")).err(),
+        Some(CastError::Internal)
+    );
+    let d = item(|b| b.double(1.0));
+    assert_eq!(cast(&d, SqlJsonType::Date), Err(CastError::Undefined));
     assert_eq!(CastError::Internal.code(), JsonErrorCode::InternalError);
     assert_eq!(CastError::Internal.sqlstate(), None);
+}
+
+#[test]
+fn type_error_messages() {
+    assert_eq!(
+        SqlJsonTypeError::LengthTooLarge.to_string(),
+        "a character string length cannot be above 20000000"
+    );
+    assert_eq!(
+        SqlJsonTypeError::PrecisionTooLarge.to_string(),
+        "a DECIMAL precision cannot be above 38"
+    );
+    assert_eq!(
+        SqlJsonTypeError::ScaleTooLarge.to_string(),
+        "a DECIMAL scale cannot be above 28"
+    );
+    assert_eq!(
+        CastError::Type(SqlJsonTypeError::ScaleTooLarge).to_string(),
+        "an invalid RETURNING type: a DECIMAL scale cannot be above 28"
+    );
 }
 
 #[test]

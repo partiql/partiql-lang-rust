@@ -48,7 +48,7 @@ fn check(v: &CastValue<'_>, ty: &SqlJsonType) {
         (CastValue::Decimal { unscaled, scale }, SqlJsonType::Decimal { precision, scale: s }) => {
             assert_eq!(scale, s);
             assert!(unscaled.unsigned_abs().to_string().len() <= *precision as usize);
-            // PartiQL Rust's DECIMAL holds 96 bits.
+            // PartiQL Rust's DECIMAL holds 96 bits: `MAX_DECIMAL_UNSCALED` in `src/cast/mod.rs`.
             assert!(unscaled.unsigned_abs() < 1u128 << 96);
         }
         (CastValue::Real(f), _) => assert!(f.is_finite() || f.is_nan()),
