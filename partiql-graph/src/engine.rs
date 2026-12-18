@@ -1,0 +1,99 @@
+use crate::plan::{BindSpec, GraphPlanConvert, NodeMatch, TripleStepMatch, ValueFilter};
+use crate::result::{GraphElement, PathPatternNodes};
+use crate::string_graph::StringGraphTypes;
+use crate::types::GraphTypes;
+use indexmap::IndexSet;
+use partiql_value::Value;
+use rustc_hash::FxBuildHasher;
+
+/// A graph 'engine'; Exposes expansion, node access, and plan conversion to a target graph.
+pub trait GraphEngine<GT: GraphTypes>:
+    GraphExpand<GT>
+    + GraphPlanConvert<StringGraphTypes, GT>
+    + GraphPlanConvert<GT, StringGraphTypes>
+    + GraphAccess<GT>
+    + GraphFilter<GT>
+{
+}
+
+/// Matching stopped because the graph pattern spent its budget of work (`max_graph_bindings`).
+/// The engine has already recorded the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stop;
+
+/// The steps found from one node: each edge and the node at its other end.
+pub type Steps<GT> = Vec<(<GT as GraphTypes>::EdgeId, <GT as GraphTypes>::NodeId)>;
+
+/// A trait to find path heads and to extend paths one step at a time.
+pub trait GraphExpand<GT: GraphTypes> {
+    /// The nodes that match `spec`, in node order. Each node tested, and each node kept as a
+    /// path of length 0, spends one unit of work.
+    fn heads(&self, spec: &NodeMatch<GT>) -> Result<Vec<GT::NodeId>, Stop>;
+
+    /// The steps from `from` that match `step`: its direction, its edge filter, its right-hand
+    /// node filter and its triple filter. `from` already matches the left-hand node filter.
+    /// Each step read from the graph spends one unit of work.
+    fn expand(&self, from: &GT::NodeId, step: &TripleStepMatch<GT>) -> Result<Steps<GT>, Stop>;
+
+    /// Spends `units` units of work, for paths kept and join rows.
+    fn charge(&self, units: usize) -> Result<(), Stop>;
+
+    /// Whether `node` matches `spec`, tested in place by a search, for one unit of work.
+    fn check_node(&self, spec: &NodeMatch<GT>, node: &GT::NodeId) -> Result<bool, Stop>;
+
+    /// Counts the entries of a path a search stores; the caller has charged them.
+    fn count_stored(&self, entries: usize);
+
+    /// Notes the depth of a search's stack of choices.
+    fn note_depth(&self, depth: usize);
+
+    /// Notes that matching or joining is now at path pattern `pattern` (from 0) of `patterns`,
+    /// for the error if it stops.
+    fn set_pattern(&self, pattern: usize, patterns: usize);
+
+    /// Checks that a cross product of `a` by `b` rows fits in the budget, before it is built.
+    fn reserve_product(&self, a: usize, b: usize) -> Result<(), Stop>;
+
+    /// Stops because the current path pattern has more paths than a join can index.
+    fn too_large(&self) -> Stop;
+
+    /// Stops because the plan is one the planner never builds; `what` says how.
+    fn invalid_plan(&self, what: &'static str) -> Stop;
+
+    /// Counts a row inserted into a join's hash table.
+    fn count_join_row_built(&self);
+
+    /// Counts a joined row probed against a join's hash table.
+    fn count_join_row_probed(&self);
+}
+
+type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
+
+pub trait GraphFilter<GT: GraphTypes> {
+    fn filter_path_nodes(
+        &self,
+        binders: &[BindSpec<GT>],
+        spec: &ValueFilter,
+        bindings: FxIndexSet<PathPatternNodes<GT>>,
+    ) -> FxIndexSet<PathPatternNodes<GT>>;
+
+    /// Whether `spec` is true when each binder of `singles` binds its element and each binder
+    /// of `groups` binds its list of elements.
+    #[allow(clippy::type_complexity)]
+    fn filter_bound<'e>(
+        &self,
+        singles: &[(&BindSpec<GT>, GraphElement<'e, GT>)],
+        groups: &[(&BindSpec<GT>, Vec<GraphElement<'e, GT>>)],
+        spec: &ValueFilter,
+    ) -> bool
+    where
+        GT: 'e;
+}
+
+/// A trait to retrieve named nodes and edges for a graph.
+pub trait GraphAccess<GT: GraphTypes> {
+    /// The payload of node `id`, if it has one.
+    fn node(&self, id: &GT::NodeId) -> Option<&Value>;
+    /// The payload of edge `id`, if it has one.
+    fn edge(&self, id: &GT::EdgeId) -> Option<&Value>;
+}

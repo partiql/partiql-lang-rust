@@ -3,29 +3,11 @@
 
 use partiql_value::datum::{RefFieldView, RefTupleView, TupleDatum};
 use partiql_value::{
-    BindingsName, GEdgeId, GElemBinding, GElemRef, GNodeId, GPathBinding, GraphIndex,
-    GraphVarIndex, SimpleGraph, Value,
+    BindingsName, GElemBinding, GElemRef, GPathBinding, GraphVarIndex, SimpleGraph, Value,
 };
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::fmt::{Debug, Formatter};
-
-/// The element a variable binds to in one match. It is never a [`Value`]: expressions see an
-/// element only through its payload, or through functions that take the variable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ElementRef {
-    Node(GNodeId),
-    Edge(GEdgeId),
-}
-
-impl From<ElementRef> for GElemRef {
-    fn from(element: ElementRef) -> Self {
-        match element {
-            ElementRef::Node(id) => GElemRef::Node(id),
-            ElementRef::Edge(id) => GElemRef::Edge(id),
-        }
-    }
-}
 
 /// What a declared variable binds to where an expression is evaluated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,10 +16,10 @@ pub(crate) enum VarBinding<'g> {
     /// The variable is declared in the pattern, but not bound where this expression is
     /// evaluated (an element WHERE clause sees only its own element).
     Unbound,
-    One(ElementRef),
+    One(GElemRef),
     /// A variable declared under a quantifier, seen from outside it: the elements it binds,
     /// in path order (SQL/PGQ §4.7.5).
-    Group(&'g [ElementRef]),
+    Group(&'g [GElemRef]),
     /// A path variable: the number of edges of its path pattern's path (SQL/PGQ §10.11).
     Path(usize),
 }
@@ -49,7 +31,6 @@ pub(crate) enum VarBinding<'g> {
 /// borrowed, so nothing is copied per match.
 pub(crate) struct MatchBindings<'g, 'o: 'g> {
     graph: &'g SimpleGraph,
-    index: Option<&'g GraphIndex>,
     vars: SmallVec<[(&'g str, VarBinding<'g>); 8]>,
     outer: &'o dyn RefTupleView<'o, Value>,
 }
@@ -63,7 +44,6 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
     ) -> Self {
         MatchBindings {
             graph,
-            index: None,
             vars: declared
                 .iter()
                 .map(|name| (name.as_str(), VarBinding::Unbound))
@@ -72,16 +52,9 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
         }
     }
 
-    /// These bindings with the graph's index, which element functions use to find an edge's
-    /// ends.
-    pub(crate) fn with_index(mut self, index: &'g GraphIndex) -> Self {
-        self.index = Some(index);
-        self
-    }
-
     /// Binds `name` to `element`. A name the pattern did not declare (an anonymous element)
     /// is added, so that each element of a match can be bound the same way.
-    pub(crate) fn bind(&mut self, name: &'g str, element: ElementRef) {
+    pub(crate) fn bind(&mut self, name: &'g str, element: GElemRef) {
         match self.vars.iter_mut().find(|(n, _)| *n == name) {
             Some((_, binding)) => {
                 if *binding == VarBinding::Unbound {
@@ -93,7 +66,7 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
     }
 
     /// Binds `name` to the list `elements`, for a variable declared under a quantifier.
-    pub(crate) fn bind_group(&mut self, name: &'g str, elements: &'g [ElementRef]) {
+    pub(crate) fn bind_group(&mut self, name: &'g str, elements: &'g [GElemRef]) {
         match self.vars.iter_mut().find(|(n, _)| *n == name) {
             Some((_, binding)) => *binding = VarBinding::Group(elements),
             None => self.vars.push((name, VarBinding::Group(elements))),
@@ -108,12 +81,9 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
         }
     }
 
-    fn payload(&self, element: ElementRef) -> Option<&'g Value> {
-        let graph = self.graph;
-        match element {
-            ElementRef::Node(id) => graph.nodes.get(id.0).and_then(|n| n.value.as_ref()),
-            ElementRef::Edge(id) => graph.edges.get(id.0).and_then(|e| e.value.as_ref()),
-        }
+    /// The payload of `element`. The graph reads it, so this needs no arm per element kind.
+    fn payload(&self, element: GElemRef) -> Option<&'g Value> {
+        self.graph.payload(element)
     }
 }
 
@@ -177,16 +147,13 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
     fn graph_element(&self, var: GraphVarIndex) -> Option<GElemBinding<'x>> {
         let (_, binding) = self.vars.get(var.0)?;
         let elem = match binding {
-            VarBinding::One(element) => Some((*element).into()),
+            VarBinding::One(element) => Some(*element),
             VarBinding::Unbound => None,
             // An element function takes a single element; the analysis pass rejects a group
             // and a path.
             VarBinding::Group(_) | VarBinding::Path(_) => return None,
         };
-        Some(match self.index {
-            Some(index) => GElemBinding::with_index(self.graph, index, elem),
-            None => GElemBinding::new(self.graph, elem),
-        })
+        Some(GElemBinding::of(self.graph, elem))
     }
 
     /// The bound variables and their payloads. The enclosing row's fields are not listed: an
@@ -215,10 +182,7 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
         Some(
             elements
                 .iter()
-                .map(|e| match self.index {
-                    Some(index) => GElemBinding::with_index(self.graph, index, Some((*e).into())),
-                    None => GElemBinding::new(self.graph, Some((*e).into())),
-                })
+                .map(|e| GElemBinding::of(self.graph, Some(*e)))
                 .collect(),
         )
     }
@@ -236,7 +200,7 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
 mod tests {
     use super::*;
     use partiql_value::datum::DatumTupleRef;
-    use partiql_value::{tuple, EdgeDirection, GraphBuilder};
+    use partiql_value::{tuple, EdgeDirection, GEdgeId, GNodeId, GraphBuilder};
 
     fn graph() -> SimpleGraph {
         GraphBuilder::default()
@@ -273,7 +237,7 @@ mod tests {
         let outer_tuple = tuple![("p", 1)];
         let outer = DatumTupleRef::Tuple(&outer_tuple);
         let mut mb = MatchBindings::new(&g, &declared, &outer);
-        mb.bind("x", ElementRef::Node(GNodeId(0)));
+        mb.bind("x", GElemRef::Node(GNodeId::new(0)));
         mb.bind_path(1, 3);
         assert_eq!(
             mb.get_val(&name("p")).expect("declared").into_owned(),
@@ -300,10 +264,10 @@ mod tests {
         let outer_tuple = tuple![];
         let outer = DatumTupleRef::Tuple(&outer_tuple);
         let elements = [
-            ElementRef::Node(GNodeId(0)),
-            ElementRef::Node(GNodeId(1)),
-            ElementRef::Node(GNodeId(2)),
-            ElementRef::Node(GNodeId(3)),
+            GElemRef::Node(GNodeId::new(0)),
+            GElemRef::Node(GNodeId::new(1)),
+            GElemRef::Node(GNodeId::new(2)),
+            GElemRef::Node(GNodeId::new(3)),
         ];
         let mut mb = MatchBindings::new(&g, &declared, &outer);
         mb.bind_group("x", &elements);
@@ -333,12 +297,12 @@ mod tests {
         let outer_tuple = tuple![("t", "shadowed"), ("o", "outer")];
         let outer = DatumTupleRef::Tuple(&outer_tuple);
         let mut mb = MatchBindings::new(&g, &declared, &outer);
-        mb.bind("a", ElementRef::Node(GNodeId(0)));
-        mb.bind("b", ElementRef::Node(GNodeId(1)));
-        mb.bind("c", ElementRef::Node(GNodeId(2)));
-        mb.bind("d", ElementRef::Node(GNodeId(3)));
-        mb.bind("e", ElementRef::Edge(GEdgeId(0)));
-        mb.bind("t", ElementRef::Node(GNodeId(1)));
+        mb.bind("a", GElemRef::Node(GNodeId::new(0)));
+        mb.bind("b", GElemRef::Node(GNodeId::new(1)));
+        mb.bind("c", GElemRef::Node(GNodeId::new(2)));
+        mb.bind("d", GElemRef::Node(GNodeId::new(3)));
+        mb.bind("e", GElemRef::Edge(GEdgeId::new(0)));
+        mb.bind("t", GElemRef::Node(GNodeId::new(1)));
         let get = |n: &str| RefTupleView::get_val(&mb, &name(n)).map(Cow::into_owned);
 
         assert_eq!(get("a"), Some(Value::from(tuple![("p", 1)])));
@@ -361,12 +325,12 @@ mod tests {
         let declared = vec!["x".to_string(), "y".to_string(), "e".to_string()];
         let outer = DatumTupleRef::Empty;
         let mut mb = MatchBindings::new(&g, &declared, &outer);
-        mb.bind("x", ElementRef::Node(GNodeId(0)));
-        mb.bind("e", ElementRef::Edge(GEdgeId(0)));
+        mb.bind("x", GElemRef::Node(GNodeId::new(0)));
+        mb.bind("e", GElemRef::Edge(GEdgeId::new(0)));
         let at = |i: usize| RefTupleView::graph_element(&mb, GraphVarIndex(i));
 
         let x = at(0).expect("x");
-        assert_eq!(x.elem(), Some(GElemRef::Node(GNodeId(0))));
+        assert_eq!(x.elem(), Some(GElemRef::Node(GNodeId::new(0))));
         assert_eq!(x.id(), Some("n1"));
         assert!(x.has_label("A"));
         assert!(!x.has_label("a"));
@@ -400,10 +364,10 @@ mod tests {
         let declared = vec!["x".to_string()];
         let outer = DatumTupleRef::Empty;
         let mut mb = MatchBindings::new(&g, &declared, &outer);
-        mb.bind("x", ElementRef::Node(GNodeId(0)));
-        mb.bind("x", ElementRef::Node(GNodeId(1)));
+        mb.bind("x", GElemRef::Node(GNodeId::new(0)));
+        mb.bind("x", GElemRef::Node(GNodeId::new(1)));
         let x = RefTupleView::graph_element(&mb, GraphVarIndex(0)).expect("x");
-        assert_eq!(x.elem(), Some(GElemRef::Node(GNodeId(0))));
+        assert_eq!(x.elem(), Some(GElemRef::Node(GNodeId::new(0))));
         assert_eq!(x.id(), Some("n1"));
     }
 }

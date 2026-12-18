@@ -341,6 +341,18 @@ mod tests {
     use std::num::NonZeroU8;
     use time::macros::{date, datetime, offset, time};
 
+    /// The local parts of a zoned datetime, which `==` does not compare: the date (for a
+    /// timestamp), the time and the offset. `None` for any other value.
+    fn zoned_parts(
+        dt: Option<DateTime>,
+    ) -> Option<(Option<time::Date>, time::Time, time::UtcOffset)> {
+        match dt {
+            Some(DateTime::TimeWithTz(t, o)) => Some((None, t, o)),
+            Some(DateTime::TimestampWithTz(ts)) => Some((Some(ts.date()), ts.time(), ts.offset())),
+            _ => None,
+        }
+    }
+
     fn day_time(days: i128, h: i128, m: i128, s: i128, n: i128) -> Interval {
         Interval::from_nanos(
             days * NANOS_PER_DAY
@@ -537,8 +549,8 @@ mod tests {
         );
         let tz = DateTime::TimeWithTz(time!(00:30), offset!(+2));
         assert_eq!(
-            day_time(0, 0, -45, 0, 0).add_to(&tz),
-            Some(DateTime::TimeWithTz(time!(23:45), offset!(+2)))
+            zoned_parts(day_time(0, 0, -45, 0, 0).add_to(&tz)),
+            Some((None, time!(23:45), offset!(+2)))
         );
         assert_eq!(Interval::from_months(1).add_to(&t), None);
     }
@@ -557,13 +569,14 @@ mod tests {
             ))
         );
         let tz = DateTime::TimestampWithTz(datetime!(2023-01-31 23:00 -5));
+        let zoned = |ts| zoned_parts(Some(DateTime::TimestampWithTz(ts)));
         assert_eq!(
-            day_time(0, 2, 0, 0, 0).add_to(&tz),
-            Some(DateTime::TimestampWithTz(datetime!(2023-02-01 01:00 -5)))
+            zoned_parts(day_time(0, 2, 0, 0, 0).add_to(&tz)),
+            zoned(datetime!(2023-02-01 01:00 -5))
         );
         assert_eq!(
-            Interval::from_months(-1).add_to(&tz),
-            Some(DateTime::TimestampWithTz(datetime!(2022-12-31 23:00 -5)))
+            zoned_parts(Interval::from_months(-1).add_to(&tz)),
+            zoned(datetime!(2022-12-31 23:00 -5))
         );
     }
 }

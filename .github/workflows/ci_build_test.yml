@@ -93,8 +93,15 @@ jobs:
         run: cargo build --verbose --workspace
       - name: Cargo Test excluding conformance tests
         run: cargo test --verbose --workspace
+      # The report tools (behind `report_tool`) are left out of the workspace test run; their unit tests run here.
+      - name: Cargo Test of the conformance report tools
+        run: cargo test --verbose -p partiql-conformance-tests --features report_tool --bins
       - name: Cargo Test of partiql-value with serde
         run: cargo test --verbose -p partiql-value --features serde
+      - name: Cargo Test of partiql-json-item with serde
+        run: cargo test --verbose -p partiql-json-item --features serde
+      - name: Cargo Test of partiql-json with serde
+        run: cargo test --verbose -p partiql-json --features serde
       - name: Cargo Test of experimental features (partiql-catalog typed module)
         run: cargo test --verbose -p partiql-catalog --features experimental
 
@@ -249,9 +256,10 @@ jobs:
       - name: print markdown in run
         if: github.event_name == 'pull_request'
         run: cat ${{ env.COMPARISON_REPORT_NAME }} >> $GITHUB_STEP_SUMMARY
-      # (Informational) Compare this commit's legacy evaluator against `partiql-vm`. The full test lists go to the
-      # workflow summary; only the summary table and counts are appended to the PR comment, which keeps it well under
-      # GitHub's comment size limit.
+      # (Informational) Compare this commit's legacy evaluator against `partiql-vm`. The test lists go to the workflow
+      # summary, each capped at 50 names; only the summary table and counts are appended to the PR comment, which keeps
+      # it well under GitHub's comment size limit. Every name is in the two JSON reports compared; the legacy one is the
+      # `cts_report.json` file in this run's `artifact` artifact, and the partiql-vm one is not uploaded.
       - name: (Informational) Compare legacy and partiql-vm conformance reports
         if: github.event_name == 'pull_request'
         continue-on-error: true
@@ -265,11 +273,13 @@ jobs:
             echo ""
             echo "### partiql-vm conformance (informational, non-blocking)"
             echo ""
-            echo "Legacy evaluator vs. \`partiql-vm\` on this commit. Full test lists are in the workflow run summary."
+            echo "Legacy evaluator vs. \`partiql-vm\` on this commit. Test lists, at most 50 names each, are in the workflow run summary."
             echo ""
             sed -e '/^### Conformance comparison report/d' \
                 -e '/:interrobang:/,$d' \
                 -e '/previously failing but now pass/,$d' \
+                -e '/but are missing from/,$d' \
+                -e '/are new in .* and fail/,$d' \
                 -e 's/Base (/Legacy (/g' \
                 "$VM_COMPARISON_REPORT_NAME"
           } > vm-comment-section.md

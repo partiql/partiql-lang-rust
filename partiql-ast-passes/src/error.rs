@@ -51,9 +51,31 @@ pub enum AstTransformError {
     #[error("{0}")]
     InvalidGraphTable(String),
 
+    /// Indicates a `CREATE PROPERTY GRAPH` or `DROP PROPERTY GRAPH` that breaks a rule of
+    /// SQL/PGQ, or needs a clause the catalog cannot infer.
+    #[error("{0}")]
+    InvalidPropertyGraph(String),
+
     /// Indicates that a `HAVING` clause was provided without a `GROUP BY`
     #[error("HAVING clause provided without GROUP BY")]
     HavingWithoutGroupBy,
+
+    /// The input of a JSON operator has a type that lowering knows and that the operator doesn't take, as in
+    /// `JSON(42)`. This is partiql-lang-kotlin's TYPE_UNEXPECTED, with its message (EXPERIMENTAL).
+    ///
+    /// partiql-lang-kotlin's message starts with the location of the input, which names the expression that
+    /// failed. This crate's lowering errors have no location, so `operator` names the operator instead, such as
+    /// `JSON(...)`. It is not part of the message, which stays partiql-lang-kotlin's. `expected` lists the types
+    /// the operator takes.
+    ///
+    /// `operator` is a name, not an enum of JSON operators, so that a new operator doesn't change this type. A
+    /// location would replace it once lowering errors carry one.
+    #[error("Unexpected type encountered: {actual}. Allowed types: {}.", expected.join(", "))]
+    JsonTypeUnexpected {
+        operator: &'static str,
+        actual: String,
+        expected: Vec<&'static str>,
+    },
 
     /// Some other error; likely from a plugin
     #[error(transparent)]

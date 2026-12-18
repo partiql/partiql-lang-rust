@@ -151,6 +151,7 @@ pub(crate) fn value_type_name(value: &Value) -> &'static str {
         Value::Tuple(_) => "STRUCT",
         Value::Graph(_) => "GRAPH",
         Value::Variant(_) => "VARIANT",
+        Value::Json(_) => "JSON",
         _ => "VALUE",
     }
 }
@@ -672,8 +673,15 @@ fn digit_run(s: &str, base: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use partiql_value::json::{JsonBuilder, JsonItem};
     use partiql_value::{bag, list, tuple, GraphBuilder, Interval};
     use std::num::NonZeroU8;
+
+    fn json_null() -> JsonItem {
+        let mut b = JsonBuilder::new();
+        b.null().unwrap();
+        b.finish().unwrap()
+    }
 
     /// A value's type has the name of its cast target, so that errors name a type one way.
     #[test]
@@ -714,6 +722,7 @@ mod tests {
                 Value::Graph(Box::new(GraphBuilder::new().build().unwrap().into())),
                 "GRAPH",
             ),
+            (Value::from(json_null()), "JSON"),
         ] {
             assert_eq!(value_type_name(&value), name, "{value:?}");
         }
@@ -796,7 +805,11 @@ mod tests {
         assert_eq!(ok(&ts(3, Some(-60)), Type::DateType), date());
         assert_eq!(ok(&ts(3, None), Type::TimeType), time());
         assert_eq!(ok(&ts(3, Some(-60)), Type::TimestampType), ts(3, None));
-        assert_eq!(ok(&ts(3, None), Type::ZonedTimestampType), ts(3, Some(0)));
+        // `==` compares the instant only; Debug also shows the offset.
+        assert_eq!(
+            format!("{:?}", ok(&ts(3, None), Type::ZonedTimestampType)),
+            format!("{:?}", ts(3, Some(0)))
+        );
         assert_eq!(ok(&time(), Type::TimeType), time());
         assert_eq!(ok(&date(), Type::StringType), Value::from("2020-01-02"));
         assert_eq!(ok(&time(), Type::StringType), Value::from("03:04:05.12"));

@@ -1213,16 +1213,20 @@ fn datetime_and_interval_literals() {
         lit_ok("DATE '2024-02-29'"),
         (Lit::DateTime(DateTime::from_ymd(2024, NonZeroU8::new(2).unwrap(), 29)))
     );
+    // `==` compares the UTC time only; Debug also shows the local time and offset.
     assert_eq!(
-        lit_ok("TIME WITH TIME ZONE '23:59:59.25+01:00'"),
-        (Lit::DateTime(DateTime::from_hms_nano_tz(
-            23,
-            59,
-            59,
-            250_000_000,
-            Some(1),
-            Some(0)
-        )))
+        format!("{:?}", lit_ok("TIME WITH TIME ZONE '23:59:59.25+01:00'")),
+        format!(
+            "{:?}",
+            Lit::DateTime(DateTime::from_hms_nano_tz(
+                23,
+                59,
+                59,
+                250_000_000,
+                Some(1),
+                Some(0)
+            ))
+        )
     );
     assert_eq!(
         lit_ok("TIMESTAMP(3) '2023-01-02 03:04:05'"),
@@ -1355,6 +1359,162 @@ fn graph_element_calls() {
         call(inner).func,
         GraphElementFn::IsLabeled(LabelFilter::AnyLabel)
     );
+}
+
+// --- `IS [NOT] DATE | TIME | TIMESTAMP`, typed datetime literals and `&` ---
+
+/// The plan of `expr`, the one item of a SELECT list.
+fn lower_item(expr: &str) -> std::result::Result<ValueExpr, Vec<AstTransformError>> {
+    let plan =
+        lower_static(&format!("SELECT {expr} AS r FROM <<1>> AS z")).map_err(|e| e.errors)?;
+    Ok(project_exprs(&plan)[0].1.clone())
+}
+
+fn nyi_message(expr: &str) -> String {
+    match lower_item(expr)
+        .expect_err("not yet implemented")
+        .as_slice()
+    {
+        [AstTransformError::NotYetImplemented(msg)] => msg.clone(),
+        errs => panic!("{expr}: {errs:?}"),
+    }
+}
+
+#[test]
+fn is_datetime_type_lowers_to_a_type_test() {
+    for (expr, not, is_type) in [
+        ("z IS DATE", false, logical::Type::DateType),
+        ("z IS NOT DATE", true, logical::Type::DateType),
+        ("z IS TIME", false, logical::Type::TimeType),
+        (
+            "z IS TIME WITHOUT TIME ZONE",
+            false,
+            logical::Type::TimeType,
+        ),
+        ("z IS NOT TIMESTAMP", true, logical::Type::TimestampType),
+        (
+            "z IS TIMESTAMP WITHOUT TIME ZONE",
+            false,
+            logical::Type::TimestampType,
+        ),
+    ] {
+        let lowered = lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+        assert_matches!(
+            lowered,
+            ValueExpr::IsTypeExpr(logical::IsTypeExpr { not: n, is_type: t, .. })
+                if n == not && t == is_type,
+            "{expr}"
+        );
+    }
+}
+
+// The reference results do not settle these yet: they have no plan.
+#[test]
+fn is_zoned_or_precise_datetime_type_is_not_yet_implemented() {
+    for (expr, msg) in [
+        ("z IS TIME WITH TIME ZONE", "IS TIME WITH TIME ZONE"),
+        (
+            "z IS NOT TIMESTAMP WITH TIME ZONE",
+            "IS TIMESTAMP WITH TIME ZONE",
+        ),
+        ("z IS TIME (3)", "IS TIME (<precision>)"),
+        ("z IS TIMESTAMP (6)", "IS TIMESTAMP (<precision>)"),
+        (
+            "z IS CHAR",
+            "IS <type> for a type other than DATE, TIME or TIMESTAMP",
+        ),
+        (
+            "z IS MAP<INT, INT>",
+            "IS <type> for a type other than DATE, TIME or TIMESTAMP",
+        ),
+    ] {
+        assert_eq!(nyi_message(expr), msg, "{expr}");
+    }
+}
+
+// The forms of an `IS` type that are no datetime type do not parse, so they never reach
+// lowering.
+#[test]
+fn invalid_is_datetime_types_do_not_parse() {
+    for statement in [
+        "SELECT z IS DATE (3) AS r FROM <<1>> AS z",
+        "SELECT z IS TIME (12) AS r FROM <<1>> AS z",
+        "SELECT z IS DATE WITH TIME ZONE AS r FROM <<1>> AS z",
+    ] {
+        assert!(
+            partiql_parser::Parser::default().parse(statement).is_err(),
+            "{statement}"
+        );
+    }
+}
+
+// Between a TIMESTAMP literal's date and time, one whitespace character of any kind.
+#[test]
+fn timestamp_literal_separator() {
+    use partiql_value::DateTime;
+    let nz = |m| std::num::NonZeroU8::new(m).unwrap();
+    let value = DateTime::from_ymdhms_nano_offset_minutes(2021, nz(2), 28, 12, 30, 45, 0, None);
+    for expr in [
+        "TIMESTAMP '2021-02-28 12:30:45'",
+        "TIMESTAMP '2021-02-28\t12:30:45'",
+    ] {
+        assert_eq!(
+            lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}")),
+            ValueExpr::Lit(Box::new(logical::Lit::DateTime(value.clone()))),
+            "{expr}"
+        );
+    }
+    let errs = lower_item("TIMESTAMP '2021-02-28  12:30:45'").expect_err("two spaces");
+    assert_matches!(errs.as_slice(), [AstTransformError::Literal { .. }]);
+}
+
+#[test]
+fn datetime_literals_lower_to_values() {
+    use partiql_value::DateTime;
+    let nz = |m| std::num::NonZeroU8::new(m).unwrap();
+    for (expr, value) in [
+        ("DATE '2021-02-28'", DateTime::from_ymd(2021, nz(2), 28)),
+        // a year divisible by 400 is a leap year
+        ("DATE '2000-02-29'", DateTime::from_ymd(2000, nz(2), 29)),
+        ("TIME '12:30:45'", DateTime::from_hms(12, 30, 45)),
+        (
+            "TIME WITHOUT TIME ZONE '12:30:45.5'",
+            DateTime::from_hms_nano(12, 30, 45, 500_000_000),
+        ),
+        // An offset makes a value with a time zone, without `WITH TIME ZONE` too
+        (
+            "TIME '12:30:45+05:00'",
+            DateTime::from_hms_nano_tz(12, 30, 45, 0, Some(5), Some(0)),
+        ),
+        (
+            "TIME (3) WITH TIME ZONE '12:30:45.123-01:30'",
+            DateTime::from_hms_nano_tz(12, 30, 45, 123_000_000, Some(-1), Some(-30)),
+        ),
+        (
+            "TIMESTAMP '2021-02-28 12:30:45'",
+            DateTime::from_ymdhms_nano_offset_minutes(2021, nz(2), 28, 12, 30, 45, 0, None),
+        ),
+        (
+            "TIMESTAMP (3) '2021-02-28 12:30:45.123+05:00'",
+            DateTime::from_ymdhms_nano_offset_minutes(
+                2021,
+                nz(2),
+                28,
+                12,
+                30,
+                45,
+                123_000_000,
+                Some(300),
+            ),
+        ),
+    ] {
+        let lowered = lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+        assert_eq!(
+            lowered,
+            ValueExpr::Lit(Box::new(logical::Lit::DateTime(value))),
+            "{expr}"
+        );
+    }
 }
 
 // Path variables follow the element variables, each with its path pattern; PATH_LENGTH
@@ -1509,6 +1669,84 @@ fn graph_groups_pass_the_search_check() {
     }
 }
 
+#[test]
+fn malformed_datetime_literals_are_literal_errors() {
+    for expr in [
+        "DATE '2023-02-29'",
+        // a year divisible by 100 but not by 400 is not a leap year
+        "DATE '1900-02-29'",
+        "DATE '2021-2-28'",
+        "TIME '24:00:00'",
+        "TIME '12:30:45-00:00'",
+        "TIME '12:30:45+18:01'",
+        "TIME WITH TIME ZONE '12:30:45'",
+        "TIME WITHOUT TIME ZONE '12:30:45+05:00'",
+        "TIMESTAMP '2021-02-28T12:30:45'",
+        // an empty fraction, a field out of range, a short offset
+        "TIME '12:30:45.'",
+        "TIME '12:60:00'",
+        "TIME '12:30:60'",
+        "TIME '12:30:45+05:60'",
+        "TIME '12:30:45+5:00'",
+    ] {
+        let errs = lower_item(expr).expect_err(expr);
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::Literal { .. }],
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn ampersand_lowers_to_bitwise_and() {
+    let lowered = lower_item("5 & 3").expect("lower");
+    assert_matches!(
+        lowered,
+        ValueExpr::BinaryExpr(logical::BinaryOp::BitwiseAnd, _, _)
+    );
+}
+
+// The text's fraction is cut at its ninth digit: digits past the ninth never round up.
+#[test]
+fn datetime_literal_fraction_past_nine_digits_is_cut() {
+    use partiql_value::DateTime;
+    for (expr, (h, m, s, nanos)) in [
+        ("TIME '12:30:45.1234567895'", (12, 30, 45, 123_456_789)),
+        ("TIME (9) '12:30:45.1234567895'", (12, 30, 45, 123_456_789)),
+        ("TIME (9) '00:00:00.9999999995'", (0, 0, 0, 999_999_999)),
+    ] {
+        assert_eq!(
+            lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}")),
+            ValueExpr::Lit(Box::new(logical::Lit::DateTime(DateTime::from_hms_nano(
+                h, m, s, nanos
+            )))),
+            "{expr}"
+        );
+    }
+}
+
+// A datetime literal's precision out of range is a literal error that names only the type word;
+// a text that is no value is one that quotes the text as written, a `'` doubled.
+#[test]
+fn datetime_literal_errors() {
+    for (expr, literal, error) in [
+        (
+            "TIME (10) '12:30:45'",
+            "TIME",
+            "the precision of a datetime literal is one integer from 0 to 9",
+        ),
+        ("DATE 'it''s'", "DATE 'it''s'", "not a DATE"),
+    ] {
+        let errs = lower_item(expr).expect_err(expr);
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::Literal { literal: l, error: e }] if l == literal && e == error,
+            "{expr}: {errs:?}"
+        );
+    }
+}
+
 // An aggregate over a group variable lowers to a collection aggregate over the group's list,
 // keeping its set quantifier.
 #[test]
@@ -1530,4 +1768,20 @@ fn graph_aggregates_lower_to_collection_aggregates() {
             [ValueExpr::GraphGroup(group)] if group.variable.name == "e"
         )
     );
+}
+
+// --- `JSON(...)` (EXPERIMENTAL) ---
+
+// The other shapes of `json(...)` are calls, and no built-in function is named `json`.
+#[test]
+fn other_json_shapes_are_calls() {
+    for expr in ["JSON()", "json(z, z)", r#""json"('{}')"#, "JSON(*)"] {
+        match lower_item(expr)
+            .expect_err("no function named json")
+            .as_slice()
+        {
+            [AstTransformError::UnsupportedFunction(name)] => assert_eq!(name, "json", "{expr}"),
+            errs => panic!("{expr}: {errs:?}"),
+        }
+    }
 }

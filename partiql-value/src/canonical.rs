@@ -14,7 +14,9 @@
 //! - `NaN` equals `NaN`, which `Eq` needs;
 //! - a bag's elements and a tuple's attributes compare in any order;
 //! - a `Variant` (such as a boxed Ion value) compares and hashes as the value it lowers to,
-//!   after every other kind, so Ion `1` equals Ion `1e0`, but not the integer `1`.
+//!   after every other kind but JSON, so Ion `1` equals Ion `1e0`, but not the integer `1`;
+//! - a value of type JSON comes last, and compares and hashes by its SQL/JSON item's canonical
+//!   order (see `partiql-json-item`). That is not an SQL order: SQL refuses to compare JSON.
 //!
 //! A list, bag or tuple of scalars other than variants compares here directly, converting each
 //! element to its canonical form once per sort; a fractional float converts through a string
@@ -37,6 +39,7 @@
 
 use crate::datum::DatumLower;
 use crate::forest::{self, Kind};
+use crate::json::JsonItem;
 use crate::util::coerce_f64_to_decimal;
 use crate::{Bag, DateTime, Graph, Interval, List, Tuple, Value, Variant};
 use rust_decimal::Decimal;
@@ -148,6 +151,7 @@ pub(crate) enum View<'a> {
     Bag(&'a Bag),
     Graph(&'a Graph),
     Variant(&'a Variant),
+    Json(&'a JsonItem),
 }
 
 impl<'a> View<'a> {
@@ -168,6 +172,7 @@ impl<'a> View<'a> {
             Value::Bag(b) => View::Bag(b),
             Value::Graph(g) => View::Graph(g),
             Value::Variant(x) => View::Variant(x),
+            Value::Json(j) => View::Json(j),
         }
     }
 
@@ -188,17 +193,9 @@ impl<'a> View<'a> {
             View::Bag(_) => 10,
             View::Graph(_) => 11,
             View::Variant(_) => VARIANT_RANK,
+            View::Json(_) => JSON_RANK,
         }
     }
-}
-
-/// `DateTime`'s ordering puts times with different offsets but the same instant together;
-/// break the tie by offset, so that `Equal` means `==` (and so equal hashes).
-fn datetime_cmp(l: &DateTime, r: &DateTime) -> Ordering {
-    l.cmp(r).then_with(|| match (l, r) {
-        (DateTime::TimeWithTz(_, lo), DateTime::TimeWithTz(_, ro)) => lo.cmp(ro),
-        _ => Ordering::Equal,
-    })
 }
 
 fn seq_cmp<'a>(l: impl Iterator<Item = &'a Value>, r: impl Iterator<Item = &'a Value>) -> Ordering {
@@ -228,8 +225,11 @@ fn variant_cmp(a: &Variant, b: &Variant) -> Ordering {
     }
 }
 
-/// The rank of a variant, last in the order of kinds.
+/// The rank of a variant, after every other kind but JSON.
 pub(crate) const VARIANT_RANK: u8 = 12;
+
+/// The rank of a value of type JSON, last in the order of kinds.
+pub(crate) const JSON_RANK: u8 = 13;
 
 /// The tag a variant's hash writes after its rank when it lowers, before the lowered value.
 /// `forest.rs` writes it too, so that both paths hash a variant alike.
@@ -326,7 +326,9 @@ pub(crate) fn view_cmp(lv: &View<'_>, rv: &View<'_>) -> Ordering {
     match (lv, rv) {
         (View::Boolean(a), View::Boolean(b)) => a.cmp(b),
         (View::Num(a), View::Num(b)) => num_cmp(*a, *b),
-        (View::DateTime(a), View::DateTime(b)) => datetime_cmp(a, b),
+        // `DateTime`'s order is `Equal` exactly when `==`, which its `Hash` follows: a time or
+        // timestamp with a time zone by its time in UTC, whatever its offset.
+        (View::DateTime(a), View::DateTime(b)) => a.cmp(b),
         // Equal exactly when `==` (same kind and amount), as `Interval`'s `Ord` and `Hash` are.
         (View::Interval(a), View::Interval(b)) => a.cmp(b),
         (View::String(a), View::String(b)) => a.cmp(b),
@@ -336,6 +338,7 @@ pub(crate) fn view_cmp(lv: &View<'_>, rv: &View<'_>) -> Ordering {
         (View::Tuple(a), View::Tuple(b)) => tuple_cmp(a, b),
         (View::Graph(a), View::Graph(b)) => a.cmp(b),
         (View::Variant(a), View::Variant(b)) => variant_cmp(a, b),
+        (View::Json(a), View::Json(b)) => a.cmp(b),
         _ => lv.rank().cmp(&rv.rank()),
     }
 }
@@ -397,6 +400,7 @@ pub(crate) fn value_hash<H: Hasher>(v: &Value, state: &mut H) {
         View::Tuple(t) => tuple_hash(t, state),
         View::Graph(g) => g.hash(state),
         View::Variant(x) => variant_hash(x, state),
+        View::Json(j) => j.hash(state),
     }
 }
 

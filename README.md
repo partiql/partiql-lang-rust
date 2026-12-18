@@ -11,6 +11,9 @@
 A Rust implementation of [PartiQL][partiql], a SQL-compatible query language that also works with
 nested and semi-structured data.
 
+The conformance badges count the PartiQL conformance suite and part of the extended test data, which covers behavior
+beyond the specification (see [Extended Tests](partiql-conformance-tests/README.md#extended-tests)).
+
 ```sql
 SELECT e.name, p.title
 FROM employees AS e, e.projects AS p
@@ -42,6 +45,7 @@ Each crate name links to its API documentation on docs.rs.
 | [`partiql-logical-planner`](https://docs.rs/partiql-logical-planner) | Lowers an AST to a logical plan |
 | [`partiql-logical`](https://docs.rs/partiql-logical) | Logical plan model |
 | [`partiql-eval`](https://docs.rs/partiql-eval) | Evaluates logical plans |
+| [`partiql-graph`](https://docs.rs/partiql-graph) | Graph pattern matching, used by `partiql-eval` (EXPERIMENTAL) |
 | [`partiql-value`](https://docs.rs/partiql-value) | Runtime values: bags, lists, tuples, date/time, … |
 | [`partiql-types`](https://docs.rs/partiql-types) | Static type definitions |
 | [`partiql-catalog`](https://docs.rs/partiql-catalog) | Catalog of tables and functions, used for name resolution |

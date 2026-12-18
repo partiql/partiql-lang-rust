@@ -303,7 +303,8 @@ fn argument_kind(arg: &Expr) -> String {
         | Expr::Between(_)
         | Expr::In(_)
         | Expr::Overlaps(_)
-        | Expr::IsType(_) => "an operator".into(),
+        | Expr::IsType(_)
+        | Expr::Json(_) => "an operator".into(),
         Expr::Query(_) => "a subquery".into(),
         _ => "an expression".into(),
     }

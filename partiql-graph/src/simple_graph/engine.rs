@@ -1,0 +1,580 @@
+use crate::engine::{GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop};
+use crate::result::{GraphElement, PathPatternNodes, Triple};
+use crate::stats::{product_exceeds, MatchStats, StopReason};
+
+use crate::error::GraphError;
+use crate::host::GraphHost;
+use crate::plan::{
+    label_filter_matches, BindSpec, DirectionFilter, EdgeFilter, FilterId, GraphPlanConvert,
+    LabelFilter, NodeFilter, NodeMatch, TripleStepFilter, TripleStepMatch, ValueFilter,
+};
+use crate::simple_graph::types::SimpleGraphTypes;
+use crate::string_graph::StringGraphTypes;
+use crate::work::GraphWork;
+use delegate::delegate;
+use indexmap::IndexSet;
+use lasso::Rodeo;
+use partiql_value::{Adjacent, GEdgeId, GElemRef, GNodeId, GraphIndex, SimpleGraph, Value};
+use rustc_hash::FxBuildHasher;
+use smallvec::SmallVec;
+use std::cell::{Cell, RefCell};
+use std::fmt::{Debug, Formatter};
+use std::rc::Rc;
+
+/// [`GraphEngine`] for [`SimpleGraph`], run by the engine `H`.
+pub struct SimpleGraphEngine<'o, H: GraphHost> {
+    /// The graph.
+    pub(crate) graph: Rc<SimpleGraph>,
+    /// The work done so far.
+    pub(crate) stats: MatchStats,
+    /// The most work allowed.
+    limit: usize,
+    /// The work counter of the whole query, when the engine runs inside one: its limit then
+    /// applies to the work of every graph match of the query together.
+    shared: Option<&'o GraphWork>,
+    /// The path pattern being matched or joined, from 0, and the number of path patterns.
+    pattern: Cell<(usize, usize)>,
+    /// Why matching stopped, if it did.
+    stopped: Cell<Option<StopReason>>,
+    /// A string interner for turning string labels into interned labels.
+    pub(crate) binder: RefCell<Rodeo>,
+    /// The number of variables the pattern declares.
+    declared: usize,
+    /// The engine that evaluates the pattern's WHERE clauses.
+    host: &'o H,
+}
+
+impl<H: GraphHost> Debug for SimpleGraphEngine<'_, H> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimpleGraphEngine")
+            .field("graph", &self.graph)
+            .field("stats", &self.stats)
+            .field("limit", &self.limit)
+            .field("stopped", &self.stopped)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
+    /// An engine over `g` that `host` runs. It spends the query's [`GraphHost::graph_work`]
+    /// when there is one, under its limit, and otherwise counts its own work against
+    /// [`GraphHost::max_graph_bindings`]. It reads the adjacency index the graph was built
+    /// with, so it builds nothing.
+    pub fn new(g: Rc<SimpleGraph>, host: &'o H) -> Self {
+        let shared = host.graph_work();
+        Self {
+            graph: g,
+            stats: MatchStats::default(),
+            limit: shared.map_or_else(|| host.max_graph_bindings(), GraphWork::limit),
+            shared,
+            pattern: Cell::new((0, 1)),
+            stopped: Cell::new(None),
+            binder: Rodeo::default().into(),
+            declared: host.declared_variables(),
+            host,
+        }
+    }
+
+    fn index(&self) -> &GraphIndex {
+        self.graph.topology().index()
+    }
+
+    /// The work the limit applies to: the query's, or this engine's own.
+    fn used(&self) -> usize {
+        self.shared
+            .map_or_else(|| self.stats.work.get(), GraphWork::used)
+    }
+
+    /// The error that stopped matching, if any.
+    pub fn stop_error(&self) -> Option<GraphError> {
+        Some(match self.stopped.get()? {
+            StopReason::Limit { pattern, patterns } => GraphError::LimitExceeded {
+                limit: self.limit,
+                pattern: pattern + 1,
+                patterns,
+            },
+            StopReason::TooLarge { pattern, patterns } => GraphError::TooLarge {
+                pattern: pattern + 1,
+                patterns,
+            },
+            StopReason::InvalidPlan(what) => GraphError::InvalidPlan(what),
+        })
+    }
+
+    fn stop(&self, reason: StopReason) -> Stop {
+        if self.stopped.get().is_none() {
+            self.stopped.set(Some(reason));
+        }
+        Stop
+    }
+
+    fn over_limit(&self) -> Stop {
+        let (pattern, patterns) = self.pattern.get();
+        self.stop(StopReason::Limit { pattern, patterns })
+    }
+
+    /// Whether every expression of a WHERE clause is true for the elements in `bound`.
+    fn filter_matches<'n>(
+        &'n self,
+        exprs: &[FilterId],
+        bound: impl IntoIterator<Item = (&'n str, GElemRef)>,
+    ) -> bool {
+        // Evaluating a WHERE binds every declared variable, so it costs one unit for each.
+        if self.charge(self.declared.max(1)).is_err() {
+            return false;
+        }
+        let singles: SmallVec<[(&str, GElemRef); 4]> = bound.into_iter().collect();
+        self.host.filter(exprs, &singles, &[])
+    }
+}
+
+impl<H: GraphHost> GraphEngine<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {}
+
+impl<H: GraphHost> GraphAccess<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
+    delegate! {
+        to self.graph {
+            fn node(&self, id: &GNodeId) -> Option<&Value>;
+            fn edge(&self, id: &GEdgeId) -> Option<&Value>;
+        }
+    }
+}
+
+impl<H: GraphHost> GraphPlanConvert<StringGraphTypes, SimpleGraphTypes>
+    for SimpleGraphEngine<'_, H>
+{
+    fn convert_label_filter(
+        &self,
+        label: &LabelFilter<StringGraphTypes>,
+    ) -> LabelFilter<SimpleGraphTypes> {
+        match label {
+            LabelFilter::Always => LabelFilter::Always,
+            LabelFilter::Never => LabelFilter::Never,
+            LabelFilter::AnyLabel => LabelFilter::AnyLabel,
+            LabelFilter::Named(l) => {
+                if let Some(l) = self.graph.topology().label_id(l) {
+                    // If the label exists in the graph, filter by it
+                    LabelFilter::Named(l)
+                } else {
+                    // If the label doesn't exist in the graph, it can never match
+                    LabelFilter::Never
+                }
+            }
+            LabelFilter::Negated(inner) => {
+                LabelFilter::Negated(Box::new(self.convert_label_filter(inner)))
+            }
+            LabelFilter::Conjunction(inner) => {
+                let inner = inner.iter().map(|l| self.convert_label_filter(l));
+                LabelFilter::Conjunction(inner.collect())
+            }
+            LabelFilter::Disjunction(inner) => {
+                let inner = inner.iter().map(|l| self.convert_label_filter(l));
+                LabelFilter::Disjunction(inner.collect())
+            }
+        }
+    }
+
+    fn convert_binder(&self, binder: &BindSpec<StringGraphTypes>) -> BindSpec<SimpleGraphTypes> {
+        BindSpec(self.binder.borrow_mut().get_or_intern(&binder.0))
+    }
+}
+
+impl<H: GraphHost> GraphPlanConvert<SimpleGraphTypes, StringGraphTypes>
+    for SimpleGraphEngine<'_, H>
+{
+    fn convert_label_filter(
+        &self,
+        label: &LabelFilter<SimpleGraphTypes>,
+    ) -> LabelFilter<StringGraphTypes> {
+        match label {
+            LabelFilter::Always => LabelFilter::Always,
+            LabelFilter::Never => LabelFilter::Never,
+            LabelFilter::AnyLabel => LabelFilter::AnyLabel,
+            LabelFilter::Named(l) => LabelFilter::Named(
+                (self.graph.topology().label_name(*l))
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            LabelFilter::Negated(inner) => {
+                LabelFilter::Negated(Box::new(self.convert_label_filter(inner)))
+            }
+            LabelFilter::Conjunction(inner) => {
+                let inner = inner.iter().map(|l| self.convert_label_filter(l));
+                LabelFilter::Conjunction(inner.collect())
+            }
+            LabelFilter::Disjunction(inner) => {
+                let inner = inner.iter().map(|l| self.convert_label_filter(l));
+                LabelFilter::Disjunction(inner.collect())
+            }
+        }
+    }
+
+    fn convert_binder(&self, binder: &BindSpec<SimpleGraphTypes>) -> BindSpec<StringGraphTypes> {
+        BindSpec(self.binder.borrow_mut().resolve(&binder.0).to_string())
+    }
+}
+
+impl GraphAccess<SimpleGraphTypes> for SimpleGraph {
+    fn node(&self, id: &GNodeId) -> Option<&Value> {
+        self.payload(GElemRef::Node(*id))
+    }
+
+    fn edge(&self, id: &GEdgeId) -> Option<&Value> {
+        self.payload(GElemRef::Edge(*id))
+    }
+}
+
+impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
+    fn heads(&self, spec: &NodeMatch<SimpleGraphTypes>) -> Result<Vec<GNodeId>, Stop> {
+        let NodeMatch { binder, spec } = spec;
+        let mut heads = vec![];
+        for node in self.graph.topology().nodes() {
+            MatchStats::add(&self.stats.nodes_tested, 1);
+            self.charge(1)?;
+            if self.node_matches(binder, spec, &node) {
+                MatchStats::add(&self.stats.paths, 1);
+                self.charge(1)?;
+                heads.push(node);
+            }
+        }
+        Ok(heads)
+    }
+
+    fn expand(
+        &self,
+        from: &GNodeId,
+        step: &TripleStepMatch<SimpleGraphTypes>,
+    ) -> Result<Vec<(GEdgeId, GNodeId)>, Stop> {
+        let TripleStepMatch {
+            binders,
+            spec: TripleStepFilter { dir, triple },
+            filter,
+            ..
+        } = step;
+        let (in_, undirected, out) = match dir {
+            DirectionFilter::L => (true, false, false),
+            DirectionFilter::U => (false, true, false),
+            DirectionFilter::R => (false, false, true),
+            DirectionFilter::LU => (true, true, false),
+            DirectionFilter::UR => (false, true, true),
+            DirectionFilter::LR => (true, false, true),
+            DirectionFilter::LUR => (true, true, true),
+        };
+        let mut result = vec![];
+        let directions = [
+            (undirected, Adjacent::Undirected),
+            (out, Adjacent::Out),
+            (in_, Adjacent::In),
+        ];
+        for (wanted, adjacent) in directions {
+            if !wanted || matches!(triple.e.label, LabelFilter::Never) {
+                continue;
+            }
+            let steps = match &triple.e.label {
+                LabelFilter::Named(label) => self.index().labeled_steps(*from, adjacent, *label),
+                _ => self.index().steps(*from, adjacent),
+            };
+            for step in steps {
+                MatchStats::add(&self.stats.steps_read, 1);
+                self.charge(1)?;
+                // A directed self-loop is in both `Out` and `In`; yield it once.
+                if adjacent == Adjacent::In && out && step.other == *from {
+                    continue;
+                }
+                let candidate = Triple {
+                    lhs: *from,
+                    e: step.edge,
+                    rhs: step.other,
+                };
+                if self.edge_matches(&binders.1, &triple.e, &step.edge)
+                    && self.node_matches(&binders.2, &triple.rhs, &step.other)
+                    && self.triple_value_matches(binders, filter, &candidate)
+                {
+                    result.push((step.edge, step.other));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn charge(&self, units: usize) -> Result<(), Stop> {
+        if self.stopped.get().is_some() {
+            return Err(Stop);
+        }
+        MatchStats::add(&self.stats.work, units);
+        let over = match self.shared {
+            Some(work) => !work.charge(units),
+            None => self.stats.work.get() > self.limit,
+        };
+        if over {
+            return Err(self.over_limit());
+        }
+        Ok(())
+    }
+
+    fn set_pattern(&self, pattern: usize, patterns: usize) {
+        self.pattern.set((pattern, patterns));
+    }
+
+    fn reserve_product(&self, a: usize, b: usize) -> Result<(), Stop> {
+        if product_exceeds(self.used(), a, b, self.limit) {
+            return Err(self.over_limit());
+        }
+        Ok(())
+    }
+
+    fn too_large(&self) -> Stop {
+        let (pattern, patterns) = self.pattern.get();
+        self.stop(StopReason::TooLarge { pattern, patterns })
+    }
+
+    fn invalid_plan(&self, what: &'static str) -> Stop {
+        self.stop(StopReason::InvalidPlan(what))
+    }
+
+    fn check_node(&self, spec: &NodeMatch<SimpleGraphTypes>, node: &GNodeId) -> Result<bool, Stop> {
+        MatchStats::add(&self.stats.node_checks, 1);
+        self.charge(1)?;
+        Ok(self.node_matches(&spec.binder, &spec.spec, node))
+    }
+
+    fn count_stored(&self, entries: usize) {
+        MatchStats::add(&self.stats.entries_stored, entries);
+    }
+
+    fn note_depth(&self, depth: usize) {
+        if depth > self.stats.max_depth.get() {
+            self.stats.max_depth.set(depth);
+        }
+    }
+
+    fn count_join_row_built(&self) {
+        MatchStats::add(&self.stats.join_rows_built, 1);
+    }
+
+    fn count_join_row_probed(&self) {
+        MatchStats::add(&self.stats.join_rows_probed, 1);
+    }
+}
+
+type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
+
+impl<H: GraphHost> GraphFilter<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
+    fn filter_path_nodes(
+        &self,
+        binders: &[BindSpec<SimpleGraphTypes>],
+        spec: &ValueFilter,
+        mut bindings: FxIndexSet<PathPatternNodes<SimpleGraphTypes>>,
+    ) -> FxIndexSet<PathPatternNodes<SimpleGraphTypes>> {
+        match spec {
+            ValueFilter::Always => (),
+            ValueFilter::Filter(exprs) => {
+                let resolver = self.binder.borrow();
+                let names: Vec<&str> = binders.iter().map(|b| resolver.resolve(&b.0)).collect();
+                bindings.retain(|path_nodes| {
+                    let elements = path_nodes.iter().map(|elt| match elt {
+                        GraphElement::Node(node_id) => GElemRef::Node(*node_id),
+                        GraphElement::Edge(edge_id) => GElemRef::Edge(*edge_id),
+                    });
+                    self.filter_matches(exprs, names.iter().copied().zip(elements))
+                });
+            }
+        }
+        bindings
+    }
+
+    fn filter_bound<'e>(
+        &self,
+        singles: &[(
+            &BindSpec<SimpleGraphTypes>,
+            GraphElement<'e, SimpleGraphTypes>,
+        )],
+        groups: &[(
+            &BindSpec<SimpleGraphTypes>,
+            Vec<GraphElement<'e, SimpleGraphTypes>>,
+        )],
+        spec: &ValueFilter,
+    ) -> bool
+    where
+        SimpleGraphTypes: 'e,
+    {
+        let ValueFilter::Filter(exprs) = spec else {
+            return true;
+        };
+        // Evaluating a WHERE binds every declared variable, so it costs one unit for each, and
+        // each element of a group's list one more.
+        let entries = groups
+            .iter()
+            .fold(self.declared.max(1), |n, (_, e)| n.saturating_add(e.len()));
+        if self.charge(entries).is_err() {
+            return false;
+        }
+        let resolver = self.binder.borrow();
+        let lists: Vec<Vec<GElemRef>> = groups
+            .iter()
+            .map(|(_, elements)| elements.iter().map(GElemRef::from).collect())
+            .collect();
+        let singles: SmallVec<[(&str, GElemRef); 4]> = singles
+            .iter()
+            .map(|(binder, element)| (resolver.resolve(&binder.0), GElemRef::from(element)))
+            .collect();
+        let groups: SmallVec<[(&str, &[GElemRef]); 2]> = groups
+            .iter()
+            .zip(&lists)
+            .map(|((binder, _), list)| (resolver.resolve(&binder.0), list.as_slice()))
+            .collect();
+        self.host.filter(exprs, &singles, &groups)
+    }
+}
+
+impl From<&GraphElement<'_, SimpleGraphTypes>> for GElemRef {
+    fn from(element: &GraphElement<'_, SimpleGraphTypes>) -> Self {
+        match element {
+            GraphElement::Node(id) => GElemRef::Node(**id),
+            GraphElement::Edge(id) => GElemRef::Edge(**id),
+        }
+    }
+}
+
+impl<H: GraphHost> SimpleGraphEngine<'_, H> {
+    #[inline]
+    fn triple_value_matches(
+        &self,
+        binders: &(
+            BindSpec<SimpleGraphTypes>,
+            BindSpec<SimpleGraphTypes>,
+            BindSpec<SimpleGraphTypes>,
+        ),
+        spec: &ValueFilter,
+        triple: &Triple<SimpleGraphTypes>,
+    ) -> bool {
+        match spec {
+            ValueFilter::Always => true,
+            ValueFilter::Filter(exprs) => {
+                let resolver = self.binder.borrow();
+                let (bl, be, br) = binders;
+                let Triple { lhs, e, rhs } = triple;
+                let bound = [
+                    (resolver.resolve(&bl.0), GElemRef::Node(*lhs)),
+                    (resolver.resolve(&be.0), GElemRef::Edge(*e)),
+                    (resolver.resolve(&br.0), GElemRef::Node(*rhs)),
+                ];
+                self.filter_matches(exprs, bound)
+            }
+        }
+    }
+
+    #[inline]
+    fn node_matches(
+        &self,
+        binder: &BindSpec<SimpleGraphTypes>,
+        spec: &NodeFilter<SimpleGraphTypes>,
+        node: &GNodeId,
+    ) -> bool {
+        let NodeFilter { label, filter } = spec;
+        match (label, filter) {
+            (LabelFilter::Never, _) => false,
+            (LabelFilter::Always, ValueFilter::Always) => true,
+            (LabelFilter::Always, v) => self.node_value_matches(binder, v, node),
+            (l, ValueFilter::Always) => self.node_label_matches(binder, l, node),
+            (l, v) => {
+                self.node_label_matches(binder, l, node) && self.node_value_matches(binder, v, node)
+            }
+        }
+    }
+
+    fn node_label_matches(
+        &self,
+        _binder: &BindSpec<SimpleGraphTypes>,
+        spec: &LabelFilter<SimpleGraphTypes>,
+        node: &GNodeId,
+    ) -> bool {
+        let labels = self.graph.topology().labels(GElemRef::Node(*node));
+        label_filter_matches(spec, !labels.is_empty(), &|l| {
+            labels.binary_search(l).is_ok()
+        })
+    }
+
+    fn node_value_matches(
+        &self,
+        binder: &BindSpec<SimpleGraphTypes>,
+        spec: &ValueFilter,
+        node: &GNodeId,
+    ) -> bool {
+        match spec {
+            ValueFilter::Always => true,
+            ValueFilter::Filter(exprs) => {
+                let resolver = self.binder.borrow();
+                let bound = [(resolver.resolve(&binder.0), GElemRef::Node(*node))];
+                self.filter_matches(exprs, bound)
+            }
+        }
+    }
+
+    #[inline]
+    fn edge_matches(
+        &self,
+        binder: &BindSpec<SimpleGraphTypes>,
+        spec: &EdgeFilter<SimpleGraphTypes>,
+        edge: &GEdgeId,
+    ) -> bool {
+        let EdgeFilter { label, filter } = spec;
+        match (label, filter) {
+            (LabelFilter::Never, _) => false,
+            (LabelFilter::Always, ValueFilter::Always) => true,
+            (LabelFilter::Always, v) => self.edge_value_matches(binder, v, edge),
+            (l, ValueFilter::Always) => self.edge_label_matches(binder, l, edge),
+            (l, v) => {
+                self.edge_label_matches(binder, l, edge) && self.edge_value_matches(binder, v, edge)
+            }
+        }
+    }
+
+    fn edge_label_matches(
+        &self,
+        _binder: &BindSpec<SimpleGraphTypes>,
+        spec: &LabelFilter<SimpleGraphTypes>,
+        edge: &GEdgeId,
+    ) -> bool {
+        let labels = self.graph.topology().labels(GElemRef::Edge(*edge));
+        label_filter_matches(spec, !labels.is_empty(), &|l| {
+            labels.binary_search(l).is_ok()
+        })
+    }
+
+    fn edge_value_matches(
+        &self,
+        binder: &BindSpec<SimpleGraphTypes>,
+        spec: &ValueFilter,
+        edge: &GEdgeId,
+    ) -> bool {
+        match spec {
+            ValueFilter::Always => true,
+            ValueFilter::Filter(exprs) => {
+                let resolver = self.binder.borrow();
+                let bound = [(resolver.resolve(&binder.0), GElemRef::Edge(*edge))];
+                self.filter_matches(exprs, bound)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_host::TestHost;
+    use partiql_value::GraphBuilder;
+
+    #[test]
+    fn a_pattern_too_large_to_join_is_reported() {
+        let graph = Rc::new(GraphBuilder::new().build().expect("graph"));
+        let host = TestHost::new(usize::MAX);
+        let engine = SimpleGraphEngine::new(graph, &host);
+        assert!(engine.stop_error().is_none());
+        engine.set_pattern(1, 3);
+        let _ = engine.too_large();
+        assert_eq!(
+            engine.stop_error().map(|e| e.to_string()).as_deref(),
+            Some("path pattern 2 of 3 has more than 4294967295 matches, more than a graph pattern join can hold")
+        );
+    }
+}

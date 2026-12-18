@@ -24,11 +24,12 @@ bench = false
 partiql-common = { path = "../partiql-common", version = "0.15.*" }
 partiql-logical = { path = "../partiql-logical", version = "0.15.*" }
 partiql-value = { path = "../partiql-value", version = "0.15.*" }
+partiql-graph = { path = "../partiql-graph", version = "0.15.*" }
+partiql-json = { path = "../partiql-json", version = "0.15.*" }
 partiql-catalog = { path = "../partiql-catalog", version = "0.15.*" }
 partiql-types = { path = "../partiql-types", version = "0.15.*" }
 partiql-extension-ion = { path = "../extension/partiql-extension-ion", version = "0.15.*" }
 ion-rs_old = { version = "0.18", package = "ion-rs" }
-lasso = "0.7"
 petgraph = "0.7"
 indexmap = "2"
 ordered-float = "5"

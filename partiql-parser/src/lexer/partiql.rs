@@ -593,6 +593,27 @@ pub enum Token<'input> {
     IsNotSourceOf,
     IsDestinationOf,
     IsNotDestinationOf,
+    // The words of `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` (SQL/PGQ §11.19, §11.27)
+    // that are not otherwise keywords. They lex as identifiers, so they still name tables,
+    // aliases and attributes; [`crate::lexer::KeywordJoinLexer`] turns one into its token only
+    // in its keyword position inside those two statements.
+    Drop,
+    Key,
+    References,
+    Source,
+    Restrict,
+    Cascade,
+    Default,
+    Are,
+    // The words of `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` (SQL:2023 §6.40).
+    // `json`, `format`, `unique` and `keys` lex as identifiers, so they still name variables,
+    // tables and aliases; [`crate::lexer::KeywordJoinLexer`] joins them into these tokens only
+    // where the operator needs them. `JsonParen` is an unquoted `json` and the `(` after it,
+    // and holds the word as written.
+    JsonParen(&'input str),
+    FormatJson,
+    WithUniqueKeys,
+    WithoutUniqueKeys,
     // `INTERVAL` is reserved: `INTERVAL -'1' DAY` must not read as a
     // subtraction from a variable named `interval`
     #[regex("(?i:Interval)")]
@@ -945,6 +966,10 @@ impl fmt::Display for Token<'_> {
             Token::IsNotSourceOf => write!(f, "IS NOT SOURCE OF"),
             Token::IsDestinationOf => write!(f, "IS DESTINATION OF"),
             Token::IsNotDestinationOf => write!(f, "IS NOT DESTINATION OF"),
+            Token::JsonParen(_) => write!(f, "JSON("),
+            Token::FormatJson => write!(f, "FORMAT JSON"),
+            Token::WithUniqueKeys => write!(f, "WITH UNIQUE KEYS"),
+            Token::WithoutUniqueKeys => write!(f, "WITHOUT UNIQUE KEYS"),
             Token::EmptyEmbeddedDocQuote => write!(f, "<``:DOC>"),
             // keywords
             _ => {

@@ -162,6 +162,31 @@ fn repeated_identifers() {
     )
 }
 
+/// T1: a graph value's index is built once, when the value is built. Two GRAPH_TABLEs over
+/// it in one query, and two queries, build no other.
+#[test]
+fn a_graph_value_builds_its_index_once() {
+    use partiql_value::graph_test_support::index_builds;
+    let before = index_builds();
+    let graph = decode_ion_text(
+        "$graph::{ nodes: [ {id: a}, {id: b} ], edges: [ {id: e, ends: (a -> b)} ] }",
+        Encoding::PartiqlEncodedAsIon,
+    )
+    .expect("graph decode");
+    assert_eq!(index_builds() - before, 1);
+    let query = "SELECT r.x, s.y \
+                 FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (ELEMENT_ID(x) AS x)) AS r, \
+                      GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (ELEMENT_ID(y) AS y)) AS s";
+    let want = Value::from(Bag::from(vec![Value::from(tuple![("x", "a"), ("y", "b")])]));
+    for _ in 0..2 {
+        assert_eq!(
+            run_query_over(graph.clone(), mode(false), query),
+            Ok(want.clone())
+        );
+    }
+    assert_eq!(index_builds() - before, 1);
+}
+
 /// The evaluation mode: strict, or permissive.
 fn mode(strict: bool) -> EvaluationMode {
     if strict {
@@ -604,6 +629,30 @@ fn graph_pattern_where_on_one_node() {
         gpml_rows(
             "SELECT x.owner AS o FROM (g MATCH (x:Account WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike'))",
         ),
+        mike,
+    );
+}
+
+#[test]
+fn a_graph_match_inside_an_element_where() {
+    // The node WHERE of `a` holds a match with WHERE clauses of its own, and the
+    // pattern has filtered elements after it. Mike has phone 222 and is in Zembla; Aretha has
+    // phone 222 but is in Ankh-Morpork.
+    let mike = "<< { 'o': 'Mike' } >>";
+    let inner = "a.owner IN (SELECT VALUE b.owner FROM (g MATCH (p:Phone WHERE p.number = '222') \
+                 -[h]- (b WHERE b.owner <> 'Jay')))";
+    assert_rows(
+        gpml_rows(&format!(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE {inner}) -[l:isLocatedIn WHERE ELEMENT_ID(l) IS NOT NULL]-> \
+             (c WHERE c.name = 'Zembla') COLUMNS (a.owner AS o)) AS r"
+        )),
+        mike,
+    );
+    assert_rows(
+        gpml_rows(&format!(
+            "SELECT a.owner AS o FROM (g MATCH (a:Account WHERE {inner}) -[l:isLocatedIn]-> \
+             (c WHERE c.name = 'Zembla'))"
+        )),
         mike,
     );
 }
@@ -1408,28 +1457,6 @@ fn is_directed_is_source_of_is_destination_of() {
             "SELECT VALUE r.e FROM GRAPH_TABLE (g MATCH (x) -[e WHERE e IS DIRECTED]- (y) WHERE x IS DESTINATION OF e COLUMNS (e.id AS e)) AS r",
         ),
         "<< 'ab', 'aa' >>",
-    );
-}
-
-#[test]
-fn edge_predicates_on_an_edge_with_no_ends() {
-    // A graph edited by hand so that an edge has no triple: the predicates give NULL, an
-    // implementation choice, since SQL/PGQ graphs are always well formed.
-    let g = || {
-        let mut g = edge_kinds();
-        // Give edge `ab` a second, undirected triple, so it has two and no ends.
-        let ab = g.g_dir[0];
-        g.g_undir.push(ab);
-        g
-    };
-    assert_rows(
-        rows_over(
-            g,
-            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x WHERE x.id = 'a') -[e WHERE e.id = 'ab']-> (y) \
-             COLUMNS (e IS DIRECTED AS d, e IS NOT DIRECTED AS nd, x IS SOURCE OF e AS s, \
-             x IS NOT DESTINATION OF e AS nt)) AS r",
-        ),
-        "<< { 'd': NULL, 'nd': NULL, 's': NULL, 'nt': NULL } >>",
     );
 }
 
@@ -2608,5 +2635,59 @@ fn a_match_form_group_variable_lists_missing_for_an_element_with_no_payload() {
             "SELECT VALUE m.e FROM (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn]->{1} (c)) AS m",
         ),
         "<< [ MISSING ] >>"
+    );
+}
+
+#[test]
+fn graph_pattern_where_on_one_node_in_other_shapes() {
+    // #869: the graph pattern WHERE of a one-node path moves into the node's filter. It can
+    // read an earlier FROM item, as the element WHERE can (#852).
+    let scott = "<< { 'o': 'Scott' } >>";
+    assert_rows(
+        gpml_rows(
+            "SELECT x.owner AS o FROM << {'o': 'Scott'} >> AS t, (g MATCH (x:Account) WHERE x.owner = t.o)",
+        ),
+        scott,
+    );
+    assert_rows(
+        gpml_rows(
+            "SELECT r.o FROM << {'o': 'Scott'} >> AS t, \
+             GRAPH_TABLE (g MATCH (x:Account) WHERE x.owner = t.o COLUMNS (x.owner AS o)) AS r",
+        ),
+        scott,
+    );
+    // A predicate on an absent attribute keeps no node in Permissive mode and is an error in
+    // Strict mode (#874).
+    for query in [
+        "SELECT * FROM GRAPH_TABLE (g MATCH (x) WHERE x.nope = 'Jay' COLUMNS (x.owner AS o)) AS r",
+        "SELECT x.owner AS o FROM (g MATCH (x) WHERE x.nope = 'Jay')",
+    ] {
+        assert_rows(gpml_rows_absent(query), "<<  >>");
+    }
+    // A NULL predicate keeps no node either, in both modes.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:Account) WHERE x.owner = NULL COLUMNS (x.owner AS o)) AS r",
+        ),
+        "<<  >>",
+    );
+    assert_rows(
+        gpml_rows("SELECT x.owner AS o FROM (g MATCH (x:Account) WHERE x.owner = NULL)"),
+        "<<  >>",
+    );
+    // Adjacent node patterns that fold into one node keep both filters and the WHERE.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:Account)(x WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike') \
+             COLUMNS (x.owner AS o)) AS r",
+        ),
+        "<< { 'o': 'Mike' } >>",
+    );
+    // A one-node path with a path mode keeps the WHERE.
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH TRAIL (x:Account) WHERE x.owner = 'Jay' COLUMNS (x.owner AS o)) AS r",
+        ),
+        "<< { 'o': 'Jay' } >>",
     );
 }

@@ -1,6 +1,15 @@
 #![deny(rust_2018_idioms)]
 #![deny(clippy::all)]
 
+//! PartiQL runtime values.
+//!
+//! [`Value::Json`] is a value of type JSON, one SQL/JSON item from [`json`]. It is EXPERIMENTAL. SQL
+//! comparison, `ORDER BY`, `DISTINCT` and `GROUP BY` do not refuse it yet, and use the item's canonical order and
+//! hash instead, so no crate release is cut until they refuse it.
+//!
+//! The `test-support` feature exposes counters for this workspace's own tests. It is unstable
+//! and not for use outside the workspace.
+
 mod bag;
 mod bindings;
 pub mod boxed_variant;
@@ -30,6 +39,12 @@ pub use sort::*;
 pub use tuple::*;
 pub use value::*;
 pub use variant::*;
+
+/// SQL/JSON items, from `partiql-json-item`.
+pub use partiql_json_item as json;
+
+#[cfg(test)]
+mod json_tests;
 
 #[cfg(test)]
 mod tests {

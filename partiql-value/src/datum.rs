@@ -1,3 +1,4 @@
+use crate::json::JsonItem;
 use crate::{
     Bag, BagIntoIterator, BindingsName, GElemBinding, GPathBinding, Graph, GraphVarIndex, List,
     ListIntoIterator, PairsIntoIter, PairsIter, Tuple, Value,
@@ -67,6 +68,9 @@ pub enum DatumCategoryRef<'a> {
     Sequence(DatumSeqRef<'a>),
     Scalar(DatumValueRef<'a>),
     Graph(DatumGraphRef<'a>),
+    /// A value of type JSON. It is not a PartiQL scalar, sequence or tuple, even when it holds a scalar, an array
+    /// or an object.
+    Json(&'a JsonItem),
 }
 
 #[derive(Debug)]
@@ -78,6 +82,8 @@ pub enum DatumCategoryOwned {
     Sequence(DatumSeqOwned),
     Scalar(DatumValueOwned),
     Graph(DatumGraphOwned),
+    /// A value of type JSON. See [`DatumCategoryRef::Json`].
+    Json(Box<JsonItem>),
 }
 
 #[derive(Debug)]
@@ -155,6 +161,7 @@ impl<'a> DatumCategory<'a> for Value {
             Value::Tuple(tuple) => DatumCategoryRef::Tuple(DatumTupleRef::Tuple(tuple.as_ref())),
             Value::Variant(doc) => doc.category(),
             Value::Graph(graph) => DatumCategoryRef::Graph(DatumGraphRef::Graph(graph.as_ref())),
+            Value::Json(item) => DatumCategoryRef::Json(item),
             val => DatumCategoryRef::Scalar(DatumValueRef::Value(val)),
         }
     }
@@ -168,6 +175,7 @@ impl<'a> DatumCategory<'a> for Value {
             Value::Tuple(tuple) => DatumCategoryOwned::Tuple(DatumTupleOwned::Tuple(tuple)),
             Value::Variant(doc) => doc.into_category(),
             Value::Graph(graph) => DatumCategoryOwned::Graph(DatumGraphOwned::Graph(graph)),
+            Value::Json(item) => DatumCategoryOwned::Json(item),
             val => DatumCategoryOwned::Scalar(DatumValueOwned::Value(val)),
         }
     }

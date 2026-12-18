@@ -28,7 +28,7 @@ partiql-ast = { path = "../partiql-ast" }
 partiql-ast-passes = { path = "../partiql-ast-passes" }
 partiql-common = { path = "../partiql-common" }
 partiql-catalog = { path = "../partiql-catalog" }
-partiql-value = { path = "../partiql-value" }
+partiql-value = { path = "../partiql-value", features = ["test-support"] }
 partiql-logical = { path = "../partiql-logical" }
 partiql-logical-planner = { path = "../partiql-logical-planner" }
 partiql-eval = { path = "../partiql-eval" }
@@ -64,4 +64,8 @@ harness = false
 
 [[bench]]
 name = "bench_join"
+harness = false
+
+[[bench]]
+name = "bench_graph"
 harness = false

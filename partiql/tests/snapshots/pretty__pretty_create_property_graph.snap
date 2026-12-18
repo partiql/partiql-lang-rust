@@ -1,0 +1,174 @@
+---
+source: partiql/tests/pretty.rs
+expression: doc
+---
+========================================================================================================================================================================================================
+CREATE PROPERTY GRAPH shop VERTEX TABLES ( customers KEY (id) LABEL Customer PROPERTIES ARE ALL COLUMNS EXCEPT (card), orders KEY (id) LABEL Purchase PROPERTIES (id, placed_at, total AS amount), (SELECT o.id AS order_id, i.sku FROM orders AS o, o.items AS i) AS item KEY (order_id, sku) DEFAULT LABEL LABEL Item NO PROPERTIES ) EDGE TABLES ( orders AS placed KEY (id) SOURCE KEY (customer_id) REFERENCES customers (id) DESTINATION KEY (id) REFERENCES orders (id) LABEL Placed NO PROPERTIES )
+========================================================================================================================================================================================================
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+CREATE PROPERTY GRAPH shop
+  VERTEX TABLES (
+    customers KEY (id) LABEL Customer PROPERTIES ALL COLUMNS EXCEPT (card),
+    orders KEY (id) LABEL Purchase PROPERTIES (id, placed_at, total AS amount),
+    (SELECT o.id AS order_id, i.sku FROM orders AS o, o.items AS i) AS item KEY (order_id, sku) DEFAULT LABEL LABEL Item NO PROPERTIES
+  )
+  EDGE TABLES (orders AS placed KEY (id) SOURCE KEY (customer_id) REFERENCES customers (id) DESTINATION KEY (id) REFERENCES orders (id) LABEL Placed NO PROPERTIES)
+
+------------------------------------------------------------------------------------------------------------------------
+CREATE PROPERTY GRAPH shop
+  VERTEX TABLES (
+    customers KEY (id) LABEL Customer PROPERTIES ALL COLUMNS EXCEPT (card),
+    orders KEY (id) LABEL Purchase PROPERTIES (id, placed_at, total AS amount),
+    (SELECT o.id AS order_id, i.sku FROM orders AS o, o.items AS i) AS item
+      KEY (order_id, sku)
+      DEFAULT LABEL
+      LABEL Item NO PROPERTIES
+  )
+  EDGE TABLES (
+    orders AS placed
+      KEY (id)
+      SOURCE KEY (customer_id) REFERENCES customers (id)
+      DESTINATION KEY (id) REFERENCES orders (id)
+      LABEL Placed NO PROPERTIES
+  )
+
+--------------------------------------------------------------------------------
+CREATE PROPERTY GRAPH shop
+  VERTEX TABLES (
+    customers KEY (id) LABEL Customer PROPERTIES ALL COLUMNS EXCEPT (card),
+    orders KEY (id) LABEL Purchase PROPERTIES (id, placed_at, total AS amount),
+    (SELECT o.id AS order_id, i.sku FROM orders AS o, o.items AS i) AS item
+      KEY (order_id, sku)
+      DEFAULT LABEL
+      LABEL Item NO PROPERTIES
+  )
+  EDGE TABLES (
+    orders AS placed
+      KEY (id)
+      SOURCE KEY (customer_id) REFERENCES customers (id)
+      DESTINATION KEY (id) REFERENCES orders (id)
+      LABEL Placed NO PROPERTIES
+  )
+
+----------------------------------------
+CREATE PROPERTY GRAPH shop
+  VERTEX TABLES (
+    customers
+      KEY (id)
+      LABEL Customer
+        PROPERTIES ALL COLUMNS EXCEPT (card),
+    orders
+      KEY (id)
+      LABEL Purchase
+        PROPERTIES (id,
+          placed_at,
+          total AS amount),
+    (SELECT o.id AS order_id, i.sku
+      FROM orders AS o,
+        o.items AS i) AS item
+      KEY (order_id, sku)
+      DEFAULT LABEL
+      LABEL Item NO PROPERTIES
+  )
+  EDGE TABLES (
+    orders AS placed
+      KEY (id)
+      SOURCE KEY (customer_id) REFERENCES customers (id)
+      DESTINATION KEY (id) REFERENCES orders (id)
+      LABEL Placed NO PROPERTIES
+  )
+
+------------------------------
+CREATE PROPERTY GRAPH shop
+  VERTEX TABLES (
+    customers
+      KEY (id)
+      LABEL Customer
+        PROPERTIES ALL COLUMNS EXCEPT (card),
+    orders
+      KEY (id)
+      LABEL Purchase
+        PROPERTIES (id,
+          placed_at,
+          total AS amount),
+    (SELECT o.id AS order_id,
+        i.sku
+      FROM orders AS o,
+        o.items AS i) AS item
+      KEY (order_id, sku)
+      DEFAULT LABEL
+      LABEL Item NO PROPERTIES
+  )
+  EDGE TABLES (
+    orders AS placed
+      KEY (id)
+      SOURCE KEY (customer_id) REFERENCES customers (id)
+      DESTINATION KEY (id) REFERENCES orders (id)
+      LABEL Placed
+        NO PROPERTIES
+  )
+
+--------------------
+CREATE PROPERTY GRAPH shop
+  VERTEX TABLES (
+    customers
+      KEY (id)
+      LABEL Customer
+        PROPERTIES ALL COLUMNS EXCEPT (card),
+    orders
+      KEY (id)
+      LABEL Purchase
+        PROPERTIES (id,
+          placed_at,
+          total AS amount),
+    (SELECT o.id AS order_id,
+        i.sku
+      FROM orders AS o,
+        o.items AS i) AS item
+      KEY (order_id,
+      sku)
+      DEFAULT LABEL
+      LABEL Item
+        NO PROPERTIES
+  )
+  EDGE TABLES (
+    orders AS placed
+      KEY (id)
+      SOURCE KEY (customer_id) REFERENCES customers (id)
+      DESTINATION KEY (id) REFERENCES orders (id)
+      LABEL Placed
+        NO PROPERTIES
+  )
+
+----------
+CREATE PROPERTY GRAPH shop
+  VERTEX TABLES (
+    customers
+      KEY (id)
+      LABEL Customer
+        PROPERTIES ALL COLUMNS EXCEPT (card),
+    orders
+      KEY (id)
+      LABEL Purchase
+        PROPERTIES (id,
+          placed_at,
+          total AS amount),
+    (SELECT o.id AS order_id,
+        i.sku
+      FROM orders AS o,
+        o.items AS i) AS item
+      KEY (order_id,
+      sku)
+      DEFAULT LABEL
+      LABEL Item
+        NO PROPERTIES
+  )
+  EDGE TABLES (
+    orders AS placed
+      KEY (id)
+      SOURCE KEY (customer_id) REFERENCES customers (id)
+      DESTINATION KEY (id) REFERENCES orders (id)
+      LABEL Placed
+        NO PROPERTIES
+  )

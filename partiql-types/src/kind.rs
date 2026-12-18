@@ -4,7 +4,7 @@
 use crate::{IntervalFamily, PartiqlShape, Static, StaticType};
 use std::fmt::{Display, Formatter};
 
-/// The kind of a shape, without its parameters: one value per PartiQL type kind (29 kinds).
+/// The kind of a shape, without its parameters: one value per PartiQL type kind (30 kinds).
 ///
 /// It is a discriminant, not a second type model: the parameters (lengths, precisions, element
 /// and field types) stay in the [`PartiqlShape`]. The tables in [`crate::lattice`] are keyed by
@@ -85,6 +85,9 @@ pub enum ShapeKind {
     IntervalDt,
     /// `MAP<k,v>`: [`Static::Map`].
     Map,
+    /// `JSON`: [`Static::Json`]. Last, because [`ShapeKind::ALL`] is indexed by discriminant.
+    /// EXPERIMENTAL: see [`Static::Json`].
+    Json,
 }
 
 impl ShapeKind {
@@ -121,6 +124,7 @@ impl ShapeKind {
         ShapeKind::IntervalYm,
         ShapeKind::IntervalDt,
         ShapeKind::Map,
+        ShapeKind::Json,
     ];
 
     /// The internal name of this kind (e.g. `TIMEZ`, `INTERVAL_YM`); not SQL type syntax.
@@ -155,6 +159,7 @@ impl ShapeKind {
             ShapeKind::IntervalYm => "INTERVAL_YM",
             ShapeKind::IntervalDt => "INTERVAL_DT",
             ShapeKind::Map => "MAP",
+            ShapeKind::Json => "JSON",
         }
     }
 }
@@ -209,6 +214,7 @@ impl Static {
             Static::Bag(_) => ShapeKind::Bag,
             Static::Array(_) => ShapeKind::Array,
             Static::Map(_) => ShapeKind::Map,
+            Static::Json => ShapeKind::Json,
         };
         Some(kind)
     }

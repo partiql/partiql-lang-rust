@@ -1,0 +1,114 @@
+# JSON conformance baseline
+
+`cases.tsv` lists every JSON case in partiql-tests, once per evaluation mode the case runs in: the 233 cases in
+`eval/primitives/json/` and the 15 in `fail/static-analysis/primitives/json.ion`. Two eval cases run in one mode
+only, so there are 464 eval rows and 479 rows in all. Each row records how PartiQL Kotlin (PLK) 1.9.0 and PartiQL
+Rust (PLR) did on the case when the file was made, at partiql-tests `7bfe4cb`.
+
+`tests/json_baseline.rs` checks that the rows match the cases in the submodule, so it names the rows to add or
+remove when the submodule moves. It also checks the values in each column, that the notes agree with the results,
+and that the totals in this file match its `COUNTS` table. It does not run PLR. The `legacy` and `vm` columns are a
+snapshot, and the CI conformance comparison reports PLR's current results. A PR that changes a row's result updates
+the row, `COUNTS` and this file.
+
+## The target
+
+The rows with the `target` note are the cases PLR must pass to match PLK 1.9.0. That is a floor, not the whole goal
+for the `JSON` type. The other rows stay in this file with their notes: the rows PLK fails, and the rows PLK passes
+only on an error the case does not test. Most of them wait for PLK to add the feature, and a PR that makes one pass
+changes its row.
+
+## Columns
+
+| Column | Values |
+|---|---|
+| `file` | The test file, relative to `partiql-tests/partiql-tests-data` |
+| `name` | The case name |
+| `mode` | `permissive` or `strict`. `-` for a static-analysis case |
+| `assert` | `success` (EvaluationSuccess), `fail` (EvaluationFail) or `static-fail` (StaticAnalysisFail) |
+| `plk` | `pass` or `fail` on PLK 1.9.0. `not-run` for `fail/`, which PLK's runner does not run |
+| `plk_code` | For an EvaluationFail case PLK passes, the code of the error PLK raises. Otherwise `-` |
+| `plk_phase` | Whether that error comes at `compile` time or at `runtime`. Otherwise `-` |
+| `legacy` | `pass` or `fail` on PLR's `partiql-eval` |
+| `vm` | `pass` or `fail` on `partiql-vm` |
+| `note` | Comma-separated notes, or `-` |
+
+PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore has exactly one of these notes:
+
+| Note | Rows | Meaning |
+|---|---|---|
+| `target` | 200 | PLK passes the case for the reason the case tests |
+| `plk-refusal` | 11 | PLK refuses a feature with FEATURE_NOT_SUPPORTED: `ERROR ON ERROR` and `ERROR ON EMPTY` at compile time (10 rows), and a path step on a value of type JSON at runtime (1 row) |
+| `plk-lacks-feature` | 13 | PLK 1.9.0 lacks the feature, so it fails to parse (UNEXPECTED_TOKEN) or to find a function (FUNCTION_NOT_FOUND) |
+| `plk-cast-bug` | 1 | `CAST(x AS JSON)` fails with INTERNAL_ERROR at compile time for every `x`, a PLK bug |
+
+`plr-accidental` marks the 23 rows PLR passes without supporting what they test:
+- 9 static-analysis cases. PLK's runner does not run `fail/`, so they can't be `target` rows. "JSON(...) rejects an
+  INT" passes for the reason it tests: lowering reports TYPE_UNEXPECTED, as PLK does. The other 8 pass because
+  lowering fails on a function, a `CAST` or a clause PLR does not know.
+- 14 accessor rows, on the legacy engine, pass because a path step on a value of type JSON gives MISSING, and the
+  matcher counts MISSING as equal to an expected `null` that holds no JSON. They are "unquoted key matches exact
+  case", "no member gives NULL in both modes", "bracket key matches exact case", "index out of range gives NULL",
+  "index that is not a number gives NULL", "a step on a value whose type is not known follows each row" and "no
+  member on a value whose type is not known gives NULL", in both modes. The VM passes the last two, whose values of
+  type JSON come from the environment.
+
+`plk-parity-drop` marks 6 static-analysis rows that PLR passed only by accident and now fails, because PLR follows
+PLK 1.9.0, which compiles them: `CAST` from JSON to STRING (a warning on PLK), and the `COALESCE`, `CASE`, `NULLIF`,
+`UNION ALL` and `SUM` cases. The owner allows these drops as an exception to the rule that a change never drops an
+accidental pass. They pass again once PLK rejects them and PLR follows.
+
+The other PLR passes are real. On the legacy engine, they are "json accessor a string is not parsed" in permissive
+mode, a path step on a string, which gives MISSING, and 78 `target` rows that use `JSON(...)`.
+
+The VM runs no JSON operator yet. Besides the accidental rows above and "a string is not parsed", it passes 10
+strict EvaluationFail rows in `parse.ion`, because it refuses the plan with `UnsupportedExpr`. The legacy engine
+passes those 10 rows for the reason they test, so they keep the `target` note.
+
+When neither the result nor the expected value holds a value of type JSON, the matcher counts MISSING as equal to
+an expected `null`, at the top and nested (`tests/test_value.rs`). So a row that expects `null` with no `$json`
+passes whether PLR returns NULL or MISSING. When either side holds JSON, `result_matches` (a port of PLK's
+`ResultMatch.kt`) keeps NULL and MISSING apart at every depth.
+
+## Totals
+
+| | Rows |
+|---|---|
+| All rows | 479 |
+| PLK passes | 225 |
+| PLR passes, legacy | 102 |
+| PLR passes, VM | 24 |
+
+The EvaluationFail cases PLK passes, by error code:
+
+| Code | Compile time | Runtime |
+|---|---|---|
+| FEATURE_NOT_SUPPORTED | 10 | 1 |
+| UNEXPECTED_TOKEN | 10 | 0 |
+| FUNCTION_NOT_FOUND | 3 | 0 |
+| INTERNAL_ERROR | 1 | 0 |
+| INVALID_JSON_TEXT | 0 | 6 |
+| FUNCTION_TYPE_MISMATCH | 0 | 5 |
+| JSON_DUPLICATE_KEY | 0 | 2 |
+| TYPE_UNEXPECTED | 0 | 2 |
+| NUMERIC_VALUE_OUT_OF_RANGE | 0 | 1 |
+
+## How to regenerate
+
+PLK, in a partiql-lang-kotlin checkout at tag `v1.9.0` (`4b392736`), with `DATA` set to this crate's
+`partiql-tests/partiql-tests-data`:
+1. `PARTIQL_TESTS_DATA=$DATA ./gradlew :test:partiql-tests-runner:generateTestReport` writes PLK's report to
+   `test/partiql-tests-runner/build/conformance-test-report/partiqlcore/conformance_test_results.ion`. Its
+   `passing` list gives the `plk` column.
+2. Copy `JsonBaselineProbe.kt` into `test/partiql-tests-runner/src/test/kotlin/org/partiql/runner/probe/` and run
+   `JSON_PROBE_DIR=$DATA/eval/primitives/json JSON_PROBE_OUT=/tmp/plk-probe.tsv ./gradlew
+   :test:partiql-tests-runner:test --tests 'org.partiql.runner.probe.JsonBaselineProbe'`. It runs each JSON case as
+   the runner does, and writes each result with the error's code and phase. Its pass list must equal the report's.
+
+PLR, from the repository root:
+1. `cargo test -p partiql-conformance-tests --test mod --features "conformance_test, experimental"` gives the
+   `legacy` column.
+2. The same with `eval_vm` added to the features gives the `vm` column.
+
+The generated tests carry each case's name in a doc comment (`Generated test for test named ...`), which maps a test
+back to its row.

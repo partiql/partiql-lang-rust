@@ -1,0 +1,60 @@
+name: Nightly Fuzz
+
+# Runs each partiql-json fuzz target for 5 minutes. Read-only: it uses no secrets and pushes nothing. A crash fails
+# the run and keeps the crashing input as an artifact.
+on:
+  schedule:
+    - cron: '41 8 * * *'   # nightly, off the hour, after the nightly build
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz partiql-json (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ fuzz_json_text, fuzz_json_text_oracle, fuzz_json_write, fuzz_path_compile, fuzz_num_ops, fuzz_cast ]
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Rust Toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Seed the corpus
+        working-directory: partiql-json
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p "fuzz/corpus/$TARGET"
+          case "$TARGET" in
+            fuzz_json_text|fuzz_json_text_oracle) python3 fuzz/seed_corpus.py "fuzz/corpus/$TARGET" ;;
+            fuzz_path_compile) cp fuzz/inputs/seed/* "fuzz/corpus/$TARGET/" ;;
+          esac
+      - name: Fuzz for 5 minutes
+        working-directory: partiql-json
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          dict=()
+          case "$TARGET" in fuzz_json_*) dict=(-dict=fuzz/json.dict) ;; esac
+          cargo fuzz run -O "$TARGET" -- "${dict[@]}" -max_total_time=300 -timeout=10
+      - name: Keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: partiql-json/fuzz/artifacts
+          if-no-files-found: ignore

@@ -26,6 +26,7 @@ fn require_tuple(func: &str, arg: &Value) -> Result<(), ExtensionResultError> {
         DatumCategoryRef::Sequence(_) => "sequence",
         DatumCategoryRef::Scalar(_) => "scalar",
         DatumCategoryRef::Graph(_) => "graph",
+        DatumCategoryRef::Json(_) => "json",
         _ => "unknown datum category",
     };
     Err(ExtensionResultError::DataError(

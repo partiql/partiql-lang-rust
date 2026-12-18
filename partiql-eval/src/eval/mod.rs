@@ -33,6 +33,8 @@ pub mod evaluable;
 pub mod expr;
 pub mod graph;
 
+pub use partiql_graph::{GraphWork, DEFAULT_MAX_GRAPH_BINDINGS};
+
 /// Represents a `PartiQL` evaluation query plan which is a plan that can be evaluated to produce
 /// a result. The plan uses a directed `petgraph::StableGraph`.
 #[derive(Debug)]
@@ -241,54 +243,6 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
     }
 }
 
-/// The work the graph patterns of one query have done, against one limit.
-#[derive(Debug)]
-pub struct GraphWork {
-    used: Cell<usize>,
-    limit: usize,
-}
-
-impl GraphWork {
-    /// A counter with `limit` as its most work: `usize::MAX` is in effect no limit, and `0`
-    /// allows no work.
-    pub fn new(limit: usize) -> Self {
-        GraphWork {
-            used: Cell::new(0),
-            limit,
-        }
-    }
-
-    /// Spends `units`, and returns whether the work is still within the limit. A total that
-    /// does not fit in `usize` counts as past it.
-    pub(crate) fn charge(&self, units: usize) -> bool {
-        match self.used.get().checked_add(units) {
-            Some(total) => {
-                self.used.set(total);
-                total <= self.limit
-            }
-            None => {
-                self.used.set(usize::MAX);
-                self.limit == usize::MAX
-            }
-        }
-    }
-
-    /// Whether the work has passed the limit.
-    pub fn exceeded(&self) -> bool {
-        self.used.get() > self.limit
-    }
-
-    /// The work spent so far.
-    pub fn used(&self) -> usize {
-        self.used.get()
-    }
-
-    /// The most work allowed.
-    pub fn limit(&self) -> usize {
-        self.limit
-    }
-}
-
 /// The context of one query: `inner`, with the query's [`GraphWork`].
 #[derive(Debug)]
 struct QueryContext<'c> {
@@ -327,9 +281,6 @@ impl EvalContext for QueryContext<'_> {
     }
 }
 
-/// The default of [`EvalContext::max_graph_bindings`].
-pub const DEFAULT_MAX_GRAPH_BINDINGS: usize = 1_000_000;
-
 #[derive(Debug)]
 pub struct BasicContext<'u> {
     pub bindings: MapBindings<Value>,
@@ -338,6 +289,10 @@ pub struct BasicContext<'u> {
     pub user: FxHashMap<UniCase<String>, &'u dyn Any>,
 
     pub errors: RefCell<Vec<EvaluationError>>,
+
+    /// What [`EvalContext::has_fatal_error`] has learned of `errors`: how many it has checked, and the
+    /// position of the first fatal one. Each error is checked once while errors are only added.
+    fatal_scan: Cell<FatalScan>,
 }
 
 impl BasicContext<'_> {
@@ -348,6 +303,7 @@ impl BasicContext<'_> {
             sys,
             user: Default::default(),
             errors: RefCell::new(vec![]),
+            fatal_scan: Cell::new(FatalScan::default()),
         }
     }
 }
@@ -436,6 +392,13 @@ impl Bindings<Value> for BasicContext<'_> {
     }
 }
 
+/// How far [`BasicContext::has_fatal_error`] has checked the errors.
+#[derive(Debug, Default, Clone, Copy)]
+struct FatalScan {
+    checked: usize,
+    first_fatal: Option<usize>,
+}
+
 impl EvalContext for BasicContext<'_> {
     fn add_error(&self, error: EvaluationError) {
         self.errors.borrow_mut().push(error);
@@ -446,11 +409,33 @@ impl EvalContext for BasicContext<'_> {
     }
 
     fn errors(&self) -> Vec<EvaluationError> {
+        self.fatal_scan.set(FatalScan::default());
         self.errors.take()
     }
 
+    /// Checks only the errors added since the last call, so a query pays once per error. The public
+    /// `errors` can also be changed directly: if it is shorter than what was checked, or the fatal
+    /// error found is gone, the check starts again from the first error.
     fn has_fatal_error(&self) -> bool {
-        self.errors.borrow().iter().any(EvaluationError::is_fatal)
+        let errors = self.errors.borrow();
+        let mut scan = self.fatal_scan.get();
+        let stale = errors.len() < scan.checked
+            || scan
+                .first_fatal
+                .is_some_and(|at| !errors.get(at).is_some_and(EvaluationError::is_fatal));
+        if stale {
+            scan = FatalScan::default();
+        }
+        if scan.first_fatal.is_none() {
+            scan.first_fatal = errors
+                .iter()
+                .skip(scan.checked)
+                .position(EvaluationError::is_fatal)
+                .map(|at| at + scan.checked);
+        }
+        scan.checked = errors.len();
+        self.fatal_scan.set(scan);
+        scan.first_fatal.is_some()
     }
 }
 
@@ -494,33 +479,6 @@ impl EvalContext for NestedContext<'_> {
             fn max_graph_bindings(&self) -> usize;
             fn graph_work(&self) -> Option<&GraphWork>;
         }
-    }
-}
-
-#[cfg(test)]
-mod graph_work_tests {
-    use super::GraphWork;
-
-    #[test]
-    fn graph_work_counts_against_one_limit() {
-        let work = GraphWork::new(10);
-        assert!(work.charge(4));
-        assert!(work.charge(6));
-        assert!(!work.charge(1));
-        assert_eq!(work.used(), 11);
-        // A total that does not fit never wraps; under the largest limit, in effect none, it
-        // stays within it.
-        let work = GraphWork::new(usize::MAX);
-        assert!(work.charge(usize::MAX));
-        assert!(work.charge(1));
-        assert_eq!(work.used(), usize::MAX);
-        let work = GraphWork::new(usize::MAX - 1);
-        assert!(work.charge(usize::MAX - 1));
-        assert!(!work.charge(2));
-        // 0 allows no work.
-        let work = GraphWork::new(0);
-        assert!(work.charge(0));
-        assert!(!work.charge(1));
     }
 }
 
@@ -586,5 +544,54 @@ mod query_context_tests {
             assert!(!query.has_fatal_error());
         }
         assert_eq!(inner.errors.borrow().len(), 1);
+    }
+
+    fn basic() -> BasicContext<'static> {
+        BasicContext::new(
+            MapBindings::default(),
+            SystemContext {
+                now: partiql_value::DateTime::from_system_now_utc(),
+            },
+        )
+    }
+
+    fn fatal() -> EvaluationError {
+        EvaluationError::GraphAggregateLimitExceeded { limit: 1 }
+    }
+
+    #[test]
+    fn the_basic_context_finds_a_fatal_error_however_it_was_recorded() {
+        let ctx = basic();
+        assert!(!ctx.has_fatal_error());
+        ctx.add_error(EvaluationError::IllegalState("not fatal".into()));
+        assert!(!ctx.has_fatal_error());
+        ctx.add_error(fatal());
+        assert!(ctx.has_fatal_error());
+        assert_eq!(ctx.errors().len(), 2);
+        assert!(!ctx.has_fatal_error());
+
+        // The public field can change the errors behind the cached position.
+        ctx.add_error(fatal());
+        ctx.errors.take();
+        ctx.errors
+            .borrow_mut()
+            .push(EvaluationError::IllegalState("not fatal".into()));
+        assert!(!ctx.has_fatal_error());
+        ctx.errors.borrow_mut().push(fatal());
+        assert!(ctx.has_fatal_error());
+    }
+
+    // Each error is checked once, so a check per row stays linear when every row adds an error.
+    #[test]
+    fn the_basic_context_checks_each_error_once() {
+        let ctx = basic();
+        for _ in 0..10_000 {
+            ctx.add_error(EvaluationError::IllegalState("not fatal".into()));
+            assert!(!ctx.has_fatal_error());
+            assert_eq!(ctx.fatal_scan.get().checked, ctx.errors.borrow().len());
+        }
+        ctx.add_error(fatal());
+        assert!(ctx.has_fatal_error());
+        assert_eq!(ctx.fatal_scan.get().first_fatal, Some(10_000));
     }
 }

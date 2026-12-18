@@ -9,8 +9,20 @@ use partiql_ir::{
 };
 use partiql_types::{
     PartiqlShape, PartiqlShapeBuilder, Static, StructConstraint, StructField, StructType,
+    VariantType,
 };
+use partiql_value::json::JsonBuilder;
 use partiql_value::Value;
+
+/// A value of type JSON: the object `{"a": 1}`.
+fn json_value() -> Value {
+    let mut b = JsonBuilder::new();
+    b.begin_object().unwrap();
+    b.key("a").unwrap();
+    b.int(1).unwrap();
+    b.end().unwrap();
+    Value::from(b.finish().unwrap())
+}
 
 fn kinds(plan: &Plan) -> Vec<(String, ViolationKind)> {
     validate(plan)
@@ -425,7 +437,6 @@ fn rejects_a_dynamic_map_key() {
 /// cast to another encoding does not (the encoding takes part in equality).
 #[test]
 fn cast_check_compares_shapes_not_their_construction() {
-    use partiql_types::VariantType;
     let fields = || vec![StructField::new("a", int())];
     let row_fwd = b().new_struct(StructType::new_row(fields()));
     let row_rev = b().new_struct(StructType::new(
@@ -890,13 +901,13 @@ fn case_chain_at_the_limit_fits() {
     assert!(plan.dump().lines().count() > 2 * MAX_DEPTH);
 }
 
-/// Undirected edges, and a connection whose edge id is not in the edge list, still print.
+/// Directed and undirected edges print as links.
 #[test]
 fn graph_links_print_in_full() {
-    use partiql_value::{EdgeSpec, GEdgeId, GNodeId, Graph, SimpleGraph, Value};
+    use partiql_value::{EdgeSpec, Graph, SimpleGraph, Value};
     use std::collections::HashSet;
-    let build = |extra: bool| {
-        let mut g = SimpleGraph::try_from_spec(
+    let build = |spec: EdgeSpec| {
+        let g = SimpleGraph::try_from_spec(
             (
                 vec!["a".to_string(), "b".to_string()],
                 vec![HashSet::new(), HashSet::new()],
@@ -905,22 +916,24 @@ fn graph_links_print_in_full() {
             (
                 vec!["e".to_string()],
                 vec![HashSet::new()],
-                vec![EdgeSpec::Undirected("a".to_string(), "b".to_string())],
+                vec![spec],
                 vec![None],
             ),
         )
         .expect("valid graph");
-        if extra {
-            g.g_dir.push((GNodeId(0), GEdgeId(7), GNodeId(1)));
-        }
         let v = Value::Graph(Box::new(Graph::Simple(std::rc::Rc::new(g))));
         Plan::query(Rex::lit(dynamic(), v)).dump()
     };
-    let plain = build(false);
-    assert!(plain.contains("undirected: [(0 -[0]- 1)]"), "{plain}");
-    let dangling = build(true);
-    assert!(dangling.contains("directed: [(0 -[7]-> 1)]"), "{dangling}");
-    assert_ne!(plain, dangling);
+    let undirected = build(EdgeSpec::Undirected("a".to_string(), "b".to_string()));
+    assert!(
+        undirected.contains("directed: [], undirected: [(0 -[0]- 1)]"),
+        "{undirected}"
+    );
+    let directed = build(EdgeSpec::Directed("b".to_string(), "a".to_string()));
+    assert!(
+        directed.contains("directed: [(1 -[0]-> 0)], undirected: []"),
+        "{directed}"
+    );
 }
 
 /// Graph literals share their graphs (`Rc`), so a small plan can hold exponentially many
@@ -1141,6 +1154,16 @@ fn rejects_types_of_the_wrong_kind() {
         ),
         // A tuple's keys are strings, so it is no MAP<INT, INT>.
         (Rex::lit(int_map, tuple()), K::LiteralValue),
+        // A value of type JSON is typed `JSON`, and only a value of type JSON is.
+        (Rex::lit(string(), json_value()), K::LiteralValue),
+        (
+            Rex::lit(s(Static::Struct(StructType::new_any())), json_value()),
+            K::LiteralValue,
+        ),
+        (
+            Rex::lit(s(Static::Json), Value::from("{}")),
+            K::LiteralValue,
+        ),
     ]
     .into_iter()
     .unzip();
@@ -1225,10 +1248,31 @@ fn accepts_literals_typed_more_broadly() {
             s(Static::Variant(partiql_types::VariantType::new("ion"))),
             Value::from(1),
         ),
+        Rex::lit(s(Static::Json), json_value()),
+        Rex::lit(dynamic(), json_value()),
+        // A VARIANT may hold any value, a value of type JSON too.
+        Rex::lit(s(Static::Variant(VariantType::new("json"))), json_value()),
     ];
     assert_eq!(
         validate(&Plan::query(Rex::array(array_of_dynamic(), nodes))),
         Ok(())
+    );
+}
+
+/// A union may hold any literal, a value of type JSON too: the only violation is the union.
+#[test]
+fn a_json_literal_typed_as_a_union_is_only_a_union_violation() {
+    let union = b().any_of([s(Static::Json), string()]);
+    let plan = Plan::query(Rex::array(
+        array_of_dynamic(),
+        vec![Rex::lit(union, json_value())],
+    ));
+    assert_eq!(
+        kinds(&plan),
+        [(
+            "action.rex.values[0].type".to_string(),
+            ViolationKind::AnyOf
+        )]
     );
 }
 
