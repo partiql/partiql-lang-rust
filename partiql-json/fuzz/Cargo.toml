@@ -16,15 +16,44 @@ libfuzzer-sys = "0.4"
 path = ".."
 features = ["serde"]
 
+[dependencies.partiql-json-item]
+path = "../../partiql-json-item"
+
+# The oracle for valid JSON text. This workspace is separate, so these features don't reach the main workspace's
+# serde_json: `arbitrary_precision` keeps each number's text, and `preserve_order` keeps members in order.
 [dependencies.serde_json]
 version = "1"
+features = ["arbitrary_precision", "preserve_order"]
 
 # Prevent this from interfering with workspaces
 [workspace]
 members = ["."]
 
+# Overflow checks and debug assertions on, as in a debug build. cargo-fuzz turns debug assertions on already.
+[profile.release]
+overflow-checks = true
+debug-assertions = true
+
 [[bin]]
 name = "fuzz_path_compile"
 path = "fuzz_targets/fuzz_path_compile.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_json_text"
+path = "fuzz_targets/fuzz_json_text.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_json_text_oracle"
+path = "fuzz_targets/fuzz_json_text_oracle.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_json_write"
+path = "fuzz_targets/fuzz_json_write.rs"
 test = false
 doc = false
