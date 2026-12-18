@@ -75,6 +75,11 @@ pub enum EvaluationError {
     /// too.
     #[error("{0}")]
     Graph(GraphError),
+
+    /// An error of `JSON(...)` (EXPERIMENTAL). It is fatal exactly when the JSON error is: a limit of the JSON
+    /// text parser and a feature it doesn't support stop a PERMISSIVE query too.
+    #[error("{0}")]
+    Json(partiql_json::JsonError),
 }
 
 impl From<GraphError> for EvaluationError {
@@ -114,6 +119,7 @@ impl EvaluationError {
             | EvaluationError::GraphAggregateLimitExceeded { .. }
             | EvaluationError::GraphTooLarge { .. } => true,
             EvaluationError::Graph(error) => error.is_fatal(),
+            EvaluationError::Json(error) => error.is_fatal(),
             _ => false,
         }
     }

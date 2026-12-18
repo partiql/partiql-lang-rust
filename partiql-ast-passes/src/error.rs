@@ -60,6 +60,14 @@ pub enum AstTransformError {
     #[error("HAVING clause provided without GROUP BY")]
     HavingWithoutGroupBy,
 
+    /// The input of `JSON(...)` has a type that lowering knows and that is not a string, as in `JSON(42)`.
+    /// This is PLK's TYPE_UNEXPECTED. `expected` lists the types `JSON(...)` takes (EXPERIMENTAL).
+    #[error("Unexpected type encountered: {actual}. Allowed types: {}.", expected.join(", "))]
+    JsonTypeUnexpected {
+        actual: String,
+        expected: Vec<&'static str>,
+    },
+
     /// Some other error; likely from a plugin
     #[error(transparent)]
     Other(Box<dyn Error>),
