@@ -2,6 +2,7 @@
 //!
 //! - [`parse`] and [`parse_utf8`]: JSON text (RFC 8259) into an SQL/JSON item of `partiql-json-item`, as SQL:2023
 //!   §9.42, "Parsing JSON text", describes.
+//! - [`write`]: an SQL/JSON item as JSON text, as SQL:2023 §9.43, "Serializing an SQL/JSON item", describes.
 //! - [`path`]: the SQL/JSON path language of SQL:2023 §9.45 and §9.46, compiled to an IR.
 //!
 //! PLK (partiql-lang-kotlin) 1.9.0 is the reference for every behavior here. Untrusted input never panics: the crate
@@ -65,9 +66,11 @@ mod keys;
 mod parse;
 pub mod path;
 mod utf16;
+mod write;
 
 pub use error::{InvalidTextReason, JsonError, JsonErrorCode, JsonLimit};
 pub use parse::{parse, parse_utf8, JsonTextParser};
+pub use write::write;
 
 /// The deepest nesting of arrays and objects in JSON text: 255 levels parse, and 256 fail.
 pub const MAX_DEPTH: usize = partiql_json_item::MAX_DEPTH;

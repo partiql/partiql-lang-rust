@@ -13,6 +13,7 @@ exclude = [
     "**/.github/**",
     "**/.travis.yml",
     "**/.appveyor.yml",
+    "fuzz/**",
 ]
 version.workspace = true
 edition.workspace = true
@@ -34,6 +35,8 @@ unicase = "2.7"
 rust_decimal = { version = "1.36.0", default-features = false, features = ["std"] }
 rust_decimal_macros = "1.36"
 ion-rs_old = { version = "0.18", package = "ion-rs" }
+# The version ion-rs 0.18 uses, so its `BigDecimal` conversions apply.
+bigdecimal = "0.3"
 # TODO relax exact pin once ion-rs RC output is reproducible: https://github.com/partiql/partiql-lang-rust/issues/655
 ion-rs = { version = "=1.0.0-rc.11", features = ["experimental", "experimental-ion-hash", "sha2"] }
 
@@ -46,6 +49,8 @@ peekmore = "1.3"
 
 [dev-dependencies]
 insta = "1"
+# The version ion-rs 0.18 uses, to write big Ion ints in tests.
+num-bigint = "0.4"
 walkdir = "2.5"
 
 [features]

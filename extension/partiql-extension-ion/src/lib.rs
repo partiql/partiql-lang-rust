@@ -5,6 +5,7 @@ pub mod boxed_ion;
 mod common;
 pub mod decode;
 pub mod encode;
+mod json;
 mod util;
 
 pub use common::Encoding;

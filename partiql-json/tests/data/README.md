@@ -1,6 +1,7 @@
 # Test data
 
 - `plk-golden/`: JSON texts and PLK 1.9.0's result for each, and the generator. See `plk-golden/README.md`.
+- `double_cases.tsv` and `double_random.txt`: PLK 1.9.0's JSON text for doubles. See `../plk-oracle/README.md`.
 - `JSONTestSuite/test_parsing.jsonl`: the 318 `test_parsing` files of
   [nst/JSONTestSuite](https://github.com/nst/JSONTestSuite) at commit `1ef36fa01286573e846ac449e8683f8833c5b26a`,
   under its MIT license (`JSONTestSuite/LICENSE`), each with PLK 1.9.0's result. The golden generator's

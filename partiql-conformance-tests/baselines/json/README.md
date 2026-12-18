@@ -69,6 +69,11 @@ other than the 6 `plk-parity-drop` rows. It also passes 10 strict EvaluationFail
 refuses the plan with `UnsupportedExpr`. The legacy engine passes those 10 rows for the reason they test, so they
 keep the `target` note.
 
+When neither the result nor the expected value holds a value of type JSON, the matcher counts MISSING as equal to
+an expected `null`, at the top and nested (`tests/test_value.rs`). So a row that expects `null` with no `$json`
+passes whether PLR returns NULL or MISSING. When either side holds JSON, `result_matches` (a port of PLK's
+`ResultMatch.kt`) keeps NULL and MISSING apart at every depth.
+
 ## Totals
 
 | | Rows |
