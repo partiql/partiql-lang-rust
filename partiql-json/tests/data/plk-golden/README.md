@@ -37,15 +37,17 @@ boundary is reported. On a thread that has parsed other texts, Jackson can reuse
 git -C partiql-lang-kotlin worktree add --detach ../plk-golden v1.9.0
 cp JsonTextGolden.kt ../plk-golden/partiql-spi/src/test/kotlin/org/partiql/spi/internal/value/json/
 cd ../plk-golden
-GOLDEN_OUT=/tmp/golden ./gradlew :partiql-spi:test --tests 'org.partiql.spi.internal.value.json.JsonTextGolden'
+GOLDEN_OUT=/tmp/golden ./gradlew --no-build-cache :partiql-spi:cleanTest :partiql-spi:test \
+    --tests 'org.partiql.spi.internal.value.json.JsonTextGolden'
 cp /tmp/golden/text-golden.jsonl <this directory>/
 cp /tmp/golden/java_ident.rs <partiql-json>/src/
 ```
 
-Two other modes check more inputs without changing the committed file:
+Gradle doesn't see the environment variables as inputs, so `--no-build-cache` and `cleanTest` make it run the
+generator again. Two other modes write other files:
 
-- `JSON_TEST_SUITE=<partiql-json>/tests/data/JSONTestSuite` records PLK's result for each JSONTestSuite file. Its
-  results, without the `input` and `written` fields, are `../JSONTestSuite/plk-results.jsonl`.
+- `JSON_TEST_SUITE=<JSONTestSuite checkout>/test_parsing` writes each JSONTestSuite file and PLK's result for it,
+  without the `written` fields. The output is `../JSONTestSuite/test_parsing.jsonl`.
 - `RANDOM_CASES=40000 RANDOM_SEED=11` writes random texts: JSON values with up to two edits. Copy the output over
   `text-golden.jsonl` and run `cargo test -p partiql-json --test golden` to compare. With these settings, all
   40,000 matched when the parser was added.

@@ -10,7 +10,8 @@
 //   uses to find the end of a bad word.
 //
 // Two other modes replace the corpus in text-golden.jsonl:
-// - JSON_TEST_SUITE=<dir>: one case per JSONTestSuite file in <dir>, read through parseUtf8.
+// - JSON_TEST_SUITE=<dir>: one case per JSONTestSuite file in <dir>, read through parseUtf8. Its output, without
+//   the `written` fields, is ../JSONTestSuite/test_parsing.jsonl, which holds the files themselves as well.
 // - RANDOM_CASES=<n> and RANDOM_SEED=<seed>: n random texts, built from JSON values with up to two edits.
 
 package org.partiql.spi.internal.value.json
@@ -34,6 +35,9 @@ class JsonTextGolden {
     class Case(val name: String, val parts: List<Part>, val unique: Boolean, val utf8: Boolean)
 
     private val cases = mutableListOf<Case>()
+
+    /** Whether a result records the writer's text. The JSONTestSuite mode leaves it out. */
+    private var withWritten = true
     private val names = mutableSetOf<String>()
 
     private fun add(name: String, vararg parts: Part, unique: Boolean = false, utf8: Boolean = false) {
@@ -342,6 +346,42 @@ class JsonTextGolden {
         add("chunked: minus at the boundary", t("["), r("0,", 17_999), t("-"), t(".5]"))
     }
 
+    /**
+     * The bytes as hex parts, with a run of at least 32 bytes that repeats a unit of 1 to 8 bytes as one part with a
+     * count, so the two JSONTestSuite files of 100,000 and 250,000 bytes stay small.
+     */
+    private fun packed(bytes: ByteArray): Array<Part> {
+        fun hex(from: Int, to: Int) = (from until to).joinToString("") { String.format("%02x", bytes[it]) }
+        val parts = mutableListOf<Part>()
+        var lit = 0
+        var i = 0
+        while (i < bytes.size) {
+            var bestUnit = 0
+            var bestCount = 0
+            for (unit in 1..8) {
+                if (i + unit > bytes.size) break
+                var n = 1
+                while (i + (n + 1) * unit <= bytes.size &&
+                    (0 until unit).all { bytes[i + n * unit + it] == bytes[i + it] }
+                ) n++
+                if (n * unit >= 32 && n * unit > bestCount * bestUnit) {
+                    bestUnit = unit
+                    bestCount = n
+                }
+            }
+            if (bestUnit == 0) {
+                i++
+                continue
+            }
+            if (lit < i) parts.add(Part.Bytes(hex(lit, i)))
+            parts.add(Part.Bytes(hex(i, i + bestUnit), bestCount))
+            i += bestUnit * bestCount
+            lit = i
+        }
+        if (lit < bytes.size || parts.isEmpty()) parts.add(Part.Bytes(hex(lit, bytes.size)))
+        return parts.toTypedArray()
+    }
+
     private fun build(c: Case): String {
         val sb = StringBuilder()
         for (p in c.parts) {
@@ -470,7 +510,8 @@ class JsonTextGolden {
                 val r = StringBuilder()
                 render(d, r)
                 val written = JsonTextWriter.write(d, Int.MAX_VALUE)!!
-                "{\"ok\":true,${stored("item", r.toString())},${stored("written", written)}}"
+                if (withWritten) "{\"ok\":true,${stored("item", r.toString())},${stored("written", written)}}"
+                else "{\"ok\":true,${stored("item", r.toString())}}"
             } catch (e: PRuntimeException) {
                 val err = e.error
                 val props = StringBuilder()
@@ -512,7 +553,14 @@ class JsonTextGolden {
         val out = File(System.getenv("GOLDEN_OUT") ?: error("set GOLDEN_OUT to the output directory"))
         out.mkdirs()
         val randomN = System.getenv("RANDOM_CASES")?.toInt()
-        if (randomN != null) {
+        val suite = System.getenv("JSON_TEST_SUITE")
+        if (suite != null) {
+            withWritten = false
+            // Each file of JSONTestSuite's test_parsing, read as bytes through parseUtf8, with unique keys off.
+            for (f in File(suite).listFiles()!!.filter { it.name.endsWith(".json") }.sortedBy { it.name }) {
+                add(f.name, *packed(f.readBytes()), utf8 = true)
+            }
+        } else if (randomN != null) {
             val rnd = java.util.Random(System.getenv("RANDOM_SEED")?.toLong() ?: 1L)
             val toks = listOf("{", "}", "[", "]", ",", ":", "\"", "\\", "u", "D800", "DC00", "0", "1", "9", "-", "+",
                 ".", "e", "E", "t", "r", "u", "e", "f", "a", "l", "s", "n", "x", " ", "\n", "\u0001", "\u000b", "\u00e9",

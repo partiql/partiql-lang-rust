@@ -207,3 +207,37 @@ pub fn compare(
         }
     }
 }
+
+/// The text of a case of the golden format.
+pub fn input_text(parts: &[Value]) -> String {
+    let mut s = String::new();
+    for p in parts {
+        let t = p["text"].as_str().expect("a text part");
+        let n = p.get("repeat").and_then(Value::as_u64).unwrap_or(1) as usize;
+        s.push_str(&t.repeat(n));
+    }
+    s
+}
+
+/// The bytes of a case of the golden format.
+pub fn input_bytes(parts: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for p in parts {
+        let n = p.get("repeat").and_then(Value::as_u64).unwrap_or(1) as usize;
+        let chunk: Vec<u8> = match (p.get("text"), p.get("hex")) {
+            (Some(t), _) => t.as_str().unwrap().as_bytes().to_vec(),
+            (_, Some(h)) => {
+                let h = h.as_str().unwrap();
+                (0..h.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                    .collect()
+            }
+            _ => panic!("a part with no text or bytes"),
+        };
+        for _ in 0..n {
+            out.extend_from_slice(&chunk);
+        }
+    }
+    out
+}
