@@ -17,9 +17,9 @@ use crate::common::{
     TIME_PARTS_TZ_HOUR, TIME_PARTS_TZ_MINUTE,
 };
 use crate::json;
+use crate::util::decimal_from_ion_text;
 use std::num::NonZeroU8;
 use std::rc::Rc;
-use std::str::FromStr;
 use thiserror::Error;
 use time::Duration;
 
@@ -280,12 +280,10 @@ where
     fn decode_struct(&self, reader: &mut R) -> IonDecodeResult;
 }
 
-fn ion_decimal_to_decimal(ion_dec: Decimal) -> Result<rust_decimal::Decimal, rust_decimal::Error> {
-    // TODO ion Decimal doesn't give a lot of functionality to get at the data currently
-    // TODO    and it's not clear whether we'll continue with rust decimal or switch to big decimal
-    let ion_dec_str = format!("{ion_dec}").replace('d', "e");
-    rust_decimal::Decimal::from_str(&ion_dec_str)
-        .or_else(|_| rust_decimal::Decimal::from_scientific(&ion_dec_str))
+fn ion_decimal_to_decimal(ion_dec: Decimal) -> Result<rust_decimal::Decimal, IonDecodeError> {
+    // ion-rs 0.18 has no exponent accessor; `json::scale` reads it without overflow
+    let exponent = json::scale(&ion_dec).map(|scale| -scale);
+    decimal_from_ion_text(exponent, || ion_dec.to_string())
 }
 
 struct SimpleIonValueDecoder {}

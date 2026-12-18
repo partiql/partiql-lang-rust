@@ -168,6 +168,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-extension-ion, partiql-eval: an Ion decimal out of the decimal range, such as `` `1d100000` ``, is an error, or MISSING in PERMISSIVE mode. It used to panic.
 - partiql-extension-ion: after a value fails to decode inside a container, decoding goes on with the next top-level value. It used to read the rest of the failed container and lose the values after it ([#901](https://github.com/partiql/partiql-lang-rust/pull/901)).
 - partiql-parser: invalid graph quantifier and search prefix bounds, such as `{0}`, `{3,1}`, `ANY 0` or a bound above `u32::MAX`, are syntax errors. From v0.12.0 most panicked, and `{3,1}` and `SHORTEST 0 GROUP` parsed.
 - partiql-value: `TIME WITH TIME ZONE` values compare, hash and sort by their UTC time of day, wrapping at midnight, so `10:00:00+01:00` equals `09:00:00+00:00` ([#876](https://github.com/partiql/partiql-lang-rust/issues/876)).

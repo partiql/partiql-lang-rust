@@ -349,7 +349,7 @@ where
 /// The scale of `d`, in O(1). ion-rs' `Decimal::scale()` negates the exponent, which overflows for an exponent of
 /// `i64::MIN`, as in `1d-9223372036854775808`: a debug build panics and a release build returns `i64::MIN`. That
 /// scale is past every limit, so it is `None` here in both. ion-rs has no other way to read the exponent.
-fn scale(d: &Decimal) -> Option<i64> {
+pub(crate) fn scale(d: &Decimal) -> Option<i64> {
     std::panic::catch_unwind(|| d.scale())
         .ok()
         .filter(|&s| s != i64::MIN)

@@ -13,7 +13,8 @@ pub use common::Encoding;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::{IonDecodeResult, IonDecoderBuilder, IonDecoderConfig};
+    use crate::boxed_ion::BoxedIonType;
+    use crate::decode::{IonDecodeError, IonDecodeResult, IonDecoderBuilder, IonDecoderConfig};
     use crate::encode::{IonEncodeError, IonEncoderBuilder, IonEncoderConfig};
     use itertools::Itertools;
 
@@ -22,7 +23,11 @@ mod tests {
     use ion_rs_old::types::{Bytes, Sequence, Struct};
     use ion_rs_old::{Decimal, Int, IonType, Str, Timestamp};
 
-    use partiql_value::{bag, list, tuple, DateTime, Value};
+    use crate::util::ToPartiqlValue;
+    use ion_rs::{Decimal as IonDecimal, Element as IonElement};
+    use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
+    use partiql_value::datum::{DatumLower, DatumLowerResult};
+    use partiql_value::{bag, list, tuple, DateTime, Value, Variant};
     use rust_decimal_macros::dec;
     use std::num::NonZeroU8;
 
@@ -562,7 +567,6 @@ mod tests {
 
     #[test]
     fn invalid_graph_literals_are_errors() {
-        use crate::decode::IonDecodeError;
         for (ion, msg) in [
             ("$graph::{}", "Invalid graph specified"),
             ("$graph::{nodes: []}", "Invalid graph specified"),
@@ -610,6 +614,133 @@ mod tests {
         for encoding in [Encoding::Ion, Encoding::PartiqlEncodedAsIon] {
             let err = encode_ion_text(&g, encoding).expect_err("graph encoding");
             assert_eq!(err, IonEncodeError::UnsupportedType("graph"));
+        }
+    }
+
+    /// Text for an Ion decimal at every edge of the exponent and coefficient ranges.
+    const EXTREME_DECIMALS: [&str; 10] = [
+        "1d100000",
+        "1d-100000",
+        "-15d100000",
+        "1d9223372036854775807",
+        "1.5d9223372036854775807",
+        "-0d9223372036854775807",
+        "1d-9223372036854775808",
+        "-0d-9223372036854775808",
+        "123456789012345678901234567890123456789d0",
+        "123456789012345678901234567890123456789d-9223372036854775808",
+    ];
+
+    /// The value of `ion` read by ion-rs 1.0, as for an Ion literal in a query, or `None` when
+    /// ion-rs 1.0 can't read `ion`.
+    fn lower_boxed(ion: &str) -> Option<DatumLowerResult<Value>> {
+        let typ = BoxedIonType::default().to_dyn_type_tag();
+        Variant::new(ion, typ).ok().map(DatumLower::into_lower)
+    }
+
+    fn convert_decimal(d: IonDecimal) -> DatumLowerResult<()> {
+        ToPartiqlValue::<IonElement>::into_partiql_value(d).map(|_| ())
+    }
+
+    fn assert_conversion_error(ion: &str, err: impl std::fmt::Display) {
+        let err = err.to_string();
+        assert!(err.contains("bad decimal conversion"), "{ion}: {err}");
+    }
+
+    #[test]
+    fn extreme_decimals_are_errors() {
+        for ion in EXTREME_DECIMALS {
+            for encoding in [Encoding::Ion, Encoding::PartiqlEncodedAsIon] {
+                let err = decode_ion_text(ion, encoding).expect_err(ion);
+                assert!(
+                    matches!(err, IonDecodeError::ConversionError(_)),
+                    "{ion}: {err:?}"
+                );
+            }
+            // ion-rs 1.0 can't read an exponent of `i64::MIN`
+            if let Some(lowered) = lower_boxed(ion) {
+                assert_conversion_error(ion, lowered.expect_err(ion));
+            }
+        }
+        // Ion data in a `$ion` box is lowered with ion-rs 1.0
+        for ion in [
+            "1d100000",
+            "1d-100000",
+            "123456789012345678901234567890123456789d0",
+        ] {
+            let boxed =
+                decode_ion_text(&format!("$ion::{ion}"), Encoding::PartiqlEncodedAsIon).expect(ion);
+            assert_conversion_error(ion, boxed.into_lower().expect_err(ion));
+        }
+        for exponent in [i64::MAX, i64::MIN, 29, -100_000] {
+            let err = convert_decimal(IonDecimal::new(1, exponent)).expect_err("out of range");
+            assert_conversion_error(&format!("1d{exponent}"), err);
+        }
+    }
+
+    #[test]
+    fn decimals_in_range_still_convert() {
+        for (ion, expected) in [
+            ("1.5", dec!(1.5)),
+            ("-0.0", dec!(-0.0)),
+            ("15d1", dec!(150)),
+            ("1d28", dec!(10000000000000000000000000000)),
+            // A long fraction is rounded to 28 digits, as before
+            (
+                "1.2345678901234567890123456789012",
+                dec!(1.2345678901234567890123456789),
+            ),
+        ] {
+            let expected = Value::from(expected);
+            for encoding in [Encoding::Ion, Encoding::PartiqlEncodedAsIon] {
+                assert_eq!(
+                    decode_ion_text(ion, encoding).expect(ion),
+                    expected,
+                    "{ion}"
+                );
+            }
+            let lowered = lower_boxed(ion).expect(ion).expect(ion);
+            assert_eq!(lowered, expected, "{ion}");
+        }
+    }
+
+    /// SplitMix64, a small generator whose output is fixed by its definition.
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+    }
+
+    /// Random decimals, with coefficients of up to 80 digits and exponents anywhere in `i64`,
+    /// never panic, whether decoded or lowered from a `$ion` box.
+    #[test]
+    fn random_decimals_never_panic() {
+        let mut rng = SplitMix64(7);
+        for _ in 0..5_000 {
+            let len = 1 + (rng.next() % 80) as usize;
+            let digits: String = (0..len)
+                .map(|_| char::from(b'0' + (rng.next() % 10) as u8))
+                .collect();
+            let sign = if rng.next() % 2 == 0 { "" } else { "-" };
+            let exponent = match rng.next() % 4 {
+                0 => (rng.next() % 81) as i64 - 40,
+                1 => i64::MAX - (rng.next() % 100) as i64,
+                2 => i64::MIN + (rng.next() % 100) as i64,
+                _ => rng.next() as i64,
+            };
+            let ion = format!("{sign}{digits}d{exponent}");
+            for encoding in [Encoding::Ion, Encoding::PartiqlEncodedAsIon] {
+                let _ = decode_ion_text(&ion, encoding);
+            }
+            let _ = lower_boxed(&ion);
+            let coefficient = i64::try_from(rng.next() >> 1).expect("63 bits");
+            let _ = convert_decimal(IonDecimal::new(coefficient, exponent));
         }
     }
 }
