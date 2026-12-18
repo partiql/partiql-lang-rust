@@ -137,8 +137,11 @@ where
 /// Where the lexer is relative to the `JSON(...)` operators it has joined.
 #[derive(Debug, Default)]
 struct JsonContext {
-    /// The parenthesis depth, counting each joined operator `(` as a `(`.
+    /// The bracket depth: each `(`, `[`, `{` and `<<`, and each joined operator `(`. A comma or a
+    /// clause word joins only directly inside an operator, not inside a constructor.
     depth: usize,
+    /// The number of open `<<`, so that the `>>` of a nested MAP type doesn't close one.
+    bags: usize,
     /// The depth just inside each open operator, innermost last, with its kind.
     open: Vec<(usize, JsonFrame)>,
     /// Whether the last token was `INTO`, so a table name comes next.
@@ -169,7 +172,17 @@ impl JsonContext {
         self.after_path = matches!(tok, Token::JsonPath(_));
         self.after_operand = ends_operand(tok);
         match tok {
-            Token::OpenParen => self.depth += 1,
+            Token::OpenParen | Token::OpenSquare | Token::OpenCurly => self.depth += 1,
+            Token::OpenDblAngle => {
+                self.depth += 1;
+                self.bags += 1;
+            }
+            Token::CloseSquare | Token::CloseCurly => self.depth = self.depth.saturating_sub(1),
+            // `>>` also closes a nested `MAP<k, MAP<k, v>>` type, which opened no `<<`.
+            Token::CloseDblAngle if self.bags > 0 => {
+                self.bags -= 1;
+                self.depth = self.depth.saturating_sub(1);
+            }
             Token::JsonParen(_) => {
                 self.depth += 1;
                 self.open.push((self.depth, JsonFrame::Parse));

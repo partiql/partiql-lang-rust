@@ -4877,6 +4877,19 @@ mod tests {
             assert_eq!(v.common.passing.len(), 3);
             assert!(matches!(&*v.common.passing[0].value, ast::Expr::BinOp(_)));
             assert!(matches!(&*v.common.passing[1].value, ast::Expr::BinOp(_)));
+            // A comma inside a constructor is not the operator's.
+            for q in [
+                "JSON_VALUE([1, 2], 'lax $[0]')",
+                "JSON_QUERY({'a': 1, 'b': 2}, 'lax $.a')",
+                "JSON_EXISTS(<<1, 2>>, 'lax $')",
+                "JSON_EXISTS(f(1, 2), 'lax $')",
+                "JSON_VALUE(p, 'lax $' PASSING [1, 2] AS v, {'a': 1, 'b': [3, 4]} AS w, <<5, 6>> AS x)",
+                "JSON_VALUE(p, 'lax $' RETURNING DECIMAL(5, 2) DEFAULT [1, 2] ON EMPTY)",
+                // `>>` closing a nested MAP type opened no `<<`.
+                "JSON_VALUE(<<p>>, 'lax $' RETURNING MAP<STRING, MAP<STRING, INT>> NULL ON EMPTY)",
+            ] {
+                json_op(q);
+            }
             // `CASE ... END` ends an operand, so `FORMAT JSON` may follow it.
             let q = json_query("JSON_QUERY(CASE WHEN b THEN x ELSE y END FORMAT JSON, 'lax $')");
             assert!(q.common.input_format_json);
