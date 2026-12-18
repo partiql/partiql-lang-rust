@@ -292,14 +292,28 @@ fn exact_digits(b: &[u8]) -> Option<&str> {
 
 /// The number of decimal digits of `v`, where zero has one digit.
 pub(crate) fn digit_count(v: u128) -> usize {
-    let mut n = 1;
-    let mut v = v / 10;
-    while v > 0 {
-        n += 1;
-        v /= 10;
-    }
-    n
+    // Not a loop of divisions: a u128 division is a library call.
+    v.checked_ilog10().map_or(1, |l| l as usize + 1)
 }
 
 /// 10^38. A DECIMAL node's mantissa is below it in absolute value.
 pub(crate) const TEN_POW_38: u128 = 100_000_000_000_000_000_000_000_000_000_000_000_000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digit_count_at_each_power_of_ten() {
+        assert_eq!(digit_count(0), 1);
+        let mut p = 1u128;
+        for n in 1..=38 {
+            assert_eq!(digit_count(p), n, "10^{}", n - 1);
+            assert_eq!(digit_count(p * 10 - 1), n, "10^{n} - 1");
+            p *= 10;
+        }
+        assert_eq!(digit_count(u128::from(u64::MAX)), 20);
+        assert_eq!(digit_count(u128::from(u64::MAX) + 1), 20);
+        assert_eq!(digit_count(u128::MAX), 39);
+    }
+}

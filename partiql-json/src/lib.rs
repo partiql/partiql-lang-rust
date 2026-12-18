@@ -8,7 +8,7 @@
 //!
 //! PLK (partiql-lang-kotlin) 1.9.0 is the reference for every behavior here. Untrusted input never panics: the crate
 //! forbids `unsafe`, and the hand-written modules deny `unwrap`, `expect`, slice indexing, unchecked arithmetic and
-//! truncating casts. The JSON text parser's byte scanner is the one exception for indexing and arithmetic, as
+//! truncating casts. The JSON text parser's byte scanners are the one exception for indexing and arithmetic, as
 //! `parse.rs` explains.
 //!
 //! # JSON text

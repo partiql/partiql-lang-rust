@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::{BuildError, TapeError};
@@ -10,6 +11,9 @@ use crate::{
     MAX_DECIMAL_DIGITS, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MAX_DEPTH, MAX_TAPE_BYTES,
     TAPE_VERSION,
 };
+
+/// The bytes the buffer keeps after the tape's end, so a short string can be copied at a fixed size.
+const SPARE: usize = 16;
 
 struct Frame {
     /// The container's first byte in the buffer.
@@ -31,8 +35,13 @@ struct Frame {
 /// No method panics. Each checks the size and depth caps before it writes, so the buffer never passes the size cap.
 /// A method that returns an error leaves the builder as it was. [`reset`](Self::reset) drops a partial item.
 pub struct JsonBuilder {
-    /// The version byte, then the nodes written so far.
+    /// The tape is `buf[..len]`: the version byte, then the nodes written so far. The bytes after it are room to
+    /// write into, and are never read.
     buf: Vec<u8>,
+    /// The tape's length. It is apart from the `Vec`'s, so it can stay in a register while a caller that inlines
+    /// the builder writes many nodes. A store of tape bytes could otherwise alias the `Vec`'s length, so each write
+    /// would load the length the last one stored.
+    len: usize,
     frames: Vec<Frame>,
     /// The offsets of the children of every open container, innermost last.
     offsets: Vec<u32>,
@@ -59,6 +68,7 @@ impl JsonBuilder {
     pub fn with_limits(max_bytes: usize, max_depth: usize) -> Self {
         JsonBuilder {
             buf: vec![TAPE_VERSION],
+            len: 1,
             frames: Vec::new(),
             offsets: Vec::new(),
             reserved: 0,
@@ -70,7 +80,7 @@ impl JsonBuilder {
 
     /// Drops any partial item. The buffers keep their capacity.
     pub fn reset(&mut self) {
-        self.buf.truncate(1);
+        self.len = 1;
         self.frames.clear();
         self.offsets.clear();
         self.reserved = 0;
@@ -85,13 +95,14 @@ impl JsonBuilder {
         if !self.root_done {
             return Err(BuildError::Misuse("the item has no value"));
         }
-        let item = JsonItem::from_valid_stored(Arc::from(&self.buf[..]));
+        let item = JsonItem::from_valid_stored(Arc::from(&self.buf[..self.len]));
         self.reset();
         Ok(item)
     }
 
     /// Checks that a value of `size` bytes may come next and fits under the cap, then records it in its parent.
     /// Nothing is written until every check passes.
+    #[inline(always)]
     fn start_value(&mut self, size: usize) -> Result<(), BuildError> {
         let in_array = self.value_allowed()?;
         // A value in an array also adds its offset to the array's table.
@@ -99,13 +110,14 @@ impl JsonBuilder {
         self.make_room(size, table)?;
         if in_array {
             let start = self.frames.last().map_or(0, |f| f.start);
-            self.offsets.push((self.buf.len() - start) as u32);
+            self.offsets.push((self.len - start) as u32);
             self.reserved += 4;
         }
         Ok(())
     }
 
     /// Checks that a value may come next, and says whether it goes in an array.
+    #[inline(always)]
     fn value_allowed(&self) -> Result<bool, BuildError> {
         match self.frames.last() {
             None if self.root_done => Err(BuildError::Misuse("the item already has a value")),
@@ -118,26 +130,45 @@ impl JsonBuilder {
     }
 
     /// Checks that `size` more bytes, and `table` more reserved bytes, fit under the cap, and grows the buffer.
+    #[inline(always)]
     fn make_room(&mut self, size: usize, table: usize) -> Result<(), BuildError> {
+        // The cap is far below usize::MAX, so a saturated sum is over it.
         let total = self
-            .buf
-            .len()
-            .checked_add(self.reserved)
-            .and_then(|n| n.checked_add(size))
-            .and_then(|n| n.checked_add(table))
-            .filter(|&n| n <= self.max_bytes)
-            .ok_or(BuildError::TapeSize {
+            .len
+            .saturating_add(self.reserved)
+            .saturating_add(size)
+            .saturating_add(table);
+        if total > self.max_bytes {
+            return Err(BuildError::TapeSize {
                 max: self.max_bytes,
-            })?;
-        if self.buf.capacity() < total {
-            // Grow by doubling, but never past the cap.
-            let target = total.max(self.buf.capacity().saturating_mul(2).min(self.max_bytes));
-            self.buf.reserve_exact(target - self.buf.len());
+            });
+        }
+        // Under the cap, so this can't overflow.
+        let room = self.len + size + SPARE;
+        if self.buf.len() < room {
+            self.grow(room);
         }
         Ok(())
     }
 
+    /// Grows the buffer to at least `room` bytes, by doubling, but never past the cap and its spare bytes.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, room: usize) {
+        let target = room.max(self.buf.len().saturating_mul(2).min(self.max_bytes + SPARE));
+        self.buf.resize(target, 0);
+    }
+
+    /// Appends `bytes`, after `make_room` made room for them.
+    #[inline(always)]
+    fn put(&mut self, bytes: &[u8]) {
+        let end = self.len + bytes.len();
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+    }
+
     /// Marks the value just written as complete.
+    #[inline(always)]
     fn end_value(&mut self) {
         match self.frames.last_mut() {
             None => self.root_done = true,
@@ -145,36 +176,42 @@ impl JsonBuilder {
         }
     }
 
+    #[inline(always)]
     fn scalar(&mut self, parts: &[&[u8]]) -> Result<(), BuildError> {
         let size = parts.iter().map(|p| p.len()).sum();
         self.start_value(size)?;
         for p in parts {
-            self.buf.extend_from_slice(p);
+            self.put(p);
         }
         self.end_value();
         Ok(())
     }
 
     /// SQL/JSON null.
+    #[inline(always)]
     pub fn null(&mut self) -> Result<(), BuildError> {
         self.scalar(&[&[TAG_NULL]])
     }
 
+    #[inline(always)]
     pub fn bool(&mut self, v: bool) -> Result<(), BuildError> {
         self.scalar(&[&[if v { TAG_TRUE } else { TAG_FALSE }]])
     }
 
     /// An INTEGER.
+    #[inline(always)]
     pub fn int(&mut self, v: i32) -> Result<(), BuildError> {
         self.scalar(&[&[TAG_INT], &v.to_le_bytes()])
     }
 
     /// A BIGINT.
+    #[inline(always)]
     pub fn bigint(&mut self, v: i64) -> Result<(), BuildError> {
         self.scalar(&[&[TAG_BIGINT], &v.to_le_bytes()])
     }
 
     /// A DECIMAL of `mantissa` times 10 to the power of `-scale`. Its precision is its digit count.
+    #[inline(always)]
     pub fn decimal_i128(&mut self, mantissa: i128, scale: u16) -> Result<(), BuildError> {
         self.decimal_u128(mantissa < 0, mantissa.unsigned_abs(), scale, None)
     }
@@ -247,6 +284,7 @@ impl JsonBuilder {
         self.exact(negative, digits, scale, precision)
     }
 
+    #[inline(always)]
     fn decimal_u128(
         &mut self,
         negative: bool,
@@ -296,6 +334,7 @@ impl JsonBuilder {
 
     /// A DOUBLE PRECISION. NaN and the infinities are refused, and `-0.0` is stored as `0.0`, as PLK's
     /// `DatumDouble` does (`partiql-spi/src/main/java/org/partiql/spi/value/DatumDouble.java:15-20`).
+    #[inline(always)]
     pub fn double(&mut self, v: f64) -> Result<(), BuildError> {
         if !v.is_finite() {
             return Err(BuildError::NonFinite);
@@ -305,11 +344,54 @@ impl JsonBuilder {
     }
 
     /// A string.
+    #[inline(always)]
     pub fn string(&mut self, v: &str) -> Result<(), BuildError> {
-        let len = u32::try_from(v.len()).map_err(|_| BuildError::TapeSize {
+        self.string_in(v, 0..v.len())
+    }
+
+    /// A string, `&text[range]`. It may read the bytes of `text` after `range`, to copy a short string in one
+    /// move. A range out of bounds or off a character boundary is a misuse.
+    #[inline(always)]
+    pub fn string_in(&mut self, text: &str, range: Range<usize>) -> Result<(), BuildError> {
+        let len = self.str_len(text, &range)?;
+        self.start_value(5 + range.len())?;
+        let l = len.to_le_bytes();
+        self.put(&[TAG_STRING, l[0], l[1], l[2], l[3]]);
+        self.push_from(text.as_bytes(), range);
+        self.end_value();
+        Ok(())
+    }
+
+    /// The length of `&text[range]` as a `u32`, after checking the range.
+    #[inline(always)]
+    fn str_len(&self, text: &str, range: &Range<usize>) -> Result<u32, BuildError> {
+        if text.get(range.clone()).is_none() {
+            return Err(BuildError::Misuse(
+                "a string range out of bounds or off a character boundary",
+            ));
+        }
+        u32::try_from(range.len()).map_err(|_| BuildError::TapeSize {
             max: self.max_bytes,
-        })?;
-        self.scalar(&[&[TAG_STRING], &len.to_le_bytes(), v.as_bytes()])
+        })
+    }
+
+    /// Appends `bytes[range]`, which must be in bounds, after `make_room` made room for it. Up to [`SPARE`] bytes
+    /// take one copy of that fixed size, into the buffer's spare bytes, when `bytes` has that many from the start.
+    /// A copy of a variable length costs a call and a branch on the length, which is most of what a short string
+    /// costs.
+    #[inline(always)]
+    fn push_from(&mut self, bytes: &[u8], range: Range<usize>) {
+        if range.len() <= SPARE {
+            if let Some(chunk) = bytes
+                .get(range.start..)
+                .and_then(<[u8]>::first_chunk::<SPARE>)
+            {
+                self.buf[self.len..self.len + SPARE].copy_from_slice(chunk);
+                self.len += range.len();
+                return;
+            }
+        }
+        self.put(&bytes[range]);
     }
 
     /// A DATE.
@@ -354,15 +436,18 @@ impl JsonBuilder {
     }
 
     /// Opens an array. Write its elements, then call [`end`](Self::end).
+    #[inline(always)]
     pub fn begin_array(&mut self) -> Result<(), BuildError> {
         self.begin(TAG_ARRAY)
     }
 
     /// Opens an object. Write a [`key`](Self::key) and a value for each member, then call [`end`](Self::end).
+    #[inline(always)]
     pub fn begin_object(&mut self) -> Result<(), BuildError> {
         self.begin(TAG_OBJECT)
     }
 
+    #[inline(always)]
     fn begin(&mut self, tag: u8) -> Result<(), BuildError> {
         if self.frames.len() >= self.max_depth {
             return Err(BuildError::Depth {
@@ -370,9 +455,9 @@ impl JsonBuilder {
             });
         }
         self.start_value(CONTAINER_HEADER)?;
-        let start = self.buf.len();
-        self.buf.push(tag);
-        self.buf.extend_from_slice(&[0; CONTAINER_HEADER - 1]);
+        let start = self.len;
+        // The length and count are written when the container ends.
+        self.put(&[tag, 0, 0, 0, 0, 0, 0, 0, 0]);
         self.frames.push(Frame {
             start,
             is_object: tag == TAG_OBJECT,
@@ -383,7 +468,15 @@ impl JsonBuilder {
     }
 
     /// The key of the next member of the open object.
+    #[inline(always)]
     pub fn key(&mut self, k: &str) -> Result<(), BuildError> {
+        self.key_in(k, 0..k.len())
+    }
+
+    /// The key `&text[range]` of the next member of the open object. As with [`string_in`](Self::string_in), it
+    /// may read the bytes of `text` after `range`.
+    #[inline(always)]
+    pub fn key_in(&mut self, text: &str, range: Range<usize>) -> Result<(), BuildError> {
         match self.frames.last() {
             Some(f) if f.is_object && !f.key_set => {}
             Some(f) if f.is_object => {
@@ -393,23 +486,22 @@ impl JsonBuilder {
             }
             _ => return Err(BuildError::Misuse("a key is only allowed in an object")),
         }
-        let len = u32::try_from(k.len()).map_err(|_| BuildError::TapeSize {
-            max: self.max_bytes,
-        })?;
+        let len = self.str_len(text, &range)?;
         // The member's offset goes in the object's table.
-        self.make_room(4 + k.len(), 4)?;
+        self.make_room(4 + range.len(), 4)?;
         let Some(f) = self.frames.last_mut() else {
             return Err(BuildError::Misuse("a key is only allowed in an object"));
         };
         f.key_set = true;
-        self.offsets.push((self.buf.len() - f.start) as u32);
+        self.offsets.push((self.len - f.start) as u32);
         self.reserved += 4;
-        self.buf.extend_from_slice(&len.to_le_bytes());
-        self.buf.extend_from_slice(k.as_bytes());
+        self.put(&len.to_le_bytes());
+        self.push_from(text.as_bytes(), range);
         Ok(())
     }
 
     /// Closes the innermost open array or object.
+    #[inline(always)]
     pub fn end(&mut self) -> Result<(), BuildError> {
         match self.frames.last() {
             None => return Err(BuildError::Misuse("no array or object is open")),
@@ -422,12 +514,20 @@ impl JsonBuilder {
         let count = self.offsets.len() - f.offsets_base;
         // The table's bytes were reserved as each child started, so they fit.
         self.reserved -= 4 * count;
-        for o in &self.offsets[f.offsets_base..] {
-            self.buf.extend_from_slice(&o.to_le_bytes());
+        // The table was counted against the cap, but the buffer may not have room for it yet.
+        let at = self.len;
+        let end = at + 4 * count;
+        if self.buf.len() < end + SPARE {
+            self.grow(end + SPARE);
         }
+        for (i, o) in self.offsets[f.offsets_base..].iter().enumerate() {
+            let p = at + 4 * i;
+            self.buf[p..p + 4].copy_from_slice(&o.to_le_bytes());
+        }
+        self.len = end;
         self.offsets.truncate(f.offsets_base);
         // Below the cap, so the length and count fit a u32.
-        let len = (self.buf.len() - f.start) as u32;
+        let len = (self.len - f.start) as u32;
         self.buf[f.start + 1..f.start + 5].copy_from_slice(&len.to_le_bytes());
         self.buf[f.start + 5..f.start + 9].copy_from_slice(&(count as u32).to_le_bytes());
         self.end_value();
@@ -441,8 +541,7 @@ impl JsonBuilder {
         // Cheap checks first, so a call in the wrong order or a view over the cap is refused before it is read.
         let in_array = self.value_allowed()?;
         let fits = self
-            .buf
-            .len()
+            .len
             .checked_add(self.reserved)
             .and_then(|n| n.checked_add(bytes.len()))
             .and_then(|n| n.checked_add(if in_array { 4 } else { 0 }))

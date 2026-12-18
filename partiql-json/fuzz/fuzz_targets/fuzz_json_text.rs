@@ -5,6 +5,7 @@
 //! - On success, the tape validates, and `parse(write(item))` gives the same tape bytes.
 //! - On error, the offset is at most the text's length in UTF-16 units.
 //! - `parse` and `parse_utf8` agree, and a reused `JsonTextParser` agrees with a fresh one.
+//! - `parse`, which takes the fast path when it can, agrees with the exact path alone.
 //! - If unique keys on succeeds, unique keys off gives the same tape. If off fails, on fails too, with the same
 //!   error or a repeated key, which PLK reports before a later syntax error.
 
@@ -47,6 +48,8 @@ fn check(data: &[u8], unique_keys: bool) -> Result<JsonItem, JsonError> {
     if let Ok(text) = std::str::from_utf8(data) {
         let r2 = parse(text, unique_keys);
         assert!(same(&r, &r2), "parse_utf8 {r:?} but parse {r2:?}");
+        let exact = JsonTextParser::new().parse_without_fast_path(text, unique_keys);
+        assert!(same(&r2, &exact), "parse {r2:?} but the exact path {exact:?}");
     }
     let r3 = REUSED.with(|p| p.borrow_mut().parse_utf8(data, unique_keys));
     assert!(
