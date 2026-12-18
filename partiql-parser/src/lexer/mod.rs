@@ -142,6 +142,10 @@ struct JsonContext {
     depth: usize,
     /// The number of open `<<`, so that the `>>` of a nested MAP type doesn't close one.
     bags: usize,
+    /// The number of open map type angles, `MAP <`.
+    map_angles: usize,
+    /// Whether the last token was `MAP`.
+    after_map: bool,
     /// The depth just inside each open operator, innermost last, with its kind.
     open: Vec<(usize, JsonFrame)>,
     /// Whether the last token was `INTO`, so a table name comes next.
@@ -168,6 +172,8 @@ enum JsonFrame {
 impl JsonContext {
     /// Records `tok`, the token just returned.
     fn observe(&mut self, tok: &Token<'_>) {
+        let after_map = self.after_map;
+        self.after_map = matches!(tok, Token::Map);
         self.after_into = matches!(tok, Token::Into);
         self.after_path = matches!(tok, Token::JsonPath(_));
         self.after_operand = ends_operand(tok);
@@ -178,10 +184,20 @@ impl JsonContext {
                 self.bags += 1;
             }
             Token::CloseSquare | Token::CloseCurly => self.depth = self.depth.saturating_sub(1),
-            // `>>` also closes a nested `MAP<k, MAP<k, v>>` type, which opened no `<<`.
-            Token::CloseDblAngle if self.bags > 0 => {
-                self.bags -= 1;
-                self.depth = self.depth.saturating_sub(1);
+            // A `<` right after `MAP` opens a map type's angle, as the preprocessor counts them.
+            Token::LessThan if after_map => self.map_angles += 1,
+            Token::GreaterThan => self.map_angles = self.map_angles.saturating_sub(1),
+            // `>>` closes two open map angles, as in `MAP<k, MAP<k2, v>>`, before it closes a bag.
+            Token::CloseDblAngle => {
+                if self.map_angles >= 2 {
+                    self.map_angles -= 2;
+                } else {
+                    self.map_angles = 0;
+                    if self.bags > 0 {
+                        self.bags -= 1;
+                        self.depth = self.depth.saturating_sub(1);
+                    }
+                }
             }
             Token::JsonParen(_) => {
                 self.depth += 1;

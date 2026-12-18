@@ -4887,6 +4887,10 @@ mod tests {
                 "JSON_VALUE(p, 'lax $' RETURNING DECIMAL(5, 2) DEFAULT [1, 2] ON EMPTY)",
                 // `>>` closing a nested MAP type opened no `<<`.
                 "JSON_VALUE(<<p>>, 'lax $' RETURNING MAP<STRING, MAP<STRING, INT>> NULL ON EMPTY)",
+                "JSON_EXISTS(<<CAST(x AS MAP<INT, MAP<INT, INT>>), 2>>, 'lax $')",
+                "JSON_EXISTS(<<CAST(x AS MAP<INT, MAP<INT, INT>>), 'a'>>, 'lax $')",
+                "JSON_VALUE(<<x IS MAP<INT, MAP<INT, INT>>, 1>>, 'lax $')",
+                "JSON_VALUE(<<CAST(m AS MAP<INT, INT>), 1>>, 'lax $')",
             ] {
                 json_op(q);
             }
