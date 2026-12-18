@@ -8,7 +8,9 @@ fn in_ranges(ranges: &[(u16, u16)], c: char) -> bool {
         return false;
     };
     let i = ranges.partition_point(|&(lo, _)| lo <= u);
-    i > 0 && ranges[i - 1].1 >= u
+    i.checked_sub(1)
+        .and_then(|j| ranges.get(j))
+        .is_some_and(|&(_, hi)| hi >= u)
 }
 
 /// `Character.isJavaIdentifierStart`, for one UTF-16 unit.

@@ -2,9 +2,7 @@
 
 /// The UTF-16 length of `s`: its bytes, minus the continuation bytes, plus one for each 4-byte lead.
 pub(crate) fn units(s: &[u8]) -> usize {
-    s.iter()
-        .map(|&b| usize::from(b & 0xC0 != 0x80) + usize::from(b >= 0xF0))
-        .sum()
+    s.iter().map(|&b| lead_units(b)).sum()
 }
 
 /// Whether `s` is longer than `max` UTF-16 code units. One unit takes 1 to 3 bytes, so most lengths need no count.
@@ -22,7 +20,11 @@ pub(crate) fn longer_than(s: &[u8], max: usize) -> bool {
 /// continuation byte, and 1 otherwise.
 #[inline]
 pub(crate) fn lead_units(lead: u8) -> usize {
-    usize::from(lead & 0xC0 != 0x80) + usize::from(lead >= 0xF0)
+    match lead {
+        0x80..=0xBF => 0,
+        0xF0..=0xFF => 2,
+        _ => 1,
+    }
 }
 
 #[cfg(test)]

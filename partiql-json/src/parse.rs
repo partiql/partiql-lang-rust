@@ -4,6 +4,21 @@
 //! Jackson 2.17.3's `ReaderBasedJsonParser.nextToken`, including what it reads ahead and where it reports each
 //! error. The reader (`run`) follows PLK's `JsonTextParser.Reader`: it checks each token Jackson would return and
 //! writes it to the builder. Nothing recurses: open containers are on an explicit stack.
+//!
+//! # Indexing and arithmetic
+//!
+//! This module allows `clippy::indexing_slicing` and `clippy::arithmetic_side_effects`, which the rest of the
+//! crate denies. The scanner reads one byte at a time, and writing each read and each step as a checked call would
+//! hide Jackson's control flow, which the module has to follow exactly. The invariants instead:
+//!
+//! - Every byte index is below the text's length: each read follows a check against `len` or against a chunk
+//!   limit that is at most `len`, or reads a byte that an earlier check already proved is there.
+//! - Every slice is between two positions the scanner reached, so it is in bounds and on character boundaries.
+//! - Positions and counts are at most the text's length, 60,000,000 bytes, so no addition can overflow.
+//!
+//! The golden file, JSONTestSuite and the random texts in `tests/data/plk-golden/README.md` run these paths with no
+//! panic. `unwrap`, `expect` and truncating casts stay denied here.
+#![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::str::from_utf8;
 
@@ -360,11 +375,18 @@ impl Run<'_, '_> {
         };
         let k = bytes_of(key.start, key.len, key.in_buf);
         if let Some(set) = p.frames.last_mut().and_then(|f| f.keys.as_mut()) {
-            // The text is at most 60,000,000 bytes, so a start fits in 31 bits.
-            let start = key.start as u32 | if key.in_buf { IN_KEY_BUFFER } else { 0 };
-            let new = set.insert(p.keys.hash(k), start, k, |st, len| {
+            // The text is at most 60,000,000 bytes, so a start fits in 31 bits, and a key is at most 150,000.
+            let (Ok(start), Ok(len)) = (u32::try_from(key.start), u32::try_from(key.len)) else {
+                return Err(JsonError::Internal {
+                    detail: "a key position over u32".to_string(),
+                });
+            };
+            let start = start | if key.in_buf { IN_KEY_BUFFER } else { 0 };
+            let new = set.insert(p.keys.hash(k), start, len, k, |st, len| {
                 let in_buf = st & IN_KEY_BUFFER != 0;
-                bytes_of((st & !IN_KEY_BUFFER) as usize, len as usize, in_buf)
+                // u32 to usize never truncates on the targets PLR supports, which are 32 bits or more.
+                let (st, len) = ((st & !IN_KEY_BUFFER) as usize, len as usize);
+                bytes_of(st, len, in_buf)
             });
             if !new {
                 return Err(JsonError::JsonDuplicateKey {

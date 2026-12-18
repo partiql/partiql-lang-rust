@@ -1,0 +1,1 @@
+lax $.items ? (@.price > 5).sku

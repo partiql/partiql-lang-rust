@@ -139,6 +139,8 @@ where
             Value::Tuple(t) => self.encode_tuple(t.as_ref()),
             Value::Graph(_) => Err(IonEncodeError::UnsupportedType("graph")),
             Value::Variant(v) => self.encode_variant(v),
+            // The `$json` form of PartiQL-encoded Ion is not written yet.
+            Value::Json(_) => Err(IonEncodeError::UnsupportedType("json")),
             _ => Err(IonEncodeError::UnsupportedType("unknown value variant")),
         }
     }
