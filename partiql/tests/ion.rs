@@ -103,3 +103,31 @@ fn ion_cmp() {
         );
     }
 }
+
+/// An Ion decimal out of the range of a PartiQL decimal is an error, never a panic.
+#[test]
+fn ion_decimal_out_of_range() {
+    for query in [
+        "`1d100000` + 1",
+        "`1d-100000` = 1",
+        "`-15d100000` + 1",
+        "`1d9223372036854775807` + 1",
+        "`123456789012345678901234567890123456789d0` + 1",
+        "`{a: 1d100000}`.a + 1",
+        "`1d100000` IN (1, 2)",
+        "CAST(`1d100000` AS DECIMAL)",
+    ] {
+        let res = eval(query, EvaluationMode::Permissive).expect(query);
+        assert_eq!(res.result, Value::Missing, "{query}");
+        let err = eval(query, EvaluationMode::Strict).expect_err(query);
+        assert!(
+            format!("{err:?}").contains("bad decimal conversion"),
+            "{query}: {err:?}"
+        );
+    }
+    // A decimal that can't be read sorts as MISSING
+    for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+        let query = "SELECT VALUE x FROM `[1d100000, 2]` AS x ORDER BY x";
+        assert_matches!(eval(query, mode), Ok(_), "{query}");
+    }
+}

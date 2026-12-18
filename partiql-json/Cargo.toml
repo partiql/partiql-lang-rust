@@ -31,6 +31,8 @@ lalrpop-util = "0.22"
 # `forbid_unsafe` makes logos generate code without `unsafe`, so the whole crate can forbid it.
 logos = { version = "0.15", features = ["forbid_unsafe"] }
 regex = "1.10"
+num-bigint = "0.4"
+num-traits = "0.2"
 
 serde = { version = "1", features = ["derive"], optional = true }
 

@@ -25,6 +25,9 @@ path = "../../partiql-json-item"
 version = "1"
 features = ["arbitrary_precision", "preserve_order"]
 
+[dependencies.num-bigint]
+version = "0.4"
+
 # Prevent this from interfering with workspaces
 [workspace]
 members = ["."]
@@ -55,5 +58,11 @@ doc = false
 [[bin]]
 name = "fuzz_json_write"
 path = "fuzz_targets/fuzz_json_write.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_num_ops"
+path = "fuzz_targets/fuzz_num_ops.rs"
 test = false
 doc = false

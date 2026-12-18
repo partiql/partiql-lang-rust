@@ -29,6 +29,9 @@ cargo install cargo-fuzz
 - `fuzz_path_compile`: any string as a path, with the variables it names bound. `compile` must not panic, and may
   fail only with INVALID_JSON_PATH, JSON_LIMIT_EXCEEDED or FEATURE_NOT_SUPPORTED, never INTERNAL_ERROR, at an offset
   inside the path. A path that compiles must print, bind, and compile again from its serialized form.
+- `fuzz_num_ops`: two numbers from the input bytes, then every arithmetic operator, unary minus, the comparison,
+  the conversions to and from DOUBLE PRECISION, and `Dec::fit`. None may panic, a DECIMAL result has at most 38
+  digits, the comparison is antisymmetric, and a double's shortest decimal reads back as the same double.
 
 `fuzz/json.dict` is a dictionary for the JSON text targets.
 

@@ -17,9 +17,9 @@ use crate::common::{
     TIME_PARTS_TZ_HOUR, TIME_PARTS_TZ_MINUTE,
 };
 use crate::json;
+use crate::util::decimal_from_ion_text;
 use std::num::NonZeroU8;
 use std::rc::Rc;
-use std::str::FromStr;
 use thiserror::Error;
 use time::Duration;
 
@@ -111,10 +111,10 @@ impl IonDecoderBuilder {
     ) -> Result<IonValueIter<'a>, IonDecodeError> {
         let decoder = SimpleIonValueDecoder {};
         let inner: Box<dyn Iterator<Item = IonDecodeResult>> = match self.config.mode {
-            crate::Encoding::Ion => Box::new(IonValueIterInner { reader, decoder }),
+            crate::Encoding::Ion => Box::new(IonValueIterInner::new(reader, decoder)),
             crate::Encoding::PartiqlEncodedAsIon => {
                 let decoder = PartiqlEncodedIonValueDecoder { inner: decoder };
-                Box::new(IonValueIterInner { reader, decoder })
+                Box::new(IonValueIterInner::new(reader, decoder))
             }
         };
 
@@ -129,6 +129,11 @@ impl Default for IonDecoderBuilder {
 }
 
 /// An Iterator over [`IonDecodeResult`] corresponding to the decoded top-level Ion stream values.
+///
+/// When a top-level value fails to decode, the iterator returns the error for that value and goes on with the next
+/// top-level value. The stream ends after an error that the Ion reader can't go on past: an error when it moves to
+/// the next top-level value, or an error when it steps out of the failed value. Such an error comes from the input,
+/// which is not valid Ion. Once the iterator returns `None`, it always returns `None`.
 pub struct IonValueIter<'a> {
     inner: Box<dyn Iterator<Item = IonDecodeResult> + 'a>,
 }
@@ -154,6 +159,44 @@ where
 {
     reader: R,
     decoder: D,
+    /// The stream has ended, at its end or after an error the reader can't go on past.
+    done: bool,
+    /// An error to return on the next call, after which the stream ends.
+    pending: Option<IonDecodeError>,
+}
+
+impl<D, R> IonValueIterInner<D, R>
+where
+    D: IonValueDecoder<R>,
+    R: IonReader<Item = StreamItem, Symbol = Symbol>,
+{
+    fn new(reader: R, decoder: D) -> Self {
+        Self {
+            reader,
+            decoder,
+            done: false,
+            pending: None,
+        }
+    }
+
+    /// Puts the reader back at the top level after the top-level value failed to decode with `err`. A value can
+    /// fail at any depth inside its containers, and the decoders don't step out on an error, so the next value
+    /// would come from inside the failed one. Any error can be recovered from this way, also an
+    /// [`IonDecodeError::IonReaderError`] for valid Ion of the wrong shape, such as a symbol with no text. If the
+    /// step-out fails, the input is not valid Ion and the stream ends. Its error comes next, unless `err` is already
+    /// a reader error, which likely has the same cause.
+    fn recover(&mut self, err: &IonDecodeError) {
+        while self.reader.depth() > 0 {
+            if let Err(e) = self.reader.step_out() {
+                if matches!(err, IonDecodeError::IonReaderError(_)) {
+                    self.done = true;
+                } else {
+                    self.pending = Some(e.into());
+                }
+                return;
+            }
+        }
+    }
 }
 
 impl<D, R> Iterator for IonValueIterInner<D, R>
@@ -164,12 +207,30 @@ where
     type Item = IonDecodeResult;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.reader.next() {
-            Ok(StreamItem::Value(typ)) => Some(self.decoder.decode_value(&mut self.reader, typ)),
-            Ok(StreamItem::Null(_)) => Some(self.decoder.decode_null(&mut self.reader)),
-            Ok(StreamItem::Nothing) => None,
-            Err(e) => Some(Err(e.into())),
+        if let Some(err) = self.pending.take() {
+            self.done = true;
+            return Some(Err(err));
         }
+        if self.done {
+            return None;
+        }
+        let result = match self.reader.next() {
+            Ok(StreamItem::Value(typ)) => self.decoder.decode_value(&mut self.reader, typ),
+            Ok(StreamItem::Null(_)) => self.decoder.decode_null(&mut self.reader),
+            Ok(StreamItem::Nothing) => {
+                self.done = true;
+                return None;
+            }
+            Err(e) => {
+                // The reader returns this error again on every later call.
+                self.done = true;
+                return Some(Err(e.into()));
+            }
+        };
+        if let Err(err) = &result {
+            self.recover(err);
+        }
+        Some(result)
     }
 }
 #[inline]
@@ -219,12 +280,10 @@ where
     fn decode_struct(&self, reader: &mut R) -> IonDecodeResult;
 }
 
-fn ion_decimal_to_decimal(ion_dec: Decimal) -> Result<rust_decimal::Decimal, rust_decimal::Error> {
-    // TODO ion Decimal doesn't give a lot of functionality to get at the data currently
-    // TODO    and it's not clear whether we'll continue with rust decimal or switch to big decimal
-    let ion_dec_str = format!("{ion_dec}").replace('d', "e");
-    rust_decimal::Decimal::from_str(&ion_dec_str)
-        .or_else(|_| rust_decimal::Decimal::from_scientific(&ion_dec_str))
+fn ion_decimal_to_decimal(ion_dec: Decimal) -> Result<rust_decimal::Decimal, IonDecodeError> {
+    // ion-rs 0.18 has no exponent accessor; `json::scale` reads it without overflow
+    let exponent = json::scale(&ion_dec).map(|scale| -scale);
+    decimal_from_ion_text(exponent, || ion_dec.to_string())
 }
 
 struct SimpleIonValueDecoder {}

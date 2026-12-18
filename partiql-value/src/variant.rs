@@ -245,9 +245,11 @@ impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Variant> 
     fn cmp(&self, other: &Self) -> Ordering {
         let wrap = NullSortedValue::<{ NULLS_FIRST }, _>;
 
-        let l = self.0.lower().expect("lower");
+        // A variant that can't be lowered sorts as MISSING, as in `DynBoxedVariant`'s `Ord`
+        let missing = |_| Cow::Owned(Value::Missing);
+        let l = self.0.lower().unwrap_or_else(missing);
         let l = wrap(l.as_ref());
-        let r = other.0.lower().expect("lower");
+        let r = other.0.lower().unwrap_or_else(missing);
         let r = wrap(r.as_ref());
 
         l.cmp(&r)
