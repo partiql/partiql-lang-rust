@@ -1,0 +1,319 @@
+{"generator":"JsonTextGolden.kt, JSON_TEST_SUITE mode","plk":"v1.9.0 4b392736","jackson":"2.17.3","jdk":"Amazon.com Inc. 17.0.19","cases":318}
+{"name":"i_number_double_huge_neg_exp.json","result":{"ok":true,"item":"[DOUBLE(0x0000000000000000)]"}}
+{"name":"i_number_huge_exp.json","result":{"ok":false,"code":"NUMERIC_VALUE_OUT_OF_RANGE","value":"0.4e0066999999999999999999999...","type":"DOUBLE"}}
+{"name":"i_number_neg_int_huge_exp.json","result":{"ok":false,"code":"NUMERIC_VALUE_OUT_OF_RANGE","value":"-1e+9999","type":"DOUBLE"}}
+{"name":"i_number_pos_double_huge_exp.json","result":{"ok":false,"code":"NUMERIC_VALUE_OUT_OF_RANGE","value":"1.5e+9999","type":"DOUBLE"}}
+{"name":"i_number_real_neg_overflow.json","result":{"ok":false,"code":"NUMERIC_VALUE_OUT_OF_RANGE","value":"-123123e100000","type":"DOUBLE"}}
+{"name":"i_number_real_pos_overflow.json","result":{"ok":false,"code":"NUMERIC_VALUE_OUT_OF_RANGE","value":"123123e100000","type":"DOUBLE"}}
+{"name":"i_number_real_underflow.json","result":{"ok":true,"item":"[DOUBLE(0x0000000000000000)]"}}
+{"name":"i_number_too_big_neg_int.json","result":{"ok":true,"item":"[DECIMAL(30,0)(-123123123123123123123123123123)]"}}
+{"name":"i_number_too_big_pos_int.json","result":{"ok":true,"item":"[DECIMAL(21,0)(100000000000000000000)]"}}
+{"name":"i_number_very_big_negative_int.json","result":{"ok":true,"item":"[DECIMAL(48,0)(-237462374673276894279832749832423479823246327846)]"}}
+{"name":"i_object_key_lone_2nd_surrogate.json","result":{"ok":false,"code":"FEATURE_NOT_SUPPORTED","feature_name":"a lone surrogate in JSON text"}}
+{"name":"i_string_1st_surrogate_but_2nd_missing.json","result":{"ok":false,"code":"FEATURE_NOT_SUPPORTED","feature_name":"a lone surrogate in JSON text"}}
+{"name":"i_string_1st_valid_surrogate_2nd_invalid.json","result":{"ok":false,"code":"FEATURE_NOT_SUPPORTED","feature_name":"a lone surrogate in JSON text"}}
+{"name":"i_string_UTF-16LE_with_BOM.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_UTF-8_invalid_sequence.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_UTF8_surrogate_U+D800.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_incomplete_surrogate_and_escape_valid.json","result":{"ok":false,"code":"FEATURE_NOT_SUPPORTED","feature_name":"a lone surrogate in JSON text"}}
+{"name":"i_string_incomplete_surrogate_pair.json","result":{"ok":false,"code":"FEATURE_NOT_SUPPORTED","feature_name":"a lone surrogate in JSON text"}}
+{"name":"i_string_incomplete_surrogates_escape_valid.json","result":{"ok":false,"code":"FEATURE_NOT_SUPPORTED","feature_name":"a lone surrogate in JSON text"}}
+{"name":"i_string_invalid_lonely_surrogate.json","result":{"ok":false,"code":"FEATURE_NOT_SUPPORTED","feature_name":"a lone surrogate in JSON text"}}
+{"name":"i_string_invalid_surrogate.json","result":{"ok":false,"code":"FEATURE_NOT_SUPPORTED","feature_name":"a lone surrogate in JSON text"}}
+{"name":"i_string_invalid_utf-8.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_inverted_surrogates_U+1D11E.json","result":{"ok":false,"code":"FEATURE_NOT_SUPPORTED","feature_name":"a lone surrogate in JSON text"}}
+{"name":"i_string_iso_latin_1.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_lone_second_surrogate.json","result":{"ok":false,"code":"FEATURE_NOT_SUPPORTED","feature_name":"a lone surrogate in JSON text"}}
+{"name":"i_string_lone_utf8_continuation_byte.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_not_in_unicode_range.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_overlong_sequence_2_bytes.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_overlong_sequence_6_bytes.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_overlong_sequence_6_bytes_null.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_truncated-utf-8.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_utf16BE_no_BOM.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_string_utf16LE_no_BOM.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"i_structure_500_nested_arrays.json","result":{"ok":false,"code":"JSON_LIMIT_EXCEEDED","limit":"nesting depth","max":255}}
+{"name":"i_structure_UTF-8_BOM_empty_object.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":0}}
+{"name":"n_array_1_true_without_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_array_a_invalid_utf8.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_array_colon_instead_of_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_array_comma_after_close.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_array_comma_and_number.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_array_double_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_array_double_extra_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":5}}
+{"name":"n_array_extra_close.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":5}}
+{"name":"n_array_extra_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_array_incomplete.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":4}}
+{"name":"n_array_incomplete_invalid_value.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":2}}
+{"name":"n_array_inner_array_no_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":2}}
+{"name":"n_array_invalid_utf8.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_array_items_separated_by_semicolon.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":2}}
+{"name":"n_array_just_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_array_just_minus.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_array_missing_value.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_array_newlines_unclosed.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":11}}
+{"name":"n_array_number_and_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_array_number_and_several_commas.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_array_spaces_vertical_tab_formfeed.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a control character in a string must be escaped","offset":2}}
+{"name":"n_array_star_inside.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_array_unclosed.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":3}}
+{"name":"n_array_unclosed_trailing_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":3}}
+{"name":"n_array_unclosed_with_new_lines.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":8}}
+{"name":"n_array_unclosed_with_object_inside.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":3}}
+{"name":"n_incomplete_false.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":5}}
+{"name":"n_incomplete_null.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_incomplete_true.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_multidigit_number_then_00.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_number_++.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_+1.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_+Inf.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":5}}
+{"name":"n_number_-01.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":3}}
+{"name":"n_number_-1.0..json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":5}}
+{"name":"n_number_-2..json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":3}}
+{"name":"n_number_-NaN.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_.-1.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_number_.2e-3.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_number_0.1.2.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_number_0.3e+.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":6}}
+{"name":"n_number_0.3e.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":5}}
+{"name":"n_number_0.e1.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":3}}
+{"name":"n_number_0_capital_E+.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":4}}
+{"name":"n_number_0_capital_E.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":3}}
+{"name":"n_number_0e+.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":4}}
+{"name":"n_number_0e.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":3}}
+{"name":"n_number_1.0e+.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_1.0e-.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_1.0e.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_1_000.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_number_1eE2.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_2.e+3.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_2.e-3.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_2.e3.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_9.e+.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_Inf.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_number_NaN.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":4}}
+{"name":"n_number_U+FF11_fullwidth_digit_one.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_number_expression.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":2}}
+{"name":"n_number_hex_1_digit.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":2}}
+{"name":"n_number_hex_2_digits.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":2}}
+{"name":"n_number_infinity.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":9}}
+{"name":"n_number_invalid+-.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":4}}
+{"name":"n_number_invalid-negative-real.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":9}}
+{"name":"n_number_invalid-utf-8-in-bigger-int.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_number_invalid-utf-8-in-exponent.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_number_invalid-utf-8-in-int.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_number_minus_infinity.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":10}}
+{"name":"n_number_minus_sign_with_trailing_garbage.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_minus_space_1.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_neg_int_starting_with_zero.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":3}}
+{"name":"n_number_neg_real_without_int_part.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":2}}
+{"name":"n_number_neg_with_garbage_at_end.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_number_real_garbage_after_e.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_real_with_invalid_utf8_after_e.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_number_real_without_fractional_part.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_number_starting_with_dot.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_number_with_alpha.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_number_with_alpha_char.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":19}}
+{"name":"n_number_with_leading_zero.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid number","offset":2}}
+{"name":"n_object_bad_value.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":11}}
+{"name":"n_object_bracket_key.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_object_comma_instead_of_colon.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_object_double_colon.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":5}}
+{"name":"n_object_emoji.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_object_garbage_at_end.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":9}}
+{"name":"n_object_key_with_single_quotes.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_object_lone_continuation_byte_in_key_and_trailing_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_object_missing_colon.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":5}}
+{"name":"n_object_missing_key.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_object_missing_semicolon.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":5}}
+{"name":"n_object_missing_value.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":5}}
+{"name":"n_object_no-colon.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":4}}
+{"name":"n_object_non_string_key.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_object_non_string_key_but_huge_number_instead.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_object_repeated_null_null.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_object_several_trailing_commas.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":8}}
+{"name":"n_object_single_quote.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_object_trailing_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":8}}
+{"name":"n_object_trailing_comment.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"comments are not allowed in JSON text","offset":9}}
+{"name":"n_object_trailing_comment_open.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"comments are not allowed in JSON text","offset":9}}
+{"name":"n_object_trailing_comment_slash_open.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"comments are not allowed in JSON text","offset":9}}
+{"name":"n_object_trailing_comment_slash_open_incomplete.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"comments are not allowed in JSON text","offset":9}}
+{"name":"n_object_two_commas_in_a_row.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":9}}
+{"name":"n_object_unquoted_key.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_object_unterminated-value.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":7}}
+{"name":"n_object_with_single_string.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":21}}
+{"name":"n_object_with_trailing_garbage.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":9}}
+{"name":"n_single_space.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete"}}
+{"name":"n_string_1_surrogate_then_escape.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":11}}
+{"name":"n_string_1_surrogate_then_escape_u.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":10}}
+{"name":"n_string_1_surrogate_then_escape_u1.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":11}}
+{"name":"n_string_1_surrogate_then_escape_u1x.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":11}}
+{"name":"n_string_accentuated_char_no_quotes.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":2}}
+{"name":"n_string_backslash_00.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid escape in a string","offset":3}}
+{"name":"n_string_escape_x.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid escape in a string","offset":3}}
+{"name":"n_string_escaped_backslash_bad.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":7}}
+{"name":"n_string_escaped_ctrl_char_tab.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid escape in a string","offset":3}}
+{"name":"n_string_escaped_emoji.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid escape in a string","offset":3}}
+{"name":"n_string_incomplete_escape.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":5}}
+{"name":"n_string_incomplete_escaped_character.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":7}}
+{"name":"n_string_incomplete_surrogate.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":12}}
+{"name":"n_string_incomplete_surrogate_escape_invalid.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid escape in a string","offset":15}}
+{"name":"n_string_invalid-utf-8-in-escape.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_string_invalid_backslash_esc.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid escape in a string","offset":3}}
+{"name":"n_string_invalid_unicode_escape.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_string_invalid_utf8_after_escape.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_string_leading_uescaped_thinspace.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_string_no_quotes_with_bad_escape.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_string_single_doublequote.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":1}}
+{"name":"n_string_single_quote.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_string_single_string_no_double_quotes.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_string_start_escape_unclosed.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":3}}
+{"name":"n_string_unescaped_ctrl_char.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a control character in a string must be escaped","offset":3}}
+{"name":"n_string_unescaped_newline.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a control character in a string must be escaped","offset":5}}
+{"name":"n_string_unescaped_tab.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a control character in a string must be escaped","offset":2}}
+{"name":"n_string_unicode_CapitalU.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid escape in a string","offset":2}}
+{"name":"n_string_with_trailing_garbage.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_structure_100000_opening_arrays.json","result":{"ok":false,"code":"JSON_LIMIT_EXCEEDED","limit":"nesting depth","max":255}}
+{"name":"n_structure_U+2060_word_joined.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_structure_UTF8_BOM_no_data.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":0}}
+{"name":"n_structure_angle_bracket_..json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":0}}
+{"name":"n_structure_angle_bracket_null.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_structure_array_trailing_garbage.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":4}}
+{"name":"n_structure_array_with_extra_array_close.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":3}}
+{"name":"n_structure_array_with_unclosed_string.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":6}}
+{"name":"n_structure_ascii-unicode-identifier.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":2}}
+{"name":"n_structure_capitalized_True.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":5}}
+{"name":"n_structure_close_unopened_array.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_structure_comma_instead_of_closing_brace.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":11}}
+{"name":"n_structure_double_array.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"there is more text after the value","offset":2}}
+{"name":"n_structure_end_array.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":0}}
+{"name":"n_structure_incomplete_UTF8_BOM.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_structure_lone-invalid-utf-8.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_structure_lone-open-bracket.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":1}}
+{"name":"n_structure_no_data.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete"}}
+{"name":"n_structure_null-byte-outside-string.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"not valid JSON text","offset":2}}
+{"name":"n_structure_number_with_trailing_garbage.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_structure_object_followed_by_closing_object.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":2}}
+{"name":"n_structure_object_unclosed_no_value.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":4}}
+{"name":"n_structure_object_with_comment.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"comments are not allowed in JSON text","offset":5}}
+{"name":"n_structure_object_with_trailing_garbage.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"there is more text after the value","offset":12}}
+{"name":"n_structure_open_array_apostrophe.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_structure_open_array_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_structure_open_array_object.json","result":{"ok":false,"code":"JSON_LIMIT_EXCEEDED","limit":"nesting depth","max":255}}
+{"name":"n_structure_open_array_open_object.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":2}}
+{"name":"n_structure_open_array_open_string.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":3}}
+{"name":"n_structure_open_array_string.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":4}}
+{"name":"n_structure_open_object.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":1}}
+{"name":"n_structure_open_object_close_array.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_structure_open_object_comma.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_structure_open_object_open_array.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_structure_open_object_open_string.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":3}}
+{"name":"n_structure_open_object_string_with_apostrophes.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"a key must be a string in double quotes","offset":1}}
+{"name":"n_structure_open_open.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an invalid escape in a string","offset":3}}
+{"name":"n_structure_single_eacute.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text is not valid UTF-8"}}
+{"name":"n_structure_single_star.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":0}}
+{"name":"n_structure_trailing_#.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":9}}
+{"name":"n_structure_uescaped_LF_before_string.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_structure_unclosed_array.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":2}}
+{"name":"n_structure_unclosed_array_partial_null.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":12}}
+{"name":"n_structure_unclosed_array_unfinished_false.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":12}}
+{"name":"n_structure_unclosed_array_unfinished_true.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":12}}
+{"name":"n_structure_unclosed_object.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"the text ends before a value is complete","offset":12}}
+{"name":"n_structure_unicode-identifier.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_structure_whitespace_U+2060_word_joiner.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"an unexpected character","offset":1}}
+{"name":"n_structure_whitespace_formfeed.json","result":{"ok":false,"code":"INVALID_JSON_TEXT","reason":"not valid JSON text","offset":2}}
+{"name":"y_array_arraysWithSpaces.json","result":{"ok":true,"item":"[[]]"}}
+{"name":"y_array_empty-string.json","result":{"ok":true,"item":"[STRING()]"}}
+{"name":"y_array_empty.json","result":{"ok":true,"item":"[]"}}
+{"name":"y_array_ending_with_newline.json","result":{"ok":true,"item":"[STRING(a)]"}}
+{"name":"y_array_false.json","result":{"ok":true,"item":"[BOOL(false)]"}}
+{"name":"y_array_heterogeneous.json","result":{"ok":true,"item":"[null,INTEGER(1),STRING(1),{}]"}}
+{"name":"y_array_null.json","result":{"ok":true,"item":"[null]"}}
+{"name":"y_array_with_1_and_newline.json","result":{"ok":true,"item":"[INTEGER(1)]"}}
+{"name":"y_array_with_leading_space.json","result":{"ok":true,"item":"[INTEGER(1)]"}}
+{"name":"y_array_with_several_null.json","result":{"ok":true,"item":"[INTEGER(1),null,null,null,INTEGER(2)]"}}
+{"name":"y_array_with_trailing_space.json","result":{"ok":true,"item":"[INTEGER(2)]"}}
+{"name":"y_number.json","result":{"ok":true,"item":"[DOUBLE(0x4ddd32e932ac58be)]"}}
+{"name":"y_number_0e+1.json","result":{"ok":true,"item":"[DOUBLE(0x0000000000000000)]"}}
+{"name":"y_number_0e1.json","result":{"ok":true,"item":"[DOUBLE(0x0000000000000000)]"}}
+{"name":"y_number_after_space.json","result":{"ok":true,"item":"[INTEGER(4)]"}}
+{"name":"y_number_double_close_to_zero.json","result":{"ok":true,"item":"[DECIMAL(1,78)(-0.000000000000000000000000000000000000000000000000000000000000000000000000000001)]"}}
+{"name":"y_number_int_with_exp.json","result":{"ok":true,"item":"[DOUBLE(0x4069000000000000)]"}}
+{"name":"y_number_minus_zero.json","result":{"ok":true,"item":"[INTEGER(0)]"}}
+{"name":"y_number_negative_int.json","result":{"ok":true,"item":"[INTEGER(-123)]"}}
+{"name":"y_number_negative_one.json","result":{"ok":true,"item":"[INTEGER(-1)]"}}
+{"name":"y_number_negative_zero.json","result":{"ok":true,"item":"[INTEGER(0)]"}}
+{"name":"y_number_real_capital_e.json","result":{"ok":true,"item":"[DOUBLE(0x4480f0cf064dd592)]"}}
+{"name":"y_number_real_capital_e_neg_exp.json","result":{"ok":true,"item":"[DOUBLE(0x3f847ae147ae147b)]"}}
+{"name":"y_number_real_capital_e_pos_exp.json","result":{"ok":true,"item":"[DOUBLE(0x4059000000000000)]"}}
+{"name":"y_number_real_exponent.json","result":{"ok":true,"item":"[DOUBLE(0x49b58b82c0e0bb00)]"}}
+{"name":"y_number_real_fraction_exponent.json","result":{"ok":true,"item":"[DOUBLE(0x5090a8bf4f16c2a7)]"}}
+{"name":"y_number_real_neg_exp.json","result":{"ok":true,"item":"[DOUBLE(0x3f847ae147ae147b)]"}}
+{"name":"y_number_real_pos_exponent.json","result":{"ok":true,"item":"[DOUBLE(0x4059000000000000)]"}}
+{"name":"y_number_simple_int.json","result":{"ok":true,"item":"[INTEGER(123)]"}}
+{"name":"y_number_simple_real.json","result":{"ok":true,"item":"[DECIMAL(9,6)(123.456789)]"}}
+{"name":"y_object.json","result":{"ok":true,"item":"{asd:STRING(sdf),dfg:STRING(fgh)}"}}
+{"name":"y_object_basic.json","result":{"ok":true,"item":"{asd:STRING(sdf)}"}}
+{"name":"y_object_duplicated_key.json","result":{"ok":true,"item":"{a:STRING(b),a:STRING(c)}"}}
+{"name":"y_object_duplicated_key_and_value.json","result":{"ok":true,"item":"{a:STRING(b),a:STRING(b)}"}}
+{"name":"y_object_empty.json","result":{"ok":true,"item":"{}"}}
+{"name":"y_object_empty_key.json","result":{"ok":true,"item":"{:INTEGER(0)}"}}
+{"name":"y_object_escaped_null_in_key.json","result":{"ok":true,"item":"{foo\u0000bar:INTEGER(42)}"}}
+{"name":"y_object_extreme_numbers.json","result":{"ok":true,"item":"{min:DOUBLE(0xc5c027e72f1f1281),max:DOUBLE(0x45c027e72f1f1281)}"}}
+{"name":"y_object_long_strings.json","result":{"ok":true,"item":"{x:[{id:STRING(xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx)}],id:STRING(xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx)}"}}
+{"name":"y_object_simple.json","result":{"ok":true,"item":"{a:[]}"}}
+{"name":"y_object_string_unicode.json","result":{"ok":true,"item":"{title:STRING(\u041f\u043e\u043b\u0442\u043e\u0440\u0430 \u0417\u0435\u043c\u043b\u0435\u043a\u043e\u043f\u0430)}"}}
+{"name":"y_object_with_newlines.json","result":{"ok":true,"item":"{a:STRING(b)}"}}
+{"name":"y_string_1_2_3_bytes_UTF-8_sequences.json","result":{"ok":true,"item":"[STRING(`\u012a\u12ab)]"}}
+{"name":"y_string_accepted_surrogate_pair.json","result":{"ok":true,"item":"[STRING(\ud801\udc37)]"}}
+{"name":"y_string_accepted_surrogate_pairs.json","result":{"ok":true,"item":"[STRING(\ud83d\ude39\ud83d\udc8d)]"}}
+{"name":"y_string_allowed_escapes.json","result":{"ok":true,"item":"[STRING(\"\\/\b\f\n\r\t)]"}}
+{"name":"y_string_backslash_and_u_escaped_zero.json","result":{"ok":true,"item":"[STRING(\\u0000)]"}}
+{"name":"y_string_backslash_doublequotes.json","result":{"ok":true,"item":"[STRING(\")]"}}
+{"name":"y_string_comments.json","result":{"ok":true,"item":"[STRING(a/*b*/c/*d//e)]"}}
+{"name":"y_string_double_escape_a.json","result":{"ok":true,"item":"[STRING(\\a)]"}}
+{"name":"y_string_double_escape_n.json","result":{"ok":true,"item":"[STRING(\\n)]"}}
+{"name":"y_string_escaped_control_character.json","result":{"ok":true,"item":"[STRING(\u0012)]"}}
+{"name":"y_string_escaped_noncharacter.json","result":{"ok":true,"item":"[STRING(\uffff)]"}}
+{"name":"y_string_in_array.json","result":{"ok":true,"item":"[STRING(asd)]"}}
+{"name":"y_string_in_array_with_leading_space.json","result":{"ok":true,"item":"[STRING(asd)]"}}
+{"name":"y_string_last_surrogates_1_and_2.json","result":{"ok":true,"item":"[STRING(\udbff\udfff)]"}}
+{"name":"y_string_nbsp_uescaped.json","result":{"ok":true,"item":"[STRING(new\u00a0line)]"}}
+{"name":"y_string_nonCharacterInUTF-8_U+10FFFF.json","result":{"ok":true,"item":"[STRING(\udbff\udfff)]"}}
+{"name":"y_string_nonCharacterInUTF-8_U+FFFF.json","result":{"ok":true,"item":"[STRING(\uffff)]"}}
+{"name":"y_string_null_escape.json","result":{"ok":true,"item":"[STRING(\u0000)]"}}
+{"name":"y_string_one-byte-utf-8.json","result":{"ok":true,"item":"[STRING(,)]"}}
+{"name":"y_string_pi.json","result":{"ok":true,"item":"[STRING(\u03c0)]"}}
+{"name":"y_string_reservedCharacterInUTF-8_U+1BFFF.json","result":{"ok":true,"item":"[STRING(\ud82f\udfff)]"}}
+{"name":"y_string_simple_ascii.json","result":{"ok":true,"item":"[STRING(asd )]"}}
+{"name":"y_string_space.json","result":{"ok":true,"item":"STRING( )"}}
+{"name":"y_string_surrogates_U+1D11E_MUSICAL_SYMBOL_G_CLEF.json","result":{"ok":true,"item":"[STRING(\ud834\udd1e)]"}}
+{"name":"y_string_three-byte-utf-8.json","result":{"ok":true,"item":"[STRING(\u0821)]"}}
+{"name":"y_string_two-byte-utf-8.json","result":{"ok":true,"item":"[STRING(\u0123)]"}}
+{"name":"y_string_u+2028_line_sep.json","result":{"ok":true,"item":"[STRING(\u2028)]"}}
+{"name":"y_string_u+2029_par_sep.json","result":{"ok":true,"item":"[STRING(\u2029)]"}}
+{"name":"y_string_uEscape.json","result":{"ok":true,"item":"[STRING(a\u30af\u30ea\u30b9)]"}}
+{"name":"y_string_uescaped_newline.json","result":{"ok":true,"item":"[STRING(new\nline)]"}}
+{"name":"y_string_unescaped_char_delete.json","result":{"ok":true,"item":"[STRING(\u007f)]"}}
+{"name":"y_string_unicode.json","result":{"ok":true,"item":"[STRING(\ua66d)]"}}
+{"name":"y_string_unicodeEscapedBackslash.json","result":{"ok":true,"item":"[STRING(\\)]"}}
+{"name":"y_string_unicode_2.json","result":{"ok":true,"item":"[STRING(\u2342\u3234\u2342)]"}}
+{"name":"y_string_unicode_U+10FFFE_nonchar.json","result":{"ok":true,"item":"[STRING(\udbff\udffe)]"}}
+{"name":"y_string_unicode_U+1FFFE_nonchar.json","result":{"ok":true,"item":"[STRING(\ud83f\udffe)]"}}
+{"name":"y_string_unicode_U+200B_ZERO_WIDTH_SPACE.json","result":{"ok":true,"item":"[STRING(\u200b)]"}}
+{"name":"y_string_unicode_U+2064_invisible_plus.json","result":{"ok":true,"item":"[STRING(\u2064)]"}}
+{"name":"y_string_unicode_U+FDD0_nonchar.json","result":{"ok":true,"item":"[STRING(\ufdd0)]"}}
+{"name":"y_string_unicode_U+FFFE_nonchar.json","result":{"ok":true,"item":"[STRING(\ufffe)]"}}
+{"name":"y_string_unicode_escaped_double_quote.json","result":{"ok":true,"item":"[STRING(\")]"}}
+{"name":"y_string_utf8.json","result":{"ok":true,"item":"[STRING(\u20ac\ud834\udd1e)]"}}
+{"name":"y_string_with_del_character.json","result":{"ok":true,"item":"[STRING(a\u007fa)]"}}
+{"name":"y_structure_lonely_false.json","result":{"ok":true,"item":"BOOL(false)"}}
+{"name":"y_structure_lonely_int.json","result":{"ok":true,"item":"INTEGER(42)"}}
+{"name":"y_structure_lonely_negative_real.json","result":{"ok":true,"item":"DECIMAL(1,1)(-0.1)"}}
+{"name":"y_structure_lonely_null.json","result":{"ok":true,"item":"null"}}
+{"name":"y_structure_lonely_string.json","result":{"ok":true,"item":"STRING(asd)"}}
+{"name":"y_structure_lonely_true.json","result":{"ok":true,"item":"BOOL(true)"}}
+{"name":"y_structure_string_empty.json","result":{"ok":true,"item":"STRING()"}}
+{"name":"y_structure_trailing_newline.json","result":{"ok":true,"item":"[STRING(a)]"}}
+{"name":"y_structure_true_in_array.json","result":{"ok":true,"item":"[BOOL(true)]"}}
+{"name":"y_structure_whitespace_array.json","result":{"ok":true,"item":"[]"}}

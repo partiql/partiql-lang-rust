@@ -1,0 +1,272 @@
+//! The errors of JSON text. The names follow PLK's error codes, and the messages follow PLK's example messages
+//! (`partiql-spi/src/main/java/org/partiql/spi/errors/PError.java:750-829`).
+
+use std::error::Error;
+use std::fmt;
+
+use partiql_json_item::BuildError;
+
+/// EXPERIMENTAL: an error from JSON text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JsonError {
+    /// The text is not JSON text. SQLSTATE 22032.
+    ///
+    /// `offset` counts UTF-16 code units from the start of the text, as PLK does. It is `None` when PLK reports
+    /// none: for an empty text, a text of only whitespace, and bytes that are not UTF-8.
+    #[non_exhaustive]
+    InvalidJsonText {
+        reason: InvalidTextReason,
+        offset: Option<u64>,
+    },
+    /// The text is over one of the limits in [`JsonLimit`]. It has no SQLSTATE, and it is fatal in both modes.
+    #[non_exhaustive]
+    JsonLimitExceeded { limit: JsonLimit, max: Option<u64> },
+    /// With unique keys, an object repeats a key. SQLSTATE 22037. `offset` is the repeated key's opening quote, in
+    /// UTF-16 code units.
+    #[non_exhaustive]
+    JsonDuplicateKey { offset: u64 },
+    /// A number is too large for DOUBLE PRECISION, such as `1e400`. SQLSTATE 22003.
+    ///
+    /// `value` is PLK's preview of the number: the number itself if it has at most 32 characters, else its first
+    /// 29 and "...". `ty` is the type the number didn't fit, PLK's TYPE property.
+    #[non_exhaustive]
+    NumericValueOutOfRange { value: String, ty: &'static str },
+    /// The text uses something PLK doesn't support yet, such as a lone surrogate. It has no SQLSTATE, and it is
+    /// fatal in both modes.
+    #[non_exhaustive]
+    FeatureNotSupported { feature: &'static str },
+    /// A bug in the parser, never a property of the text. Engines report it as an internal error. It is fatal.
+    #[non_exhaustive]
+    Internal { detail: String },
+}
+
+/// EXPERIMENTAL: the code of a [`JsonError`], with PLK's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JsonErrorCode {
+    InvalidJsonText,
+    JsonLimitExceeded,
+    JsonDuplicateKey,
+    NumericValueOutOfRange,
+    FeatureNotSupported,
+    InternalError,
+}
+
+impl JsonErrorCode {
+    /// PLK's name for the code, such as `INVALID_JSON_TEXT`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            JsonErrorCode::InvalidJsonText => "INVALID_JSON_TEXT",
+            JsonErrorCode::JsonLimitExceeded => "JSON_LIMIT_EXCEEDED",
+            JsonErrorCode::JsonDuplicateKey => "JSON_DUPLICATE_KEY",
+            JsonErrorCode::NumericValueOutOfRange => "NUMERIC_VALUE_OUT_OF_RANGE",
+            JsonErrorCode::FeatureNotSupported => "FEATURE_NOT_SUPPORTED",
+            JsonErrorCode::InternalError => "INTERNAL_ERROR",
+        }
+    }
+}
+
+impl fmt::Display for JsonErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// EXPERIMENTAL: why a text is not JSON text. `Display` is PLK's REASON, word for word
+/// (`partiql-spi/src/main/kotlin/org/partiql/spi/internal/value/json/JsonTextParser.kt:171-181`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum InvalidTextReason {
+    /// "not valid JSON text": a control character other than whitespace outside a string.
+    NotJson,
+    /// "the text ends before a value is complete".
+    EndsEarly,
+    /// "there is more text after the value".
+    MoreText,
+    /// "an unexpected character".
+    UnexpectedCharacter,
+    /// "a key must be a string in double quotes".
+    KeyNotAString,
+    /// "an invalid number".
+    InvalidNumber,
+    /// "an invalid escape in a string".
+    InvalidEscape,
+    /// "a control character in a string must be escaped".
+    ControlCharacter,
+    /// "comments are not allowed in JSON text".
+    Comment,
+    /// "the text is not valid UTF-8".
+    NotUtf8,
+}
+
+impl InvalidTextReason {
+    /// PLK's REASON.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InvalidTextReason::NotJson => "not valid JSON text",
+            InvalidTextReason::EndsEarly => "the text ends before a value is complete",
+            InvalidTextReason::MoreText => "there is more text after the value",
+            InvalidTextReason::UnexpectedCharacter => "an unexpected character",
+            InvalidTextReason::KeyNotAString => "a key must be a string in double quotes",
+            InvalidTextReason::InvalidNumber => "an invalid number",
+            InvalidTextReason::InvalidEscape => "an invalid escape in a string",
+            InvalidTextReason::ControlCharacter => {
+                "a control character in a string must be escaped"
+            }
+            InvalidTextReason::Comment => "comments are not allowed in JSON text",
+            InvalidTextReason::NotUtf8 => "the text is not valid UTF-8",
+        }
+    }
+}
+
+impl fmt::Display for InvalidTextReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// EXPERIMENTAL: a limit on JSON text. Every length counts UTF-16 code units, as PLK's do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JsonLimit {
+    /// Arrays and objects nested deeper than [`MAX_DEPTH`](crate::MAX_DEPTH).
+    NestingDepth,
+    /// A number written with more than [`MAX_NUMBER_LENGTH`](crate::MAX_NUMBER_LENGTH) characters.
+    NumberLength,
+    /// A string longer than [`MAX_STRING_LENGTH`](crate::MAX_STRING_LENGTH).
+    StringLength,
+    /// A key longer than [`MAX_KEY_LENGTH`](crate::MAX_KEY_LENGTH).
+    KeyLength,
+    /// A text longer than [`MAX_TEXT_LENGTH`](crate::MAX_TEXT_LENGTH).
+    TextLength,
+    /// An item larger than the tape cap of `partiql-json-item`, in bytes. A text within the text limit never
+    /// reaches it.
+    TapeSize,
+}
+
+impl JsonLimit {
+    /// PLK's LIMIT property, such as "nesting depth".
+    pub fn name(&self) -> &'static str {
+        match self {
+            JsonLimit::NestingDepth => "nesting depth",
+            JsonLimit::NumberLength => "number length",
+            JsonLimit::StringLength => "string length",
+            JsonLimit::KeyLength => "key length",
+            JsonLimit::TextLength => "text length",
+            JsonLimit::TapeSize => "tape size",
+        }
+    }
+
+    /// The limit's value.
+    pub fn default_max(&self) -> u64 {
+        match self {
+            JsonLimit::NestingDepth => crate::MAX_DEPTH as u64,
+            JsonLimit::NumberLength => crate::MAX_NUMBER_LENGTH as u64,
+            JsonLimit::StringLength => crate::MAX_STRING_LENGTH as u64,
+            JsonLimit::KeyLength => crate::MAX_KEY_LENGTH as u64,
+            JsonLimit::TextLength => crate::MAX_TEXT_LENGTH as u64,
+            JsonLimit::TapeSize => partiql_json_item::MAX_TAPE_BYTES as u64,
+        }
+    }
+}
+
+impl JsonError {
+    /// The error's code.
+    pub fn code(&self) -> JsonErrorCode {
+        match self {
+            JsonError::InvalidJsonText { .. } => JsonErrorCode::InvalidJsonText,
+            JsonError::JsonLimitExceeded { .. } => JsonErrorCode::JsonLimitExceeded,
+            JsonError::JsonDuplicateKey { .. } => JsonErrorCode::JsonDuplicateKey,
+            JsonError::NumericValueOutOfRange { .. } => JsonErrorCode::NumericValueOutOfRange,
+            JsonError::FeatureNotSupported { .. } => JsonErrorCode::FeatureNotSupported,
+            JsonError::Internal { .. } => JsonErrorCode::InternalError,
+        }
+    }
+
+    /// The SQLSTATE of the error, where SQL:2023 has one.
+    pub fn sqlstate(&self) -> Option<&'static str> {
+        match self {
+            JsonError::InvalidJsonText { .. } => Some("22032"),
+            JsonError::JsonDuplicateKey { .. } => Some("22037"),
+            JsonError::NumericValueOutOfRange { .. } => Some("22003"),
+            JsonError::JsonLimitExceeded { .. }
+            | JsonError::FeatureNotSupported { .. }
+            | JsonError::Internal { .. } => None,
+        }
+    }
+
+    /// Whether the error stops a query in both modes. A limit, a feature that isn't supported and an internal
+    /// error are fatal. The others give MISSING in permissive mode.
+    pub fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            JsonError::JsonLimitExceeded { .. }
+                | JsonError::FeatureNotSupported { .. }
+                | JsonError::Internal { .. }
+        )
+    }
+
+    pub(crate) fn invalid(reason: InvalidTextReason, offset: Option<u64>) -> Self {
+        JsonError::InvalidJsonText { reason, offset }
+    }
+
+    pub(crate) fn limit(limit: JsonLimit) -> Self {
+        JsonError::JsonLimitExceeded {
+            limit,
+            max: Some(limit.default_max()),
+        }
+    }
+
+    pub(crate) fn from_build(e: BuildError) -> Self {
+        match e {
+            BuildError::TapeSize { max } => JsonError::JsonLimitExceeded {
+                limit: JsonLimit::TapeSize,
+                max: Some(max as u64),
+            },
+            // The parser checks depth, numbers and order before it calls the builder, so any other refusal is a
+            // parser bug. It must not give MISSING.
+            other => JsonError::Internal {
+                detail: format!("the JSON text parser made an invalid builder call: {other}"),
+            },
+        }
+    }
+}
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JsonError::InvalidJsonText {
+                reason,
+                offset: Some(o),
+            } => write!(f, "Invalid JSON text at offset {o}: {reason}."),
+            JsonError::InvalidJsonText {
+                reason,
+                offset: None,
+            } => write!(f, "Invalid JSON text: {reason}."),
+            JsonError::JsonLimitExceeded {
+                limit,
+                max: Some(m),
+            } => write!(f, "JSON text exceeds the {} limit of {m}.", limit.name()),
+            JsonError::JsonLimitExceeded { limit, max: None } => {
+                write!(f, "JSON text exceeds the {} limit.", limit.name())
+            }
+            JsonError::JsonDuplicateKey { offset } => write!(
+                f,
+                "JSON text repeats a key at offset {offset}, which WITH UNIQUE KEYS does not allow."
+            ),
+            JsonError::NumericValueOutOfRange { value, ty } => {
+                write!(f, "Numeric value out of range for {ty}: {value}.")
+            }
+            JsonError::FeatureNotSupported { feature } => {
+                write!(
+                    f,
+                    "This database implementation does not yet support: {feature}"
+                )
+            }
+            JsonError::Internal { detail } => write!(f, "Internal error: {detail}"),
+        }
+    }
+}
+
+impl Error for JsonError {}

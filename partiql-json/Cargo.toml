@@ -1,0 +1,26 @@
+[package]
+name = "partiql-json"
+description = "JSON text for PartiQL: a parser into SQL/JSON items (EXPERIMENTAL)"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+readme = "../README.md"
+keywords = ["sql", "json", "parser", "query", "partiql"]
+categories = ["database", "parser-implementations", "encoding"]
+exclude = [
+    "**/.git/**",
+    "**/.github/**",
+    "tests/data/**",
+]
+version.workspace = true
+edition.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+partiql-json-item = { path = "../partiql-json-item", version = "0.15.*" }
+
+[dev-dependencies]
+serde_json = "1"
