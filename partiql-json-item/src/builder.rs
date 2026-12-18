@@ -15,6 +15,9 @@ use crate::{
 /// The bytes the buffer keeps after the tape's end, so a short string can be copied at a fixed size.
 const SPARE: usize = 16;
 
+/// The most bytes [`JsonBuilder::grow`] makes writable past what a write needs.
+const GROW_STEP: usize = 1 << 20;
+
 struct Frame {
     /// The container's first byte in the buffer.
     start: usize,
@@ -155,12 +158,26 @@ impl JsonBuilder {
         Ok(())
     }
 
-    /// Grows the buffer to at least `room` bytes, by doubling, but never past the cap and its spare bytes.
+    /// Makes at least `room` bytes writable. The capacity doubles, but never past the cap and its spare bytes, so
+    /// growth is amortized. The writable bytes are zero-filled, which commits their pages, so they grow by at most
+    /// [`GROW_STEP`] past `room`: a tape that just passes half the cap doesn't commit the whole cap.
     #[cold]
     #[inline(never)]
     fn grow(&mut self, room: usize) {
-        let target = room.max(self.buf.len().saturating_mul(2).min(self.max_bytes + SPARE));
-        self.buf.resize(target, 0);
+        if self.buf.capacity() < room {
+            let target = room.max(
+                self.buf
+                    .capacity()
+                    .saturating_mul(2)
+                    .min(self.max_bytes + SPARE),
+            );
+            self.buf.reserve_exact(target - self.buf.len());
+        }
+        let len = self.buf.len();
+        let writable = room
+            .max(len.saturating_mul(2).min(len + GROW_STEP))
+            .min(self.buf.capacity());
+        self.buf.resize(writable, 0);
     }
 
     /// Appends `bytes`, after `make_room` made room for them.
@@ -617,4 +634,27 @@ fn date_bytes(d: &JsonDate) -> [u8; 4] {
 fn time_bytes(t: &JsonTime) -> [u8; 7] {
     let n = t.nanosecond.to_le_bytes();
     [t.hour, t.minute, t.second, n[0], n[1], n[2], n[3]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growth_commits_at_most_a_step_past_the_tape() {
+        let mut b = JsonBuilder::new();
+        b.begin_array().expect("open");
+        let s = "x".repeat(1000);
+        // About 30 MB of tape, in strings of 1,005 bytes and their offsets.
+        for _ in 0..30_000 {
+            b.string(&s).expect("under the cap");
+            assert!(b.buf.len() <= b.len + 1005 + GROW_STEP + SPARE);
+        }
+        // The capacity still doubles, so the buffer was reallocated only a few dozen times.
+        assert!(b.buf.capacity() >= b.len);
+        b.end().expect("close");
+        assert!(b.buf.len() <= b.len + GROW_STEP + SPARE);
+        let item = b.finish().expect("complete");
+        assert_eq!(item.len(), Some(30_000));
+    }
 }
