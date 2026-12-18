@@ -4969,6 +4969,51 @@ mod tests {
             }
         }
 
+        // `json(` before `OVER` is never a window call; a quoted name still is.
+        #[test]
+        fn a_json_window_call_needs_quotes() {
+            assert!(parse_partiql("SELECT json(a, b) OVER w FROM t").is_err());
+            assert!(matches!(
+                parse_expr(r#""json"(a, b) OVER w"#),
+                ast::Expr::WindowCall(_)
+            ));
+        }
+
+        // A window call or an aggregate named `json`, built in code with an unquoted name,
+        // prints `"json"`, which reads back as that call.
+        #[test]
+        fn a_json_window_or_aggregate_call_prints_quoted() {
+            use partiql_common::pretty::ToPretty;
+            let mut window = parse_expr(r#""json"(a, b) OVER w"#);
+            let ast::Expr::WindowCall(w) = &mut window else {
+                panic!("{window:?}");
+            };
+            let ast::WindowFunction::Call(call) = &mut w.node.call else {
+                panic!("{w:?}");
+            };
+            call.node.func_name.case = ast::CaseSensitivity::CaseInsensitive;
+            let mut agg = parse_expr("COUNT(a)");
+            let ast::Expr::CallAgg(c) = &mut agg else {
+                panic!("{agg:?}");
+            };
+            c.node.func_name.value = "JSON".into();
+            for (expr, expected) in [(window, r#""json"(a, b) OVER w"#), (agg, r#""json"(a)"#)] {
+                let printed = expr.to_pretty_string(80).unwrap();
+                assert_eq!(printed, expected);
+                parse!(&printed);
+            }
+        }
+
+        // The lexer joins `FORMAT JSON` directly inside any `JSON(`, even one that reads as a
+        // call; inside another `(` it does not.
+        #[test]
+        fn format_json_inside_a_json_call() {
+            assert!(parse_partiql("JSON(SELECT format json)").is_err());
+            parse!("JSON(SELECT format AS json)");
+            let p = json_parse("JSON((SELECT format json FROM t) WITH UNIQUE)");
+            assert!(p.unique_keys && matches!(*p.input, ast::Expr::Query(_)));
+        }
+
         // A one-argument call of a function named `json` prints its name quoted, so that it
         // reads back as a call, not as the operator.
         #[test]
@@ -4977,7 +5022,7 @@ mod tests {
             let printed = parse!("JSON(SELECT a FROM t)")
                 .to_pretty_string(80)
                 .unwrap();
-            assert!(printed.starts_with("\"JSON\"("), "{printed}");
+            assert!(printed.starts_with("\"json\"("), "{printed}");
             assert!(
                 !format!("{:?}", parse!(&printed)).contains("JsonParse"),
                 "{printed}"

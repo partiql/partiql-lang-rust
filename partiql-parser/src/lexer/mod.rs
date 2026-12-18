@@ -105,7 +105,9 @@ where
 /// `)`. Outside the operator nothing changes: `WITH unique AS (...)` is still a CTE. A `json (`
 /// is not joined where a name and a column list or a parenthesized query follow it: after
 /// `INSERT INTO`, before a CTE's column list, and in property graph DDL outside property
-/// expressions.
+/// expressions. The lexer can't tell a `JSON(` that the grammar reads as a call, so
+/// `JSON(SELECT format json)` joins `FORMAT JSON` and is a syntax error; write
+/// `JSON(SELECT format AS json)`.
 pub(crate) struct KeywordJoinLexer<'input, L>
 where
     L: Iterator<Item = LexResult<'input>>,
@@ -553,6 +555,9 @@ where
         Some(Ok((start, joined, end)))
     }
 
+    /// The grammar rules for `CREATE TABLE` and `INSERT INTO` point here: a new rule that puts a
+    /// name before `(` needs a case below.
+    ///
     /// With `json (` next, whether it may be `JSON(`: not where a table name comes next
     /// (`INSERT INTO json (SELECT ...)`), not where a CTE name with a column list does
     /// (`WITH json (a, b) AS (...)`), and not in property graph DDL outside a property

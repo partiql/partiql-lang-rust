@@ -197,6 +197,8 @@ DropBehavior: ast::DropBehavior = {
 // `CREATE TABLE <name>` and `CREATE TABLE <name> AS (<query>)` (CTAS).
 // The optional `AS (...)` clause distinguishes the two forms; a plain
 // `CREATE TABLE <name>` leaves `as_query` as `None`.
+// A table name followed by `(` must not be an unquoted `json`, which `KeywordJoinLexer` joins
+// into `JSON(`; see its `json_paren_allowed` when adding such a form.
 CreateTable: ast::CreateTable = {
     "CREATE" "TABLE" <table_name:SymbolPrimitive> <as_query:CtasClause?> => {
         ast::CreateTable { table_name, as_query }
@@ -215,6 +217,8 @@ DmlOp: ast::DmlOp = {
 // `INSERT INTO <name> <query>`. The source is bare: the only spec paren-slot
 // after a table name is the (unsupported) column list. `Query` not
 // `TopLevelQuery`, so a leading `WITH` source is out of scope.
+// A table name followed by `(` must not be an unquoted `json`, which `KeywordJoinLexer` joins
+// into `JSON(`; see its `json_paren_allowed` when adding such a form.
 Insert: ast::Insert = {
     "INSERT" "INTO" <lo:@L> <target:SymbolPrimitive> <hi:@R> <source:Query> => {
         let target_ref = state.node(
@@ -1773,10 +1777,9 @@ ExprTerm: Synth<ast::Expr> = {
     // SQL:2023 §6.40 <JSON parse> (EXPERIMENTAL). `JSON(` with one expression is always this
     // form, as in PLK. The lexer joins the words into tokens only here, so they stay names.
     <lo:@L> "JSON_PAREN" <text:ExprQuery> "FORMAT_JSON"? <unique:JsonKeyUniqueness?> ")" <hi:@R> =>
-        Synth::empty(ast::Expr::Json(state.node(ast::JsonExpr::Parse(ast::JsonParse {
-            input: text,
-            unique_keys: unique.unwrap_or(false),
-        }), lo..hi))),
+        Synth::empty(ast::Expr::Json(state.node(ast::JsonExpr::Parse(
+            ast::JsonParse::new(text, unique.unwrap_or(false))
+        ), lo..hi))),
     // Any other shape is an ordinary call of a function named `json`, as in PLK.
     <lo:@L> <name:"JSON_PAREN"> <args:JsonCallArgs> ")" <hi:@R> =>? {
         let func_name = ast::SymbolPrimitive {

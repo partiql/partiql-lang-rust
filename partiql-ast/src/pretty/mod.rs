@@ -1258,24 +1258,40 @@ impl PrettyDoc for Call {
         D::Doc: Clone,
         A: Clone,
     {
-        // An unquoted `json(x)` with one argument parses as the `JSON(...)` operator, so a call
-        // of a function named `json` with one argument prints its name quoted.
-        let shadowed = self.func_name.case == CaseSensitivity::CaseInsensitive
-            && self.func_name.value.eq_ignore_ascii_case("json")
-            && matches!(self.args.as_slice(), [arg] if !matches!(arg.node, CallArg::Star()));
-        let name = if shadowed {
-            arena
-                .text("\"")
-                .append(arena.text(self.func_name.value.as_str()))
-                .append(arena.text("\""))
-        } else {
-            self.func_name.pretty_doc(arena)
-        };
-        let list = pretty_list(&self.args, 0, arena);
-        name.append(arena.text("("))
-            .append(list.nest(PRETTY_INDENT_MINOR_NEST))
-            .append(arena.text(")"))
+        // An unquoted `json(x)` with one argument parses as the `JSON(...)` operator.
+        let shadowed =
+            matches!(self.args.as_slice(), [arg] if !matches!(arg.node, CallArg::Star()));
+        pretty_call(&self.func_name, &self.args, shadowed, arena)
     }
+}
+
+/// `name(args)`. With `shadowed`, a case-insensitive name `json` prints as `"json"`, which
+/// reads back as a call rather than as the `JSON(...)` operator. The name comes back
+/// case-sensitive and lowercase; lowering lowercases function names, so it names the same
+/// function.
+fn pretty_call<'b, D, A>(
+    func_name: &'b SymbolPrimitive,
+    args: &'b [AstNode<CallArg>],
+    shadowed: bool,
+    arena: &'b D,
+) -> DocBuilder<'b, D, A>
+where
+    D: DocAllocator<'b, A>,
+    D::Doc: Clone,
+    A: Clone,
+{
+    let quote = shadowed
+        && func_name.case == CaseSensitivity::CaseInsensitive
+        && func_name.value.eq_ignore_ascii_case("json");
+    let name = if quote {
+        arena.text("\"json\"")
+    } else {
+        func_name.pretty_doc(arena)
+    };
+    let list = pretty_list(args, 0, arena);
+    name.append(arena.text("("))
+        .append(list.nest(PRETTY_INDENT_MINOR_NEST))
+        .append(arena.text(")"))
 }
 
 impl PrettyDoc for CallAgg {
@@ -1285,11 +1301,8 @@ impl PrettyDoc for CallAgg {
         D::Doc: Clone,
         A: Clone,
     {
-        let name = self.func_name.pretty_doc(arena);
-        let list = pretty_list(&self.args, 0, arena);
-        name.append(arena.text("("))
-            .append(list.nest(PRETTY_INDENT_MINOR_NEST))
-            .append(arena.text(")"))
+        // An unquoted `json(` never starts an aggregate call.
+        pretty_call(&self.func_name, &self.args, true, arena)
     }
 }
 
@@ -1328,7 +1341,8 @@ impl PrettyDoc for WindowFunction {
         A: Clone,
     {
         match self {
-            WindowFunction::Call(call) => call.pretty_doc(arena),
+            // An unquoted `json(` never starts a window call.
+            WindowFunction::Call(call) => pretty_call(&call.func_name, &call.args, true, arena),
             WindowFunction::CallAgg(call) => call.pretty_doc(arena),
         }
     }

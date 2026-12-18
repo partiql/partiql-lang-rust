@@ -705,12 +705,20 @@ pub enum JsonExpr {
 /// `FORMAT JSON` is not kept: it is the default and only format.
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct JsonParse {
     /// The JSON text.
     pub input: Box<Expr>,
     /// `true` for `WITH UNIQUE [KEYS]`; `false` for `WITHOUT UNIQUE [KEYS]` or no clause.
     #[visit(skip)]
     pub unique_keys: bool,
+}
+
+impl JsonParse {
+    /// `JSON(input)`, with `WITH UNIQUE KEYS` when `unique_keys` is `true`.
+    pub fn new(input: Box<Expr>, unique_keys: bool) -> Self {
+        Self { input, unique_keys }
+    }
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]
