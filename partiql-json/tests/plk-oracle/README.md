@@ -69,3 +69,25 @@ java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.PlkDoubleOracle r
 
 PLK's digits don't depend on the JDK version: `NumberUtils.decimalOf` finds them with `BigDecimal`, not
 `Double.toString`.
+
+# The evaluator's oracle
+
+`../data/eval_golden.tsv` holds 20,000 path and document pairs and PLK 1.9.0's answer for each. `../eval_golden.rs`
+checks that PLR gives the same answer. Each line is `path <tab> document <tab> answer`, with `\\`, `\t`, `\n` and
+`\r` escaped. An answer is one of:
+
+- `OK <tab> sequence`, rendered as `JsonPathEvaluatorTest.render` does, except that a DOUBLE shows its bits;
+- `STATUS <tab> SQLSTATE`, an exception condition;
+- `FATAL <tab> code <tab> LIMIT`, a fatal error, with `-` for no LIMIT;
+- `COMPILE`, a path PLK's reader refuses.
+
+`gen_eval.py` makes the pairs from a small grammar of §9.46 with a fixed seed: both modes, every accessor, `last`,
+filters with every predicate, and arithmetic at each numeric type's boundaries. Item methods are left out. To make
+the file again, with the classpath of step 2 above (JDK 17 is enough, because doubles are written as bits):
+
+```sh
+python3 gen_eval.py > /tmp/cases.hex
+javac -d /tmp/oracle -cp "$CP" PlkEvalOracle.java
+java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.path.PlkEvalOracle < /tmp/cases.hex > /tmp/answers.hex
+python3 build_eval_golden.py /tmp/cases.hex /tmp/answers.hex > ../data/eval_golden.tsv
+```

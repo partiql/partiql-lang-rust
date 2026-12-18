@@ -81,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - partiql-json (EXPERIMENTAL): a new crate whose `path::compile` reads an SQL/JSON path into an IR ([#894](https://github.com/partiql/partiql-lang-rust/pull/894)), and whose `parse` reads JSON text into SQL/JSON items, both with partiql-lang-kotlin's error codes, reasons and offsets, and `num`, SQL/JSON numbers with PartiQL's arithmetic and exact comparison ([#897](https://github.com/partiql/partiql-lang-rust/pull/897)).
 - partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names; lowering reports not yet implemented ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
+- partiql-json (EXPERIMENTAL): `JsonPath::evaluate` runs an SQL/JSON path in lax and strict mode, as partiql-lang-kotlin does. Each call has a work budget and memory caps, and a limit is fatal, while an SQLSTATE is a status for `ON ERROR`.
 - partiql-json (EXPERIMENTAL): `write` turns an SQL/JSON item into compact JSON text, as partiql-lang-kotlin writes it, doubles included ([#899](https://github.com/partiql/partiql-lang-rust/pull/899)).
 - partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
 - partiql-json-item (EXPERIMENTAL): `Ord` on SQL/JSON items, a canonical order that agrees with `==`. It is not an SQL order.

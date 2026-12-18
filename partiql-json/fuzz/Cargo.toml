@@ -37,3 +37,9 @@ name = "fuzz_num_ops"
 path = "fuzz_targets/fuzz_num_ops.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_path_eval"
+path = "fuzz_targets/fuzz_path_eval.rs"
+test = false
+doc = false
