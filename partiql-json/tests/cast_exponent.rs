@@ -44,7 +44,9 @@ fn time(s: &str, ty: SqlJsonType) -> (Result<String, CastError>, Duration) {
 
 #[test]
 fn a_huge_exponent_is_fast() {
-    let limit = Duration::from_millis(10);
+    // PLK takes seconds to minutes (partiql/partiql-lang-kotlin#2073). A loose limit catches that, and doesn't
+    // fail on a slow or loaded machine.
+    let limit = Duration::from_secs(1);
     for s in [
         "1d99999999",
         "1d999999999",
