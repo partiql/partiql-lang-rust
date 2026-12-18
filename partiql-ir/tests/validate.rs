@@ -10,7 +10,18 @@ use partiql_ir::{
 use partiql_types::{
     PartiqlShape, PartiqlShapeBuilder, Static, StructConstraint, StructField, StructType,
 };
+use partiql_value::json::JsonBuilder;
 use partiql_value::Value;
+
+/// A value of type JSON: the object `{"a": 1}`.
+fn json_value() -> Value {
+    let mut b = JsonBuilder::new();
+    b.begin_object().unwrap();
+    b.key("a").unwrap();
+    b.int(1).unwrap();
+    b.end().unwrap();
+    Value::from(b.finish().unwrap())
+}
 
 fn kinds(plan: &Plan) -> Vec<(String, ViolationKind)> {
     validate(plan)
@@ -1143,6 +1154,16 @@ fn rejects_types_of_the_wrong_kind() {
         ),
         // A tuple's keys are strings, so it is no MAP<INT, INT>.
         (Rex::lit(int_map, tuple()), K::LiteralValue),
+        // A value of type JSON is typed `JSON`, and only a value of type JSON is.
+        (Rex::lit(string(), json_value()), K::LiteralValue),
+        (
+            Rex::lit(s(Static::Struct(StructType::new_any())), json_value()),
+            K::LiteralValue,
+        ),
+        (
+            Rex::lit(s(Static::Json), Value::from("{}")),
+            K::LiteralValue,
+        ),
     ]
     .into_iter()
     .unzip();
@@ -1227,6 +1248,8 @@ fn accepts_literals_typed_more_broadly() {
             s(Static::Variant(partiql_types::VariantType::new("ion"))),
             Value::from(1),
         ),
+        Rex::lit(s(Static::Json), json_value()),
+        Rex::lit(dynamic(), json_value()),
     ];
     assert_eq!(
         validate(&Plan::query(Rex::array(array_of_dynamic(), nodes))),

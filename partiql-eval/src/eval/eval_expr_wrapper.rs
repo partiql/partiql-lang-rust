@@ -68,6 +68,7 @@ impl TypeSatisfier for Static {
             (StaticCategory::Graph(), DatumCategoryRef::Graph(_)) => {
                 true // TODO when Static typing knows how to type a graph
             }
+            (StaticCategory::Json(), DatumCategoryRef::Json(_)) => true,
             _ => false,
         }
     }
@@ -797,5 +798,48 @@ impl QuaternaryValueExpr {
             args,
             move |v1, v2, v3, v4, _| f(v1, v2, v3, v4),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TypeSatisfier;
+    use partiql_types::{ArrayType, PartiqlShape, Static, StructType, VariantType};
+    use partiql_value::json::JsonBuilder;
+    use partiql_value::Value;
+
+    fn json_value() -> Value {
+        let mut b = JsonBuilder::new();
+        b.begin_object().unwrap();
+        b.key("a").unwrap();
+        b.int(1).unwrap();
+        b.end().unwrap();
+        Value::from(b.finish().unwrap())
+    }
+
+    /// A `JSON` parameter accepts a value of type JSON and the absent values, and nothing else.
+    #[test]
+    fn json_parameter_accepts_only_a_value_of_type_json() {
+        let json = Static::Json;
+        assert!(json.satisfies(&json_value()));
+        assert!(json.satisfies(&Value::Null));
+        assert!(json.satisfies(&Value::Missing));
+        assert!(!json.satisfies(&Value::from("{\"a\": 1}")));
+        assert!(!json.satisfies(&Value::from(1)));
+        assert!(PartiqlShape::of(Static::Json).satisfies(&json_value()));
+    }
+
+    /// No other static type accepts a value of type JSON, not even a string or a struct.
+    #[test]
+    fn other_types_refuse_a_value_of_type_json() {
+        for ty in [
+            Static::String,
+            Static::Int32,
+            Static::Struct(StructType::new_any()),
+            Static::Array(ArrayType::new_any()),
+            Static::Variant(VariantType::new("json")),
+        ] {
+            assert!(!ty.satisfies(&json_value()), "{ty}");
+        }
     }
 }

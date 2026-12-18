@@ -430,6 +430,37 @@ fn supertypes_are_nullable() {
     )));
 }
 
+/// `JSON` is its own supertype and has none with any other kind but the bottom and `DYNAMIC`.
+#[test]
+fn json_supertype() {
+    let json = PartiqlShape::of(Static::Json);
+    assert_eq!(common_supertype(&json, &json), Some(json.clone()));
+    let non_null = PartiqlShapeBuilder::default().new_non_nullable_static(Static::Json);
+    assert_eq!(common_supertype(&non_null, &non_null), Some(json.clone()));
+    for other in sample() {
+        if other == PartiqlShape::Dynamic {
+            continue;
+        }
+        assert_eq!(common_supertype(&json, &other), None, "{other}");
+        assert_eq!(common_supertype(&other, &json), None, "{other}");
+    }
+    assert_eq!(
+        common_supertype(
+            &json,
+            &PartiqlShape::of(Static::Variant(VariantType::new("json")))
+        ),
+        None
+    );
+    assert_eq!(common_supertype(&json, &undefined()), Some(json.clone()));
+    assert_eq!(common_supertype(&undefined(), &json), Some(json.clone()));
+    assert_eq!(
+        common_supertype(&json, &PartiqlShape::Dynamic),
+        Some(PartiqlShape::Dynamic)
+    );
+    assert_eq!(implicit_coercion(K::Json, K::Json), Some(Coercion::Exact));
+    assert_eq!(implicit_coercion(K::String, K::Json), None);
+}
+
 /// The encoding is part of a `VARIANT` type, so two encodings have no common supertype; one
 /// encoding is its own supertype, and the bottom still gives the other side.
 #[test]

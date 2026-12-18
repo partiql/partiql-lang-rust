@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-types (EXPERIMENTAL): new `Static::Json`, `StaticCategory::Json`, `ShapeKind::Json` and `CoercionFamily::Json` for the JSON type. `ShapeKind::ALL` has 30 kinds, and a wildcard arm on these enums now catches JSON.
+- partiql-types (EXPERIMENTAL): `JSON` has its own coercion family, no precedence and no cast to any kind. The text kinds still cast to it in `can_cast`.
 - *BREAKING* partiql-value (EXPERIMENTAL): a new `Value::Json(Box<JsonItem>)` variant holds a value of type JSON. A wildcard arm that matched every `Value` now catches JSON.
 - *BREAKING* partiql-value (EXPERIMENTAL): `DatumCategoryRef::Json` and `DatumCategoryOwned::Json` are new categories, so a value of type JSON is not a scalar, sequence or tuple.
 - *BREAKING* partiql-parser: an unquoted `json(x)` with one argument is now the `JSON(...)` operator. Write `"json"(x)` to call a function named `json` ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).

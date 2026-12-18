@@ -648,6 +648,7 @@ fn literal_fits(value: &Value, ty: &PartiqlShape) -> bool {
             _ => false,
         },
         Value::Graph(_) => matches!(st, Static::Graph()),
+        Value::Json(_) => matches!(st, Static::Json),
         // An embedded document may be typed by its content.
         Value::Variant(_) => true,
         // `Value` is non-exhaustive: a kind added later is not checked.
@@ -940,6 +941,7 @@ fn check_shape(shape: &PartiqlShape, path: &mut String, out: &mut Vec<Violation>
                 | Static::TimestampTz(_)
                 | Static::Interval(_)
                 | Static::Variant(_)
+                | Static::Json
                 | Static::Bag(_)
                 | Static::Array(_)
                 | Static::Map(_) => {}
