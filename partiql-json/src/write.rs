@@ -45,11 +45,11 @@ pub fn write(item: JsonView<'_>, max_len: usize) -> Result<Option<String>, JsonE
                 }
                 JsonKind::Scalar => match v.scalar() {
                     Some(s) => out.scalar(&s)?,
-                    None => return Err(internal()),
+                    None => return Err(internal("a scalar node with no scalar")),
                 },
                 // `Null`, and any kind a later release adds, which can only be a bug here.
                 JsonKind::Null => out.ascii("null"),
-                _ => return Err(internal()),
+                _ => return Err(internal("an item of an unknown kind")),
             };
             if !fits {
                 return Ok(None);
@@ -77,9 +77,10 @@ pub fn write(item: JsonView<'_>, max_len: usize) -> Result<Option<String>, JsonE
     Ok(Some(out.text))
 }
 
-fn internal() -> JsonError {
+/// A state the writer can't reach on a valid item, which can only be a bug.
+fn internal(what: &str) -> JsonError {
     JsonError::Internal {
-        detail: "the JSON text writer met an item of an unknown kind".to_string(),
+        detail: format!("the JSON text writer met {what}"),
     }
 }
 
@@ -152,7 +153,10 @@ impl Out {
             JsonScalar::Int(v) => self.ascii(&v.to_string()),
             JsonScalar::BigInt(v) => self.ascii(&v.to_string()),
             JsonScalar::Decimal(d) => self.decimal(d)?,
-            JsonScalar::Double(v) => self.ascii(&approximate_literal(*v)),
+            JsonScalar::Double(v) => match approximate_literal(*v) {
+                Some(text) => self.ascii(&text),
+                None => return Err(internal("a double with no approximate literal")),
+            },
             JsonScalar::Date(_)
             | JsonScalar::Time(_)
             | JsonScalar::TimeTz(..)
@@ -163,7 +167,7 @@ impl Out {
                     None,
                 ))
             }
-            _ => return Err(internal()),
+            _ => return Err(internal("a scalar of an unknown kind")),
         })
     }
 
@@ -184,7 +188,7 @@ impl Out {
                 scale,
                 ..
             } => (*negative, *digits, *scale),
-            _ => return Err(internal()),
+            _ => return Err(internal("a decimal of an unknown kind")),
         };
         let scale = usize::from(scale);
         let sign = usize::from(negative);
@@ -204,7 +208,10 @@ impl Out {
         match digits.len().checked_sub(scale) {
             _ if scale == 0 => self.text.push_str(digits),
             Some(int) if int > 0 => {
-                let (a, b) = digits.split_at_checked(int).unwrap_or((digits, ""));
+                // `int` is below the digit count, and the digits are ASCII, so this can only fail on a bug.
+                let Some((a, b)) = digits.split_at_checked(int) else {
+                    return Err(internal("decimal digits that are not ASCII"));
+                };
                 self.text.push_str(a);
                 self.text.push('.');
                 self.text.push_str(b);
@@ -272,18 +279,21 @@ fn hex_digit(d: u32) -> char {
 /// The digits are PLK's `decimalOf`: the fewest that read back as the double and, of two with that many, the
 /// nearer to its exact value, then the one whose last digit is even (`NumberUtils.kt:44-61`). Rust's `{:e}` gives
 /// the fewest and the nearer, but breaks an exact tie upward, so [`even_at_tie`] applies PLK's rule.
-pub(crate) fn approximate_literal(x: f64) -> String {
+///
+/// Returns `None` for NaN and the infinities, which an item never holds, and if any step fails, which can only be a
+/// bug. The writer turns `None` into an internal error, so it never returns text that isn't JSON.
+pub(crate) fn approximate_literal(x: f64) -> Option<String> {
     if x == 0.0 {
-        return "0E0".to_string();
+        return Some("0E0".to_string());
+    }
+    if !x.is_finite() {
+        return None;
     }
     let sign = if x < 0.0 { "-" } else { "" };
-    let Some((digits, exponent)) = shortest(x.abs()) else {
-        // Not finite. An item never holds such a double, so this text is never asked for.
-        return format!("{x:e}");
-    };
-    let (head, tail) = digits.split_at_checked(1).unwrap_or(("0", ""));
+    let (digits, exponent) = shortest(x.abs())?;
+    let (head, tail) = digits.split_at_checked(1)?;
     let tail = if tail.is_empty() { "0" } else { tail };
-    format!("{sign}{head}.{tail}E{exponent}")
+    Some(format!("{sign}{head}.{tail}E{exponent}"))
 }
 
 /// PLK's digits and decimal exponent for a positive finite double: `(d, e)` means `0.d × 10^(e + 1)`, that is
@@ -381,6 +391,10 @@ fn exact_eq(m: u64, q: i32, t: u64, j: i32) -> bool {
 mod tests {
     use super::*;
 
+    fn lit(x: f64) -> String {
+        approximate_literal(x).unwrap()
+    }
+
     /// 2^50 + 0.25.
     const TIE: f64 = 1125899906842624.0 + 0.25;
 
@@ -388,26 +402,27 @@ mod tests {
     fn ties_go_to_the_even_digit() {
         // 2^50 + 0.25: Rust's `{:e}` gives ...243, PLK ...242.
         assert_eq!(format!("{:e}", TIE), "1.1258999068426243e15");
-        assert_eq!(approximate_literal(TIE), "1.1258999068426242E15");
-        assert_eq!(approximate_literal(-TIE), "-1.1258999068426242E15");
+        assert_eq!(lit(TIE), "1.1258999068426242E15");
+        assert_eq!(lit(-TIE), "-1.1258999068426242E15");
     }
 
     #[test]
     fn literals() {
-        assert_eq!(approximate_literal(0.0), "0E0");
-        assert_eq!(approximate_literal(-0.0), "0E0");
-        assert_eq!(approximate_literal(1e3), "1.0E3");
-        assert_eq!(approximate_literal(1e23), "1.0E23");
-        assert_eq!(approximate_literal(-1.5e-7), "-1.5E-7");
-        assert_eq!(
-            approximate_literal(5.684341886080802e-14),
-            "5.684341886080802E-14"
-        );
-        assert_eq!(
-            approximate_literal(f64::MIN_POSITIVE * f64::EPSILON),
-            "5.0E-324"
-        );
-        assert_eq!(approximate_literal(f64::MAX), "1.7976931348623157E308");
+        assert_eq!(lit(0.0), "0E0");
+        assert_eq!(lit(-0.0), "0E0");
+        assert_eq!(lit(1e3), "1.0E3");
+        assert_eq!(lit(1e23), "1.0E23");
+        assert_eq!(lit(-1.5e-7), "-1.5E-7");
+        assert_eq!(lit(5.684341886080802e-14), "5.684341886080802E-14");
+        assert_eq!(lit(f64::MIN_POSITIVE * f64::EPSILON), "5.0E-324");
+        assert_eq!(lit(f64::MAX), "1.7976931348623157E308");
+    }
+
+    #[test]
+    fn non_finite_doubles_have_no_literal() {
+        assert_eq!(approximate_literal(f64::NAN), None);
+        assert_eq!(approximate_literal(f64::INFINITY), None);
+        assert_eq!(approximate_literal(f64::NEG_INFINITY), None);
     }
 
     #[test]

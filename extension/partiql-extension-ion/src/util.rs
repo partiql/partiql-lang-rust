@@ -61,8 +61,7 @@ impl ToPartiqlValue<Element> for ion_rs::Int {
 
 impl ToPartiqlValue<Element> for ion_rs::Decimal {
     fn into_partiql_value(self) -> DatumLowerResult<PartiqlValueTarget<Element>> {
-        let dec = ion_decimal_to_decimal(&self);
-        Ok(dec.expect("ion decimal").into())
+        Ok(ion_decimal_to_decimal(&self)?.into())
     }
 }
 
@@ -122,10 +121,39 @@ impl ToPartiqlValue<Element> for ion_rs::Struct {
     }
 }
 
-fn ion_decimal_to_decimal(ion_dec: &Decimal) -> Result<rust_decimal::Decimal, rust_decimal::Error> {
+fn ion_decimal_to_decimal(ion_dec: &Decimal) -> Result<rust_decimal::Decimal, IonDecodeError> {
+    decimal_from_ion_text(Some(ion_dec.exponent()), || ion_dec.to_string())
+}
+
+/// The `rust_decimal::Decimal` that an Ion decimal stands for, from the decimal's exponent and a
+/// function that makes its Ion text. The ion-rs 0.18 and 1.0 decoders share it. It returns an
+/// error, and never panics, when the decimal is out of range.
+///
+/// `exponent` is `None` when it can't be read. A decimal with a missing exponent, or an exponent
+/// past `rust_decimal`'s largest scale (28), is out of range and is rejected before its text is
+/// made: ion-rs' `Display` for a decimal adds its digit count to its exponent, which overflows
+/// near `i64::MAX` and panics in a debug build.
+pub(crate) fn decimal_from_ion_text(
+    exponent: Option<i64>,
+    text: impl FnOnce() -> String,
+) -> Result<rust_decimal::Decimal, IonDecodeError> {
+    let max_exponent = i64::from(rust_decimal::Decimal::MAX_SCALE);
+    match exponent {
+        Some(exponent) if exponent <= max_exponent => {}
+        Some(exponent) => {
+            return Err(IonDecodeError::ConversionError(format!(
+                "bad decimal conversion: exponent `{exponent}` is out of range"
+            )))
+        }
+        None => {
+            return Err(IonDecodeError::ConversionError(
+                "bad decimal conversion: exponent is out of range".into(),
+            ))
+        }
+    }
     // TODO ion Decimal doesn't give a lot of functionality to get at the data currently
     // TODO    and it's not clear whether we'll continue with rust decimal or switch to big decimal
-    let ion_dec_str = format!("{ion_dec}").replace('d', "e");
-    rust_decimal::Decimal::from_str(&ion_dec_str)
-        .or_else(|_| rust_decimal::Decimal::from_scientific(&ion_dec_str))
+    let ion_dec_str = text().replace('d', "e");
+    Ok(rust_decimal::Decimal::from_str(&ion_dec_str)
+        .or_else(|_| rust_decimal::Decimal::from_scientific(&ion_dec_str))?)
 }

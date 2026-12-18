@@ -12,6 +12,8 @@ mod datetime;
 pub(crate) use datetime::*;
 mod strings;
 pub(crate) use strings::*;
+mod json;
+pub(crate) use json::*;
 mod overlaps;
 pub(crate) use overlaps::*;
 mod path;

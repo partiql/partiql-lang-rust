@@ -358,8 +358,17 @@ where
         let arg = match arg {
             Cow::Borrowed(arg) => arg.lower(),
             Cow::Owned(arg) => arg.into_lower().map(Cow::Owned),
-        }
-        .expect("lowering failed"); // TODO proper error messaging for lowering
+        };
+        let arg = match arg {
+            Ok(arg) => arg,
+            Err(e) => {
+                // As a CAST of an Ion value that cannot be read reports it.
+                ctx.add_error(EvaluationError::IllegalState(format!(
+                    "the Ion literal cannot be read: {e}"
+                )));
+                return ControlFlow::Break(Missing);
+            }
+        };
         match ArgC::arg_check(typ, arg) {
             ArgCheckControlFlow::Continue(v) => {
                 if propagate.is_none() {

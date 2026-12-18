@@ -1,6 +1,7 @@
-# SQL/JSON path fuzz tests
+# SQL/JSON fuzz tests
 
-***Note***: This crate is for testing only and is *not* published. CI does not build it.
+***Note***: This crate is for testing only and is *not* published. CI does not build it. The nightly fuzz workflow
+(`.github/workflows/fuzz_nightly.yml`) runs each target for 5 minutes.
 
 ## Setup
 
@@ -13,9 +14,21 @@ cargo install cargo-fuzz
 
 ## Targets
 
+- `fuzz_json_text`: any bytes as JSON text, through `parse_utf8` and, when they are UTF-8, `parse`, with unique keys
+  off and on. No panic and no internal error. A parsed item has a valid tape, and `parse(write(item))` gives the
+  same tape bytes. An error's offset is inside the text. `parse`, `parse_utf8` and a reused `JsonTextParser` agree.
+  Unique keys on accepts only what off accepts, with the same tape, and refuses what off refuses.
+- `fuzz_json_text_oracle`: UTF-8 text of up to 4 KB against serde_json, which this workspace builds with
+  `arbitrary_precision` and `preserve_order`. Both accept the same texts, except for the parser's known refusals: a
+  lone surrogate, a double out of range, and a limit. serde_json refuses nesting past 128, which is skipped. When
+  the text has no repeated key, the strings, the structure, and each number's type and text also match.
+- `fuzz_json_write`: an item built from fuzz bytes through `JsonBuilder`, written with a `max_len` from the same
+  bytes. `write` fails only for a datetime. Its text is at most `max_len` units, parses, and is written the same
+  way again. The limit is exact. A DECIMAL whose plain text passes the parser's 1,000-character number limit is the
+  one text that doesn't parse back.
 - `fuzz_path_compile`: any string as a path, with the variables it names bound. `compile` must not panic, and may
-  fail only with INVALID_JSON_PATH, JSON_LIMIT_EXCEEDED or FEATURE_NOT_SUPPORTED, never INTERNAL_ERROR, at an offset inside the path. A
-  path that compiles must print, bind, and compile again from its serialized form.
+  fail only with INVALID_JSON_PATH, JSON_LIMIT_EXCEEDED or FEATURE_NOT_SUPPORTED, never INTERNAL_ERROR, at an offset
+  inside the path. A path that compiles must print, bind, and compile again from its serialized form.
 - `fuzz_num_ops`: two numbers from the input bytes, then every arithmetic operator, unary minus, the comparison,
   the conversions to and from DOUBLE PRECISION, and `Dec::fit`. None may panic, a DECIMAL result has at most 38
   digits, the comparison is antisymmetric, and a double's shortest decimal reads back as the same double.
@@ -24,18 +37,31 @@ cargo install cargo-fuzz
   FEATURE_NOT_SUPPORTED, a result stays within its budget, and the second call gives the first call's answer. Its
   seed corpus is `fuzz/inputs/eval_seed`, cases of the evaluator's golden file. Run it with `-timeout=1`.
 
+`fuzz/json.dict` is a dictionary for the JSON text targets.
+
 ## Running
 
-From the `partiql-json` directory, seed the corpus with the paths in `fuzz/inputs/seed`:
+From the `partiql-json` directory, seed each corpus. `fuzz/seed_corpus.py` writes the inputs of the golden file and
+JSONTestSuite, up to 64 KB each, as seeds for the JSON text targets. `fuzz/inputs/seed` holds paths:
 
 ```shell
+for t in fuzz_json_text fuzz_json_text_oracle; do python3 fuzz/seed_corpus.py fuzz/corpus/$t; done
+mkdir -p fuzz/corpus/fuzz_json_write
 mkdir -p fuzz/corpus/fuzz_path_compile && cp fuzz/inputs/seed/* fuzz/corpus/fuzz_path_compile
 ```
 
-Then run the target, here for an hour:
+Then run a target, here for 30 minutes. Without `-max_len`, libFuzzer caps inputs at 4,096 bytes or at the largest seed:
 
 ```shell
-cargo +nightly fuzz run fuzz_path_compile -- -max_total_time=3600
+cargo +nightly fuzz run -O fuzz_json_text -- -dict=fuzz/json.dict -max_total_time=1800
+```
+
+That cap never reaches the key, string or text limits, so also run each JSON text target with large inputs.
+`-len_control=0` lets libFuzzer try long inputs at once instead of growing them slowly:
+
+```shell
+cargo +nightly fuzz run -O fuzz_json_text -- -dict=fuzz/json.dict -max_total_time=1800 \
+  -max_len=1048576 -len_control=0 -report_slow_units=1 -timeout=10
 ```
 
 For the evaluator:

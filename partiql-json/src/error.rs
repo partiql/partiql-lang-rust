@@ -6,7 +6,7 @@ use std::fmt;
 
 use partiql_json_item::BuildError;
 
-/// EXPERIMENTAL: an error from JSON text.
+/// EXPERIMENTAL: an error from JSON text, or from `JSON(...)` at runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JsonError {
@@ -40,6 +40,11 @@ pub enum JsonError {
     /// A bug in the parser, never a property of the text. Engines report it as an internal error. It is fatal.
     #[non_exhaustive]
     Internal { detail: String },
+    /// At runtime, the input of `JSON(...)` is not a string. `actual` names its type. It has no SQLSTATE, and it
+    /// gives MISSING in permissive mode, as PLK's FUNCTION_TYPE_MISMATCH does. Build it with
+    /// [`JsonError::function_type_mismatch`].
+    #[non_exhaustive]
+    FunctionTypeMismatch { actual: String },
 }
 
 /// EXPERIMENTAL: the code of a [`JsonError`], with PLK's name.
@@ -52,6 +57,7 @@ pub enum JsonErrorCode {
     NumericValueOutOfRange,
     FeatureNotSupported,
     InternalError,
+    FunctionTypeMismatch,
 }
 
 impl JsonErrorCode {
@@ -64,6 +70,7 @@ impl JsonErrorCode {
             JsonErrorCode::NumericValueOutOfRange => "NUMERIC_VALUE_OUT_OF_RANGE",
             JsonErrorCode::FeatureNotSupported => "FEATURE_NOT_SUPPORTED",
             JsonErrorCode::InternalError => "INTERNAL_ERROR",
+            JsonErrorCode::FunctionTypeMismatch => "FUNCTION_TYPE_MISMATCH",
         }
     }
 }
@@ -219,6 +226,7 @@ impl JsonError {
             JsonError::NumericValueOutOfRange { .. } => JsonErrorCode::NumericValueOutOfRange,
             JsonError::FeatureNotSupported { .. } => JsonErrorCode::FeatureNotSupported,
             JsonError::Internal { .. } => JsonErrorCode::InternalError,
+            JsonError::FunctionTypeMismatch { .. } => JsonErrorCode::FunctionTypeMismatch,
         }
     }
 
@@ -230,7 +238,8 @@ impl JsonError {
             JsonError::NumericValueOutOfRange { .. } => Some("22003"),
             JsonError::JsonLimitExceeded { .. }
             | JsonError::FeatureNotSupported { .. }
-            | JsonError::Internal { .. } => None,
+            | JsonError::Internal { .. }
+            | JsonError::FunctionTypeMismatch { .. } => None,
         }
     }
 
@@ -243,6 +252,13 @@ impl JsonError {
                 | JsonError::FeatureNotSupported { .. }
                 | JsonError::Internal { .. }
         )
+    }
+
+    /// [`JsonError::FunctionTypeMismatch`]: the runtime input of `JSON(...)` has type `actual`, not a string.
+    pub fn function_type_mismatch(actual: impl Into<String>) -> Self {
+        JsonError::FunctionTypeMismatch {
+            actual: actual.into(),
+        }
     }
 
     pub(crate) fn invalid(reason: InvalidTextReason, offset: Option<u64>) -> Self {
@@ -307,6 +323,10 @@ impl fmt::Display for JsonError {
                 )
             }
             JsonError::Internal { detail } => write!(f, "Internal error: {detail}"),
+            JsonError::FunctionTypeMismatch { actual } => write!(
+                f,
+                "Function reference JSON({actual}) cannot resolve to one of: JSON(CHAR), JSON(VARCHAR), JSON(CLOB), JSON(STRING)."
+            ),
         }
     }
 }

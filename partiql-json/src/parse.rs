@@ -388,6 +388,12 @@ impl Run<'_, '_> {
                 let (st, len) = ((st & !IN_KEY_BUFFER) as usize, len as usize);
                 bytes_of(st, len, in_buf)
             });
+            // A full key set can only be a bug. Fail closed: never accept a key that wasn't checked.
+            let Some(new) = new else {
+                return Err(JsonError::Internal {
+                    detail: "a key set with no empty slot".to_string(),
+                });
+            };
             if !new {
                 return Err(JsonError::JsonDuplicateKey {
                     offset: utf16::units(&s[..quote]) as u64,
@@ -659,6 +665,11 @@ impl Run<'_, '_> {
     }
 
     /// The end of the Jackson buffer that holds the byte at `at`, which starts a number.
+    ///
+    /// The cursor only moves forward, so `at` must never be before the last call's `at`. It isn't: only
+    /// [`number`](Self::number) calls this, once per number, and the scanner lexes numbers in text order. The slow
+    /// path rereads a number from its start but doesn't call this again. An `at` before the cursor would make the
+    /// slice below panic, so a change that lexes numbers out of order must reset the cursor first.
     fn chunk_limit(&mut self, at: usize) -> usize {
         if !self.chunked {
             return self.s.len();

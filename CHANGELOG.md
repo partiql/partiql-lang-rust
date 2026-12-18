@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-logical (EXPERIMENTAL): a new `ValueExpr::Json(JsonExpr)` holds `JSON(...)` as `JsonExpr::Parse(JsonParseExpr)`. A serialized plan may hold it ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
+- *BREAKING* partiql-ast-passes (EXPERIMENTAL): a new `AstTransformError::JsonTypeUnexpected` variant ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
+- *BREAKING* partiql-eval (EXPERIMENTAL): a new `EvaluationError::Json(JsonError)` variant. It is fatal when the JSON error is ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
+- *BREAKING* partiql-eval: `BasicContext` has a private field, so build it with `BasicContext::new` ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - *BREAKING* partiql-extension-ion (EXPERIMENTAL): in PartiQL-encoded Ion, a `$json` value decodes to `Value::Json` and encodes back, and `$json` that is not the first annotation is an error. `IonDecodeError::InvalidJson` is new.
 - *BREAKING* partiql-types (EXPERIMENTAL): new `Static::Json`, `StaticCategory::Json`, `ShapeKind::Json` and `CoercionFamily::Json` for the JSON type. `ShapeKind::ALL` has 30 kinds ([#895](https://github.com/partiql/partiql-lang-rust/pull/895)).
 - *BREAKING* partiql-value (EXPERIMENTAL): a new `Value::Json(Box<JsonItem>)` variant holds a value of type JSON. A wildcard arm that matched every `Value` now catches JSON.
@@ -79,9 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-json (EXPERIMENTAL): a new crate whose `path::compile` reads an SQL/JSON path into an IR ([#894](https://github.com/partiql/partiql-lang-rust/pull/894)), and whose `parse` reads JSON text into SQL/JSON items, both with partiql-lang-kotlin's error codes, reasons and offsets, and `num`, SQL/JSON numbers with PartiQL's arithmetic and exact comparison ([#897](https://github.com/partiql/partiql-lang-rust/pull/897)).
-- partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names; lowering reports not yet implemented ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
-- partiql-json (EXPERIMENTAL): `JsonPath::evaluate` runs an SQL/JSON path in lax and strict mode, as partiql-lang-kotlin does. Each call has a work budget and memory caps, and a limit is fatal, while an SQLSTATE is a status for `ON ERROR`.
+- partiql-logical-planner, partiql-eval: EXPERIMENTAL `JSON(...)` lowers and runs on the legacy engine. A limit or a lone surrogate stops the query in both modes. The VM refuses it ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
+- partiql-logical-planner: `JSON(...)` on a known non-string type, such as `JSON(42)`, is a lowering error, as in PLK ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
+- partiql-json (EXPERIMENTAL): a new crate whose `path::compile` reads an SQL/JSON path into an IR ([#894](https://github.com/partiql/partiql-lang-rust/pull/894)), and whose `parse` reads JSON text into SQL/JSON items, both with partiql-lang-kotlin's error codes, reasons and offsets, and `num`, SQL/JSON numbers with PartiQL's arithmetic and exact comparison ([#897](https://github.com/partiql/partiql-lang-rust/pull/897)). `JsonError::FunctionTypeMismatch` is a runtime input of `JSON(...)` that isn't a string ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
+- partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
+- partiql-json (EXPERIMENTAL): `JsonPath::evaluate` runs an SQL/JSON path in lax and strict mode, as partiql-lang-kotlin does, with a work budget and memory caps per call ([#907](https://github.com/partiql/partiql-lang-rust/pull/907)).
 - partiql-json (EXPERIMENTAL): `write` turns an SQL/JSON item into compact JSON text, as partiql-lang-kotlin writes it, doubles included ([#899](https://github.com/partiql/partiql-lang-rust/pull/899)).
 - partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
 - partiql-json-item (EXPERIMENTAL): `Ord` on SQL/JSON items, a canonical order that agrees with `==`. It is not an SQL order.
@@ -169,6 +175,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-tools: pqlite ingest reads a decimal out of range, such as `1d9223372036854775807`, as an error, and a zero with any positive exponent as 0. It used to panic ([#904](https://github.com/partiql/partiql-lang-rust/pull/904)).
+- partiql-extension-ion, partiql-eval: an Ion decimal out of the decimal range, such as `` `1d100000` ``, is an error, or MISSING in PERMISSIVE mode. It used to panic.
 - partiql-extension-ion: after a value fails to decode inside a container, decoding goes on with the next top-level value. It used to read the rest of the failed container and lose the values after it ([#901](https://github.com/partiql/partiql-lang-rust/pull/901)).
 - partiql-parser: invalid graph quantifier and search prefix bounds, such as `{0}`, `{3,1}`, `ANY 0` or a bound above `u32::MAX`, are syntax errors. From v0.12.0 most panicked, and `{3,1}` and `SHORTEST 0 GROUP` parsed.
 - partiql-value: `TIME WITH TIME ZONE` values compare, hash and sort by their UTC time of day, wrapping at midnight, so `10:00:00+01:00` equals `09:00:00+00:00` ([#876](https://github.com/partiql/partiql-lang-rust/issues/876)).

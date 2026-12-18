@@ -62,6 +62,10 @@ impl KeySet {
 
     /// Adds a key of `len` bytes, and says whether it was new. `bytes` reads a stored key's bytes from its start and
     /// length.
+    ///
+    /// Returns `None` if the probe finds no empty slot. The load factor makes that unreachable, but a uniqueness
+    /// check on untrusted text must fail closed, so the caller turns `None` into an internal error instead of
+    /// accepting the key.
     pub(crate) fn insert<'a>(
         &mut self,
         hash: u64,
@@ -69,7 +73,7 @@ impl KeySet {
         len: u32,
         key: &[u8],
         bytes: impl Fn(u32, u32) -> &'a [u8],
-    ) -> bool {
+    ) -> Option<bool> {
         // Keep the load at most 3/4.
         if self.len.saturating_add(1).saturating_mul(4) > self.slots.len().saturating_mul(3) {
             self.grow();
@@ -85,15 +89,14 @@ impl KeySet {
                 // A key is at most 150,000 bytes, so its length is never EMPTY.
                 *s = Slot { hash, start, len };
                 self.len = self.len.saturating_add(1);
-                return true;
+                return Some(true);
             }
             if s.hash == hash && s.len == len && bytes(s.start, s.len) == key {
-                return false;
+                return Some(false);
             }
             i = i.wrapping_add(1) & mask;
         }
-        // Unreachable: the table always has an empty slot.
-        true
+        None
     }
 
     fn grow(&mut self) {
@@ -166,21 +169,51 @@ mod tests {
         let text = b"abcabd";
         let mut set = KeySet::new();
         let bytes = |s: u32, l: u32| &text[s as usize..(s + l) as usize];
-        assert!(set.insert(sets.hash(b"abc"), 0, 3, b"abc", bytes));
-        assert!(set.insert(sets.hash(b"abd"), 3, 3, b"abd", bytes));
-        assert!(!set.insert(sets.hash(b"abc"), 0, 3, b"abc", bytes));
+        assert_eq!(
+            set.insert(sets.hash(b"abc"), 0, 3, b"abc", bytes),
+            Some(true)
+        );
+        assert_eq!(
+            set.insert(sets.hash(b"abd"), 3, 3, b"abd", bytes),
+            Some(true)
+        );
+        assert_eq!(
+            set.insert(sets.hash(b"abc"), 0, 3, b"abc", bytes),
+            Some(false)
+        );
         for i in 0..1000u32 {
             let k = i.to_string();
             // Each key is new: its bytes are compared, not its start.
-            assert!(set.insert(
-                sets.hash(k.as_bytes()),
-                0,
-                k.len() as u32,
-                k.as_bytes(),
-                |_, _| b"#"
-            ));
+            assert_eq!(
+                set.insert(
+                    sets.hash(k.as_bytes()),
+                    0,
+                    k.len() as u32,
+                    k.as_bytes(),
+                    |_, _| b"#"
+                ),
+                Some(true)
+            );
         }
         assert!(set.capacity() >= 1336);
+    }
+
+    #[test]
+    fn a_full_table_fails_closed() {
+        // A table with no empty slot, which `insert` never makes: a new key is neither new nor a repeat.
+        let sets = KeySets::new();
+        let mut set = KeySet {
+            slots: vec![
+                Slot {
+                    hash: 0,
+                    start: 0,
+                    len: 1,
+                };
+                8
+            ],
+            len: 0,
+        };
+        assert_eq!(set.insert(sets.hash(b"ab"), 0, 2, b"ab", |_, _| b"#"), None);
     }
 
     #[test]

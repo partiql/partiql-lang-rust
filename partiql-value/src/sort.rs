@@ -1,5 +1,6 @@
 use crate::datum::DatumLower;
 use crate::{Bag, List, Tuple, Value, Variant};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// A wrapper on [`T`] that specifies if a null or missing value should be ordered before
@@ -53,12 +54,13 @@ impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Value> {
             (Value::Bag(l), Value::Bag(r)) => wrap_bag(l.as_ref()).cmp(&wrap_bag(r.as_ref())),
 
             (Value::Variant(l), Value::Variant(r)) => wrap_var(l).cmp(&wrap_var(r)),
+            // A variant that can't be lowered sorts as MISSING, as in `DynBoxedVariant`'s `Ord`
             (Value::Variant(var), _) => {
-                let l_val = var.lower().expect("variant lower");
+                let l_val = var.lower().unwrap_or(Cow::Owned(Value::Missing));
                 wrap_value(l_val.as_ref()).cmp(other)
             }
             (_, Value::Variant(var)) => {
-                let r_val = var.lower().expect("variant lower");
+                let r_val = var.lower().unwrap_or(Cow::Owned(Value::Missing));
                 self.cmp(&wrap_value(r_val.as_ref()))
             }
 
