@@ -281,9 +281,17 @@ where
 }
 
 fn ion_decimal_to_decimal(ion_dec: Decimal) -> Result<rust_decimal::Decimal, IonDecodeError> {
-    // ion-rs 0.18 has no exponent accessor; `json::scale` reads it without overflow
-    let exponent = json::scale(&ion_dec).map(|scale| -scale);
-    decimal_from_ion_text(exponent, || ion_dec.to_string())
+    decimal_from_ion_text(ion_decimal_exponent(&ion_dec), || ion_dec.to_string())
+}
+
+/// The exponent of an ion-rs 0.18 decimal, which has no exponent accessor. It is `None` for an
+/// exponent of `i64::MIN`, which `json::scale` can't read. It doesn't panic, but a debug build
+/// prints the overflow it catches for that exponent to stderr.
+///
+/// This is for the workspace's own tools, such as pqlite, and is not a stable API.
+#[doc(hidden)]
+pub fn ion_decimal_exponent(d: &Decimal) -> Option<i64> {
+    json::scale(d).map(|scale| -scale)
 }
 
 struct SimpleIonValueDecoder {}
