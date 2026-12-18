@@ -224,3 +224,15 @@ fn numbers_keep_their_exact_value_and_scale() {
     assert_eq!(r(&scale_998), format!("DECIMAL(1,998)({scale_998})"));
     assert_eq!(r("-0e0"), format!("DOUBLE(0x{:016x})", 0f64.to_bits()));
 }
+
+#[test]
+fn function_type_mismatch_has_plk_code_and_no_sqlstate() {
+    let e = partiql_json::JsonError::function_type_mismatch("INT");
+    assert_eq!(e.code().name(), "FUNCTION_TYPE_MISMATCH");
+    assert_eq!(e.sqlstate(), None);
+    assert!(!e.is_fatal());
+    assert_eq!(
+        e.to_string(),
+        "Function reference JSON(INT) cannot resolve to one of: JSON(CHAR), JSON(VARCHAR), JSON(CLOB), JSON(STRING)."
+    );
+}
