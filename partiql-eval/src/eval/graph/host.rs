@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn a_where_the_plan_does_not_have_is_false_with_an_error() {
-        let graph = std::rc::Rc::new(
+        let graph = Rc::new(
             GraphBuilder::new()
                 .node("n", Vec::<String>::new(), None)
                 .build()

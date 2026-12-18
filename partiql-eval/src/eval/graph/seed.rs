@@ -2,9 +2,9 @@
 //!
 //! A head whose only WHERE is one equality between a read of the head's own variable and an
 //! integer or string literal, as in `(a WHERE a.id = 5)` or `(a WHERE ELEMENT_ID(a) = 'n5')`,
-//! need not test every node. The first such head over a graph evaluates the read once per
-//! node, in a context that notes errors instead of recording them, and keeps the nodes by the
-//! value read. Later heads look the literal up.
+//! need not test every node. The second such head over a graph in one plan evaluates the read
+//! once per node, in a context that notes errors instead of recording them, and keeps the
+//! nodes by the value read. Later heads look the literal up.
 //!
 //! The index is used only when it is exact: every read gave NULL, MISSING (in permissive mode
 //! only) or a value of the literal's kind, and none raised an error. Then the WHERE is true
@@ -151,8 +151,12 @@ impl SeedIndex {
     }
 }
 
-/// The seed indexes of the last graph a match ran over, by read; `None` for a read whose
-/// index is not exact. A match keeps one, so each index is built once per graph value and plan.
+/// The seed indexes of the last graph a match ran over, by read. A match keeps one, so each
+/// index is built at most once per graph value and plan.
+///
+/// The first head that asks for a read over a graph gets no index and scans, and the second
+/// builds it. Building costs about one scan, so a plan that runs once, or a graph that one
+/// plan sees once, pays nothing extra.
 ///
 /// It keeps the graph by a weak reference and compares it by pointer, so it never keeps a graph
 /// alive, and a graph dropped and another allocated at its address does not reuse its indexes.
@@ -161,14 +165,20 @@ pub(crate) struct SeedCache {
     last: RefCell<Option<SeedEntry>>,
 }
 
-type SeedEntry = (
-    Weak<SimpleGraph>,
-    FxHashMap<SeedRead, Option<Rc<SeedIndex>>>,
-);
+type SeedEntry = (Weak<SimpleGraph>, FxHashMap<SeedRead, SeedSlot>);
+
+/// The index of one read over one graph.
+#[derive(Debug)]
+enum SeedSlot {
+    /// Asked for once; the next ask builds it.
+    Asked,
+    /// Built: `None` when the index is not exact.
+    Built(Option<Rc<SeedIndex>>),
+}
 
 impl SeedCache {
-    /// The index of `hint`'s read over `graph`, built the first time it is asked for.
-    /// `read_node` evaluates the read for one node.
+    /// The index of `hint`'s read over `graph`, built the second time it is asked for, or
+    /// `None` to scan. `read_node` evaluates the read for one node.
     pub(crate) fn index(
         &self,
         graph: &Rc<SimpleGraph>,
@@ -184,13 +194,20 @@ impl SeedCache {
         if !same {
             *last = Some((Rc::downgrade(graph), FxHashMap::default()));
         }
-        let (_, indexes) = last.as_mut()?;
-        indexes
-            .entry(hint.read.clone())
-            .or_insert_with(|| {
-                SeedIndex::build(graph.topology().nodes(), strict, ctx, read_node).map(Rc::new)
-            })
-            .clone()
+        let (_, slots) = last.as_mut()?;
+        match slots.get_mut(&hint.read) {
+            None => {
+                slots.insert(hint.read.clone(), SeedSlot::Asked);
+                None
+            }
+            Some(SeedSlot::Built(index)) => index.clone(),
+            Some(slot @ SeedSlot::Asked) => {
+                let index =
+                    SeedIndex::build(graph.topology().nodes(), strict, ctx, read_node).map(Rc::new);
+                *slot = SeedSlot::Built(index.clone());
+                index
+            }
+        }
     }
 }
 
@@ -254,9 +271,10 @@ impl EvalContext for QuietContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::expr::EvalLitExpr;
     use crate::eval::BasicContext;
     use crate::eval::MapBindings;
-    use partiql_value::DateTime;
+    use partiql_value::{DateTime, GraphBuilder};
 
     fn ctx() -> BasicContext<'static> {
         BasicContext::new(
@@ -303,6 +321,41 @@ mod tests {
         let none = build(vec![Value::Null, Value::Missing], false).expect("exact");
         assert_eq!(none.lookup(&SeedKey::Str("x".into())), Some(&[][..]));
         assert_eq!(none.lookup(&SeedKey::Int(1)), Some(&[][..]));
+    }
+
+    #[test]
+    fn a_cache_builds_an_index_on_the_second_ask_and_keeps_it() {
+        let graph = Rc::new(
+            GraphBuilder::new()
+                .node("a", Vec::<String>::new(), None)
+                .node("b", Vec::<String>::new(), None)
+                .build()
+                .expect("graph"),
+        );
+        let hint = SeedHint {
+            filter: FilterId(0),
+            var: BindingsName::CaseSensitive("x".into()),
+            read: SeedRead::ElementId,
+            expr: Box::new(EvalLitExpr {
+                val: Value::Missing,
+            }),
+            key: SeedKey::Int(1),
+        };
+        let cache = SeedCache::default();
+        let reads = Cell::new(0);
+        let ask = || {
+            cache.index(&graph, &hint, false, &ctx(), |node, _| {
+                reads.set(reads.get() + 1);
+                Value::from(node.index() as i64)
+            })
+        };
+        assert!(ask().is_none());
+        assert_eq!(reads.get(), 0);
+        let index = ask().expect("built");
+        assert_eq!(index.lookup(&SeedKey::Int(1)), Some(&[GNodeId::new(1)][..]));
+        assert_eq!(reads.get(), 2);
+        assert!(ask().is_some());
+        assert_eq!(reads.get(), 2);
     }
 
     #[test]
