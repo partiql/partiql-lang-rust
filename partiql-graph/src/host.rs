@@ -2,7 +2,7 @@
 
 use crate::plan::FilterId;
 use crate::work::GraphWork;
-use partiql_value::GElemRef;
+use partiql_value::{GElemRef, GNodeId};
 
 /// The engine a graph match runs in: its budget, and the WHERE clauses of the pattern, which
 /// the plan names by [`FilterId`] and only the engine can evaluate. An element reaches the host
@@ -31,4 +31,18 @@ pub trait GraphHost {
         singles: &[(&str, GElemRef)],
         groups: &[(&str, &[GElemRef])],
     ) -> bool;
+
+    /// The nodes a path's head can match, from an index, when its only WHERE is `filter` and
+    /// the host has an index that answers it exactly: `filter` is true for `variable` bound to
+    /// a node only if the node is in the list, and false for the others with no error recorded.
+    /// The list is in node order. `None` when the host has no such index; the engine then
+    /// tests every node.
+    ///
+    /// The engine still evaluates `filter` on each node in the list, and charges the work that
+    /// testing every node charges, so the results, the errors and the work are those of the
+    /// scan. The default has no index.
+    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
+        let _ = (variable, filter);
+        None
+    }
 }

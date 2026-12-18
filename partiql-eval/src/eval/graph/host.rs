@@ -4,16 +4,18 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::graph::binding::MatchBindings;
+use crate::eval::graph::seed::{SeedCache, SeedHint};
 use crate::eval::{EvalContext, GraphWork};
 use partiql_graph::{FilterId, GraphHost};
 use partiql_value::datum::RefTupleView;
-use partiql_value::{GElemRef, SimpleGraph, Value};
+use partiql_value::{GElemRef, GNodeId, SimpleGraph, Value};
 use std::fmt::{Debug, Formatter};
+use std::rc::Rc;
 
 /// One evaluation of a graph match: its graph, its WHERE clauses by [`FilterId`], and the row
 /// and context it is evaluated in.
 pub(crate) struct EvalHost<'a, 'o> {
-    pub(crate) graph: &'a SimpleGraph,
+    pub(crate) graph: &'a Rc<SimpleGraph>,
     /// The variables the pattern declares.
     pub(crate) declared: &'a [String],
     /// The expressions of the pattern's WHERE clauses; a [`FilterId`] is an index into it.
@@ -21,6 +23,11 @@ pub(crate) struct EvalHost<'a, 'o> {
     /// The row of the enclosing query, which the pattern's WHERE clauses can read.
     pub(crate) outer: &'o dyn RefTupleView<'o, Value>,
     pub(crate) ctx: &'a dyn EvalContext,
+    /// The WHERE clauses that can seed a path's head, and the indexes that answer them.
+    pub(crate) seeds: &'a [SeedHint],
+    pub(crate) seed_cache: &'a SeedCache,
+    /// Whether the match runs in strict mode, where a MISSING read makes a seed index not exact.
+    pub(crate) strict: bool,
 }
 
 impl Debug for EvalHost<'_, '_> {
@@ -72,6 +79,22 @@ impl GraphHost for EvalHost<'_, '_> {
             )
         })
     }
+
+    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
+        let hint = self.seeds.iter().find(|hint| hint.filter == filter)?;
+        if !hint.reads(variable) {
+            return None;
+        }
+        // The read is evaluated as the scan evaluates the WHERE: with only the head bound.
+        let index =
+            self.seed_cache
+                .index(self.graph, hint, self.strict, self.ctx, |node, quiet| {
+                    let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
+                    bindings.bind(variable, GElemRef::Node(node));
+                    hint.expr.evaluate(&bindings, quiet).into_owned()
+                })?;
+        index.lookup(&hint.key).map(<[GNodeId]>::to_vec)
+    }
 }
 
 #[cfg(test)]
@@ -84,10 +107,12 @@ mod tests {
 
     #[test]
     fn a_where_the_plan_does_not_have_is_false_with_an_error() {
-        let graph = GraphBuilder::new()
-            .node("n", Vec::<String>::new(), None)
-            .build()
-            .expect("graph");
+        let graph = std::rc::Rc::new(
+            GraphBuilder::new()
+                .node("n", Vec::<String>::new(), None)
+                .build()
+                .expect("graph"),
+        );
         let outer = Tuple::new();
         let outer = DatumTupleRef::Tuple(&outer);
         let ctx = BasicContext::new(
@@ -103,6 +128,9 @@ mod tests {
             filters: &[],
             outer: &outer,
             ctx: &ctx,
+            seeds: &[],
+            seed_cache: &SeedCache::default(),
+            strict: false,
         };
         let x = [("x", GElemRef::Node(GNodeId::new(0)))];
         assert!(!host.filter(&[FilterId(0)], &x, &[]));

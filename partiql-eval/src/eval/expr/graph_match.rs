@@ -3,6 +3,7 @@ use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::graph::binding::MatchBindings;
 use crate::eval::graph::evaluator::GraphEvaluator;
 use crate::eval::graph::host::EvalHost;
+use crate::eval::graph::seed::{SeedCache, SeedHint};
 use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
 
 use crate::eval::graph::plan::PathPatternMatch;
@@ -24,6 +25,8 @@ pub(crate) struct EvalGraphMatch {
     /// Each path variable: its index in `declared`, and its path pattern, from 0.
     paths: Vec<(usize, usize)>,
     output: GraphOutput,
+    /// The WHERE clauses that can seed a path's head.
+    seeds: Vec<SeedHint>,
 }
 
 /// How each match becomes a row.
@@ -76,7 +79,14 @@ impl EvalGraphMatch {
             declared,
             paths: vec![],
             output,
+            seeds: vec![],
         }
+    }
+
+    /// This match with `seeds`, the WHERE clauses that can seed a path's head.
+    pub(crate) fn with_seeds(mut self, seeds: Vec<SeedHint>) -> Self {
+        self.seeds = seeds;
+        self
     }
 }
 
@@ -97,6 +107,8 @@ impl BindEvalExpr for EvalGraphMatch {
             declared: self.declared,
             paths: self.paths,
             output: self.output,
+            seeds: self.seeds,
+            seed_cache: SeedCache::default(),
         }))
     }
 }
@@ -111,6 +123,9 @@ struct BoundGraphMatch<const STRICT: bool> {
     declared: Vec<String>,
     paths: Vec<(usize, usize)>,
     output: GraphOutput,
+    seeds: Vec<SeedHint>,
+    /// The seed indexes of the last graph, built once per graph value.
+    seed_cache: SeedCache,
 }
 
 impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
@@ -139,6 +154,9 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
                         filters: &self.filters,
                         outer: bindings,
                         ctx,
+                        seeds: &self.seeds,
+                        seed_cache: &self.seed_cache,
+                        strict: STRICT,
                     };
                     let engine = SimpleGraphEngine::new(g.clone(), &host);
                     let evaluator = GraphEvaluator::new(engine);
