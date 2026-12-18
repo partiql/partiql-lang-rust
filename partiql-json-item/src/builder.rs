@@ -34,6 +34,10 @@ struct Frame {
 ///
 /// No method panics. Each checks the size and depth caps before it writes, so the buffer never passes the size cap.
 /// A method that returns an error leaves the builder as it was. [`reset`](Self::reset) drops a partial item.
+///
+/// The methods a parser calls per node are inlined in optimized builds, so the builder's length stays in a register
+/// across nodes. Builds with debug assertions only hint at inlining, since a caller that recurses, such as the Ion
+/// decoder, would otherwise get frames large enough to overflow its stack at the depth cap.
 pub struct JsonBuilder {
     /// The tape is `buf[..len]`: the version byte, then the nodes written so far. The bytes after it are room to
     /// write into, and are never read.
@@ -188,30 +192,35 @@ impl JsonBuilder {
     }
 
     /// SQL/JSON null.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn null(&mut self) -> Result<(), BuildError> {
         self.scalar(&[&[TAG_NULL]])
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn bool(&mut self, v: bool) -> Result<(), BuildError> {
         self.scalar(&[&[if v { TAG_TRUE } else { TAG_FALSE }]])
     }
 
     /// An INTEGER.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn int(&mut self, v: i32) -> Result<(), BuildError> {
         self.scalar(&[&[TAG_INT], &v.to_le_bytes()])
     }
 
     /// A BIGINT.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn bigint(&mut self, v: i64) -> Result<(), BuildError> {
         self.scalar(&[&[TAG_BIGINT], &v.to_le_bytes()])
     }
 
     /// A DECIMAL of `mantissa` times 10 to the power of `-scale`. Its precision is its digit count.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn decimal_i128(&mut self, mantissa: i128, scale: u16) -> Result<(), BuildError> {
         self.decimal_u128(mantissa < 0, mantissa.unsigned_abs(), scale, None)
     }
@@ -334,7 +343,8 @@ impl JsonBuilder {
 
     /// A DOUBLE PRECISION. NaN and the infinities are refused, and `-0.0` is stored as `0.0`, as PLK's
     /// `DatumDouble` does (`partiql-spi/src/main/java/org/partiql/spi/value/DatumDouble.java:15-20`).
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn double(&mut self, v: f64) -> Result<(), BuildError> {
         if !v.is_finite() {
             return Err(BuildError::NonFinite);
@@ -344,14 +354,16 @@ impl JsonBuilder {
     }
 
     /// A string.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn string(&mut self, v: &str) -> Result<(), BuildError> {
         self.string_in(v, 0..v.len())
     }
 
     /// A string, `&text[range]`. It may read the bytes of `text` after `range`, to copy a short string in one
     /// move. A range out of bounds or off a character boundary is a misuse.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn string_in(&mut self, text: &str, range: Range<usize>) -> Result<(), BuildError> {
         let len = self.str_len(text, &range)?;
         self.start_value(5 + range.len())?;
@@ -436,13 +448,15 @@ impl JsonBuilder {
     }
 
     /// Opens an array. Write its elements, then call [`end`](Self::end).
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn begin_array(&mut self) -> Result<(), BuildError> {
         self.begin(TAG_ARRAY)
     }
 
     /// Opens an object. Write a [`key`](Self::key) and a value for each member, then call [`end`](Self::end).
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn begin_object(&mut self) -> Result<(), BuildError> {
         self.begin(TAG_OBJECT)
     }
@@ -468,14 +482,16 @@ impl JsonBuilder {
     }
 
     /// The key of the next member of the open object.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn key(&mut self, k: &str) -> Result<(), BuildError> {
         self.key_in(k, 0..k.len())
     }
 
     /// The key `&text[range]` of the next member of the open object. As with [`string_in`](Self::string_in), it
     /// may read the bytes of `text` after `range`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn key_in(&mut self, text: &str, range: Range<usize>) -> Result<(), BuildError> {
         match self.frames.last() {
             Some(f) if f.is_object && !f.key_set => {}
@@ -501,7 +517,8 @@ impl JsonBuilder {
     }
 
     /// Closes the innermost open array or object.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn end(&mut self) -> Result<(), BuildError> {
         match self.frames.last() {
             None => return Err(BuildError::Misuse("no array or object is open")),
