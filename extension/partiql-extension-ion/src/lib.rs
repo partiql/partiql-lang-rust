@@ -15,7 +15,7 @@ mod tests {
     use super::*;
     use crate::boxed_ion::BoxedIonType;
     use crate::decode::{
-        ion_decimal_text, IonDecodeError, IonDecodeResult, IonDecoderBuilder, IonDecoderConfig,
+        ion_decimal_exponent, IonDecodeError, IonDecodeResult, IonDecoderBuilder, IonDecoderConfig,
     };
     use crate::encode::{IonEncodeError, IonEncoderBuilder, IonEncoderConfig};
     use itertools::Itertools;
@@ -753,17 +753,15 @@ mod tests {
     }
 
     #[test]
-    fn ion_decimal_text_rejects_exponents_past_28() {
-        for (ion, text) in [
-            ("1.50", "1.50"),
-            ("7d28", "7d28"),
-            ("1d-100000", "1.d-100000"),
+    fn ion_decimal_exponent_reads_every_exponent_but_the_lowest() {
+        for (ion, exponent) in [
+            ("1.50", Some(-2)),
+            ("7d28", Some(28)),
+            ("0d9223372036854775807", Some(i64::MAX)),
+            ("1d-9223372036854775807", Some(i64::MIN + 1)),
+            ("1d-9223372036854775808", None),
         ] {
-            assert_eq!(ion_decimal_text(&old_decimal(ion)).unwrap(), text);
-        }
-        for ion in ["1d29", "1d9223372036854775807", "1d-9223372036854775808"] {
-            let err = ion_decimal_text(&old_decimal(ion)).expect_err(ion);
-            assert_conversion_error(ion, err);
+            assert_eq!(ion_decimal_exponent(&old_decimal(ion)), exponent, "{ion}");
         }
     }
 }

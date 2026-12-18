@@ -8,8 +8,8 @@
 
 use crate::row_codec::MAX_RECURSION_DEPTH;
 use ion_rs::types::IntAccess;
-use ion_rs::{IonReader, IonType, ReaderBuilder, StreamItem};
-use partiql_extension_ion::decode::ion_decimal_text;
+use ion_rs::{IonData, IonReader, IonType, ReaderBuilder, StreamItem};
+use partiql_extension_ion::decode::ion_decimal_exponent;
 use partiql_vm::source::{
     DataSource, RegisterWriter, ScanLayout, ScanSourceType, TableFunction, ValueWriter,
 };
@@ -793,39 +793,43 @@ fn big_int(int: &ion_rs::Int) -> Result<Decimal> {
 
 /// An Ion decimal, when it fits a `Decimal` (96 bits of coefficient, 28 digits of scale):
 /// exactly, never rounded. Its scale is kept (`1.50`), and so is the sign of a negative
-/// zero.
+/// zero. A zero with a positive exponent, such as `0d40`, is zero.
 fn decimal(d: &ion_rs::Decimal) -> Result<Decimal> {
-    // ion-rs 0.18 keeps a decimal's coefficient and exponent private, so read them from its
-    // text: digits with an optional `.` and `d` exponent (`1.5`, `150.`, `15d1`,
-    // `1.234567d-12`). The shared helper rejects an exponent above 28 before it makes the
-    // text, since ion-rs' `Display` can overflow there.
-    let text = ion_decimal_text(d).map_err(|e| reader_error(e.to_string()))?;
+    let max_exponent = i64::from(Decimal::MAX_SCALE);
+    // ion-rs 0.18 keeps a decimal's exponent private, and only `i64::MIN` can't be read
+    let exponent = ion_decimal_exponent(d).unwrap_or(i64::MIN);
+    if exponent > 0 && d.is_zero() {
+        let negative = IonData::eq(d, &ion_rs::Decimal::negative_zero_with_exponent(exponent));
+        let mut zero = Decimal::ZERO;
+        zero.set_sign_negative(negative);
+        return Ok(zero);
+    }
+    // Past 28 either way, the scale or the value is too large. Check before making the text:
+    // ion-rs' `Display` overflows for an exponent near `i64::MAX`.
+    if !(-max_exponent..=max_exponent).contains(&exponent) {
+        return Err(reader_error(format!(
+            "decimal with exponent {exponent} is out of range: \
+             the exponent must be from -{max_exponent} to {max_exponent}"
+        )));
+    }
+    // The coefficient is private too, so read it from the text: its digits, with an
+    // optional `.` and `d` exponent (`1.5`, `150.`, `15d1`, `1.234567d-12`)
+    let text = d.to_string();
     let out_of_range = || reader_error(format!("decimal {text} is out of range"));
-    let (mantissa, exponent) = match text.split_once('d') {
-        Some((mantissa, exponent)) => (
-            mantissa,
-            exponent.parse::<i64>().map_err(|_| out_of_range())?,
-        ),
-        None => (text.as_str(), 0),
-    };
+    let mantissa = text.split_once('d').map_or(text.as_str(), |(m, _)| m);
     let (negative, mantissa) = match mantissa.strip_prefix('-') {
         Some(mantissa) => (true, mantissa),
         None => (false, mantissa),
     };
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let coefficient: i128 = format!("{whole}{fraction}")
+    let coefficient: i128 = mantissa
+        .replace('.', "")
         .parse()
         .map_err(|_| out_of_range())?;
-    let scale = i64::try_from(fraction.len())
-        .ok()
-        .and_then(|digits| digits.checked_sub(exponent))
-        .ok_or_else(out_of_range)?;
-    let mut value = match u32::try_from(scale) {
+    let mut value = match u32::try_from(-exponent) {
         Ok(scale) => Decimal::try_from_i128_with_scale(coefficient, scale).ok(),
-        // A positive exponent past the fraction: scale the coefficient up
-        Err(_) => u32::try_from(-scale)
-            .ok()
-            .and_then(|power| 10i128.checked_pow(power))
+        // A positive exponent: scale the coefficient up
+        Err(_) => 10i128
+            .checked_pow(exponent.unsigned_abs().try_into().unwrap_or(u32::MAX))
             .and_then(|factor| coefficient.checked_mul(factor))
             .and_then(|scaled| Decimal::try_from_i128_with_scale(scaled, 0).ok()),
     }
@@ -916,13 +920,15 @@ mod tests {
         }
     }
 
-    fn ion_reader(text: &'static str) -> ion_rs::Reader<'static> {
-        let mut reader = ReaderBuilder::new().build(text.as_bytes()).unwrap();
+    fn ion_reader(text: &str) -> ion_rs::Reader<'static> {
+        let mut reader = ReaderBuilder::new()
+            .build(text.as_bytes().to_vec())
+            .unwrap();
         reader.next().unwrap();
         reader
     }
 
-    fn ion_decimal(text: &'static str) -> ion_rs::Decimal {
+    fn ion_decimal(text: &str) -> ion_rs::Decimal {
         ion_reader(text).read_decimal().unwrap()
     }
 
@@ -976,27 +982,48 @@ mod tests {
     #[test]
     fn bad_decimals_are_errors_not_panics() {
         let digits_39 = "123456789012345678901234567890123456789";
+        let exponent_range = "the exponent must be from -28 to 28";
         let cases = [
-            "1d9223372036854775807".to_string(),
-            "1d-9223372036854775808".to_string(),
-            "-1d-9223372036854775808".to_string(),
-            "0d9223372036854775807".to_string(),
-            "1d100000".to_string(),
-            "1d29".to_string(),
-            format!("{digits_39}."),
-            format!("{digits_39}d0"),
-            format!("{digits_39}d-10"),
-            format!("-{digits_39}."),
+            ("1d9223372036854775807".to_string(), exponent_range),
+            ("1d-9223372036854775808".to_string(), exponent_range),
+            ("-1d-9223372036854775808".to_string(), exponent_range),
+            ("0d-9223372036854775808".to_string(), exponent_range),
+            ("1d-9223372036854775807".to_string(), exponent_range),
+            ("1d100000".to_string(), exponent_range),
+            ("1d29".to_string(), exponent_range),
+            ("1d-29".to_string(), exponent_range),
+            // Past an i128 coefficient
+            (
+                format!("{digits_39}."),
+                "decimal 1.23456789012345678901234567890123456789d38 is out of range",
+            ),
+            (format!("-{digits_39}d-10"), "is out of range"),
+            // Past a decimal's 96-bit coefficient
+            ("8d28".to_string(), "decimal 8d28 is out of range"),
         ];
-        for text in cases {
-            let text: &'static str = Box::leak(text.into_boxed_str());
-            assert!(decimal(&ion_decimal(text)).is_err(), "{text}");
-            let mut reader = ion_reader(text);
+        for (text, message) in cases {
+            let err = decimal(&ion_decimal(&text)).expect_err(&text).to_string();
+            assert!(err.contains(message), "{text}: {err}");
+            let mut reader = ion_reader(&text);
             let mut scratch = Scratch::default();
             assert!(
                 read_scalar(&mut reader, &mut scratch, IonType::Decimal).is_err(),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn zeros_with_any_positive_exponent_are_zero() {
+        for (ion, expected) in [
+            ("0d29", "0"),
+            ("0d39", "0"),
+            ("0d9223372036854775807", "0"),
+            ("-0d9223372036854775807", "-0"),
+            ("-0d5", "-0"),
+        ] {
+            let d = decimal(&ion_decimal(ion)).unwrap();
+            assert_eq!(format!("{d:?}"), expected, "{ion}");
         }
     }
 

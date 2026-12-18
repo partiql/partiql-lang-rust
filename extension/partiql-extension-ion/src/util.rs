@@ -137,25 +137,23 @@ pub(crate) fn decimal_from_ion_text(
     exponent: Option<i64>,
     text: impl FnOnce() -> String,
 ) -> Result<rust_decimal::Decimal, IonDecodeError> {
-    check_decimal_exponent(exponent)?;
+    let max_exponent = i64::from(rust_decimal::Decimal::MAX_SCALE);
+    match exponent {
+        Some(exponent) if exponent <= max_exponent => {}
+        Some(exponent) => {
+            return Err(IonDecodeError::ConversionError(format!(
+                "bad decimal conversion: exponent `{exponent}` is out of range"
+            )))
+        }
+        None => {
+            return Err(IonDecodeError::ConversionError(
+                "bad decimal conversion: exponent is out of range".into(),
+            ))
+        }
+    }
     // TODO ion Decimal doesn't give a lot of functionality to get at the data currently
     // TODO    and it's not clear whether we'll continue with rust decimal or switch to big decimal
     let ion_dec_str = text().replace('d', "e");
     Ok(rust_decimal::Decimal::from_str(&ion_dec_str)
         .or_else(|_| rust_decimal::Decimal::from_scientific(&ion_dec_str))?)
-}
-
-/// An error when a decimal's exponent can't be read (`None`) or is past `rust_decimal`'s largest
-/// scale (28). Past that, ion-rs' `Display` for the decimal can overflow and panic.
-pub(crate) fn check_decimal_exponent(exponent: Option<i64>) -> Result<(), IonDecodeError> {
-    let max_exponent = i64::from(rust_decimal::Decimal::MAX_SCALE);
-    match exponent {
-        Some(exponent) if exponent <= max_exponent => Ok(()),
-        Some(exponent) => Err(IonDecodeError::ConversionError(format!(
-            "bad decimal conversion: exponent `{exponent}` is out of range"
-        ))),
-        None => Err(IonDecodeError::ConversionError(
-            "bad decimal conversion: exponent is out of range".into(),
-        )),
-    }
 }
