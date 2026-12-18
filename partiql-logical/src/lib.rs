@@ -23,9 +23,9 @@ use partiql_common::catalog::ObjectId;
 use partiql_value::{BindingsName, DateTime, Interval};
 
 pub use json::{
-    cast_default, IntWidth, JsonApiExpr, JsonExistsExpr, JsonExistsOn, JsonPassingExpr, JsonPath,
-    JsonPathPlan, JsonPlanError, JsonQueryExpr, JsonQueryOn, JsonQuotes, JsonValueExpr,
-    JsonValueOn, JsonWrapper, SqlJsonType,
+    cast_default, is_query_returning, today_utc, IntWidth, JsonApiExpr, JsonExistsExpr,
+    JsonExistsOn, JsonPassingExpr, JsonPath, JsonPathPlan, JsonPlanError, JsonQueryExpr,
+    JsonQueryOn, JsonQuotes, JsonValueExpr, JsonValueOn, JsonWrapper, SqlJsonType,
 };
 /// # Examples
 /// ```

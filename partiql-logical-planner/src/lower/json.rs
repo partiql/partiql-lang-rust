@@ -13,7 +13,6 @@ use partiql_ast::ast;
 use partiql_ast_passes::error::AstTransformError;
 use partiql_common::pretty::ToPretty;
 use partiql_json::JsonErrorCode;
-use partiql_json_item::JsonDate;
 use partiql_logical as logical;
 use partiql_logical::{
     BinaryOp, CallName, IntWidth, JsonApiExpr, JsonPassingExpr, JsonPathPlan, JsonPlanError,
@@ -201,10 +200,7 @@ fn returning_type(ty: &ast::Type, op: Returning) -> std::result::Result<SqlJsonT
     };
     let allowed = match op {
         Returning::Value => true,
-        Returning::Query => matches!(
-            sql,
-            SqlJsonType::String | SqlJsonType::Char(_) | SqlJsonType::Varchar(_)
-        ),
+        Returning::Query => logical::is_query_returning(&sql),
     };
     if !allowed {
         return Err(unexpected());
@@ -346,22 +342,6 @@ fn int_width(value: &ValueExpr) -> Option<IntWidth> {
         Known::Number(Num::SmallInt | Num::Int) => Some(IntWidth::Int),
         Known::Number(Num::BigInt) => Some(IntWidth::BigInt),
         _ => None,
-    }
-}
-
-/// Today's date in UTC, from the planner's clock, for a `DEFAULT` TIME cast to a TIMESTAMP.
-fn today() -> JsonDate {
-    match DateTime::from_system_now_utc() {
-        DateTime::TimestampWithTz(now) => JsonDate {
-            year: i16::try_from(now.year()).unwrap_or(i16::MAX),
-            month: u8::from(now.month()),
-            day: now.day(),
-        },
-        _ => JsonDate {
-            year: 1970,
-            month: 1,
-            day: 1,
-        },
     }
 }
 
@@ -613,7 +593,7 @@ impl Lowerer<'_> {
             let mut on = [JsonValueOn::Null, JsonValueOn::Null];
             for (slot, default) in on.iter_mut().zip(defaults) {
                 if let Some(lit) = default {
-                    *slot = logical::cast_default(&lit?, &returning, today())?;
+                    *slot = logical::cast_default(&lit?, &returning, logical::today_utc()?)?;
                 }
             }
             check_input(&api)?;
@@ -640,9 +620,10 @@ impl Lowerer<'_> {
             None | Some(ast::JsonQueryBehavior::Null) => Ok(logical::JsonQueryOn::Null),
             Some(ast::JsonQueryBehavior::EmptyArray) => Ok(logical::JsonQueryOn::EmptyArray),
             Some(ast::JsonQueryBehavior::EmptyObject) => Ok(logical::JsonQueryOn::EmptyObject),
-            Some(_) => Err(Refusal::not_supported(format!(
+            Some(ast::JsonQueryBehavior::Error) => Err(Refusal::not_supported(format!(
                 "ERROR {clause} in JSON_QUERY"
             ))),
+            Some(_) => Err(Refusal::not_supported("this JSON_QUERY behavior")),
         };
         Ok((|| {
             let returning = returning?;
@@ -650,22 +631,25 @@ impl Lowerer<'_> {
             let on_empty = behavior(q.on_empty, "ON EMPTY")?;
             let on_error = behavior(q.on_error, "ON ERROR")?;
             let quotes = match q.quotes {
+                None | Some(ast::JsonQuotes::Keep) => logical::JsonQuotes::Keep,
                 Some(ast::JsonQuotes::Omit) => logical::JsonQuotes::Omit,
-                _ => logical::JsonQuotes::Keep,
+                Some(_) => return Err(Refusal::not_supported("this JSON_QUERY quotes clause")),
             };
             // §6.35 SR 3: OMIT QUOTES needs a string result, and without RETURNING an input of type JSON gives
             // JSON (`PlanTyper.kt:1550-1553`).
             if quotes == logical::JsonQuotes::Omit && returning.is_none() && api.input_json {
                 return Err(Refusal::type_unexpected("JSON", &JSON_PARSE_EXPECTED));
             }
+            let wrapper = match q.wrapper {
+                None | Some(ast::JsonWrapper::Without) => logical::JsonWrapper::Without,
+                Some(ast::JsonWrapper::Conditional) => logical::JsonWrapper::Conditional,
+                Some(ast::JsonWrapper::Unconditional) => logical::JsonWrapper::Unconditional,
+                Some(_) => return Err(Refusal::not_supported("this JSON_QUERY wrapper clause")),
+            };
             check_input(&api)?;
             let mut node = logical::JsonQueryExpr::new(api);
             node.returning = returning;
-            node.wrapper = match q.wrapper {
-                Some(ast::JsonWrapper::Conditional) => logical::JsonWrapper::Conditional,
-                Some(ast::JsonWrapper::Unconditional) => logical::JsonWrapper::Unconditional,
-                _ => logical::JsonWrapper::Without,
-            };
+            node.wrapper = wrapper;
             node.quotes = quotes;
             node.on_empty = on_empty;
             node.on_error = on_error;
@@ -686,9 +670,10 @@ impl Lowerer<'_> {
                 None | Some(ast::JsonExistsBehavior::False) => logical::JsonExistsOn::False,
                 Some(ast::JsonExistsBehavior::True) => logical::JsonExistsOn::True,
                 Some(ast::JsonExistsBehavior::Unknown) => logical::JsonExistsOn::Unknown,
-                Some(_) => {
+                Some(ast::JsonExistsBehavior::Error) => {
                     return Err(Refusal::not_supported("ERROR ON ERROR in JSON_EXISTS"));
                 }
+                Some(_) => return Err(Refusal::not_supported("this JSON_EXISTS behavior")),
             };
             check_input(&api)?;
             let mut node = logical::JsonExistsExpr::new(api);
@@ -1403,8 +1388,9 @@ mod tests {
                 JsonValueOn::Default(Lit::Double((-2.0).into())),
             ),
             (
+                // Not padded in the plan: an engine pads it.
                 "JSON_VALUE('{}', 'lax $' RETURNING CHAR(3) DEFAULT 'a' ON EMPTY)",
-                JsonValueOn::Default(Lit::String("a  ".into())),
+                JsonValueOn::Default(Lit::String("a".into())),
             ),
             (
                 "JSON_VALUE('{}', 'lax $' RETURNING INT DEFAULT NULL ON EMPTY)",
@@ -1421,14 +1407,54 @@ mod tests {
         ] {
             assert_eq!(on_empty(text), expected, "{text}");
         }
-        // A TIME cast to a TIMESTAMP takes today's date in UTC.
+        // `==` on a decimal ignores its scale, so check it too.
+        assert_matches!(
+            on_empty("JSON_VALUE('{}', 'lax $' RETURNING DECIMAL(5, 2) DEFAULT 1.5 ON EMPTY)"),
+            JsonValueOn::Default(Lit::Decimal(d)) if d.scale() == 2
+        );
+        // A TIME cast to a TIMESTAMP takes today's date in UTC. Yesterday is allowed too, for a run at midnight.
         let JsonValueOn::Default(Lit::DateTime(ts)) = on_empty(
             "JSON_VALUE('{}', 'lax $' RETURNING TIMESTAMP DEFAULT TIME '12:00:00' ON EMPTY)",
         ) else {
             panic!()
         };
+        let today = partiql_logical::today_utc().unwrap();
+        let day = |d: partiql_json_item::JsonDate| (d.year, d.month, d.day);
+        let mut days = vec![day(today)];
+        if today.day > 1 {
+            days.push((today.year, today.month, today.day - 1));
+        }
         let printed = format!("{ts:?}");
         assert!(printed.contains("12:00"), "{printed}");
+        assert!(
+            days.iter()
+                .any(|(y, m, d)| printed.contains(&format!("{y}-{m:02}-{d:02}"))),
+            "{printed}: {days:?}"
+        );
+    }
+
+    // A CHAR(n) DEFAULT is kept unpadded, so a short query can't make the plan hold large strings.
+    #[test]
+    fn a_char_default_is_not_padded_in_the_plan() {
+        use partiql_logical::{JsonValueOn, Lit};
+        let one = "JSON_VALUE(x, 'lax $' RETURNING CHAR(20000000) DEFAULT 'a' ON EMPTY DEFAULT 'abc' ON ERROR)";
+        let text = format!("SELECT {} FROM <<1>> AS x", vec![one; 200].join(", "));
+        let plan = lower(&text).unwrap_or_else(|e| panic!("{e:?}"));
+        let debug = format!("{plan:?}");
+        assert!(debug.len() < 1_000_000, "{}", debug.len());
+        let JsonExpr::Value(v) = json_op(one) else {
+            panic!()
+        };
+        assert_eq!(v.on_empty, JsonValueOn::Default(Lit::String("a".into())));
+        assert_eq!(v.on_error, JsonValueOn::Default(Lit::String("abc".into())));
+        // It is still cut to n code points.
+        let JsonExpr::Value(v) =
+            json_op("JSON_VALUE(x, 'lax $' RETURNING CHAR(2) DEFAULT 'abc' ON EMPTY)")
+        else {
+            panic!()
+        };
+        assert_eq!(v.on_empty, JsonValueOn::Default(Lit::String("ab".into())));
+        JsonExpr::Value(v).validate().unwrap();
     }
 
     // A deserialized plan is checked again; a node lowering built passes.
@@ -1469,6 +1495,36 @@ mod tests {
         let mut bad = v.clone();
         bad.returning = SqlJsonType::Char(20_000_001);
         assert!(JsonExpr::Value(bad).validate().is_err());
+        // A DECIMAL DEFAULT whose scale is not the type's.
+        let JsonExpr::Value(d) =
+            json_op("JSON_VALUE('{}', 'lax $' RETURNING DECIMAL(5, 2) DEFAULT 1.5 ON EMPTY)")
+        else {
+            panic!()
+        };
+        let mut bad = d.clone();
+        bad.on_empty = JsonValueOn::Default(Lit::Decimal(rust_decimal::Decimal::new(15, 1)));
+        assert!(JsonExpr::Value(bad).validate().is_err());
+
+        let JsonExpr::Query(q) = json_op("JSON_QUERY(JSON('{}'), 'lax $.a + $b' PASSING 1 AS b)")
+        else {
+            panic!()
+        };
+        let mut bad = q.clone();
+        bad.returning = Some(SqlJsonType::Integer);
+        assert!(JsonExpr::Query(bad).validate().is_err());
+        let mut bad = q.clone();
+        bad.quotes = partiql_logical::JsonQuotes::Omit;
+        assert!(JsonExpr::Query(bad).validate().is_err());
+        let mut bad = q.clone();
+        bad.api.path.slots = vec![];
+        assert!(JsonExpr::Query(bad).validate().is_err());
+
+        let JsonExpr::Exists(e) = json_op("JSON_EXISTS('{}', 'lax $v' PASSING 1 AS v)") else {
+            panic!()
+        };
+        let mut bad = e.clone();
+        bad.api.passing.clear();
+        assert!(JsonExpr::Exists(bad).validate().is_err());
     }
 
     // A query operator reports one error, the first in PLK's order.

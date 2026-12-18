@@ -57,6 +57,7 @@ impl JsonApiExpr {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct JsonPathPlan {
+    /// The path compiled with the `PASSING` names.
     pub path: JsonPath,
     /// The position in `passing` of the argument of each slot, in slot order.
     pub slots: Vec<usize>,
@@ -83,6 +84,7 @@ impl JsonPathPlan {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct JsonPassingExpr {
+    /// The argument's value.
     pub value: ValueExpr,
     /// The name, as written, which binds the path variable spelled the same.
     pub name: String,
@@ -122,7 +124,9 @@ pub enum JsonValueOn {
     /// `NULL ON ...`, or no clause.
     #[default]
     Null,
-    /// `DEFAULT literal ON ...`: the literal, already cast to the `RETURNING` type.
+    /// `DEFAULT literal ON ...`: the literal, already cast to the `RETURNING` type. For `CHAR(n)` the string is
+    /// cut to `n` code points but not padded, so a plan never holds a large padded string; an engine pads it to
+    /// `n` when it uses it.
     Default(Lit),
 }
 
@@ -131,10 +135,13 @@ pub enum JsonValueOn {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct JsonValueExpr {
+    /// The input, path and `PASSING` arguments.
     pub api: JsonApiExpr,
     /// The `RETURNING` type. It is STRING without the clause.
     pub returning: SqlJsonType,
+    /// What an empty result gives.
     pub on_empty: JsonValueOn,
+    /// What an error gives.
     pub on_error: JsonValueOn,
 }
 
@@ -155,12 +162,17 @@ impl JsonValueExpr {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct JsonQueryExpr {
+    /// The input, path and `PASSING` arguments.
     pub api: JsonApiExpr,
     /// The `RETURNING` type, a character string type, or `None` without the clause.
     pub returning: Option<SqlJsonType>,
+    /// The wrapper clause.
     pub wrapper: JsonWrapper,
+    /// The quotes clause.
     pub quotes: JsonQuotes,
+    /// What an empty result gives.
     pub on_empty: JsonQueryOn,
+    /// What an error gives.
     pub on_error: JsonQueryOn,
 }
 
@@ -184,7 +196,9 @@ impl JsonQueryExpr {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct JsonExistsExpr {
+    /// The input, path and `PASSING` arguments.
     pub api: JsonApiExpr,
+    /// What an error gives.
     pub on_error: JsonExistsOn,
 }
 
@@ -257,7 +271,8 @@ impl std::error::Error for JsonPlanError {}
 /// Casts the `DEFAULT` literal `lit` to `ty`, as PLK's hidden `json_value_default` does when a query compiles.
 /// `today` is the date a TIME takes when cast to a TIMESTAMP.
 ///
-/// NULL, and a string that casts to SQL NULL, give [`JsonValueOn::Null`]. MISSING, a collection, a tuple and an
+/// For `CHAR(n)`, the string is cut to `n` code points and not padded (see [`JsonValueOn::Default`]). NULL, and a
+/// string that casts to SQL NULL, give [`JsonValueOn::Null`]. MISSING, a collection, a tuple and an
 /// embedded Ion literal are FEATURE_NOT_SUPPORTED. A cast that fails is the cast's error.
 pub fn cast_default(
     lit: &Lit,
@@ -284,7 +299,13 @@ pub fn cast_default(
     let scalar = item
         .scalar()
         .ok_or(JsonPlanError::Invalid("a DEFAULT literal is not a scalar"))?;
-    let value = json_value_cast(&scalar, ty, today).map_err(JsonPlanError::Cast)?;
+    // A CHAR(n) result is the VARCHAR(n) result padded with spaces, and both casts fail alike, so the plan keeps
+    // the unpadded string.
+    let cast_ty = match *ty {
+        SqlJsonType::Char(n) => SqlJsonType::Varchar(Some(n)),
+        other => other,
+    };
+    let value = json_value_cast(&scalar, &cast_ty, today).map_err(JsonPlanError::Cast)?;
     Ok(match lit_of(value)? {
         Lit::Null => JsonValueOn::Null,
         lit => JsonValueOn::Default(lit),
@@ -317,19 +338,17 @@ fn scalar_item(lit: &Lit) -> Result<JsonItem, JsonPlanError> {
         Lit::Double(d) => b.double(d.0),
         Lit::Bool(v) => b.bool(*v),
         Lit::String(s) => b.string(s),
-        Lit::DateTime(dt) => datetime(&mut b, dt),
+        Lit::DateTime(dt) => {
+            return datetime(&mut b, dt).and_then(|()| b.finish().map_err(invalid))
+        }
         _ => return Err(not_supported("this DEFAULT literal in JSON_VALUE")),
     }
     .map_err(invalid)?;
     b.finish().map_err(invalid)
 }
 
-fn datetime(b: &mut JsonBuilder, dt: &DateTime) -> Result<(), partiql_json_item::BuildError> {
-    let date = |d: &time::Date| JsonDate {
-        year: i16::try_from(d.year()).unwrap_or(i16::MAX),
-        month: u8::from(d.month()),
-        day: d.day(),
-    };
+fn datetime(b: &mut JsonBuilder, dt: &DateTime) -> Result<(), JsonPlanError> {
+    let date = json_date;
     let time = |t: &time::Time| {
         let (hour, minute, second, nanosecond) = t.as_hms_nano();
         JsonTime {
@@ -341,17 +360,22 @@ fn datetime(b: &mut JsonBuilder, dt: &DateTime) -> Result<(), partiql_json_item:
     };
     let minutes = |o: &time::UtcOffset| o.whole_minutes();
     match dt {
-        DateTime::Date(d) => b.date(date(d)),
+        DateTime::Date(d) => b.date(date(d)?),
         DateTime::Time(t) => b.time(time(t), None),
         DateTime::TimeWithTz(t, o) => b.time(time(t), Some(minutes(o))),
-        DateTime::Timestamp(ts) => b.timestamp(date(&ts.date()), time(&ts.time()), None),
+        DateTime::Timestamp(ts) => b.timestamp(json_date(&ts.date())?, time(&ts.time()), None),
         DateTime::TimestampWithTz(ts) => b.timestamp(
-            date(&ts.date()),
+            json_date(&ts.date())?,
             time(&ts.time()),
             Some(minutes(&ts.offset())),
         ),
-        _ => b.null(),
+        _ => {
+            return Err(JsonPlanError::Invalid(
+                "a DEFAULT datetime of an unknown kind",
+            ))
+        }
     }
+    .map_err(|_| JsonPlanError::Invalid("a DEFAULT literal can't be held in an SQL/JSON item"))
 }
 
 /// The literal of a cast's result.
@@ -381,8 +405,9 @@ fn lit_of(v: CastValue<'_>) -> Result<Lit, JsonPlanError> {
             t.nanosecond,
         )),
         CastValue::TimeTz(t, offset) => {
-            let h = i8::try_from(offset / 60).unwrap_or(0);
-            let m = i8::try_from(offset % 60).unwrap_or(0);
+            let bad = |_| JsonPlanError::Invalid("a DEFAULT has an invalid time zone offset");
+            let h = i8::try_from(offset / 60).map_err(bad)?;
+            let m = i8::try_from(offset % 60).map_err(bad)?;
             Lit::DateTime(DateTime::from_hms_nano_tz(
                 t.hour,
                 t.minute,
@@ -420,9 +445,12 @@ fn lit_of(v: CastValue<'_>) -> Result<Lit, JsonPlanError> {
 
 impl crate::JsonExpr {
     /// Checks the node as lowering does, for a plan that lowering did not build, such as a deserialized one. It
-    /// recompiles the path from its text and requires the same variables and slots, checks the `RETURNING` type,
-    /// and requires each `DEFAULT` to be a value of that type, which it casts to itself. Both engines call it
-    /// before they compile such a plan.
+    /// recompiles the path from its text and requires the same variables and slots, checks the `RETURNING` type
+    /// and the operator's set of `RETURNING` types, refuses `OMIT QUOTES` with no `RETURNING` over a JSON input,
+    /// and requires each `DEFAULT` to be a value of the `RETURNING` type, which it casts to itself.
+    ///
+    /// No engine runs these nodes yet, so none calls this. Until they do, a caller that deserializes a plan must
+    /// call it.
     pub fn validate(&self) -> Result<(), JsonPlanError> {
         use crate::JsonExpr;
         let (api, returning) = match self {
@@ -431,9 +459,8 @@ impl crate::JsonExpr {
                 v.returning.check().map_err(JsonPlanError::Type)?;
                 for on in [&v.on_empty, &v.on_error] {
                     if let JsonValueOn::Default(lit) = on {
-                        if lit == &Lit::Null
-                            || cast_default(lit, &v.returning, VALIDATE_TODAY)? != *on
-                        {
+                        let recast = cast_default(lit, &v.returning, EPOCH)?;
+                        if lit == &Lit::Null || !same_default(&recast, on) {
                             return Err(JsonPlanError::Invalid(
                                 "a DEFAULT is not a value of the RETURNING type",
                             ));
@@ -442,7 +469,21 @@ impl crate::JsonExpr {
                 }
                 (&v.api, Some(v.returning))
             }
-            JsonExpr::Query(q) => (&q.api, q.returning),
+            JsonExpr::Query(q) => {
+                if let Some(ty) = &q.returning {
+                    if !is_query_returning(ty) {
+                        return Err(JsonPlanError::Invalid(
+                            "a JSON_QUERY RETURNING type that is not a character string type",
+                        ));
+                    }
+                }
+                if q.quotes == JsonQuotes::Omit && q.returning.is_none() && q.api.input_json {
+                    return Err(JsonPlanError::Invalid(
+                        "OMIT QUOTES with no RETURNING over an input of type JSON",
+                    ));
+                }
+                (&q.api, q.returning)
+            }
             JsonExpr::Exists(e) => (&e.api, None),
         };
         if let Some(ty) = returning {
@@ -462,8 +503,42 @@ impl crate::JsonExpr {
 
 /// The date a validation casts with. A `DEFAULT` is already of the `RETURNING` type, so its cast to that type
 /// never reads it.
-const VALIDATE_TODAY: JsonDate = JsonDate {
+const EPOCH: JsonDate = JsonDate {
     year: 1970,
     month: 1,
     day: 1,
 };
+
+/// Whether `ty` is a type `JSON_QUERY ... RETURNING` takes: a character string type (SQL:2023 §6.35).
+pub fn is_query_returning(ty: &SqlJsonType) -> bool {
+    matches!(
+        ty,
+        SqlJsonType::String | SqlJsonType::Char(_) | SqlJsonType::Varchar(_)
+    )
+}
+
+/// Whether two behaviors are the same, a DECIMAL `DEFAULT` with its scale: `rust_decimal`'s `==` ignores scale.
+fn same_default(a: &JsonValueOn, b: &JsonValueOn) -> bool {
+    match (a, b) {
+        (JsonValueOn::Default(Lit::Decimal(x)), JsonValueOn::Default(Lit::Decimal(y))) => {
+            x == y && x.scale() == y.scale()
+        }
+        _ => a == b,
+    }
+}
+
+/// A `time::Date` as a `JsonDate`. A year outside `JsonDate`'s range is refused.
+fn json_date(d: &time::Date) -> Result<JsonDate, JsonPlanError> {
+    Ok(JsonDate {
+        year: i16::try_from(d.year())
+            .map_err(|_| JsonPlanError::Invalid("a DEFAULT date has a year out of range"))?,
+        month: u8::from(d.month()),
+        day: d.day(),
+    })
+}
+
+/// Today's date in UTC, from the system clock: the date a `DEFAULT` TIME takes when lowering casts it to a
+/// TIMESTAMP. PLK reads its clock when the query compiles too (`json_value_default`), so a plan keeps that date.
+pub fn today_utc() -> Result<JsonDate, JsonPlanError> {
+    json_date(&time::OffsetDateTime::now_utc().date())
+}

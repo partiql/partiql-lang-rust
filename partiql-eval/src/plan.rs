@@ -538,6 +538,8 @@ impl<'c> EvaluatorPlanner<'c> {
                 )) as Box<dyn EvalExpr>),
             ),
             // `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` lower to plan nodes, which this engine doesn't run yet.
+            // TODO: when it runs them, call `JsonExpr::validate` first, since the plan may not come from
+            // partiql-logical-planner (a deserialized one).
             ValueExpr::Json(_) => (
                 "JSON query operator",
                 Err(BindError::NotYetImplemented(
