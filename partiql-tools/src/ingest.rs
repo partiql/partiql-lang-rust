@@ -9,6 +9,7 @@
 use crate::row_codec::MAX_RECURSION_DEPTH;
 use ion_rs::types::IntAccess;
 use ion_rs::{IonReader, IonType, ReaderBuilder, StreamItem};
+use partiql_extension_ion::decode::ion_decimal_text;
 use partiql_vm::source::{
     DataSource, RegisterWriter, ScanLayout, ScanSourceType, TableFunction, ValueWriter,
 };
@@ -796,8 +797,9 @@ fn big_int(int: &ion_rs::Int) -> Result<Decimal> {
 fn decimal(d: &ion_rs::Decimal) -> Result<Decimal> {
     // ion-rs 0.18 keeps a decimal's coefficient and exponent private, so read them from its
     // text: digits with an optional `.` and `d` exponent (`1.5`, `150.`, `15d1`,
-    // `1.234567d-12`)
-    let text = d.to_string();
+    // `1.234567d-12`). The shared helper rejects an exponent above 28 before it makes the
+    // text, since ion-rs' `Display` can overflow there.
+    let text = ion_decimal_text(d).map_err(|e| reader_error(e.to_string()))?;
     let out_of_range = || reader_error(format!("decimal {text} is out of range"));
     let (mantissa, exponent) = match text.split_once('d') {
         Some((mantissa, exponent)) => (
@@ -814,7 +816,10 @@ fn decimal(d: &ion_rs::Decimal) -> Result<Decimal> {
     let coefficient: i128 = format!("{whole}{fraction}")
         .parse()
         .map_err(|_| out_of_range())?;
-    let scale = i64::try_from(fraction.len()).map_err(|_| out_of_range())? - exponent;
+    let scale = i64::try_from(fraction.len())
+        .ok()
+        .and_then(|digits| digits.checked_sub(exponent))
+        .ok_or_else(out_of_range)?;
     let mut value = match u32::try_from(scale) {
         Ok(scale) => Decimal::try_from_i128_with_scale(coefficient, scale).ok(),
         // A positive exponent past the fraction: scale the coefficient up
@@ -963,6 +968,36 @@ mod tests {
         let d = decimal(&ion_decimal("1.5d20")).unwrap();
         assert_eq!(format!("{d:?}"), "150000000000000000000");
         assert!(decimal(&ion_decimal("1d40")).is_err());
+        // The largest exponent a decimal takes
+        let d = decimal(&ion_decimal("7d28")).unwrap();
+        assert_eq!(format!("{d:?}"), "70000000000000000000000000000");
+    }
+
+    #[test]
+    fn bad_decimals_are_errors_not_panics() {
+        let digits_39 = "123456789012345678901234567890123456789";
+        let cases = [
+            "1d9223372036854775807".to_string(),
+            "1d-9223372036854775808".to_string(),
+            "-1d-9223372036854775808".to_string(),
+            "0d9223372036854775807".to_string(),
+            "1d100000".to_string(),
+            "1d29".to_string(),
+            format!("{digits_39}."),
+            format!("{digits_39}d0"),
+            format!("{digits_39}d-10"),
+            format!("-{digits_39}."),
+        ];
+        for text in cases {
+            let text: &'static str = Box::leak(text.into_boxed_str());
+            assert!(decimal(&ion_decimal(text)).is_err(), "{text}");
+            let mut reader = ion_reader(text);
+            let mut scratch = Scratch::default();
+            assert!(
+                read_scalar(&mut reader, &mut scratch, IonType::Decimal).is_err(),
+                "{text}"
+            );
+        }
     }
 
     fn scalar(text: &'static str) -> String {

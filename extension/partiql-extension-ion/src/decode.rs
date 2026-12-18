@@ -17,7 +17,7 @@ use crate::common::{
     TIME_PARTS_TZ_HOUR, TIME_PARTS_TZ_MINUTE,
 };
 use crate::json;
-use crate::util::decimal_from_ion_text;
+use crate::util::{check_decimal_exponent, decimal_from_ion_text};
 use std::num::NonZeroU8;
 use std::rc::Rc;
 use thiserror::Error;
@@ -281,9 +281,22 @@ where
 }
 
 fn ion_decimal_to_decimal(ion_dec: Decimal) -> Result<rust_decimal::Decimal, IonDecodeError> {
-    // ion-rs 0.18 has no exponent accessor; `json::scale` reads it without overflow
-    let exponent = json::scale(&ion_dec).map(|scale| -scale);
-    decimal_from_ion_text(exponent, || ion_dec.to_string())
+    decimal_from_ion_text(ion_decimal_exponent(&ion_dec), || ion_dec.to_string())
+}
+
+/// An ion-rs 0.18 decimal's exponent, or `None` when it can't be read. ion-rs 0.18 has no
+/// exponent accessor; `json::scale` reads it without overflow.
+fn ion_decimal_exponent(d: &Decimal) -> Option<i64> {
+    json::scale(d).map(|scale| -scale)
+}
+
+/// The Ion text of an ion-rs 0.18 decimal, for a reader that converts the decimal itself. It
+/// returns an error, and never panics, when the exponent can't be read or is above 28,
+/// `rust_decimal`'s largest scale. Such a decimal is out of range for `rust_decimal`, and ion-rs'
+/// `Display` for it can overflow.
+pub fn ion_decimal_text(d: &Decimal) -> Result<String, IonDecodeError> {
+    check_decimal_exponent(ion_decimal_exponent(d))?;
+    Ok(d.to_string())
 }
 
 struct SimpleIonValueDecoder {}

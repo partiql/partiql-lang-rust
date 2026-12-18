@@ -14,14 +14,16 @@ pub use common::Encoding;
 mod tests {
     use super::*;
     use crate::boxed_ion::BoxedIonType;
-    use crate::decode::{IonDecodeError, IonDecodeResult, IonDecoderBuilder, IonDecoderConfig};
+    use crate::decode::{
+        ion_decimal_text, IonDecodeError, IonDecodeResult, IonDecoderBuilder, IonDecoderConfig,
+    };
     use crate::encode::{IonEncodeError, IonEncoderBuilder, IonEncoderConfig};
     use itertools::Itertools;
 
     use ion_rs_old::element::writer::TextKind;
     use ion_rs_old::element::{Element, IntoAnnotatedElement};
     use ion_rs_old::types::{Bytes, Sequence, Struct};
-    use ion_rs_old::{Decimal, Int, IonType, Str, Timestamp};
+    use ion_rs_old::{Decimal, Int, IonReader, IonType, ReaderBuilder, Str, Timestamp};
 
     use crate::util::ToPartiqlValue;
     use ion_rs::{Decimal as IonDecimal, Element as IonElement};
@@ -741,6 +743,27 @@ mod tests {
             let _ = lower_boxed(&ion);
             let coefficient = i64::try_from(rng.next() >> 1).expect("63 bits");
             let _ = convert_decimal(IonDecimal::new(coefficient, exponent));
+        }
+    }
+
+    fn old_decimal(ion: &str) -> Decimal {
+        let mut reader = ReaderBuilder::new().build(ion).unwrap();
+        reader.next().unwrap();
+        reader.read_decimal().unwrap()
+    }
+
+    #[test]
+    fn ion_decimal_text_rejects_exponents_past_28() {
+        for (ion, text) in [
+            ("1.50", "1.50"),
+            ("7d28", "7d28"),
+            ("1d-100000", "1.d-100000"),
+        ] {
+            assert_eq!(ion_decimal_text(&old_decimal(ion)).unwrap(), text);
+        }
+        for ion in ["1d29", "1d9223372036854775807", "1d-9223372036854775808"] {
+            let err = ion_decimal_text(&old_decimal(ion)).expect_err(ion);
+            assert_conversion_error(ion, err);
         }
     }
 }
