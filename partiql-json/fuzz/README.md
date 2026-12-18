@@ -36,6 +36,9 @@ cargo install cargo-fuzz
   1,000,000 steps, twice on one scratch. Nothing may panic, a call fails only with a status, JSON_LIMIT_EXCEEDED or
   FEATURE_NOT_SUPPORTED, a result stays within its budget, and the second call gives the first call's answer. Its
   seed corpus is `fuzz/inputs/eval_seed`, cases of the evaluator's golden file. Run it with `-timeout=1`.
+- `fuzz_cast`: the input bytes as a string and as JSON text, cast to every `RETURNING` type. No cast may panic,
+  and a result must fit its type: a CHAR(n) has `n` code points, an integer is in range, and a DECIMAL has at most
+  `p` digits at scale `s`.
 
 `fuzz/json.dict` is a dictionary for the JSON text targets.
 

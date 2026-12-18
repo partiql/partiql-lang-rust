@@ -1,5 +1,6 @@
 //! SQL/JSON for PartiQL. EXPERIMENTAL: the API may change in any release.
 //!
+//! - [`cast`]: the cast of `JSON_VALUE ... RETURNING`, to a [`SqlJsonType`].
 //! - [`num`]: the numbers of SQL/JSON scalars, with PartiQL's arithmetic and exact comparison.
 //! - [`parse`] and [`parse_utf8`]: JSON text (RFC 8259) into an SQL/JSON item of `partiql-json-item`, as SQL:2023
 //!   §9.42, "Parsing JSON text", describes.
@@ -60,6 +61,7 @@
     )
 )]
 
+pub mod cast;
 mod error;
 mod ident;
 #[allow(clippy::all)]
@@ -71,6 +73,7 @@ pub mod path;
 mod utf16;
 mod write;
 
+pub use cast::SqlJsonType;
 pub use error::{InvalidTextReason, JsonError, JsonErrorCode, JsonLimit};
 pub use parse::{parse, parse_utf8, JsonTextParser};
 pub use write::write;

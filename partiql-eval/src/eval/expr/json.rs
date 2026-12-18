@@ -44,7 +44,8 @@ impl EvalJsonParse {
     fn parse(&self, text: &str) -> Result<Value, JsonError> {
         let item = match self.parser.try_borrow_mut() {
             Ok(mut parser) => parser.parse(text, self.unique_keys),
-            // Only a reentrant evaluation of this node finds the parser in use.
+            // Defensive: nothing else is evaluated while the parser is borrowed, so the borrow always succeeds. If
+            // a later change breaks that, a fresh parser gives the same result.
             Err(_) => partiql_json::parse(text, self.unique_keys),
         }?;
         Ok(Value::from(item))
@@ -133,7 +134,7 @@ mod tests {
         assert!(debug.contains("strict: false"), "{debug}");
     }
 
-    // A reentrant evaluation finds the parser in use and parses with a fresh one.
+    // The defensive branch: a parser in use falls back to a fresh one.
     #[test]
     fn a_parser_in_use_falls_back_to_a_fresh_one() {
         let node = node();

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-logical (EXPERIMENTAL): a new `ValueExpr::Json(JsonExpr)` holds `JSON(...)` as `JsonExpr::Parse(JsonParseExpr)`. A serialized plan may hold it ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
-- *BREAKING* partiql-ast-passes (EXPERIMENTAL): a new `AstTransformError::JsonTypeUnexpected` variant ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
+- *BREAKING* partiql-ast-passes (EXPERIMENTAL): a new `AstTransformError::JsonTypeUnexpected` variant, whose `operator` field names the operator, such as `JSON(...)` ([#900](https://github.com/partiql/partiql-lang-rust/pull/900), [#906](https://github.com/partiql/partiql-lang-rust/pull/906)).
 - *BREAKING* partiql-eval (EXPERIMENTAL): a new `EvaluationError::Json(JsonError)` variant. It is fatal when the JSON error is ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - *BREAKING* partiql-eval: `BasicContext` has a private field, so build it with `BasicContext::new` ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - *BREAKING* partiql-extension-ion (EXPERIMENTAL): in PartiQL-encoded Ion, a `$json` value decodes to `Value::Json` and encodes back, and `$json` that is not the first annotation is an error. `IonDecodeError::InvalidJson` is new.
@@ -83,12 +83,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-logical-planner, partiql-eval: EXPERIMENTAL `JSON(...)` lowers and runs on the legacy engine. A limit or a lone surrogate stops the query in both modes. The VM refuses it ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
-- partiql-logical-planner: `JSON(...)` on a known non-string type, such as `JSON(42)`, is a lowering error, as in PLK ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
+- partiql-logical-planner, partiql-eval: EXPERIMENTAL `JSON(...)` lowers and runs on the legacy engine, and the VM refuses it. A limit or a lone surrogate stops the query in both modes, and an input of a known non-string type, such as `JSON(42)`, is a lowering error, as in partiql-lang-kotlin ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - partiql-json (EXPERIMENTAL): a new crate whose `path::compile` reads an SQL/JSON path into an IR ([#894](https://github.com/partiql/partiql-lang-rust/pull/894)), and whose `parse` reads JSON text into SQL/JSON items, both with partiql-lang-kotlin's error codes, reasons and offsets, and `num`, SQL/JSON numbers with PartiQL's arithmetic and exact comparison ([#897](https://github.com/partiql/partiql-lang-rust/pull/897)). `JsonError::FunctionTypeMismatch` is a runtime input of `JSON(...)` that isn't a string ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
 - partiql-json (EXPERIMENTAL): `JsonPath::evaluate` runs an SQL/JSON path in lax and strict mode, as partiql-lang-kotlin does, with a work budget and memory caps per call ([#907](https://github.com/partiql/partiql-lang-rust/pull/907)).
 - partiql-json (EXPERIMENTAL): `write` turns an SQL/JSON item into compact JSON text, as partiql-lang-kotlin writes it, doubles included ([#899](https://github.com/partiql/partiql-lang-rust/pull/899)).
+- partiql-json (EXPERIMENTAL): `cast::json_value_cast` casts an SQL/JSON scalar to a `RETURNING` type, a `SqlJsonType`, as partiql-lang-kotlin's `JSON_VALUE` does.
 - partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
 - partiql-json-item (EXPERIMENTAL): `Ord` on SQL/JSON items, a canonical order that agrees with `==`. It is not an SQL order.
 - partiql-value: `GraphTopology` holds a graph's ids, labels, edge ends, adjacency index and order, built once per graph; read it with `SimpleGraph::topology()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
