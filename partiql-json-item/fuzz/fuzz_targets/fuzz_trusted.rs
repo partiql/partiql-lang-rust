@@ -1,6 +1,6 @@
 #![no_main]
-//! Arbitrary bytes through `from_trusted`. Every accessor, `Display`, `==`, `Hash` and `item` must return without
-//! a panic, and the iterators must stay within the input.
+//! Arbitrary bytes through `from_trusted`. Every accessor, `Display`, `==`, `cmp`, `Hash` and `item` must return
+//! without a panic, and the iterators must stay within the input.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hash;
@@ -26,6 +26,8 @@ fuzz_target!(|data: &[u8]| {
         let _ = (k.len(), m.to_string());
     }
     assert!(v == JsonView::from_trusted(data));
+    let half = JsonView::from_trusted(&data[..n / 2]);
+    let _ = (v.cmp(&half), v == half);
     v.hash(&mut DefaultHasher::new());
     let mut b = JsonBuilder::new();
     if b.item(v).is_ok() {

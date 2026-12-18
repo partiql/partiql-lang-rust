@@ -14,8 +14,8 @@ cargo install cargo-fuzz
 ## Targets
 
 - `fuzz_validate`: arbitrary bytes as a stored tape. If the validator accepts them, every accessor, `Display`,
-  `==`, `Hash` and a round trip through `to_stored` must work.
-- `fuzz_trusted`: arbitrary bytes through `JsonView::from_trusted`. Every accessor, `Display`, `==`, `Hash` and
+  `==`, `cmp`, `Hash` and a round trip through `to_stored` must work.
+- `fuzz_trusted`: arbitrary bytes through `JsonView::from_trusted`. Every accessor, `Display`, `==`, `cmp`, `Hash` and
   `JsonBuilder::item` must return without a panic, and the iterators must stay within the input.
 - `fuzz_build`: a byte script of builder calls, which must give an item that validates or a `BuildError`.
 

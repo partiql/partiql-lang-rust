@@ -9,11 +9,13 @@ use crate::MAX_DEPTH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Token<'a> {
-    /// The start of an array or object. `key` is set for an object member.
+    /// The start of an array or object. `key` is set for an object member, and `at` is where the node starts in
+    /// the walked bytes.
     Begin {
         key: Option<&'a [u8]>,
         tag: u8,
         count: u32,
+        at: usize,
     },
     /// A scalar or SQL/JSON null, as its whole node.
     Scalar {
@@ -111,11 +113,13 @@ impl<'a> Iterator for Walker<'a> {
                 remaining: c.count,
                 is_object: tag == TAG_OBJECT,
             });
+            let at = self.pos;
             self.pos += CONTAINER_HEADER;
             Some(Token::Begin {
                 key,
                 tag,
                 count: c.count,
+                at,
             })
         } else {
             self.pos += len;

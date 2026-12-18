@@ -23,6 +23,7 @@ bench = false
 [dependencies]
 partiql-common = { path = "../partiql-common", version = "0.15.*" }
 partiql-types = { path = "../partiql-types", version = "0.15.*" }
+partiql-json-item = { path = "../partiql-json-item", version = "0.15.*" }
 delegate = "0.13"
 ordered-float = "5"
 itertools = "0.14"
@@ -53,6 +54,7 @@ test-support = []
 serde = [
     "dep:serde",
     "dep:typetag",
+    "partiql-json-item/serde",
     "time/serde",
     "rust_decimal/serde-with-str",
     "rust_decimal/serde",

@@ -7,6 +7,10 @@
 //! The model follows PLK 1.9.0's `DatumJson` (`partiql-spi/src/main/java/org/partiql/spi/value/DatumJson.java`):
 //! the same 11 scalar types, no NaN or infinity, and `-0e0` stored as `0e0`.
 //!
+//! No crate release is cut while values of type JSON are partly supported, from the change that adds
+//! `partiql_value::Value::Json` until SQL refuses to compare them. Until then, `ORDER BY`, `DISTINCT` and
+//! `GROUP BY` reach this crate's `Ord` and `Hash`, which are not SQL semantics.
+//!
 //! - [`JsonBuilder`] builds an item, checking every cap before it writes.
 //! - [`JsonItem`] owns an item, and [`JsonView`] borrows one.
 //! - [`JsonView::validate`] and [`JsonItem::from_stored`] check bytes from outside in one O(n) pass.
@@ -55,15 +59,22 @@
 //!   computed DECIMAL(12,1) keeps its 12, as in PLK. PLK's matcher ignores it (`runner/util/ResultMatch.kt`), so
 //!   `==` and `Hash` skip it, and two items that differ only in precision are equal, with different bytes.
 //!
-//! # Equality
+//! # Equality and order
 //!
 //! `==` is PLK's matcher rule: the same kind, objects as multisets that count repeated keys, arrays in order,
 //! scalars by type and value, a DECIMAL by value and scale (`10.5` is not `10.50`, and `7` is not `7.0`), and a
-//! datetime by every field, offset included. `Hash` agrees with it. Neither is an SQL comparison: SQL refuses to
-//! compare values of type JSON, so a PartiQL comparison must not delegate to them.
+//! datetime by every field, offset included. `Hash` agrees with it.
 //!
-//! `==` takes O(depth) memory, unless an object of two or more members makes it rank the nodes of both items.
-//! The rank path holds about 150 bytes per node, so two large items of tiny nodes can need about 30 times their
+//! `Ord` is the canonical order, a total order that `==` agrees with: SQL/JSON null, then scalars, then arrays,
+//! then objects, as PLK's `JsonKind` numbers them. Two scalars compare by tag and then by their tape bytes, so the
+//! order inside a tag is not numeric. Arrays compare element by element, then by count. Objects compare their
+//! members sorted by key and value, then their count.
+//!
+//! None of these is an SQL comparison: SQL refuses to compare values of type JSON, so a PartiQL comparison must
+//! not delegate to them.
+//!
+//! `==` and `cmp` take O(depth) memory, unless an object of two or more members makes them rank the nodes of both
+//! items. The rank path holds 29 bytes per node, so two large items of tiny nodes can need about 6 times their
 //! size.
 //!
 //! # Bytes that were never validated
@@ -71,7 +82,8 @@
 //! [`JsonView::from_trusted`] skips validation, for bytes copied out of a valid item. On other bytes the results
 //! are unspecified, but no accessor panics or hangs, and none allocates more than a small multiple of its input:
 //!
-//! - A walk over a whole item, as in [`JsonView::elements`], [`JsonView::members`], `==`, `Hash` and `Display`,
+//! - A walk over a whole item, as in [`JsonView::elements`], [`JsonView::members`], `==`, `cmp`, `Hash` and
+//!   `Display`,
 //!   reads children in sequence. Child i+1 starts where child i ends, and each child must end inside its parent's
 //!   payload. It never follows the offset table, and it stops at the first broken rule.
 //! - Every walk stops at [`MAX_DEPTH`], so its stack holds at most 255 frames.

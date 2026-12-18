@@ -5,6 +5,7 @@ use std::hash::Hash;
 
 use rust_decimal::Decimal as RustDecimal;
 
+use crate::json::JsonItem;
 use crate::variant::Variant;
 use crate::{tuple, Bag, BindingIntoIter, BindingIter, DateTime, Graph, Interval, List, Tuple};
 use rust_decimal::prelude::FromPrimitive;
@@ -46,6 +47,9 @@ pub enum Value {
     Tuple(Box<Tuple>),
     Graph(Box<Graph>),
     Variant(Box<Variant>),
+    /// A value of type JSON: one SQL/JSON item. EXPERIMENTAL. SQL/JSON null is not `NULL`, and an array is not
+    /// a sequence.
+    Json(Box<JsonItem>),
 }
 
 impl Value {
@@ -335,6 +339,7 @@ impl Debug for Value {
             Value::Tuple(t) => Debug::fmt(&t, f),
             Value::Graph(g) => Debug::fmt(&g, f),
             Value::Variant(v) => Debug::fmt(&v, f),
+            Value::Json(j) => Debug::fmt(&j, f),
         }
     }
 }
@@ -468,6 +473,11 @@ impl Ord for Value {
             (_, Value::Graph(_)) => Ordering::Greater,
 
             (Value::Variant(l), Value::Variant(r)) => l.cmp(r),
+            (Value::Variant(_), _) => Ordering::Less,
+            (_, Value::Variant(_)) => Ordering::Greater,
+
+            // The item's canonical order, which is not an SQL order: SQL refuses to compare JSON.
+            (Value::Json(l), Value::Json(r)) => l.cmp(r),
         }
     }
 }
@@ -634,6 +644,13 @@ impl From<Graph> for Value {
     #[inline]
     fn from(g: Graph) -> Self {
         Value::Graph(Box::new(g))
+    }
+}
+
+impl From<JsonItem> for Value {
+    #[inline]
+    fn from(j: JsonItem) -> Self {
+        Value::Json(Box::new(j))
     }
 }
 
