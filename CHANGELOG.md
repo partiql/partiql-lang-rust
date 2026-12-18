@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-parser: an unquoted `json(x)` with one argument is now the `JSON(...)` operator. Write `"json"(x)` to call a function named `json` ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
+- *BREAKING* partiql-parser: a window call `json(a, b) OVER w` is now a syntax error. Write `"json"(a, b) OVER w` ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
+- *BREAKING* partiql-ast: a new `Expr::Json` variant holds `JSON(...)` (`JsonExpr::Parse`). A serialized AST may hold it ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
+- partiql-ast: the pretty printer writes `"json"` for a call of `json` with one argument, and in window and aggregate calls, so it reads back as a call ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
 - *BREAKING* partiql-value: `SimpleGraph` is a shared `GraphTopology` plus one payload per element, with private fields. Read it with `topology()`, `payload(elem)` and `payloads()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - *BREAKING* partiql-value: `GNodeId` and `GEdgeId` hold a private `u32`, not a public `usize`. Use `new(u32)` and `index()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - *BREAKING* partiql-value: `GLabelId(pub Spur)` and `GLabels` are replaced by `GLabelId(u32)` and the topology's sorted label table (`labels`, `label_id`, `label_name`) ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
@@ -71,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names; lowering reports not yet implemented ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
 - partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
 - partiql-value: `GraphTopology` holds a graph's ids, labels, edge ends, adjacency index and order, built once per graph; read it with `SimpleGraph::topology()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-value: `GraphBuilder<P>` builds graphs of any payload type that implements `GraphPayload`, and rejects one past a `u32` limit with `GraphBuildError::TooLarge` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
