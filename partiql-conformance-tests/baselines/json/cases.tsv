@@ -470,11 +470,11 @@ fail/static-analysis/primitives/json.ion	json static analysis JSON_SCALAR reject
 fail/static-analysis/primitives/json.ion	json static analysis JSON_VALUE rejects an INT	-	static-fail	not-run	-	-	pass	pass	plr-accidental
 fail/static-analysis/primitives/json.ion	json static analysis is_valid_json rejects an INT	-	static-fail	not-run	-	-	pass	pass	plr-accidental
 fail/static-analysis/primitives/json.ion	json static analysis CAST rejects a STRING to JSON	-	static-fail	not-run	-	-	pass	pass	plr-accidental
-fail/static-analysis/primitives/json.ion	json static analysis CAST rejects JSON to STRING	-	static-fail	not-run	-	-	pass	pass	plr-accidental
-fail/static-analysis/primitives/json.ion	json static analysis COALESCE rejects JSON with a STRING	-	static-fail	not-run	-	-	pass	pass	plr-accidental
-fail/static-analysis/primitives/json.ion	json static analysis CASE rejects JSON with a STRING	-	static-fail	not-run	-	-	pass	pass	plr-accidental
-fail/static-analysis/primitives/json.ion	json static analysis NULLIF rejects JSON with a STRING	-	static-fail	not-run	-	-	pass	pass	plr-accidental
-fail/static-analysis/primitives/json.ion	json static analysis UNION ALL rejects a JSON column and a STRING column	-	static-fail	not-run	-	-	pass	pass	plr-accidental
-fail/static-analysis/primitives/json.ion	json static analysis SUM rejects JSON	-	static-fail	not-run	-	-	pass	pass	plr-accidental
+fail/static-analysis/primitives/json.ion	json static analysis CAST rejects JSON to STRING	-	static-fail	not-run	-	-	fail	fail	plk-parity-drop
+fail/static-analysis/primitives/json.ion	json static analysis COALESCE rejects JSON with a STRING	-	static-fail	not-run	-	-	fail	fail	plk-parity-drop
+fail/static-analysis/primitives/json.ion	json static analysis CASE rejects JSON with a STRING	-	static-fail	not-run	-	-	fail	fail	plk-parity-drop
+fail/static-analysis/primitives/json.ion	json static analysis NULLIF rejects JSON with a STRING	-	static-fail	not-run	-	-	fail	fail	plk-parity-drop
+fail/static-analysis/primitives/json.ion	json static analysis UNION ALL rejects a JSON column and a STRING column	-	static-fail	not-run	-	-	fail	fail	plk-parity-drop
+fail/static-analysis/primitives/json.ion	json static analysis SUM rejects JSON	-	static-fail	not-run	-	-	fail	fail	plk-parity-drop
 fail/static-analysis/primitives/json.ion	json static analysis JSON_QUERY rejects OMIT QUOTES with RETURNING JSON	-	static-fail	not-run	-	-	pass	pass	plr-accidental
 fail/static-analysis/primitives/json.ion	json static analysis JSON_QUERY rejects a quotes clause after WITH WRAPPER	-	static-fail	not-run	-	-	pass	pass	plr-accidental

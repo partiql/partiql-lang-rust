@@ -1,13 +1,12 @@
-//! Lowering of JSON operators, and the checks on types that lowering knows (EXPERIMENTAL).
+//! Lowering of JSON operators (EXPERIMENTAL).
 //!
 //! PLR has no typer in the pipeline, so lowering decides when an expression's type is known ([`known_type`]). A
-//! JSON operator's input of a known type that it doesn't take is a compile error, as in PLK. So is an operator that
-//! mixes a value of type JSON with a value of another known type, as the partiql-tests JSON cases require.
+//! JSON operator's input of a known type that it doesn't take is a compile error, as in PLK.
 
 use partiql_ast::ast;
 use partiql_ast_passes::error::AstTransformError;
 use partiql_logical as logical;
-use partiql_logical::{BinaryOp, BindingsOp, CallName, Lit, OpId, Type, UnaryOp, ValueExpr};
+use partiql_logical::{BinaryOp, CallName, Lit, Type, UnaryOp, ValueExpr};
 use partiql_value::DateTime;
 
 use super::scope::Cx;
@@ -157,25 +156,6 @@ fn wider(l: &'static str, r: &'static str) -> &'static str {
     }
 }
 
-/// The message when `site` mixes JSON with `other`, a known type that isn't JSON. SQL:2023 §9.5 needs every input
-/// to be JSON when one is.
-fn mixed(site: &str, other: Known) -> AstTransformError {
-    AstTransformError::JsonTypeMismatch(format!(
-        "{site} mixes a value of type JSON with a value of type {}: if one is JSON, every one must be JSON",
-        other.name()
-    ))
-}
-
-/// The first known type that isn't JSON among `exprs`, if one of them is known to be JSON.
-fn mixes_json<'e>(exprs: impl IntoIterator<Item = &'e ValueExpr>) -> Option<Known> {
-    let types: Vec<Known> = exprs.into_iter().filter_map(known_type).collect();
-    if types.contains(&Known::Json) {
-        types.into_iter().find(|t| *t != Known::Json)
-    } else {
-        None
-    }
-}
-
 impl Lowerer<'_> {
     /// Lowers `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])`. An input of a known type that isn't a
     /// string is TYPE_UNEXPECTED. It is reported, and lowering goes on with MISSING in its place.
@@ -195,96 +175,6 @@ impl Lowerer<'_> {
                 )))
             }
             _ => Err(super::nyi("JSON operator")),
-        }
-    }
-
-    /// Reports a `CAST` of a value of type JSON. JSON has no CAST to another type: SQL:2023 §6.13 allows a CAST
-    /// from JSON only to JSON, and PLR has no JSON target type yet. `CAST(x AS ANY)` is not checked.
-    pub(super) fn check_json_cast(&mut self, cast: &ValueExpr) {
-        if let ValueExpr::CastExpr(c) = cast {
-            if known_type(&c.expr) == Some(Known::Json) && c.as_type != Type::AnyType {
-                self.errors.push(AstTransformError::JsonTypeMismatch(
-                    "a value of type JSON has no CAST to another type".to_string(),
-                ));
-            }
-        }
-    }
-
-    /// Reports a `COALESCE`, `NULLIF` or `CASE` whose inputs or results mix JSON with another known type.
-    pub(super) fn check_json_mix(&mut self, expr: &ValueExpr) {
-        let found = match expr {
-            ValueExpr::CoalesceExpr(c) => mixes_json(&c.elements).map(|t| ("COALESCE", t)),
-            ValueExpr::NullIfExpr(n) => {
-                mixes_json([n.lhs.as_ref(), n.rhs.as_ref()]).map(|t| ("NULLIF", t))
-            }
-            ValueExpr::SimpleCase(c) => {
-                let results = c.cases.iter().map(|(_, then)| then.as_ref());
-                mixes_json(results.chain(c.default.as_deref())).map(|t| ("CASE", t))
-            }
-            ValueExpr::SearchedCase(c) => {
-                let results = c.cases.iter().map(|(_, then)| then.as_ref());
-                mixes_json(results.chain(c.default.as_deref())).map(|t| ("CASE", t))
-            }
-            _ => None,
-        };
-        if let Some((site, other)) = found {
-            self.errors.push(mixed(site, other));
-        }
-    }
-
-    /// Reports `SUM` or `AVG` of a value of type JSON. A numeric aggregate doesn't take JSON.
-    pub(super) fn check_json_aggregate(&mut self, func: &logical::AggFunc, arg: &ValueExpr) {
-        let name = match func {
-            logical::AggFunc::AggSum => "SUM",
-            logical::AggFunc::AggAvg => "AVG",
-            _ => return,
-        };
-        if known_type(arg) == Some(Known::Json) {
-            self.errors
-                .push(AstTransformError::JsonTypeMismatch(format!(
-                    "{name} does not take a value of type JSON"
-                )));
-        }
-    }
-
-    /// Reports a set operation whose sides give a column of type JSON and a column of another known type under the
-    /// same name, or, for `SELECT VALUE`, values of those types. `lhs` and `rhs` are the sides' last operators.
-    pub(super) fn check_json_set_op(&mut self, lhs: OpId, rhs: OpId) {
-        let (Some(lhs), Some(rhs)) = (self.projection(lhs), self.projection(rhs)) else {
-            return;
-        };
-        let other = match (lhs, rhs) {
-            (BindingsOp::Project(l), BindingsOp::Project(r)) => {
-                l.exprs.iter().find_map(|(name, l_expr)| {
-                    let (_, r_expr) = r.exprs.iter().find(|(r_name, _)| r_name == name)?;
-                    mixes_json([l_expr, r_expr])
-                })
-            }
-            (BindingsOp::ProjectValue(l), BindingsOp::ProjectValue(r)) => {
-                mixes_json([&l.expr, &r.expr])
-            }
-            _ => None,
-        };
-        if let Some(other) = other {
-            self.errors.push(mixed("a set operation", other));
-        }
-    }
-
-    /// The `SELECT` projection that ends at `id`, through any `DISTINCT`, `ORDER BY` or `LIMIT` after it.
-    fn projection(&self, mut id: OpId) -> Option<&BindingsOp> {
-        loop {
-            match self.plan.operator(id)? {
-                op @ (BindingsOp::Project(_) | BindingsOp::ProjectValue(_)) => return Some(op),
-                BindingsOp::Distinct | BindingsOp::LimitOffset(_) | BindingsOp::OrderBy(_) => {
-                    id = self
-                        .plan
-                        .flows()
-                        .iter()
-                        .find(|(_, dst, _)| *dst == id)
-                        .map(|(src, _, _)| *src)?;
-                }
-                _ => return None,
-            }
         }
     }
 }
@@ -426,45 +316,17 @@ mod tests {
         );
     }
 
-    // The partiql-tests cases in fail/static-analysis/primitives/json.ion.
+    // PLK 1.9.0 compiles these, so PLR does too. The partiql-tests cases in fail/static-analysis/primitives/json.ion
+    // that expect them to fail wait for PLK.
     #[test]
-    fn mixing_json_with_another_known_type_is_a_compile_error() {
+    fn json_mixed_with_other_types_lowers_as_in_plk() {
         for text in [
             "CAST(JSON('1') AS STRING)",
-            "CAST(JSON('1') AS INT)",
             "COALESCE(JSON('null'), 'none')",
-            "COALESCE(NULL, 1, JSON('null'))",
             "CASE WHEN true THEN JSON('1') ELSE 'a' END",
-            "CASE x WHEN 1 THEN 2 WHEN 3 THEN JSON('1') END",
             "NULLIF(JSON('1'), 'a')",
             "SELECT JSON('1') AS a FROM <<1>> AS x UNION ALL SELECT 'a' AS a FROM <<1>> AS y",
-            "SELECT DISTINCT JSON('1') AS a FROM <<1>> AS x OUTER UNION SELECT 1 AS a FROM <<1>> AS y",
-            "SELECT VALUE JSON('1') FROM <<1>> AS x OUTER INTERSECT SELECT VALUE 'a' FROM <<1>> AS y",
             "SELECT SUM(JSON('1')) AS s FROM <<1>> AS x",
-            "SELECT AVG(JSON('1')) AS s FROM <<1>> AS x",
-        ] {
-            let errs = errors(text);
-            assert_matches!(
-                errs.as_slice(),
-                [AstTransformError::JsonTypeMismatch(_)],
-                "{text}: {errs:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn json_with_json_null_or_an_unknown_type_lowers() {
-        for text in [
-            "CAST(JSON('1') AS ANY)",
-            "COALESCE(JSON('null'), NULL, MISSING)",
-            "COALESCE(JSON('null'), x)",
-            "COALESCE(JSON('null'), JSON('1'))",
-            "CASE WHEN true THEN JSON('1') ELSE JSON('2') END",
-            "CASE WHEN JSON('1') = x THEN 1 ELSE 2 END",
-            "NULLIF(JSON('1'), x)",
-            "SELECT JSON('1') AS a FROM <<1>> AS x UNION ALL SELECT 'a' AS b FROM <<1>> AS y",
-            "SELECT JSON('1') AS a FROM <<1>> AS x UNION ALL SELECT y.v AS a FROM <<1>> AS y",
-            "SELECT COUNT(JSON('1')) AS c, MAX(JSON('1')) AS m FROM <<1>> AS x",
         ] {
             lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
         }

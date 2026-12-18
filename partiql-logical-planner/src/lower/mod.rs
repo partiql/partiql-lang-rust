@@ -194,7 +194,6 @@ impl<'a> Lowerer<'a> {
                 let bag_op = &bag_op.node;
                 let lhs = self.lower_query(&bag_op.lhs.node, outer)?;
                 let rhs = self.lower_query(&bag_op.rhs.node, outer)?;
-                self.check_json_set_op(lhs, rhs);
                 let op = match bag_op.bag_op {
                     BagOperator::Union => logical::BagOperator::Union,
                     BagOperator::Except => logical::BagOperator::Except,

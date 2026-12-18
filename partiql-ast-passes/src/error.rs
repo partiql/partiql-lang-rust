@@ -68,11 +68,6 @@ pub enum AstTransformError {
         expected: Vec<&'static str>,
     },
 
-    /// An operator mixes a value of type JSON with a value of another type that lowering knows, or takes a value
-    /// of type JSON that it doesn't accept, as in `COALESCE(JSON('1'), 'a')` or `SUM(JSON('1'))` (EXPERIMENTAL).
-    #[error("{0}")]
-    JsonTypeMismatch(String),
-
     /// Some other error; likely from a plugin
     #[error(transparent)]
     Other(Box<dyn Error>),

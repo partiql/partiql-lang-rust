@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-logical (EXPERIMENTAL): a new `ValueExpr::Json(JsonExpr)` holds `JSON(...)` as `JsonExpr::Parse(JsonParseExpr)`. A serialized plan may hold it.
-- *BREAKING* partiql-ast-passes (EXPERIMENTAL): new `AstTransformError::JsonTypeUnexpected` and `AstTransformError::JsonTypeMismatch` variants.
+- *BREAKING* partiql-ast-passes (EXPERIMENTAL): a new `AstTransformError::JsonTypeUnexpected` variant.
 - *BREAKING* partiql-eval (EXPERIMENTAL): a new `EvaluationError::Json(JsonError)` variant. It is fatal when the JSON error is.
 - *BREAKING* partiql-eval: `BasicContext` has a private field, so build it with `BasicContext::new`.
 - *BREAKING* partiql-json (EXPERIMENTAL): new `JsonError::FunctionTypeMismatch` and `JsonErrorCode::FunctionTypeMismatch` for a runtime input of `JSON(...)` that isn't a string.
@@ -84,7 +84,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - partiql-logical-planner, partiql-eval: EXPERIMENTAL `JSON(...)` lowers and runs on the legacy engine. A limit or a lone surrogate stops the query in both modes. The VM refuses it.
-- partiql-logical-planner: `JSON(...)` on a known non-string type is a lowering error, and so is mixing `JSON(...)` with another known type in `CAST`, `COALESCE`, `CASE`, `NULLIF`, a set operation, `SUM` or `AVG`.
+- partiql-logical-planner: `JSON(...)` on a known non-string type, such as `JSON(42)`, is a lowering error, as in PLK.
 - partiql-json (EXPERIMENTAL): a new crate whose `path::compile` reads an SQL/JSON path into an IR ([#894](https://github.com/partiql/partiql-lang-rust/pull/894)), and whose `parse` reads JSON text into SQL/JSON items, both with partiql-lang-kotlin's error codes, reasons and offsets.
 - partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
 - partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
