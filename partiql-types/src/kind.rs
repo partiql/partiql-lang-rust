@@ -86,6 +86,7 @@ pub enum ShapeKind {
     /// `MAP<k,v>`: [`Static::Map`].
     Map,
     /// `JSON`: [`Static::Json`]. Last, because [`ShapeKind::ALL`] is indexed by discriminant.
+    /// EXPERIMENTAL: see [`Static::Json`].
     Json,
 }
 

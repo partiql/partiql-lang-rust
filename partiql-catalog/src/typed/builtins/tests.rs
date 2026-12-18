@@ -58,6 +58,7 @@ fn r(shape: &PartiqlShape) -> String {
         Static::Struct(st) if st.is_closed() => "ROW".into(),
         Static::Struct(_) => "STRUCT".into(),
         Static::Variant(_) => "VARIANT".into(),
+        Static::Json => "JSON".into(),
         other => format!("{other:?}"),
     };
     let p = s.params();
@@ -1605,6 +1606,27 @@ fn more_widening_and_absent_operands() {
             (&[bag(), u()], "(lhs: BAG<DYNAMIC>, rhs: UNKNOWN) -> BOOL"),
         ],
     );
+}
+
+/// A comparison with one absent operand takes any other kind, `JSON` too. Two operands of
+/// type `JSON`, or `JSON` with any other kind, have no instance.
+#[test]
+fn json_compares_only_with_an_absent_operand() {
+    let json = || PartiqlShape::of(Static::Json);
+    for name in ["lt", "lte", "gt", "gte"] {
+        let cmp = one(name, true);
+        check(
+            &cmp,
+            &[
+                (&[u(), json()], "(lhs: UNKNOWN, rhs: JSON) -> BOOL"),
+                (&[json(), u()], "(lhs: JSON, rhs: UNKNOWN) -> BOOL"),
+                (&[json(), json()], "NONE"),
+                (&[json(), string()], "NONE"),
+                (&[string(), json()], "NONE"),
+                (&[json(), integer()], "NONE"),
+            ],
+        );
+    }
 }
 
 #[test]

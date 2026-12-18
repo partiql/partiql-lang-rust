@@ -9,6 +9,7 @@ use partiql_ir::{
 };
 use partiql_types::{
     PartiqlShape, PartiqlShapeBuilder, Static, StructConstraint, StructField, StructType,
+    VariantType,
 };
 use partiql_value::json::JsonBuilder;
 use partiql_value::Value;
@@ -436,7 +437,6 @@ fn rejects_a_dynamic_map_key() {
 /// cast to another encoding does not (the encoding takes part in equality).
 #[test]
 fn cast_check_compares_shapes_not_their_construction() {
-    use partiql_types::VariantType;
     let fields = || vec![StructField::new("a", int())];
     let row_fwd = b().new_struct(StructType::new_row(fields()));
     let row_rev = b().new_struct(StructType::new(
@@ -1250,10 +1250,29 @@ fn accepts_literals_typed_more_broadly() {
         ),
         Rex::lit(s(Static::Json), json_value()),
         Rex::lit(dynamic(), json_value()),
+        // A VARIANT may hold any value, a value of type JSON too.
+        Rex::lit(s(Static::Variant(VariantType::new("json"))), json_value()),
     ];
     assert_eq!(
         validate(&Plan::query(Rex::array(array_of_dynamic(), nodes))),
         Ok(())
+    );
+}
+
+/// A union may hold any literal, a value of type JSON too: the only violation is the union.
+#[test]
+fn a_json_literal_typed_as_a_union_is_only_a_union_violation() {
+    let union = b().any_of([s(Static::Json), string()]);
+    let plan = Plan::query(Rex::array(
+        array_of_dynamic(),
+        vec![Rex::lit(union, json_value())],
+    ));
+    assert_eq!(
+        kinds(&plan),
+        [(
+            "action.rex.values[0].type".to_string(),
+            ViolationKind::AnyOf
+        )]
     );
 }
 

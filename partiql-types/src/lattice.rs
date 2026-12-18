@@ -343,8 +343,8 @@ impl SqlTypeFamily {
 /// A cast is either allowed or not. Only `UNKNOWN`, `VARIANT` and `DYNAMIC` cast to `DYNAMIC`.
 ///
 /// `JSON` casts to nothing. `CHAR`, `VARCHAR`, `STRING` and `CLOB` still cast to `JSON` here,
-/// since they cast to every kind but six. Even so, `CAST(x AS JSON)` fails: the planner refuses
-/// it before it reads this table.
+/// since they cast to every kind but six. No `CAST` can name `JSON` as its target type yet, so
+/// no query reaches these entries.
 ///
 /// Known limits, kept as they are for now: `BLOB` casts to nothing, not even to `BLOB`, and
 /// `DATE` casts to `TIMEZ` but not to `TIME`. SQL:2023 6.13 SR 7 allows `BLOB` to `BLOB` and
@@ -413,6 +413,8 @@ pub fn can_cast(operand: ShapeKind, target: ShapeKind) -> bool {
         | K::Real
         | K::Double => BOOL_AND_NUMBERS,
         // Every kind except `BLOB`, `UNKNOWN`, `DYNAMIC`, `ARRAY`, `BAG`, `ROW`.
+        // TODO: decide whether text casts to `JSON` when a `CAST` can name `JSON` as its target.
+        // The evaluator has no cast to `JSON`.
         K::Char | K::String | K::Varchar | K::Clob => {
             return !matches!(
                 target,

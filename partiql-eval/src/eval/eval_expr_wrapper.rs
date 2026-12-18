@@ -830,6 +830,8 @@ mod tests {
     }
 
     /// No other static type accepts a value of type JSON, not even a string or a struct.
+    /// `VARIANT` refuses it too, as it refuses every value that is not a variant. The plan
+    /// validator in `partiql-ir` is looser: a `VARIANT` literal there may hold any value.
     #[test]
     fn other_types_refuse_a_value_of_type_json() {
         for ty in [
