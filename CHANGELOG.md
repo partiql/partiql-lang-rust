@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-logical (EXPERIMENTAL): a new `ValueExpr::Json(JsonExpr)` holds `JSON(...)` as `JsonExpr::Parse(JsonParseExpr)`. A serialized plan may hold it ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
-- *BREAKING* partiql-ast-passes (EXPERIMENTAL): a new `AstTransformError::JsonTypeUnexpected` variant, whose `operator` field names the operator, such as `JSON(...)` ([#900](https://github.com/partiql/partiql-lang-rust/pull/900), [#905](https://github.com/partiql/partiql-lang-rust/pull/905)).
+- *BREAKING* partiql-ast-passes (EXPERIMENTAL): a new `AstTransformError::JsonTypeUnexpected` variant, whose `operator` field names the operator, such as `JSON(...)` ([#900](https://github.com/partiql/partiql-lang-rust/pull/900), [#906](https://github.com/partiql/partiql-lang-rust/pull/906)).
 - *BREAKING* partiql-eval (EXPERIMENTAL): a new `EvaluationError::Json(JsonError)` variant. It is fatal when the JSON error is ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - *BREAKING* partiql-eval: `BasicContext` has a private field, so build it with `BasicContext::new` ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - *BREAKING* partiql-extension-ion (EXPERIMENTAL): in PartiQL-encoded Ion, a `$json` value decodes to `Value::Json` and encodes back, and `$json` that is not the first annotation is an error. `IonDecodeError::InvalidJson` is new.
