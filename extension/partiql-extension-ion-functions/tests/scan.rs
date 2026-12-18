@@ -189,3 +189,23 @@ fn custom_ion_passthrough_bad_text() {
     // This test is expected to result in an error due to an unclosed SExp
     ion_scan_range_over("ion_passthrough_test.bad.ion", "ion_data.data");
 }
+
+#[test]
+fn custom_ion_read_data_error_inside_a_container() {
+    // The second value holds an integer too large to read, inside a list. It reads as an error, and reading goes
+    // on with the third value, not with the rest of the list.
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("resources/test/read_ion_data_error.ion");
+    let path = path.as_path().display();
+
+    let query = format!("SELECT fel.Program FROM read_ion('{path}') AS fel");
+    let (out, errs) = evaluate_with_ion_scan(&query, &None);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    let expected: Value = bag![
+        tuple![("Program", "p1")],
+        tuple![],
+        tuple![("Program", "p3")]
+    ]
+    .into();
+    assert_eq!(out, expected);
+}

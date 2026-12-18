@@ -111,10 +111,10 @@ impl IonDecoderBuilder {
     ) -> Result<IonValueIter<'a>, IonDecodeError> {
         let decoder = SimpleIonValueDecoder {};
         let inner: Box<dyn Iterator<Item = IonDecodeResult>> = match self.config.mode {
-            crate::Encoding::Ion => Box::new(IonValueIterInner { reader, decoder }),
+            crate::Encoding::Ion => Box::new(IonValueIterInner::new(reader, decoder)),
             crate::Encoding::PartiqlEncodedAsIon => {
                 let decoder = PartiqlEncodedIonValueDecoder { inner: decoder };
-                Box::new(IonValueIterInner { reader, decoder })
+                Box::new(IonValueIterInner::new(reader, decoder))
             }
         };
 
@@ -129,6 +129,10 @@ impl Default for IonDecoderBuilder {
 }
 
 /// An Iterator over [`IonDecodeResult`] corresponding to the decoded top-level Ion stream values.
+///
+/// When a top-level value fails to decode, the iterator returns the error for that value and goes on with the next
+/// top-level value. An error from the Ion reader itself, an [`IonDecodeError::IonReaderError`], ends the stream,
+/// because the reader can't go on past it.
 pub struct IonValueIter<'a> {
     inner: Box<dyn Iterator<Item = IonDecodeResult> + 'a>,
 }
@@ -154,6 +158,42 @@ where
 {
     reader: R,
     decoder: D,
+    /// The stream has ended, after an error the reader can't go on past.
+    done: bool,
+    /// An error to return on the next call, after which the stream ends.
+    pending: Option<IonDecodeError>,
+}
+
+impl<D, R> IonValueIterInner<D, R>
+where
+    D: IonValueDecoder<R>,
+    R: IonReader<Item = StreamItem, Symbol = Symbol>,
+{
+    fn new(reader: R, decoder: D) -> Self {
+        Self {
+            reader,
+            decoder,
+            done: false,
+            pending: None,
+        }
+    }
+
+    /// Puts the reader back at the top level after the top-level value failed to decode with `err`. A value can
+    /// fail at any depth inside its containers, and the decoders don't step out on an error, so the next value
+    /// would come from inside the failed one. An error from the reader ends the stream instead: the reader returns
+    /// it again on every later call.
+    fn recover(&mut self, err: &IonDecodeError) {
+        if matches!(err, IonDecodeError::IonReaderError(_)) {
+            self.done = true;
+            return;
+        }
+        while self.reader.depth() > 0 {
+            if let Err(e) = self.reader.step_out() {
+                self.pending = Some(e.into());
+                return;
+            }
+        }
+    }
 }
 
 impl<D, R> Iterator for IonValueIterInner<D, R>
@@ -164,12 +204,23 @@ where
     type Item = IonDecodeResult;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.reader.next() {
-            Ok(StreamItem::Value(typ)) => Some(self.decoder.decode_value(&mut self.reader, typ)),
-            Ok(StreamItem::Null(_)) => Some(self.decoder.decode_null(&mut self.reader)),
-            Ok(StreamItem::Nothing) => None,
-            Err(e) => Some(Err(e.into())),
+        if let Some(err) = self.pending.take() {
+            self.done = true;
+            return Some(Err(err));
         }
+        if self.done {
+            return None;
+        }
+        let result = match self.reader.next() {
+            Ok(StreamItem::Value(typ)) => self.decoder.decode_value(&mut self.reader, typ),
+            Ok(StreamItem::Null(_)) => self.decoder.decode_null(&mut self.reader),
+            Ok(StreamItem::Nothing) => return None,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(err) = &result {
+            self.recover(err);
+        }
+        Some(result)
     }
 }
 #[inline]
