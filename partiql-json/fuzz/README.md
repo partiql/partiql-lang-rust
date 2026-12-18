@@ -32,6 +32,9 @@ cargo install cargo-fuzz
 - `fuzz_num_ops`: two numbers from the input bytes, then every arithmetic operator, unary minus, the comparison,
   the conversions to and from DOUBLE PRECISION, and `Dec::fit`. None may panic, a DECIMAL result has at most 38
   digits, the comparison is antisymmetric, and a double's shortest decimal reads back as the same double.
+- `fuzz_cast`: the input bytes as a string and as JSON text, cast to every `RETURNING` type. No cast may panic,
+  and a result must fit its type: a CHAR(n) has `n` code points, an integer is in range, and a DECIMAL has at most
+  `p` digits at scale `s`.
 
 `fuzz/json.dict` is a dictionary for the JSON text targets.
 

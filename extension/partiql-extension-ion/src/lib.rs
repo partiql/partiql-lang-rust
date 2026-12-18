@@ -14,14 +14,16 @@ pub use common::Encoding;
 mod tests {
     use super::*;
     use crate::boxed_ion::BoxedIonType;
-    use crate::decode::{IonDecodeError, IonDecodeResult, IonDecoderBuilder, IonDecoderConfig};
+    use crate::decode::{
+        ion_decimal_exponent, IonDecodeError, IonDecodeResult, IonDecoderBuilder, IonDecoderConfig,
+    };
     use crate::encode::{IonEncodeError, IonEncoderBuilder, IonEncoderConfig};
     use itertools::Itertools;
 
     use ion_rs_old::element::writer::TextKind;
     use ion_rs_old::element::{Element, IntoAnnotatedElement};
     use ion_rs_old::types::{Bytes, Sequence, Struct};
-    use ion_rs_old::{Decimal, Int, IonType, Str, Timestamp};
+    use ion_rs_old::{Decimal, Int, IonReader, IonType, ReaderBuilder, Str, Timestamp};
 
     use crate::util::ToPartiqlValue;
     use ion_rs::{Decimal as IonDecimal, Element as IonElement};
@@ -741,6 +743,25 @@ mod tests {
             let _ = lower_boxed(&ion);
             let coefficient = i64::try_from(rng.next() >> 1).expect("63 bits");
             let _ = convert_decimal(IonDecimal::new(coefficient, exponent));
+        }
+    }
+
+    fn old_decimal(ion: &str) -> Decimal {
+        let mut reader = ReaderBuilder::new().build(ion).unwrap();
+        reader.next().unwrap();
+        reader.read_decimal().unwrap()
+    }
+
+    #[test]
+    fn ion_decimal_exponent_reads_every_exponent_but_the_lowest() {
+        for (ion, exponent) in [
+            ("1.50", Some(-2)),
+            ("7d28", Some(28)),
+            ("0d9223372036854775807", Some(i64::MAX)),
+            ("1d-9223372036854775807", Some(i64::MIN + 1)),
+            ("1d-9223372036854775808", None),
+        ] {
+            assert_eq!(ion_decimal_exponent(&old_decimal(ion)), exponent, "{ion}");
         }
     }
 }
