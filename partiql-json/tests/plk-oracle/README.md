@@ -23,3 +23,23 @@ javac -d /tmp/oracle -cp "$CP" PlkPathOracle.java
 java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.path.PlkPathOracle < /tmp/paths.hex > /tmp/answers.hex
 python3 build_golden.py /tmp/paths.hex /tmp/answers.hex > ../data/reader_golden.tsv
 ```
+
+# The writer's double oracle
+
+`../data/double_cases.tsv` and `../data/double_random.txt` hold PLK 1.9.0's JSON text for doubles, from its own
+`JsonTextWriter`. `../writer_golden.rs` checks that PLR writes the same text. `double_cases.tsv` has one
+`bits <tab> text` line per chosen double: zeros, the extremes, every power of two, the double nearest each power of
+ten and its neighbors, and doubles whose two nearest 17-digit decimals tie. `double_random.txt` has one text per line
+for 100,000 doubles from random bits, then 10,000 from [2^50, 2^51). Its bits come from SplitMix64 with seed 6, and
+the test makes them again.
+
+To make the files again, with `$CP` as above:
+
+```sh
+javac -d /tmp/oracle -cp "$CP" PlkDoubleOracle.java
+java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.PlkDoubleOracle cases > ../data/double_cases.tsv
+java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.PlkDoubleOracle random > ../data/double_random.txt
+```
+
+PLK's digits don't depend on the JDK version: `NumberUtils.decimalOf` finds them with `BigDecimal`, not
+`Double.toString`.
