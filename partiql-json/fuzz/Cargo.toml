@@ -19,6 +19,9 @@ features = ["serde"]
 [dependencies.serde_json]
 version = "1"
 
+[dependencies.num-bigint]
+version = "0.4"
+
 # Prevent this from interfering with workspaces
 [workspace]
 members = ["."]
@@ -26,5 +29,11 @@ members = ["."]
 [[bin]]
 name = "fuzz_path_compile"
 path = "fuzz_targets/fuzz_path_compile.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_num_ops"
+path = "fuzz_targets/fuzz_num_ops.rs"
 test = false
 doc = false

@@ -1,5 +1,6 @@
 //! SQL/JSON for PartiQL. EXPERIMENTAL: the API may change in any release.
 //!
+//! - [`num`]: the numbers of SQL/JSON scalars, with PartiQL's arithmetic and exact comparison.
 //! - [`path`]: the SQL/JSON path language of SQL:2023 §9.45 and §9.46, compiled to an IR.
 //!
 //! PLK (partiql-lang-kotlin) 1.9.0 is the reference for every behavior here. Untrusted input never panics: the crate forbids `unsafe`,
@@ -19,4 +20,5 @@
     )
 )]
 
+pub mod num;
 pub mod path;
