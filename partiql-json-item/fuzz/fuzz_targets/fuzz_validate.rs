@@ -1,7 +1,8 @@
 #![no_main]
-//! Arbitrary bytes as a stored tape. If the validator accepts them, every accessor, `Display`, `==`, `Hash` and
-//! a round trip through `to_stored` must work.
+//! Arbitrary bytes as a stored tape. If the validator accepts them, every accessor, `Display`, `==`, `cmp`, `Hash`
+//! and a round trip through `to_stored` must work.
 
+use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -32,6 +33,7 @@ fuzz_target!(|data: &[u8]| {
     walk(&item);
     let back = JsonItem::from_stored(&item.to_stored()).expect("round trip");
     assert_eq!(item, back);
+    assert_eq!(item.cmp(&back), Ordering::Equal);
     let (mut h1, mut h2) = (DefaultHasher::new(), DefaultHasher::new());
     item.hash(&mut h1);
     back.hash(&mut h2);

@@ -29,6 +29,8 @@ impl PrettyDoc for Value {
             Value::Tuple(inner) => inner.as_ref().pretty_doc(arena),
             Value::Graph(inner) => inner.pretty_doc(arena),
             Value::Variant(inner) => inner.pretty_doc(arena),
+            // The `$json` Ion form. The JSON text writer is in `partiql-json`, which this crate can't use.
+            Value::Json(inner) => arena.text(inner.to_string()),
         }
     }
 }

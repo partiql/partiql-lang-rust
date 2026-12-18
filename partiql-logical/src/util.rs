@@ -5,8 +5,9 @@ use partiql_value::{Bag, List, Tuple, Value};
 impl From<Value> for Lit {
     /// # Panics
     ///
-    /// Panics for value variants this conversion does not support, including
-    /// variants introduced by newer versions of `partiql-value`.
+    /// Panics for value variants this conversion does not support: a blob, a graph, a
+    /// variant, a value of type JSON (PartiQL has no JSON literal), and variants introduced
+    /// by newer versions of `partiql-value`.
     fn from(value: Value) -> Self {
         match value {
             Value::Null => Lit::Null,
@@ -28,6 +29,7 @@ impl From<Value> for Lit {
             Value::Variant(_) => {
                 todo!("Value to Lit: Variant")
             }
+            Value::Json(_) => panic!("Value to Lit: JSON"),
             _ => unimplemented!("Value to Lit: unsupported value variant"),
         }
     }

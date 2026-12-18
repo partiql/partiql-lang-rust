@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-value (EXPERIMENTAL): a new `Value::Json(Box<JsonItem>)` variant holds a value of type JSON, sorting after every other kind. A wildcard arm that matched every `Value` now catches JSON.
+- *BREAKING* partiql-value (EXPERIMENTAL): `DatumCategoryRef::Json` and `DatumCategoryOwned::Json` are new categories, so a value of type JSON is not a scalar, sequence or tuple.
 - *BREAKING* partiql-value: `SimpleGraph` is a shared `GraphTopology` plus one payload per element, with private fields. Read it with `topology()`, `payload(elem)` and `payloads()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - *BREAKING* partiql-value: `GNodeId` and `GEdgeId` hold a private `u32`, not a public `usize`. Use `new(u32)` and `index()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - *BREAKING* partiql-value: `GLabelId(pub Spur)` and `GLabels` are replaced by `GLabelId(u32)` and the topology's sorted label table (`labels`, `label_id`, `label_name`) ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
@@ -72,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
+- partiql-json-item (EXPERIMENTAL): `Ord` on SQL/JSON items, a canonical order that agrees with `==`. It is not an SQL order.
 - partiql-value: `GraphTopology` holds a graph's ids, labels, edge ends, adjacency index and order, built once per graph; read it with `SimpleGraph::topology()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-value: `GraphBuilder<P>` builds graphs of any payload type that implements `GraphPayload`, and rejects one past a `u32` limit with `GraphBuildError::TooLarge` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-eval: `EvaluationError::Graph` holds a graph error kind with no variant of its own, and is fatal when that kind is ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).

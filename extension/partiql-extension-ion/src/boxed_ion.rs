@@ -1128,6 +1128,50 @@ mod tests {
         }
     }
 
+    /// A lowered variant, a variant that fails to lower, and a value of type JSON, in one bag: the forest
+    /// sorts the lowered variant before both, as the canonical order does, so every order of the elements gives
+    /// an equal bag with an equal hash. Before JSON's rank after variants was handled, the three formed a cycle.
+    #[test]
+    fn variants_and_json_sort_alike_in_a_forest() {
+        use partiql_value::bag;
+        use partiql_value::json::JsonBuilder;
+        let json = || {
+            let mut b = JsonBuilder::new();
+            b.int(1).expect("an int");
+            Value::from(b.finish().expect("an item"))
+        };
+        let parts = || [ion("1"), ion("$0"), json(), ion("[2]")];
+        let mut bags = vec![];
+        for order in [
+            [0, 1, 2, 3],
+            [0, 2, 1, 3],
+            [1, 0, 2, 3],
+            [1, 2, 0, 3],
+            [2, 0, 1, 3],
+            [2, 1, 0, 3],
+            [3, 2, 1, 0],
+            [1, 3, 0, 2],
+        ] {
+            let parts = parts();
+            let b = bag![
+                parts[order[0]].clone(),
+                parts[order[1]].clone(),
+                parts[order[2]].clone(),
+                parts[order[3]].clone()
+            ];
+            bags.push(b);
+        }
+        for a in &bags {
+            for b in &bags {
+                assert_same(a, b);
+            }
+        }
+        // A variant sorts before JSON in `Value`'s order, whether or not it lowers.
+        assert_eq!(ion("1").cmp(&json()), Ordering::Less);
+        assert_eq!(ion("$0").cmp(&json()), Ordering::Less);
+        assert_eq!(json().cmp(&ion("$0")), Ordering::Greater);
+    }
+
     #[test]
     fn equal_nested_ion_values_hash_alike() {
         use partiql_value::{bag, list, tuple};

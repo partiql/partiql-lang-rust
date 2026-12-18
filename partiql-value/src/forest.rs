@@ -113,13 +113,15 @@ impl Order for CanonicalOrder {
 
     fn nodes(&self, _: Kind, l: &Node<'_>, r: &Node<'_>) -> Ordering {
         // A lowered variant against a node of another kind. Its value may be the one it was
-        // lowered to in place, so order it by kind: after every other kind, but before a
-        // variant that failed to lower, as `canonical::variant_cmp` has it.
-        let unlowered = |n: &Node<'_>| n.view_now().rank() == canonical::VARIANT_RANK;
+        // lowered to in place, so order it by kind: after every kind ranked before variants,
+        // but before a variant that failed to lower, as `canonical::variant_cmp` has it, and
+        // before JSON, which ranks after variants. Testing `== VARIANT_RANK` here would put a
+        // lowered variant after JSON, while JSON sorts after an unlowered variant: a cycle.
+        let at_or_after_variants = |n: &Node<'_>| n.view_now().rank() >= canonical::VARIANT_RANK;
         match (l.kind == Kind::Variant, r.kind == Kind::Variant) {
-            (true, false) if unlowered(r) => return Ordering::Less,
+            (true, false) if at_or_after_variants(r) => return Ordering::Less,
             (true, false) => return Ordering::Greater,
-            (false, true) if unlowered(l) => return Ordering::Greater,
+            (false, true) if at_or_after_variants(l) => return Ordering::Greater,
             (false, true) => return Ordering::Less,
             _ => {}
         }
