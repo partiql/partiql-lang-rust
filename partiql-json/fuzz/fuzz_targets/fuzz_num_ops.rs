@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 
 use libfuzzer_sys::fuzz_target;
-use num_bigint::{BigInt, Sign};
+use num_bigint::BigUint;
 use partiql_json::num::{Dec, Meter, Num};
 use partiql_json::path::ir::BinaryOp;
 
@@ -31,12 +31,10 @@ fn num(data: &mut &[u8]) -> Option<Num> {
             let len = usize::from(take(1)?[0] % 64);
             let magnitude = take(len)?;
             let meta = take(3)?;
-            let sign = if meta[0] & 1 == 1 { Sign::Minus } else { Sign::Plus };
-            let unscaled = BigInt::from_bytes_le(sign, &magnitude);
+            let unscaled = BigUint::from_bytes_le(&magnitude).to_string();
             let scale = i64::from(i16::from_le_bytes([meta[1], meta[0] >> 1])) % 1200;
-            let digits = unscaled.magnitude().to_string().len() as i64;
-            let precision = digits + i64::from(meta[2] % 8);
-            Dec::from_bigint(unscaled, scale, precision).map(Num::Dec)
+            let precision = unscaled.len() as i64 + i64::from(meta[2] % 8);
+            Dec::from_digits(meta[0] & 1 == 1, &unscaled, scale, precision).map(Num::Dec)
         }
     }
 }

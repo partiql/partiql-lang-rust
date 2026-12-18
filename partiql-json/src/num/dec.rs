@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use num_bigint::BigInt;
+use num_bigint::{BigInt, Sign};
 
 use super::int::Int;
 use super::{Meter, NumericCause};
@@ -46,8 +46,23 @@ impl Dec {
         Dec::checked(Int::from_i128(unscaled), scale, precision)
     }
 
+    /// As [`from_i128`](Self::from_i128), for an unscaled value of any size written as the ASCII digits `digits`,
+    /// which may have leading zeros. `None` also for an empty string or a character that isn't a digit.
+    pub fn from_digits(negative: bool, digits: &str, scale: i64, precision: i64) -> Option<Dec> {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let magnitude = BigInt::parse_bytes(digits.as_bytes(), 10)?;
+        let sign = if negative { Sign::Minus } else { Sign::Plus };
+        Dec::from_bigint(
+            BigInt::from_biguint(sign, magnitude.into_parts().1),
+            scale,
+            precision,
+        )
+    }
+
     /// As [`from_i128`](Self::from_i128), for an unscaled value of any size.
-    pub fn from_bigint(unscaled: BigInt, scale: i64, precision: i64) -> Option<Dec> {
+    pub(crate) fn from_bigint(unscaled: BigInt, scale: i64, precision: i64) -> Option<Dec> {
         Dec::checked(Int::from_big(unscaled), scale, precision)
     }
 
@@ -95,8 +110,14 @@ impl Dec {
         self.unscaled.to_i128()
     }
 
+    /// The unscaled value in decimal digits, with a `-` when it is negative.
+    pub fn unscaled_string(&self) -> String {
+        self.unscaled.to_big(&mut Meter::new()).to_string()
+    }
+
     /// The unscaled value.
-    pub fn unscaled(&self) -> BigInt {
+    #[cfg(test)]
+    pub(crate) fn unscaled(&self) -> BigInt {
         self.unscaled.to_big(&mut Meter::new())
     }
 

@@ -92,16 +92,34 @@ impl fmt::Display for NumericCause {
 
 impl std::error::Error for NumericCause {}
 
-/// The number in an SQL/JSON scalar, with its PartiQL type.
+/// A scalar whose number this version can't read: a numeric type added to SQL/JSON items after it, or a DECIMAL
+/// outside [`Dec`]'s bounds. The path evaluator reports it as not supported. A validated tape never holds the
+/// second kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct UnsupportedNumber;
+
+impl fmt::Display for UnsupportedNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a numeric SQL/JSON scalar of a type this version doesn't read")
+    }
+}
+
+impl std::error::Error for UnsupportedNumber {}
+
+/// The number in an SQL/JSON scalar, with its PartiQL type. The variants are named as in
+/// [`JsonScalar`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Num {
     /// INTEGER.
     Int(i32),
-    /// BIGINT.
+    /// The SQL type BIGINT, 64 bits. Not `num_bigint::BigInt`.
     BigInt(i64),
     /// DECIMAL(p,s).
     Dec(Dec),
-    /// DOUBLE PRECISION. Finite, and never `-0.0`: build one with [`Num::double`].
+    /// DOUBLE PRECISION. Finite, and never `-0.0`: build one with [`Num::double`]. A NaN built by hand still
+    /// compares totally, above every number when its sign is positive and below when negative.
     Double(f64),
 }
 
@@ -121,15 +139,26 @@ impl Num {
         v.is_finite().then(|| Num::Double(normal(v)))
     }
 
-    /// The number in a scalar, or `None` for a scalar that isn't a number. A DECIMAL keeps the precision the tape
-    /// stores.
-    pub fn from_scalar(s: &JsonScalar<'_>, meter: &mut Meter) -> Option<Num> {
+    /// The number in a scalar, or `Ok(None)` for a scalar that isn't a number. A DECIMAL keeps the precision the
+    /// tape stores. A kind of scalar this version doesn't know is [`UnsupportedNumber`], so a new numeric type is
+    /// never mistaken for a non-number.
+    pub fn from_scalar(
+        s: &JsonScalar<'_>,
+        meter: &mut Meter,
+    ) -> Result<Option<Num>, UnsupportedNumber> {
         match s {
-            JsonScalar::Int(v) => Some(Num::Int(*v)),
-            JsonScalar::BigInt(v) => Some(Num::BigInt(*v)),
-            JsonScalar::Double(v) => Num::double(*v),
-            JsonScalar::Decimal(d) => Some(Num::Dec(from_json_decimal(d, meter)?)),
-            _ => None,
+            JsonScalar::Int(v) => Ok(Some(Num::Int(*v))),
+            JsonScalar::BigInt(v) => Ok(Some(Num::BigInt(*v))),
+            JsonScalar::Double(v) => Num::double(*v).map(Some).ok_or(UnsupportedNumber),
+            JsonScalar::Decimal(d) => from_json_decimal(d, meter).map(|d| Some(Num::Dec(d))),
+            JsonScalar::String(_)
+            | JsonScalar::Bool(_)
+            | JsonScalar::Date(_)
+            | JsonScalar::Time(_)
+            | JsonScalar::TimeTz(..)
+            | JsonScalar::Timestamp(..)
+            | JsonScalar::TimestampTz(..) => Ok(None),
+            _ => Err(UnsupportedNumber),
         }
     }
 
@@ -221,26 +250,25 @@ impl Num {
     /// double with an integer below 2^53 as `f64`, and a double with a decimal by magnitude, then by the decimal's
     /// nearest double, before any `BigInt` work.
     pub fn compare(&self, other: &Num, meter: &mut Meter) -> Ordering {
+        use Num::{BigInt as Long, Dec as D, Double, Int};
+        let long = |v: &i32| i64::from(*v);
         match (self, other) {
-            (Num::Double(x), Num::Double(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
-            (Num::Double(x), Num::Dec(d)) => cmp::cmp_double_dec(*x, d, meter),
-            (Num::Dec(d), Num::Double(y)) => cmp::cmp_double_dec(*y, d, meter).reverse(),
-            (Num::Double(x), n) => cmp::cmp_double_int(*x, n.to_i64().unwrap_or(0), meter),
-            (n, Num::Double(y)) => {
-                cmp::cmp_double_int(*y, n.to_i64().unwrap_or(0), meter).reverse()
-            }
-            (Num::Dec(a), b) | (b, Num::Dec(a)) if matches!(b, Num::Int(_) | Num::BigInt(_)) => {
-                let o = b
-                    .to_dec()
-                    .map_or(Ordering::Equal, |b| cmp::cmp_dec(a, &b, meter));
-                if matches!(self, Num::Dec(_)) {
-                    o
-                } else {
-                    o.reverse()
-                }
-            }
-            (Num::Dec(a), Num::Dec(b)) => cmp::cmp_dec(a, b, meter),
-            (a, b) => a.to_i64().cmp(&b.to_i64()),
+            (Int(a), Int(b)) => a.cmp(b),
+            (Int(a), Long(b)) => long(a).cmp(b),
+            (Long(a), Int(b)) => a.cmp(&long(b)),
+            (Long(a), Long(b)) => a.cmp(b),
+            (Double(x), Double(y)) => cmp::cmp_doubles(*x, *y),
+            (Double(x), D(d)) => cmp::cmp_double_dec(*x, d, meter),
+            (D(d), Double(y)) => cmp::cmp_double_dec(*y, d, meter).reverse(),
+            (Double(x), Int(i)) => cmp::cmp_double_int(*x, long(i), meter),
+            (Double(x), Long(i)) => cmp::cmp_double_int(*x, *i, meter),
+            (Int(i), Double(y)) => cmp::cmp_double_int(*y, long(i), meter).reverse(),
+            (Long(i), Double(y)) => cmp::cmp_double_int(*y, *i, meter).reverse(),
+            (D(a), D(b)) => cmp::cmp_dec(a, b, meter),
+            (D(a), Int(i)) => cmp::cmp_dec(a, &Dec::of_i64(long(i)), meter),
+            (D(a), Long(i)) => cmp::cmp_dec(a, &Dec::of_i64(*i), meter),
+            (Int(i), D(b)) => cmp::cmp_dec(&Dec::of_i64(long(i)), b, meter),
+            (Long(i), D(b)) => cmp::cmp_dec(&Dec::of_i64(*i), b, meter),
         }
     }
 
@@ -259,6 +287,15 @@ impl Num {
 }
 
 impl Dec {
+    /// An integer as an exact number at scale 0, for comparison, which doesn't read the precision.
+    fn of_i64(v: i64) -> Dec {
+        Dec {
+            unscaled: int::Int::from_i128(i128::from(v)),
+            scale: 0,
+            precision: BIGINT_PRECISION,
+        }
+    }
+
     /// The decimal of a finite double: the fewest significant digits that read back as `v`, and of two with that
     /// many, the nearer (`NumberUtils.kt:44-60`). Trailing zeros are stripped, so `1e23` is `1E+23`, with scale
     /// -23 and precision 1. `None` for a double that isn't finite.
@@ -275,14 +312,15 @@ fn normal(v: f64) -> f64 {
     }
 }
 
-fn from_json_decimal(d: &JsonDecimal<'_>, meter: &mut Meter) -> Option<Dec> {
+fn from_json_decimal(d: &JsonDecimal<'_>, meter: &mut Meter) -> Result<Dec, UnsupportedNumber> {
     match d {
         JsonDecimal::Small {
             mantissa,
             scale,
             precision,
             ..
-        } => Dec::from_i128(*mantissa, i64::from(*scale), i64::from(*precision)),
+        } => Dec::from_i128(*mantissa, i64::from(*scale), i64::from(*precision))
+            .ok_or(UnsupportedNumber),
         JsonDecimal::Exact {
             negative,
             digits,
@@ -292,12 +330,12 @@ fn from_json_decimal(d: &JsonDecimal<'_>, meter: &mut Meter) -> Option<Dec> {
         } => {
             // About 19 digits per limb.
             meter.charge(u64::try_from(digits.len().div_ceil(19)).unwrap_or(u64::MAX));
-            let magnitude = BigInt::parse_bytes(digits.as_bytes(), 10)?;
+            let magnitude = BigInt::parse_bytes(digits.as_bytes(), 10).ok_or(UnsupportedNumber)?;
             let sign = if *negative { Sign::Minus } else { Sign::Plus };
             let v = BigInt::from_biguint(sign, magnitude.into_parts().1);
-            Dec::from_bigint(v, i64::from(*scale), i64::from(*precision))
+            Dec::from_bigint(v, i64::from(*scale), i64::from(*precision)).ok_or(UnsupportedNumber)
         }
-        _ => None,
+        _ => Err(UnsupportedNumber),
     }
 }
 

@@ -5,7 +5,6 @@
 
 use std::cmp::Ordering;
 
-use num_bigint::BigInt;
 use partiql_json::num::{Dec, Meter, Num};
 use partiql_json::path::ir::BinaryOp;
 
@@ -18,14 +17,17 @@ fn parse(s: &str) -> Num {
         "i" => Num::Int(first.parse().expect("an INTEGER")),
         "l" => Num::BigInt(first.parse().expect("a BIGINT")),
         "d" => {
-            let unscaled: BigInt = first.parse().expect("an unscaled value");
+            let (negative, digits) = match first.strip_prefix('-') {
+                Some(d) => (true, d),
+                None => (false, first),
+            };
             let scale = parts.next().expect("a scale").parse().expect("a scale");
             let precision = parts
                 .next()
                 .expect("a precision")
                 .parse()
                 .expect("a precision");
-            Num::Dec(Dec::from_bigint(unscaled, scale, precision).expect("a valid DECIMAL"))
+            Num::Dec(Dec::from_digits(negative, digits, scale, precision).expect("a valid DECIMAL"))
         }
         "f" => {
             let bits = u64::from_str_radix(first, 16).expect("double bits");
@@ -39,8 +41,9 @@ fn render(n: &Num) -> String {
     match n {
         Num::Int(v) => format!("i:{v}"),
         Num::BigInt(v) => format!("l:{v}"),
-        Num::Dec(d) => format!("d:{}:{}:{}", d.unscaled(), d.scale(), d.precision()),
+        Num::Dec(d) => format!("d:{}:{}:{}", d.unscaled_string(), d.scale(), d.precision()),
         Num::Double(v) => format!("f:{:x}", v.to_bits()),
+        _ => panic!("a new kind of number: {n:?}"),
     }
 }
 
@@ -75,7 +78,7 @@ fn answer(op: &str, a: &Num, b: Option<Num>, meter: &mut Meter) -> String {
                 panic!("dec takes a double")
             };
             let d = Dec::from_f64(*v).expect("a finite double");
-            format!("d:{}:{}:{}", d.unscaled(), d.scale(), d.precision())
+            format!("d:{}:{}:{}", d.unscaled_string(), d.scale(), d.precision())
         }
         "idx" => format!("l:{}", a.to_index(meter)),
         _ => panic!("unknown op {op}"),

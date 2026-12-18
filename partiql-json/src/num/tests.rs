@@ -459,8 +459,9 @@ fn from_tape() {
     b.end().unwrap();
     let item = b.finish().unwrap();
     let view = item.view();
-    let num =
-        |i: usize, m: &mut Meter| Num::from_scalar(&view.get(i).unwrap().scalar().unwrap(), m);
+    let num = |i: usize, m: &mut Meter| {
+        Num::from_scalar(&view.get(i).unwrap().scalar().unwrap(), m).expect("a known scalar")
+    };
     let mut meter = Meter::new();
     assert_eq!(render(&num(0, &mut meter).unwrap()), "2.5d12,1");
     assert_eq!(meter.steps(), 0);
@@ -919,4 +920,62 @@ fn digit_counts_at_powers_of_ten() {
         }
         FORCE_BIG.with(|f| f.set(false));
     }
+}
+
+/// A NaN can only be built by hand, and it still compares totally: above every number with a positive sign, below
+/// with a negative one, so a sort never sees an inconsistent order.
+#[test]
+fn hand_built_nan_compares_totally() {
+    let nan = Num::Double(f64::NAN);
+    let neg_nan = Num::Double(-f64::NAN);
+    let others = [
+        lit("1"),
+        lit("9223372036854775807"),
+        lit("2.5"),
+        lit("1e308"),
+        lit(&"9".repeat(60)),
+    ];
+    for n in &others {
+        assert_eq!(nan.compare(n, &mut Meter::new()), Ordering::Greater);
+        assert_eq!(n.compare(&nan, &mut Meter::new()), Ordering::Less);
+        assert_eq!(neg_nan.compare(n, &mut Meter::new()), Ordering::Less);
+        assert_eq!(n.compare(&neg_nan, &mut Meter::new()), Ordering::Greater);
+    }
+    assert_eq!(nan.compare(&nan, &mut Meter::new()), Ordering::Equal);
+    // A hand-built -0.0 equals 0.
+    assert_eq!(
+        Num::Double(-0.0).compare(&lit("0"), &mut Meter::new()),
+        Ordering::Equal
+    );
+    assert_eq!(
+        Num::Double(-0.0).compare(&lit("0e0"), &mut Meter::new()),
+        Ordering::Equal
+    );
+}
+
+/// The shared `BigInt` is behind an `Arc`, so numbers can cross threads.
+#[test]
+fn numbers_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Num>();
+    assert_send_sync::<Dec>();
+    assert_send_sync::<Meter>();
+    assert_send_sync::<NumericCause>();
+}
+
+/// `from_digits` reads leading zeros and rejects anything that isn't a digit.
+#[test]
+fn from_digits() {
+    let d = Dec::from_digits(true, "000150", 2, 3).unwrap();
+    assert_eq!(
+        (d.to_string(), d.unscaled_string(), d.precision()),
+        ("-1.50".to_string(), "-150".to_string(), 3)
+    );
+    assert!(Dec::from_digits(false, "", 0, 1).is_none());
+    assert!(Dec::from_digits(false, "1a", 0, 2).is_none());
+    assert!(Dec::from_digits(false, "+1", 0, 2).is_none());
+    assert!(
+        Dec::from_digits(false, "123", 0, 2).is_none(),
+        "the precision is below the digit count"
+    );
 }

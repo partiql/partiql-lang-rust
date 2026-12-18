@@ -50,6 +50,20 @@ pub(crate) fn cmp_dec(a: &Dec, b: &Dec, meter: &mut Meter) -> Ordering {
     ua.cmp(&ub, meter)
 }
 
+/// Two doubles by value. A NaN, which no SQL/JSON item holds, orders by `f64::total_cmp`, so the order stays total.
+pub(crate) fn cmp_doubles(x: f64, y: f64) -> Ordering {
+    x.partial_cmp(&y).unwrap_or_else(|| x.total_cmp(&y))
+}
+
+/// Where a NaN orders against any number: above with a positive sign, below with a negative one.
+fn nan_order(x: f64) -> Ordering {
+    if x.is_sign_negative() {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
+}
+
 /// A finite nonzero double's magnitude as `mantissa * 2^exponent`.
 fn decompose(x: f64) -> (u64, i64) {
     let bits = x.abs().to_bits();
@@ -70,8 +84,7 @@ fn decompose(x: f64) -> (u64, i64) {
 /// monotonic, so a different double orders the pair the same way. Only an equal one needs the exact comparison.
 pub(crate) fn cmp_double_dec(x: f64, d: &Dec, meter: &mut Meter) -> Ordering {
     if x.is_nan() {
-        // Unreachable: a Num's double is finite. Equal keeps the comparison total.
-        return Ordering::Equal;
+        return nan_order(x);
     }
     let sx = if x > 0.0 {
         1
@@ -103,7 +116,7 @@ pub(crate) fn cmp_double_dec(x: f64, d: &Dec, meter: &mut Meter) -> Ordering {
     }
     let nearest = dec_to_f64(d, meter);
     if nearest != x {
-        return x.partial_cmp(&nearest).unwrap_or(Ordering::Equal);
+        return cmp_doubles(x, nearest);
     }
     // |x| = m * 2^e and |d| = |u| * 10^-s: compare m * 2^max(e,0) * 10^max(s,0) with |u| * 2^max(-e,0) * 10^max(-s,0).
     let (m, e) = decompose(x);
@@ -121,6 +134,9 @@ pub(crate) fn cmp_double_dec(x: f64, d: &Dec, meter: &mut Meter) -> Ordering {
 
 /// Compares a double with an integer by exact value.
 pub(crate) fn cmp_double_int(x: f64, i: i64, meter: &mut Meter) -> Ordering {
+    if x.is_nan() {
+        return nan_order(x);
+    }
     if i.unsigned_abs() <= EXACT_DOUBLE_INT {
         // `i` is a double exactly, so the double comparison is exact.
         return x.partial_cmp(&(i as f64)).unwrap_or(Ordering::Equal);
