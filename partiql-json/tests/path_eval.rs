@@ -718,7 +718,7 @@ fn every_variable_must_be_bound() {
     assert_eq!(outcome(r), "(1)");
 }
 
-// ---- PR 10's own tests: the budget, the caps and the status and fatal split ----
+// ---- The budget, the caps, and the split between a status and a fatal error ----
 
 /// Paths with their budget charge, counted by hand from the rules in the `eval` module docs:
 /// a step per item a member, array or filter step visits; per item added to a result (unwrap included); per pair
@@ -862,7 +862,7 @@ fn the_arena_cap_is_fatal() {
 
 #[test]
 fn ordinary_paths_over_large_documents_succeed() {
-    // LLD section 9.3: these keep few arena entries and stay under every cap and the budget.
+    // Ordinary paths over large documents keep few arena entries and stay under every cap and the budget.
     let rows = format!(
         "{{\"rows\":[{}]}}",
         vec![r#"{"tags":[1]}"#; 700_000].join(",")
