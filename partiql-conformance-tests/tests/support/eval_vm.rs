@@ -167,6 +167,13 @@ fn view_to_value(view: &mut ValueView<'_>) -> Value {
                 partiql_value::Variant::new(bytes.to_vec(), type_tag).expect("variant decode");
             Value::from(variant)
         }
+        ValueType::Graph => {
+            let graph = view.get_graph().unwrap();
+            let graph = graph.as_value().expect("a graph value").to_simple();
+            let graph = graph.expect("a graph partiql-value holds");
+            Value::from(partiql_value::Graph::Simple(std::rc::Rc::new(graph)))
+        }
+        other => panic!("a value of type {other:?}"),
     }
 }
 

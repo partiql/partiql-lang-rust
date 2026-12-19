@@ -51,6 +51,9 @@ fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool) -> Ordering {
         (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => a.key().cmp(&b.key()),
         // Year-month intervals before day-time ones, as in the legacy evaluator
         (ValueRef::Interval(a), ValueRef::Interval(b)) => a.cmp(b),
+        // Graphs by their canonical forms, as in `partiql_value` (the order has no other
+        // meaning)
+        (ValueRef::Graph(a), ValueRef::Graph(b)) => a.cmp(*b),
         (ValueRef::List(_) | ValueRef::Tuple(_) | ValueRef::Bag(_), _) if same_type(a, b) => {
             // Nested values sort with the same NULL order; bags and tuples are put in a
             // canonical order first, which puts NULLs low
@@ -165,6 +168,8 @@ impl<'a> EqOperand<'a> {
             (ValueRef::Interval(a), ValueRef::Interval(b)) => {
                 ValueRef::Bool(a.compare(&b) == Some(Ordering::Equal))
             }
+            // Graphs are equal when they are structurally equal, as in `partiql_value`
+            (ValueRef::Graph(a), ValueRef::Graph(b)) => ValueRef::Bool(a.cmp(b).is_eq()),
             // A list's or bag's key has its elements, so lengths that differ settle it
             (ValueRef::List(a), ValueRef::List(b)) | (ValueRef::Bag(a), ValueRef::Bag(b))
                 if a.len() != b.len() =>
@@ -209,6 +214,7 @@ pub(crate) fn type_name(value: &ValueRef<'_>) -> &'static str {
         ValueRef::Bag(_) => "BAG",
         ValueRef::Tuple(_) => "STRUCT",
         ValueRef::Variant(..) => "VARIANT",
+        ValueRef::Graph(_) => "GRAPH",
     }
 }
 
@@ -322,6 +328,8 @@ pub(crate) fn eqg_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
         (ValueRef::Variant(a, a_type), ValueRef::Variant(b, b_type)) => {
             (a_type, a).cmp(&(b_type, b))
         }
+        // Structural, so two graphs built from the same data are one key
+        (ValueRef::Graph(a), ValueRef::Graph(b)) => a.cmp(*b),
         _ => match (Number::of(a), Number::of(b)) {
             (Some(a), Some(b)) => a.cmp(b),
             _ => eqg_rank(a).cmp(&eqg_rank(b)),
@@ -446,6 +454,10 @@ fn write_key(key: &ValueRef<'_>, state: &mut impl Hasher) {
             type_name.hash(state);
             bytes.hash(state);
         }
+        ValueRef::Graph(g) => {
+            state.write_u8(14);
+            g.hash(state);
+        }
     }
 }
 
@@ -515,8 +527,10 @@ fn type_rank(v: &ValueRef<'_>) -> u8 {
         ValueRef::List(_) => 9,
         ValueRef::Tuple(_) => 10,
         ValueRef::Bag(_) => 11,
+        // After every other complex value, as in `partiql_value`
+        ValueRef::Graph(_) => 12,
         // Not decoded: an Ion variant orders after every other type
-        ValueRef::Variant(_, _) => 12,
+        ValueRef::Variant(_, _) => 13,
     }
 }
 
@@ -740,6 +754,12 @@ mod tests {
     #[test]
     fn type_names() {
         let arena = Arena::default();
+        let graph = crate::value::GraphHandle::from(
+            crate::value::VmGraph::try_from_simple(
+                &partiql_value::GraphBuilder::new().build().unwrap(),
+            )
+            .unwrap(),
+        );
         let tuple = ValueRef::Tuple(arena.alloc_tuple_ref(TupleRef { fields: &[] }));
         let utc = Offset::minutes(0).unwrap();
         let date = Date::from_ymd(2000, 1, 1).unwrap();
@@ -774,6 +794,7 @@ mod tests {
             (ValueRef::Time(time(utc)), "TIME WITH TIME ZONE"),
             (ValueRef::Interval(Interval::from_months(1)), "INTERVAL"),
             (ValueRef::Variant(b"", "ion"), "VARIANT"),
+            (ValueRef::Graph(graph.as_ref()), "GRAPH"),
         ] {
             assert_eq!(type_name(&value), name, "{value:?}");
         }
@@ -883,6 +904,20 @@ mod tests {
         v.push(ValueRef::List(&[]));
         v.push(ValueRef::Bag(&[]));
         v.push(tuple(&[]));
+        // Graphs: two equal ones in different `Arc`s, one that differs, and graphs nested in
+        // a bag, so the graph rank sits between bags and Ion values
+        let graph = |payload: i64| {
+            let g = partiql_value::GraphBuilder::new()
+                .node("a", ["A"], Some(partiql_value::Value::from(payload)))
+                .build()
+                .unwrap();
+            let g = crate::value::VmGraph::try_from_simple(&g).unwrap();
+            ValueRef::Graph(arena.alloc_graph(crate::value::GraphHandle::from(g)))
+        };
+        let (g1, g1_again, g2) = (graph(1), graph(1), graph(2));
+        v.extend([g1, g1_again, g2]);
+        v.push(ValueRef::Bag(arena.alloc_slice(&[g1, g2])));
+        v.push(ValueRef::Bag(arena.alloc_slice(&[g2, g1_again])));
         v
     }
 

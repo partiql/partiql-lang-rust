@@ -1,0 +1,784 @@
+//! Graph values in the VM.
+//!
+//! A [`VmGraph`] shares its topology (ids, labels, edge ends, adjacency index and canonical
+//! order) with the `partiql_value` graph it was made from, and holds its own payloads as VM
+//! values. It is `Send + Sync`, so a compiled plan and its results can cross threads.
+//!
+//! A [`GraphHandle`] holds a graph by `Arc`. Registers hold a [`GraphRef`], a `Copy`
+//! reference to a handle's `Arc` that an [`crate::arena::Arena`] keeps alive until it is
+//! rewound past it. Every path that keeps a value longer than its arena takes a new handle
+//! ([`GraphRef::to_handle`]).
+//!
+//! Equality, hashing and ordering follow the rules of [`partiql_value::SimpleGraph`]: payloads
+//! compare by `partiql_value`'s canonical order, so a `VmGraph` and the graph it was made from
+//! agree on every comparison.
+
+use super::datetime::{Date, Offset, Time, Timestamp, MAX_PRECISION};
+use super::value_owned::{TupleFieldOwned, TupleOwned, ValueOwned};
+use crate::error::{EngineError, Result};
+use ordered_float::OrderedFloat;
+use partiql_value::{BindingsName, Graph, GraphPayload, GraphTopology, SimpleGraph, Tuple, Value};
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::num::NonZeroU8;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// A graph value in the VM: a shared topology and one optional payload per element.
+///
+/// Make one from a `partiql_value` graph with [`VmGraph::try_from_simple`], and go back with
+/// [`VmGraph::to_simple`].
+pub struct VmGraph {
+    topology: Arc<GraphTopology>,
+    /// One payload per element: the nodes in order, then the edges.
+    payloads: Box<[Option<ValueOwned>]>,
+}
+
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<VmGraph>();
+};
+
+impl VmGraph {
+    /// The VM graph of `graph`. The topology is shared, not copied; each payload is converted
+    /// to a VM value.
+    ///
+    /// # Errors
+    /// [`EngineError::TypeError`] for a payload that holds a value the VM cannot hold exactly:
+    /// a time or timestamp with more than 6 fractional digits, a time zone offset with
+    /// seconds, an Ion variant or a value of type JSON. The message names the element's
+    /// position, never its id or payload.
+    pub fn try_from_simple(graph: &SimpleGraph) -> Result<Arc<VmGraph>> {
+        let topology = graph.topology();
+        let payloads = graph
+            .payloads()
+            .iter()
+            .enumerate()
+            .map(|(i, payload)| match payload {
+                None => Ok(None),
+                Some(v) => from_value(v)
+                    .map(Some)
+                    .map_err(|why| payload_error(topology, i, why)),
+            })
+            .collect::<Result<Box<[_]>>>()?;
+        Ok(Arc::new(VmGraph {
+            topology: Arc::clone(topology),
+            payloads,
+        }))
+    }
+
+    /// The `partiql_value` graph of this graph, sharing its topology.
+    ///
+    /// # Errors
+    /// [`EngineError::TypeError`] for a payload with a date outside the years -9999 to 9999,
+    /// which `partiql_value` cannot hold.
+    pub fn to_simple(&self) -> Result<SimpleGraph> {
+        let payloads = self
+            .payloads
+            .iter()
+            .enumerate()
+            .map(|(i, payload)| match payload {
+                None => Ok(None),
+                Some(v) => to_value(v)
+                    .map(Some)
+                    .map_err(|why| payload_error(&self.topology, i, why)),
+            })
+            .collect::<Result<Box<[_]>>>()?;
+        SimpleGraph::try_from_parts(Arc::clone(&self.topology), payloads)
+            .map_err(|e| EngineError::IllegalState(e.to_string()))
+    }
+
+    /// The graph's ids, labels, edge ends, adjacency index and order.
+    pub fn topology(&self) -> &Arc<GraphTopology> {
+        &self.topology
+    }
+}
+
+/// The error for the payload at element position `i`: `node 4's payload has ...`.
+fn payload_error(topology: &GraphTopology, i: usize, why: String) -> EngineError {
+    let nodes = topology.node_count();
+    let (kind, pos) = if i < nodes {
+        ("node", i)
+    } else {
+        ("edge", i - nodes)
+    };
+    EngineError::TypeError(format!("{kind} {pos}'s payload {why}"))
+}
+
+impl PartialEq for VmGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for VmGraph {}
+
+impl PartialOrd for VmGraph {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for VmGraph {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if std::ptr::eq(self, other) {
+            return Ordering::Equal;
+        }
+        self.topology
+            .cmp_with_payloads(&self.payloads, &other.topology, &other.payloads)
+    }
+}
+
+impl Hash for VmGraph {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.topology.hash_with_payloads(&self.payloads, state);
+    }
+}
+
+impl fmt::Debug for VmGraph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Counts only: ids and payloads may be data the caller does not want in a log
+        f.debug_struct("VmGraph")
+            .field("nodes", &self.topology.node_count())
+            .field("edges", &self.topology.edge_count())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A VM payload compares and hashes as the `partiql_value` value it converts to, so the two
+/// engines agree on graph equality by construction. Every payload of a [`VmGraph`] came from
+/// a `partiql_value` value, so the conversion succeeds; a payload that would not convert sorts
+/// after those that do.
+///
+/// That costs a conversion of each pair of payloads compared, which graph keys (`DISTINCT`,
+/// `GROUP BY`, `ORDER BY` and `=` over graphs) pay. It is deliberate: one order for both
+/// engines, until profiles show graph keys are hot. Payloads that are `==` as VM values skip
+/// it, since `==` on VM values implies equality in that order.
+impl GraphPayload for ValueOwned {
+    fn payload_cmp(&self, other: &Self) -> Ordering {
+        if self == other {
+            return Ordering::Equal;
+        }
+        match (to_value(self), to_value(other)) {
+            (Ok(a), Ok(b)) => a.payload_cmp(&b),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => Ordering::Equal,
+        }
+    }
+
+    fn payload_hash<H: Hasher>(&self, state: &mut H) {
+        match to_value(self) {
+            Ok(v) => {
+                0u8.hash(state);
+                v.payload_hash(state);
+            }
+            Err(_) => 1u8.hash(state),
+        }
+    }
+
+    fn has_field(&self, name: &BindingsName<'_>) -> bool {
+        match self {
+            ValueOwned::Tuple(t) => t.fields.iter().any(|f| match name {
+                BindingsName::CaseSensitive(n) => f.name == n.as_ref(),
+                BindingsName::CaseInsensitive(n) => f.name.eq_ignore_ascii_case(n),
+                // A kind of name this code does not know: match as `partiql_value` does
+                _ => to_value(self).is_ok_and(|v| v.has_field(name)),
+            }),
+            _ => false,
+        }
+    }
+}
+
+/// A `partiql_value` value as a VM value, or why the VM cannot hold it exactly.
+fn from_value(value: &Value) -> std::result::Result<ValueOwned, String> {
+    Ok(match value {
+        Value::Null => ValueOwned::Null,
+        Value::Missing => ValueOwned::Missing,
+        Value::Boolean(b) => ValueOwned::Bool(*b),
+        Value::Integer(i) => ValueOwned::I64(*i),
+        Value::Real(f) => ValueOwned::F64(*f),
+        Value::Decimal(d) => ValueOwned::Decimal(**d),
+        Value::String(s) => ValueOwned::String(s.as_ref().clone()),
+        Value::Blob(b) => ValueOwned::Bytes(b.as_ref().clone()),
+        Value::DateTime(dt) => datetime_from_value(dt)?,
+        Value::Interval(i) => ValueOwned::Interval(**i),
+        Value::List(l) => ValueOwned::List(
+            l.iter()
+                .map(from_value)
+                .collect::<std::result::Result<_, _>>()?,
+        ),
+        Value::Bag(b) => ValueOwned::Bag(
+            b.iter()
+                .map(from_value)
+                .collect::<std::result::Result<_, _>>()?,
+        ),
+        Value::Tuple(t) => ValueOwned::Tuple(TupleOwned {
+            fields: t
+                .pairs()
+                .map(|(name, v)| {
+                    Ok(TupleFieldOwned {
+                        name: name.clone(),
+                        value: from_value(v)?,
+                    })
+                })
+                .collect::<std::result::Result<_, String>>()?,
+        }),
+        Value::Graph(g) => match g.as_ref() {
+            Graph::Simple(g) => ValueOwned::Graph(GraphHandle::Value(
+                VmGraph::try_from_simple(g).map_err(|e| match e {
+                    EngineError::TypeError(msg) => format!("has a graph whose {msg}"),
+                    other => format!("has a graph the VM cannot hold: {other}"),
+                })?,
+            )),
+            _ => return Err("has a kind of graph the VM cannot hold".into()),
+        },
+        Value::Variant(_) => {
+            return Err("has an Ion value, which a graph payload in the VM cannot hold".into())
+        }
+        Value::Json(_) => return Err("has a value of type JSON, which the VM cannot hold".into()),
+        _ => return Err("has a kind of value the VM cannot hold".into()),
+    })
+}
+
+/// A `partiql_value` datetime in the VM's microseconds.
+fn datetime_from_value(value: &partiql_value::DateTime) -> std::result::Result<ValueOwned, String> {
+    use partiql_value::DateTime as D;
+    let (kind, nanos) = match value {
+        D::Date(_) => ("date", 0),
+        D::Time(t) | D::TimeWithTz(t, _) => ("time", t.nanosecond()),
+        D::Timestamp(ts) => ("timestamp", ts.nanosecond()),
+        D::TimestampWithTz(ts) => ("timestamp", ts.nanosecond()),
+        _ => return Err("has a kind of datetime the VM cannot hold".into()),
+    };
+    if nanos % 1_000 != 0 {
+        let digits = format!("{nanos:09}").trim_end_matches('0').len();
+        return Err(format!(
+            "has a {kind} with {digits} fractional digits; the VM keeps {MAX_PRECISION}"
+        ));
+    }
+    let micros = nanos / 1_000;
+    let precision = format!("{micros:06}").trim_end_matches('0').len() as u8;
+    let offset = |seconds: i32| match seconds % 60 {
+        0 => Offset::minutes(seconds / 60)
+            .ok_or_else(|| format!("has a {kind} with an offset the VM cannot hold")),
+        _ => Err(format!(
+            "has a {kind} with an offset in seconds, which the VM cannot hold"
+        )),
+    };
+    let out_of_range = || format!("has a {kind} the VM cannot hold");
+    Ok(match value {
+        D::Date(d) => ValueOwned::Date(
+            Date::from_ymd(d.year(), u8::from(d.month()), d.day()).ok_or_else(out_of_range)?,
+        ),
+        D::Time(t) | D::TimeWithTz(t, _) => {
+            let offset = match value {
+                D::TimeWithTz(_, o) => offset(o.whole_seconds())?,
+                _ => Offset::NONE,
+            };
+            ValueOwned::Time(
+                Time::from_hms_nano(t.hour(), t.minute(), t.second(), nanos, offset, precision)
+                    .ok_or_else(out_of_range)?,
+            )
+        }
+        D::Timestamp(ts) => {
+            let date = Date::from_ymd(ts.year(), u8::from(ts.month()), ts.day())
+                .ok_or_else(out_of_range)?;
+            ValueOwned::Timestamp(
+                Timestamp::from_local_nano(
+                    date,
+                    (ts.hour(), ts.minute(), ts.second()),
+                    nanos,
+                    Offset::NONE,
+                    precision,
+                )
+                .ok_or_else(out_of_range)?,
+            )
+        }
+        D::TimestampWithTz(ts) => {
+            let offset = offset(ts.offset().whole_seconds())?;
+            let date = Date::from_ymd(ts.year(), u8::from(ts.month()), ts.day())
+                .ok_or_else(out_of_range)?;
+            ValueOwned::Timestamp(
+                Timestamp::from_local_nano(
+                    date,
+                    (ts.hour(), ts.minute(), ts.second()),
+                    nanos,
+                    offset,
+                    precision,
+                )
+                .ok_or_else(out_of_range)?,
+            )
+        }
+        _ => return Err("has a kind of datetime the VM cannot hold".into()),
+    })
+}
+
+/// A VM value as a `partiql_value` value, or why `partiql_value` cannot hold it.
+fn to_value(value: &ValueOwned) -> std::result::Result<Value, String> {
+    Ok(match value {
+        ValueOwned::Missing => Value::Missing,
+        ValueOwned::Null => Value::Null,
+        ValueOwned::Bool(b) => Value::Boolean(*b),
+        ValueOwned::I64(i) => Value::Integer(*i),
+        ValueOwned::F64(f) => Value::Real(OrderedFloat(f.0)),
+        ValueOwned::Decimal(d) => Value::Decimal(Box::new(*d)),
+        ValueOwned::String(s) => Value::String(Box::new(s.clone())),
+        ValueOwned::Bytes(b) => Value::Blob(Box::new(b.clone())),
+        ValueOwned::Tuple(t) => {
+            let mut tuple = Tuple::new();
+            for field in &t.fields {
+                tuple.insert(&field.name, to_value(&field.value)?);
+            }
+            Value::Tuple(Box::new(tuple))
+        }
+        ValueOwned::List(items) => Value::List(Box::new(
+            items
+                .iter()
+                .map(to_value)
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into(),
+        )),
+        ValueOwned::Bag(items) => Value::Bag(Box::new(
+            items
+                .iter()
+                .map(to_value)
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into(),
+        )),
+        ValueOwned::Date(d) => {
+            Value::DateTime(Box::new(date_to_value(*d).ok_or_else(|| {
+                "has a date outside the years -9999 to 9999".to_string()
+            })?))
+        }
+        ValueOwned::Time(t) => Value::DateTime(Box::new(time_to_value(*t))),
+        ValueOwned::Timestamp(ts) => {
+            Value::DateTime(Box::new(timestamp_to_value(*ts).ok_or_else(|| {
+                "has a timestamp outside the years -9999 to 9999".to_string()
+            })?))
+        }
+        ValueOwned::Interval(i) => Value::from(*i),
+        ValueOwned::Variant(..) => return Err("has an Ion value".into()),
+        ValueOwned::Graph(GraphHandle::Value(g)) => {
+            let simple = g.to_simple().map_err(|e| match e {
+                EngineError::TypeError(msg) => format!("has a graph whose {msg}"),
+                other => format!("has a graph partiql-value cannot hold: {other}"),
+            })?;
+            Value::from(Graph::Simple(Rc::new(simple)))
+        }
+    })
+}
+
+fn date_to_value(date: Date) -> Option<partiql_value::DateTime> {
+    let (year, month, day) = date.ymd();
+    let month = NonZeroU8::new(month)?;
+    (-9999..=9999)
+        .contains(&year)
+        .then(|| partiql_value::DateTime::from_ymd(year, month, day))
+}
+
+fn time_to_value(time: Time) -> partiql_value::DateTime {
+    let (hour, minute, second, micros) = time.hms_micro();
+    let (tz_hours, tz_minutes) = match time.offset().get() {
+        Some(m) => (Some((m / 60) as i8), Some((m % 60) as i8)),
+        None => (None, None),
+    };
+    partiql_value::DateTime::from_hms_nano_tz(
+        hour,
+        minute,
+        second,
+        micros * 1_000,
+        tz_hours,
+        tz_minutes,
+    )
+}
+
+fn timestamp_to_value(ts: Timestamp) -> Option<partiql_value::DateTime> {
+    let (date, time) = ts.local();
+    let (year, month, day) = date.ymd();
+    let (hour, minute, second, micros) = time.hms_micro();
+    let month = NonZeroU8::new(month)?;
+    (-9999..=9999).contains(&year).then(|| {
+        partiql_value::DateTime::from_ymdhms_nano_offset_minutes(
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            micros * 1_000,
+            ts.offset().get().map(i32::from),
+        )
+    })
+}
+
+/// A graph value as the VM holds it, shared: a copy is an `Arc` clone.
+///
+/// Today every graph is a [`VmGraph`], made from a `partiql_value` graph. The enum is
+/// `#[non_exhaustive]` so that a graph read from an external store can be added beside it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum GraphHandle {
+    /// A graph value with VM payloads.
+    Value(Arc<VmGraph>),
+}
+
+impl GraphHandle {
+    /// The graph value, if this is one.
+    pub fn as_value(&self) -> Option<&Arc<VmGraph>> {
+        match self {
+            GraphHandle::Value(g) => Some(g),
+        }
+    }
+
+    /// A reference that lives as long as this handle.
+    pub(crate) fn as_ref(&self) -> GraphRef<'_> {
+        match self {
+            // SAFETY: the handle holds the `Arc` for `'_`
+            GraphHandle::Value(g) => GraphRef::Value(unsafe { ValuePtr::new(Arc::as_ptr(g)) }),
+        }
+    }
+
+    /// A reference that outlives this borrow of the handle, as long as an `Arc` to the graph
+    /// does.
+    ///
+    /// # Safety
+    /// The caller must keep an `Arc` to the graph alive for `'b`.
+    pub(crate) unsafe fn as_ref_for<'b>(&self) -> GraphRef<'b> {
+        match self {
+            // SAFETY: the caller keeps the `Arc` alive for `'b`
+            GraphHandle::Value(g) => GraphRef::Value(unsafe { ValuePtr::new(Arc::as_ptr(g)) }),
+        }
+    }
+}
+
+impl From<Arc<VmGraph>> for GraphHandle {
+    fn from(graph: Arc<VmGraph>) -> Self {
+        GraphHandle::Value(graph)
+    }
+}
+
+/// A graph in a register: a `Copy` reference to the graph a [`GraphHandle`] holds, which an
+/// arena or an owned value keeps alive for `'a`.
+///
+/// [`crate::arena::Arena::alloc_graph`] makes one from a handle the arena holds until it is
+/// rewound past it, and [`GraphHandle::as_ref`] from a handle the caller holds. Every path
+/// that keeps a value longer than `'a` takes a new handle with [`GraphRef::to_handle`].
+///
+/// It points at the graph, inside the `Arc`'s allocation, not at the handle: the handle moves
+/// when the arena's list grows, and the graph does not.
+#[derive(Clone, Copy)]
+pub(crate) enum GraphRef<'a> {
+    Value(ValuePtr<'a>),
+}
+
+/// A pointer from `Arc::as_ptr` to a [`VmGraph`] whose `Arc` is alive for `'a`. It is a raw
+/// pointer, not a `&'a VmGraph`, so that it keeps the provenance of the whole allocation and
+/// [`GraphRef::to_handle`] may add to the `Arc`'s count.
+#[derive(Clone, Copy)]
+pub(crate) struct ValuePtr<'a> {
+    ptr: *const VmGraph,
+    _graph: PhantomData<&'a VmGraph>,
+}
+
+// SAFETY: a `ValuePtr` is a shared reference to a `VmGraph`, which is `Send + Sync`.
+unsafe impl Send for ValuePtr<'_> {}
+// SAFETY: as above.
+unsafe impl Sync for ValuePtr<'_> {}
+
+impl<'a> ValuePtr<'a> {
+    /// # Safety
+    /// `ptr` must come from `Arc::as_ptr` of an `Arc` that stays alive for `'a`.
+    unsafe fn new(ptr: *const VmGraph) -> Self {
+        ValuePtr {
+            ptr,
+            _graph: PhantomData,
+        }
+    }
+
+    fn get(self) -> &'a VmGraph {
+        // SAFETY: the `Arc` is alive for `'a` (see `new`)
+        unsafe { &*self.ptr }
+    }
+}
+
+impl GraphRef<'_> {
+    /// A new handle to the graph, which outlives whatever lent this reference.
+    pub(crate) fn to_handle(self) -> GraphHandle {
+        match self {
+            // SAFETY: `g.ptr` came from `Arc::as_ptr` of an `Arc` that is alive for `'a` (see
+            // `ValuePtr::new`), so its count is at least one while this adds one.
+            GraphRef::Value(g) => GraphHandle::Value(unsafe {
+                Arc::increment_strong_count(g.ptr);
+                Arc::from_raw(g.ptr)
+            }),
+        }
+    }
+
+    /// Compares two graphs: structurally for graph values, by the rules of
+    /// [`partiql_value::SimpleGraph`].
+    pub(crate) fn cmp(self, other: GraphRef<'_>) -> Ordering {
+        match (self, other) {
+            (GraphRef::Value(a), GraphRef::Value(b)) => a.get().cmp(b.get()),
+        }
+    }
+
+    /// Hashes a graph, in agreement with [`Self::cmp`].
+    pub(crate) fn hash<H: Hasher>(self, state: &mut H) {
+        match self {
+            GraphRef::Value(g) => g.get().hash(state),
+        }
+    }
+}
+
+impl fmt::Debug for GraphRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GraphRef::Value(g) => fmt::Debug::fmt(g.get(), f),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::Arena;
+    use crate::value::{value_ref_to_owned, ValueRef};
+    use partiql_value::{bag, list, tuple, DateTime, EdgeDirection, GraphBuilder};
+    use rust_decimal::Decimal;
+    use std::collections::hash_map::DefaultHasher;
+    use std::str::FromStr;
+
+    fn one_node(payload: Option<Value>) -> SimpleGraph {
+        GraphBuilder::new()
+            .node("a", ["A"], payload)
+            .build()
+            .expect("a valid graph")
+    }
+
+    fn hash_of<T: Hash>(t: &T) -> u64 {
+        let mut h = DefaultHasher::new();
+        t.hash(&mut h);
+        h.finish()
+    }
+
+    fn time_tz(nanos: u32, offset_hours: i8) -> Value {
+        Value::from(DateTime::from_hms_nano_tz(
+            10,
+            0,
+            0,
+            nanos,
+            Some(offset_hours),
+            None,
+        ))
+    }
+
+    /// Payloads where `partiql_value`'s graph order is subtle: NULL, MISSING and absent;
+    /// 2^53 + 1 against its float; a decimal against a float; times at one instant with two
+    /// offsets; nested bags; timestamps with 6 fractional digits.
+    fn payloads() -> Vec<Option<Value>> {
+        let ts = |micros: u32| {
+            Value::from(DateTime::from_ymdhms_nano_offset_minutes(
+                2026,
+                std::num::NonZeroU8::new(12).unwrap(),
+                18,
+                1,
+                2,
+                3,
+                micros * 1_000,
+                Some(60),
+            ))
+        };
+        vec![
+            None,
+            Some(Value::Null),
+            Some(Value::Missing),
+            Some(Value::from(9_007_199_254_740_993_i64)),
+            Some(Value::from(9_007_199_254_740_992_f64)),
+            Some(Value::from(Decimal::from_str("0.1").unwrap())),
+            Some(Value::from(0.1_f64)),
+            Some(Value::from(1)),
+            Some(Value::from(1.0_f64)),
+            Some(time_tz(0, 1)),
+            Some(time_tz(0, 2)),
+            Some(Value::from(DateTime::from_hms_nano_tz(
+                9,
+                0,
+                0,
+                0,
+                Some(0),
+                None,
+            ))),
+            Some(Value::from(bag![1, bag![2, 3]])),
+            Some(Value::from(bag![bag![3, 2], 1])),
+            Some(Value::from(list![Value::Null, Value::Missing])),
+            Some(Value::from(tuple![("x", Value::Null)])),
+            Some(Value::from(tuple![("x", Value::Missing)])),
+            Some(ts(123_456)),
+            Some(ts(123_457)),
+            Some(Value::from(Graph::from(one_node(Some(Value::from(1)))))),
+        ]
+    }
+
+    fn vm(g: &SimpleGraph) -> Arc<VmGraph> {
+        VmGraph::try_from_simple(g).expect("a payload the VM holds")
+    }
+
+    /// The VM graph and the graph it was made from agree on equality, hash and order, and the
+    /// conversion back gives an equal graph over the same topology.
+    #[test]
+    fn agrees_with_partiql_value() {
+        let graphs: Vec<Rc<SimpleGraph>> = payloads()
+            .into_iter()
+            .map(|p| Rc::new(one_node(p)))
+            .collect();
+        let vms: Vec<Arc<VmGraph>> = graphs.iter().map(|g| vm(g)).collect();
+        let simple = |g: &Rc<SimpleGraph>| Graph::Simple(Rc::clone(g));
+        for (i, (ga, va)) in graphs.iter().zip(&vms).enumerate() {
+            let back = va.to_simple().expect("converts back");
+            assert!(Arc::ptr_eq(ga.topology(), back.topology()), "graph {i}");
+            assert_eq!(simple(ga), Graph::Simple(Rc::new(back)), "graph {i}");
+            for (j, (gb, vb)) in graphs.iter().zip(&vms).enumerate() {
+                let want = simple(ga).cmp(&simple(gb));
+                assert_eq!(va.cmp(vb), want, "graphs {i} and {j}");
+                assert_eq!(va == vb, want.is_eq(), "graphs {i} and {j}");
+                if want.is_eq() {
+                    assert_eq!(hash_of(va), hash_of(vb), "graphs {i} and {j}");
+                }
+            }
+        }
+    }
+
+    /// A time or timestamp with more digits than the VM's microseconds is an error that names
+    /// the element by position, not a rounded value.
+    #[test]
+    fn sub_microsecond_payloads_are_errors() {
+        for (nanos, digits) in [(123_456_700, 7), (123_456_780, 8), (123_456_789, 9)] {
+            let g = GraphBuilder::new()
+                .node("a", ["A"], None)
+                .node("b", ["A"], None)
+                .edge(
+                    "e",
+                    "a",
+                    "b",
+                    ["E"],
+                    Some(Value::from(tuple![("t", time_tz(nanos, 0))])),
+                    EdgeDirection::Directed,
+                )
+                .build()
+                .expect("a valid graph");
+            let err = VmGraph::try_from_simple(&g).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "type error: edge 0's payload has a time with {digits} fractional digits; \
+                     the VM keeps 6"
+                )
+            );
+        }
+    }
+
+    /// Values the VM has no type for in a payload are errors too.
+    #[test]
+    fn json_payloads_are_errors() {
+        let mut builder = partiql_value::json::JsonBuilder::new();
+        builder.null().expect("a JSON null");
+        let json = Value::Json(Box::new(builder.finish().expect("one JSON item")));
+        let err = VmGraph::try_from_simple(&one_node(Some(json))).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "type error: node 0's payload has a value of type JSON, which the VM cannot hold"
+        );
+    }
+
+    /// A date past the years `partiql_value` holds converts into the VM but not back.
+    #[test]
+    fn far_dates_do_not_convert_back() {
+        let g = one_node(None);
+        let far = VmGraph {
+            topology: Arc::clone(g.topology()),
+            payloads: vec![Some(ValueOwned::Date(
+                Date::from_ymd(20_000, 1, 1).unwrap(),
+            ))]
+            .into(),
+        };
+        assert_eq!(
+            far.to_simple().unwrap_err().to_string(),
+            "type error: node 0's payload has a date outside the years -9999 to 9999"
+        );
+    }
+
+    /// An error in a graph nested in a payload names both positions, in each direction, with
+    /// one `type error:` prefix.
+    #[test]
+    fn nested_graph_errors_name_both_positions() {
+        let inner = one_node(Some(time_tz(123_456_789, 0)));
+        let outer = one_node(Some(Value::from(Graph::from(inner))));
+        assert_eq!(
+            VmGraph::try_from_simple(&outer).unwrap_err().to_string(),
+            "type error: node 0's payload has a graph whose node 0's payload has a time with 9 \
+             fractional digits; the VM keeps 6"
+        );
+
+        let g = one_node(None);
+        let far = Arc::new(VmGraph {
+            topology: Arc::clone(g.topology()),
+            payloads: vec![Some(ValueOwned::Date(
+                Date::from_ymd(20_000, 1, 1).unwrap(),
+            ))]
+            .into(),
+        });
+        let outer = VmGraph {
+            topology: Arc::clone(g.topology()),
+            payloads: vec![Some(ValueOwned::Graph(GraphHandle::from(far)))].into(),
+        };
+        assert_eq!(
+            outer.to_simple().unwrap_err().to_string(),
+            "type error: node 0's payload has a graph whose node 0's payload has a date outside \
+             the years -9999 to 9999"
+        );
+    }
+
+    /// `has_field` sees an attribute whose value is MISSING, and follows the name's case rule.
+    #[test]
+    fn has_field_follows_binding_names() {
+        let payload = from_value(&Value::from(tuple![("P", Value::Missing)])).unwrap();
+        assert!(payload.has_field(&BindingsName::CaseSensitive("P".into())));
+        assert!(!payload.has_field(&BindingsName::CaseSensitive("p".into())));
+        assert!(payload.has_field(&BindingsName::CaseInsensitive("p".into())));
+        assert!(!ValueOwned::I64(1).has_field(&BindingsName::CaseInsensitive("p".into())));
+    }
+
+    /// An arena keeps a graph alive until it is rewound past it; a value made owned keeps
+    /// its own handle.
+    #[test]
+    fn arenas_own_their_graphs() {
+        let g = vm(&one_node(Some(Value::from(1))));
+        let arena = Arena::new(64);
+        let before = arena.mark();
+        let r = arena.alloc_graph(GraphHandle::from(Arc::clone(&g)));
+        assert_eq!(Arc::strong_count(&g), 2);
+        let owned = value_ref_to_owned(ValueRef::Graph(r));
+        assert_eq!(Arc::strong_count(&g), 3);
+        arena.rewind(before);
+        assert_eq!(Arc::strong_count(&g), 2, "rewind drops the arena's handle");
+        // Many graphs push the list past its capacity; the earlier references stay valid
+        let refs: Vec<_> = (0..100)
+            .map(|_| arena.alloc_graph(GraphHandle::from(Arc::clone(&g))))
+            .collect();
+        assert!(refs
+            .iter()
+            .all(|r| r.cmp(GraphHandle::from(Arc::clone(&g)).as_ref()).is_eq()));
+        arena.reset();
+        assert_eq!(Arc::strong_count(&g), 2, "reset drops them all");
+        // A reference lent by an owned value reads the same graph and takes its own handle
+        let lent = ValueRef::from_owned(&owned, &arena);
+        assert!(
+            matches!(value_ref_to_owned(lent), ValueOwned::Graph(h) if h.as_value() == Some(&g))
+        );
+        drop(owned);
+        assert_eq!(Arc::strong_count(&g), 1);
+    }
+}
