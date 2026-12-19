@@ -410,6 +410,86 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
         MatchStats::add(&self.stats.steps_read, steps);
         Some(self.charge(units).map(|()| steps))
     }
+
+    fn count_two_steps(
+        &self,
+        head: &NodeMatch<SimpleGraphTypes>,
+        first: &TripleStepMatch<SimpleGraphTypes>,
+        second: &TripleStepMatch<SimpleGraphTypes>,
+    ) -> Option<Result<usize, Stop>> {
+        let untested = |f: &ValueFilter| matches!(f, ValueFilter::Always);
+        let plain = |step: &TripleStepMatch<SimpleGraphTypes>| {
+            untested(&step.filter)
+                && untested(&step.spec.triple.e.filter)
+                && untested(&step.spec.triple.rhs.filter)
+        };
+        if !matches!(head.spec.label, LabelFilter::Always)
+            || !untested(&head.spec.filter)
+            || !plain(first)
+            || !plain(second)
+            || !matches!(second.spec.triple.rhs.label, LabelFilter::Always)
+        {
+            return None;
+        }
+        // One direction each, so no directed self-loop is skipped. The paths that reach a
+        // middle node `m` through `first` are its steps in the opposite slot: a step from `a`
+        // to `m` is listed at `m` once, with `a` at its other end.
+        let into = match first.spec.dir {
+            DirectionFilter::R => Adjacent::In,
+            DirectionFilter::L => Adjacent::Out,
+            DirectionFilter::U => Adjacent::Undirected,
+            _ => return None,
+        };
+        let onward = match second.spec.dir {
+            DirectionFilter::R => Adjacent::Out,
+            DirectionFilter::L => Adjacent::In,
+            DirectionFilter::U => Adjacent::Undirected,
+            _ => return None,
+        };
+        for label in [&first.spec.triple.e.label, &second.spec.triple.e.label] {
+            // A label the graph does not have matches nothing, which matching finds at once.
+            if !matches!(label, LabelFilter::Always | LabelFilter::Named(_)) {
+                return None;
+            }
+        }
+        let steps = |node: GNodeId, adjacent: Adjacent, label: &LabelFilter<SimpleGraphTypes>| {
+            match label {
+                LabelFilter::Named(label) => {
+                    self.index().labeled_steps(node, adjacent, *label).len()
+                }
+                _ => self.index().steps(node, adjacent).len(),
+            }
+        };
+        // One unit per node, and one per step count read: the work done, not the work of the
+        // paths counted.
+        let nodes = self.graph.topology().node_count();
+        let units = nodes.checked_mul(3)?;
+        MatchStats::add(&self.stats.nodes_tested, nodes);
+        if let Err(stop) = self.charge(units) {
+            return Some(Err(stop));
+        }
+        let middle = &first.spec.triple.rhs;
+        let mut total: usize = 0;
+        for m in self.graph.topology().nodes() {
+            // A label test evaluates nothing and charges nothing.
+            if !self.node_matches(&first.binders.2, middle, &m) {
+                continue;
+            }
+            let reached = steps(m, into, &first.spec.triple.e.label);
+            if reached == 0 {
+                continue;
+            }
+            let from = steps(m, onward, &second.spec.triple.e.label);
+            match reached
+                .checked_mul(from)
+                .and_then(|paths| total.checked_add(paths))
+            {
+                Some(sum) => total = sum,
+                None => return Some(Err(self.too_large())),
+            }
+        }
+        Some(Ok(total))
+    }
 }
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;

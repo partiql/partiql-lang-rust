@@ -2,10 +2,15 @@
 //! a row for each. These tests check that it gives what building the rows gives, at every
 //! budget.
 //!
-//! Each case runs the counted query and a reference query with an `ELEMENT_ID(a)` column, which
-//! raises no error and does no work but is not a literal, so its rows are built. At every budget
-//! from 0 to one past the work the reference uses, in both modes, the results, the recorded
-//! errors and the work used must be equal.
+//! Each case runs the counted query and a reference query with an `ELEMENT_ID(a) || ''` column,
+//! which raises no error and does no work but is not a column the planner proves cannot fail,
+//! so its rows are built. At every budget from 0 to one past the work the reference uses, in
+//! both modes, the results, the recorded errors and the work used must be equal.
+//!
+//! A two-step series from every node with nothing tested but the middle node's label is counted
+//! per middle node, and charges the work it does: three units per node. For those the results
+//! and errors are equal at every budget that fits that work, and below it the count stops with
+//! the budget error at the same budget.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -151,20 +156,33 @@ fn count(pattern: &str, columns: &str) -> String {
     format!("SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS ({columns})) AS r")
 }
 
-/// Whether `query` plans as the fused count.
-fn is_counted(query: &str) -> bool {
-    [false, true].into_iter().all(|strict| {
-        plan(query, strict)
-            .to_dot_graph()
-            .contains("EvalGraphCount")
-    })
+/// Whether `query` plans as the fused count in `strict` mode.
+fn is_counted_in(query: &str, strict: bool) -> bool {
+    plan(query, strict)
+        .to_dot_graph()
+        .contains("EvalGraphCount")
 }
+
+/// Whether `query` plans as the fused count in both modes.
+fn is_counted(query: &str) -> bool {
+    [false, true]
+        .into_iter()
+        .all(|strict| is_counted_in(query, strict))
+}
+
+/// The column of a reference query, which is not counted.
+const REFERENCE: &str = "ELEMENT_ID(a) || '' AS reference";
 
 #[track_caller]
 fn same(counted: &str, reference: &str, g: &Value) {
-    assert!(is_counted(counted), "{counted} is not counted");
-    assert!(!is_counted(reference), "{reference} is counted");
-    for strict in [false, true] {
+    same_in(counted, reference, g, &[false, true]);
+}
+
+#[track_caller]
+fn same_in(counted: &str, reference: &str, g: &Value, modes: &[bool]) {
+    for &strict in modes {
+        assert!(is_counted_in(counted, strict), "{counted} is not counted");
+        assert!(!is_counted_in(reference, strict), "{reference} is counted");
         let (_, used) = outcome(reference, strict, g, usize::MAX);
         assert!(used > 0, "{reference}");
         for limit in (0..=used + 1).chain([usize::MAX]) {
@@ -178,9 +196,70 @@ fn same(counted: &str, reference: &str, g: &Value) {
     }
 }
 
-const PATTERNS: &[&str] = &[
+/// The nodes of [`graph`]: a factored count charges three units for each.
+const NODES: usize = 40;
+
+/// Checks a count whose middle node is factored: it plans as a count, and at every budget its
+/// result and errors are the reference's when the budget fits its work of three units per
+/// node, and the budget error at that budget otherwise.
+#[track_caller]
+fn factored(counted: &str, reference: &str, g: &Value) {
+    let work = 3 * NODES;
+    for strict in [false, true] {
+        assert!(is_counted_in(counted, strict), "{counted} is not counted");
+        assert!(!is_counted_in(reference, strict), "{reference} is counted");
+        let (expected, _) = outcome(reference, strict, g, usize::MAX);
+        assert_eq!(
+            outcome(counted, strict, g, usize::MAX),
+            (expected.clone(), work)
+        );
+        for limit in 0..=work {
+            let (result, _) = outcome(counted, strict, g, limit);
+            if limit < work {
+                let (failed, _) = outcome(reference, strict, g, limit);
+                assert!(failed.is_err(), "{reference} at {limit}");
+                assert_eq!(
+                    result, failed,
+                    "strict {strict} at limit {limit}: {counted}"
+                );
+            } else {
+                assert_eq!(
+                    result, expected,
+                    "strict {strict} at limit {limit}: {counted}"
+                );
+            }
+        }
+    }
+}
+
+/// Two-step series from every node with nothing tested but the middle node's label.
+const FACTORED: &[&str] = &[
     "(a) -[:E]-> (m) -[:E]-> (b)",
+    "(a) -[:E]-> (m:A) -[:E]-> (b)",
+    "(a) -[:E]-> (m:!A) -[]-> (b)",
+    "(a) <-[:F]- (m) ~[]~ (b)",
+    "(a) ~[:E]~ (m) <-[:E]- (b)",
+    "(a) -[e]-> (m) -[f:E]-> (b)",
+];
+
+#[test]
+fn a_factored_middle_node_charges_its_work() {
+    let g = graph();
+    for pattern in FACTORED {
+        factored(&count(pattern, "1 AS k"), &count(pattern, REFERENCE), &g);
+    }
+}
+
+const PATTERNS: &[&str] = &[
     "(a) -[:E]-> (m:A WHERE m.w < 50) -[:E]-> (b)",
+    "(a:A) -[:E]-> (m) -[:E]-> (b)",
+    "(a WHERE a.w < 50) -[:E]-> (m) -[:E]-> (b)",
+    "(a) -[:E]-> (m) -[:E]-> (b) -[:E]-> (c)",
+    "(a) -[:E|F]-> (m) -[:E]-> (b)",
+    "(a) -[:E]-> (m) -[:E]-> (a)",
+    // A label the graph does not have matches nothing, and is not factored.
+    "(a) -[:Nope]-> (m) -[:E]-> (b)",
+    "(a) -[]-> (m) -[:Nope]-> (b)",
     "(a) -[:E]-> (b)",
     "(a) -[:F]-> (b)",
     "(a) <-[:E]- (b)",
@@ -209,11 +288,7 @@ const PATTERNS: &[&str] = &[
 fn counting_gives_what_building_rows_gives() {
     let g = graph();
     for pattern in PATTERNS {
-        same(
-            &count(pattern, "1 AS k"),
-            &count(pattern, "ELEMENT_ID(a) AS k"),
-            &g,
-        );
+        same(&count(pattern, "1 AS k"), &count(pattern, REFERENCE), &g);
     }
 }
 
@@ -227,7 +302,15 @@ fn several_counts_and_columns() {
              COLUMNS ({columns})) AS r"
         )
     };
-    same(&query("1 AS k, 'x' AS s"), &query("ELEMENT_ID(a) AS k"), &g);
+    factored(&query("1 AS k, 'x' AS s"), &query(REFERENCE), &g);
+    let pattern = "(a:A) -[:E]-> (m) -[:E]-> (b)";
+    let query = |columns: &str| {
+        format!(
+            "SELECT COUNT(*) AS n, COUNT(1) AS c FROM GRAPH_TABLE (g MATCH {pattern} \
+             COLUMNS ({columns})) AS r"
+        )
+    };
+    same(&query("1 AS k, 'x' AS s"), &query(REFERENCE), &g);
 }
 
 #[test]
@@ -236,7 +319,7 @@ fn a_value_that_is_not_a_graph() {
     assert!(is_counted(&query));
     for g in [Value::from(3), Value::Null, Value::Missing] {
         for strict in [false, true] {
-            let reference = count("(a) -[:E]-> (b)", "ELEMENT_ID(a) AS k");
+            let reference = count("(a) -[:E]-> (b)", REFERENCE);
             assert_eq!(
                 outcome(&query, strict, &g, usize::MAX),
                 outcome(&reference, strict, &g, usize::MAX),
@@ -258,8 +341,65 @@ fn other_shapes_are_not_counted() {
         format!("SELECT r.k, COUNT(*) AS n FROM {table} GROUP BY r.k"),
         format!("SELECT COUNT(*) AS n FROM {table} WHERE r.k = 1"),
         format!("SELECT * FROM {table}"),
-        count(pattern, "a.id AS k"),
+        count(pattern, "a.id + 1 AS k"),
+        count(pattern, "ELEMENT_ID(a) || '' AS k"),
+        count(pattern, "PATH_LENGTH(p) AS k").replace("MATCH ", "MATCH p = "),
+        count(pattern, "a.w[ELEMENT_ID(a)] AS k"),
+        count(pattern, "(SELECT VALUE 1 FROM << 1 >>) AS k"),
+        // A group variable is a list, which an element function does not take.
+        count("(a) -[:E]->{1,2} (b)", "ELEMENT_ID(a) AS k"),
     ] {
         assert!(!is_counted(&query), "{query}");
     }
+}
+
+#[test]
+fn columns_that_cannot_fail_are_counted() {
+    let g = graph();
+    for columns in [
+        "ELEMENT_ID(a) AS k",
+        "ELEMENT_ID(b) AS k, a IS LABELED A AS l, PROPERTY_EXISTS(b, w) AS p",
+    ] {
+        for pattern in [
+            "(a) -[:E]-> (b)",
+            "(a WHERE a.w > 30) -[:F]-> (m) <-[:E]- (b)",
+        ] {
+            same(
+                &count(pattern, columns),
+                &count(pattern, &format!("{columns}, {REFERENCE}")),
+                &g,
+            );
+        }
+        let pattern = "(a) -[:E]-> (m) -[:E]-> (b)";
+        factored(
+            &count(pattern, columns),
+            &count(pattern, &format!("{columns}, {REFERENCE}")),
+            &g,
+        );
+    }
+    // An element function counts over joined path patterns, whose variables are singletons.
+    let pattern = "(a) -[:E]-> (m), (m) -[:F]-> (b)";
+    same(
+        &count(pattern, "ELEMENT_ID(b) AS k"),
+        &count(pattern, REFERENCE),
+        &g,
+    );
+}
+
+#[test]
+fn a_property_column_is_counted_in_permissive_mode_only() {
+    // Node 7 has no payload, so in strict mode `a.id` is an error and the rows are built.
+    let g = graph();
+    for columns in ["a.id AS k", "a.w AS w, b.id AS i", "a.nope.deeper[0] AS x"] {
+        let counted = count("(a) -[:E]-> (b)", columns);
+        assert!(!is_counted_in(&counted, true), "{counted}");
+        same_in(
+            &counted,
+            &count("(a) -[:E]-> (b)", &format!("{columns}, {REFERENCE}")),
+            &g,
+            &[false],
+        );
+    }
+    let strict = outcome(&count("(a) -[:E]-> (b)", "a.id AS k"), true, &g, usize::MAX);
+    assert!(strict.0.is_err(), "{strict:?}");
 }

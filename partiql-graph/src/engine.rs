@@ -83,6 +83,27 @@ pub trait GraphExpand<GT: GraphTypes> {
     ) -> Option<Result<usize, Stop>> {
         None
     }
+
+    /// The number of paths of `first` then `second` from every node, counted per middle node
+    /// as the product of its two step counts, when nothing but the middle node's label is
+    /// tested: `head` has no label and no WHERE, each step has one direction and a label of
+    /// the graph or none on its edge, no WHERE on its edge, its right-hand node or the triple,
+    /// and the last node has no label. No path is built and no step is read.
+    ///
+    /// It charges the work it does, not the work of the paths it counts: one unit per node,
+    /// and one for each of the two step counts it reads per node. It records each node as
+    /// tested. A sum that does not fit in a `usize` stops as too large.
+    ///
+    /// `None`, with nothing charged, when something else is tested. The caller then matches
+    /// the steps one at a time.
+    fn count_two_steps(
+        &self,
+        _head: &NodeMatch<GT>,
+        _first: &TripleStepMatch<GT>,
+        _second: &TripleStepMatch<GT>,
+    ) -> Option<Result<usize, Stop>> {
+        None
+    }
 }
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
