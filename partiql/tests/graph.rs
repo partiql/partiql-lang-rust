@@ -1,10 +1,12 @@
 use insta::assert_snapshot;
-use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_catalog::catalog::{PartiqlCatalog, SharedCatalog};
 use partiql_eval::plan::EvaluationMode;
 use partiql_extension_ion::decode::{IonDecodeResult, IonDecoderBuilder, IonDecoderConfig};
 
 use crate::common::{compile, evaluate, lower, parse};
 use partiql_extension_ion::Encoding;
+use partiql_logical::graph::PathPatternMatch;
+use partiql_logical::{BindingsOp, LogicalPlan, ValueExpr};
 use partiql_value::{tuple, Bag, Graph, GraphBuilder, Value};
 
 mod common;
@@ -1853,7 +1855,7 @@ fn quantified_path_patterns_join() {
 
 #[test]
 fn quantifier_errors_in_both_forms() {
-    let unbounded = "the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}`";
+    let unbounded = "the unbounded quantifier `*` could repeat without end: write ANY SHORTEST, or TRAIL, ACYCLIC or SIMPLE, before the path pattern, put one of those modes in parentheses around `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}`";
     let cases = [
         (
             "(a) -[e]->{1,1001} (b)",
@@ -2135,8 +2137,7 @@ fn groups_nest_at_most_256_deep() {
 fn a_hand_built_group_is_refused_before_it_is_searched() {
     // Evaluation planning checks every group again: a plan built without the planner, here an
     // empty group or an unbounded quantifier under WALK, is refused rather than searched.
-    use partiql_logical::graph::{PathElement, PathPatternMatch};
-    use partiql_logical::{BindingsOp, ValueExpr};
+    use partiql_logical::graph::PathElement;
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let parsed = parse("SELECT * FROM (g MATCH TRAIL (a) -[e]->{1,2} (b))").expect("parse");
     let edits: [(fn(&mut partiql_logical::graph::PathGroup), &str); 2] = [
@@ -2187,6 +2188,118 @@ fn a_hand_built_group_is_refused_before_it_is_searched() {
             assert!(
                 errors[0].contains("invalid graph path plan: "),
                 "{what}: {errors:?}"
+            );
+        }
+    }
+}
+
+/// The errors of compiling `plan`, or none.
+fn compile_errors(
+    strict: bool,
+    catalog: &dyn SharedCatalog,
+    plan: LogicalPlan<BindingsOp>,
+) -> Vec<String> {
+    compile(mode(strict), catalog, plan)
+        .map(|_| vec![])
+        .unwrap_or_else(|e| e.errors.iter().map(|e| e.to_string()).collect())
+}
+
+/// Applies `edit` to the pattern of each graph match in `plan`, and returns whether it found one.
+fn edit_graph_patterns(
+    plan: &mut LogicalPlan<BindingsOp>,
+    edit: &dyn Fn(&mut PathPatternMatch),
+) -> bool {
+    let ids: Vec<_> = plan.operators_by_id().map(|(id, _)| id).collect();
+    let mut edited = false;
+    for id in ids {
+        if let Some(BindingsOp::Scan(scan)) = plan.operator_as_mut(id) {
+            if let ValueExpr::GraphMatch(graph_match) = &mut scan.expr {
+                edit(&mut graph_match.pattern);
+                edited = true;
+            }
+        }
+    }
+    edited
+}
+
+#[test]
+fn search_prefixes_are_not_evaluated_yet() {
+    // The planner plans every search prefix (G016 to G020) and KEEP (G006, G007); evaluation
+    // comes next.
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    for query in [
+        "SELECT * FROM (g MATCH ANY SHORTEST (a) -[e]->* (b))",
+        "SELECT * FROM GRAPH_TABLE (g MATCH ALL SHORTEST (a) -[e]->+ (b) WHERE a.x = 1 COLUMNS (a.x AS x))",
+        "SELECT * FROM GRAPH_TABLE (g MATCH p = SHORTEST 2 TRAIL GROUP (a) -[e]->* (b), (b) -> (c) COLUMNS (PATH_LENGTH(p) AS n))",
+        "SELECT * FROM (g MATCH (a) -[e]->* (b) KEEP ANY 2)",
+    ] {
+        let parsed = parse(query).expect("parse");
+        for strict in [false, true] {
+            let plan = lower(&catalog, &parsed).expect("lower");
+            assert_eq!(
+                compile_errors(strict, &catalog, plan),
+                vec!["Not yet implemented: path search prefixes such as ANY SHORTEST (SQL/PGQ features G016 to G020)".to_string()],
+                "`{query}`"
+            );
+        }
+    }
+    // ALL is the path mode prefix (G015), which runs today.
+    let parsed = parse("SELECT * FROM (g MATCH ALL TRAIL (a) -[e]->* (b))").expect("parse");
+    let plan = lower(&catalog, &parsed).expect("lower");
+    assert_eq!(compile_errors(false, &catalog, plan), Vec::<String>::new());
+}
+
+#[test]
+fn a_hand_built_selective_plan_is_refused() {
+    // Evaluation planning checks a selective path pattern too: one outside a graph pattern,
+    // one whose unbounded quantifier repeats no edge, and one under DIFFERENT EDGES with
+    // another path pattern are refused (§10.4 SR 12 and 14).
+    use partiql_logical::graph::{MatchMode, PathElement};
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let selective = "SELECT * FROM (g MATCH ANY SHORTEST (a) -[e]->* (b))";
+    let two = "SELECT * FROM (g MATCH ANY SHORTEST (a) -[e]->* (b), (b) -> (c))";
+    type Edit = fn(&mut PathPatternMatch);
+    let edits: [(&str, Edit, &str); 3] = [
+        (
+            selective,
+            |p| {
+                if let PathPatternMatch::Graph(g) = p {
+                    *p = g.patterns.remove(0);
+                }
+            },
+            "invalid graph path plan: a path pattern with a search prefix outside a graph pattern",
+        ),
+        (
+            selective,
+            |p| {
+                if let PathPatternMatch::Graph(g) = p {
+                    if let PathPatternMatch::Selective(_, root) = &mut g.patterns[0] {
+                        if let PathElement::Group(inner) = &mut root.elements[1] {
+                            inner.elements.retain(|e| matches!(e, PathElement::Node(_)));
+                        }
+                    }
+                }
+            },
+            "invalid graph path plan: path pattern 1 has a search prefix and an unbounded quantifier that can repeat no edge",
+        ),
+        (
+            two,
+            |p| {
+                if let PathPatternMatch::Graph(g) = p {
+                    g.match_mode = MatchMode::DifferentEdges;
+                }
+            },
+            "invalid graph path plan: path pattern 1 has a search prefix under DIFFERENT EDGES with other path patterns",
+        ),
+    ];
+    for strict in [false, true] {
+        for (query, edit, message) in &edits {
+            let parsed = parse(query).expect("parse");
+            let mut plan = lower(&catalog, &parsed).expect("lower");
+            assert!(edit_graph_patterns(&mut plan, edit), "{message}");
+            assert_eq!(
+                compile_errors(strict, &catalog, plan),
+                vec![format!("Illegal State: {message}")],
             );
         }
     }

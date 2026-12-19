@@ -1669,6 +1669,134 @@ fn graph_groups_pass_the_search_check() {
     }
 }
 
+/// The one graph match of `query`, with a graph pattern of path patterns.
+fn graph_pattern(query: &str) -> partiql_logical::graph::GraphPatternMatch {
+    let plan = lower_graph_query(query);
+    let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+    match graph_match.pattern {
+        partiql_logical::graph::PathPatternMatch::Graph(g) => g,
+        other => panic!("`{query}` planned as {other:?}"),
+    }
+}
+
+// §10.5 SR 2: each search prefix plans as its kind and count, in a graph pattern, with its
+// path mode on the root group. ALL is the path mode prefix (G015).
+#[test]
+fn graph_search_prefixes_plan_as_selective() {
+    use partiql_logical::graph::{PathMode, PathPatternMatch, SearchKind, ValueFilter};
+    use std::num::NonZeroU32;
+    let n = |k: u32| NonZeroU32::new(k).expect("positive");
+    let cases = [
+        ("ANY", SearchKind::Any, 1, PathMode::Walk),
+        ("ANY 3", SearchKind::Any, 3, PathMode::Walk),
+        ("ANY SHORTEST", SearchKind::ShortestPaths, 1, PathMode::Walk),
+        (
+            "ALL SHORTEST",
+            SearchKind::ShortestGroups,
+            1,
+            PathMode::Walk,
+        ),
+        ("SHORTEST 2", SearchKind::ShortestPaths, 2, PathMode::Walk),
+        (
+            "SHORTEST 4 GROUP",
+            SearchKind::ShortestGroups,
+            4,
+            PathMode::Walk,
+        ),
+        (
+            "SHORTEST GROUP",
+            SearchKind::ShortestGroups,
+            1,
+            PathMode::Walk,
+        ),
+        (
+            "ANY SHORTEST TRAIL",
+            SearchKind::ShortestPaths,
+            1,
+            PathMode::Trail,
+        ),
+        ("ANY 2 ACYCLIC", SearchKind::Any, 2, PathMode::Acyclic),
+    ];
+    for (prefix, kind, count, mode) in cases {
+        for pattern in ["(a) -[e]->* (b)", "(a) -[e]-> (b)", "(a)"] {
+            let query = format!(
+                "SELECT * FROM GRAPH_TABLE (g MATCH {prefix} {pattern} WHERE a.x = 1 COLUMNS (1 AS c)) AS r"
+            );
+            let g = graph_pattern(&query);
+            let [PathPatternMatch::Selective(search, root)] = g.patterns.as_slice() else {
+                panic!("`{query}` planned as {:?}", g.patterns);
+            };
+            assert_eq!((search.kind, search.count), (kind, n(count)), "`{query}`");
+            assert_eq!(root.mode, mode, "`{query}`");
+            assert!(root.quantifier.is_none());
+            // The graph pattern WHERE runs after selection (§4.7.6).
+            assert!(matches!(root.filter, ValueFilter::Always), "`{query}`");
+            assert!(matches!(g.filter, ValueFilter::Filter(_)), "`{query}`");
+            assert_eq!(root.check_selective(1_000, 256), Ok(()), "`{query}`");
+        }
+    }
+    // ALL and ALL TRAIL are the path mode prefixes WALK and TRAIL.
+    let plan = |q: &str| {
+        let plan = lower_graph_query(q);
+        let [graph_match] = graph_matches(&plan).try_into().expect("one graph match");
+        graph_match.pattern
+    };
+    assert_eq!(
+        plan("SELECT * FROM (g MATCH ALL TRAIL (a) -[e]->* (b))"),
+        plan("SELECT * FROM (g MATCH TRAIL (a) -[e]->* (b))")
+    );
+    assert_eq!(
+        plan("SELECT * FROM (g MATCH ALL (a) -[e]-> (b))"),
+        plan("SELECT * FROM (g MATCH (a) -[e]-> (b))")
+    );
+}
+
+// §10.4 SR 6: KEEP applies its prefix to every path pattern, and each path pattern's own mode
+// applies inside it.
+#[test]
+fn graph_keep_applies_its_prefix() {
+    use partiql_logical::graph::{PathMode, PathPatternMatch, SearchKind};
+    let g = graph_pattern(
+        "SELECT * FROM (g MATCH (a) -[e]->* (b), TRAIL (b) -[f]->* (c) KEEP ANY SHORTEST SIMPLE)",
+    );
+    let [PathPatternMatch::Selective(first, one), PathPatternMatch::Selective(second, two)] =
+        g.patterns.as_slice()
+    else {
+        panic!("{:?}", g.patterns);
+    };
+    assert_eq!(first.kind, SearchKind::ShortestPaths);
+    assert_eq!(second.kind, SearchKind::ShortestPaths);
+    assert_eq!(
+        (one.mode, group_shape(one).as_str()),
+        (PathMode::Simple, "n[nen]{0,}n")
+    );
+    // A simple path need not be a trail, so TRAIL stays a scope of its own.
+    assert_eq!(
+        (two.mode, group_shape(two).as_str()),
+        (PathMode::Simple, "n[n[nen]{0,}n]Trailn")
+    );
+    // When one mode implies the other, the stronger one stands for both.
+    let g =
+        graph_pattern("SELECT * FROM (g MATCH TRAIL (a) -[e]->* (b), (b) -> (c) KEEP ANY ACYCLIC)");
+    let [PathPatternMatch::Selective(_, one), PathPatternMatch::Selective(_, two)] =
+        g.patterns.as_slice()
+    else {
+        panic!("{:?}", g.patterns);
+    };
+    assert_eq!(
+        (one.mode, group_shape(one).as_str()),
+        (PathMode::Acyclic, "n[nen]{0,}n")
+    );
+    assert_eq!(
+        (two.mode, group_shape(two).as_str()),
+        (PathMode::Acyclic, "nen")
+    );
+    // KEEP with a path mode prefix is not selective.
+    let a = lower_graph_query("SELECT * FROM (g MATCH (a) -[e]->* (b) KEEP TRAIL)");
+    let b = lower_graph_query("SELECT * FROM (g MATCH TRAIL (a) -[e]->* (b))");
+    assert_eq!(graph_matches(&a)[0].pattern, graph_matches(&b)[0].pattern);
+}
+
 #[test]
 fn malformed_datetime_literals_are_literal_errors() {
     for expr in [

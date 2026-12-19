@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-ast-passes: the error for an unbounded quantifier also suggests `ANY SHORTEST` before the path pattern.
 - *BREAKING* partiql-eval: in STRICT mode, a path step that finds no value, graph property reads included, is now an error. A `(g MATCH ...)` group variable lists `MISSING`, not `NULL`, for an element with no payload ([#874](https://github.com/partiql/partiql-lang-rust/issues/874)).
 - *BREAKING* partiql-logical (EXPERIMENTAL): a new `ValueExpr::Json(JsonExpr)` holds `JSON(...)` as `JsonExpr::Parse(JsonParseExpr)`. A serialized plan may hold it ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - *BREAKING* partiql-ast-passes (EXPERIMENTAL): a new `AstTransformError::JsonTypeUnexpected` variant, whose `operator` field names the operator, such as `JSON(...)` ([#900](https://github.com/partiql/partiql-lang-rust/pull/900), [#906](https://github.com/partiql/partiql-lang-rust/pull/906)).
@@ -85,6 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-logical-planner, partiql-logical: plan path search prefixes (`ANY`, `ANY SHORTEST`, `SHORTEST k GROUP` and the rest), `KEEP` and explicit `ALL`, as `PathPatternMatch::Selective`. Evaluation is not supported yet.
 - partiql-logical-planner, partiql-eval: EXPERIMENTAL `JSON(...)` lowers and runs on the legacy engine, and the VM refuses it. A limit or a lone surrogate stops the query in both modes, and an input of a known non-string type, such as `JSON(42)`, is a lowering error, as in partiql-lang-kotlin ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - partiql-json (EXPERIMENTAL): a new crate whose `path::compile` reads an SQL/JSON path into an IR ([#894](https://github.com/partiql/partiql-lang-rust/pull/894)), and whose `parse` reads JSON text into SQL/JSON items, both with partiql-lang-kotlin's error codes, reasons and offsets, and `num`, SQL/JSON numbers with PartiQL's arithmetic and exact comparison ([#897](https://github.com/partiql/partiql-lang-rust/pull/897)). `JsonError::FunctionTypeMismatch` is a runtime input of `JSON(...)` that isn't a string ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
