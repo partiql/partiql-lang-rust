@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `GLabelId(pub Spur)` and `GLabels` are replaced by `GLabelId(u32)` and the topology's sorted label table (`labels`, `label_id`, `label_name`) ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - *BREAKING* partiql-value: `GElem` and `GElem::new` are removed. Read ids and labels through `GraphTopology`, and payloads through `SimpleGraph` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-value, partiql-eval: a graph index takes 8 bytes per step, not 16, and `partiql-eval` no longer keeps an index cache per match ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql-eval: a `COUNT(*)` over a `GRAPH_TABLE` with literal columns counts the matches without building their rows, with the same graph work and errors.
 - partiql-value, partiql-eval: no longer depend on `lasso` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-logical: drops its unused `ion-rs` dependency.
 - *BREAKING* partiql-value: `PartialEq` and `Hash` on `DateTime`, and so on `Value`, follow its order: two `TIME WITH TIME ZONE` values at the same UTC time are now `==` whatever their offsets ([#876](https://github.com/partiql/partiql-lang-rust/issues/876)).
