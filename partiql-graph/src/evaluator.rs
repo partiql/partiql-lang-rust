@@ -79,7 +79,76 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             // The engine has recorded why it stopped.
             return Value::Missing;
         };
+        let mut results = Vec::with_capacity(matches.rows.len());
+        match self.emit_rows(&matches, true, |named, groups, lengths| {
+            results.push(row(named, groups, lengths));
+        }) {
+            Ok(()) => Value::from(Bag::from(results)),
+            Err(Stop) => Value::Missing,
+        }
+    }
 
+    /// The number of rows [`Self::eval_rows`] returns for `matcher`, with the same work, the
+    /// same counts and the same stop point, for a caller that reads no column of a row. `None`
+    /// when matching stopped; the engine has recorded why.
+    ///
+    /// A series of steps with no filter on the whole path counts its last level instead of
+    /// keeping it, since a series yields distinct paths: each step of a node's adjacency is
+    /// one edge. Other patterns match as for [`Self::eval_rows`], and only the rows are not
+    /// built.
+    pub fn count_rows(&self, matcher: &PathPatternMatch<StringGraphTypes>) -> Option<usize> {
+        let matcher = self.graph.convert_pathpattern_match(matcher);
+        if !counts_last_level(&matcher) {
+            let matches = self.eval_matches(matcher).ok()?;
+            let mut rows = 0usize;
+            self.emit_rows(&matches, false, |_, _, _| rows += 1).ok()?;
+            return Some(rows);
+        }
+        self.graph.set_pattern(0, 1);
+        let (steps, filters, path_mode) = match matcher {
+            PathPatternMatch::Match(m) => {
+                let mode = m.path_mode;
+                (vec![m], vec![], mode)
+            }
+            PathPatternMatch::Concat(parts, filter, path_mode) => {
+                let mut steps = vec![];
+                let mut filters = vec![filter];
+                if let Err(what) = flatten_series(parts, &mut steps, &mut filters) {
+                    let _ = self.graph.invalid_plan(what);
+                    return None;
+                }
+                (steps, filters, path_mode)
+            }
+            _ => {
+                let _ = self
+                    .graph
+                    .invalid_plan("a counted pattern that is not a series");
+                return None;
+            }
+        };
+        let mut rows = 0usize;
+        self.eval_series(steps, filters, path_mode, Some(&mut rows))
+            .ok()?;
+        // `eval_matches` gives each path a `u32` row index.
+        if rows > (u32::MAX as usize).saturating_add(1) {
+            let _ = self.graph.too_large();
+            return None;
+        }
+        Some(rows)
+    }
+
+    /// Calls `row` once per match, in order, with what [`Self::eval_rows`] passes its `row`.
+    /// With `build` false, `row` reads no argument, so a match of path patterns that were not
+    /// searched is not decoded: that loop does no work. A searched path pattern still charges
+    /// the reading of each row's variables.
+    fn emit_rows<F>(&self, matches: &Matches<GT>, build: bool, mut row: F) -> Result<(), Stop>
+    where
+        F: FnMut(
+            &[(&str, GraphElement<'_, GT>)],
+            &[(&str, Vec<GraphElement<'_, GT>>)],
+            &[Option<usize>],
+        ),
+    {
         // decode binders to tuple keys for result tuples, path pattern by path pattern
         let keys: Vec<Vec<BindSpec<StringGraphTypes>>> = matches
             .paths
@@ -103,7 +172,6 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             }
         }
 
-        let mut results = Vec::with_capacity(matches.rows.len());
         // The number of edges of each path pattern's path in a row: the length of its stored
         // path, read in O(1). A path's edges were charged when it was stored.
         let mut lengths: Vec<Option<usize>> = vec![None; matches.paths.len()];
@@ -129,11 +197,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         .len()
                         .saturating_add(path.slots.as_ref().map_or(0, |s| s.group.len()));
                     if self.graph.charge(reading).is_err() {
-                        return Value::Missing;
+                        return Err(Stop);
                     }
                     if let Err(what) = path.bound(nodes, &mut singles, &mut groups) {
                         let _ = self.graph.invalid_plan(what);
-                        return Value::Missing;
+                        return Err(Stop);
                     }
                     for (index, element) in singles.drain(..) {
                         let name = keys[p][index].0.as_str();
@@ -149,16 +217,22 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     if entries > 0 {
                         self.graph.set_pattern(p, matches.paths.len());
                         if self.graph.charge(entries).is_err() {
-                            return Value::Missing;
+                            return Err(Stop);
                         }
                     }
                     for (index, elements) in groups.drain(..) {
                         grouped.push((keys[p][index].0.as_str(), elements));
                     }
                 }
-                results.push(row(&named, &grouped, &lengths));
+                row(&named, &grouped, &lengths);
             }
-            return Value::from(Bag::from(results));
+            return Ok(());
+        }
+        if !build {
+            for _ in &matches.rows {
+                row(&[], &[], &[]);
+            }
+            return Ok(());
         }
         let mut elements: Vec<Vec<GraphElement<'_, GT>>> = vec![vec![]; matches.paths.len()];
         for match_row in &matches.rows {
@@ -181,10 +255,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 .iter()
                 .filter_map(|(p, pos, name)| elements[*p].get(*pos).map(|e| (*name, e.clone())))
                 .collect();
-            results.push(row(&named, &[], &lengths));
+            row(&named, &[], &lengths);
         }
-
-        Value::from(Bag::from(results))
+        Ok(())
     }
 
     /// `i` as the index of a path in a join's rows.
@@ -409,7 +482,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             }
             PathPatternMatch::Match(m) => {
                 let mode = m.path_mode;
-                self.eval_series(vec![m], vec![], mode)
+                self.eval_series(vec![m], vec![], mode, None)
             }
             PathPatternMatch::Concat(parts, filter, path_mode) => {
                 // Each part is a series of steps that starts where the one before it ends;
@@ -418,7 +491,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 let mut filters = vec![filter];
                 flatten_series(parts, &mut steps, &mut filters)
                     .map_err(|what| self.graph.invalid_plan(what))?;
-                self.eval_series(steps, filters, path_mode)
+                self.eval_series(steps, filters, path_mode, None)
             }
             // Planning rejects a graph pattern nested in another (see `plan.rs`), so only a
             // hand-built eval plan reaches this.
@@ -432,11 +505,17 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// path starts at every node that matches the first step's left-hand node, and each step
     /// extends every path so far from its last node, through the graph's adjacency index.
     /// `filters` then apply to each whole path.
+    ///
+    /// With `count`, the paths of the last level are counted into it, not kept, and the
+    /// binding has no paths. Every charge, check and filter before the count runs as without
+    /// it. The caller passes it only when every filter is `Always`, so the set of paths below
+    /// would keep each path.
     fn eval_series(
         &self,
         steps: Vec<TripleStepMatch<GT>>,
         filters: Vec<ValueFilter>,
         path_mode: PathMode,
+        mut count: Option<&mut usize>,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         let Some(first) = steps.first() else {
             return Ok(PathPatternBinding {
@@ -480,8 +559,25 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         for (k, step) in steps.iter().enumerate() {
             let (edge_pos, node_pos) = (2 * k + 1, 2 * k + 2);
             let mut extended = vec![];
+            // A counted last step with no variable repeated and no path mode to check needs
+            // only the number of its steps from each path, when the engine can count them.
+            let factored = k == last_step
+                && count.is_some()
+                && path_mode == PathMode::Walk
+                && earlier[edge_pos].is_none()
+                && earlier[node_pos].is_none();
             for path in &paths {
                 let from = path.tail.last().map(|(_, n)| n).unwrap_or(&path.head);
+                if factored {
+                    // Each kept path costs its length, as below.
+                    let kept = path.tail.len().saturating_add(1);
+                    if let Some(found) = self.graph.count_steps(from, step, kept) {
+                        if let Some(count) = count.as_deref_mut() {
+                            *count = count.saturating_add(found?);
+                        }
+                        continue;
+                    }
+                }
                 for (e, n) in self.graph.expand(from, step)? {
                     let elements = || path.iter();
                     let same = |pos: Option<usize>, elt: GraphElement<'_, GT>| match pos {
@@ -512,6 +608,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     }
                     // A kept path costs its length, as it is copied.
                     self.graph.charge(path.tail.len().saturating_add(1))?;
+                    if k == last_step {
+                        if let Some(count) = count.as_deref_mut() {
+                            *count = count.saturating_add(1);
+                            continue;
+                        }
+                    }
                     let mut tail = path.tail.clone();
                     tail.push((e, n));
                     extended.push(PathPatternNodes {
@@ -525,7 +627,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             paths = extended;
         }
 
+        let found = paths.len();
         let mut bindings: FxIndexSet<PathPatternNodes<GT>> = paths.into_iter().collect();
+        // Each step of a node's adjacency is one edge, so a series yields distinct paths, which
+        // is what lets `count` count them without the set.
+        debug_assert_eq!(bindings.len(), found, "a series yielded a path twice");
         for filter in &filters {
             bindings = self.graph.filter_path_nodes(&binders, filter, bindings);
         }
@@ -548,6 +654,23 @@ type MatchRow = SmallVec<[u32; 4]>;
 
 /// The elements a join compares, one per shared variable.
 type JoinKeyValue<'a, GT> = SmallVec<[GraphElement<'a, GT>; 2]>;
+
+/// Whether `matcher` is a series of steps with no filter on the whole path, whose last level
+/// [`GraphEvaluator::count_rows`] counts without keeping it.
+fn counts_last_level<GT: GraphTypes>(matcher: &PathPatternMatch<GT>) -> bool {
+    fn parts<GT: GraphTypes>(all: &[PathPatternMatch<GT>]) -> bool {
+        all.iter().all(|p| match p {
+            PathPatternMatch::Match(_) | PathPatternMatch::Node(_) => true,
+            PathPatternMatch::Concat(inner, ValueFilter::Always, _) => parts(inner),
+            _ => false,
+        })
+    }
+    match matcher {
+        PathPatternMatch::Match(_) => true,
+        PathPatternMatch::Concat(inner, ValueFilter::Always, _) => parts(inner),
+        _ => false,
+    }
+}
 
 /// Appends the steps of `parts`, each a step or a series of steps, to `steps`, and their
 /// series filters to `filters`.
@@ -704,6 +827,72 @@ pub(crate) mod count_tests {
         };
         let error = evaluator.engine().stop_error().map(|e| e.to_string());
         (rows, evaluator.engine().stats.clone(), error)
+    }
+
+    /// [`GraphEvaluator::count_rows`] over `graph` with at most `limit` units of work: the
+    /// count, the engine's counts and the error, as [`run_with_limit`] gives them.
+    fn count_with_limit(
+        graph: SimpleGraph,
+        matcher: &PathPatternMatch<StringGraphTypes>,
+        limit: usize,
+    ) -> (Option<usize>, crate::stats::MatchStats, Option<String>) {
+        let host = TestHost::new(limit);
+        let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(Rc::new(graph), &host));
+        let rows = evaluator.count_rows(matcher);
+        let error = evaluator.engine().stop_error().map(|e| e.to_string());
+        (rows, evaluator.engine().stats.clone(), error)
+    }
+
+    #[test]
+    fn counting_rows_does_the_work_of_building_them() {
+        let series = |steps: Vec<TripleStepMatch<StringGraphTypes>>| {
+            PathPatternMatch::Concat(
+                steps.into_iter().map(PathPatternMatch::Match).collect(),
+                ValueFilter::Always,
+                PathMode::Walk,
+            )
+        };
+        let mut trail = step(("s", "f", "t"), None, None);
+        trail.path_mode = PathMode::Trail;
+        let mut repeated = step(("s", "e", "t"), None, None);
+        repeated.binders.1 = BindSpec("e".to_string());
+        let matchers = [
+            // Counted, with the last step factored.
+            series(vec![
+                step(("h", "e", "s"), None, Some("SPOKE")),
+                step(("s", "f", "t"), None, None),
+            ]),
+            PathPatternMatch::Match(step(("h", "e", "s"), Some("Hub"), Some("OTHER"))),
+            PathPatternMatch::Match(step(("h", "e", "s"), None, Some("NONE"))),
+            // Counted, step by step.
+            series(vec![step(("h", "e", "s"), None, None), repeated]),
+            PathPatternMatch::Concat(
+                vec![
+                    PathPatternMatch::Match(step(("h", "e", "s"), None, None)),
+                    PathPatternMatch::Match(trail),
+                ],
+                ValueFilter::Always,
+                PathMode::Trail,
+            ),
+            // Not counted: a node pattern.
+            PathPatternMatch::Node(NodeMatch {
+                binder: BindSpec("h".to_string()),
+                spec: node(Some("Hub")),
+            }),
+        ];
+        for matcher in &matchers {
+            let (_, all, _) = run_with_limit(hub(5, 3, 4), matcher.clone(), usize::MAX);
+            for limit in (0..=all.work.get() + 1).chain([usize::MAX]) {
+                let (rows, stats, error) = run_with_limit(hub(5, 3, 4), matcher.clone(), limit);
+                let (counted, counted_stats, counted_error) =
+                    count_with_limit(hub(5, 3, 4), matcher, limit);
+                assert_eq!((counted, &counted_error), (rows, &error), "{limit}");
+                assert_eq!(counted_stats.work.get(), stats.work.get(), "{limit}");
+                assert_eq!(counted_stats.steps_read.get(), stats.steps_read.get());
+                assert_eq!(counted_stats.nodes_tested.get(), stats.nodes_tested.get());
+                assert_eq!(counted_stats.paths.get(), stats.paths.get());
+            }
+        }
     }
 
     #[test]
