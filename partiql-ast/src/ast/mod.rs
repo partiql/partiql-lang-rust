@@ -697,6 +697,12 @@ pub struct Overlaps {
 pub enum JsonExpr {
     /// `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])`
     Parse(JsonParse),
+    /// `JSON_VALUE(...)`
+    Value(JsonValue),
+    /// `JSON_QUERY(...)`
+    Query(JsonQuery),
+    /// `JSON_EXISTS(...)`
+    Exists(JsonExists),
 }
 
 /// `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])`, SQL:2023's `<JSON parse>`
@@ -718,6 +724,218 @@ impl JsonParse {
     /// `JSON(input)`, with `WITH UNIQUE KEYS` when `unique_keys` is `true`.
     pub fn new(input: Box<Expr>, unique_keys: bool) -> Self {
         Self { input, unique_keys }
+    }
+}
+
+/// The input, path and `PASSING` clause that `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` share,
+/// SQL:2023's `<JSON API common syntax>` (Subclause 10.14) (EXPERIMENTAL).
+///
+/// `input FORMAT JSON` is kept, though it changes nothing: JSON is the only format.
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct JsonApiCommon {
+    /// The context item: a string of JSON text, or a value of type JSON.
+    pub input: Box<Expr>,
+    /// `true` for `input FORMAT JSON`.
+    #[visit(skip)]
+    pub input_format_json: bool,
+    /// The path, the text of a string literal with its escapes decoded.
+    #[visit(skip)]
+    pub path: String,
+    /// The `PASSING` arguments, in order.
+    pub passing: Vec<JsonPassing>,
+}
+
+impl JsonApiCommon {
+    /// `input, 'path'`, with no `FORMAT JSON` and no `PASSING` clause.
+    pub fn new(input: Box<Expr>, path: String) -> Self {
+        Self {
+            input,
+            input_format_json: false,
+            path,
+            passing: vec![],
+        }
+    }
+}
+
+/// One `PASSING` argument, `value [FORMAT JSON] AS name` (EXPERIMENTAL).
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct JsonPassing {
+    pub value: Box<Expr>,
+    /// `true` for `value FORMAT JSON`: a string value is JSON text.
+    #[visit(skip)]
+    pub format_json: bool,
+    /// The name, which binds the path variable `$name` spelled exactly the same, quoted or not.
+    #[visit(skip)]
+    pub name: SymbolPrimitive,
+}
+
+impl JsonPassing {
+    /// `value [FORMAT JSON] AS name`.
+    pub fn new(value: Box<Expr>, format_json: bool, name: SymbolPrimitive) -> Self {
+        Self {
+            value,
+            format_json,
+            name,
+        }
+    }
+}
+
+/// A behavior of `JSON_VALUE`, before `ON EMPTY` or `ON ERROR` (EXPERIMENTAL).
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum JsonValueBehavior {
+    /// `ERROR`
+    #[visit(skip)]
+    Error,
+    /// `NULL`
+    #[visit(skip)]
+    Null,
+    /// `DEFAULT expr`
+    Default(Box<Expr>),
+}
+
+/// A behavior of `JSON_QUERY`, before `ON EMPTY` or `ON ERROR` (EXPERIMENTAL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum JsonQueryBehavior {
+    /// `ERROR`
+    Error,
+    /// `NULL`
+    Null,
+    /// `EMPTY ARRAY`
+    EmptyArray,
+    /// `EMPTY OBJECT`
+    EmptyObject,
+}
+
+/// The behavior of `JSON_EXISTS` before `ON ERROR` (EXPERIMENTAL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum JsonExistsBehavior {
+    /// `TRUE`
+    True,
+    /// `FALSE`
+    False,
+    /// `UNKNOWN`
+    Unknown,
+    /// `ERROR`
+    Error,
+}
+
+/// The wrapper clause of `JSON_QUERY` (EXPERIMENTAL). `ARRAY` is not kept: it changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum JsonWrapper {
+    /// `WITHOUT [ARRAY] WRAPPER`
+    Without,
+    /// `WITH CONDITIONAL [ARRAY] WRAPPER`
+    Conditional,
+    /// `WITH [UNCONDITIONAL] [ARRAY] WRAPPER`
+    Unconditional,
+}
+
+/// The quotes clause of `JSON_QUERY` (EXPERIMENTAL). `ON SCALAR STRING` is not kept: it changes
+/// nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum JsonQuotes {
+    /// `KEEP QUOTES [ON SCALAR STRING]`
+    Keep,
+    /// `OMIT QUOTES [ON SCALAR STRING]`
+    Omit,
+}
+
+/// `JSON_VALUE(common [RETURNING type] [behavior ON EMPTY] [behavior ON ERROR])`, SQL:2023's
+/// `<JSON value function>` (Subclause 6.28), which reads an SQL/JSON scalar as an SQL value
+/// (EXPERIMENTAL).
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct JsonValue {
+    pub common: JsonApiCommon,
+    #[visit(skip)]
+    pub returning: Option<Type>,
+    pub on_empty: Option<JsonValueBehavior>,
+    pub on_error: Option<JsonValueBehavior>,
+}
+
+impl JsonValue {
+    /// `JSON_VALUE(common)`, with no other clause.
+    pub fn new(common: JsonApiCommon) -> Self {
+        Self {
+            common,
+            returning: None,
+            on_empty: None,
+            on_error: None,
+        }
+    }
+}
+
+/// `JSON_QUERY(common [RETURNING type [FORMAT JSON]] [wrapper] [quotes] [behavior ON EMPTY]
+/// [behavior ON ERROR])`, SQL:2023's `<JSON query>` (Subclause 6.35), which reads an SQL/JSON
+/// item (EXPERIMENTAL).
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct JsonQuery {
+    pub common: JsonApiCommon,
+    #[visit(skip)]
+    pub returning: Option<Type>,
+    /// `true` for `RETURNING type FORMAT JSON`.
+    #[visit(skip)]
+    pub returning_format_json: bool,
+    #[visit(skip)]
+    pub wrapper: Option<JsonWrapper>,
+    #[visit(skip)]
+    pub quotes: Option<JsonQuotes>,
+    #[visit(skip)]
+    pub on_empty: Option<JsonQueryBehavior>,
+    #[visit(skip)]
+    pub on_error: Option<JsonQueryBehavior>,
+}
+
+impl JsonQuery {
+    /// `JSON_QUERY(common)`, with no other clause.
+    pub fn new(common: JsonApiCommon) -> Self {
+        Self {
+            common,
+            returning: None,
+            returning_format_json: false,
+            wrapper: None,
+            quotes: None,
+            on_empty: None,
+            on_error: None,
+        }
+    }
+}
+
+/// `JSON_EXISTS(common [behavior ON ERROR])`, SQL:2023's `<JSON exists predicate>` (Subclause
+/// 8.23), which tests whether a path finds an item (EXPERIMENTAL).
+#[derive(Visit, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct JsonExists {
+    pub common: JsonApiCommon,
+    #[visit(skip)]
+    pub on_error: Option<JsonExistsBehavior>,
+}
+
+impl JsonExists {
+    /// `JSON_EXISTS(common)`, with no `ON ERROR` clause.
+    pub fn new(common: JsonApiCommon) -> Self {
+        Self {
+            common,
+            on_error: None,
+        }
     }
 }
 

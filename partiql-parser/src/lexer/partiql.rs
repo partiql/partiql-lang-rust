@@ -614,6 +614,29 @@ pub enum Token<'input> {
     FormatJson,
     WithUniqueKeys,
     WithoutUniqueKeys,
+    // The words of `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` (SQL:2023 §6.28, §6.35 and §8.23).
+    // They lex as identifiers too, and [`crate::lexer::KeywordJoinLexer`] joins them only inside
+    // the operators. `JsonValueParen`, `JsonQueryParen` and `JsonExistsParen` are the name and the
+    // `(` after it, and hold the name as written. `JsonPath` is the `,` and the string literal
+    // path after the input, and holds the literal's text as `String` does. `OnEmpty` and `OnError`
+    // are `ON EMPTY` and `ON ERROR`; the wrapper and quotes tokens are each a whole clause.
+    JsonValueParen(&'input str),
+    JsonQueryParen(&'input str),
+    JsonExistsParen(&'input str),
+    JsonPath(&'input str),
+    Passing,
+    Returning,
+    JsonError,
+    JsonEmptyArray,
+    JsonEmptyObject,
+    JsonUnknown,
+    OnEmpty,
+    OnError,
+    WithoutWrapper,
+    WithConditionalWrapper,
+    WithUnconditionalWrapper,
+    KeepQuotes,
+    OmitQuotes,
     // `INTERVAL` is reserved: `INTERVAL -'1' DAY` must not read as a
     // subtraction from a variable named `interval`
     #[regex("(?i:Interval)")]
@@ -970,6 +993,23 @@ impl fmt::Display for Token<'_> {
             Token::FormatJson => write!(f, "FORMAT JSON"),
             Token::WithUniqueKeys => write!(f, "WITH UNIQUE KEYS"),
             Token::WithoutUniqueKeys => write!(f, "WITHOUT UNIQUE KEYS"),
+            Token::JsonValueParen(_) => write!(f, "JSON_VALUE("),
+            Token::JsonQueryParen(_) => write!(f, "JSON_QUERY("),
+            Token::JsonExistsParen(_) => write!(f, "JSON_EXISTS("),
+            Token::JsonPath(txt) => write!(f, ", <{txt}:STRING>"),
+            Token::Passing => write!(f, "PASSING"),
+            Token::Returning => write!(f, "RETURNING"),
+            Token::JsonError => write!(f, "ERROR"),
+            Token::JsonEmptyArray => write!(f, "EMPTY ARRAY"),
+            Token::JsonEmptyObject => write!(f, "EMPTY OBJECT"),
+            Token::JsonUnknown => write!(f, "UNKNOWN"),
+            Token::OnEmpty => write!(f, "ON EMPTY"),
+            Token::OnError => write!(f, "ON ERROR"),
+            Token::WithoutWrapper => write!(f, "WITHOUT WRAPPER"),
+            Token::WithConditionalWrapper => write!(f, "WITH CONDITIONAL WRAPPER"),
+            Token::WithUnconditionalWrapper => write!(f, "WITH UNCONDITIONAL WRAPPER"),
+            Token::KeepQuotes => write!(f, "KEEP QUOTES"),
+            Token::OmitQuotes => write!(f, "OMIT QUOTES"),
             Token::EmptyEmbeddedDocQuote => write!(f, "<``:DOC>"),
             // keywords
             _ => {

@@ -21,6 +21,7 @@ use std::borrow::Cow;
 
 use super::cast;
 use super::datetime::{self, DatetimeError};
+use super::json;
 use super::scope::{BindingKind, Clause, Cx, Scope};
 use super::{nyi, symprim_to_binding, Lowerer, Result};
 use crate::functions::Function;
@@ -372,7 +373,7 @@ impl Lowerer<'_> {
                     .map(|e| e.resolve(&name, &args))
             })
             .map(|res| res.map_err(Into::into))
-            .unwrap_or_else(|| Err(AstTransformError::UnsupportedFunction(name.clone())));
+            .unwrap_or_else(|| Err(json::function_not_found(&call.func_name, &name)));
         // Report the error but keep lowering, to report further errors too.
         Ok(expr.unwrap_or_else(|err| {
             self.errors.push(err);
