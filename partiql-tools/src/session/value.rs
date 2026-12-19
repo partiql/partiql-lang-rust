@@ -121,6 +121,16 @@ fn value_view_to_value(
                 .map_err(|e| RowConvertError(format!("Ion literal: {e}")))?;
             Value::from(variant)
         }
+        ValueType::Graph => {
+            let graph = view.get_graph().map_err(scalar_err)?;
+            let graph = graph
+                .as_value()
+                .ok_or_else(|| RowConvertError("a graph that is not a value".to_string()))?
+                .to_simple()
+                .map_err(scalar_err)?;
+            Value::from(partiql_value::Graph::Simple(std::rc::Rc::new(graph)))
+        }
+        other => return Err(RowConvertError(format!("a value of type {other:?}"))),
     })
 }
 

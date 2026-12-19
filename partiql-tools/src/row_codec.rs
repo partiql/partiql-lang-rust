@@ -242,14 +242,19 @@ fn write_value_from_view(
 ) -> Result<(), SerializeError> {
     check_encode_depth(depth)?;
     match view.get_type() {
-        // The row format has no tag for an interval; storing one is refused, not approximated.
-        ValueType::Interval => {
+        // The row format has no tag for an interval or a graph (yet); storing one is refused,
+        // not approximated.
+        ty @ (ValueType::Interval | ValueType::Graph) => {
             let prefix = match field_name {
                 Some(name) => format!("field '{name}'"),
                 None => "top-level value".to_string(),
             };
+            let what = match ty {
+                ValueType::Interval => "an interval value",
+                _ => "a graph value",
+            };
             return Err(SerializeError::Unsupported(format!(
-                "{prefix}: an interval value cannot be stored"
+                "{prefix}: {what} cannot be stored"
             )));
         }
         ValueType::Null => {
@@ -343,6 +348,17 @@ fn write_value_from_view(
             };
             return Err(SerializeError::Unsupported(format!(
                 "{prefix}: an Ion literal (variant) value cannot be stored yet"
+            )));
+        }
+        // A type a newer VM adds, which the row format has no tag for
+        _ => {
+            let prefix = match field_name {
+                Some(name) => format!("field '{name}'"),
+                None => "top-level value".to_string(),
+            };
+            return Err(SerializeError::Unsupported(format!(
+                "{prefix}: a value of type {:?} cannot be stored",
+                view.get_type()
             )));
         }
     }

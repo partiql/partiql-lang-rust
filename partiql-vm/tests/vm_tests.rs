@@ -18,7 +18,7 @@ use partiql_vm::source::{
     BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
     RegisterWriter, ScanLayout, ScanSource, ScanSourceType, ValueWriter,
 };
-use partiql_vm::value::{RegisterReader, RowShape, Shape, ValueType, ValueView};
+use partiql_vm::value::{RegisterReader, RowShape, Shape, ValueType, ValueView, VmGraph};
 use partiql_vm::EvaluationMode;
 use partiql_vm::{
     CompilationCatalog, CompilationContext, ExecutionCatalog, ExecutionContext, ExecutionResult,
@@ -183,7 +183,16 @@ fn write_value_to_slot(
             None => writer.write_null(slot),
         },
         Value::Interval(i) => writer.write_interval(slot, **i),
+        Value::Graph(g) => writer.write_graph(slot, vm_graph(g)?),
         _ => writer.write_null(slot),
+    }
+}
+
+/// A `$graph::` value as the VM holds it.
+fn vm_graph(graph: &partiql_value::Graph) -> partiql_vm::Result<Arc<VmGraph>> {
+    match graph {
+        partiql_value::Graph::Simple(g) => VmGraph::try_from_simple(g),
+        _ => Err(partiql_vm::EngineError::NotImplemented),
     }
 }
 
@@ -236,6 +245,7 @@ fn write_nested_value(vw: &mut ValueWriter<'_, '_>, value: &Value) -> partiql_vm
             None => vw.put_null(),
         },
         Value::Interval(i) => vw.put_interval(**i),
+        Value::Graph(g) => vw.put_graph(vm_graph(g)?),
         _ => vw.put_null(),
     }
 }
@@ -466,6 +476,13 @@ fn view_to_value(view: &mut ValueView<'_>) -> Value {
                 partiql_value::Variant::new(bytes.to_vec(), type_tag).expect("variant decode");
             Value::from(variant)
         }
+        ValueType::Graph => {
+            let graph = view.get_graph().unwrap();
+            let graph = graph.as_value().expect("a graph value").to_simple();
+            let graph = graph.expect("a graph partiql-value holds");
+            Value::from(partiql_value::Graph::Simple(std::rc::Rc::new(graph)))
+        }
+        other => panic!("a value of type {other:?}"),
     }
 }
 
@@ -1887,4 +1904,106 @@ fn json_parse_is_an_unsupported_expression() {
             "{err}"
         );
     }
+}
+
+// =============================================================================
+// Graph values
+// =============================================================================
+
+/// Two graphs with the same elements, added in different orders, and payloads of kinds a
+/// graph compares: absent, a nested bag, a tuple holding NULL, and a number.
+const GRAPHS: &str = r#"[
+    {n: 1, g: $graph::{ nodes: [ { id: a, labels: ["A"], payload: { w: $bag::[1, 2] } },
+                                 { id: b, labels: [] } ],
+                        edges: [ { id: e, labels: ["E"], ends: (a -> b), payload: 1 } ] }},
+    {n: 2, g: $graph::{ nodes: [ { id: b, labels: [] },
+                                 { id: a, labels: ["A"], payload: { w: $bag::[2, 1.0] } } ],
+                        edges: [ { id: e, labels: ["E"], ends: (a -> b), payload: 1e0 } ] }},
+    {n: 3, g: $graph::{ nodes: [ { id: a, labels: [] } ], edges: [] }},
+    {n: 4, g: $graph::{ nodes: [ { id: a, labels: [], payload: { x: null } } ], edges: [] }}
+]"#;
+
+/// A scanned graph reads back as the graph it was made from.
+#[test]
+fn graph_values_scan_and_read_back() {
+    let actual = eval_vm("SELECT VALUE t.g FROM data AS t", &[("data", GRAPHS)]);
+    let expected = parse_ion(GRAPHS);
+    let Value::List(expected) = expected else {
+        panic!("a list")
+    };
+    let expected: Vec<Value> = expected
+        .iter()
+        .map(|row| match row {
+            Value::Tuple(t) => t
+                .get(&BindingsName::CaseSensitive("g".into()))
+                .cloned()
+                .unwrap(),
+            _ => panic!("a row"),
+        })
+        .collect();
+    assert_eq!(actual, Value::Bag(Box::new(Bag::from(expected))));
+}
+
+/// DISTINCT and GROUP BY see two graphs built from the same data as one value, whatever the
+/// order of their elements, and the nested bag `[1, 2]` equal to `[2, 1.0]`.
+#[test]
+fn graph_values_are_keys_by_structure() {
+    let count = |query: &str| match eval_vm(query, &[("data", GRAPHS)]) {
+        Value::Bag(b) => b.len(),
+        other => panic!("a bag, not {other:?}"),
+    };
+    assert_eq!(count("SELECT DISTINCT VALUE t.g FROM data AS t"), 3);
+    assert_vm_eval(
+        "SELECT VALUE COUNT(*) FROM data AS t GROUP BY t.g",
+        &[("data", GRAPHS)],
+        "$bag::[2, 1, 1]",
+    );
+}
+
+/// `=` compares graphs structurally; an absent payload differs from a present one.
+#[test]
+fn graph_values_compare_with_equals() {
+    assert_vm_eval(
+        "SELECT VALUE [t.n, u.n] FROM data AS t, data AS u WHERE t.g = u.g AND t.n < u.n",
+        &[("data", GRAPHS)],
+        "$bag::[[1, 2]]",
+    );
+}
+
+/// ORDER BY ranks graphs after bags, and orders graphs by node count first. A graph survives
+/// the sorter's copy into its own bank.
+#[test]
+fn graph_values_sort() {
+    let actual = eval_vm(
+        "SELECT VALUE t.n FROM data AS t ORDER BY t.g, t.n",
+        &[("data", GRAPHS)],
+    );
+    // One node before two; the one-node graphs by payload, absent first
+    assert_eq!(actual, parse_ion("[3, 4, 1, 2]"));
+    assert_vm_eval(
+        "SELECT VALUE [v = 1, v = <<1>>, v = t.g] \
+         FROM data AS t, << t.g, `x`, <<1>>, 1 >> AS v WHERE t.n = 3 ORDER BY v",
+        &[("data", GRAPHS)],
+        // 1, then the Ion symbol (read as a string), then the bag, then the graph
+        "[[true, false, false], [false, false, false], [false, true, false], \
+          [false, false, true]]",
+    );
+}
+
+/// A graph read in a subquery outlives the inner scan's row, and MIN and MAX keep one.
+#[test]
+fn graph_values_in_subqueries_and_aggregates() {
+    let actual = eval_vm(
+        "SELECT VALUE (SELECT VALUE u.g FROM data AS u WHERE u.n = t.n) FROM data AS t",
+        &[("data", GRAPHS)],
+    );
+    let Value::Bag(rows) = actual else {
+        panic!("a bag")
+    };
+    assert_eq!(rows.len(), 4);
+    assert_vm_eval(
+        "SELECT VALUE [COLL_COUNT(SELECT VALUE u.g FROM data AS u), MAX(t.n)] FROM data AS t",
+        &[("data", GRAPHS)],
+        "$bag::[[4, 4]]",
+    );
 }

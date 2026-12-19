@@ -3,6 +3,7 @@ use crate::error::{EngineError, Result};
 
 /// Type identifier for PartiQL values
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValueType {
     Missing,
     Null,
@@ -20,6 +21,8 @@ pub enum ValueType {
     Timestamp,
     Interval,
     Variant,
+    /// A graph; read it with [`ValueView::get_graph`].
+    Graph,
 }
 
 /// Cursor for single-pass traversal of hierarchical PartiQL values
@@ -107,6 +110,7 @@ impl<'a> ValueView<'a> {
             ValueRef::Timestamp(_) => ValueType::Timestamp,
             ValueRef::Interval(_) => ValueType::Interval,
             ValueRef::Variant(_, _) => ValueType::Variant,
+            ValueRef::Graph(_) => ValueType::Graph,
         }
     }
 
@@ -239,6 +243,17 @@ impl<'a> ValueView<'a> {
             ValueRef::Variant(bytes, type_name) => Ok((bytes, type_name)),
             _ => Err(EngineError::TypeError(format!(
                 "expected Variant, got {:?}",
+                self.get_type()
+            ))),
+        }
+    }
+
+    /// Get a graph, as a new handle that outlives the view
+    pub fn get_graph(&self) -> Result<super::GraphHandle> {
+        match self.current {
+            ValueRef::Graph(g) => Ok(g.to_handle()),
+            _ => Err(EngineError::TypeError(format!(
+                "expected Graph, got {:?}",
                 self.get_type()
             ))),
         }
