@@ -23,6 +23,7 @@ bench = false
 partiql-ast = { path = "../partiql-ast", version = "0.15.*" }
 partiql-catalog = { path = "../partiql-catalog", version = "0.15.*" }
 partiql-common = { path = "../partiql-common", version = "0.15.*" }
+partiql-json = { path = "../partiql-json", version = "0.15.*" }
 
 thiserror = "1.0"
 unicase = "2.7"

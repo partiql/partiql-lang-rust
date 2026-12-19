@@ -88,14 +88,16 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         }
     }
 
-    /// The number of rows [`Self::eval_rows`] returns for `matcher`, with the same work, the
-    /// same counts and the same stop point, for a caller that reads no column of a row. `None`
-    /// when matching stopped; the engine has recorded why.
+    /// The number of rows [`Self::eval_rows`] returns for `matcher`, for a caller that reads no
+    /// column of a row. `None` when matching stopped; the engine has recorded why.
     ///
     /// A series of steps with no filter on the whole path counts its last level instead of
     /// keeping it, since a series yields distinct paths: each step of a node's adjacency is
     /// one edge. Other patterns match as for [`Self::eval_rows`], and only the rows are not
-    /// built.
+    /// built. Both do the same work, keep the same counts and stop at the same point as
+    /// [`Self::eval_rows`], except for a two-step series that
+    /// [`count_two_steps`](crate::engine::GraphExpand::count_two_steps) counts per middle node: it charges only the work it
+    /// does, so it can finish within a budget that matching would pass.
     pub fn count_rows(&self, matcher: &PathPatternMatch<StringGraphTypes>) -> Option<usize> {
         let matcher = self.graph.convert_pathpattern_match(matcher);
         if !counts_last_level(&matcher) {
@@ -544,6 +546,22 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             })
             .collect();
 
+        // A counted series of two steps from every node, with no variable repeated and no path
+        // mode to check, is counted per middle node when the engine can, with no head scanned
+        // and no path kept. It charges the work it does, which is less than matching charges.
+        if let (Some(count), [first, second]) = (count.as_deref_mut(), steps.as_slice()) {
+            if path_mode == PathMode::Walk && earlier.iter().all(Option::is_none) {
+                if let Some(found) = self.graph.count_two_steps(&head, first, second) {
+                    *count = count.saturating_add(found?);
+                    return Ok(PathPatternBinding {
+                        binders,
+                        bindings: Default::default(),
+                        slots: None,
+                    });
+                }
+            }
+        }
+
         let mut paths: Vec<PathPatternNodes<GT>> = self
             .graph
             .heads(&head)?
@@ -857,9 +875,10 @@ pub(crate) mod count_tests {
         let mut repeated = step(("s", "e", "t"), None, None);
         repeated.binders.1 = BindSpec("e".to_string());
         let matchers = [
-            // Counted, with the last step factored.
+            // Counted, with the last step factored. The head's label keeps the middle node
+            // from being factored too.
             series(vec![
-                step(("h", "e", "s"), None, Some("SPOKE")),
+                step(("h", "e", "s"), Some("Hub"), Some("SPOKE")),
                 step(("s", "f", "t"), None, None),
             ]),
             PathPatternMatch::Match(step(("h", "e", "s"), Some("Hub"), Some("OTHER"))),
@@ -893,6 +912,182 @@ pub(crate) mod count_tests {
                 assert_eq!(counted_stats.paths.get(), stats.paths.get());
             }
         }
+    }
+
+    /// A graph for the factored middle node: labeled and unlabeled nodes, parallel edges,
+    /// directed and undirected self-loops, undirected edges, and edges labeled E, F or both.
+    fn mixed() -> SimpleGraph {
+        let mut g = GraphBuilder::new();
+        for i in 0..12 {
+            let labels: &[&str] = match i % 3 {
+                0 => &["A"],
+                1 => &["B"],
+                _ => &[],
+            };
+            g = g.node(format!("n{i}"), labels.iter().copied(), None);
+        }
+        let mut x: u64 = 7;
+        for k in 0..60 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let src = ((x >> 33) % 12) as usize;
+            let dst = if k % 9 == 0 {
+                src
+            } else {
+                ((x >> 13) % 12) as usize
+            };
+            let labels: &[&str] = match k % 5 {
+                0 => &["F"],
+                1 => &["E", "F"],
+                _ => &["E"],
+            };
+            let direction = if k % 4 == 0 {
+                EdgeDirection::Undirected
+            } else {
+                EdgeDirection::Directed
+            };
+            g = g.edge(
+                format!("e{k}"),
+                format!("n{src}"),
+                format!("n{dst}"),
+                labels.iter().copied(),
+                None,
+                direction,
+            );
+        }
+        g.build().expect("graph")
+    }
+
+    /// `(a) -[first]- (m) -[second]- (b)`, as a series of two steps from every node.
+    fn two_steps(
+        first: (DirectionFilter, Option<&str>),
+        middle: Option<&str>,
+        second: (DirectionFilter, Option<&str>),
+    ) -> PathPatternMatch<StringGraphTypes> {
+        let mut one = step(("a", "e", "m"), None, first.1);
+        one.spec.dir = first.0;
+        one.spec.triple.rhs = node(middle);
+        let mut two = step(("m", "f", "b"), None, second.1);
+        two.spec.dir = second.0;
+        PathPatternMatch::Concat(
+            vec![PathPatternMatch::Match(one), PathPatternMatch::Match(two)],
+            ValueFilter::Always,
+            PathMode::Walk,
+        )
+    }
+
+    #[test]
+    fn a_factored_middle_node_counts_what_matching_finds() {
+        use DirectionFilter::{L, R, U};
+        let nodes = 12;
+        let mut cases = vec![];
+        for first in [(R, None), (L, Some("E")), (U, None), (R, Some("F"))] {
+            for second in [(R, Some("E")), (L, None), (U, Some("F"))] {
+                for middle in [None, Some("A"), Some("X")] {
+                    cases.push(two_steps(first, middle, second));
+                }
+            }
+        }
+        for matcher in &cases {
+            let (rows, _, error) = run_with_limit(mixed(), matcher.clone(), usize::MAX);
+            assert_eq!(error, None);
+            let (counted, stats, error) = count_with_limit(mixed(), matcher, usize::MAX);
+            assert_eq!((counted, error), (rows, None), "{matcher:?}");
+            // One unit per node and one per step count read, two per node.
+            assert_eq!(stats.work.get(), 3 * nodes);
+            assert_eq!(stats.nodes_tested.get(), nodes);
+            assert_eq!(stats.steps_read.get(), 0);
+            assert_eq!(stats.paths.get(), 0);
+            // The charge is made at once, so the count stops at any smaller limit.
+            for limit in [0, 3 * nodes - 1] {
+                let (counted, _, error) = count_with_limit(mixed(), matcher, limit);
+                assert_eq!(counted, None);
+                assert!(error.is_some_and(|e| e.contains(&format!("limit of {limit} "))));
+            }
+            let (counted, _, _) = count_with_limit(mixed(), matcher, 3 * nodes);
+            assert_eq!(counted, rows);
+        }
+    }
+
+    #[test]
+    fn a_tested_head_step_or_last_node_is_not_factored() {
+        let mut labeled_head = step(("a", "e", "m"), Some("A"), None);
+        labeled_head.spec.dir = DirectionFilter::R;
+        let mut any_direction = step(("a", "e", "m"), None, None);
+        any_direction.spec.dir = DirectionFilter::LR;
+        let mut labeled_last = step(("m", "f", "b"), None, None);
+        labeled_last.spec.triple.rhs = node(Some("A"));
+        let mut repeated = step(("m", "f", "a"), None, None);
+        repeated.binders.2 = BindSpec("a".to_string());
+        let onward = step(("m", "f", "b"), None, None);
+        let plain = step(("a", "e", "m"), None, None);
+        for (first, second, mode) in [
+            (labeled_head, onward.clone(), PathMode::Walk),
+            (any_direction, onward.clone(), PathMode::Walk),
+            (plain.clone(), labeled_last, PathMode::Walk),
+            (plain.clone(), repeated, PathMode::Walk),
+            (plain.clone(), onward.clone(), PathMode::Trail),
+            // A label the graph does not have.
+            (
+                step(("a", "e", "m"), None, Some("X")),
+                onward,
+                PathMode::Walk,
+            ),
+            (
+                plain,
+                step(("m", "f", "b"), None, Some("X")),
+                PathMode::Walk,
+            ),
+        ] {
+            let matcher = PathPatternMatch::Concat(
+                vec![
+                    PathPatternMatch::Match(first),
+                    PathPatternMatch::Match(second),
+                ],
+                ValueFilter::Always,
+                mode,
+            );
+            let (rows, stats, error) = run_with_limit(mixed(), matcher.clone(), usize::MAX);
+            let (counted, counted_stats, counted_error) =
+                count_with_limit(mixed(), &matcher, usize::MAX);
+            assert_eq!((counted, counted_error), (rows, error));
+            assert_eq!(counted_stats.work.get(), stats.work.get(), "{matcher:?}");
+        }
+    }
+
+    #[test]
+    fn a_factored_count_past_a_join_row_index_is_too_large() {
+        // 65,537 edges into `m` and 65,537 out of it: 2^32 + 2^17 + 1 paths, one more than a
+        // `u32` row index holds, as matching them would find.
+        let fan = 65_537;
+        let none = Vec::<String>::new;
+        let mut g = GraphBuilder::new().node("m", none(), None);
+        for i in 0..fan {
+            g = g
+                .node(format!("s{i}"), none(), None)
+                .node(format!("t{i}"), none(), None)
+                .edge(
+                    format!("i{i}"),
+                    format!("s{i}"),
+                    "m",
+                    none(),
+                    None,
+                    EdgeDirection::Directed,
+                )
+                .edge(
+                    format!("o{i}"),
+                    "m",
+                    format!("t{i}"),
+                    none(),
+                    None,
+                    EdgeDirection::Directed,
+                );
+        }
+        let matcher = two_steps((DirectionFilter::R, None), None, (DirectionFilter::R, None));
+        let (counted, _, error) = count_with_limit(g.build().expect("graph"), &matcher, usize::MAX);
+        assert_eq!(counted, None);
+        assert!(error.is_some_and(|e| e.contains("more than a graph pattern join can hold")));
     }
 
     #[test]

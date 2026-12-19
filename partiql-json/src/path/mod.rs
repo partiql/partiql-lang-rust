@@ -103,6 +103,11 @@ impl Bound {
         self.passing_of_slot.len()
     }
 
+    /// The position of the `PASSING` argument of each slot, in slot order.
+    pub fn passing_indexes(&self) -> &[usize] {
+        &self.passing_of_slot
+    }
+
     /// The position of the `PASSING` argument that binds `slot`.
     pub fn passing_index(&self, slot: VarSlot) -> Option<usize> {
         self.passing_of_slot.get(slot.index()).copied()
