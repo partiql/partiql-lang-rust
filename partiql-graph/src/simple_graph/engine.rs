@@ -85,6 +85,13 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
             .map_or_else(|| self.stats.work.get(), GraphWork::used)
     }
 
+    /// Whether `units` more work stays within the limit.
+    fn fits(&self, units: usize) -> bool {
+        self.used()
+            .checked_add(units)
+            .is_some_and(|total| total <= self.limit)
+    }
+
     /// The error that stopped matching, if any.
     pub fn stop_error(&self) -> Option<GraphError> {
         Some(match self.stopped.get()? {
@@ -356,6 +363,47 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
 
     fn count_join_row_probed(&self) {
         MatchStats::add(&self.stats.join_rows_probed, 1);
+    }
+
+    fn count_steps(
+        &self,
+        from: &GNodeId,
+        step: &TripleStepMatch<SimpleGraphTypes>,
+        kept: usize,
+    ) -> Option<Result<usize, Stop>> {
+        let TripleStepMatch {
+            spec: TripleStepFilter { dir, triple },
+            filter,
+            ..
+        } = step;
+        let untested = |f: &ValueFilter| matches!(f, ValueFilter::Always);
+        if !untested(filter)
+            || !untested(&triple.e.filter)
+            || !untested(&triple.rhs.filter)
+            || !matches!(triple.rhs.label, LabelFilter::Always)
+        {
+            return None;
+        }
+        // One direction, so `expand` skips no directed self-loop.
+        let adjacent = match dir {
+            DirectionFilter::R => Adjacent::Out,
+            DirectionFilter::L => Adjacent::In,
+            DirectionFilter::U => Adjacent::Undirected,
+            _ => return None,
+        };
+        let steps = match &triple.e.label {
+            // `expand` reads nothing for a label the graph does not have.
+            LabelFilter::Never => return Some(Ok(0)),
+            LabelFilter::Always => self.index().steps(*from, adjacent).len(),
+            LabelFilter::Named(label) => self.index().labeled_steps(*from, adjacent, *label).len(),
+            _ => return None,
+        };
+        let units = steps.checked_mul(kept.checked_add(1)?)?;
+        if self.stopped.get().is_some() || !self.fits(units) {
+            return None;
+        }
+        MatchStats::add(&self.stats.steps_read, steps);
+        Some(self.charge(units).map(|()| steps))
     }
 }
 

@@ -65,6 +65,24 @@ pub trait GraphExpand<GT: GraphTypes> {
 
     /// Counts a joined row probed against a join's hash table.
     fn count_join_row_probed(&self);
+
+    /// The number of steps from `from` that match `step`, when `step` has no test to run: no
+    /// WHERE on its edge, its right-hand node or the triple, no right-hand node label, one
+    /// direction, and a named label or none on the edge. It charges in one go what
+    /// [`Self::expand`] charges for them, one unit per step read, plus `kept` units per step,
+    /// what the caller charges per kept path.
+    ///
+    /// `None`, with nothing charged, when `step` has a test to run or the charge does not fit
+    /// in the budget. The caller then expands one step at a time, so that it stops at the same
+    /// unit of work as it always does.
+    fn count_steps(
+        &self,
+        _from: &GT::NodeId,
+        _step: &TripleStepMatch<GT>,
+        _kept: usize,
+    ) -> Option<Result<usize, Stop>> {
+        None
+    }
 }
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
