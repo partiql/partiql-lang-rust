@@ -77,7 +77,9 @@ pub(crate) fn double(x: f64) -> String {
     format!("{sign}{head}.{tail}E{exponent}")
 }
 
-/// `LocalDate.toString()`: a year of fewer than four digits is padded to four, with its sign when negative.
+/// `LocalDate.toString()`: a year of fewer than four digits is padded to four, with its sign when negative. Java
+/// writes a year above 9999 with a `+`, but a `JsonDate` from an item holds a year from `MIN_YEAR` (-9999) to
+/// `MAX_YEAR` (9999) only, so none comes here.
 pub(crate) fn date(d: JsonDate) -> String {
     let year = i32::from(d.year);
     let y = if year.unsigned_abs() < 1000 {

@@ -186,6 +186,114 @@ fn nan_is_zero_for_an_integer_as_in_plk() {
     );
 }
 
+/// A known PLK bug, ported: a double equal to 2^63 passes PLK's BIGINT range check and saturates.
+#[test]
+fn two_to_the_63_saturates_to_bigint_max_as_in_plk() {
+    let two_63 = 9_223_372_036_854_775_808.0_f64;
+    assert_eq!(
+        cast(&item(|b| b.double(two_63)), SqlJsonType::BigInt),
+        Ok(CastValue::Integer(i64::MAX))
+    );
+    assert_eq!(
+        cast(&string("9223372036854775808e0"), SqlJsonType::BigInt),
+        Ok(CastValue::Integer(i64::MAX))
+    );
+    assert_eq!(
+        cast(&item(|b| b.double(-two_63)), SqlJsonType::BigInt),
+        Ok(CastValue::Integer(i64::MIN))
+    );
+    assert_eq!(
+        cast(&string("9223372036854775808"), SqlJsonType::BigInt),
+        Err(CastError::OutOfRange)
+    );
+    assert_eq!(
+        cast(&item(|b| b.double(2.0 * two_63)), SqlJsonType::BigInt),
+        Err(CastError::OutOfRange)
+    );
+}
+
+/// A known PLK bug, ported: the strings `'-'` and `'+'` are 0, because PLK's `normalize` makes them `'0'`.
+#[test]
+fn a_lone_sign_is_zero_as_in_plk() {
+    for s in ["-", "+"] {
+        for ty in [
+            SqlJsonType::TinyInt,
+            SqlJsonType::SmallInt,
+            SqlJsonType::Integer,
+            SqlJsonType::BigInt,
+        ] {
+            assert_eq!(
+                cast(&string(s), ty),
+                Ok(CastValue::Integer(0)),
+                "{s} {ty:?}"
+            );
+        }
+        assert_eq!(
+            cast(
+                &string(s),
+                SqlJsonType::Decimal {
+                    precision: 5,
+                    scale: 2
+                }
+            ),
+            Ok(CastValue::Decimal {
+                unscaled: 0,
+                scale: 2
+            })
+        );
+        assert_eq!(
+            cast(&string(s), SqlJsonType::Real),
+            Ok(CastValue::Real(0.0))
+        );
+        assert_eq!(
+            cast(&string(s), SqlJsonType::Double),
+            Ok(CastValue::Double(0.0))
+        );
+    }
+    assert_eq!(
+        cast(&string(""), SqlJsonType::Integer),
+        Err(CastError::InvalidCharValue)
+    );
+}
+
+/// A type the numeric cast doesn't know is an internal error, not a cast rule.
+#[test]
+fn a_number_to_a_type_it_does_not_know_is_internal() {
+    assert_eq!(
+        Number::Long(1).cast(&SqlJsonType::Boolean),
+        Err(CastError::Internal)
+    );
+    let s = string("1");
+    assert_eq!(
+        Number::from_scalar(&s.scalar().expect("a scalar")).err(),
+        Some(CastError::Internal)
+    );
+    let d = item(|b| b.double(1.0));
+    assert_eq!(cast(&d, SqlJsonType::Date), Err(CastError::Undefined));
+    assert_eq!(CastError::Internal.code(), JsonErrorCode::InternalError);
+    assert_eq!(CastError::Internal.sqlstate(), None);
+}
+
+#[test]
+fn type_error_messages() {
+    assert_eq!(
+        SqlJsonTypeError::LengthTooLarge.to_string(),
+        "a character string length cannot be above 20000000"
+    );
+    assert_eq!(
+        SqlJsonTypeError::PrecisionTooLarge.to_string(),
+        "a DECIMAL precision cannot be above 38"
+    );
+    assert_eq!(
+        SqlJsonTypeError::ScaleTooLarge.to_string(),
+        "a DECIMAL scale cannot be above 28"
+    );
+    assert_eq!(
+        CastError::Type(SqlJsonTypeError::ScaleTooLarge).to_string(),
+        "an invalid RETURNING type: a DECIMAL scale cannot be above 28"
+    );
+}
+
 #[test]
 fn text_types() {
     let s = string("\u{1F600}\u{1F600}\u{1F600}\u{1F600}");

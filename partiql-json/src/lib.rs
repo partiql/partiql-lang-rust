@@ -10,7 +10,8 @@
 //! PLK (partiql-lang-kotlin) 1.9.0 is the reference for every behavior here. Untrusted input never panics: the crate
 //! forbids `unsafe`, and the hand-written modules deny `unwrap`, `expect`, slice indexing, unchecked arithmetic and
 //! truncating casts. The JSON text parser's byte scanners are the one exception for indexing and arithmetic, as
-//! `parse.rs` explains.
+//! `parse.rs` explains. A truncating cast is allowed only where a saturating `as` is the rule, as in `cast`, which
+//! converts a double to an integer or a float as Kotlin's `toLong` and `toFloat` do.
 //!
 //! # JSON text
 //!
