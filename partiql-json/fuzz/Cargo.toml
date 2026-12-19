@@ -68,6 +68,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_path_eval"
+path = "fuzz_targets/fuzz_path_eval.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_cast"
 path = "fuzz_targets/fuzz_cast.rs"
 test = false
