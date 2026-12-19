@@ -17,7 +17,7 @@ use partiql_value::{tuple, DateTime, EdgeDirection, Graph, GraphBuilder, Value};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use crate::common::{compile, lower, parse};
+use crate::common::{compile, lower, parse, CountingContext};
 use partiql_graph::testing::{set_search_path, SearchPath};
 
 mod common;
@@ -386,4 +386,33 @@ fn both_search_paths_agree() {
             "{shape:?} `{query}`"
         );
     }
+}
+
+/// The work `query` uses over `graph` on `path`.
+fn used_on(graph: &Value, query: &str, path: SearchPath) -> usize {
+    let previous = set_search_path(path);
+    let parsed = parse(query).expect("parse");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(EvaluationMode::Permissive, &catalog, lowered).expect("compile");
+    let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), usize::MAX);
+    let ok = plan.execute(&ctx).is_ok();
+    set_search_path(previous);
+    assert!(ok, "`{query}`");
+    ctx.used()
+}
+
+#[test]
+fn the_fast_path_spends_less() {
+    // On a chain of 40 nodes, the general search walks the chain again for each depth, and
+    // the multi-source search once, for every source together.
+    let shape = Shape {
+        nodes: 40,
+        edges: (0..39).map(|i| (i, i + 1, true)).collect(),
+    };
+    let graph = shape.value();
+    let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST (a) -[e]->* (b) COLUMNS (a.id AS a)) AS r";
+    let general = used_on(&graph, query, SearchPath::General);
+    let fast = used_on(&graph, query, SearchPath::Auto);
+    assert!(fast < general, "{fast} and {general}");
 }

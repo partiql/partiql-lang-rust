@@ -1,0 +1,569 @@
+//! The multi-source breadth-first search of a selective path pattern: the fast path for
+//! `ANY`, `ANY SHORTEST` and `ALL SHORTEST` when a partial path's future depends only on its
+//! state (LLD-08 S4).
+//!
+//! A state is a vertex, a place in the program at an edge step or at `End`, and the counts of
+//! the open quantifiers, an unbounded one counted only up to its lower bound (S9). Up to 512
+//! sources run together, one lane each, as bits of a [`LaneMask`]. Each level expands a state
+//! once for all of its lanes. A lane keeps, for each state it reaches, its parents at the
+//! first level it reaches it: the smallest one for `ANY`, every one for `ALL SHORTEST`. The
+//! frontier is sorted by state, so a lane's choice among tied parents does not depend on the
+//! other lanes of its batch (S11).
+//!
+//! The state, parents and finished lanes of a batch are one owned [`Batch`], so batches could
+//! run on other threads. Work is charged per lane: what a search from that source alone would
+//! read, so the budget does not depend on how sources are batched.
+
+use super::{Op, PathProgram, HEAD};
+use crate::engine::{GraphEngine, Stop};
+use crate::plan::{PathMode, SearchKind, SearchPrefix, ValueFilter};
+use crate::result::{PathPatternNodes, Slot};
+use crate::types::GraphTypes;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
+use std::rc::Rc;
+
+/// The most sources a batch runs together.
+pub(super) const LANES: usize = 512;
+
+/// A set of lanes.
+pub(super) trait LaneMask: Copy + Eq + Default {
+    fn bit(lane: usize) -> Self;
+    fn or(self, other: Self) -> Self;
+    fn and_not(self, other: Self) -> Self;
+    fn and(self, other: Self) -> Self;
+    fn is_empty(&self) -> bool;
+    fn count(&self) -> usize;
+    /// Each lane in the set, in order.
+    fn lanes(&self) -> SmallVec<[usize; 8]>;
+}
+
+impl LaneMask for u64 {
+    fn bit(lane: usize) -> Self {
+        1u64 << lane
+    }
+    fn or(self, other: Self) -> Self {
+        self | other
+    }
+    fn and_not(self, other: Self) -> Self {
+        self & !other
+    }
+    fn and(self, other: Self) -> Self {
+        self & other
+    }
+    fn is_empty(&self) -> bool {
+        *self == 0
+    }
+    fn count(&self) -> usize {
+        self.count_ones() as usize
+    }
+    fn lanes(&self) -> SmallVec<[usize; 8]> {
+        let mut out = SmallVec::new();
+        let mut bits = *self;
+        while bits != 0 {
+            out.push(bits.trailing_zeros() as usize);
+            bits &= bits - 1;
+        }
+        out
+    }
+}
+
+/// 512 lanes, as eight words, with no SIMD intrinsics so that every target builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Wide([u64; 8]);
+
+impl LaneMask for Wide {
+    fn bit(lane: usize) -> Self {
+        let mut w = [0u64; 8];
+        w[lane / 64] = 1u64 << (lane % 64);
+        Wide(w)
+    }
+    fn or(self, other: Self) -> Self {
+        Wide(std::array::from_fn(|i| self.0[i] | other.0[i]))
+    }
+    fn and_not(self, other: Self) -> Self {
+        Wide(std::array::from_fn(|i| self.0[i] & !other.0[i]))
+    }
+    fn and(self, other: Self) -> Self {
+        Wide(std::array::from_fn(|i| self.0[i] & other.0[i]))
+    }
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|w| *w == 0)
+    }
+    fn count(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+    fn lanes(&self) -> SmallVec<[usize; 8]> {
+        let mut out = SmallVec::new();
+        for (i, word) in self.0.iter().enumerate() {
+            for lane in word.lanes() {
+                out.push(i * 64 + lane);
+            }
+        }
+        out
+    }
+}
+
+/// A state of the search (see the module docs). Its order sorts the frontier.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct State<GT: GraphTypes> {
+    vertex: GT::NodeId,
+    pc: usize,
+    counts: SmallVec<[u32; 4]>,
+}
+
+impl<GT: GraphTypes> State<GT> {
+    /// The frontier's order: by vertex, then place in the program, then counts.
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.vertex, self.pc, &self.counts).cmp(&(&other.vertex, other.pc, &other.counts))
+    }
+}
+
+/// The fewest edges one repetition of the group whose `Enter` is at `enter` matches.
+fn min_edges<GT: GraphTypes>(program: &PathProgram<GT>, enter: usize) -> u64 {
+    let Some(Op::Enter(group)) = program.ops.get(enter) else {
+        return 0;
+    };
+    let exit = program.groups[*group].exit;
+    let mut pc = enter + 1;
+    let mut edges = 0u64;
+    while pc < exit {
+        match program.ops[pc] {
+            Op::Edge { .. } => {
+                edges = edges.saturating_add(1);
+                pc += 1;
+            }
+            Op::Enter(inner) => {
+                let info = &program.groups[inner];
+                edges = edges.saturating_add(
+                    u64::from(info.lower).saturating_mul(min_edges(program, info.enter)),
+                );
+                pc = info.exit + 1;
+            }
+            _ => pc += 1,
+        }
+    }
+    edges
+}
+
+/// Whether the fast path runs this selective path pattern (S4): a count of 1, every scope
+/// WALK with no WHERE, no `DIFFERENT EDGES`, no variable bound twice, and no repetition that
+/// can match no edge. Then a state sequence is one path binding, and a state's future does
+/// not depend on the path that reached it.
+pub(super) fn applies<GT: GraphTypes>(
+    program: &PathProgram<GT>,
+    prefix: &SearchPrefix,
+    different_edges: bool,
+) -> bool {
+    prefix.count.get() == 1
+        && !different_edges
+        && program.joined.is_empty()
+        && program.groups.iter().all(|g| {
+            g.mode == PathMode::Walk
+                && matches!(g.filter, ValueFilter::Always)
+                && (g.upper == Some(g.lower) || min_edges(program, g.enter) >= 1)
+        })
+}
+
+/// One state reached by node-only moves, with the named slots bound on the way.
+type Reached<GT> = (State<GT>, SmallVec<[Slot; 4]>);
+
+/// A place the node-only moves have yet to go on from: the program counter, the counts and
+/// the slots bound so far.
+type Pending = (usize, SmallVec<[u32; 4]>, SmallVec<[Slot; 4]>);
+
+/// The parents of a state for one lane: each state before it, with the edge between.
+type Parents<GT> = SmallVec<[(u32, <GT as GraphTypes>::EdgeId); 1]>;
+
+/// The states node-only moves reach, shared, and the units of work finding them took.
+type Closure<GT> = (Rc<[Reached<GT>]>, usize);
+
+/// The search of one batch of sources.
+struct Batch<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> {
+    program: &'p PathProgram<GT>,
+    graph: &'p G,
+    kind: SearchKind,
+    ids: FxHashMap<State<GT>, u32>,
+    states: Vec<State<GT>>,
+    seen: Vec<M>,
+    /// The parents of each state for each lane: the state before it and the edge between.
+    parents: FxHashMap<(u32, u16), Parents<GT>>,
+    /// The `End` states each lane reached, in order, by target.
+    ends: Vec<Vec<u32>>,
+    reached: Vec<FxHashSet<GT::NodeId>>,
+    /// The result of each [`Self::closure`] so far, so that lanes and the rebuild share it.
+    /// Memory follows charged work: each entry is an arrival a lane paid for.
+    memo: FxHashMap<State<GT>, Closure<GT>>,
+}
+
+impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
+    /// [`Self::closure`], computed once per batch. Every call charges its units of work, as a
+    /// search from one source alone would.
+    fn reach(
+        &mut self,
+        pc: usize,
+        vertex: &GT::NodeId,
+        counts: &SmallVec<[u32; 4]>,
+    ) -> Result<Rc<[Reached<GT>]>, Stop> {
+        let at = State {
+            vertex: vertex.clone(),
+            pc,
+            counts: counts.clone(),
+        };
+        if let Some((reached, units)) = self.memo.get(&at) {
+            self.graph.charge(*units)?;
+            return Ok(reached.clone());
+        }
+        let (reached, units) = self.closure(pc, vertex, counts)?;
+        let reached: Rc<[Reached<GT>]> = reached.into();
+        self.memo.insert(at, (reached.clone(), units));
+        Ok(reached)
+    }
+
+    /// The states that node-only moves reach from `pc` at `vertex` with `counts`, in the order
+    /// the depth-first search tries them, and the units of work it charged.
+    fn closure(
+        &self,
+        pc: usize,
+        vertex: &GT::NodeId,
+        counts: &SmallVec<[u32; 4]>,
+    ) -> Result<(Vec<Reached<GT>>, usize), Stop> {
+        let program = self.program;
+        let mut out = vec![];
+        let mut units = 0usize;
+        let mut stack: Vec<Pending> = vec![(pc, counts.clone(), SmallVec::new())];
+        while let Some((mut pc, mut counts, mut slots)) = stack.pop() {
+            loop {
+                match program.ops[pc] {
+                    Op::Edge { .. } | Op::End => {
+                        out.push((
+                            State {
+                                vertex: vertex.clone(),
+                                pc,
+                                counts,
+                            },
+                            slots,
+                        ));
+                        break;
+                    }
+                    Op::Node { node, slot } => {
+                        if pc != HEAD {
+                            units += 1;
+                            if !self.graph.check_node(&program.nodes[node], vertex)? {
+                                break;
+                            }
+                        }
+                        if program.named[usize::from(slot)] {
+                            slots.push(slot);
+                        }
+                        pc += 1;
+                    }
+                    Op::Enter(group) | Op::Exit(group) => {
+                        units += 1;
+                        self.graph.charge(1)?;
+                        let info = &program.groups[group];
+                        if matches!(program.ops[pc], Op::Enter(_)) {
+                            counts.push(0);
+                        } else if let Some(c) = counts.last_mut() {
+                            *c = match info.upper {
+                                None => c.saturating_add(1).min(info.lower),
+                                Some(_) => c.saturating_add(1),
+                            };
+                        }
+                        let count = counts.last().copied().unwrap_or(0);
+                        let leave = count >= info.lower;
+                        let repeat = info.upper.is_none_or(|upper| count < upper);
+                        if repeat {
+                            let cost = 1usize.saturating_add(info.resets.len());
+                            units += cost;
+                            if leave {
+                                // Tried after leaving, as the depth-first search does.
+                                self.graph.charge(cost)?;
+                                stack.push((info.enter + 1, counts.clone(), slots.clone()));
+                            } else {
+                                self.graph.charge(cost)?;
+                                pc = info.enter + 1;
+                                continue;
+                            }
+                        }
+                        if leave {
+                            counts.pop();
+                            pc = info.exit + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // `stack` is LIFO, so a repetition pushed while leaving is tried after the leave.
+        Ok((out, units))
+    }
+
+    fn intern(&mut self, state: State<GT>) -> u32 {
+        if let Some(id) = self.ids.get(&state) {
+            return *id;
+        }
+        let id = self.states.len() as u32;
+        self.states.push(state.clone());
+        self.seen.push(M::default());
+        self.ids.insert(state, id);
+        id
+    }
+
+    /// Runs the batch from `sources`, which match the first node pattern. `targets`, when
+    /// given, are the vertices the last node pattern matches.
+    fn run(
+        &mut self,
+        sources: &[GT::NodeId],
+        targets: Option<&FxHashSet<GT::NodeId>>,
+    ) -> Result<(), Stop> {
+        let mut active = M::default();
+        let mut next: FxHashMap<u32, M> = FxHashMap::default();
+        for (lane, source) in sources.iter().enumerate() {
+            active = active.or(M::bit(lane));
+            let reached = self.reach(0, source, &SmallVec::new())?;
+            for (state, _) in reached.iter() {
+                self.graph.charge(1)?;
+                let id = self.intern(state.clone());
+                let bits = next.entry(id).or_default();
+                *bits = bits.or(M::bit(lane));
+            }
+        }
+        loop {
+            // The level's arrivals become seen, then the frontier is sorted by state.
+            let mut frontier: Vec<(u32, M)> = next.drain().collect();
+            for (id, bits) in &frontier {
+                let seen = &mut self.seen[*id as usize];
+                *seen = seen.or(*bits);
+            }
+            frontier.sort_by(|a, b| self.states[a.0 as usize].order(&self.states[b.0 as usize]));
+            // Paths found at this level.
+            for (id, bits) in &frontier {
+                let state = &self.states[*id as usize];
+                if !matches!(self.program.ops[state.pc], Op::End) {
+                    continue;
+                }
+                for lane in bits.and(active).lanes() {
+                    if self.reached[lane].insert(state.vertex.clone()) {
+                        self.ends[lane].push(*id);
+                        if targets.is_some_and(|t| self.reached[lane].len() >= t.len()) {
+                            active = active.and_not(M::bit(lane));
+                        }
+                    }
+                }
+            }
+            if active.is_empty() {
+                return Ok(());
+            }
+            for (id, bits) in frontier {
+                let lanes = bits.and(active);
+                if lanes.is_empty() {
+                    continue;
+                }
+                let state = self.states[id as usize].clone();
+                let Op::Edge { step, .. } = self.program.ops[state.pc] else {
+                    continue;
+                };
+                // The adjacency is read once for every lane, and charged as each lane would
+                // read it alone.
+                let steps = self
+                    .graph
+                    .expand(&state.vertex, &self.program.steps[step])?;
+                let others = lanes.count() - 1;
+                self.graph.charge(steps.len().saturating_mul(others))?;
+                for (edge, vertex) in steps {
+                    let reached = self.reach(state.pc + 1, &vertex, &state.counts)?;
+                    let units = self
+                        .memo
+                        .get(&State {
+                            vertex: vertex.clone(),
+                            pc: state.pc + 1,
+                            counts: state.counts.clone(),
+                        })
+                        .map_or(0, |(_, units)| *units);
+                    self.graph.charge(units.saturating_mul(others))?;
+                    for (to, _) in reached.iter() {
+                        let to = self.intern(to.clone());
+                        let new = lanes.and_not(self.seen[to as usize]);
+                        if new.is_empty() {
+                            continue;
+                        }
+                        let entry = next.entry(to).or_default();
+                        let arriving = match self.kind {
+                            // Only the first, smallest parent of each lane.
+                            SearchKind::Any | SearchKind::ShortestPaths => new.and_not(*entry),
+                            _ => new,
+                        };
+                        // One unit per new state of a lane, and per parent link.
+                        self.graph
+                            .charge(new.and_not(*entry).count().saturating_add(arriving.count()))?;
+                        *entry = entry.or(new);
+                        for lane in arriving.lanes() {
+                            self.parents
+                                .entry((to, lane as u16))
+                                .or_default()
+                                .push((id, edge.clone()));
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The paths of `lane`, from `source`, as reduced rows: one per target for `ANY`, every
+    /// shortest one for `ALL SHORTEST`.
+    fn rows(
+        &mut self,
+        lane: usize,
+        source: &GT::NodeId,
+        out: &mut Vec<PathPatternNodes<GT>>,
+    ) -> Result<(), Stop> {
+        for end in self.ends[lane].clone() {
+            // Each path, from its end back to its first state, depth first.
+            let mut stack: Vec<Vec<(u32, Option<GT::EdgeId>)>> = vec![vec![(end, None)]];
+            while let Some(back) = stack.pop() {
+                let (id, _) = back[back.len() - 1];
+                match self.parents.get(&(id, lane as u16)).cloned() {
+                    None => {
+                        let mut path = back;
+                        path.reverse();
+                        out.push(self.rebuild(source, &path)?);
+                    }
+                    Some(parents) => {
+                        self.graph.charge(parents.len())?;
+                        // Reversed, so that the first parent's paths come out first.
+                        for (parent, edge) in parents.iter().rev() {
+                            let mut longer = back.clone();
+                            longer.push((*parent, Some(edge.clone())));
+                            stack.push(longer);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The reduced row of the path from `source` through `path`: each state, with the edge
+    /// that leaves it. The node-only moves between two states are found again, for their
+    /// variables.
+    fn rebuild(
+        &mut self,
+        source: &GT::NodeId,
+        path: &[(u32, Option<GT::EdgeId>)],
+    ) -> Result<PathPatternNodes<GT>, Stop> {
+        self.graph.charge(
+            path.len()
+                .saturating_mul(2)
+                .saturating_add(self.program.binders.len()),
+        )?;
+        let mut names: Vec<(u32, Slot)> = vec![];
+        let mut firsts: Vec<Option<u32>> = vec![None; self.program.binders.len()];
+        let mut tail = vec![];
+        let mut name = |position: u32, slot: Slot, names: &mut Vec<(u32, Slot)>| {
+            names.push((position, slot));
+            firsts[usize::from(slot)].get_or_insert(position);
+        };
+        let first = self.states[path[0].0 as usize].clone();
+        for slot in self.route(0, source, &SmallVec::new(), &first)? {
+            name(0, slot, &mut names);
+        }
+        for (i, window) in path.windows(2).enumerate() {
+            let from = self.states[window[0].0 as usize].clone();
+            let edge = &window[0].1;
+            let to = self.states[window[1].0 as usize].clone();
+            let Some(edge) = edge else {
+                return Err(self.graph.invalid_plan("a fast path step with no edge"));
+            };
+            let Op::Edge { slot, .. } = self.program.ops[from.pc] else {
+                return Err(self.graph.invalid_plan("a fast path step at no edge"));
+            };
+            let position = (2 * i + 1) as u32;
+            if self.program.named[usize::from(slot)] {
+                name(position, slot, &mut names);
+            }
+            for slot in self.route(from.pc + 1, &to.vertex, &from.counts, &to)? {
+                name(position + 1, slot, &mut names);
+            }
+            tail.push((edge.clone(), to.vertex.clone()));
+        }
+        self.graph
+            .count_stored(1usize.saturating_add(tail.len().saturating_mul(2)));
+        Ok(PathPatternNodes {
+            head: source.clone(),
+            tail,
+            names,
+            firsts,
+        })
+    }
+}
+
+impl<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'_, GT, G, M> {
+    /// The named slots node-only moves bind from `pc` at `vertex` with `counts` to `to`. A state
+    /// sequence is one binding (S4), so there is one such route.
+    fn route(
+        &mut self,
+        pc: usize,
+        vertex: &GT::NodeId,
+        counts: &SmallVec<[u32; 4]>,
+        to: &State<GT>,
+    ) -> Result<SmallVec<[Slot; 4]>, Stop> {
+        let reached = self.reach(pc, vertex, counts)?;
+        reached
+            .iter()
+            .find(|(state, _)| state == to)
+            .map(|(_, slots)| slots.clone())
+            .ok_or_else(|| self.graph.invalid_plan("a fast path state with no route"))
+    }
+}
+
+/// The rows the fast path selects from `heads`, in batches of up to [`LANES`] sources, in
+/// order.
+pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
+    program: &PathProgram<GT>,
+    graph: &G,
+    kind: SearchKind,
+    heads: &[GT::NodeId],
+    targets: Option<&FxHashSet<GT::NodeId>>,
+) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
+    let mut rows = vec![];
+    if heads.len() <= 64 {
+        batch::<GT, G, u64>(program, graph, kind, heads, targets, &mut rows)?;
+        return Ok(rows);
+    }
+    for sources in heads.chunks(LANES) {
+        batch::<GT, G, Wide>(program, graph, kind, sources, targets, &mut rows)?;
+    }
+    Ok(rows)
+}
+
+fn batch<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask>(
+    program: &PathProgram<GT>,
+    graph: &G,
+    kind: SearchKind,
+    sources: &[GT::NodeId],
+    targets: Option<&FxHashSet<GT::NodeId>>,
+    rows: &mut Vec<PathPatternNodes<GT>>,
+) -> Result<(), Stop> {
+    let mut batch: Batch<'_, GT, G, M> = Batch {
+        program,
+        graph,
+        kind,
+        ids: FxHashMap::default(),
+        states: vec![],
+        seen: vec![],
+        parents: FxHashMap::default(),
+        ends: vec![vec![]; sources.len()],
+        reached: vec![FxHashSet::default(); sources.len()],
+        memo: FxHashMap::default(),
+    };
+    batch.run(sources, targets)?;
+    for (lane, source) in sources.iter().enumerate() {
+        batch.rows(lane, source, rows)?;
+    }
+    Ok(())
+}

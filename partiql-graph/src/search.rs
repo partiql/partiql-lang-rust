@@ -18,6 +18,7 @@ use crate::plan::{
 };
 use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes, PathSlots};
 use crate::string_graph::StringGraphTypes;
+use crate::testing::{search_path, SearchPath};
 use crate::types::GraphTypes;
 use indexmap::IndexSet;
 use partiql_common::MAX_GRAPH_GROUP_DEPTH;
@@ -27,6 +28,8 @@ use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
+
+mod msbfs;
 
 pub(crate) use crate::result::Slot;
 
@@ -1135,6 +1138,20 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 select.targets = Some(targets.into_iter().collect());
             }
         }
+        if search_path() == SearchPath::Auto
+            && msbfs::applies(self.program, &prefix, self.different_edges)
+        {
+            for row in msbfs::run(
+                self.program,
+                self.graph,
+                prefix.kind,
+                &heads,
+                select.targets.as_ref(),
+            )? {
+                self.rows.insert(row);
+            }
+            return Ok(self.binding());
+        }
         self.select = Some(select);
         for head in heads {
             if let Some(select) = &mut self.select {
@@ -1174,14 +1191,19 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 }
             }
         }
+        Ok(self.binding())
+    }
+
+    /// The paths found, as the binding of the path pattern.
+    fn binding(self) -> PathPatternBinding<GT> {
         let group = (0..self.program.binders.len())
             .map(|s| self.program.named[s] && self.program.slot_scope[s] != 0)
             .collect();
-        Ok(PathPatternBinding {
+        PathPatternBinding {
             binders: self.program.binders.clone(),
             bindings: self.rows,
             slots: Some(PathSlots { group }),
-        })
+        }
     }
 
     /// At the edge step `pc`, at `vertex`: whether the partial path may take an edge. A
