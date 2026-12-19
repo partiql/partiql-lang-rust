@@ -18,6 +18,8 @@ pub(crate) mod search;
 pub mod simple_graph;
 pub(crate) mod stats;
 pub mod string_graph;
+#[doc(hidden)]
+pub mod testing;
 pub mod types;
 pub mod work;
 
