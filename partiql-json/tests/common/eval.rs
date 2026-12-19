@@ -3,9 +3,10 @@
 use std::fmt::Write;
 
 use partiql_json::path::{
-    compile, EvalError, ItemRef, JsonPath, PassingValue, PathLimits, PathResult, PathScratch,
+    compile, Datetime, EvalError, ItemRef, JsonPath, PassingValue, PathLimits, PathResult,
+    PathScratch,
 };
-use partiql_json_item::{JsonItem, JsonKind, JsonScalar, JsonView};
+use partiql_json_item::{JsonDate, JsonItem, JsonKind, JsonScalar, JsonTime, JsonView};
 
 use super::{java_double, plain_decimal};
 
@@ -25,9 +26,94 @@ pub fn render_with(r: ItemRef<'_>, bits: bool) -> String {
         ItemRef::Double(d) => write!(out, "{}e", java_double(d)).unwrap(),
         ItemRef::Bool(b) => write!(out, "{b}").unwrap(),
         ItemRef::Decimal(d) => write!(out, "{d}d{},{}", d.precision(), d.scale()).unwrap(),
+        ItemRef::String(s) => write!(out, "\"{s}\"").unwrap(),
+        ItemRef::Datetime(d) => out.push_str(&render_datetime(&d)),
+        ItemRef::KeyValue(kv) => {
+            let value = render_with(kv.value().expect("a value"), bits);
+            write!(
+                out,
+                "{{\"key\":\"{}\",\"value\":{value},\"id\":{}}}",
+                kv.key(),
+                kv.id()
+            )
+            .unwrap()
+        }
         other => write!(out, "{other:?}").unwrap(),
     }
     out
+}
+
+/// A datetime as PLK's `JsonPathMethodsTest.renderItem` prints it: its type and Java's `toString` of its value,
+/// such as `TIME(3)(10:20:30.123)` and `TIMESTAMPZ(6)(2024-01-31T10:20:30+01:00)`.
+pub fn render_datetime(d: &Datetime) -> String {
+    match d {
+        Datetime::Date(d) => format!("DATE({})", java_date(d)),
+        Datetime::Time { time, precision } => format!("TIME({precision})({})", java_time(time)),
+        Datetime::TimeTz {
+            time,
+            offset_minutes,
+            precision,
+        } => format!(
+            "TIMEZ({precision})({}{})",
+            java_time(time),
+            java_offset(*offset_minutes)
+        ),
+        Datetime::Timestamp {
+            date,
+            time,
+            precision,
+        } => format!(
+            "TIMESTAMP({precision})({}T{})",
+            java_date(date),
+            java_time(time)
+        ),
+        Datetime::TimestampTz {
+            date,
+            time,
+            offset_minutes,
+            precision,
+        } => format!(
+            "TIMESTAMPZ({precision})({}T{}{})",
+            java_date(date),
+            java_time(time),
+            java_offset(*offset_minutes)
+        ),
+        other => format!("{other:?}"),
+    }
+}
+
+/// `LocalDate.toString` for years 1 to 9999.
+fn java_date(d: &JsonDate) -> String {
+    format!("{:04}-{:02}-{:02}", d.year, d.month, d.day)
+}
+
+/// `LocalTime.toString`: seconds only when not zero, and the fraction in groups of three digits.
+fn java_time(t: &JsonTime) -> String {
+    let mut s = format!("{:02}:{:02}", t.hour, t.minute);
+    if t.second > 0 || t.nanosecond > 0 {
+        write!(s, ":{:02}", t.second).unwrap();
+        let n = t.nanosecond;
+        if n > 0 {
+            if n / 1_000_000 * 1_000_000 == n {
+                write!(s, ".{:03}", n / 1_000_000).unwrap();
+            } else if n / 1_000 * 1_000 == n {
+                write!(s, ".{:06}", n / 1_000).unwrap();
+            } else {
+                write!(s, ".{n:09}").unwrap();
+            }
+        }
+    }
+    s
+}
+
+/// `ZoneOffset.toString`: `Z` for zero, else `+hh:mm`.
+fn java_offset(minutes: i16) -> String {
+    if minutes == 0 {
+        return "Z".to_string();
+    }
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let m = minutes.unsigned_abs();
+    format!("{sign}{:02}:{:02}", m / 60, m % 60)
 }
 
 pub fn render_view(v: JsonView<'_>, bits: bool, out: &mut String) {
