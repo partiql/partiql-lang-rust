@@ -23,6 +23,8 @@ bench = false
 [dependencies]
 partiql-value = { path = "../partiql-value", version = "0.15.*" }
 partiql-common = { path = "../partiql-common", version = "0.15.*" }
+partiql-json = { path = "../partiql-json", version = "0.15.*" }
+partiql-json-item = { path = "../partiql-json-item", version = "0.15.*" }
 
 ordered-float = "5"
 itertools = "0.14"
@@ -31,6 +33,7 @@ rust_decimal_macros = "1.36"
 unicase = "2.7"
 thiserror = "1"
 rustc-hash = "2"
+time = "0.3"
 
 serde = { version = "1", features = ["derive"], optional = true }
 
@@ -40,5 +43,6 @@ serde = [
     "dep:serde",
     "partiql-common/serde",
     "partiql-value/serde",
+    "partiql-json/serde",
     "ordered-float/serde",
 ]
