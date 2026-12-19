@@ -504,6 +504,19 @@ fn eval_vm_mode(
     runs: &[Option<usize>],
     mode: EvaluationMode,
 ) -> Vec<Value> {
+    try_eval_vm_mode(query, tables, runs, mode)
+        .into_iter()
+        .map(|run| run.expect("row evaluation failed"))
+        .collect()
+}
+
+/// As `eval_vm_mode`, with each run's first row error in place of its result.
+fn try_eval_vm_mode(
+    query: &str,
+    tables: &[(&str, &str)],
+    runs: &[Option<usize>],
+    mode: EvaluationMode,
+) -> Vec<Result<Value, partiql_vm::EngineError>> {
     // PartiqlCatalog for name resolution during lowering
     let mut catalog = PartiqlCatalog::default();
     for (name, _) in tables.iter() {
@@ -564,15 +577,24 @@ fn eval_vm_mode(
         let ExecutionResult::Query(iter) = vm.execute().expect("execute failed");
 
         let mut results: Vec<Value> = Vec::new();
+        let mut error = None;
         for row_result in iter.take(take.unwrap_or(usize::MAX)) {
-            let row = row_result.expect("row evaluation failed");
-            results.push(row_to_value(&row, &shape));
+            match row_result {
+                Ok(row) => results.push(row_to_value(&row, &shape)),
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
         }
 
-        values.push(match &shape {
-            Shape::Bag(_) => Value::Bag(Box::new(Bag::from(results))),
-            Shape::List(_) => Value::List(Box::new(List::from(results))),
-            Shape::Single(_) => results.into_iter().next().unwrap_or(Value::Missing),
+        values.push(match error {
+            Some(e) => Err(e),
+            None => Ok(match &shape {
+                Shape::Bag(_) => Value::Bag(Box::new(Bag::from(results))),
+                Shape::List(_) => Value::List(Box::new(List::from(results))),
+                Shape::Single(_) => results.into_iter().next().unwrap_or(Value::Missing),
+            }),
         });
     }
     values
@@ -1990,22 +2012,98 @@ fn graph_values_sort() {
     );
 }
 
-/// A graph read in a subquery outlives the inner scan's row, and MIN and MAX keep one.
+/// The graph of each row of `GRAPHS`, by `n`.
+fn graph_of(n: i64) -> Value {
+    let Value::List(rows) = parse_ion(GRAPHS) else {
+        panic!("a list")
+    };
+    let key = |name: &str| BindingsName::CaseSensitive(name.to_string().into());
+    rows.iter()
+        .find_map(|row| match row {
+            Value::Tuple(t) if t.get(&key("n")) == Some(&Value::from(n)) => {
+                t.get(&key("g")).cloned()
+            }
+            _ => None,
+        })
+        .expect("a row with that n")
+}
+
+fn bag_of(items: Vec<Value>) -> Value {
+    Value::Bag(Box::new(Bag::from(items)))
+}
+
+/// A graph read in a correlated subquery outlives the inner scan's row, and is the right
+/// graph.
 #[test]
-fn graph_values_in_subqueries_and_aggregates() {
+fn graph_values_in_subqueries() {
     let actual = eval_vm(
-        "SELECT VALUE (SELECT VALUE u.g FROM data AS u WHERE u.n = t.n) FROM data AS t",
+        "SELECT VALUE [t.n, (SELECT VALUE u.g FROM data AS u WHERE u.n = t.n)] FROM data AS t",
         &[("data", GRAPHS)],
     );
-    let Value::Bag(rows) = actual else {
+    let expected = (1..=4)
+        .map(|n| Value::from(List::from(vec![Value::from(n), bag_of(vec![graph_of(n)])])))
+        .collect();
+    assert_eq!(actual, bag_of(expected));
+    assert_vm_eval(
+        "SELECT VALUE COLL_COUNT(SELECT VALUE u.g FROM data AS u) FROM data AS t WHERE t.n = 1",
+        &[("data", GRAPHS)],
+        "$bag::[4]",
+    );
+}
+
+/// MIN and MAX keep a graph, over a whole table and per group. One-node graphs sort before
+/// two-node ones, and of the two one-node graphs the absent payload sorts first.
+#[test]
+fn graph_values_in_min_and_max() {
+    let actual = eval_vm(
+        "SELECT VALUE [MIN(t.g), MAX(t.g)] FROM data AS t",
+        &[("data", GRAPHS)],
+    );
+    let pair = |a: i64, b: i64| Value::from(List::from(vec![graph_of(a), graph_of(b)]));
+    assert_eq!(actual, bag_of(vec![pair(3, 1)]));
+    let actual = eval_vm(
+        "SELECT VALUE [MIN(t.g), MAX(t.g)] FROM data AS t GROUP BY t.n < 3 AS small",
+        &[("data", GRAPHS)],
+    );
+    // Graphs 1 and 2 are equal, so either is the group's MIN and MAX
+    assert_eq!(actual, bag_of(vec![pair(1, 1), pair(3, 4)]));
+}
+
+/// `=` with NULL or MISSING is NULL or MISSING. `<` between graphs is MISSING in permissive
+/// mode and an error in strict mode, since graphs have no order for `<`. A graph nested in a
+/// list compares structurally under `=` and `DISTINCT`.
+#[test]
+fn graph_value_comparison_edge_cases() {
+    assert_vm_eval(
+        "SELECT VALUE [t.g = NULL, t.g = MISSING, t.g IS MISSING] FROM data AS t WHERE t.n = 1",
+        &[("data", GRAPHS)],
+        "$bag::[[null, $missing::null, false]]",
+    );
+    let lt = "SELECT VALUE t.g < u.g FROM data AS t, data AS u WHERE t.n = 3 AND u.n = 1";
+    assert_vm_eval(lt, &[("data", GRAPHS)], "$bag::[$missing::null]");
+    let strict = try_eval_vm_mode(lt, &[("data", GRAPHS)], &[None], EvaluationMode::Strict);
+    assert!(
+        matches!(
+            &strict[..],
+            [Err(partiql_vm::EngineError::TypeError(msg))]
+                if msg == "Lt of values that don't compare: GRAPH and GRAPH"
+        ),
+        "{strict:?}"
+    );
+    assert_vm_eval(
+        "SELECT VALUE [t.n, u.n] FROM data AS t, data AS u \
+         WHERE [t.g] = [u.g] AND t.n < u.n",
+        &[("data", GRAPHS)],
+        "$bag::[[1, 2]]",
+    );
+    let distinct = eval_vm(
+        "SELECT DISTINCT VALUE [t.g] FROM data AS t",
+        &[("data", GRAPHS)],
+    );
+    let Value::Bag(distinct) = distinct else {
         panic!("a bag")
     };
-    assert_eq!(rows.len(), 4);
-    assert_vm_eval(
-        "SELECT VALUE [COLL_COUNT(SELECT VALUE u.g FROM data AS u), MAX(t.n)] FROM data AS t",
-        &[("data", GRAPHS)],
-        "$bag::[[4, 4]]",
-    );
+    assert_eq!(distinct.len(), 3);
 }
 
 // The VM doesn't run `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` yet, so it refuses the plan in both modes.

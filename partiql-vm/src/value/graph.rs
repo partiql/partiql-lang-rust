@@ -94,12 +94,6 @@ impl VmGraph {
     pub fn topology(&self) -> &Arc<GraphTopology> {
         &self.topology
     }
-
-    /// Every element's payload: the nodes in order, then the edges.
-    #[allow(dead_code)]
-    pub(crate) fn payloads(&self) -> &[Option<ValueOwned>] {
-        &self.payloads
-    }
 }
 
 /// The error for the payload at element position `i`: `node 4's payload has ...`.
@@ -157,8 +151,16 @@ impl fmt::Debug for VmGraph {
 /// engines agree on graph equality by construction. Every payload of a [`VmGraph`] came from
 /// a `partiql_value` value, so the conversion succeeds; a payload that would not convert sorts
 /// after those that do.
+///
+/// That costs a conversion of each pair of payloads compared, which graph keys (`DISTINCT`,
+/// `GROUP BY`, `ORDER BY` and `=` over graphs) pay. It is deliberate: one order for both
+/// engines, until profiles show graph keys are hot. Payloads that are `==` as VM values skip
+/// it, since `==` on VM values implies equality in that order.
 impl GraphPayload for ValueOwned {
     fn payload_cmp(&self, other: &Self) -> Ordering {
+        if self == other {
+            return Ordering::Equal;
+        }
         match (to_value(self), to_value(other)) {
             (Ok(a), Ok(b)) => a.payload_cmp(&b),
             (Ok(_), Err(_)) => Ordering::Less,
@@ -360,9 +362,10 @@ fn to_value(value: &ValueOwned) -> std::result::Result<Value, String> {
         ValueOwned::Interval(i) => Value::from(*i),
         ValueOwned::Variant(..) => return Err("has an Ion value".into()),
         ValueOwned::Graph(GraphHandle::Value(g)) => {
-            let simple = g
-                .to_simple()
-                .map_err(|e| format!("has a graph whose {e}"))?;
+            let simple = g.to_simple().map_err(|e| match e {
+                EngineError::TypeError(msg) => format!("has a graph whose {msg}"),
+                other => format!("has a graph partiql-value cannot hold: {other}"),
+            })?;
             Value::from(Graph::Simple(Rc::new(simple)))
         }
     })
@@ -704,6 +707,37 @@ mod tests {
         assert_eq!(
             far.to_simple().unwrap_err().to_string(),
             "type error: node 0's payload has a date outside the years -9999 to 9999"
+        );
+    }
+
+    /// An error in a graph nested in a payload names both positions, in each direction, with
+    /// one `type error:` prefix.
+    #[test]
+    fn nested_graph_errors_name_both_positions() {
+        let inner = one_node(Some(time_tz(123_456_789, 0)));
+        let outer = one_node(Some(Value::from(Graph::from(inner))));
+        assert_eq!(
+            VmGraph::try_from_simple(&outer).unwrap_err().to_string(),
+            "type error: node 0's payload has a graph whose node 0's payload has a time with 9 \
+             fractional digits; the VM keeps 6"
+        );
+
+        let g = one_node(None);
+        let far = Arc::new(VmGraph {
+            topology: Arc::clone(g.topology()),
+            payloads: vec![Some(ValueOwned::Date(
+                Date::from_ymd(20_000, 1, 1).unwrap(),
+            ))]
+            .into(),
+        });
+        let outer = VmGraph {
+            topology: Arc::clone(g.topology()),
+            payloads: vec![Some(ValueOwned::Graph(GraphHandle::from(far)))].into(),
+        };
+        assert_eq!(
+            outer.to_simple().unwrap_err().to_string(),
+            "type error: node 0's payload has a graph whose node 0's payload has a date outside \
+             the years -9999 to 9999"
         );
     }
 

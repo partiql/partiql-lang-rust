@@ -904,6 +904,20 @@ mod tests {
         v.push(ValueRef::List(&[]));
         v.push(ValueRef::Bag(&[]));
         v.push(tuple(&[]));
+        // Graphs: two equal ones in different `Arc`s, one that differs, and graphs nested in
+        // a bag, so the graph rank sits between bags and Ion values
+        let graph = |payload: i64| {
+            let g = partiql_value::GraphBuilder::new()
+                .node("a", ["A"], Some(partiql_value::Value::from(payload)))
+                .build()
+                .unwrap();
+            let g = crate::value::VmGraph::try_from_simple(&g).unwrap();
+            ValueRef::Graph(arena.alloc_graph(crate::value::GraphHandle::from(g)))
+        };
+        let (g1, g1_again, g2) = (graph(1), graph(1), graph(2));
+        v.extend([g1, g1_again, g2]);
+        v.push(ValueRef::Bag(arena.alloc_slice(&[g1, g2])));
+        v.push(ValueRef::Bag(arena.alloc_slice(&[g2, g1_again])));
         v
     }
 

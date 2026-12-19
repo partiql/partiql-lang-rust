@@ -8,8 +8,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-vm: `ValueType` is `#[non_exhaustive]` and has a new `Graph` variant. Match it with a wildcard arm, and read graphs with `ValueView::get_graph`.
-- *BREAKING* partiql-value: `GraphBuildError` has a new `PayloadCountMismatch` variant.
 - *BREAKING* partiql-parser: an unquoted `json_value`, `json_query` or `json_exists` call whose second argument is a string literal followed by `)` or a clause is now the operator. Quote the name to call a function ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
 - *BREAKING* partiql-ast (EXPERIMENTAL): `JsonExpr` has new `Value`, `Query` and `Exists` variants for `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
 - *BREAKING* partiql-logical (EXPERIMENTAL): `JsonExpr` has new `Value`, `Query` and `Exists` variants. Their options are partiql-json types, which partiql-logical re-exports. A serialized plan may hold them, and `JsonExpr::validate` checks a deserialized one ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
@@ -91,9 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-vm: graph values. `VmGraph::try_from_simple` and `to_simple` convert from and to `SimpleGraph`, sharing its topology. Write them with `RegisterWriter::write_graph` or `ValueWriter::put_graph`.
-- partiql-vm: graph values compare as in `partiql-eval`, structurally, for `=`, `DISTINCT`, `GROUP BY` and `ORDER BY`, where a graph sorts after a bag.
-- partiql-value: `SimpleGraph::try_from_parts` builds a graph from a shared topology and its payloads.
+- partiql-vm: graph values (`ValueType::Graph`, now `#[non_exhaustive]`). `VmGraph::try_from_simple` and `to_simple` convert from and to `SimpleGraph`, sharing its topology ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
+- partiql-vm: graph values compare as in `partiql-eval`, structurally, for `=`, `DISTINCT`, `GROUP BY` and `ORDER BY`, where a graph sorts after a bag ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
+- partiql-value: `SimpleGraph::try_from_parts` builds a graph from a shared topology and its payloads, or fails with `GraphBuildError::PayloadCountMismatch` ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
 - partiql-parser, partiql-logical-planner: EXPERIMENTAL `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` parse and lower with every clause, and lowering refuses what partiql-lang-kotlin 1.9.0 refuses. Neither engine runs them yet ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
 - partiql-logical-planner, partiql-eval: EXPERIMENTAL `JSON(...)` lowers and runs on the legacy engine, and the VM refuses it. A limit or a lone surrogate stops the query in both modes, and an input of a known non-string type, such as `JSON(42)`, is a lowering error, as in partiql-lang-kotlin ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - partiql-json (EXPERIMENTAL): a new crate whose `path::compile` reads an SQL/JSON path into an IR ([#894](https://github.com/partiql/partiql-lang-rust/pull/894)), and whose `parse` reads JSON text into SQL/JSON items, both with partiql-lang-kotlin's error codes, reasons and offsets, and `num`, SQL/JSON numbers with PartiQL's arithmetic and exact comparison ([#897](https://github.com/partiql/partiql-lang-rust/pull/897)). `JsonError::FunctionTypeMismatch` is a runtime input of `JSON(...)` that isn't a string ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)). `ops` holds the clauses of the JSON query operators, and `JsonErrorCode` has `InvalidJsonPath` and `TypeUnexpected` ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
