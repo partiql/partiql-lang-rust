@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - *BREAKING* partiql-graph (EXPERIMENTAL): `GraphTypes::NodeId` and `EdgeId` must be `Ord`. Their order breaks ties between shortest paths.
 - partiql-graph: `ANY`, `ANY SHORTEST` and `ALL SHORTEST` run as one breadth-first search for up to 512 sources when no WHERE or path mode needs the path so far.
+- partiql-graph: the same search runs `ANY SHORTEST TRAIL (a) -[e]->+ (b)` and the like: one quantified edge under TRAIL, ACYCLIC, SIMPLE or `DIFFERENT EDGES`.
 - partiql-ast-passes: the error for an unbounded quantifier also suggests `ANY SHORTEST` before the path pattern.
 - *BREAKING* partiql-eval: in STRICT mode, a path step that finds no value, graph property reads included, is now an error. A `(g MATCH ...)` group variable lists `MISSING`, not `NULL`, for an element with no payload ([#874](https://github.com/partiql/partiql-lang-rust/issues/874)).
 - *BREAKING* partiql-logical (EXPERIMENTAL): a new `ValueExpr::Json(JsonExpr)` holds `JSON(...)` as `JsonExpr::Parse(JsonParseExpr)`. A serialized plan may hold it ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).

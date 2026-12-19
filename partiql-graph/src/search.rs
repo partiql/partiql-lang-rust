@@ -1138,13 +1138,14 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 select.targets = Some(targets.into_iter().collect());
             }
         }
-        if search_path() == SearchPath::Auto
-            && msbfs::applies(self.program, &prefix, self.different_edges)
-        {
+        let fast = msbfs::applies(self.program, &prefix, self.different_edges)
+            .filter(|_| search_path() == SearchPath::Auto);
+        if let Some(fast) = fast {
             for row in msbfs::run(
                 self.program,
                 self.graph,
                 prefix.kind,
+                fast,
                 &heads,
                 select.targets.as_ref(),
             )? {

@@ -365,8 +365,13 @@ fn both_search_paths_agree() {
         "ALL SHORTEST ACYCLIC (a) -[e]-* (b)",
         "ANY SHORTEST SIMPLE (a) -[e]->+ (b)",
         "ANY SHORTEST (a) -[e]->* (b WHERE b.id = 'n0')",
+        "ALL SHORTEST TRAIL (a) <-[e]-+ (b)",
+        "DIFFERENT EDGES ANY SHORTEST (a) -[e]->+ (b)",
+        "ANY SHORTEST ACYCLIC (a) ~[e]~+ (b)",
+        "ALL SHORTEST SIMPLE (a) -[e]->{1,3} (b)",
+        "ANY SHORTEST TRAIL (a) -[e]-+ (b)",
     ];
-    for _ in 0..200 {
+    for _ in 0..400 {
         let mut shape = Shape::random(&mut rng);
         shape.edges.truncate(9);
         let graph = shape.value();
@@ -377,8 +382,12 @@ fn both_search_paths_agree() {
         } else {
             "a.id AS a, b.id AS b, PATH_LENGTH(p) AS n"
         };
+        let (mode, pattern) = match pattern.strip_prefix("DIFFERENT EDGES ") {
+            Some(rest) => ("DIFFERENT EDGES ", rest),
+            None => ("", pattern),
+        };
         let query = format!(
-            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = {pattern} COLUMNS ({columns})) AS r"
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH {mode}p = {pattern} COLUMNS ({columns})) AS r"
         );
         assert_eq!(
             rows_on(&graph, &query, SearchPath::General),
