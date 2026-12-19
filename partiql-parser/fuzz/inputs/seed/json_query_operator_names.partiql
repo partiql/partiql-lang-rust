@@ -1,0 +1,1 @@
+SELECT t.error, t.empty AS object, JSON_VALUE(error, 'lax $' PASSING passing AS returning DEFAULT error ON EMPTY) AS default FROM t AS passing WHERE json_query(t.doc, t.p) IS NULL

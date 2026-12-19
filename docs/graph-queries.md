@@ -369,6 +369,18 @@ FROM << {'who': 'Alice'}, {'who': 'Bob'} >> AS t,
 << { 'who': 'Alice', 'knows': 'Bob' }, { 'who': 'Bob', 'knows': 'Carol' } >>
 ```
 
+### Finding the start of a path
+
+A path whose first node has no label and one `WHERE` of the form `a.key = literal` or
+`ELEMENT_ID(a) = literal`, with an integer or string literal, can find its start in an index
+instead of testing every node. The plan builds the index the second time it starts such a path
+over the same graph value, so a query that runs more than once, or once per row of an earlier
+`FROM` item, gains from it. The results, the errors and the work budget are the same either way.
+
+The index is used only if every node gives the same kind of value as the literal, or `NULL`, or
+no value at all. In `Strict` mode every node must have the property. Otherwise the path tests
+every node, as before.
+
 ## Element functions and predicates
 
 These take element variables as arguments. They work in `COLUMNS` and in the `WHERE` clauses of

@@ -120,14 +120,19 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
         self.stop(StopReason::Limit { pattern, patterns })
     }
 
+    /// The work of evaluating one WHERE with no group bound: it binds every declared
+    /// variable, so it costs one unit for each, and at least one.
+    fn where_units(&self) -> usize {
+        self.declared.max(1)
+    }
+
     /// Whether every expression of a WHERE clause is true for the elements in `bound`.
     fn filter_matches<'n>(
         &'n self,
         exprs: &[FilterId],
         bound: impl IntoIterator<Item = (&'n str, GElemRef)>,
     ) -> bool {
-        // Evaluating a WHERE binds every declared variable, so it costs one unit for each.
-        if self.charge(self.declared.max(1)).is_err() {
+        if self.charge(self.where_units()).is_err() {
             return false;
         }
         let singles: SmallVec<[(&str, GElemRef); 4]> = bound.into_iter().collect();
@@ -233,6 +238,9 @@ impl GraphAccess<SimpleGraphTypes> for SimpleGraph {
 impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     fn heads(&self, spec: &NodeMatch<SimpleGraphTypes>) -> Result<Vec<GNodeId>, Stop> {
         let NodeMatch { binder, spec } = spec;
+        if let Some(heads) = self.seeded_heads(binder, spec) {
+            return heads;
+        }
         let mut heads = vec![];
         for node in self.graph.topology().nodes() {
             MatchStats::add(&self.stats.nodes_tested, 1);
@@ -604,6 +612,66 @@ impl<H: GraphHost> SimpleGraphEngine<'_, H> {
             }
         }
     }
+
+    /// The heads of `spec` from the host's index ([`GraphHost::seed`]), with the results,
+    /// errors, counts and work of the scan in [`GraphExpand::heads`]. `None`, with nothing
+    /// done, when the head has a label or more than one WHERE, when the host has no index, or
+    /// when the scan's work might pass the limit, so that the scan runs and stops where it
+    /// always does.
+    fn seeded_heads(
+        &self,
+        binder: &BindSpec<SimpleGraphTypes>,
+        spec: &NodeFilter<SimpleGraphTypes>,
+    ) -> Option<Result<Vec<GNodeId>, Stop>> {
+        let NodeFilter {
+            label: LabelFilter::Always,
+            filter: ValueFilter::Filter(exprs),
+        } = spec
+        else {
+            return None;
+        };
+        let [filter] = exprs.as_ref() else {
+            return None;
+        };
+        // The scan charges one unit per node, one per variable for each WHERE (at least one),
+        // and one per node kept. Asking for the index only when that fits keeps a small
+        // budget from paying for an index build.
+        let nodes = self.graph.topology().node_count();
+        let per_where = self.where_units();
+        let tested = nodes.checked_mul(per_where.checked_add(1)?)?;
+        if !self.fits(tested) {
+            return None;
+        }
+        let found = {
+            let resolver = self.binder.borrow();
+            self.host.seed(resolver.resolve(&binder.0), *filter)?
+        };
+        // A list that breaks the contract, not strictly increasing or with a node the graph
+        // does not have, is not used: the scan runs instead.
+        let ordered =
+            found.windows(2).all(|w| w[0] < w[1]) && found.last().is_none_or(|n| n.index() < nodes);
+        if !ordered || !self.fits(tested.checked_add(found.len())?) {
+            return None;
+        }
+        // Every node is tested; the nodes not found cost their test and their WHERE at once,
+        // and each node found is tested as the scan tests it.
+        MatchStats::add(&self.stats.nodes_tested, nodes);
+        let others = (nodes - found.len()).saturating_mul(per_where);
+        if let Err(stop) = self.charge(nodes.saturating_add(others)) {
+            return Some(Err(stop));
+        }
+        let mut heads = Vec::with_capacity(found.len());
+        for node in found {
+            if self.node_matches(binder, spec, &node) {
+                MatchStats::add(&self.stats.paths, 1);
+                if let Err(stop) = self.charge(1) {
+                    return Some(Err(stop));
+                }
+                heads.push(node);
+            }
+        }
+        Some(Ok(heads))
+    }
 }
 
 #[cfg(test)]
@@ -611,6 +679,93 @@ mod tests {
     use super::*;
     use crate::test_host::TestHost;
     use partiql_value::GraphBuilder;
+
+    /// Ten nodes, and a WHERE true for nodes 3 and 7.
+    fn seeded_host(limit: usize, seeded: bool) -> TestHost {
+        let mut host = TestHost::new(limit);
+        host.declared = 2;
+        let filter = host.add(Box::new(
+            |singles, _| matches!(singles, [(_, GElemRef::Node(n))] if [3, 7].contains(&n.index())),
+        ));
+        if seeded {
+            host.seeds = vec![(
+                "a".to_string(),
+                filter,
+                vec![GNodeId::new(3), GNodeId::new(7)],
+            )];
+        }
+        host
+    }
+
+    fn heads_of(
+        host: &TestHost,
+        label: LabelFilter<StringGraphTypes>,
+    ) -> (Option<Vec<GNodeId>>, MatchStats) {
+        let mut g = GraphBuilder::new();
+        for i in 0..10 {
+            g = g.node(format!("n{i}"), ["A"], None);
+        }
+        let engine = SimpleGraphEngine::new(Rc::new(g.build().expect("graph")), host);
+        let spec = NodeMatch {
+            binder: engine.convert_binder(&BindSpec("a".to_string())),
+            spec: NodeFilter {
+                label: engine.convert_label_filter(&label),
+                filter: ValueFilter::Filter(Box::new([FilterId(0)])),
+            },
+        };
+        // A WHERE past the limit is false, and the stop is noted for the caller.
+        let heads = engine
+            .heads(&spec)
+            .ok()
+            .filter(|_| engine.stop_error().is_none());
+        (heads, engine.stats.clone())
+    }
+
+    #[test]
+    fn a_seeded_head_is_the_scan_at_every_limit() {
+        // The scan costs 10 tests, 10 WHEREs of 2 units and 2 kept nodes: 32 units.
+        let (heads, stats) = heads_of(&seeded_host(usize::MAX, false), LabelFilter::Always);
+        assert_eq!(heads, Some(vec![GNodeId::new(3), GNodeId::new(7)]));
+        assert_eq!(stats.work.get(), 32);
+        for limit in (0..=33).chain([usize::MAX]) {
+            for label in [LabelFilter::Always, LabelFilter::Named("A".to_string())] {
+                let scanned = heads_of(&seeded_host(limit, false), label.clone());
+                let seeded = heads_of(&seeded_host(limit, true), label);
+                assert_eq!(seeded.0, scanned.0, "limit {limit}");
+                assert_eq!(seeded.1.work.get(), scanned.1.work.get(), "limit {limit}");
+                assert_eq!(seeded.1.nodes_tested.get(), scanned.1.nodes_tested.get());
+                assert_eq!(seeded.1.paths.get(), scanned.1.paths.get());
+            }
+        }
+    }
+
+    #[test]
+    fn a_seed_is_read_only_for_its_variable_and_within_the_limit() {
+        let mut host = seeded_host(usize::MAX, true);
+        // A seed that is wrong for `a` shows whether it was read.
+        host.seeds[0].0 = "b".to_string();
+        host.seeds.push(("b".to_string(), FilterId(0), vec![]));
+        let (heads, _) = heads_of(&host, LabelFilter::Always);
+        assert_eq!(heads, Some(vec![GNodeId::new(3), GNodeId::new(7)]));
+        // The same wrong seed for `a` is read, when the scan's work fits.
+        host.seeds[0].0 = "a".to_string();
+        host.seeds[0].2 = vec![GNodeId::new(7)];
+        let (heads, _) = heads_of(&host, LabelFilter::Always);
+        assert_eq!(heads, Some(vec![GNodeId::new(7)]));
+        host.limit = 30;
+        let (heads, _) = heads_of(&host, LabelFilter::Always);
+        assert_eq!(heads, None);
+    }
+
+    #[test]
+    fn a_seed_out_of_order_or_out_of_range_is_not_used() {
+        for wrong in [vec![3, 3], vec![7, 3], vec![3, 10]] {
+            let mut host = seeded_host(usize::MAX, true);
+            host.seeds[0].2 = wrong.into_iter().map(GNodeId::new).collect();
+            let (heads, _) = heads_of(&host, LabelFilter::Always);
+            assert_eq!(heads, Some(vec![GNodeId::new(3), GNodeId::new(7)]));
+        }
+    }
 
     #[test]
     fn a_pattern_too_large_to_join_is_reported() {

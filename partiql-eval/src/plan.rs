@@ -15,6 +15,7 @@ use crate::eval::expr::{
     EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
 };
 use crate::eval::graph::plan::{FilterId, ValueFilter};
+use crate::eval::graph::seed::{SeedHint, SeedKey, SeedRead};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalPlan;
 use eval::graph::plan as physical;
@@ -30,7 +31,7 @@ use partiql_logical::{
     SortSpecOrder, Type, UnaryOp, ValueExpr, VarRefType,
 };
 use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
-use partiql_value::{Bag, GraphVarIndex, List, Tuple, Value, Variant};
+use partiql_value::{Bag, BindingsName, GraphVarIndex, List, Tuple, Value, Variant};
 use petgraph::prelude::StableGraph;
 use rustc_hash::FxHashMap;
 
@@ -72,6 +73,9 @@ pub struct EvaluatorPlanner<'c> {
     /// For each graph match being planned, innermost last, the expressions of its WHERE
     /// clauses, which its plan names by [`partiql_graph::FilterId`].
     graph_filters: Vec<Vec<Box<dyn EvalExpr>>>,
+    /// For each graph match being planned, innermost last, its node WHERE clauses that can
+    /// seed a path's head from an index.
+    graph_seeds: Vec<Vec<SeedHint>>,
 }
 
 impl From<(&str, BindError)> for PlanningError {
@@ -152,6 +156,7 @@ impl<'c> EvaluatorPlanner<'c> {
             errors: vec![],
             graph_scopes: vec![],
             graph_filters: vec![],
+            graph_seeds: vec![],
         }
     }
 
@@ -526,11 +531,16 @@ impl<'c> EvaluatorPlanner<'c> {
         self.graph_scopes
             .push((variables.len() - paths.len(), variables.len()));
         self.graph_filters.push(vec![]);
+        self.graph_seeds.push(vec![]);
         let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
         let filters = self
             .graph_filters
             .pop()
             .expect("graph filter table pushed for this match");
+        let seeds = self
+            .graph_seeds
+            .pop()
+            .expect("graph seed table pushed for this match");
         let planned = match (output, planned) {
             (_, Err(e)) => Err(self.err(e) as Box<dyn EvalExpr>),
             (GraphMatchOutput::Payloads, Ok(pattern)) => Ok(EvalGraphMatch::new(pattern, filters)),
@@ -550,7 +560,7 @@ impl<'c> EvaluatorPlanner<'c> {
             _ => Err(self.err_nyi("graph match output") as Box<dyn EvalExpr>),
         };
         self.graph_scopes.pop();
-        planned.map(|m| (m, args))
+        planned.map(|m| (m.with_seeds(seeds), args))
     }
 
     fn plan_values<'v, const STRICT: bool, I>(&mut self, vals: I) -> Vec<Box<dyn EvalExpr>>
@@ -676,6 +686,15 @@ impl<'c> EvaluatorPlanner<'c> {
                     parse.unique_keys,
                     STRICT,
                 )) as Box<dyn EvalExpr>),
+            ),
+            // `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` lower to plan nodes, which this engine doesn't run yet.
+            // TODO: when it runs them, call `JsonExpr::validate` first, since the plan may not come from
+            // partiql-logical-planner (a deserialized one).
+            ValueExpr::Json(_) => (
+                "JSON query operator",
+                Err(BindError::NotYetImplemented(
+                    "JSON_VALUE, JSON_QUERY and JSON_EXISTS".into(),
+                )),
             ),
             ValueExpr::OverlapsExpr(o) => (
                 "overlaps",
@@ -1277,10 +1296,32 @@ impl<'c> EvaluatorPlanner<'c> {
         &mut self,
         pattern: &logical::graph::NodeFilter,
     ) -> Result<physical::NodeFilter<StringGraphTypes>, PlanningError> {
-        Ok(physical::NodeFilter {
-            label: self.plan_label_filter::<{ STRICT }>(&pattern.label)?,
-            filter: self.plan_value_filter::<{ STRICT }>(&pattern.filter)?,
-        })
+        let label = self.plan_label_filter::<{ STRICT }>(&pattern.label)?;
+        let errors = self.errors.len();
+        let filter = self.plan_value_filter::<{ STRICT }>(&pattern.filter)?;
+        // A WHERE that failed to plan gets no seed, so planning its read again reports nothing
+        // twice.
+        let planned = self.errors.len() == errors;
+        // A WHERE that is one equality of a read of the node and a literal can seed a head.
+        if let (logical::graph::ValueFilter::Filter(exprs), physical::ValueFilter::Filter(ids)) =
+            (&pattern.filter, &filter)
+        {
+            if let ([expr], [id], true) = (exprs.as_slice(), ids.as_ref(), planned) {
+                if let Some((var, read, read_expr, key)) = seed_parts(expr) {
+                    let expr = self.plan_value::<{ STRICT }>(read_expr);
+                    if let Some(seeds) = self.graph_seeds.last_mut() {
+                        seeds.push(SeedHint {
+                            filter: *id,
+                            var,
+                            read,
+                            expr,
+                            key,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(physical::NodeFilter { label, filter })
     }
 
     fn plan_edge_filter<const STRICT: bool>(
@@ -1448,6 +1489,50 @@ fn plan_path_mode(
         logical::graph::PathMode::Simple => physical::PathMode::Simple,
         _ => return Err(PlanningError::NotYetImplemented("graph path mode".into())),
     })
+}
+
+/// The parts of a node WHERE that can seed a path's head: `v.key = literal`,
+/// `ELEMENT_ID(v) = literal`, or either written the other way round, with an integer or string
+/// literal. Gives the variable, what is read, the read's expression, and the literal.
+fn seed_parts(expr: &ValueExpr) -> Option<(BindingsName<'static>, SeedRead, &ValueExpr, SeedKey)> {
+    let ValueExpr::BinaryExpr(BinaryOp::Eq, l, r) = expr else {
+        return None;
+    };
+    let key = |lit: &ValueExpr| match lit {
+        ValueExpr::Lit(lit) => match lit.as_ref() {
+            Lit::Int8(i) => Some(SeedKey::Int(i64::from(*i))),
+            Lit::Int16(i) => Some(SeedKey::Int(i64::from(*i))),
+            Lit::Int32(i) => Some(SeedKey::Int(i64::from(*i))),
+            Lit::Int64(i) => Some(SeedKey::Int(*i)),
+            Lit::String(s) => Some(SeedKey::Str(s.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
+    let read = |read: &ValueExpr| match read {
+        ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
+            (ValueExpr::VarRef(var, VarRefType::GraphElement), [PathComponent::Key(key)]) => {
+                Some((var.clone(), SeedRead::Property(key.clone())))
+            }
+            _ => None,
+        },
+        ValueExpr::GraphElementCall(call)
+            if call.func == logical::GraphElementFn::ElementId && call.args.len() == 1 =>
+        {
+            Some((
+                BindingsName::CaseSensitive(call.args[0].name.clone().into()),
+                SeedRead::ElementId,
+            ))
+        }
+        _ => None,
+    };
+    if let (Some((var, what)), Some(key)) = (read(l), key(r)) {
+        return Some((var, what, l.as_ref(), key));
+    }
+    if let (Some((var, what)), Some(key)) = (read(r), key(l)) {
+        return Some((var, what, r.as_ref(), key));
+    }
+    None
 }
 
 /// Checks a graph match's path variables, so that no plan built without the graph pass reaches

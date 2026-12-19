@@ -3,7 +3,7 @@
 use crate::host::GraphHost;
 use crate::plan::FilterId;
 use crate::work::GraphWork;
-use partiql_value::GElemRef;
+use partiql_value::{GElemRef, GNodeId};
 use std::fmt::{Debug, Formatter};
 
 /// One WHERE clause: whether it is true for the singles and groups it is given.
@@ -15,6 +15,8 @@ pub(crate) struct TestHost {
     pub(crate) work: Option<GraphWork>,
     pub(crate) filters: Vec<TestFilter>,
     pub(crate) declared: usize,
+    /// The answers of [`GraphHost::seed`]: a variable, a filter, and the nodes it is true for.
+    pub(crate) seeds: Vec<(String, FilterId, Vec<GNodeId>)>,
 }
 
 impl TestHost {
@@ -24,6 +26,7 @@ impl TestHost {
             work: None,
             filters: vec![],
             declared: 0,
+            seeds: vec![],
         }
     }
 
@@ -62,5 +65,12 @@ impl GraphHost for TestHost {
         filters
             .iter()
             .all(|id| (self.filters[id.0 as usize])(singles, groups))
+    }
+
+    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
+        self.seeds
+            .iter()
+            .find(|(v, f, _)| v == variable && *f == filter)
+            .map(|(_, _, nodes)| nodes.clone())
     }
 }
