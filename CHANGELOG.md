@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-json (EXPERIMENTAL): `parse` reads valid JSON text in one fast pass, and reads it again in PLK's exact order only to report an error. Rows of about 300 bytes parse about 2.7 times faster ([#910](https://github.com/partiql/partiql-lang-rust/pull/910)).
 - *BREAKING* partiql-eval: in STRICT mode, a path step that finds no value, graph property reads included, is now an error. A `(g MATCH ...)` group variable lists `MISSING`, not `NULL`, for an element with no payload ([#874](https://github.com/partiql/partiql-lang-rust/issues/874)).
 - *BREAKING* partiql-logical (EXPERIMENTAL): a new `ValueExpr::Json(JsonExpr)` holds `JSON(...)` as `JsonExpr::Parse(JsonParseExpr)`. A serialized plan may hold it ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - *BREAKING* partiql-ast-passes (EXPERIMENTAL): a new `AstTransformError::JsonTypeUnexpected` variant, whose `operator` field names the operator, such as `JSON(...)` ([#900](https://github.com/partiql/partiql-lang-rust/pull/900), [#906](https://github.com/partiql/partiql-lang-rust/pull/906)).
@@ -90,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
 - partiql-json (EXPERIMENTAL): `write` turns an SQL/JSON item into compact JSON text, as partiql-lang-kotlin writes it, doubles included ([#899](https://github.com/partiql/partiql-lang-rust/pull/899)), and `cast::json_value_cast` is the `RETURNING` cast of `JSON_VALUE` ([#905](https://github.com/partiql/partiql-lang-rust/pull/905)).
 - partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
+- partiql-json-item (EXPERIMENTAL): `JsonBuilder::string_in` and `key_in` write a string or key that is a range of a larger text, which copies short strings faster ([#910](https://github.com/partiql/partiql-lang-rust/pull/910)).
 - partiql-json-item (EXPERIMENTAL): `Ord` on SQL/JSON items, a canonical order that agrees with `==`. It is not an SQL order.
 - partiql-value: `GraphTopology` holds a graph's ids, labels, edge ends, adjacency index and order, built once per graph; read it with `SimpleGraph::topology()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-value: `GraphBuilder<P>` builds graphs of any payload type that implements `GraphPayload`, and rejects one past a `u32` limit with `GraphBuildError::TooLarge` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).

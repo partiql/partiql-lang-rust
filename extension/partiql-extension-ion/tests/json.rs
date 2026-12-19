@@ -507,3 +507,30 @@ fn every_scalar_round_trips() {
         "$json::$time::{hour: 2, minute: 30, second: 59.5, offset: null}"
     );
 }
+
+/// Objects and arrays in turn, 255 deep, through the decoder's recursion, on a small thread stack. The builder's
+/// node methods are inlined into each frame in an optimized build, so the release build gets the 256 KB stack it
+/// must fit in. It needs about 128 KB on an M-series Mac. A debug build's frames are much larger, so it gets 4 MB.
+#[test]
+fn mixed_nesting_at_the_cap_fits_a_small_stack() {
+    let open: String = (0..255)
+        .map(|i| if i % 2 == 0 { "{k:" } else { "[" })
+        .collect();
+    let close: String = (0..255)
+        .rev()
+        .map(|i| if i % 2 == 0 { "}" } else { "]" })
+        .collect();
+    let text = format!("$json::{open}null{close}");
+    let stack = if cfg!(debug_assertions) {
+        4 << 20
+    } else {
+        256 << 10
+    };
+    let kind = std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || read(&text).kind())
+        .expect("a thread")
+        .join()
+        .expect("no panic");
+    assert_eq!(kind, JsonKind::Object);
+}
