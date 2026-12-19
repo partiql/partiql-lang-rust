@@ -170,3 +170,60 @@ fn an_unqualified_name_is_still_looked_up() {
     let query = "SELECT VALUE [v] FROM << MISSING >> AS v";
     assert_eq!(permissive(query), strict(query));
 }
+
+/// The messages of the errors `query` fails with in Strict mode.
+#[track_caller]
+fn strict_errors(query: &str) -> Vec<String> {
+    match eval_query(query, EvaluationMode::Strict) {
+        Ok(evaluated) => panic!(
+            "`{query}` succeeded in Strict mode with {}",
+            evaluated.result
+        ),
+        Err(TestError::Eval(err)) => err.errors.iter().map(ToString::to_string).collect(),
+        Err(err) => panic!("`{query}` failed before evaluation: {err:?}"),
+    }
+}
+
+#[test]
+fn a_step_that_fails_on_every_row_records_one_error() {
+    let rows = (0..100)
+        .map(|i| format!("{{'a': {i}}}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query = format!("SELECT t.b FROM << {rows} >> AS t");
+    assert_eq!(
+        strict_errors(&query),
+        ["Illegal State: path step `.b` found no value in a value of type `STRUCT`"]
+    );
+}
+
+#[test]
+fn a_large_computed_key_or_index_is_cut_in_the_error() {
+    let long = "k".repeat(10_000);
+    // A long string key, and a tuple index. The message keeps 32 characters of each.
+    let cases = [
+        (
+            format!("SELECT VALUE {{'a': 1}}[t.k] FROM << {{'k': '{long}'}} >> AS t"),
+            format!("['{}...]", "k".repeat(31)),
+            "STRUCT",
+        ),
+        (
+            format!("SELECT VALUE [1][t.k] FROM << {{'k': {{'s': '{long}'}}}} >> AS t"),
+            format!("[{{ 's': '{}...]", "k".repeat(24)),
+            "LIST",
+        ),
+    ];
+    for (query, step, base) in &cases {
+        assert_eq!(
+            strict_errors(query),
+            [format!(
+                "Illegal State: path step `{step}` found no value in a value of type `{base}`"
+            )],
+        );
+    }
+    // A short key shows whole.
+    assert_strict_path_error(
+        "SELECT VALUE {'a': 1}[t.k] FROM << {'k': 'c'} >> AS t",
+        "Illegal State: path step `['c']` found no value in a value of type `STRUCT`",
+    );
+}

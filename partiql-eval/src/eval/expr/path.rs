@@ -12,7 +12,7 @@ use partiql_value::datum::{
     RefSequenceView, RefTupleView,
 };
 use std::borrow::Cow;
-use std::fmt::{Debug, Formatter};
+use std::fmt::{Debug, Formatter, Write};
 
 /// Represents an evaluation operator for path navigation expressions as outlined in Section `4` of
 /// [PartiQL Specification — August 1, 2019](https://partiql.org/assets/PartiQL-Specification.pdf).
@@ -83,10 +83,49 @@ fn as_int(v: &Value) -> Option<i64> {
     }
 }
 
+/// The most characters of a computed key or index that a Strict error message shows. The value
+/// comes from the query and its data, so it can be as large as the input.
+const STEP_PREVIEW_CHARS: usize = 32;
+
+/// `value` as text, cut after [`STEP_PREVIEW_CHARS`] characters, with `...` after a cut. It
+/// writes the one-line `Debug` text, which streams, so formatting stops at the limit and a large
+/// value costs no more than a short one. (`Display` builds the whole pretty text first.)
+fn preview(value: &Value) -> String {
+    struct Bounded {
+        text: String,
+        chars: usize,
+        cut: bool,
+    }
+    impl Write for Bounded {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for c in s.chars() {
+                if self.chars == STEP_PREVIEW_CHARS {
+                    self.cut = true;
+                    return Err(std::fmt::Error);
+                }
+                self.text.push(c);
+                self.chars += 1;
+            }
+            Ok(())
+        }
+    }
+    let mut out = Bounded {
+        text: String::new(),
+        chars: 0,
+        cut: false,
+    };
+    // An error here only means the text reached the limit.
+    let _ = write!(out, "{value:?}");
+    if out.cut {
+        out.text.push_str("...");
+    }
+    out.text
+}
+
 impl EvalPathComponent {
     /// The step as an error message shows it: `.name` for a key, and the index or the key in
-    /// brackets otherwise, as `[3]` or `['c']`. A computed key or index shows its value, so this
-    /// evaluates it again; it runs once, for the error.
+    /// brackets otherwise, as `[3]` or `['c']`. A computed key or index shows its value, cut by
+    /// [`preview`], so this evaluates it again; it runs once, for the error.
     fn text<'a, 'c>(
         &'a self,
         bindings: &'a dyn RefTupleView<'a, Value>,
@@ -98,7 +137,7 @@ impl EvalPathComponent {
         match self {
             EvalPathComponent::Key(_) | EvalPathComponent::Index(_) => format!("{self:?}"),
             EvalPathComponent::KeyExpr(e) | EvalPathComponent::IndexExpr(e) => {
-                format!("[{}]", e.evaluate(bindings, ctx))
+                format!("[{}]", preview(e.evaluate(bindings, ctx).as_ref()))
             }
         }
     }
