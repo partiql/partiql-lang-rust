@@ -120,14 +120,19 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
         self.stop(StopReason::Limit { pattern, patterns })
     }
 
+    /// The work of evaluating one WHERE with no group bound: it binds every declared
+    /// variable, so it costs one unit for each, and at least one.
+    fn where_units(&self) -> usize {
+        self.declared.max(1)
+    }
+
     /// Whether every expression of a WHERE clause is true for the elements in `bound`.
     fn filter_matches<'n>(
         &'n self,
         exprs: &[FilterId],
         bound: impl IntoIterator<Item = (&'n str, GElemRef)>,
     ) -> bool {
-        // Evaluating a WHERE binds every declared variable, so it costs one unit for each.
-        if self.charge(self.declared.max(1)).is_err() {
+        if self.charge(self.where_units()).is_err() {
             return false;
         }
         let singles: SmallVec<[(&str, GElemRef); 4]> = bound.into_iter().collect();
@@ -632,21 +637,20 @@ impl<H: GraphHost> SimpleGraphEngine<'_, H> {
         // and one per node kept. Asking for the index only when that fits keeps a small
         // budget from paying for an index build.
         let nodes = self.graph.topology().node_count();
-        let per_where = self.declared.max(1);
-        let fits = |units: usize| {
-            self.used()
-                .checked_add(units)
-                .is_some_and(|total| total <= self.limit)
-        };
+        let per_where = self.where_units();
         let tested = nodes.checked_mul(per_where.checked_add(1)?)?;
-        if !fits(tested) {
+        if !self.fits(tested) {
             return None;
         }
         let found = {
             let resolver = self.binder.borrow();
             self.host.seed(resolver.resolve(&binder.0), *filter)?
         };
-        if found.len() > nodes || !fits(tested.checked_add(found.len())?) {
+        // A list that breaks the contract, not strictly increasing or with a node the graph
+        // does not have, is not used: the scan runs instead.
+        let ordered =
+            found.windows(2).all(|w| w[0] < w[1]) && found.last().is_none_or(|n| n.index() < nodes);
+        if !ordered || !self.fits(tested.checked_add(found.len())?) {
             return None;
         }
         // Every node is tested; the nodes not found cost their test and their WHERE at once,
@@ -751,6 +755,16 @@ mod tests {
         host.limit = 30;
         let (heads, _) = heads_of(&host, LabelFilter::Always);
         assert_eq!(heads, None);
+    }
+
+    #[test]
+    fn a_seed_out_of_order_or_out_of_range_is_not_used() {
+        for wrong in [vec![3, 3], vec![7, 3], vec![3, 10]] {
+            let mut host = seeded_host(usize::MAX, true);
+            host.seeds[0].2 = wrong.into_iter().map(GNodeId::new).collect();
+            let (heads, _) = heads_of(&host, LabelFilter::Always);
+            assert_eq!(heads, Some(vec![GNodeId::new(3), GNodeId::new(7)]));
+        }
     }
 
     #[test]

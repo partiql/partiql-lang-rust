@@ -160,6 +160,8 @@ impl SeedIndex {
 ///
 /// It keeps the graph by a weak reference and compares it by pointer, so it never keeps a graph
 /// alive, and a graph dropped and another allocated at its address does not reuse its indexes.
+/// The indexes of a dropped graph stay until the match asks about another graph, or the plan is
+/// dropped: at most one graph's indexes per match.
 #[derive(Debug, Default)]
 pub(crate) struct SeedCache {
     last: RefCell<Option<SeedEntry>>,
@@ -356,6 +358,46 @@ mod tests {
         assert_eq!(reads.get(), 2);
         assert!(ask().is_some());
         assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_cache_starts_over_for_another_graph() {
+        let graph = |n: u32| {
+            let mut g = GraphBuilder::new();
+            for i in 0..n {
+                g = g.node(format!("n{i}"), Vec::<String>::new(), None);
+            }
+            Rc::new(g.build().expect("graph"))
+        };
+        let (a, b) = (graph(2), graph(3));
+        let hint = SeedHint {
+            filter: FilterId(0),
+            var: BindingsName::CaseSensitive("x".into()),
+            read: SeedRead::ElementId,
+            expr: Box::new(EvalLitExpr {
+                val: Value::Missing,
+            }),
+            key: SeedKey::Int(2),
+        };
+        let cache = SeedCache::default();
+        let ask = |g: &Rc<SimpleGraph>| {
+            cache.index(g, &hint, false, &ctx(), |node, _| {
+                Value::from(node.index() as i64)
+            })
+        };
+        assert!(ask(&a).is_none());
+        let index = ask(&a).expect("built over a");
+        assert_eq!(index.lookup(&SeedKey::Int(2)), Some(&[][..]));
+        // Another graph starts at the first ask again, and gets its own index.
+        assert!(ask(&b).is_none());
+        let index = ask(&b).expect("built over b");
+        assert_eq!(index.lookup(&SeedKey::Int(2)), Some(&[GNodeId::new(2)][..]));
+        // Back to the first graph: its index was dropped, so it starts over too.
+        assert!(ask(&a).is_none());
+        assert_eq!(
+            ask(&a).expect("built over a").lookup(&SeedKey::Int(2)),
+            Some(&[][..])
+        );
     }
 
     #[test]

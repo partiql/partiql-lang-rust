@@ -1288,12 +1288,16 @@ impl<'c> EvaluatorPlanner<'c> {
         pattern: &logical::graph::NodeFilter,
     ) -> Result<physical::NodeFilter<StringGraphTypes>, PlanningError> {
         let label = self.plan_label_filter::<{ STRICT }>(&pattern.label)?;
+        let errors = self.errors.len();
         let filter = self.plan_value_filter::<{ STRICT }>(&pattern.filter)?;
+        // A WHERE that failed to plan gets no seed, so planning its read again reports nothing
+        // twice.
+        let planned = self.errors.len() == errors;
         // A WHERE that is one equality of a read of the node and a literal can seed a head.
         if let (logical::graph::ValueFilter::Filter(exprs), physical::ValueFilter::Filter(ids)) =
             (&pattern.filter, &filter)
         {
-            if let ([expr], [id]) = (exprs.as_slice(), ids.as_ref()) {
+            if let ([expr], [id], true) = (exprs.as_slice(), ids.as_ref(), planned) {
                 if let Some((var, read, read_expr, key)) = seed_parts(expr) {
                     let expr = self.plan_value::<{ STRICT }>(read_expr);
                     if let Some(seeds) = self.graph_seeds.last_mut() {

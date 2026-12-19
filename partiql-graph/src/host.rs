@@ -35,8 +35,9 @@ pub trait GraphHost {
     /// The nodes a path's head can match, from an index, when its only WHERE is `filter` and
     /// the host has an index that answers it exactly: `filter` is true for `variable` bound to
     /// a node only if the node is in the list, and false for the others with no error recorded.
-    /// The list is in node order. `None` when the host has no such index; the engine then
-    /// tests every node.
+    /// The list is strictly increasing and holds only nodes of the graph; the engine scans
+    /// when it is not. A list that leaves out a node the WHERE is true for gives wrong
+    /// results. `None` when the host has no such index; the engine then tests every node.
     ///
     /// The engine still evaluates `filter` on each node in the list, and charges the work that
     /// testing every node charges, so the results, the errors and the work are those of the
