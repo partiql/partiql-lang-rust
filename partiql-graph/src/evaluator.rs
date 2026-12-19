@@ -3,8 +3,8 @@ use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes};
 use partiql_logical::graph::bind_name::BindNameExt;
 
 use crate::plan::{
-    BindSpec, GraphPatternMatch, MatchMode, NodeMatch, PathMode, PathPatternMatch, TripleStepMatch,
-    ValueFilter,
+    BindSpec, GraphPatternMatch, MatchMode, NodeMatch, PathElement, PathGroup, PathMode,
+    PathPatternMatch, SearchPrefix, TripleStepMatch, ValueFilter,
 };
 use crate::search::{PathProgram, Search};
 use crate::string_graph::StringGraphTypes;
@@ -295,12 +295,33 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             join,
         } = g;
         let count = patterns.len();
-        let mut paths = Vec::with_capacity(count);
         let different_edges = match_mode == MatchMode::DifferentEdges;
+        // The path patterns that are not selective go first, in written order, so that a
+        // selective one can start from the vertices an earlier one binds to its left boundary
+        // variable (LLD S6). Selection is per partition, so the joined rows are the same.
+        let mut slots: Vec<Option<PathPatternBinding<GT>>> = vec![None; count];
+        let mut selective = vec![];
         for (i, pattern) in patterns.into_iter().enumerate() {
+            if let PathPatternMatch::Selective(prefix, group) = pattern {
+                selective.push((i, prefix, group));
+                continue;
+            }
             self.graph.set_pattern(i, count);
-            paths.push(self.eval_path_pattern(pattern, different_edges)?);
+            slots[i] = Some(self.eval_path_pattern(pattern, different_edges)?);
         }
+        for (i, prefix, group) in selective {
+            self.graph.set_pattern(i, count);
+            let seeds = self.boundary_seeds(&slots, &group)?;
+            slots[i] = Some(self.eval_selective(prefix, group, different_edges, seeds)?);
+        }
+        let paths: Vec<PathPatternBinding<GT>> = slots
+            .into_iter()
+            .map(|p| p.ok_or(()))
+            .collect::<Result<_, ()>>()
+            .map_err(|_| {
+                self.graph
+                    .invalid_plan("a path pattern that was not matched")
+            })?;
 
         // A row holds, for each path pattern in written order, the index of its path.
         let unset = u32::MAX;
@@ -464,6 +485,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 self.graph.charge(program.size())?;
                 Search::new(&program, &self.graph, different_edges).run()
             }
+            PathPatternMatch::Selective(prefix, group) => {
+                self.eval_selective(prefix, group, different_edges, None)
+            }
             PathPatternMatch::Node(n) => {
                 let binding = self.graph.heads(&n)?;
                 Ok(PathPatternBinding {
@@ -499,6 +523,52 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 .graph
                 .invalid_plan("a graph pattern inside a path pattern")),
         }
+    }
+
+    /// The paths a selective path pattern selects (SQL/PGQ §9.8), from `seeds` when given.
+    fn eval_selective(
+        &self,
+        prefix: SearchPrefix,
+        group: PathGroup<GT>,
+        different_edges: bool,
+        seeds: Option<Vec<GT::NodeId>>,
+    ) -> Result<PathPatternBinding<GT>, Stop> {
+        let program = PathProgram::compile(&group, &self.graph)
+            .map_err(|what| self.graph.invalid_plan(what))?;
+        self.graph.charge(program.size())?;
+        Search::new(&program, &self.graph, different_edges).run_selective(prefix, seeds)
+    }
+
+    /// The sources of a selective path pattern whose first node binds a variable that a path
+    /// pattern already matched binds too: that pattern's distinct vertices for it, in the
+    /// order they first appear. `None` when there is no such pattern, so every node is a
+    /// source. Reading each path costs one unit.
+    fn boundary_seeds(
+        &self,
+        matched: &[Option<PathPatternBinding<GT>>],
+        group: &PathGroup<GT>,
+    ) -> Result<Option<Vec<GT::NodeId>>, Stop> {
+        let Some(PathElement::Node(first)) = group.elements.first() else {
+            return Ok(None);
+        };
+        let name = self.graph.convert_binder(&first.binder);
+        if name.0.is_anon() {
+            return Ok(None);
+        }
+        for binding in matched.iter().flatten() {
+            let Some(index) = binding.binders.iter().position(|b| *b == first.binder) else {
+                continue;
+            };
+            self.graph.charge(binding.bindings.len())?;
+            let mut seeds: FxIndexSet<&GT::NodeId> = FxIndexSet::default();
+            for path in &binding.bindings {
+                if let Some(GraphElement::Node(node)) = binding.first_element(path, index) {
+                    seeds.insert(node);
+                }
+            }
+            return Ok(Some(seeds.into_iter().cloned().collect()));
+        }
+        Ok(None)
     }
 
     /// Matches a path of `steps`, each starting at the node the one before it ends at. The
@@ -690,7 +760,9 @@ fn flatten_series<GT: GraphTypes>(
             // A node part adds no step: the series already starts or ends at a node.
             PathPatternMatch::Node(_) => {}
             PathPatternMatch::Graph(_) => return Err("a graph pattern inside a path pattern"),
-            PathPatternMatch::Group(_) => return Err("a group inside a path of steps"),
+            PathPatternMatch::Group(_) | PathPatternMatch::Selective(..) => {
+                return Err("a group inside a path of steps")
+            }
         }
     }
     Ok(())

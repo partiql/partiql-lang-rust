@@ -759,8 +759,8 @@ SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]->{,1} (b
 ```
 
 The [path modes](#path-modes) apply to quantified paths too. An unbounded quantifier needs
-`TRAIL`, `ACYCLIC` or `SIMPLE` before the path pattern, or around the quantified part, or
-`MATCH DIFFERENT EDGES`, so that the search ends:
+`TRAIL`, `ACYCLIC` or `SIMPLE` before the path pattern, or around the quantified part,
+`MATCH DIFFERENT EDGES`, or a [search prefix](#search-prefixes), so that the search ends:
 
 ```sql
 SELECT * FROM GRAPH_TABLE (g MATCH TRAIL (a WHERE a.name = 'Alice') -[:Knows]->* (b) COLUMNS (b.name AS b)) AS r
@@ -849,6 +849,74 @@ WHERE r.hops > 1
 ```text
 << { 'b': 'Carol' } >>
 ```
+
+## Search prefixes
+
+A search prefix before a path pattern keeps only some of its paths (SQL/PGQ §9.8). It groups
+the paths into partitions, one per first node and last node, and keeps from each:
+
+| Prefix | Keeps from each partition |
+|---|---|
+| `ANY SHORTEST` | one shortest path |
+| `ALL SHORTEST` | every shortest path |
+| `SHORTEST k` | the `k` shortest paths |
+| `SHORTEST k GROUP` | every path of the `k` smallest lengths; `SHORTEST GROUP` is `SHORTEST 1 GROUP` |
+| `ANY` and `ANY k` | one path, or `k` paths |
+| `ALL` | every path, as with no prefix |
+
+A length is a number of edges. With a prefix, an unbounded quantifier needs no path mode,
+since each partition keeps finitely many paths:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH p = ANY SHORTEST (a WHERE a.name = 'Alice') -[:Knows]->* (b)
+                           COLUMNS (b.name AS b, PATH_LENGTH(p) AS hops)) AS r
+```
+
+```text
+<<
+  { 'b': 'Alice', 'hops': 0 },
+  { 'b': 'Bob', 'hops': 1 },
+  { 'b': 'Carol', 'hops': 2 }
+>>
+```
+
+Alice reaches Carol in one step through the `Friend` edge, and in two through Bob, so
+`SHORTEST 2` keeps both:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH p = SHORTEST 2 (a WHERE a.name = 'Alice') -[:Knows|Friend]-+ (b WHERE b.name = 'Carol')
+                           COLUMNS (PATH_LENGTH(p) AS hops)) AS r
+```
+
+```text
+<< { 'hops': 1 }, { 'hops': 2 } >>
+```
+
+A path mode can follow the prefix, as in `ANY SHORTEST TRAIL`, and for groups before `GROUP`,
+as in `SHORTEST 2 TRAIL GROUP`. The count is a positive integer literal.
+
+When several paths tie, PLR keeps the first one its search reaches. `ANY k` keeps the `k`
+shortest paths, as `SHORTEST k` does, so the two give the same lengths. Which of several tied
+paths a query returns is not promised across releases.
+
+The pattern's own `WHERE` clauses, inside node, edge or parenthesized patterns, run before the
+selection, so a path that fails them is never kept. The graph pattern's `WHERE`, after the last
+path pattern, runs after it: it can remove a partition's only kept path, and then that
+partition returns nothing.
+
+`KEEP` after the path patterns applies one prefix to each of them:
+`MATCH (a) -[:Knows]->* (b), (b) -[:LivesIn]-> (c) KEEP ANY SHORTEST`. A path pattern under
+`KEEP` cannot have its own search prefix.
+
+A path pattern with a search prefix runs on its own, so it has these rules:
+
+- Only the variables of its first and last node pattern can join another path pattern.
+- Its `WHERE` clauses can reference only its own variables. Put a condition on another path
+  pattern's variables in the graph pattern's `WHERE`.
+- Under `MATCH DIFFERENT EDGES`, it must be the only path pattern.
+
+Inside a parenthesized `WHERE` of a WALK pattern with a prefix, an aggregate can read only a
+bounded group variable, such as `e` in `ANY SHORTEST ((a) -[e]->{1,5} (b) WHERE SUM(e.w) < 10)`.
 
 ## The work budget
 
@@ -1009,5 +1077,4 @@ Three more things to check when a query returns fewer rows than you expect:
 
 ## Coming soon
 
-Questioned paths such as `(a) -[e]->? (b)` and search prefixes such as `ANY SHORTEST` are coming
-soon.
+Questioned paths such as `(a) -[e]->? (b)` are coming soon.
