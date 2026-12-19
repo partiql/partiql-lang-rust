@@ -1,0 +1,189 @@
+//! A path's head seeded from an index gives what the scan of every node gives: the same
+//! result, the same recorded errors and the same work, at every budget, in both modes.
+
+use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_eval::eval::EvalPlan;
+use partiql_eval::plan::EvaluationMode;
+use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Value};
+
+use crate::common::{compile, lower, parse, CountingContext};
+
+mod common;
+
+/// 40 nodes and 120 edges: labels A and B, nodes with `{id, w}`, node 7 with no payload,
+/// node 11 with a string id, node 13 with a decimal id, and some parallel edges.
+fn mixed_graph() -> Value {
+    graph(40, |i| match i {
+        7 => None,
+        11 => Some(Value::from(tuple![("id", "eleven"), ("w", i)])),
+        13 => Some(Value::from(tuple![
+            ("id", Value::from(rust_decimal::Decimal::new(130, 1))),
+            ("w", i)
+        ])),
+        _ => Some(Value::from(tuple![("id", i), ("w", (i * 37) % 100)])),
+    })
+}
+
+/// 40 nodes that each have an integer `id` and `w`, so a seed on either is exact in strict
+/// mode too.
+fn clean_graph() -> Value {
+    graph(40, |i| {
+        Some(Value::from(tuple![("id", i), ("w", (i * 37) % 100)]))
+    })
+}
+
+fn graph(nodes: i64, payload: impl Fn(i64) -> Option<Value>) -> Value {
+    let mut g = GraphBuilder::new();
+    for i in 0..nodes {
+        let label = if i % 2 == 0 { "A" } else { "B" };
+        g = g.node(format!("n{i}"), [label], payload(i));
+    }
+    let mut x: u64 = 0x5EED;
+    for k in 0..120 {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let src = ((x >> 33) % 40) as usize;
+        let src = if k % 5 == 0 { src % 4 } else { src };
+        let dst = ((x >> 13) % 40) as usize;
+        let label = if k % 7 == 0 { "F" } else { "E" };
+        g = g.edge(
+            format!("e{k}"),
+            format!("n{src}"),
+            format!("n{dst}"),
+            [label],
+            Some(Value::from(tuple![("w", (k * 13) % 100)])),
+            EdgeDirection::Directed,
+        );
+    }
+    Value::from(Graph::from(g.build().expect("graph")))
+}
+
+fn mode(strict: bool) -> EvaluationMode {
+    if strict {
+        EvaluationMode::Strict
+    } else {
+        EvaluationMode::Permissive
+    }
+}
+
+type Outcome = (Result<Value, Vec<String>>, usize);
+
+/// A compiled query, and whether its plan holds a seed hint.
+fn plan(query: &str, strict: bool) -> (EvalPlan, bool) {
+    let parsed = parse(query).expect("parse");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(mode(strict), &catalog, lowered).expect("compile");
+    let seeded = plan.to_dot_graph().contains("SeedHint");
+    (plan, seeded)
+}
+
+/// Runs `plan` over `graph` with `limit` units of work.
+fn run(plan: &EvalPlan, graph: &Value, limit: usize) -> Outcome {
+    let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), limit);
+    let result = plan
+        .execute(&ctx)
+        .map(|r| r.result)
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect());
+    (result, ctx.used())
+}
+
+/// Checks that `seeded` (which plans a seed) and `scanned` (the same WHERE, which does not)
+/// give the same outcome at every budget from 0 to one past the work, in both modes. Each
+/// plan runs at every budget in turn, so a seeded plan also reuses its index.
+#[track_caller]
+fn same(seeded: &str, scanned: &str, graph: &Value) {
+    for strict in [false, true] {
+        let (fast, has_seed) = plan(seeded, strict);
+        let (slow, no_seed) = plan(scanned, strict);
+        assert!(has_seed && !no_seed, "{seeded}");
+        let (_, used) = run(&slow, graph, usize::MAX);
+        assert!(used > 0, "{scanned}");
+        for limit in (0..=used + 1).chain([usize::MAX]) {
+            assert_eq!(
+                run(&fast, graph, limit),
+                run(&slow, graph, limit),
+                "strict {strict} at limit {limit}:\n  {seeded}\n  {scanned}"
+            );
+        }
+    }
+}
+
+const SHAPES: [&str; 4] = [
+    "(a WHERE {}) -[:E]-> (b)",
+    "(a WHERE {}) -[:E]-> (m) -[:E]-> (b)",
+    "TRAIL (a WHERE {}) -[:E]->{1,3} (b)",
+    "(a WHERE {})",
+];
+
+fn count(pattern: &str, columns: &str) -> String {
+    format!("SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS ({columns})) AS r")
+}
+
+#[track_caller]
+fn same_shapes(seeded: &str, scanned: &str, graph: &Value) {
+    for shape in SHAPES {
+        let fast = shape.replace("{}", seeded);
+        let slow = shape.replace("{}", scanned);
+        for columns in ["1 AS k", "ELEMENT_ID(a) AS k, b.w AS w"] {
+            if shape == "(a WHERE {})" && columns.contains("b.w") {
+                continue;
+            }
+            same(&count(&fast, columns), &count(&slow, columns), graph);
+        }
+    }
+}
+
+#[test]
+fn a_seeded_head_is_the_scan() {
+    // `AND TRUE` keeps the same WHERE from being seeded.
+    for graph in [mixed_graph(), clean_graph()] {
+        for seed in [
+            "a.id = 3",
+            "3 = a.id",
+            "a.id = 1000",
+            "a.id = 'eleven'",
+            "a.id = 13",
+            "a.w = 11",
+            "ELEMENT_ID(a) = 'n3'",
+            "'n3' = ELEMENT_ID(a)",
+            "ELEMENT_ID(a) = 'e3'",
+        ] {
+            same_shapes(seed, &format!("{seed} AND TRUE"), &graph);
+        }
+    }
+}
+
+#[test]
+fn seeds_on_two_heads_share_one_read() {
+    // Two path patterns whose heads read `id`, and a node pattern whose WHERE is not a head's.
+    let g = clean_graph();
+    same(
+        &count(
+            "(a WHERE a.id = 3) -[:E]-> (b), (c WHERE c.id = 5) -[:E]-> (b)",
+            "1 AS k",
+        ),
+        &count(
+            "(a WHERE a.id = 3 AND TRUE) -[:E]-> (b), (c WHERE c.id = 5 AND TRUE) -[:E]-> (b)",
+            "1 AS k",
+        ),
+        &g,
+    );
+    same(
+        &count("(a) -[:E]-> (b WHERE b.id = 3)", "1 AS k"),
+        &count("(a) -[:E]-> (b WHERE b.id = 3 AND TRUE)", "1 AS k"),
+        &g,
+    );
+}
+
+#[test]
+fn a_seeded_head_in_strict_mode_raises_the_scans_errors() {
+    // Node 7 has no `id`: the scan raises an error in strict mode, and so does the seed.
+    let g = mixed_graph();
+    let query = count("(a WHERE a.id = 3) -[:E]-> (b)", "1 AS k");
+    let (strict, _) = run(&plan(&query, true).0, &g, usize::MAX);
+    assert!(strict.is_err(), "{strict:?}");
+    let (permissive, _) = run(&plan(&query, false).0, &g, usize::MAX);
+    assert!(permissive.is_ok(), "{permissive:?}");
+}
