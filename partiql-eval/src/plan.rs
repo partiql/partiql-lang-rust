@@ -3,7 +3,7 @@ use crate::eval;
 use crate::eval::evaluable::{
     AggregateFunction, Any, Avg, Count, EvalGroupingStrategy, EvalJoinKind, EvalOrderBy,
     EvalOrderBySortCondition, EvalOrderBySortSpec, EvalOuterExcept, EvalOuterIntersect,
-    EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, Max, Min, Sum,
+    EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, GraphCountSource, Max, Min, Sum,
 };
 use crate::eval::expr::{
     is_cast_target, BindError, BindEvalExpr, ElementFn, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
@@ -176,7 +176,33 @@ impl<'c> EvaluatorPlanner<'c> {
         let mut plan_graph: StableGraph<_, _> = Default::default();
         let mut seen = FxHashMap::default();
 
+        // A scan of a `GRAPH_TABLE` whose only reader is a `COUNT(*)` with no keys runs as one
+        // operator, which counts the matches instead of building a row for each.
+        let mut fused = FxHashMap::default();
         for (s, d, branch_num) in flows {
+            if *branch_num != 0 || seen.contains_key(s) || seen.contains_key(d) {
+                continue;
+            }
+            let readers = flows.iter().filter(|(x, _, _)| x == s).count();
+            let sources = flows.iter().filter(|(_, y, _)| y == d).count();
+            if readers != 1 || sources != 1 {
+                continue;
+            }
+            let (Some(scan), Some(group)) = (lg.operator(*s), lg.operator(*d)) else {
+                continue;
+            };
+            if let Some(op) = self.graph_count::<{ STRICT }>(scan, group) {
+                let node = plan_graph.add_node(op);
+                seen.insert(*s, node);
+                seen.insert(*d, node);
+                fused.insert(*s, *d);
+            }
+        }
+
+        for (s, d, branch_num) in flows {
+            if fused.get(s) == Some(d) {
+                continue;
+            }
             let mut add_node = |op_id: &OpId| {
                 let logical_op = lg.operator(*op_id).unwrap();
                 *seen.entry(*op_id).or_insert_with(|| {
@@ -193,6 +219,65 @@ impl<'c> EvaluatorPlanner<'c> {
             EvaluationMode::Permissive
         };
         EvalPlan::new(mode, plan_graph)
+    }
+
+    /// The fused [`eval::evaluable::EvalGraphCount`] for `scan` into `group`, when `scan`
+    /// scans a `GRAPH_TABLE` whose columns are all literals, with no `AT`, and `group` has no
+    /// keys and no `GROUP AS`, and only `COUNT` aggregates of literals that are not NULL or
+    /// MISSING. Literal columns raise no error and do no work, so not building them changes
+    /// nothing but the time.
+    fn graph_count<const STRICT: bool>(
+        &mut self,
+        scan: &BindingsOp,
+        group: &BindingsOp,
+    ) -> Option<Box<dyn Evaluable>> {
+        let BindingsOp::Scan(logical::Scan {
+            expr: ValueExpr::GraphMatch(graph_match),
+            at_key: None,
+            ..
+        }) = scan
+        else {
+            return None;
+        };
+        let GraphMatchOutput::Columns(columns) = &graph_match.output else {
+            return None;
+        };
+        if !columns.iter().all(|c| matches!(c.expr, ValueExpr::Lit(_))) {
+            return None;
+        }
+        let BindingsOp::GroupBy(logical::GroupBy {
+            strategy: GroupingStrategy::GroupFull,
+            exprs,
+            aggregate_exprs,
+            group_as_alias: None,
+        }) = group
+        else {
+            return None;
+        };
+        let counts_rows = |a: &logical::AggregateExpression| {
+            a.func == AggFunc::AggCount
+                && a.setq == SetQuantifier::All
+                && matches!(&a.expr, ValueExpr::Lit(lit)
+                    if !matches!(lit.as_ref(), logical::Lit::Null | logical::Lit::Missing))
+        };
+        if !exprs.is_empty()
+            || aggregate_exprs.is_empty()
+            || !aggregate_exprs.iter().all(counts_rows)
+        {
+            return None;
+        }
+        let source = match self.plan_graph_match::<{ STRICT }>(graph_match) {
+            Ok((graph_match, args)) => match graph_match.bind_count::<{ STRICT }>(args) {
+                Ok(count) => GraphCountSource::Count(count),
+                Err(err) => GraphCountSource::Expr(self.err(("graphmatch expr", err).into())),
+            },
+            Err(error) => GraphCountSource::Expr(error),
+        };
+        Some(Box::new(eval::evaluable::EvalGraphCount {
+            source,
+            names: aggregate_exprs.iter().map(|a| a.name.to_string()).collect(),
+            strict: STRICT,
+        }))
     }
 
     fn get_eval_node<const STRICT: bool>(&mut self, be: &BindingsOp) -> Box<dyn Evaluable> {
@@ -414,6 +499,60 @@ impl<'c> EvaluatorPlanner<'c> {
         }
     }
 
+    /// A graph match, unbound, and the expression of its graph. `Err` holds the error node of
+    /// a match that did not plan, whose error is recorded.
+    #[allow(clippy::type_complexity)]
+    fn plan_graph_match<const STRICT: bool>(
+        &mut self,
+        graph_match: &GraphMatchExpr,
+    ) -> Result<(EvalGraphMatch, Vec<Box<dyn EvalExpr>>), Box<dyn EvalExpr>> {
+        let GraphMatchExpr {
+            value,
+            pattern,
+            output,
+            variables,
+            paths,
+            ..
+        } = graph_match;
+        let patterns = match pattern {
+            logical::graph::PathPatternMatch::Graph(g) => g.patterns.len(),
+            _ => 1,
+        };
+        if let Err(e) = check_graph_paths(variables, paths, patterns) {
+            return Err(self.err(e));
+        }
+        let paths: Vec<(usize, usize)> = paths.iter().map(|p| (p.variable, p.pattern)).collect();
+        let args = self.plan_values::<{ STRICT }, _>(std::iter::once(value.as_ref()));
+        self.graph_scopes
+            .push((variables.len() - paths.len(), variables.len()));
+        self.graph_filters.push(vec![]);
+        let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
+        let filters = self
+            .graph_filters
+            .pop()
+            .expect("graph filter table pushed for this match");
+        let planned = match (output, planned) {
+            (_, Err(e)) => Err(self.err(e) as Box<dyn EvalExpr>),
+            (GraphMatchOutput::Payloads, Ok(pattern)) => Ok(EvalGraphMatch::new(pattern, filters)),
+            (GraphMatchOutput::Columns(columns), Ok(pattern)) => {
+                let columns = columns
+                    .iter()
+                    .map(|c| (c.name.clone(), self.plan_value::<{ STRICT }>(&c.expr)))
+                    .collect();
+                Ok(EvalGraphMatch::with_columns(
+                    pattern,
+                    filters,
+                    variables.clone(),
+                    paths,
+                    columns,
+                ))
+            }
+            _ => Err(self.err_nyi("graph match output") as Box<dyn EvalExpr>),
+        };
+        self.graph_scopes.pop();
+        planned.map(|m| (m, args))
+    }
+
     fn plan_values<'v, const STRICT: bool, I>(&mut self, vals: I) -> Vec<Box<dyn EvalExpr>>
     where
         I: Iterator<Item = &'v ValueExpr>,
@@ -463,10 +602,11 @@ impl<'c> EvaluatorPlanner<'c> {
                 }
                 (
                     "path",
-                    Ok(Box::new(EvalPath {
+                    EvalPath {
                         expr,
                         components: planned_components,
-                    }) as Box<dyn EvalExpr>),
+                    }
+                    .bind::<{ STRICT }>(vec![]),
                 )
             }
             ValueExpr::VarRef(name, var_ref_type) => (
@@ -575,57 +715,10 @@ impl<'c> EvaluatorPlanner<'c> {
                 ("pattern expr", expr)
             }
             ValueExpr::GraphMatch(graph_match) => {
-                let GraphMatchExpr {
-                    value,
-                    pattern,
-                    output,
-                    variables,
-                    paths,
-                    ..
-                } = graph_match.as_ref();
-                let patterns = match pattern {
-                    logical::graph::PathPatternMatch::Graph(g) => g.patterns.len(),
-                    _ => 1,
+                let expr = match self.plan_graph_match::<{ STRICT }>(graph_match) {
+                    Ok((graph_match, args)) => graph_match.bind::<{ STRICT }>(args),
+                    Err(error) => Ok(error),
                 };
-                if let Err(e) = check_graph_paths(variables, paths, patterns) {
-                    return self.err(e);
-                }
-                let paths: Vec<(usize, usize)> =
-                    paths.iter().map(|p| (p.variable, p.pattern)).collect();
-                let args = plan_args(&[value]);
-                self.graph_scopes
-                    .push((variables.len() - paths.len(), variables.len()));
-                self.graph_filters.push(vec![]);
-                let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
-                let filters = self
-                    .graph_filters
-                    .pop()
-                    .expect("graph filter table pushed for this match");
-                let expr = match (output, planned) {
-                    (_, Err(e)) => Ok(self.err(e) as Box<dyn EvalExpr>),
-                    (GraphMatchOutput::Payloads, Ok(pattern)) => {
-                        EvalGraphMatch::new(pattern, filters).bind::<{ STRICT }>(args)
-                    }
-                    (GraphMatchOutput::Columns(columns), Ok(pattern)) => {
-                        let columns = columns
-                            .iter()
-                            .map(|c| (c.name.clone(), self.plan_value::<{ STRICT }>(&c.expr)))
-                            .collect();
-                        EvalGraphMatch::with_columns(
-                            pattern,
-                            filters,
-                            variables.clone(),
-                            paths,
-                            columns,
-                        )
-                        .bind::<{ STRICT }>(args)
-                    }
-                    _ => {
-                        self.graph_scopes.pop();
-                        return self.err_nyi("graph match output");
-                    }
-                };
-                self.graph_scopes.pop();
                 ("graphmatch expr", expr)
             }
             ValueExpr::GraphElementCall(call) => {
@@ -833,10 +926,16 @@ impl<'c> EvaluatorPlanner<'c> {
                     ))),
                 )
             }
-            ValueExpr::DynamicLookup(lookups) => {
-                let lookups = lookups
+            ValueExpr::DynamicLookup(candidates) => {
+                // Each candidate is a probe: one that finds no value is skipped for the next,
+                // so its path steps must not raise STRICT errors. The candidates are variable
+                // references and paths of one key on them, which the planner builds. When none
+                // has a value the lookup is MISSING, with no error: it cannot tell a name that
+                // nothing binds from a variable bound to MISSING, as `v` in
+                // `SELECT VALUE v FROM << MISSING >> AS v`.
+                let lookups = candidates
                     .iter()
-                    .map(|lookup| self.plan_value::<{ STRICT }>(lookup))
+                    .map(|lookup| self.plan_value::<false>(lookup))
                     .collect_vec();
 
                 (

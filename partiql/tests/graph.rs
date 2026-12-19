@@ -330,20 +330,20 @@ fn where_reads_earlier_from_items() {
         let rows = run_graph_query(
             contents,
             mode(strict),
-            "SELECT x.owner AS owner FROM << {'o': 'Scott'} >> AS t, (g MATCH (x WHERE x.owner = t.o))",
+            "SELECT x.owner AS owner FROM << {'o': 'Scott'} >> AS t, (g MATCH (x:Account WHERE x.owner = t.o))",
         )
         .expect("query");
         assert_eq!(rows.to_string(), "<< { 'owner': 'Scott' } >>");
         let correlated = run_graph_query(
             contents,
             mode(strict),
-            "SELECT e.amount AS amount FROM << {'min': 10000000} >> AS t, (g MATCH (x) -[e WHERE e.amount >= t.\"min\"]-> (y))",
+            "SELECT e.amount AS amount FROM << {'min': 10000000} >> AS t, (g MATCH (x) -[e:Transfer WHERE e.amount >= t.\"min\"]-> (y))",
         )
         .expect("query");
         let literal = run_graph_query(
             contents,
             mode(strict),
-            "SELECT e.amount AS amount FROM (g MATCH (x) -[e WHERE e.amount >= 10000000]-> (y))",
+            "SELECT e.amount AS amount FROM (g MATCH (x) -[e:Transfer WHERE e.amount >= 10000000]-> (y))",
         )
         .expect("query");
         assert_eq!(correlated, literal);
@@ -352,7 +352,7 @@ fn where_reads_earlier_from_items() {
         let rows = run_graph_query(
             contents,
             mode(strict),
-            "SELECT m.x.owner AS owner FROM << {'owner': 'nobody'} >> AS x, (g MATCH (x WHERE x.owner = 'Jay')) AS m",
+            "SELECT m.x.owner AS owner FROM << {'owner': 'nobody'} >> AS x, (g MATCH (x:Account WHERE x.owner = 'Jay')) AS m",
         )
         .expect("query");
         assert_eq!(rows.to_string(), "<< { 'owner': 'Jay' } >>");
@@ -506,6 +506,33 @@ fn gpml_rows(query: &str) -> String {
     permissive.to_string()
 }
 
+/// Asserts that `strict`, the result of `query` in Strict mode, is the error of a path step
+/// that finds no value, as for a property that an element does not have (#874).
+#[track_caller]
+fn assert_path_step_error(query: &str, strict: Result<Value, Vec<String>>) {
+    match strict {
+        Ok(rows) => {
+            panic!("`{query}` succeeded in Strict mode with {rows}; expected a path step error")
+        }
+        Err(errors) => assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("Illegal State: path step ")),
+            "`{query}` failed in Strict mode with {errors:?}; expected a path step error"
+        ),
+    }
+}
+
+/// The rows of `query` over the GPML paper graph in Permissive mode, for a query that reads
+/// an absent property. In Strict mode it is an error.
+#[track_caller]
+fn gpml_rows_absent(query: &str) -> String {
+    assert_path_step_error(query, run_graph_query(GPML, mode(true), query));
+    run_graph_query(GPML, mode(false), query)
+        .expect("permissive")
+        .to_string()
+}
+
 #[test]
 fn graph_table_columns_one_row_per_match() {
     // §7.1: one row per match, with the COLUMNS in order, under the correlation name.
@@ -531,36 +558,38 @@ fn graph_table_columns_values() {
     // §7.1 SR 2)j): a property reference names its column; WHERE clauses read element payloads.
     assert_rows(
         gpml_rows(
-            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Jay') -[t:Transfer WHERE t.amount > 9000000]-> (b) \
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Jay') -[t:Transfer WHERE t.amount > 9000000]-> (b) \
              COLUMNS (a.owner, t.amount, b.owner AS dest, a.owner || '>' || b.owner AS hop)) AS r"
         ),
         "<< { 'owner': 'Jay', 'amount': 10000000.00, 'dest': 'Dave', 'hop': 'Jay>Dave' } >>"
     );
-    // An absent property is MISSING, so the column is left out of the row. SQL/PGQ §6.5
-    // GR 2)b)i) gives NULL; MISSING is a deliberate deviation that matches PartiQL path access.
+    // An absent property is MISSING, so the column is left out of the row, and in Strict mode
+    // it is an error, as for PartiQL path access. SQL/PGQ §6.5 GR 2)b)i) gives NULL; MISSING
+    // is a deliberate deviation.
     assert_rows(
-        gpml_rows(
-            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Jay') COLUMNS (a.owner AS o, a.nope AS n)) AS r"
+        gpml_rows_absent(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Jay') COLUMNS (a.owner AS o, a.nope AS n)) AS r"
         ),
         "<< { 'o': 'Jay' } >>"
     );
     // §9.11: a match whose columns are all MISSING is still a row (these edges have no payload).
     assert_rows(
-        gpml_rows(
-            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c) COLUMNS (e.since AS since)) AS r"
+        gpml_rows_absent(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c) COLUMNS (e.since AS since)) AS r"
         ),
         "<< {  } >>"
     );
-    // §4.7.5: element variables are not visible outside, and neither is an unknown name.
+    // §4.7.5: element variables are not visible outside, and neither is an unknown name. Each
+    // reads as MISSING, so in Strict mode a path step on it is an error.
     assert_rows(
-        gpml_rows(
-            "SELECT r.a FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') COLUMNS (a.owner AS o)) AS r"
+        gpml_rows_absent(
+            "SELECT r.a FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') COLUMNS (a.owner AS o)) AS r"
         ),
         "<< {  } >>"
     );
     assert_rows(
-        gpml_rows(
-            "SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') COLUMNS (y.name AS n)) AS r"
+        gpml_rows_absent(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') COLUMNS (y.name AS n)) AS r"
         ),
         "<< {  } >>"
     );
@@ -572,18 +601,18 @@ fn graph_pattern_where_on_one_node() {
     let jay = "<< { 'o': 'Jay' } >>";
     assert_rows(
         gpml_rows(
-            "SELECT * FROM GRAPH_TABLE (g MATCH (x) WHERE x.owner = 'Jay' COLUMNS (x.owner AS o)) AS r",
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:Account) WHERE x.owner = 'Jay' COLUMNS (x.owner AS o)) AS r",
         ),
         jay,
     );
     assert_rows(
-        gpml_rows("SELECT x.owner AS o FROM (g MATCH (x) WHERE x.owner = 'Jay')"),
+        gpml_rows("SELECT x.owner AS o FROM (g MATCH (x:Account) WHERE x.owner = 'Jay')"),
         jay,
     );
     // The WHERE of a parenthesized path of one node applies too.
     assert_rows(
         gpml_rows(
-            "SELECT * FROM GRAPH_TABLE (g MATCH ((x) WHERE x.owner = 'Jay') COLUMNS (x.owner AS o)) AS r",
+            "SELECT * FROM GRAPH_TABLE (g MATCH ((x:Account) WHERE x.owner = 'Jay') COLUMNS (x.owner AS o)) AS r",
         ),
         jay,
     );
@@ -591,14 +620,14 @@ fn graph_pattern_where_on_one_node() {
     let mike = "<< { 'o': 'Mike' } >>";
     assert_rows(
         gpml_rows(
-            "SELECT * FROM GRAPH_TABLE (g MATCH (x WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike') \
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike') \
              COLUMNS (x.owner AS o)) AS r",
         ),
         mike,
     );
     assert_rows(
         gpml_rows(
-            "SELECT x.owner AS o FROM (g MATCH (x WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike'))",
+            "SELECT x.owner AS o FROM (g MATCH (x:Account WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike'))",
         ),
         mike,
     );
@@ -638,7 +667,7 @@ fn graph_table_reads_earlier_from_items() {
             graph.clone(),
             mode(strict),
             "SELECT r.o, r.want FROM << {'gr': g, 'o': 'Mike'} >> AS t, \
-             GRAPH_TABLE (t.gr MATCH (x WHERE x.owner = t.o) COLUMNS (x.owner AS o, t.o AS want)) AS r",
+             GRAPH_TABLE (t.gr MATCH (x:Account WHERE x.owner = t.o) COLUMNS (x.owner AS o, t.o AS want)) AS r",
         )
         .expect("query");
         assert_rows(rows.to_string(), "<< { 'o': 'Mike', 'want': 'Mike' } >>");
@@ -646,7 +675,7 @@ fn graph_table_reads_earlier_from_items() {
             graph.clone(),
             mode(strict),
             "SELECT r.amount FROM << {'min': 10000000} >> AS t, \
-             GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Jay') -[e WHERE e.amount >= t.\"min\"]-> (b) COLUMNS (e.amount AS amount)) AS r",
+             GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Jay') -[e:Transfer WHERE e.amount >= t.\"min\"]-> (b) COLUMNS (e.amount AS amount)) AS r",
         )
         .expect("query");
         assert_rows(rows.to_string(), "<< { 'amount': 10000000.00 } >>");
@@ -681,29 +710,21 @@ fn graph_table_null_property_and_payload() {
 
 #[test]
 fn graph_table_property_of_a_payload_that_is_not_a_struct() {
-    // A payload that is not a struct has no properties: `x.p` is MISSING, with no error even in
-    // strict mode, as path access on a non-struct is elsewhere in PartiQL.
+    // A payload that is not a struct has no properties: `x.p` is MISSING, and in Strict mode an
+    // error, even under IS MISSING, as path access on a non-struct is elsewhere in PartiQL.
     let graph = Value::from(Graph::from(
         GraphBuilder::new()
             .node("d", ["A"], Some(Value::Integer(4)))
             .build()
             .expect("graph"),
     ));
-    for strict in [false, true] {
-        let rows = run_query_over(
-            graph.clone(),
-            mode(strict),
-            "SELECT * FROM GRAPH_TABLE (g MATCH (x:A) COLUMNS (x.p AS p)) AS r",
-        )
-        .expect("query");
+    for query in [
+        "SELECT * FROM GRAPH_TABLE (g MATCH (x:A) COLUMNS (x.p AS p)) AS r",
+        "SELECT * FROM GRAPH_TABLE (g MATCH (x:A WHERE x.p IS MISSING) COLUMNS (x.p AS p)) AS r",
+    ] {
+        let rows = run_query_over(graph.clone(), mode(false), query).expect("query");
         assert_rows(rows.to_string(), "<< {  } >>");
-        let rows = run_query_over(
-            graph.clone(),
-            mode(strict),
-            "SELECT * FROM GRAPH_TABLE (g MATCH (x:A WHERE x.p IS MISSING) COLUMNS (x.p AS p)) AS r",
-        )
-        .expect("query");
-        assert_rows(rows.to_string(), "<< {  } >>");
+        assert_path_step_error(query, run_query_over(graph.clone(), mode(true), query));
     }
 }
 
@@ -731,7 +752,7 @@ fn match_reads_a_graph_from_an_earlier_from_item() {
         let rows = run_query_over(
             graph.clone(),
             mode(strict),
-            "SELECT m.x.owner AS owner FROM << {'gr': g} >> AS t, (t.gr MATCH (x WHERE x.owner = 'Mike')) AS m",
+            "SELECT m.x.owner AS owner FROM << {'gr': g} >> AS t, (t.gr MATCH (x:Account WHERE x.owner = 'Mike')) AS m",
         )
         .expect("query");
         assert_rows(rows.to_string(), "<< { 'owner': 'Mike' } >>");
@@ -895,7 +916,7 @@ fn property_exists() {
     // An edge with no payload has no properties.
     assert_rows(
         gpml_rows(
-            "SELECT VALUE r.p FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c) \
+            "SELECT VALUE r.p FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c) \
              COLUMNS (PROPERTY_EXISTS(e, name) AS p)) AS r",
         ),
         "<< false >>",
@@ -988,7 +1009,7 @@ fn consecutive_node_patterns_bind_one_node() {
     );
     same_rows(
         "SELECT x.owner AS o FROM (g MATCH (x:Account) -[e:Transfer]-> (y)(WHERE y.owner = 'Mike'))",
-        "SELECT x.owner AS o FROM (g MATCH (x:Account) -[e:Transfer]-> (y WHERE y.owner = 'Mike'))",
+        "SELECT x.owner AS o FROM (g MATCH (x:Account) -[e:Transfer]-> (y:Account WHERE y.owner = 'Mike'))",
     );
     assert_rows(
         gpml_rows("SELECT VALUE x.name FROM (g MATCH (x:Country)(:City))"),
@@ -1203,12 +1224,11 @@ fn the_graph_pattern_where_sees_every_variable() {
 #[test]
 fn the_match_form_element_where_sees_only_its_element() {
     // The (g MATCH ...) form runs no locality check: an element WHERE that names another path
-    // pattern's variable reads MISSING there, so nothing matches. SQL/PGQ §10.4 GR 9a would use
-    // the joined binding; the graph pattern's WHERE does that in both forms.
-    assert_eq!(
-        gpml_count("SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account WHERE b.owner = a.owner))"),
-        0
-    );
+    // pattern's variable reads MISSING there, so nothing matches, and in Strict mode the
+    // property reference on MISSING is an error. SQL/PGQ §10.4 GR 9a would use the joined
+    // binding; the graph pattern's WHERE does that in both forms.
+    let query = "SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account WHERE b.owner = a.owner))";
+    assert_rows(gpml_rows_absent(query), "<<  >>");
     assert_eq!(
         gpml_count("SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account) WHERE b.owner = a.owner)"),
         1
@@ -1385,6 +1405,17 @@ fn rows_over(graph: impl Fn() -> partiql_value::SimpleGraph, query: &str) -> Str
     let strict = run_query_over(value(), mode(true), query).expect("strict");
     assert_eq!(permissive, strict, "`{query}` differs between modes");
     permissive.to_string()
+}
+
+/// The rows of `query` over the graph `graph` builds in Permissive mode, for a query that
+/// reads an absent property. In Strict mode it is an error.
+#[track_caller]
+fn rows_over_absent(graph: impl Fn() -> partiql_value::SimpleGraph, query: &str) -> String {
+    let value = || Value::from(Graph::from(graph()));
+    assert_path_step_error(query, run_query_over(value(), mode(true), query));
+    run_query_over(value(), mode(false), query)
+        .expect("permissive")
+        .to_string()
 }
 
 #[test]
@@ -1565,7 +1596,7 @@ fn a_path_mode_on_a_part_applies_to_that_part() {
 fn quantified_edges() {
     // §10.7, G036: a quantified edge repeats `(() -[e]-> ())`; neighboring repetitions share a
     // node. From Scott (a1): t1 to a3, then t2 to a2 or t7 to a5, then t3 to a4 or t8 to a1.
-    let scott = "(a WHERE a.owner = 'Scott')";
+    let scott = "(a:Account WHERE a.owner = 'Scott')";
     let cases = [
         ("-[e:Transfer]->{1,3}", "<<'a1', 'a2', 'a3', 'a4', 'a5'>>"),
         ("-[e:Transfer]->{2}", "<<'a2', 'a5'>>"),
@@ -1615,7 +1646,7 @@ fn quantified_parenthesized_paths() {
     // G035: a parenthesized path repeats with its WHERE checked on each repetition.
     assert_rows(
         transfers_from_scott(
-            "(a WHERE a.owner = 'Scott') ((x) -[t:Transfer]-> (y) WHERE t.amount > 7000000){1,3} (b)",
+            "(a:Account WHERE a.owner = 'Scott') ((x) -[t:Transfer]-> (y) WHERE t.amount > 7000000){1,3} (b)",
         ),
         "<<'a2', 'a3', 'a4'>>",
     );
@@ -1712,8 +1743,8 @@ fn path_modes_on_quantified_paths() {
 fn unbounded_quantifiers() {
     // G061, under a restrictive path mode or DIFFERENT EDGES (§10.4 SR 14). From Scott back to
     // Scott: no transfer, t1 t7 t8, and two longer trails.
-    let scott = "(a WHERE a.owner = 'Scott')";
-    let back = "(b WHERE b.owner = 'Scott')";
+    let scott = "(a:Account WHERE a.owner = 'Scott')";
+    let back = "(b:Account WHERE b.owner = 'Scott')";
     let count = |pattern: &str| {
         gpml_rows(&format!("SELECT VALUE 1 FROM (g MATCH {pattern})"))
             .matches('1')
@@ -1765,7 +1796,7 @@ fn reduced_matches_are_a_set() {
 #[test]
 fn a_group_variable_is_a_list_of_payloads() {
     // RFC-0033: in the (g MATCH ...) form, a group variable's attribute lists its elements'
-    // payloads in path order, NULL for an element with none, and is empty for no repetition.
+    // payloads in path order, MISSING for an element with none, and is empty for no repetition.
     let none = Vec::<String>::new;
     let id = |s: &str| Some(Value::from(tuple![("id", s)]));
     let g = || {
@@ -1797,7 +1828,7 @@ fn a_group_variable_is_a_list_of_payloads() {
             g,
             "SELECT VALUE m.e FROM (g MATCH (a WHERE a.id = 'n0') -[e]->{0,2} (b)) AS m",
         ),
-        "<<[], [{'id': 'e1'}], [{'id': 'e1'}, NULL]>>",
+        "<<[], [{'id': 'e1'}], [{'id': 'e1'}, MISSING]>>",
     );
     // Across nested repetitions, in path order.
     assert_rows(
@@ -1814,7 +1845,7 @@ fn quantified_path_patterns_join() {
     // A searched path pattern joins another one on a shared single variable.
     assert_rows(
         gpml_rows(
-            "SELECT VALUE ELEMENT_ID_c FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') -[:Transfer]->{2} (b), (b) -[:isLocatedIn]-> (c) COLUMNS (ELEMENT_ID(c) AS ELEMENT_ID_c)) AS r",
+            "SELECT VALUE ELEMENT_ID_c FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') -[:Transfer]->{2} (b), (b) -[:isLocatedIn]-> (c) COLUMNS (ELEMENT_ID(c) AS ELEMENT_ID_c)) AS r",
         ),
         "<<'c1', 'c2'>>",
     );
@@ -1866,7 +1897,7 @@ fn aggregates_over_group_variables() {
     // §4.7.5, §6.3 SR 2c: an aggregate over a group variable aggregates its list for each
     // match, in path order. From Scott, by transfers: t1 (8M) to Mike; t1, t2 (10M) to Aretha;
     // t1, t7 (6M) to Charles; t1, t2, t3 (10M) to Jay; t1, t7, t8 (9M) back to Scott.
-    let scott = "(a WHERE a.owner = 'Scott') -[e:Transfer]->{1,3} (b)";
+    let scott = "(a:Account WHERE a.owner = 'Scott') -[e:Transfer]->{1,3} (b)";
     assert_rows(
         gpml_rows(&format!(
             "SELECT VALUE r FROM GRAPH_TABLE (g MATCH {scott} COLUMNS (b.owner AS b, COUNT(e.amount) AS n, SUM(e.amount) AS s, MIN(e.amount) AS lo, MAX(e.amount) AS hi, COUNT(DISTINCT e.amount) AS d)) AS r"
@@ -1877,9 +1908,9 @@ fn aggregates_over_group_variables() {
            {'b': 'Jay', 'n': 3, 's': 28000000.00, 'lo': 8000000.00, 'hi': 10000000.00, 'd': 2},
            {'b': 'Scott', 'n': 3, 's': 23000000.00, 'lo': 6000000.00, 'hi': 9000000.00, 'd': 3}>>",
     );
-    // An absent property is not counted.
+    // An absent property is not counted, and in Strict mode it is an error.
     assert_rows(
-        gpml_rows(&format!(
+        gpml_rows_absent(&format!(
             "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH {scott} COLUMNS (COUNT(e.nope) AS n)) AS r"
         )),
         "<<0, 0, 0, 0, 0>>",
@@ -1895,7 +1926,7 @@ fn aggregates_over_group_variables() {
     // two transfers must move more than 15M: t1 t2 (18M) to Aretha, then t3 t4 (20M) to Dave.
     assert_rows(
         gpml_rows(
-            "SELECT VALUE r.b FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') (() -[e:Transfer]->{2} () WHERE SUM(e.amount) > 15000000){1,2} (b) COLUMNS (b.owner AS b)) AS r",
+            "SELECT VALUE r.b FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') (() -[e:Transfer]->{2} () WHERE SUM(e.amount) > 15000000){1,2} (b) COLUMNS (b.owner AS b)) AS r",
         ),
         "<<'Aretha', 'Dave'>>",
     );
@@ -1906,7 +1937,7 @@ fn aggregates_over_no_repetition() {
     // Zero repetitions bind the empty list: COUNT is 0, SUM and MAX are NULL, as in SQL.
     assert_rows(
         gpml_rows(
-            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Dave') -[e:Transfer]->{0,1} (b WHERE b.owner = 'Dave') COLUMNS (COUNT(e.amount) AS n, SUM(e.amount) AS s, MAX(e.amount) AS m)) AS r",
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Dave') -[e:Transfer]->{0,1} (b:Account WHERE b.owner = 'Dave') COLUMNS (COUNT(e.amount) AS n, SUM(e.amount) AS s, MAX(e.amount) AS m)) AS r",
         ),
         "<<{'n': 0, 's': NULL, 'm': NULL}>>",
     );
@@ -1974,7 +2005,7 @@ fn different_edges_over_groups() {
     // §10.4 GR 4: DIFFERENT EDGES compares every edge of a match, those a group variable binds
     // included. Each row pairs a path of one or two transfers from Scott with one transfer
     // that is not on it.
-    let scott = "(a WHERE a.owner = 'Scott')";
+    let scott = "(a:Account WHERE a.owner = 'Scott')";
     let count = |mode: &str| {
         gpml_rows(&format!(
             "SELECT VALUE 1 FROM (g MATCH {mode} {scott} -[e:Transfer]->{{1,2}} (b), (c) -[f:Transfer]-> (d))"
@@ -2199,8 +2230,8 @@ fn a_nested_graph_table_shares_the_budget() {
 
 #[test]
 fn aggregates_over_payloads_that_are_missing() {
-    // An edge with no payload has no property, so COUNT skips it; arithmetic over a group and
-    // a single variable runs per element.
+    // An edge with no payload has no property, so COUNT skips it, and in Strict mode it is an
+    // error; arithmetic over a group and a single variable runs per element.
     let none = Vec::<String>::new;
     let g = || {
         GraphBuilder::new()
@@ -2227,7 +2258,7 @@ fn aggregates_over_payloads_that_are_missing() {
             .expect("graph")
     };
     assert_rows(
-        rows_over(
+        rows_over_absent(
             g,
             "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a WHERE a.k = 3) -[e]->{1,2} (b) COLUMNS (COUNT(e.w) AS n, MAX(e.w * a.k) AS m)) AS r",
         ),
@@ -2239,13 +2270,13 @@ fn aggregates_over_payloads_that_are_missing() {
 fn aggregates_follow_the_mode() {
     // A group aggregate is a collection aggregate: over values of the wrong type it is an
     // error in STRICT mode and MISSING in PERMISSIVE mode. Transfer dates are not numbers.
-    let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a WHERE a.owner = 'Scott') -[e:Transfer]->{1,1} (b) COLUMNS (SUM(e.\"date\") AS s)) AS r";
+    let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:Transfer]->{1,1} (b) COLUMNS (SUM(e.\"date\") AS s)) AS r";
     assert_eq!(
         run_graph_query(GPML, mode(false), query).map(|v| v.to_string()),
         Ok("<< {  } >>".to_string())
     );
     assert!(run_graph_query(GPML, mode(true), query).is_err());
-    // NULL and absent properties are both skipped.
+    // NULL and absent properties are both skipped. In Strict mode an absent one is an error.
     let none = Vec::<String>::new;
     let g = || {
         GraphBuilder::new()
@@ -2281,7 +2312,7 @@ fn aggregates_follow_the_mode() {
             .expect("graph")
     };
     assert_rows(
-        rows_over(
+        rows_over_absent(
             g,
             "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a) -[e]->{3} (b) COLUMNS (COUNT(e.w) AS n, SUM(e.w) AS s)) AS r",
         ),
@@ -2342,7 +2373,7 @@ fn path_lengths(pattern: &str) -> String {
 fn path_length_counts_edges() {
     // §6.10 GR 2 (G802): PATH_LENGTH is the number of edges of the path a path variable (G004)
     // binds. A path of one node has none: 0, not NULL.
-    let scott = "(a WHERE a.owner = 'Scott')";
+    let scott = "(a:Account WHERE a.owner = 'Scott')";
     assert_rows(
         path_lengths(&format!(
             "p = {scott} -[e:Transfer]-> (b) -[f:Transfer]-> (c)"
@@ -2367,12 +2398,12 @@ fn path_length_with_quantifiers() {
     // G004 with a quantifier: the path's length is the number of repetitions of a one-edge
     // body, so it equals the COUNT of the group variable; zero repetitions give 0.
     let rows = gpml_rows(
-        "SELECT VALUE [r.n, r.c] FROM GRAPH_TABLE (g MATCH p = (a WHERE a.owner = 'Scott') -[e:Transfer]->{0,2} (b) COLUMNS (PATH_LENGTH(p) AS n, COUNT(e.amount) AS c)) AS r",
+        "SELECT VALUE [r.n, r.c] FROM GRAPH_TABLE (g MATCH p = (a:Account WHERE a.owner = 'Scott') -[e:Transfer]->{0,2} (b) COLUMNS (PATH_LENGTH(p) AS n, COUNT(e.amount) AS c)) AS r",
     );
     assert_rows(rows, "<<[0, 0], [1, 1], [2, 2], [2, 2]>>");
     // Under a path mode prefix, which follows the declaration (§10.4).
     assert_rows(
-        path_lengths("p = TRAIL (a WHERE a.owner = 'Scott') -[e:Transfer]->{1,3} (b)"),
+        path_lengths("p = TRAIL (a:Account WHERE a.owner = 'Scott') -[e:Transfer]->{1,3} (b)"),
         "<<1, 2, 2, 3, 3>>",
     );
 }
@@ -2382,12 +2413,12 @@ fn a_path_variable_names_its_own_path_pattern() {
     // §10.4, §10.11 GR 2: each path variable binds the path of the path pattern that declares
     // it, and the patterns still join on `b`.
     let rows = gpml_rows(
-        "SELECT VALUE [r.n, r.m] FROM GRAPH_TABLE (g MATCH p = (a WHERE a.owner = 'Scott') -[:Transfer]-> (b), q = (b) -[:Transfer]->{1,2} (c) COLUMNS (PATH_LENGTH(p) AS n, PATH_LENGTH(q) AS m)) AS r",
+        "SELECT VALUE [r.n, r.m] FROM GRAPH_TABLE (g MATCH p = (a:Account WHERE a.owner = 'Scott') -[:Transfer]-> (b), q = (b) -[:Transfer]->{1,2} (c) COLUMNS (PATH_LENGTH(p) AS n, PATH_LENGTH(q) AS m)) AS r",
     );
     assert_rows(rows, "<<[1, 1], [1, 1], [1, 2], [1, 2]>>");
     // A path variable on one of two patterns, under DIFFERENT EDGES.
     let rows = gpml_rows(
-        "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH DIFFERENT EDGES (a WHERE a.owner = 'Scott') -[e:Transfer]-> (b), p = (b) -[f:Transfer]-> (c) -[h:Transfer]-> (d) COLUMNS (PATH_LENGTH(p) AS n)) AS r",
+        "SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH DIFFERENT EDGES (a:Account WHERE a.owner = 'Scott') -[e:Transfer]-> (b), p = (b) -[f:Transfer]-> (c) -[h:Transfer]-> (d) COLUMNS (PATH_LENGTH(p) AS n)) AS r",
     );
     assert_rows(rows, "<<2, 2>>");
 }
@@ -2397,7 +2428,7 @@ fn a_lateral_path_variable_is_per_outer_row() {
     // A lateral GRAPH_TABLE matches once per outer row, and its path variable binds each
     // row's paths.
     let rows = gpml_rows(
-        "SELECT o.k AS k, r.n AS n FROM << {'k': 1}, {'k': 2} >> AS o, GRAPH_TABLE (g MATCH p = (a WHERE a.owner = 'Scott') -[e:Transfer]->{1,2} (b) WHERE COUNT(e.amount) = o.k COLUMNS (PATH_LENGTH(p) AS n)) AS r",
+        "SELECT o.k AS k, r.n AS n FROM << {'k': 1}, {'k': 2} >> AS o, GRAPH_TABLE (g MATCH p = (a:Account WHERE a.owner = 'Scott') -[e:Transfer]->{1,2} (b) WHERE COUNT(e.amount) = o.k COLUMNS (PATH_LENGTH(p) AS n)) AS r",
     );
     assert_rows(
         rows,
@@ -2554,47 +2585,100 @@ fn a_hand_built_path_variable_is_refused() {
 }
 
 #[test]
+fn an_absent_property_is_a_strict_error() {
+    // A property reference is a PartiQL path step (#874): a property the element does not
+    // have, or a property of an element with no payload, is MISSING in Permissive mode and an
+    // error in Strict mode, even under IS MISSING. PROPERTY_EXISTS reads no property.
+    for (query, rows) in [
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Jay') COLUMNS (a.owner AS o, a.nope AS n)) AS r",
+            "<< { 'o': 'Jay' } >>",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.nope IS MISSING) -[e:isLocatedIn]-> (c) COLUMNS (e.since IS MISSING AS m)) AS r",
+            "<< { 'm': true }, { 'm': true }, { 'm': true }, { 'm': true }, { 'm': true } >>",
+        ),
+        (
+            "SELECT x.owner AS o, x.nope AS n FROM (g MATCH (x:Account WHERE x.owner = 'Jay'))",
+            "<< { 'o': 'Jay' } >>",
+        ),
+        (
+            "SELECT e.since AS s FROM (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c))",
+            "<< {  } >>",
+        ),
+        (
+            "SELECT m.c.name AS c FROM (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn WHERE e.since IS MISSING]-> (c)) AS m",
+            "<< { 'c': 'Zembla' } >>",
+        ),
+    ] {
+        assert_eq!(
+            run_graph_query(GPML, mode(false), query).map(|v| v.to_string()),
+            Ok(rows.to_string()),
+            "{query}"
+        );
+        assert_path_step_error(query, run_graph_query(GPML, mode(true), query));
+    }
+    assert_rows(
+        gpml_rows(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c) COLUMNS (PROPERTY_EXISTS(e, since) AS p)) AS r",
+        ),
+        "<< { 'p': false } >>",
+    );
+}
+
+#[test]
+fn a_match_form_group_variable_lists_missing_for_an_element_with_no_payload() {
+    // In the (g MATCH ...) form a group variable is the list of its payloads, MISSING for an
+    // element with none, as a singleton variable reads.
+    assert_eq!(
+        gpml_rows(
+            "SELECT VALUE m.e FROM (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn]->{1} (c)) AS m",
+        ),
+        "<< [ MISSING ] >>"
+    );
+}
+
+#[test]
 fn graph_pattern_where_on_one_node_in_other_shapes() {
     // #869: the graph pattern WHERE of a one-node path moves into the node's filter. It can
     // read an earlier FROM item, as the element WHERE can (#852).
     let scott = "<< { 'o': 'Scott' } >>";
     assert_rows(
         gpml_rows(
-            "SELECT x.owner AS o FROM << {'o': 'Scott'} >> AS t, (g MATCH (x) WHERE x.owner = t.o)",
+            "SELECT x.owner AS o FROM << {'o': 'Scott'} >> AS t, (g MATCH (x:Account) WHERE x.owner = t.o)",
         ),
         scott,
     );
     assert_rows(
         gpml_rows(
             "SELECT r.o FROM << {'o': 'Scott'} >> AS t, \
-             GRAPH_TABLE (g MATCH (x) WHERE x.owner = t.o COLUMNS (x.owner AS o)) AS r",
+             GRAPH_TABLE (g MATCH (x:Account) WHERE x.owner = t.o COLUMNS (x.owner AS o)) AS r",
         ),
         scott,
     );
-    // A predicate on an absent attribute keeps no node. This is permissive mode only: strict
-    // mode should raise an error on the absent attribute (§4.1), which #878 adds.
+    // A predicate on an absent attribute keeps no node in Permissive mode and is an error in
+    // Strict mode (#874).
     for query in [
         "SELECT * FROM GRAPH_TABLE (g MATCH (x) WHERE x.nope = 'Jay' COLUMNS (x.owner AS o)) AS r",
         "SELECT x.owner AS o FROM (g MATCH (x) WHERE x.nope = 'Jay')",
     ] {
-        let rows = run_graph_query(GPML, mode(false), query).expect("permissive");
-        assert_rows(rows.to_string(), "<<  >>");
+        assert_rows(gpml_rows_absent(query), "<<  >>");
     }
     // A NULL predicate keeps no node either, in both modes.
     assert_rows(
         gpml_rows(
-            "SELECT * FROM GRAPH_TABLE (g MATCH (x) WHERE x.owner = NULL COLUMNS (x.owner AS o)) AS r",
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:Account) WHERE x.owner = NULL COLUMNS (x.owner AS o)) AS r",
         ),
         "<<  >>",
     );
     assert_rows(
-        gpml_rows("SELECT x.owner AS o FROM (g MATCH (x) WHERE x.owner = NULL)"),
+        gpml_rows("SELECT x.owner AS o FROM (g MATCH (x:Account) WHERE x.owner = NULL)"),
         "<<  >>",
     );
     // Adjacent node patterns that fold into one node keep both filters and the WHERE.
     assert_rows(
         gpml_rows(
-            "SELECT * FROM GRAPH_TABLE (g MATCH (x)(x WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike') \
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x:Account)(x WHERE x.owner <> 'Jay') WHERE x.owner IN ('Jay', 'Mike') \
              COLUMNS (x.owner AS o)) AS r",
         ),
         "<< { 'o': 'Mike' } >>",
@@ -2602,7 +2686,7 @@ fn graph_pattern_where_on_one_node_in_other_shapes() {
     // A one-node path with a path mode keeps the WHERE.
     assert_rows(
         gpml_rows(
-            "SELECT * FROM GRAPH_TABLE (g MATCH TRAIL (x) WHERE x.owner = 'Jay' COLUMNS (x.owner AS o)) AS r",
+            "SELECT * FROM GRAPH_TABLE (g MATCH TRAIL (x:Account) WHERE x.owner = 'Jay' COLUMNS (x.owner AS o)) AS r",
         ),
         "<< { 'o': 'Jay' } >>",
     );

@@ -40,8 +40,10 @@ edge has:
 - an id, a string that is unique across all nodes and edges of the graph;
 - a set of labels, which may be empty;
 - an optional payload, any PartiQL value. A tuple payload holds the element's properties. With
-  no payload, a `NULL` payload or a payload that is not a tuple, every property is `MISSING`,
-  with no error in either mode.
+  no payload, a `NULL` payload or a payload that is not a tuple, the element has no properties.
+  A property the element does not have is `MISSING` in `Permissive` mode. In `Strict` mode it
+  is an error, as any PartiQL path step that finds no value is, even under `IS MISSING`. On a
+  `NULL` payload every property is `MISSING`, with no error in either mode.
 
 An edge also has two end nodes. It is directed, from a source to a destination, or undirected.
 
@@ -169,6 +171,9 @@ fn run(query: &str, graph: Value) -> Value {
 }
 ```
 
+`run` uses `Strict` mode. A few examples below read a property that some element does not
+have. They say so, and give their rows in `Permissive` mode only.
+
 A first query lists the people:
 
 ```sql
@@ -229,7 +234,9 @@ SELECT * FROM GRAPH_TABLE (g MATCH (p:Person) COLUMNS (p.name, p.age, p.name || 
 >>
 ```
 
-Carol has no `age`, so `p.age` is `MISSING` and her row has no `age` column. SQL/PGQ gives
+Carol has no `age`, so in `Permissive` mode `p.age` is `MISSING` and her row has no `age`
+column. In `Strict` mode the query fails with
+``Illegal State: path step `.age` found no value in a value of type `STRUCT` ``. SQL/PGQ gives
 `NULL` here. PartiQL Rust gives `MISSING`, the same as path access on a tuple elsewhere in
 PartiQL. A property that is present with the value `NULL` stays `NULL`.
 
@@ -325,7 +332,8 @@ With `~[e]~` in place of `-[e]-`, only the undirected edge matches:
 
 ## WHERE clauses
 
-A `WHERE` inside a node or edge pattern filters that element:
+A `WHERE` inside a node or edge pattern filters that element. This query reads Carol's `age`,
+which she does not have, so it gives these rows in `Permissive` mode and fails in `Strict` mode:
 
 ```sql
 SELECT *
@@ -342,7 +350,7 @@ cannot read other pattern variables. Put a condition on several variables in the
 the whole pattern, before `COLUMNS`:
 
 ```sql
-SELECT * FROM GRAPH_TABLE (g MATCH (a) -[k]-> (b) WHERE k.since > a.age COLUMNS (a.name AS a)) AS r
+SELECT * FROM GRAPH_TABLE (g MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a.age COLUMNS (a.name AS a)) AS r
 ```
 
 ```text
@@ -782,7 +790,7 @@ SELECT * FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[k:Knows]->{1,2} 
 ```
 
 Over no repetitions, `COUNT` is 0 and the other aggregates are `NULL`, as in SQL. In the
-`(g MATCH ...)` form, a group variable is the list of its elements' payloads, `NULL` for an
+`(g MATCH ...)` form, a group variable is the list of its elements' payloads, `MISSING` for an
 element with none:
 
 ```sql
@@ -939,15 +947,17 @@ How it differs from `GRAPH_TABLE`:
 - Patterns, labels, directions, several path patterns, match modes, quantifiers, path modes
   and the work budget work the same way. Aggregates over group variables and path variables
   are `GRAPH_TABLE` only.
-- An element `WHERE` that names any variable other than its own reads `MISSING` for it, so it
-  matches nothing, with no error. For example,
-  `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. Put such a condition in
-  the `WHERE` after the whole pattern: `(g MATCH (a) -[k]-> (b) WHERE k.since > a.age)` returns
-  Alice and Bob, as `GRAPH_TABLE` does.
+- An element `WHERE` that names any variable other than its own reads `MISSING` for it. In
+  `Permissive` mode it matches nothing, with no error. For example,
+  `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. In `Strict` mode the
+  property reference on `MISSING` is an error. Put such a condition in the `WHERE` after the
+  whole pattern: `(g MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a.age)` returns Alice and
+  Bob in both modes, as `GRAPH_TABLE` does.
 
 ## Common errors
 
-All but the last error come from planning (`LogicalPlanner::lower`), before the query runs.
+All but the last two errors come from planning (`LogicalPlanner::lower`), before the query
+runs.
 
 | Query | Error | Fix |
 |---|---|---|
@@ -958,7 +968,7 @@ All but the last error come from planning (`LogicalPlanner::lower`), before the 
 | `(g MATCH (p WHERE ELEMENT_ID(p) = 'alice'))` | ``ELEMENT_ID needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Use `GRAPH_TABLE`. |
 | `(g MATCH (p:Person) COLUMNS (p.name AS name))` | ``COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Add `GRAPH_TABLE`, or drop `COLUMNS`. |
 | `MATCH (x) -[x]-> (y)` | ``variable `x` is declared as a node and as an edge: give the node variable and the edge variable different names `` | Rename the edge, as in `-[e]->`. |
-| `GRAPH_TABLE (g MATCH (a) -[k WHERE k.since > a.age]-> (b) ...)` | ``Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern `` | Write `MATCH (a) -[k]-> (b) WHERE k.since > a.age`. |
+| `GRAPH_TABLE (g MATCH (a) -[k WHERE k.since > a.age]-> (b) ...)` | ``Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern `` | Write `MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a.age`. |
 | `COLUMNS (a IS DIRECTED AS d)`, with `a` a node | ``argument 1 of IS DIRECTED must be an edge variable, but `a` is a node variable `` | Pass an edge variable. |
 | `COLUMNS (ELEMENT_ID(p.name) AS i)` | ``argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is a path `` | Pass the variable, `ELEMENT_ID(p)`. |
 | `MATCH (p:Person) COLUMNS (COUNT(p.name) AS n)` | ``an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)` `` | Aggregate in the outer `SELECT`, or over a group variable. |
@@ -973,6 +983,7 @@ All but the last error come from planning (`LogicalPlanner::lower`), before the 
 | `MATCH p = (a) -> (b) COLUMNS ((SELECT VALUE PATH_LENGTH(p) FROM << 1 >> AS x) AS n)` | `Not yet implemented: path variables in a subquery` | Return `PATH_LENGTH(p) AS len` as a column. |
 | `(g MATCH p = (a) -> (b))` | ``Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))` `` | Use `GRAPH_TABLE`. |
 | `('not a graph' MATCH (x))` | ``Illegal State: expected a graph, found `STRING` `` in `Strict` mode; `MISSING` in `Permissive` mode | Bind a graph value. |
+| `MATCH (p:Person) COLUMNS (p.age AS age)`, with Carol, who has no `age` | ``Illegal State: path step `.age` found no value in a value of type `STRUCT` `` in `Strict` mode, even under `IS MISSING`; `MISSING` in `Permissive` mode | Add a label that only elements with the property have, or run in `Permissive` mode. `PROPERTY_EXISTS(p, age)` tests for the property without reading it. |
 
 Three more things to check when a query returns fewer rows than you expect:
 
