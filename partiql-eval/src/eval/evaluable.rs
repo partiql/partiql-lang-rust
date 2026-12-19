@@ -1,5 +1,5 @@
 use crate::error::EvaluationError;
-use crate::eval::expr::EvalExpr;
+use crate::eval::expr::{CountRows, EvalExpr, RowCount};
 use crate::eval::{EvalContext, EvalPlan, NestedContext};
 use itertools::Itertools;
 use partiql_value::Value::{Boolean, Missing, Null};
@@ -143,6 +143,65 @@ impl Evaluable for EvalScan {
 
     fn get_vars(&self) -> Option<&[String]> {
         Some(&self.attrs)
+    }
+}
+
+/// A scan of a `GRAPH_TABLE` fused with the `GROUP BY` that is its only reader, when that
+/// `GROUP BY` has no keys and no `GROUP AS`, and its aggregates are all `COUNT` of a literal
+/// that is not NULL or MISSING, as `COUNT(*)` plans. It gives the one row the two operators
+/// give, records the same errors and does the same graph work, but counts the matches instead
+/// of building a row for each.
+#[derive(Debug)]
+pub(crate) struct EvalGraphCount {
+    pub(crate) source: GraphCountSource,
+    /// The name of each `COUNT`, in order.
+    pub(crate) names: Vec<String>,
+    pub(crate) strict: bool,
+}
+
+/// What [`EvalGraphCount`] scans.
+#[derive(Debug)]
+pub(crate) enum GraphCountSource {
+    /// A graph match that counts its rows.
+    Count(Box<dyn CountRows>),
+    /// An expression that did not plan, which the plan's errors report.
+    Expr(Box<dyn EvalExpr>),
+}
+
+impl Evaluable for EvalGraphCount {
+    fn evaluate(&self, mut inputs: [Option<Value>; 2], ctx: &dyn EvalContext) -> Value {
+        // The scan, as `EvalScan` iterates each binding's value.
+        let input_value = inputs[0].take().unwrap_or(Missing);
+        let bindings = match input_value {
+            Value::Bag(t) => *t,
+            Value::Tuple(t) => bag![*t],
+            _ => bag![tuple![]],
+        };
+        let mut rows: usize = 0;
+        for binding in bindings.iter() {
+            let binding = binding.as_datum_tuple_ref();
+            let found = match &self.source {
+                GraphCountSource::Count(count) => match count.count_rows(&binding, ctx) {
+                    RowCount::Rows(n) => n,
+                    RowCount::Value(v) => v.into_iter().count(),
+                },
+                GraphCountSource::Expr(expr) => expr
+                    .evaluate(&binding, ctx)
+                    .into_owned()
+                    .into_iter()
+                    .count(),
+            };
+            rows = rows.saturating_add(found);
+        }
+        // The plan stops between the scan and the `GROUP BY` on these errors (`EvalPlan`), with
+        // the errors recorded so far.
+        if ctx.has_errors() && (self.strict || ctx.has_fatal_error()) {
+            return Missing;
+        }
+        // The `GROUP BY`: one group, even when empty, in which each `COUNT` counts every row.
+        let count = Value::from(i64::try_from(rows).unwrap_or(i64::MAX));
+        let row = Tuple::from_iter(self.names.iter().map(|name| (name.as_str(), count.clone())));
+        Value::from(Bag::from(vec![Value::from(row)]))
     }
 }
 

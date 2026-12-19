@@ -11,6 +11,7 @@ use crate::eval::EvalContext;
 use partiql_value::datum::RefTupleView;
 use partiql_value::{GElemRef, Graph, Tuple, Value};
 use std::borrow::Cow;
+use std::fmt::Debug;
 
 /// Represents an evaluation `MATCH` operator, e.g. in `graph MATCH () -> ()'`.
 #[derive(Debug)]
@@ -80,25 +81,67 @@ impl EvalGraphMatch {
     }
 }
 
-impl BindEvalExpr for EvalGraphMatch {
-    fn bind<const STRICT: bool>(
+impl EvalGraphMatch {
+    fn bound<const STRICT: bool>(
         self,
         args: Vec<Box<dyn EvalExpr>>,
-    ) -> Result<Box<dyn EvalExpr>, BindError> {
+    ) -> Result<BoundGraphMatch<STRICT>, BindError> {
         let [graph] =
             <[Box<dyn EvalExpr>; 1]>::try_from(args).map_err(|args| BindError::ArgNumMismatch {
                 expected: vec![1],
                 found: args.len(),
             })?;
-        Ok(Box::new(BoundGraphMatch::<STRICT> {
+        Ok(BoundGraphMatch::<STRICT> {
             graph,
             pattern: self.pattern,
             filters: self.filters,
             declared: self.declared,
             paths: self.paths,
             output: self.output,
-        }))
+        })
     }
+
+    /// This match bound to the expression of its graph, as [`BindEvalExpr::bind`] binds it,
+    /// for a caller that reads only the number of its rows. Only a `GRAPH_TABLE` match whose
+    /// columns can raise no error and do no work, such as literals, may be counted: the count
+    /// evaluates no column.
+    pub(crate) fn bind_count<const STRICT: bool>(
+        self,
+        args: Vec<Box<dyn EvalExpr>>,
+    ) -> Result<Box<dyn CountRows>, BindError> {
+        Ok(Box::new(self.bound::<STRICT>(args)?))
+    }
+}
+
+impl BindEvalExpr for EvalGraphMatch {
+    fn bind<const STRICT: bool>(
+        self,
+        args: Vec<Box<dyn EvalExpr>>,
+    ) -> Result<Box<dyn EvalExpr>, BindError> {
+        Ok(Box::new(self.bound::<STRICT>(args)?))
+    }
+}
+
+/// What [`CountRows::count_rows`] gives.
+#[derive(Debug)]
+pub(crate) enum RowCount {
+    /// A bag of this many rows.
+    Rows(usize),
+    /// A value that is not a bag of rows, such as MISSING after an error.
+    Value(Value),
+}
+
+/// A graph match whose rows nothing reads, which counts them instead of building them.
+pub(crate) trait CountRows: Debug {
+    /// What [`EvalExpr::evaluate`] gives, as a number of rows when it is a bag of rows. It does
+    /// the same work, records the same errors and stops at the same point.
+    fn count_rows<'a, 'c>(
+        &'a self,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> RowCount
+    where
+        'c: 'a;
 }
 
 /// A graph `MATCH` bound to the expression of its graph. It passes the row it is evaluated in
@@ -205,6 +248,66 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
             }
         };
         Cow::Owned(result)
+    }
+}
+
+impl<const STRICT: bool> CountRows for BoundGraphMatch<STRICT> {
+    fn count_rows<'a, 'c>(
+        &'a self,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> RowCount
+    where
+        'c: 'a,
+    {
+        let GraphOutput::Columns(_) = &self.output else {
+            // Payload rows are not counted: `bind_count` is only for `GRAPH_TABLE`.
+            return RowCount::Value(self.evaluate(bindings, ctx).into_owned());
+        };
+        if ctx.has_fatal_error() {
+            return RowCount::Value(Value::Missing);
+        }
+        let value = self.graph.evaluate(bindings, ctx);
+        let g = match value.as_ref() {
+            Value::Graph(graph) => match graph.as_ref() {
+                Graph::Simple(g) => g,
+                _ => {
+                    ctx.add_error(EvaluationError::NotYetImplemented(
+                        "graph representation".into(),
+                    ));
+                    return RowCount::Value(Value::Missing);
+                }
+            },
+            // What `evaluate` gives for a value that is not a graph.
+            Value::Null => return RowCount::Value(Value::Null),
+            Value::Missing => return RowCount::Value(Value::Missing),
+            other => {
+                if STRICT {
+                    ctx.add_error(EvaluationError::IllegalState(format!(
+                        "expected a graph, found `{}`",
+                        value_type_name(other)
+                    )));
+                }
+                return RowCount::Value(Value::Missing);
+            }
+        };
+        let host = EvalHost {
+            graph: g,
+            declared: &self.declared,
+            filters: &self.filters,
+            outer: bindings,
+            ctx,
+        };
+        let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(g.clone(), &host));
+        let rows = evaluator.count_rows(&self.pattern);
+        match (evaluator.engine().stop_error(), rows) {
+            (Some(error), _) => {
+                ctx.add_error(error.into());
+                RowCount::Value(Value::Missing)
+            }
+            (None, Some(rows)) => RowCount::Rows(rows),
+            (None, None) => RowCount::Value(Value::Missing),
+        }
     }
 }
 
@@ -333,20 +436,23 @@ mod tests {
     #[test]
     fn column_property_of_a_payload_that_is_not_a_struct() {
         // Query: GRAPH_TABLE (graph MATCH (x:a) COLUMNS (x.p AS p)). The payloads are integers,
-        // so `x.p` is MISSING and the column is left out, with no error in either mode.
+        // so `x.p` is MISSING and the column is left out. STRICT mode also reports an error
+        // for each match, as for any path step that finds no value.
         fn run<const STRICT: bool>() {
             let matcher = NodeMatch {
                 binder: BindSpec("x".to_string()),
                 spec: NodeFilter::labeled("a".to_string()),
             };
-            let property: Box<dyn EvalExpr> = Box::new(EvalPath {
+            let property = EvalPath {
                 expr: Box::new(EvalLocalVarRef {
                     name: BindingsName::CaseInsensitive("x".to_string().into()),
                 }),
                 components: vec![EvalPathComponent::Key(BindingsName::CaseInsensitive(
                     "p".to_string().into(),
                 ))],
-            });
+            }
+            .bind::<STRICT>(vec![])
+            .expect("path bind");
             let eval = EvalGraphMatch::with_columns(
                 matcher.into(),
                 vec![],
@@ -362,7 +468,7 @@ mod tests {
             let res = eval.evaluate(&bindings, &ctx);
             let expected = crate::test_value::parse_partiql_value_str("<< {}, {} >>");
             assert_eq!(&expected, res.as_ref(), "strict: {STRICT}");
-            assert!(!ctx.has_errors(), "strict: {STRICT}: {:?}", ctx.errors());
+            assert_eq!(ctx.has_errors(), STRICT, "strict: {STRICT}");
         }
         run::<false>();
         run::<true>();
