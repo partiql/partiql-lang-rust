@@ -897,6 +897,10 @@ fn dismantle(g: Graph) {
 }
 
 #[test]
+#[cfg_attr(
+    target_family = "wasm",
+    ignore = "needs a thread with a small stack; wasm32 has no threads"
+)]
 fn deep_payloads_do_not_overflow_the_stack() {
     // A stack overflow aborts the whole test process rather than panicking, so a regression
     // here shows up as an abort.
