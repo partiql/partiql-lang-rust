@@ -464,6 +464,48 @@ pub trait Visitor<'ast> {
     fn exit_json_parse(&mut self, _json_parse: &'ast ast::JsonParse) -> Traverse {
         Traverse::Continue
     }
+    fn enter_json_api_common(&mut self, _json_api_common: &'ast ast::JsonApiCommon) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_json_api_common(&mut self, _json_api_common: &'ast ast::JsonApiCommon) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_json_passing(&mut self, _json_passing: &'ast ast::JsonPassing) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_json_passing(&mut self, _json_passing: &'ast ast::JsonPassing) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_json_value_behavior(
+        &mut self,
+        _json_value_behavior: &'ast ast::JsonValueBehavior,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_json_value_behavior(
+        &mut self,
+        _json_value_behavior: &'ast ast::JsonValueBehavior,
+    ) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_json_value(&mut self, _json_value: &'ast ast::JsonValue) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_json_value(&mut self, _json_value: &'ast ast::JsonValue) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_json_query(&mut self, _json_query: &'ast ast::JsonQuery) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_json_query(&mut self, _json_query: &'ast ast::JsonQuery) -> Traverse {
+        Traverse::Continue
+    }
+    fn enter_json_exists(&mut self, _json_exists: &'ast ast::JsonExists) -> Traverse {
+        Traverse::Continue
+    }
+    fn exit_json_exists(&mut self, _json_exists: &'ast ast::JsonExists) -> Traverse {
+        Traverse::Continue
+    }
     fn enter_in(&mut self, _in: &'ast ast::In) -> Traverse {
         Traverse::Continue
     }

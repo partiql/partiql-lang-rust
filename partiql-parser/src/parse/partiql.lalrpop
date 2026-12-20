@@ -1738,6 +1738,86 @@ JsonCallArgs: Vec<ast::AstNode<ast::CallArg>> = {
     },
 }
 
+// `<JSON API common syntax>` (SQL:2023 §10.14) of the query operators. The lexer joins the `,`
+// and a string literal path into `JSON_PATH` only when `)` or a clause follows, so any other
+// second argument leaves an ordinary call, as in PLK.
+JsonApiCommon: ast::JsonApiCommon = {
+    <context:ExprQuery> <fj:"FORMAT_JSON"?> <path:"JSON_PATH"> <passing:("PASSING" <CommaSepPlus<JsonPassing>>)?> => {
+        let mut common = ast::JsonApiCommon::new(context, unescape_string(path));
+        common.input_format_json = fj.is_some();
+        common.passing = passing.unwrap_or_default();
+        common
+    },
+}
+
+JsonPassing: ast::JsonPassing = {
+    <value:ExprQuery> <fj:"FORMAT_JSON"?> "AS" <name:SymbolPrimitive> =>
+        ast::JsonPassing::new(value, fj.is_some(), name),
+}
+
+// The type after `RETURNING`: any type a cast target or a MAP type argument may name.
+#[inline]
+JsonReturningType: ast::Type = {
+    <MapTypeArg>,
+}
+
+JsonValueBehavior: ast::JsonValueBehavior = {
+    "JSON_ERROR" => ast::JsonValueBehavior::Error,
+    "NULL" => ast::JsonValueBehavior::Null,
+    "DEFAULT" <e:ExprQuery> => ast::JsonValueBehavior::Default(e),
+}
+
+JsonQueryBehavior: ast::JsonQueryBehavior = {
+    "JSON_ERROR" => ast::JsonQueryBehavior::Error,
+    "NULL" => ast::JsonQueryBehavior::Null,
+    "JSON_EMPTY_ARRAY" => ast::JsonQueryBehavior::EmptyArray,
+    "JSON_EMPTY_OBJECT" => ast::JsonQueryBehavior::EmptyObject,
+}
+
+JsonExistsBehavior: ast::JsonExistsBehavior = {
+    "TRUE" => ast::JsonExistsBehavior::True,
+    "FALSE" => ast::JsonExistsBehavior::False,
+    "JSON_UNKNOWN" => ast::JsonExistsBehavior::Unknown,
+    "JSON_ERROR" => ast::JsonExistsBehavior::Error,
+}
+
+JsonWrapperClause: ast::JsonWrapper = {
+    "WITHOUT_WRAPPER" => ast::JsonWrapper::Without,
+    "WITH_CONDITIONAL_WRAPPER" => ast::JsonWrapper::Conditional,
+    "WITH_UNCONDITIONAL_WRAPPER" => ast::JsonWrapper::Unconditional,
+}
+
+JsonQuotesClause: (ast::JsonQuotes, lexer::Token<'input>) = {
+    "KEEP_QUOTES" => (ast::JsonQuotes::Keep, lexer::Token::KeepQuotes),
+    "OMIT_QUOTES" => (ast::JsonQuotes::Omit, lexer::Token::OmitQuotes),
+}
+
+// The clauses of `JSON_QUERY` after `RETURNING`, in SQL:2023's order. A quotes clause after
+// `WITH [CONDITIONAL | UNCONDITIONAL] WRAPPER` is a syntax error at the quotes clause (§6.35
+// SR 8), as in PLK.
+JsonQueryRest: (Option<ast::JsonWrapper>, Option<ast::JsonQuotes>) = {
+    <wrapper:JsonWrapperClause?> <quotes:(@L JsonQuotesClause @R)?> =>? {
+        match (wrapper, quotes) {
+            (Some(ast::JsonWrapper::Conditional | ast::JsonWrapper::Unconditional), Some((ql, (_, tok), qh))) =>
+                Err(lpop::ParseError::UnrecognizedToken{ token: (ql, tok, qh), expected: vec![] }),
+            (wrapper, quotes) => Ok((wrapper, quotes.map(|(_, (q, _), _)| q))),
+        }
+    },
+}
+
+// The arguments of an ordinary call of a query operator's name, any shape the operator isn't.
+#[inline]
+JsonQueryCallArgs: Vec<ast::AstNode<ast::CallArg>> = {
+    <FunctionCallArgs>,
+}
+
+#[inline]
+JsonQueryOperatorName: &'input str = {
+    "JSON_VALUE_PAREN",
+    "JSON_QUERY_PAREN",
+    "JSON_EXISTS_PAREN",
+}
+
 JsonKeyUniqueness: bool = {
     "WITH_UNIQUE_KEYS" => true,
     "WITHOUT_UNIQUE_KEYS" => false,
@@ -1782,6 +1862,48 @@ ExprTerm: Synth<ast::Expr> = {
         ), lo..hi))),
     // Any other shape is an ordinary call of a function named `json`, as in PLK.
     <lo:@L> <name:"JSON_PAREN"> <args:JsonCallArgs> ")" <hi:@R> =>? {
+        let func_name = ast::SymbolPrimitive {
+            value: name.to_owned(),
+            case: ast::CaseSensitivity::CaseInsensitive,
+        };
+        let args = named_type_args(&func_name, args).map_err(|(msg, id)| {
+            let loc = state.locations.get(&id).cloned()
+                .unwrap_or_else(|| (BytePosition::from(lo)..BytePosition::from(hi)).into());
+            lpop::ParseError::User{ error: ParseError::SyntaxError(msg.to_located(loc)) }
+        })?;
+        Ok(Synth::empty(ast::Expr::Call(state.node(ast::Call{ func_name, args }, lo..hi))))
+    },
+    // SQL:2023 §6.28 <JSON value function> (EXPERIMENTAL), as in PLK.
+    <lo:@L> "JSON_VALUE_PAREN" <common:JsonApiCommon> <returning:("RETURNING" <JsonReturningType>)?>
+        <on_empty:(<JsonValueBehavior> "ON_EMPTY")?> <on_error:(<JsonValueBehavior> "ON_ERROR")?> ")" <hi:@R> => {
+        let mut v = ast::JsonValue::new(common);
+        v.returning = returning;
+        v.on_empty = on_empty;
+        v.on_error = on_error;
+        Synth::empty(ast::Expr::Json(state.node(ast::JsonExpr::Value(v), lo..hi)))
+    },
+    // SQL:2023 §6.35 <JSON query> (EXPERIMENTAL), as in PLK.
+    <lo:@L> "JSON_QUERY_PAREN" <common:JsonApiCommon> <returning:("RETURNING" <JsonReturningType> <"FORMAT_JSON"?>)?>
+        <rest:JsonQueryRest>
+        <on_empty:(<JsonQueryBehavior> "ON_EMPTY")?> <on_error:(<JsonQueryBehavior> "ON_ERROR")?> ")" <hi:@R> => {
+        let mut q = ast::JsonQuery::new(common);
+        if let Some((ty, fj)) = returning {
+            q.returning = Some(ty);
+            q.returning_format_json = fj.is_some();
+        }
+        (q.wrapper, q.quotes) = rest;
+        q.on_empty = on_empty;
+        q.on_error = on_error;
+        Synth::empty(ast::Expr::Json(state.node(ast::JsonExpr::Query(q), lo..hi)))
+    },
+    // SQL:2023 §8.23 <JSON exists predicate> (EXPERIMENTAL), as in PLK.
+    <lo:@L> "JSON_EXISTS_PAREN" <common:JsonApiCommon> <on_error:(<JsonExistsBehavior> "ON_ERROR")?> ")" <hi:@R> => {
+        let mut e = ast::JsonExists::new(common);
+        e.on_error = on_error;
+        Synth::empty(ast::Expr::Json(state.node(ast::JsonExpr::Exists(e), lo..hi)))
+    },
+    // Any other shape is an ordinary call of a function with the operator's name, as in PLK.
+    <lo:@L> <name:JsonQueryOperatorName> <args:JsonQueryCallArgs> ")" <hi:@R> =>? {
         let func_name = ast::SymbolPrimitive {
             value: name.to_owned(),
             case: ast::CaseSensitivity::CaseInsensitive,
@@ -2916,6 +3038,23 @@ extern {
         "FORMAT_JSON" => lexer::Token::FormatJson,
         "WITH_UNIQUE_KEYS" => lexer::Token::WithUniqueKeys,
         "WITHOUT_UNIQUE_KEYS" => lexer::Token::WithoutUniqueKeys,
+        "JSON_VALUE_PAREN" => lexer::Token::JsonValueParen(<&'input str>),
+        "JSON_QUERY_PAREN" => lexer::Token::JsonQueryParen(<&'input str>),
+        "JSON_EXISTS_PAREN" => lexer::Token::JsonExistsParen(<&'input str>),
+        "JSON_PATH" => lexer::Token::JsonPath(<&'input str>),
+        "PASSING" => lexer::Token::Passing,
+        "RETURNING" => lexer::Token::Returning,
+        "JSON_ERROR" => lexer::Token::JsonError,
+        "JSON_EMPTY_ARRAY" => lexer::Token::JsonEmptyArray,
+        "JSON_EMPTY_OBJECT" => lexer::Token::JsonEmptyObject,
+        "JSON_UNKNOWN" => lexer::Token::JsonUnknown,
+        "ON_EMPTY" => lexer::Token::OnEmpty,
+        "ON_ERROR" => lexer::Token::OnError,
+        "WITHOUT_WRAPPER" => lexer::Token::WithoutWrapper,
+        "WITH_CONDITIONAL_WRAPPER" => lexer::Token::WithConditionalWrapper,
+        "WITH_UNCONDITIONAL_WRAPPER" => lexer::Token::WithUnconditionalWrapper,
+        "KEEP_QUOTES" => lexer::Token::KeepQuotes,
+        "OMIT_QUOTES" => lexer::Token::OmitQuotes,
         "TRUE" => lexer::Token::True,
         "UNION" => lexer::Token::Union,
         "UNPIVOT" => lexer::Token::Unpivot,

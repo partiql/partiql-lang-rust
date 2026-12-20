@@ -373,7 +373,11 @@ FROM << {'who': 'Alice'}, {'who': 'Bob'} >> AS t,
 
 A path whose first node has no label and one `WHERE` of the form `a.key = literal` or
 `ELEMENT_ID(a) = literal`, with an integer or string literal, can find its start in an index
-instead of testing every node. The plan builds the index the second time it starts such a path
+instead of testing every node. The equality can also be one conjunct of an `AND`, when every
+other conjunct is a test that cannot raise an error: a boolean literal, `a IS LABELED L`,
+`PROPERTY_EXISTS(a, key)`, `ELEMENT_ID(a)` compared with a literal (ordered comparisons with a
+string literal only), or `NOT`, `AND` and `OR` of these. A conjunct that compares a property,
+such as `a.w > 3`, keeps the scan. The plan builds the index the second time it starts such a path
 over the same graph value, so a query that runs more than once, or once per row of an earlier
 `FROM` item, gains from it. The results, the errors and the work budget are the same either way.
 
@@ -972,6 +976,16 @@ SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (
 ```text
 the query's graph matching passed its limit of 40 units of work (max_graph_bindings) at path pattern 2 of 2
 ```
+
+A `COUNT(*)` over a `GRAPH_TABLE` whose pattern is two steps from every node, such as
+`(a) -[:E]-> (m) -[:E]-> (b)`, counts the paths through each middle node `m` from the number of
+steps into and out of it, without matching them. That holds when nothing is tested but the
+middle node's label: the first node has no label and no `WHERE`, each step has one direction and
+at most one edge label, no element has a `WHERE`, the last node has no label, no variable
+repeats, and the path mode is `WALK`. Such a count charges the work it does, three units per
+node of the graph, not the work of the paths it counts, so it can pass a budget that matching
+the paths would not. A count of more paths than a graph pattern join can hold is the same error
+as for matching them.
 
 `usize::MAX` is in effect no limit; use it only for trusted queries. `0` allows no work.
 
