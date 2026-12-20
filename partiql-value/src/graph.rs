@@ -292,6 +292,25 @@ impl SimpleGraph {
         &self.payloads
     }
 
+    /// The graph of `topology` with `payloads`, one per element in element order: the nodes,
+    /// then the edges. The topology is shared, not copied, so its index is not built again.
+    ///
+    /// # Errors
+    /// [`GraphBuildError::PayloadCountMismatch`] if there is not one payload per element.
+    pub fn try_from_parts(
+        topology: Arc<GraphTopology>,
+        payloads: Box<[Option<Value>]>,
+    ) -> Result<Self, GraphBuildError> {
+        let elements = topology.node_count() + topology.edge_count();
+        if payloads.len() != elements {
+            return Err(GraphBuildError::PayloadCountMismatch {
+                elements,
+                payloads: payloads.len(),
+            });
+        }
+        Ok(SimpleGraph { topology, payloads })
+    }
+
     /// The payload slot of `elem`, `&None` for an element the graph does not have.
     pub(crate) fn payload_slot(&self, elem: GElemRef) -> &Option<Value> {
         const NONE: &Option<Value> = &None;
@@ -396,6 +415,10 @@ pub enum GraphBuildError {
     /// adjacency entries, labeled adjacency entries, element labels or bytes of label names.
     #[error("graph has more than {limit} {what}, more than a graph value can hold")]
     TooLarge { what: &'static str, limit: u64 },
+    /// [`SimpleGraph::try_from_parts`] got a number of payloads other than the topology's
+    /// number of elements.
+    #[error("graph has {elements} elements but {payloads} payloads")]
+    PayloadCountMismatch { elements: usize, payloads: usize },
 }
 
 #[derive(Debug)]

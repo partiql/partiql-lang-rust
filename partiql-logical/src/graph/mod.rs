@@ -378,8 +378,13 @@ impl PathGroup {
     /// The checks of [`Self::check`] for the root group of a selective path pattern
     /// ([`PathPatternMatch::Selective`]), where an unbounded quantifier needs no restrictive
     /// path mode, since the search prefix keeps the selected matches finite (§10.4 SR 14c).
-    /// Every other rule holds, so an unbounded quantifier still repeats at least one edge.
+    /// Every other rule holds, so an unbounded quantifier still repeats at least one edge, and
+    /// the root has no WHERE, since the graph pattern's runs after selection.
     pub fn check_selective(&self, max_bound: u32, max_depth: usize) -> Result<(), &'static str> {
+        // The graph pattern's WHERE runs after selection (§4.7.6), so the root has none.
+        if !matches!(self.filter, ValueFilter::Always) {
+            return Err("a WHERE on its root");
+        }
         self.check_root(max_bound, max_depth, true)
     }
 
@@ -698,6 +703,12 @@ mod tests {
             .is_err());
         assert!(quantified.check_selective(1000, 256).is_err());
         assert!(headless.check_selective(1000, 256).is_err());
+        let mut filtered = root(body(unbounded, PathMode::Walk), PathMode::Walk);
+        filtered.filter = ValueFilter::Filter(vec![]);
+        assert_eq!(
+            filtered.check_selective(1000, 256),
+            Err("a WHERE on its root")
+        );
         assert!(root(
             body(Quantifier::new(1, Some(1001)), PathMode::Walk),
             PathMode::Walk

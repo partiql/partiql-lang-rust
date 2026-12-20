@@ -83,8 +83,9 @@ pub struct GraphAnalysis {
     /// index of the variable in [`Self::paths`].
     pub path_references: HashMap<NodeId, usize>,
     /// For each path pattern, in order: its boundary variables if it is selective (SQL/PGQ
-    /// §10.5 SR 4 and 5), or `None`.
-    pub selective: Vec<Option<SelectiveInfo>>,
+    /// §10.5 SR 4 and 5), or `None`. Only the tests read it until something seeds from it.
+    #[cfg(test)]
+    pub(crate) selective: Vec<Option<SelectiveInfo>>,
 }
 
 /// The boundary variables of a selective path pattern (SQL/PGQ §10.5 SR 5): the variables
@@ -92,7 +93,7 @@ pub struct GraphAnalysis {
 /// Only these join other path patterns (SR 7, NOTE 127).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
-pub struct SelectiveInfo {
+pub(crate) struct SelectiveInfo {
     /// The index in [`GraphAnalysis::variables`] of the left boundary variable, if any.
     pub left: Option<usize>,
     /// The index in [`GraphAnalysis::variables`] of the right boundary variable, if any.
@@ -112,6 +113,9 @@ pub struct EffectivePrefix<'a> {
     /// Under `KEEP`, the path pattern's own path mode, which §10.4 SR 6 puts in parentheses
     /// around the path pattern, inside the `KEEP` prefix.
     pub inner: Option<&'a ast::GraphPathMode>,
+    /// Whether the path pattern or `KEEP` has a kind of prefix this version does not know,
+    /// which the planner refuses.
+    pub unsupported: bool,
 }
 
 impl EffectivePrefix<'_> {
@@ -130,44 +134,46 @@ pub fn effective_prefix<'a>(
     path: &'a ast::GraphPathPattern,
     keep: Option<&'a ast::GraphPathPrefix>,
 ) -> EffectivePrefix<'a> {
-    fn split(
-        prefix: Option<&ast::GraphPathPrefix>,
-    ) -> (
-        Option<&ast::GraphPathSearchPrefix>,
-        Option<&ast::GraphPathMode>,
-    ) {
+    type Split<'a> = (
+        Option<&'a ast::GraphPathSearchPrefix>,
+        Option<&'a ast::GraphPathMode>,
+        bool,
+    );
+    fn split(prefix: Option<&ast::GraphPathPrefix>) -> Split<'_> {
         match prefix {
-            Some(ast::GraphPathPrefix::Mode(mode)) => (None, Some(mode)),
+            Some(ast::GraphPathPrefix::Mode(mode)) => (None, Some(mode), false),
             Some(ast::GraphPathPrefix::Search(ast::GraphPathSearchPrefix::All, mode)) => {
-                (None, mode.as_ref())
+                (None, mode.as_ref(), false)
             }
-            Some(ast::GraphPathPrefix::Search(search, mode)) => (Some(search), mode.as_ref()),
-            // The planner refuses a prefix of another kind.
-            Some(_) | None => (None, None),
+            Some(ast::GraphPathPrefix::Search(search, mode)) => {
+                (Some(search), mode.as_ref(), false)
+            }
+            None => (None, None, false),
+            Some(_) => (None, None, true),
         }
     }
+    let (own_search, own_mode, own_unsupported) = split(path.prefix.as_ref());
     match keep {
-        None => {
-            let (search, mode) = split(path.prefix.as_ref());
-            EffectivePrefix {
-                search,
-                mode,
-                inner: None,
-            }
-        }
+        None => EffectivePrefix {
+            search: own_search,
+            mode: own_mode,
+            inner: None,
+            unsupported: own_unsupported,
+        },
         Some(keep) => {
-            let (search, mode) = split(Some(keep));
+            let (search, mode, unsupported) = split(Some(keep));
             EffectivePrefix {
                 search,
                 mode,
-                inner: split(path.prefix.as_ref()).1,
+                inner: own_mode,
+                unsupported: unsupported || own_unsupported,
             }
         }
     }
 }
 
 /// A search prefix as an error message writes it.
-pub fn search_prefix_text(prefix: &ast::GraphPathSearchPrefix) -> String {
+pub(crate) fn search_prefix_text(prefix: &ast::GraphPathSearchPrefix) -> String {
     use ast::GraphPathSearchPrefix as S;
     match prefix {
         S::All => "ALL".into(),
@@ -223,6 +229,7 @@ pub fn analyze_graph_match(
     let mut errors = std::mem::take(&mut collector.errors);
     let mut analysis = GraphAnalysis {
         variables: collector.vars.iter().map(|d| d.var.clone()).collect(),
+        #[cfg(test)]
         selective: collector.boundaries.clone(),
         ..GraphAnalysis::default()
     };
@@ -878,11 +885,11 @@ impl<'a> Collector<'a> {
         if !bounded && inner_mode {
             // §9.6 GR 16d: a mode inside the repeated part applies to each repetition.
             self.errors.push(invalid(format!(
-                "a path mode inside the repeated part applies to each repetition, so it does not bound {written}: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, or write ANY SHORTEST before the path pattern, or give an upper bound such as `{{1,10}}`"
+                "a path mode inside the repeated part applies to each repetition, so it does not bound {written}: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, write ANY SHORTEST before the path pattern, or give an upper bound such as `{{1,10}}`"
             )));
         } else if !bounded {
             self.errors.push(invalid(format!(
-                "the unbounded quantifier {written} could repeat without end: write ANY SHORTEST, or TRAIL, ACYCLIC or SIMPLE, before the path pattern, put one of those modes in parentheses around {written}, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`"
+                "the unbounded quantifier {written} could repeat without end: write ANY SHORTEST or TRAIL, ACYCLIC or SIMPLE before the path pattern, put TRAIL, ACYCLIC or SIMPLE in parentheses around {written}, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`"
             )));
         }
         // An implementation restriction: each repetition must add an edge, so that a
@@ -990,9 +997,12 @@ fn outside_reference(
     if declared.paths.contains(&path) {
         return None;
     }
-    let other = declared.paths.first().map_or(0, |p| p + 1);
+    let other = match declared.paths.first() {
+        Some(p) => format!("path pattern {}", p + 1),
+        None => "another path pattern".to_string(),
+    };
     Some(invalid(format!(
-        "the {prefix} path pattern {} references `{}`, which path pattern {other} declares; a path pattern with a search prefix can reference only its own variables, so move the condition to the WHERE after the whole pattern",
+        "the {prefix} path pattern {} references `{}`, which {other} declares; a path pattern with a search prefix can reference only its own variables, so move the condition to the WHERE after the whole pattern",
         path + 1,
         declared.var.name.value
     )))
@@ -1761,7 +1771,7 @@ mod tests {
         in_both("(a)-[e]->{1,1001}(b)", &too_large(1001));
         in_both("TRAIL (a)-[e]->{1001,}(b)", &too_large(1001));
         let unbounded = |q: &str| {
-            format!("the unbounded quantifier `{q}` could repeat without end: write ANY SHORTEST, or TRAIL, ACYCLIC or SIMPLE, before the path pattern, put one of those modes in parentheses around `{q}`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`")
+            format!("the unbounded quantifier `{q}` could repeat without end: write ANY SHORTEST or TRAIL, ACYCLIC or SIMPLE before the path pattern, put TRAIL, ACYCLIC or SIMPLE in parentheses around `{q}`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`")
         };
         in_both("(a)-[e]->*(b)", &unbounded("*"));
         in_both("(a)-[e]->+(b)", &unbounded("+"));
@@ -1769,7 +1779,7 @@ mod tests {
         in_both("(a)-[e]->{,}(b)", &unbounded("*"));
         in_both(
             "(a) (TRAIL () -[e]-> ())* (b)",
-            "a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, or write ANY SHORTEST before the path pattern, or give an upper bound such as `{1,10}`",
+            "a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, write ANY SHORTEST before the path pattern, or give an upper bound such as `{1,10}`",
         );
         in_both(
             "(a) -[e]->{1,2} (b) -[e]-> (c)",
@@ -2195,7 +2205,7 @@ mod tests {
         // ALL is not a search prefix that selects (§10.5 SR 4).
         in_both_forms(
             "ALL (a)-[e]->*(b)",
-            "the unbounded quantifier `*` could repeat without end: write ANY SHORTEST, or TRAIL, ACYCLIC or SIMPLE, before the path pattern, put one of those modes in parentheses around `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}`",
+            "the unbounded quantifier `*` could repeat without end: write ANY SHORTEST or TRAIL, ACYCLIC or SIMPLE before the path pattern, put TRAIL, ACYCLIC or SIMPLE in parentheses around `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}`",
         );
         gt_ok("ALL TRAIL (a)-[e]->*(b)");
         gt_ok("(a)-[e]->*(b) KEEP TRAIL");
@@ -2314,6 +2324,13 @@ mod tests {
             "ANY ((a) ->* (b) WHERE a.x = c.x), (c) -> (d)",
             "the ANY path pattern 1 references `c`, which path pattern 2 declares; a path pattern with a search prefix can reference only its own variables, so move the condition to the WHERE after the whole pattern",
         );
+        // An attribute named like another pattern's variable is not a reference to it.
+        gt_ok("(c) -> (d), ANY SHORTEST (a WHERE a.c = 1) ->* (b)");
+        analyze(
+            "SELECT * FROM (g MATCH (c) -> (d), ANY SHORTEST (a WHERE a.c = 1) ->* (b))",
+            GraphForm::Match,
+        )
+        .expect("an attribute name");
         // Own variables, outer variables and the graph pattern WHERE are fine.
         gt_ok("ANY SHORTEST ((a) -[e]->* (b) WHERE a.x = b.x), (b) -> (c) WHERE a.x = c.x");
         table("SELECT 1 FROM t, GRAPH_TABLE (g MATCH ANY SHORTEST (a WHERE a.x = t.x) ->* (b) COLUMNS (1 AS c))")
