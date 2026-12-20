@@ -195,8 +195,14 @@ mod size_tests {
     #[test]
     fn values_stay_small() {
         assert_eq!(std::mem::size_of::<partiql_value::Interval>(), 16);
-        assert_eq!(std::mem::size_of::<ValueRef<'_>>(), 40);
         assert_eq!(std::mem::align_of::<ValueRef<'_>>(), 8);
-        assert_eq!(std::mem::size_of::<ValueOwned>(), 48);
+        // Pointers and lengths are 4 bytes on 32-bit targets, so values there are smaller
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<ValueRef<'_>>(), 40);
+            assert_eq!(std::mem::size_of::<ValueOwned>(), 48);
+        }
+        assert!(std::mem::size_of::<ValueRef<'_>>() <= 40);
+        assert!(std::mem::size_of::<ValueOwned>() <= 48);
     }
 }
