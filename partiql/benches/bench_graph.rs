@@ -50,19 +50,15 @@ fn bench_graph(c: &mut Criterion) {
             )
         });
         // W2-B1 to W2-B4: path search prefixes. Each count is the breadth-first oracle's.
-        for query in graph::search::SearchQuery::ALL {
+        for &query in graph::search::runs(edges) {
             let (text, expected) = graph::search::query(&generated, starts, query);
             let budget = graph::search::budget(edges, query);
             let compiled = plan(&text);
             let (count, used) = run(&compiled, bindings(&value), budget);
             assert_eq!(count, expected, "{}", query.name());
-            eprintln!(
-                "W2CAL {edges} {} expected {expected} used {used}",
-                query.name()
-            );
             assert!(used <= budget, "{} used {used} of {budget}", query.name());
             group.bench_with_input(
-                BenchmarkId::new(query.name(), "general"),
+                BenchmarkId::new(query.name(), "auto"),
                 &compiled,
                 |b, compiled| b.iter(|| run(black_box(compiled), bindings(&value), budget)),
             );
