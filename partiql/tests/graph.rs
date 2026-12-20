@@ -1855,7 +1855,7 @@ fn quantified_path_patterns_join() {
 
 #[test]
 fn quantifier_errors_in_both_forms() {
-    let unbounded = "the unbounded quantifier `*` could repeat without end: write ANY SHORTEST, or TRAIL, ACYCLIC or SIMPLE, before the path pattern, put one of those modes in parentheses around `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}`";
+    let unbounded = "the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}`";
     let cases = [
         (
             "(a) -[e]->{1,1001} (b)",
@@ -2249,6 +2249,71 @@ fn search_prefixes_are_not_evaluated_yet() {
     assert_eq!(compile_errors(false, &catalog, plan), Vec::<String>::new());
 }
 
+/// `a` and `b` share an undirected edge, and `b` and `c` an edge each way: `a ~ b ~ a` is
+/// simple and not a trail, and `a ~ b -> c -> b` is a trail and not simple.
+fn trail_or_simple() -> partiql_value::SimpleGraph {
+    use partiql_value::EdgeDirection::{Directed, Undirected};
+    let none = Vec::<String>::new;
+    let id = |s: &str| Some(Value::from(tuple![("id", s)]));
+    GraphBuilder::new()
+        .node("a", none(), id("a"))
+        .node("b", none(), id("b"))
+        .node("c", none(), id("c"))
+        .edge("ab", "a", "b", none(), id("ab"), Undirected)
+        .edge("bc", "b", "c", none(), id("bc"), Directed)
+        .edge("cb", "c", "b", none(), id("cb"), Directed)
+        .build()
+        .expect("graph")
+}
+
+/// The rows of `query` over [`trail_or_simple`], each as text, sorted, the same in both
+/// modes.
+#[track_caller]
+fn sorted_rows(query: &str) -> Vec<String> {
+    let value = || Value::from(Graph::from(trail_or_simple()));
+    let permissive = run_query_over(value(), mode(false), query).expect("permissive");
+    let strict = run_query_over(value(), mode(true), query).expect("strict");
+    assert_eq!(permissive, strict, "`{query}` differs between modes");
+    let Value::Bag(bag) = permissive else {
+        panic!("`{query}` gave {permissive}");
+    };
+    let mut rows: Vec<String> = bag.into_iter().map(|v| v.to_string()).collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn all_and_keep_with_path_modes() {
+    // §10.5 SR 2 and §10.4 SR 6: `ALL TRAIL` is `TRAIL`, `KEEP TRAIL` gives each path pattern
+    // TRAIL, and a path pattern's own mode still applies inside KEEP's.
+    let q = |pattern: &str| format!("SELECT * FROM (g MATCH {pattern})");
+    let path = "(x WHERE x.id = 'a') -[e]-{1,3} (y)";
+    let trail = sorted_rows(&q(&format!("TRAIL {path}")));
+    let simple = sorted_rows(&q(&format!("SIMPLE {path}")));
+    assert_eq!(sorted_rows(&q(&format!("ALL TRAIL {path}"))), trail);
+    assert_eq!(sorted_rows(&q(&format!("{path} KEEP TRAIL"))), trail);
+    assert_eq!(
+        sorted_rows(&q(&format!("SIMPLE {path} KEEP SIMPLE"))),
+        simple
+    );
+    // Both modes hold: fewer rows than either alone, and exactly the rows both keep.
+    let both = sorted_rows(&q(&format!("TRAIL {path} KEEP SIMPLE")));
+    let common: Vec<String> = trail
+        .iter()
+        .filter(|r| simple.contains(r))
+        .cloned()
+        .collect();
+    assert_eq!(both, common);
+    assert!(
+        both.len() < trail.len() && both.len() < simple.len(),
+        "{both:?}"
+    );
+    assert_eq!(
+        sorted_rows(&q(&format!("SIMPLE {path} KEEP TRAIL"))),
+        common
+    );
+}
+
 #[test]
 fn a_hand_built_selective_plan_is_refused() {
     // Evaluation planning checks a selective path pattern too: one outside a graph pattern,
@@ -2259,7 +2324,7 @@ fn a_hand_built_selective_plan_is_refused() {
     let selective = "SELECT * FROM (g MATCH ANY SHORTEST (a) -[e]->* (b))";
     let two = "SELECT * FROM (g MATCH ANY SHORTEST (a) -[e]->* (b), (b) -> (c))";
     type Edit = fn(&mut PathPatternMatch);
-    let edits: [(&str, Edit, &str); 3] = [
+    let edits: [(&str, Edit, &str); 4] = [
         (
             selective,
             |p| {
@@ -2290,6 +2355,22 @@ fn a_hand_built_selective_plan_is_refused() {
                 }
             },
             "invalid graph path plan: path pattern 1 has a search prefix under DIFFERENT EDGES with other path patterns",
+        ),
+        (
+            selective,
+            |p| {
+                if let PathPatternMatch::Graph(g) = p {
+                    if let PathPatternMatch::Selective(_, root) = &mut g.patterns[0] {
+                        // The graph pattern's WHERE, moved onto the root, would filter before
+                        // selection.
+                        root.filter = std::mem::take(&mut g.filter);
+                        if matches!(root.filter, partiql_logical::graph::ValueFilter::Always) {
+                            root.filter = partiql_logical::graph::ValueFilter::Filter(vec![]);
+                        }
+                    }
+                }
+            },
+            "invalid graph path plan: path pattern 1 has a search prefix and a WHERE on its root",
         ),
     ];
     for strict in [false, true] {

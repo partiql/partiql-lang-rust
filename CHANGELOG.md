@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-ast-passes: the error for an unbounded quantifier also suggests `ANY SHORTEST` before the path pattern.
+- partiql-ast-passes: new errors for KEEP over a search prefix, DIFFERENT EDGES with a selective path pattern, and joins or references a selective path pattern does not allow ([#917](https://github.com/partiql/partiql-lang-rust/pull/917)).
 - *BREAKING* partiql-parser: an unquoted `json_value`, `json_query` or `json_exists` call whose second argument is a string literal followed by `)` or a clause is now the operator. Quote the name to call a function ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
 - *BREAKING* partiql-ast (EXPERIMENTAL): `JsonExpr` has new `Value`, `Query` and `Exists` variants for `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
 - *BREAKING* partiql-logical (EXPERIMENTAL): `JsonExpr` has new `Value`, `Query` and `Exists` variants. Their options are partiql-json types, which partiql-logical re-exports. A serialized plan may hold them, and `JsonExpr::validate` checks a deserialized one ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
@@ -91,7 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-logical-planner, partiql-logical: plan path search prefixes (`ANY`, `ANY SHORTEST`, `SHORTEST k GROUP` and the rest), `KEEP` and explicit `ALL`, as `PathPatternMatch::Selective`. Evaluation is not supported yet.
+- partiql-logical-planner, partiql-logical: plan path search prefixes such as `ANY SHORTEST` as `PathPatternMatch::Selective`, not evaluated yet. `KEEP` and explicit `ALL` with a path mode run ([#917](https://github.com/partiql/partiql-lang-rust/pull/917)).
 - partiql-vm: graph values (`ValueType::Graph`, now `#[non_exhaustive]`). `VmGraph::try_from_simple` and `to_simple` convert from and to `SimpleGraph`, sharing its topology ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
 - partiql-vm: graph values compare as in `partiql-eval`, structurally, for `=`, `DISTINCT`, `GROUP BY` and `ORDER BY`, where a graph sorts after a bag ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
 - partiql-value: `SimpleGraph::try_from_parts` builds a graph from a shared topology and its payloads, or fails with `GraphBuildError::PayloadCountMismatch` ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
