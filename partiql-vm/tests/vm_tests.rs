@@ -1888,3 +1888,21 @@ fn json_parse_is_an_unsupported_expression() {
         );
     }
 }
+
+// The VM doesn't run `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` yet, so it refuses the plan in both modes.
+#[test]
+fn json_query_operators_are_unsupported_expressions() {
+    for q in [
+        "JSON_VALUE('{}', 'lax $.a')",
+        "JSON_QUERY('{}', 'lax $.a' WITH WRAPPER)",
+        "JSON_EXISTS('{}', 'lax $.a')",
+    ] {
+        for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+            let err = error_in(q, mode);
+            assert!(
+                err.starts_with("compile: ") && err.contains("UnsupportedExpr"),
+                "{q}: {err}"
+            );
+        }
+    }
+}

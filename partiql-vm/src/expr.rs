@@ -2875,6 +2875,8 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             ValueExpr::GraphMatch(_graph_match_expr) => {
                 Err(EngineError::UnsupportedExpr(format!("{:?}", *expr)))
             }
+            // TODO: when this lowers `ValueExpr::Json`, call `JsonExpr::validate` on a plan that partiql-logical-planner
+            // didn't build, as for the legacy engine.
             _ => Err(EngineError::UnsupportedExpr(format!("{:?}", *expr))),
         }
     }
