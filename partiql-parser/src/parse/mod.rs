@@ -4891,6 +4891,10 @@ mod tests {
                 "JSON_EXISTS(<<CAST(x AS MAP<INT, MAP<INT, INT>>), 'a'>>, 'lax $')",
                 "JSON_VALUE(<<x IS MAP<INT, MAP<INT, INT>>, 1>>, 'lax $')",
                 "JSON_VALUE(<<CAST(m AS MAP<INT, INT>), 1>>, 'lax $')",
+                // A map type's comma outside any bracket is not the operator's either.
+                "JSON_VALUE(x IS MAP<INT, INT>, 'lax $')",
+                "JSON_EXISTS(x IS MAP<INT, MAP<INT, INT>>, 'lax $')",
+                "JSON_QUERY(x IS NOT MAP<INT, INT>, 'lax $' WITH WRAPPER)",
             ] {
                 json_op(q);
             }
