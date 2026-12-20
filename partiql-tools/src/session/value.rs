@@ -121,6 +121,22 @@ fn value_view_to_value(
                 .map_err(|e| RowConvertError(format!("Ion literal: {e}")))?;
             Value::from(variant)
         }
+        ValueType::Graph => {
+            let graph = view.get_graph().map_err(scalar_err)?;
+            let graph = graph
+                .as_value()
+                .ok_or_else(|| {
+                    RowConvertError("a graph from an external store cannot be shown yet".into())
+                })?
+                .to_simple()
+                .map_err(scalar_err)?;
+            Value::from(partiql_value::Graph::Simple(std::rc::Rc::new(graph)))
+        }
+        _ => {
+            return Err(RowConvertError(
+                "a value of a type pqlite cannot show yet".to_string(),
+            ))
+        }
     })
 }
 
