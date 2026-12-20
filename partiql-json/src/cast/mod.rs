@@ -16,12 +16,14 @@
 //!   `IllegalArgumentException`.
 //! - An exponent that PLK's `setScale` can't apply, such as `'1d2147483647'` cast to INT, is
 //!   [`CastError::OutOfRange`], or zero when the number is below one. PLK throws `ArithmeticException`.
-//! - A scalar of a kind this version doesn't know, from a newer `partiql-json-item`, is [`CastError::Internal`] for
-//!   every type. PLK has a fixed set of kinds, so it has no such case: its `textOf` throws for an unknown source,
-//!   and its BOOLEAN and numeric branches call it undefined. INTERNAL_ERROR keeps `ON ERROR` from taking a missing
-//!   implementation for a cast rule.
 //! - A DECIMAL result whose unscaled value needs more than 96 bits is [`CastError::OutOfRange`], because PartiQL
 //!   Rust's DECIMAL can't hold it. PLK returns it.
+//!
+//! One more case can't be in the golden test, because no SQL/JSON item of this version has it. A scalar of a kind
+//! this version doesn't know, from a newer `partiql-json-item`, is [`CastError::Internal`] for every type. PLK has
+//! a fixed set of kinds, so it has no such case: its `textOf` throws for an unknown source, and its BOOLEAN and
+//! numeric branches call it undefined. INTERNAL_ERROR keeps `ON ERROR` from taking a missing implementation for a
+//! cast rule.
 //!
 //! # Known PLK bugs that are ported
 //!

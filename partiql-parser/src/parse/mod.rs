@@ -4701,6 +4701,430 @@ mod tests {
         }
     }
 
+    // `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` (SQL:2023 §6.28, §6.35 and §8.23), ported from
+    // PLK's `PartiQLParserJsonQueryOperatorTests`, and the words staying names.
+    mod json_query_operators {
+        use super::*;
+
+        /// The query operator parsed from `q`.
+        fn json_op(q: &str) -> ast::JsonExpr {
+            match parse_expr(q) {
+                ast::Expr::Json(j) => j.node,
+                other => panic!("{q}: not a JSON operator: {other:?}"),
+            }
+        }
+
+        fn json_value(q: &str) -> ast::JsonValue {
+            match json_op(q) {
+                ast::JsonExpr::Value(v) => v,
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        fn json_query(q: &str) -> ast::JsonQuery {
+            match json_op(q) {
+                ast::JsonExpr::Query(v) => v,
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        fn json_exists(q: &str) -> ast::JsonExists {
+            match json_op(q) {
+                ast::JsonExpr::Exists(v) => v,
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+
+        fn is_var(e: &ast::Expr, name: &str) -> bool {
+            matches!(e, ast::Expr::VarRef(v) if v.node.name.value == name)
+        }
+
+        fn is_int(e: &ast::Expr, n: i64) -> bool {
+            matches!(e, ast::Expr::Lit(l) if l.node == ast::Lit::Int64Lit(n))
+        }
+
+        #[test]
+        fn json_value_forms() {
+            let v = json_value("JSON_VALUE(p, 'lax $.a')");
+            assert!(is_var(&v.common.input, "p"));
+            assert_eq!(v.common.path, "lax $.a");
+            assert!(!v.common.input_format_json && v.common.passing.is_empty());
+            assert!(v.returning.is_none() && v.on_empty.is_none() && v.on_error.is_none());
+
+            let v = json_value(
+                "json_value(p FORMAT JSON, 'lax $.a[$i]' PASSING 1 AS i RETURNING INT DEFAULT 0 ON EMPTY NULL ON ERROR)",
+            );
+            assert!(v.common.input_format_json);
+            assert_eq!(v.common.path, "lax $.a[$i]");
+            let [arg] = v.common.passing.as_slice() else {
+                panic!("{v:?}");
+            };
+            assert!(is_int(&arg.value, 1) && !arg.format_json && arg.name.value == "i");
+            assert!(v.returning.is_some());
+            assert!(
+                matches!(&v.on_empty, Some(ast::JsonValueBehavior::Default(e)) if is_int(e, 0))
+            );
+            assert_eq!(v.on_error, Some(ast::JsonValueBehavior::Null));
+        }
+
+        #[test]
+        fn json_query_with_every_clause() {
+            let q = json_query(
+                "JSON_QUERY(p, 'lax $.a' PASSING p FORMAT JSON AS \"Q\" RETURNING STRING FORMAT JSON \
+                 OMIT QUOTES ON SCALAR STRING EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR)",
+            );
+            let [arg] = q.common.passing.as_slice() else {
+                panic!("{q:?}");
+            };
+            assert!(arg.format_json && arg.name.value == "Q");
+            assert_eq!(arg.name.case, ast::CaseSensitivity::CaseSensitive);
+            assert!(q.returning.is_some() && q.returning_format_json);
+            assert_eq!(q.wrapper, None);
+            assert_eq!(q.quotes, Some(ast::JsonQuotes::Omit));
+            assert_eq!(q.on_empty, Some(ast::JsonQueryBehavior::EmptyArray));
+            assert_eq!(q.on_error, Some(ast::JsonQueryBehavior::EmptyObject));
+        }
+
+        #[test]
+        fn json_query_wrappers() {
+            use ast::JsonWrapper as W;
+            for (clause, wrapper) in [
+                ("WITHOUT WRAPPER", W::Without),
+                ("WITHOUT ARRAY WRAPPER", W::Without),
+                ("WITH WRAPPER", W::Unconditional),
+                ("WITH ARRAY WRAPPER", W::Unconditional),
+                ("WITH UNCONDITIONAL ARRAY WRAPPER", W::Unconditional),
+                ("WITH UNCONDITIONAL WRAPPER", W::Unconditional),
+                ("WITH CONDITIONAL WRAPPER", W::Conditional),
+                ("with conditional array wrapper", W::Conditional),
+            ] {
+                let q = json_query(&format!("JSON_QUERY(p, 'lax $' {clause})"));
+                assert_eq!(q.wrapper, Some(wrapper), "{clause}");
+            }
+            let q = json_query("JSON_QUERY(p, 'lax $' WITHOUT WRAPPER KEEP QUOTES)");
+            assert_eq!(q.quotes, Some(ast::JsonQuotes::Keep));
+        }
+
+        #[test]
+        fn json_exists_forms() {
+            use ast::JsonExistsBehavior as B;
+            assert_eq!(json_exists("JSON_EXISTS(p, 'lax $.a')").on_error, None);
+            for (clause, behavior) in [
+                ("TRUE", B::True),
+                ("FALSE", B::False),
+                ("UNKNOWN", B::Unknown),
+                ("ERROR", B::Error),
+            ] {
+                let e = json_exists(&format!("JSON_EXISTS(p, 'lax $' {clause} ON ERROR)"));
+                assert_eq!(e.on_error, Some(behavior), "{clause}");
+            }
+        }
+
+        // The path literal's escapes are decoded, as for any string literal.
+        #[test]
+        fn the_path_is_unescaped() {
+            let e = json_exists(r#"JSON_EXISTS(p, 'lax $.a ? (@ == "it''s")' UNKNOWN ON ERROR)"#);
+            assert_eq!(e.common.path, r#"lax $.a ? (@ == "it's")"#);
+        }
+
+        // The operator spans its name to its `)`.
+        #[test]
+        fn location() {
+            let q = "JSON_VALUE(p, 'lax $' NULL ON ERROR)";
+            let parsed = parse_partiql(q).unwrap();
+            let ast::Statement::Query(top) = &parsed.statements[0].node else {
+                panic!("{q}");
+            };
+            let ast::QuerySet::Expr(e) = &top.query.node.set.node else {
+                panic!("{q}");
+            };
+            let ast::Expr::Json(j) = e.as_ref() else {
+                panic!("{q}: {e:?}");
+            };
+            let loc = parsed.locations.get(&j.id).expect("a location");
+            assert_eq!((loc.start.0.to_usize(), loc.end.0.to_usize()), (0, q.len()));
+        }
+
+        // The words after the path stay names where an expression or a name goes.
+        #[test]
+        fn clause_words_in_expressions() {
+            let v = json_value(
+                "JSON_VALUE(error, 'lax $' PASSING passing AS returning, empty || error AS default \
+                 DEFAULT error ON EMPTY DEFAULT unknown ON ERROR)",
+            );
+            assert!(is_var(&v.common.input, "error"));
+            assert!(is_var(&v.common.passing[0].value, "passing"));
+            assert_eq!(v.common.passing[0].name.value, "returning");
+            assert_eq!(v.common.passing[1].name.value, "default");
+            assert!(
+                matches!(&v.on_empty, Some(ast::JsonValueBehavior::Default(e)) if is_var(e, "error"))
+            );
+            assert!(
+                matches!(&v.on_error, Some(ast::JsonValueBehavior::Default(e)) if is_var(e, "unknown"))
+            );
+            let v = json_value(
+                "JSON_VALUE(p, 'lax $' DEFAULT x || 'y' ON EMPTY DEFAULT NULL ON ERROR)",
+            );
+            assert!(
+                matches!(&v.on_empty, Some(ast::JsonValueBehavior::Default(e)) if matches!(**e, ast::Expr::BinOp(_)))
+            );
+            assert!(
+                matches!(&v.on_error, Some(ast::JsonValueBehavior::Default(e)) if matches!(**e, ast::Expr::Lit(_)))
+            );
+            let v = json_value(
+                "JSON_VALUE(p, 'lax $' PASSING a > returning AS v, b > default AS w, c >= error AS x)",
+            );
+            assert_eq!(v.common.passing.len(), 3);
+            assert!(matches!(&*v.common.passing[0].value, ast::Expr::BinOp(_)));
+            assert!(matches!(&*v.common.passing[1].value, ast::Expr::BinOp(_)));
+            // A comma inside a constructor is not the operator's.
+            for q in [
+                "JSON_VALUE([1, 2], 'lax $[0]')",
+                "JSON_QUERY({'a': 1, 'b': 2}, 'lax $.a')",
+                "JSON_EXISTS(<<1, 2>>, 'lax $')",
+                "JSON_EXISTS(f(1, 2), 'lax $')",
+                "JSON_VALUE(p, 'lax $' PASSING [1, 2] AS v, {'a': 1, 'b': [3, 4]} AS w, <<5, 6>> AS x)",
+                "JSON_VALUE(p, 'lax $' RETURNING DECIMAL(5, 2) DEFAULT [1, 2] ON EMPTY)",
+                // `>>` closing a nested MAP type opened no `<<`.
+                "JSON_VALUE(<<p>>, 'lax $' RETURNING MAP<STRING, MAP<STRING, INT>> NULL ON EMPTY)",
+                "JSON_EXISTS(<<CAST(x AS MAP<INT, MAP<INT, INT>>), 2>>, 'lax $')",
+                "JSON_EXISTS(<<CAST(x AS MAP<INT, MAP<INT, INT>>), 'a'>>, 'lax $')",
+                "JSON_VALUE(<<x IS MAP<INT, MAP<INT, INT>>, 1>>, 'lax $')",
+                "JSON_VALUE(<<CAST(m AS MAP<INT, INT>), 1>>, 'lax $')",
+                // A map type's comma outside any bracket is not the operator's either.
+                "JSON_VALUE(x IS MAP<INT, INT>, 'lax $')",
+                "JSON_EXISTS(x IS MAP<INT, MAP<INT, INT>>, 'lax $')",
+                "JSON_QUERY(x IS NOT MAP<INT, INT>, 'lax $' WITH WRAPPER)",
+            ] {
+                json_op(q);
+            }
+            // `CASE ... END` ends an operand, so `FORMAT JSON` may follow it.
+            let q = json_query("JSON_QUERY(CASE WHEN b THEN x ELSE y END FORMAT JSON, 'lax $')");
+            assert!(q.common.input_format_json);
+            let v = json_value(
+                "JSON_VALUE(p, 'lax $' PASSING CASE WHEN b THEN x END FORMAT JSON AS v)",
+            );
+            assert!(v.common.passing[0].format_json);
+            let q = json_query("JSON_QUERY(format, 'lax $' PASSING omit AS quotes)");
+            assert!(is_var(&q.common.input, "format"));
+            assert!(is_var(&q.common.passing[0].value, "omit"));
+        }
+
+        // The `RETURNING` type is any cast target.
+        #[test]
+        fn returning_types() {
+            for ty in [
+                "INT",
+                "DECIMAL(5, 2)",
+                "VARCHAR(10)",
+                "CHAR VARYING(3)",
+                "DOUBLE PRECISION",
+                "TIME(3)",
+                "TIME WITH TIME ZONE",
+                "TIMESTAMP WITH TIME ZONE",
+                "TIMESTAMP(6) WITHOUT TIME ZONE",
+                "DATE",
+                "STRING",
+                "JSON",
+                "CLOB(5)",
+                "INTERVAL DAY",
+                "BAG",
+            ] {
+                let v = json_value(&format!(
+                    "JSON_VALUE(p, 'lax $' RETURNING {ty} NULL ON EMPTY)"
+                ));
+                assert!(v.returning.is_some(), "{ty}");
+                assert_eq!(v.on_empty, Some(ast::JsonValueBehavior::Null), "{ty}");
+            }
+            let q = json_query("JSON_QUERY(p, 'lax $' RETURNING VARCHAR(10) KEEP QUOTES)");
+            assert!(q.returning.is_some() && !q.returning_format_json);
+            let q = json_query(
+                "JSON_QUERY(p, 'lax $' RETURNING TIMESTAMP WITH TIME ZONE WITH WRAPPER)",
+            );
+            assert_eq!(q.wrapper, Some(ast::JsonWrapper::Unconditional));
+        }
+
+        // PLK's printsBackToTheSameAst.
+        #[test]
+        fn round_trip() {
+            for q in [
+                r#"JSON_VALUE(p, 'lax $.a' PASSING 1 AS i, 'x' FORMAT JSON AS "S" RETURNING DECIMAL(5, 2) DEFAULT 1.5 ON EMPTY ERROR ON ERROR)"#,
+                "JSON_QUERY(p, 'strict $.a' WITH CONDITIONAL ARRAY WRAPPER NULL ON EMPTY EMPTY ARRAY ON ERROR)",
+                "JSON_QUERY(p, 'lax $.a' RETURNING VARCHAR(10) KEEP QUOTES)",
+                r#"JSON_EXISTS(p, 'lax $.a ? (@ == "it''s")' UNKNOWN ON ERROR)"#,
+                "JSON_VALUE(p, 'lax $' NULL ON EMPTY DEFAULT -1 ON ERROR)",
+                "JSON_VALUE(p, 'lax $' ERROR ON EMPTY NULL ON ERROR)",
+                "JSON_VALUE(p, 'lax $' DEFAULT x || 'y' ON EMPTY DEFAULT NULL ON ERROR)",
+                "JSON_QUERY(p, 'lax $' WITHOUT WRAPPER OMIT QUOTES ON SCALAR STRING ERROR ON EMPTY EMPTY OBJECT ON ERROR)",
+                "JSON_QUERY(p, 'lax $' WITH UNCONDITIONAL ARRAY WRAPPER EMPTY OBJECT ON EMPTY NULL ON ERROR)",
+                "JSON_QUERY(p, 'lax $' PASSING x AS a, y FORMAT JSON AS b RETURNING CLOB(5) EMPTY ARRAY ON EMPTY ERROR ON ERROR)",
+                "JSON_QUERY(p FORMAT JSON, 'lax $' RETURNING STRING FORMAT JSON)",
+                "JSON_VALUE(p, 'lax $' RETURNING TIMESTAMP WITH TIME ZONE)",
+                "JSON_VALUE(p, 'lax $' RETURNING CHAR VARYING(3))",
+                "JSON_EXISTS(p, 'lax $' TRUE ON ERROR)",
+                "JSON_EXISTS(p, 'lax $' FALSE ON ERROR)",
+                "JSON_EXISTS(p, 'lax $' ERROR ON ERROR)",
+                "JSON_EXISTS(p, 'lax $' PASSING 1 AS a)",
+                "JSON_EXISTS(JSON_QUERY(p, 'lax $.a'), 'lax $.b' PASSING JSON_VALUE(q, 'lax $') AS v)",
+                "json_value(p, x)",
+                r#""json_value"(p, 'lax $')"#,
+                "JSON_EXISTS(p, 'lax $', 1)",
+            ] {
+                assert_round_trip(q);
+            }
+        }
+
+        // A call that hand-built code gives an unquoted operator name and a literal second
+        // argument prints the name quoted, so it reads back as the call.
+        #[test]
+        fn a_shadowed_call_prints_quoted() {
+            use partiql_common::pretty::ToPretty;
+            let mut expr = parse_expr(r#""JSON_EXISTS"(p, 'lax $')"#);
+            let ast::Expr::Call(c) = &mut expr else {
+                panic!("{expr:?}");
+            };
+            c.node.func_name.case = ast::CaseSensitivity::CaseInsensitive;
+            let printed = expr.to_pretty_string(80).unwrap();
+            assert_eq!(printed, r#""json_exists"(p, 'lax $')"#);
+            assert!(matches!(parse_expr(&printed), ast::Expr::Call(_)));
+            // With a third argument the call can't read as the operator, so the name stays unquoted.
+            let printed = parse_expr("JSON_EXISTS(p, 'lax $', 1)")
+                .to_pretty_string(80)
+                .unwrap();
+            assert_eq!(printed, "JSON_EXISTS(p, 'lax $', 1)");
+        }
+
+        // PLK's theNewWordsAreStillNames, with every word.
+        #[test]
+        fn the_words_are_still_names() {
+            for name in [
+                "json_value",
+                "json_query",
+                "json_exists",
+                "passing",
+                "returning",
+                "wrapper",
+                "conditional",
+                "unconditional",
+                "omit",
+                "quotes",
+                "scalar",
+                "empty",
+                "error",
+                "object",
+                "array",
+                "unknown",
+                "default",
+            ] {
+                assert!(is_var(&parse_expr(name), name), "{name}");
+            }
+            for q in [
+                "SELECT t.error, t.empty AS object FROM t AS passing",
+                "SELECT 1 AS returning, 2 AS wrapper, 3 AS quotes FROM t AS omit",
+                "SELECT json_value.a FROM json_value",
+                "INSERT INTO json_value (SELECT * FROM t)",
+                "WITH json_query (a) AS (SELECT a FROM t) SELECT * FROM json_query",
+                "SELECT x FROM t WHERE x.error IS NULL",
+                "SELECT * FROM a JOIN b ON empty",
+                "SELECT * FROM a JOIN b ON error",
+            ] {
+                parse!(q);
+            }
+        }
+
+        // PLK's anotherShapeIsAnOrdinaryCall.
+        #[test]
+        fn another_shape_is_an_ordinary_call() {
+            for q in [
+                "JSON_VALUE(p, x)",
+                "JSON_VALUE(p)",
+                "JSON_QUERY()",
+                "JSON_EXISTS(p, 'lax $', 1)",
+                "JSON_EXISTS(p, 1, 'lax $')",
+                "JSON_VALUE(a, b, 'x')",
+                "JSON_EXISTS(p, 'a', 'b')",
+                "JSON_VALUE(p, 'lax ' || '$.a')",
+                "json_exists('{}', CAST('lax $' AS STRING))",
+                r#""json_value"(p, 'lax $')"#,
+                "JSON_QUERY(SELECT a FROM t)",
+            ] {
+                assert!(matches!(parse_expr(q), ast::Expr::Call(_)), "{q}");
+            }
+        }
+
+        // PLK's malformedOperatorsAreSyntaxErrors.
+        #[test]
+        fn malformed_operators_are_syntax_errors() {
+            for q in [
+                "JSON_VALUE(p, 'lax $' NULL ON ERROR NULL ON EMPTY)",
+                "JSON_VALUE(p, 'lax $' EMPTY ARRAY ON EMPTY)",
+                "JSON_QUERY(p, 'lax $' WITH WRAPPER OMIT QUOTES)",
+                "JSON_QUERY(p, 'lax $' WITH CONDITIONAL WRAPPER KEEP QUOTES)",
+                "JSON_QUERY(p, 'lax $' OMIT QUOTES WITH WRAPPER)",
+                "JSON_QUERY(p, 'lax $' DEFAULT 1 ON EMPTY)",
+                "JSON_EXISTS(p, 'lax $' NULL ON ERROR)",
+                "JSON_EXISTS(p, 'lax $' TRUE ON EMPTY)",
+                "JSON_VALUE(p, 'lax $' PASSING 1)",
+                "JSON_VALUE(p, 'lax $' RETURNING)",
+                "JSON_VALUE(p, 'lax $' DEFAULT ON EMPTY)",
+                "JSON_VALUE(p, 'lax $' error)",
+                "JSON_QUERY(p, 'lax $' WITH WRAPPER WITH WRAPPER)",
+                "JSON_QUERY(p, 'lax $' RETURNING STRING FORMAT JSON FORMAT JSON)",
+                "JSON_EXISTS(p, 'lax $' PASSING 1 AS a AS b)",
+                "JSON_VALUE(p, 'lax $'",
+            ] {
+                let err = parse_partiql(q).expect_err(q);
+                assert!(
+                    err.errors.iter().all(|e| matches!(
+                        e,
+                        ParseError::UnexpectedToken(_)
+                            | ParseError::UnexpectedEndOfInput(_)
+                            | ParseError::SyntaxError(_)
+                    )),
+                    "{q}: {:?}",
+                    err.errors
+                );
+            }
+        }
+
+        // The quotes clause after a WITH wrapper is located at the quotes clause.
+        #[test]
+        fn quotes_after_a_with_wrapper_is_located() {
+            let q = "JSON_QUERY(p, 'lax $' WITH WRAPPER OMIT QUOTES)";
+            let err = parse_partiql(q).expect_err(q);
+            let at = q.find("OMIT").unwrap();
+            assert!(
+                matches!(err.errors.as_slice(), [ParseError::UnexpectedToken(t)]
+                    if t.location.start.0.to_usize() == at),
+                "{:?}",
+                err.errors
+            );
+        }
+
+        // Nested operators join at each level, and inside special forms.
+        #[test]
+        fn nesting() {
+            let v = json_value(
+                "JSON_VALUE(JSON_QUERY(p, 'lax $.a' WITH WRAPPER), 'lax $[0]' \
+                 PASSING JSON_EXISTS(q, 'lax $' TRUE ON ERROR) AS b RETURNING BOOLEAN NULL ON EMPTY)",
+            );
+            assert!(matches!(&*v.common.input, ast::Expr::Json(_)));
+            assert!(matches!(&*v.common.passing[0].value, ast::Expr::Json(_)));
+            for q in [
+                "CAST(JSON_VALUE(p, 'lax $' RETURNING INT) AS STRING)",
+                "SUBSTRING(JSON_QUERY(p, 'lax $' OMIT QUOTES) FROM 1)",
+                "SELECT JSON_VALUE(t.doc, 'lax $.a' DEFAULT 'none' ON EMPTY) AS a FROM t WHERE JSON_EXISTS(t.doc, 'lax $.a')",
+                "JSON(JSON_QUERY(p, 'lax $') WITH UNIQUE KEYS)",
+                "JSON_QUERY(JSON(p WITH UNIQUE), 'lax $')",
+                "JSON_VALUE((SELECT VALUE x FROM t), 'lax $')",
+                "JSON_VALUE(p, 'lax $' DEFAULT (SELECT VALUE 1 FROM t AS u JOIN v ON error) ON EMPTY)",
+            ] {
+                let printed = format!("{:?}", parse!(q));
+                assert!(printed.contains("Json"), "{q}");
+            }
+        }
+    }
+
     // `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` (SQL:2023 §6.40), ported from
     // PLK's `PartiQLParserJsonParseTests`, and the words staying names.
     mod json {
