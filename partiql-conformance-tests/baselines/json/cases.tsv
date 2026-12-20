@@ -2,15 +2,15 @@ file	name	mode	assert	plk	plk_code	plk_phase	legacy	vm	note
 eval/primitives/json/accessor.ion	json accessor member steps	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor member steps	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor unquoted key matches exact case	permissive	success	fail	-	-	pass	fail	plr-accidental
-eval/primitives/json/accessor.ion	json accessor unquoted key matches exact case	strict	success	fail	-	-	pass	fail	plr-accidental
+eval/primitives/json/accessor.ion	json accessor unquoted key matches exact case	strict	success	fail	-	-	fail	fail	plk-parity-drop
 eval/primitives/json/accessor.ion	json accessor quoted key	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor quoted key	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor no member gives NULL in both modes	permissive	success	fail	-	-	pass	fail	plr-accidental
-eval/primitives/json/accessor.ion	json accessor no member gives NULL in both modes	strict	success	fail	-	-	pass	fail	plr-accidental
+eval/primitives/json/accessor.ion	json accessor no member gives NULL in both modes	strict	success	fail	-	-	fail	fail	plk-parity-drop
 eval/primitives/json/accessor.ion	json accessor bracket key	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor bracket key	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor bracket key matches exact case	permissive	success	fail	-	-	pass	fail	plr-accidental
-eval/primitives/json/accessor.ion	json accessor bracket key matches exact case	strict	success	fail	-	-	pass	fail	plr-accidental
+eval/primitives/json/accessor.ion	json accessor bracket key matches exact case	strict	success	fail	-	-	fail	fail	plk-parity-drop
 eval/primitives/json/accessor.ion	json accessor bracket key from a CAST	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor bracket key from a CAST	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor array step	permissive	success	fail	-	-	fail	fail	-
@@ -18,11 +18,11 @@ eval/primitives/json/accessor.ion	json accessor array step	strict	success	fail	-
 eval/primitives/json/accessor.ion	json accessor array step returns an object	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor array step returns an object	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor index out of range gives NULL	permissive	success	fail	-	-	pass	fail	plr-accidental
-eval/primitives/json/accessor.ion	json accessor index out of range gives NULL	strict	success	fail	-	-	pass	fail	plr-accidental
+eval/primitives/json/accessor.ion	json accessor index out of range gives NULL	strict	success	fail	-	-	fail	fail	plk-parity-drop
 eval/primitives/json/accessor.ion	json accessor index from an expression	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor index from an expression	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor index that is not a number gives NULL	permissive	success	fail	-	-	pass	fail	plr-accidental
-eval/primitives/json/accessor.ion	json accessor index that is not a number gives NULL	strict	success	fail	-	-	pass	fail	plr-accidental
+eval/primitives/json/accessor.ion	json accessor index that is not a number gives NULL	strict	success	fail	-	-	fail	fail	plk-parity-drop
 eval/primitives/json/accessor.ion	json accessor lax member step on an array	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor lax member step on an array	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor lax array step on a non-array	permissive	success	fail	-	-	fail	fail	-
@@ -34,7 +34,7 @@ eval/primitives/json/accessor.ion	json accessor SQL/JSON null member IS NULL is 
 eval/primitives/json/accessor.ion	json accessor on a NULL of type JSON	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor on a NULL of type JSON	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor a string is not parsed	permissive	success	pass	-	-	pass	pass	target
-eval/primitives/json/accessor.ion	json accessor a string is not parsed	strict	fail	pass	TYPE_UNEXPECTED	runtime	fail	fail	target
+eval/primitives/json/accessor.ion	json accessor a string is not parsed	strict	fail	pass	TYPE_UNEXPECTED	runtime	pass	fail	target
 eval/primitives/json/accessor.ion	json accessor a repeated key with equal values	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor a repeated key with equal values	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor a step directly after JSON(...)	permissive	success	fail	-	-	fail	fail	-
@@ -42,11 +42,11 @@ eval/primitives/json/accessor.ion	json accessor a step directly after JSON(...)	
 eval/primitives/json/accessor.ion	json accessor a step directly after JSON_SCALAR(...)	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor a step directly after JSON_SCALAR(...)	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/accessor.ion	json accessor a step on a value whose type is not known follows each row	permissive	success	fail	-	-	pass	pass	plr-accidental
-eval/primitives/json/accessor.ion	json accessor a step on a value whose type is not known follows each row	strict	success	fail	-	-	pass	pass	plr-accidental
+eval/primitives/json/accessor.ion	json accessor a step on a value whose type is not known follows each row	strict	success	fail	-	-	fail	pass	plr-accidental
 eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known gives NULL	permissive	success	fail	-	-	pass	pass	plr-accidental
-eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known gives NULL	strict	success	fail	-	-	pass	pass	plr-accidental
+eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known gives NULL	strict	success	fail	-	-	fail	pass	plr-accidental
 eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known follows each row	permissive	success	fail	-	-	fail	fail	-
-eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known follows each row	strict	fail	pass	FEATURE_NOT_SUPPORTED	runtime	fail	fail	plk-refusal
+eval/primitives/json/accessor.ion	json accessor no member on a value whose type is not known follows each row	strict	fail	pass	FEATURE_NOT_SUPPORTED	runtime	pass	fail	plk-refusal,plr-accidental
 eval/primitives/json/clauses.ion	json FROM iterates an SQL/JSON array	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/clauses.ion	json FROM iterates an SQL/JSON array	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/clauses.ion	json FROM over a value that is not an array	permissive	success	pass	-	-	fail	fail	target

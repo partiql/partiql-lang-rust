@@ -184,8 +184,12 @@ fn casts_as_plk() {
         let (s, t, plk) = (f[0], f[1], f[2]);
         lines += 1;
         let expected = match differences.get(&(s.to_string(), t.to_string())) {
-            Some((plr, _)) => {
+            Some((plr, reason)) => {
                 used += 1;
+                assert_ne!(
+                    plr, plk,
+                    "{s} {t}: cast_differences.tsv says PLR differs from PLK ({reason}), but PLK now gives the same"
+                );
                 plr.as_str()
             }
             None => {

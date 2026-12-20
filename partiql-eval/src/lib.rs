@@ -2235,7 +2235,7 @@ mod tests {
 
     mod clause_from {
         use crate::eval::evaluable::{EvalScan, Evaluable};
-        use crate::eval::expr::{EvalGlobalVarRef, EvalPath, EvalPathComponent};
+        use crate::eval::expr::{BindEvalExpr, EvalGlobalVarRef, EvalPath, EvalPathComponent};
         use crate::eval::BasicContext;
         use partiql_catalog::context::SystemContext;
         use partiql_value::{bag, list, BindingsName, DateTime};
@@ -2329,8 +2329,10 @@ mod tests {
                     EvalPathComponent::Index(0),
                     EvalPathComponent::Key(BindingsName::CaseInsensitive("a".into())),
                 ],
-            };
-            let scan = EvalScan::new(Box::new(path_to_scalar), "x");
+            }
+            .bind::<false>(vec![])
+            .expect("path bind");
+            let scan = EvalScan::new(path_to_scalar, "x");
 
             let sys = SystemContext {
                 now: DateTime::from_system_now_utc(),
@@ -2357,8 +2359,10 @@ mod tests {
                     EvalPathComponent::Index(0),
                     EvalPathComponent::Key(BindingsName::CaseInsensitive("c".into())),
                 ],
-            };
-            let scan = EvalScan::new(Box::new(path_to_scalar), "x");
+            }
+            .bind::<false>(vec![])
+            .expect("path bind");
+            let scan = EvalScan::new(path_to_scalar, "x");
 
             let sys = SystemContext {
                 now: DateTime::from_system_now_utc(),

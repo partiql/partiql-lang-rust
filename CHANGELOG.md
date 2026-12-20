@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-eval: in STRICT mode, a path step that finds no value, graph property reads included, is now an error. A `(g MATCH ...)` group variable lists `MISSING`, not `NULL`, for an element with no payload ([#874](https://github.com/partiql/partiql-lang-rust/issues/874)).
 - *BREAKING* partiql-logical (EXPERIMENTAL): a new `ValueExpr::Json(JsonExpr)` holds `JSON(...)` as `JsonExpr::Parse(JsonParseExpr)`. A serialized plan may hold it ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
 - *BREAKING* partiql-ast-passes (EXPERIMENTAL): a new `AstTransformError::JsonTypeUnexpected` variant, whose `operator` field names the operator, such as `JSON(...)` ([#900](https://github.com/partiql/partiql-lang-rust/pull/900), [#906](https://github.com/partiql/partiql-lang-rust/pull/906)).
 - *BREAKING* partiql-eval (EXPERIMENTAL): a new `EvaluationError::Json(JsonError)` variant. It is fatal when the JSON error is ([#900](https://github.com/partiql/partiql-lang-rust/pull/900)).
@@ -25,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `GLabelId(pub Spur)` and `GLabels` are replaced by `GLabelId(u32)` and the topology's sorted label table (`labels`, `label_id`, `label_name`) ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - *BREAKING* partiql-value: `GElem` and `GElem::new` are removed. Read ids and labels through `GraphTopology`, and payloads through `SimpleGraph` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-value, partiql-eval: a graph index takes 8 bytes per step, not 16, and `partiql-eval` no longer keeps an index cache per match ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
+- partiql-eval: a `COUNT(*)` over a `GRAPH_TABLE` with literal columns counts the matches without building their rows, with the same graph work and errors.
 - partiql-value, partiql-eval: no longer depend on `lasso` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
 - partiql-logical: drops its unused `ion-rs` dependency.
 - *BREAKING* partiql-value: `PartialEq` and `Hash` on `DateTime`, and so on `Value`, follow its order: two `TIME WITH TIME ZONE` values at the same UTC time are now `==` whatever their offsets ([#876](https://github.com/partiql/partiql-lang-rust/issues/876)).
@@ -88,8 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-parser, partiql-ast: EXPERIMENTAL `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` parses and pretty-prints. `json`, `format`, `unique` and `keys` stay names ([#891](https://github.com/partiql/partiql-lang-rust/pull/891)).
 - partiql-json (EXPERIMENTAL): `JsonPath::evaluate` runs an SQL/JSON path in lax and strict mode, as partiql-lang-kotlin does, with a work budget and memory caps per call ([#907](https://github.com/partiql/partiql-lang-rust/pull/907)).
 - partiql-json (EXPERIMENTAL): the SQL/JSON path item methods, such as `.double()`, `.keyvalue()` and `.timestamp()`, as partiql-lang-kotlin runs them.
-- partiql-json (EXPERIMENTAL): `write` turns an SQL/JSON item into compact JSON text, as partiql-lang-kotlin writes it, doubles included ([#899](https://github.com/partiql/partiql-lang-rust/pull/899)).
-- partiql-json (EXPERIMENTAL): `cast::json_value_cast` casts an SQL/JSON scalar to a `RETURNING` type, a `SqlJsonType`, as partiql-lang-kotlin's `JSON_VALUE` does.
+- partiql-json (EXPERIMENTAL): `write` turns an SQL/JSON item into compact JSON text, as partiql-lang-kotlin writes it, doubles included ([#899](https://github.com/partiql/partiql-lang-rust/pull/899)), and `cast::json_value_cast` is the `RETURNING` cast of `JSON_VALUE` ([#905](https://github.com/partiql/partiql-lang-rust/pull/905)).
 - partiql-json-item (EXPERIMENTAL): a new crate that holds SQL/JSON items as a validated byte tape, with a builder, `==`, `Hash` and the `$json` Ion form as `Display`.
 - partiql-json-item (EXPERIMENTAL): `Ord` on SQL/JSON items, a canonical order that agrees with `==`. It is not an SQL order.
 - partiql-value: `GraphTopology` holds a graph's ids, labels, edge ends, adjacency index and order, built once per graph; read it with `SimpleGraph::topology()` ([#889](https://github.com/partiql/partiql-lang-rust/pull/889)).
