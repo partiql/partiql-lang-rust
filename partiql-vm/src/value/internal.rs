@@ -1,4 +1,5 @@
 use super::datetime::{Date, Time, Timestamp};
+use super::graph::GraphRef;
 use super::value_owned::{TupleFieldOwned, TupleOwned, ValueOwned};
 use crate::arena::Arena;
 use crate::error::{EngineError, Result};
@@ -40,6 +41,8 @@ pub(crate) enum ValueRef<'a> {
     Interval(partiql_value::Interval),
     /// Ion variant literal: (raw_bytes, type_name)
     Variant(&'a [u8], &'a str),
+    /// A graph, kept alive by the arena that made the reference.
+    Graph(GraphRef<'a>),
 }
 
 impl<'a> ValueRef<'a> {
@@ -96,6 +99,7 @@ impl<'a> ValueRef<'a> {
             ValueOwned::Variant(bytes, type_name) => {
                 ValueRef::Variant(bytes.as_slice(), type_name.as_str())
             }
+            ValueOwned::Graph(g) => ValueRef::Graph(g.as_ref()),
         }
     }
 
@@ -177,6 +181,7 @@ pub(crate) fn value_ref_to_owned(value: ValueRef<'_>) -> ValueOwned {
         ValueRef::Variant(bytes, type_name) => {
             ValueOwned::Variant(bytes.to_vec(), type_name.to_string())
         }
+        ValueRef::Graph(g) => ValueOwned::Graph(g.to_handle()),
     }
 }
 

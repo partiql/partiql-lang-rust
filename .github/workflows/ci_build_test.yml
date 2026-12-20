@@ -148,6 +148,21 @@ jobs:
           cargo test --target wasm32-wasip1 -p partiql-value --lib -- graph::
           cargo test --target wasm32-wasip1 -p partiql --test graph --test graph_quantifiers \
             --test graph_count --test graph_seed --test graph_people --test graph_bench_targets
+  # Miri checks the VM arena's unsafe code, which hands out references to graphs it owns.
+  # The nightly is pinned so that a new Miri cannot fail CI on its own.
+  miri:
+    name: Miri (partiql-vm arena and graph values)
+    runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@v4
+      - name: Rust Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-17
+          components: miri
+      - name: Cargo Miri Test
+        run: "cargo miri test -p partiql-vm --lib -- value::graph arena::"
 
   coverage:
     name: Code Coverage

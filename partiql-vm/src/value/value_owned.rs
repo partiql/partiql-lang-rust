@@ -1,4 +1,5 @@
 use super::datetime::{Date, Time, Timestamp};
+use super::graph::GraphHandle;
 use ordered_float::OrderedFloat;
 use rust_decimal::Decimal as RustDecimal;
 use std::fmt;
@@ -40,6 +41,8 @@ pub(crate) enum ValueOwned {
     Interval(partiql_value::Interval),
     /// Ion variant literal: (raw_bytes, type_name)
     Variant(Vec<u8>, String),
+    /// A graph, shared: a copy is an `Arc` clone.
+    Graph(GraphHandle),
 }
 
 impl fmt::Display for ValueOwned {
@@ -91,6 +94,7 @@ impl fmt::Display for ValueOwned {
                 let text = std::str::from_utf8(bytes).unwrap_or("<invalid utf8>");
                 write!(f, "Variant({type_name}::{text})")
             }
+            ValueOwned::Graph(g) => write!(f, "{g:?}"),
         }
     }
 }

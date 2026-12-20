@@ -941,3 +941,27 @@ fn nested_bag_payloads_sort_once_per_level() {
     assert_equal(&a, &b);
     assert_unequal(&a, &c);
 }
+
+/// A graph rebuilt from its own parts shares the topology and equals the original; a payload
+/// count that does not match the elements is an error.
+#[test]
+fn try_from_parts_shares_the_topology() {
+    let g = GraphBuilder::new()
+        .node("a", ["A"], Some(Value::from(1)))
+        .node("b", NO_LABELS, None)
+        .edge("e", "a", "b", ["E"], None, EdgeDirection::Directed)
+        .build()
+        .expect("a valid graph");
+    let rebuilt = SimpleGraph::try_from_parts(g.topology().clone(), g.payloads().into())
+        .expect("one payload per element");
+    assert!(Arc::ptr_eq(g.topology(), rebuilt.topology()));
+    let err = SimpleGraph::try_from_parts(g.topology().clone(), vec![None].into()).unwrap_err();
+    assert_eq!(Graph::from(g), Graph::from(rebuilt));
+    assert_eq!(
+        err,
+        GraphBuildError::PayloadCountMismatch {
+            elements: 3,
+            payloads: 1
+        }
+    );
+}

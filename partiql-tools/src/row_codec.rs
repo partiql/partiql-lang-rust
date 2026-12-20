@@ -242,14 +242,16 @@ fn write_value_from_view(
 ) -> Result<(), SerializeError> {
     check_encode_depth(depth)?;
     match view.get_type() {
-        // The row format has no tag for an interval; storing one is refused, not approximated.
-        ValueType::Interval => {
-            let prefix = match field_name {
-                Some(name) => format!("field '{name}'"),
-                None => "top-level value".to_string(),
+        // The row format has no tag for an interval or a graph (yet); storing one is refused,
+        // not approximated.
+        ty @ (ValueType::Interval | ValueType::Graph) => {
+            let prefix = location(field_name);
+            let what = match ty {
+                ValueType::Interval => "an interval value",
+                _ => "a graph value",
             };
             return Err(SerializeError::Unsupported(format!(
-                "{prefix}: an interval value cannot be stored"
+                "{prefix}: {what} cannot be stored"
             )));
         }
         ValueType::Null => {
@@ -284,10 +286,7 @@ fn write_value_from_view(
             let s = view.get_str().expect("string view");
             let sb = s.as_bytes();
             if sb.len() > MAX_STRING_LEN as usize {
-                let prefix = match field_name {
-                    Some(name) => format!("field '{name}'"),
-                    None => "top-level value".to_string(),
-                };
+                let prefix = location(field_name);
                 return Err(SerializeError::Unsupported(format!(
                     "{prefix}: string length {} bytes exceeds MAX_STRING_LEN ({})",
                     sb.len(),
@@ -303,10 +302,7 @@ fn write_value_from_view(
             buf.push(TAG_BYTES);
             let b = view.get_bytes().expect("bytes view");
             if b.len() > MAX_BYTES_LEN as usize {
-                let prefix = match field_name {
-                    Some(name) => format!("field '{name}'"),
-                    None => "top-level value".to_string(),
-                };
+                let prefix = location(field_name);
                 return Err(SerializeError::Unsupported(format!(
                     "{prefix}: bytes length {} exceeds MAX_BYTES_LEN ({})",
                     b.len(),
@@ -337,16 +333,28 @@ fn write_value_from_view(
         ValueType::List => write_list_or_bag_via_view(view, TAG_LIST, "list", depth + 1, buf)?,
         ValueType::Bag => write_list_or_bag_via_view(view, TAG_BAG, "bag", depth + 1, buf)?,
         ValueType::Variant => {
-            let prefix = match field_name {
-                Some(name) => format!("field '{name}'"),
-                None => "top-level value".to_string(),
-            };
+            let prefix = location(field_name);
             return Err(SerializeError::Unsupported(format!(
                 "{prefix}: an Ion literal (variant) value cannot be stored yet"
             )));
         }
+        // A type a newer VM adds, which the row format has no tag for
+        _ => {
+            let prefix = location(field_name);
+            return Err(SerializeError::Unsupported(format!(
+                "{prefix}: a value of this type cannot be stored"
+            )));
+        }
     }
     Ok(())
+}
+
+/// Where a value that cannot be stored is, for an error: `field 'g'` or `top-level value`.
+fn location(field_name: Option<&str>) -> String {
+    match field_name {
+        Some(name) => format!("field '{name}'"),
+        None => "top-level value".to_string(),
+    }
 }
 
 /// A time's or timestamp's payload.
