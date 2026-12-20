@@ -180,12 +180,25 @@ fn seeds_on_two_heads_share_one_read() {
 #[test]
 fn a_seeded_head_in_strict_mode_raises_the_scans_errors() {
     // Node 7 has no `id`: the scan raises an error in strict mode, and so does the seed.
+    // The first run scans and the second builds the index, so the later runs ask the index.
     let g = mixed_graph();
     let query = count("(a WHERE a.id = 3) -[:E]-> (b)", "1 AS k");
-    let (strict, _) = run(&plan(&query, true).0, &g, usize::MAX);
-    assert!(strict.is_err(), "{strict:?}");
-    let (permissive, _) = run(&plan(&query, false).0, &g, usize::MAX);
-    assert!(permissive.is_ok(), "{permissive:?}");
+    let (strict_plan, _) = plan(&query, true);
+    for _ in 0..3 {
+        let (strict, _) = run(&strict_plan, &g, usize::MAX);
+        let errors = strict.expect_err("strict mode raises an error");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("path step `.id` found no value")),
+            "{errors:?}"
+        );
+    }
+    let (permissive_plan, _) = plan(&query, false);
+    for _ in 0..3 {
+        let (permissive, _) = run(&permissive_plan, &g, usize::MAX);
+        assert!(permissive.is_ok(), "{permissive:?}");
+    }
 }
 
 #[test]
@@ -199,6 +212,8 @@ fn an_equality_seeds_when_the_other_conjuncts_cannot_fail() {
             "(a IS LABELED A OR PROPERTY_EXISTS(a, w)) AND a.id = 'eleven'",
             "ELEMENT_ID(a) = 'n3' AND (PROPERTY_EXISTS(a, id) OR NULL)",
             "a.id = 7 AND (MISSING OR ELEMENT_ID(a) = 'n7')",
+            "a.id = 3 AND NOT MISSING",
+            "a.id = 3 AND NOT NULL",
         ] {
             same_shapes(seed, &format!("({seed}) = TRUE"), &graph);
         }

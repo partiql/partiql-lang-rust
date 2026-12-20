@@ -289,7 +289,6 @@ impl<'c> EvaluatorPlanner<'c> {
         Some(Box::new(eval::evaluable::EvalGraphCount {
             source,
             names: aggregate_exprs.iter().map(|a| a.name.to_string()).collect(),
-            strict: STRICT,
         }))
     }
 
@@ -1584,7 +1583,7 @@ fn test_cannot_fail(expr: &ValueExpr, elements: usize) -> bool {
 /// The columns are literals, and `ELEMENT_ID`, `IS LABELED` and
 /// `PROPERTY_EXISTS` of one element variable when every variable is a singleton. In
 /// permissive mode a property read `v.key`, with keys and indexes only, is one too: a path step
-/// that finds no value gives MISSING with no error. In strict mode it is an error (#874).
+/// that finds no value gives MISSING with no error. In strict mode it is an error (PR #878).
 fn column_cannot_fail(expr: &ValueExpr, strict: bool, elements: usize, singletons: bool) -> bool {
     match expr {
         ValueExpr::Lit(_) => true,
