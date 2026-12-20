@@ -449,12 +449,11 @@ fn run_ion_with_stdin(args: &[&str], query: &str, input: &[u8]) -> (bool, String
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn pqlite");
-    child
-        .stdin
-        .as_mut()
-        .expect("child stdin")
-        .write_all(input)
-        .expect("write stdin");
+    // pqlite may stop reading at an error before taking all the input
+    match child.stdin.as_mut().expect("child stdin").write_all(input) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        other => other.expect("write stdin"),
+    }
     let out = child.wait_with_output().expect("wait pqlite");
     (
         out.status.success(),
@@ -519,7 +518,19 @@ fn bad_graphs_are_errors() {
             &b"{g: $graph::{nodes: [{id: a}, {id: a}], edges: []}}"[..],
             "invalid graph: node 0 and node 1 have the same id",
         ),
-        (&b"{g: $graph::{nodes: []}}"[..], "Invalid graph specified"),
+        (
+            &b"{g: $graph::{nodes: []}}"[..],
+            "invalid graph: a graph has one `nodes` list and one `edges` list",
+        ),
+        // Payloads the VM cannot hold exactly
+        (
+            &b"{g: $graph::{nodes: [{id: a, payload: $ion::x}], edges: []}}"[..],
+            "an `$ion::` payload cannot be read under a depth limit",
+        ),
+        (
+            &b"{g: $graph::{nodes: [{id: a, payload: $time::{hour: 1, minute: 2, second: 3.123456789e0}}], edges: []}}"[..],
+            "node 0's payload has a time with 9 fractional digits; the VM keeps 6",
+        ),
     ] {
         let (ok, _stdout, stderr) = run_ion_with_stdin(&[], "SELECT * FROM stdin() t", input);
         assert!(!ok, "{}", String::from_utf8_lossy(input));
@@ -527,19 +538,41 @@ fn bad_graphs_are_errors() {
     }
 }
 
-/// A payload nests no deeper than other values.
+/// Every value in a graph, its own lists and structs included, nests at most 128 levels deep.
+/// The graph is a field, at level 1, and its payload 3 levels below it, so a payload can hold
+/// 124 lists around a scalar and not 125. A deep `$ion::` payload is refused before it is read.
 #[test]
 fn deep_graph_payloads_are_errors() {
-    let depth = 200;
-    let input = format!(
-        "{{g: $graph::{{nodes: [{{id: a, payload: {}1{}}}], edges: []}}}}",
-        "[".repeat(depth),
-        "]".repeat(depth)
+    let graph = |lists: usize, inner: &str| {
+        format!(
+            "{{g: $graph::{{nodes: [{{id: a, payload: {}{inner}{}}}], edges: []}}}}",
+            "[".repeat(lists),
+            "]".repeat(lists)
+        )
+    };
+    let (ok, stdout, stderr) = run_ion_with_stdin(
+        &[],
+        "SELECT VALUE 1 FROM stdin() t",
+        graph(124, "1").as_bytes(),
     );
-    let (ok, _stdout, stderr) =
-        run_ion_with_stdin(&[], "SELECT * FROM stdin() t", input.as_bytes());
-    assert!(!ok);
-    assert!(stderr.contains("levels deep"), "{stderr}");
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(stdout.trim(), "{rows: $bag::[1]}");
+    for input in [
+        graph(125, "1"),
+        format!(
+            "{{g: $graph::{{nodes: [{{id: a, payload: $ion::{}1{}}}], edges: []}}}}",
+            "[".repeat(200_000),
+            "]".repeat(200_000)
+        ),
+    ] {
+        let (ok, _stdout, stderr) =
+            run_ion_with_stdin(&[], "SELECT * FROM stdin() t", input.as_bytes());
+        assert!(!ok);
+        assert!(
+            stderr.contains("levels deep than allowed") || stderr.contains("`$ion::` payload"),
+            "{stderr}"
+        );
+    }
 }
 
 /// A table cannot store a graph yet.

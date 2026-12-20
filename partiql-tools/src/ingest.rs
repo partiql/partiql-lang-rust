@@ -664,16 +664,16 @@ fn read_row(
 }
 
 /// The `$graph` struct the reader is on, at `depth`, as a VM graph. Its payloads are
-/// PartiQL-encoded Ion, and nest at most as deep as other values.
+/// PartiQL-encoded Ion. Every value in it, the graph's own lists and structs included, is at
+/// most `MAX_RECURSION_DEPTH` deep, as other values are.
 fn read_graph(reader: &mut ion_rs::Reader<'static>, depth: u32) -> Result<Arc<VmGraph>> {
-    if depth > MAX_RECURSION_DEPTH {
-        return Err(reader_error(format!(
+    let room = MAX_RECURSION_DEPTH.checked_sub(depth).ok_or_else(|| {
+        reader_error(format!(
             "values nest more than {MAX_RECURSION_DEPTH} levels deep"
-        )));
-    }
-    let room = (MAX_RECURSION_DEPTH - depth) as usize;
-    let graph = decode_graph(reader, Some(reader.depth() + room))
-        .map_err(|e| reader_error(e.to_string()))?;
+        ))
+    })?;
+    let graph =
+        decode_graph(reader, Some(room as usize)).map_err(|e| reader_error(e.to_string()))?;
     VmGraph::try_from_simple(&graph)
 }
 

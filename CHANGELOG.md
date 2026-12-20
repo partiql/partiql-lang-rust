@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-extension-ion: a `$graph` id may be a string, and a payload `null` or `$missing::null`. Errors for duplicate ids and unknown endpoints name positions, not ids.
-- pqlite: `read()`, `stdin()`, `exec()` and `curl()` read a field annotated `$graph` as a graph value, where they read a struct. A top-level `$graph` is an error.
+- partiql-extension-ion: a `$graph` id may be a string, and a payload `null` or `$missing::null`. Errors say what is wrong and name elements by position, not by id ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
+- pqlite: `read()`, `stdin()`, `exec()` and `curl()` read a field annotated `$graph` as a graph value, where they read a struct. A top-level `$graph` is an error ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
 - *BREAKING* partiql-parser: an unquoted `json_value`, `json_query` or `json_exists` call whose second argument is a string literal followed by `)` or a clause is now the operator. Quote the name to call a function ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
 - *BREAKING* partiql-ast (EXPERIMENTAL): `JsonExpr` has new `Value`, `Query` and `Exists` variants for `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
 - *BREAKING* partiql-logical (EXPERIMENTAL): `JsonExpr` has new `Value`, `Query` and `Exists` variants. Their options are partiql-json types, which partiql-logical re-exports. A serialized plan may hold them, and `JsonExpr::validate` checks a deserialized one ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
@@ -92,7 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-extension-ion: PartiQL-encoded Ion writes graphs as `$graph::` values that read back equal. `decode::decode_graph` and `decode::is_graph` read one from any Ion reader.
+- partiql-extension-ion: PartiQL-encoded Ion writes graphs as `$graph::` values that read back equal. `decode::decode_graph` and `decode::is_graph` read one from any Ion reader ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
 - partiql-vm: graph values (`ValueType::Graph`, now `#[non_exhaustive]`). `VmGraph::try_from_simple` and `to_simple` convert from and to `SimpleGraph`, sharing its topology ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
 - partiql-vm: graph values compare as in `partiql-eval`, structurally, for `=`, `DISTINCT`, `GROUP BY` and `ORDER BY`, where a graph sorts after a bag ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
 - partiql-value: `SimpleGraph::try_from_parts` builds a graph from a shared topology and its payloads, or fails with `GraphBuildError::PayloadCountMismatch` ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
@@ -198,7 +198,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-eval, partiql-logical-planner: graph WHERE clauses can read earlier FROM items, as in `FROM t, (g MATCH (x WHERE x.owner = t.o))`, also by an unqualified name with dynamic name resolution; they returned no rows ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
 - partiql-eval: in strict mode, a graph `MATCH` over a value that is not a graph reports the value's type (``expected a graph, found `STRING` ``), where it named `MISSING` ([#852](https://github.com/partiql/partiql-lang-rust/pull/852)).
 - partiql-value: graph `==`, hashing, ordering, serde and pretty-printing no longer panic, nor does ordering a float beyond the decimal range against a decimal ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
-- partiql-extension-ion: a malformed `$graph::` literal is a decode error instead of a panic, and encoding a graph returns `IonEncodeError::UnsupportedType` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
+- partiql-extension-ion: a malformed `$graph::` literal is a decode error instead of a panic, and encoding a graph as plain Ion returns `IonEncodeError::UnsupportedType` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 - partiql-value: comparing or hashing nested bags and tuples sorts each one once, so the cost no longer grows 4x per nesting level, and deep lists, bags and tuples no longer overflow the stack in `==`, `cmp` or `hash` ([#846](https://github.com/partiql/partiql-lang-rust/issues/846)).
 - partiql-value: equal numbers nested in a tuple, bag or list (`1`, `1e0`, `1.00`) now hash alike, so DISTINCT, GROUP BY and the set operators keep one ([#847](https://github.com/partiql/partiql-lang-rust/issues/847)).
 - partiql-value: hashing a bag or tuple that holds both a float outside the decimal range and a decimal (DISTINCT or GROUP BY over `<<1e300, 1.5>>`) no longer panics.
