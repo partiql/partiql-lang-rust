@@ -573,22 +573,37 @@ mod tests {
             ("$graph::{}", "Invalid graph specified"),
             ("$graph::{nodes: []}", "Invalid graph specified"),
             ("$graph::{edges: []}", "Invalid graph specified"),
+            // Messages name positions, never ids
             (
                 "$graph::{nodes: [{id: a}, {id: a}], edges: []}",
-                "graph has two elements with id 'a'",
+                "invalid graph: node 0 and node 1 have the same id",
             ),
             (
                 "$graph::{nodes: [{id: a}], edges: [{id: a, ends: (a -> a)}]}",
-                "graph has two elements with id 'a'",
+                "invalid graph: node 0 and edge 0 have the same id",
             ),
             (
                 "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a -> z)}]}",
-                "edge 'e' has endpoint 'z', which is not a node of the graph",
+                "invalid graph: edge 0 names an endpoint that is not a node",
+            ),
+            (
+                "$graph::{nodes: [{id: a}, {id: b}], edges: [{id: e, ends: (a -> b)}, {id: f, ends: (e -- a)}]}",
+                "invalid graph: edge 1 names an endpoint that is not a node",
             ),
             (
                 "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a => a)}]}",
                 "Invalid graph specified",
             ),
+            ("$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a ->)}]}", "Invalid graph specified"),
+            ("$graph::{nodes: [{id: a}], edges: [{id: e, ends: ()}]}", "Invalid graph specified"),
+            (
+                "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a -> a a)}]}",
+                "Invalid graph specified",
+            ),
+            ("$graph::{nodes: [{id: a, id: b}], edges: []}", "Invalid graph specified"),
+            ("$graph::{nodes: [{id: a, ends: (a -> a)}], edges: []}", "Invalid graph specified"),
+            ("$graph::{nodes: [{id: a}], edges: [{id: e}]}", "Invalid graph specified"),
+            ("$graph::{nodes: [], edges: [], nodes: []}", "Invalid graph specified"),
         ] {
             let err = decode_graph(ion).expect_err(ion);
             assert!(
@@ -596,27 +611,120 @@ mod tests {
                 "{ion}: {err:?}"
             );
         }
-        // Malformed `ends` fail in the Ion reader.
-        for ion in [
-            "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a ->)}]}",
-            "$graph::{nodes: [{id: a}], edges: [{id: e, ends: ()}]}",
-        ] {
-            let err = decode_graph(ion).expect_err(ion);
-            assert!(
-                matches!(err, IonDecodeError::IonReaderError(_)),
-                "{ion}: {err:?}"
-            );
-        }
     }
 
+    /// Ids may be strings, and a payload may be `null` or `$missing::null`: three kinds of
+    /// payload that stay apart.
     #[test]
-    fn graph_encoding_is_an_error() {
-        use partiql_value::{Graph, GraphBuilder};
-        let g = Value::from(Graph::from(GraphBuilder::new().build().unwrap()));
-        for encoding in [Encoding::Ion, Encoding::PartiqlEncodedAsIon] {
-            let err = encode_ion_text(&g, encoding).expect_err("graph encoding");
-            assert_eq!(err, IonEncodeError::UnsupportedType("graph"));
-        }
+    fn graph_ids_and_null_payloads() {
+        use partiql_value::{EdgeDirection, Graph, GraphBuilder};
+        let g = decode_graph(
+            r#"$graph::{nodes: [{id: "a b", payload: null}, {id: b, payload: $missing::null}, {id: c}],
+                        edges: [{id: "e", ends: ("a b" -> b)}]}"#,
+        )
+        .expect("graph");
+        let want = GraphBuilder::new()
+            .node("a b", [] as [&str; 0], Some(Value::Null))
+            .node("b", [] as [&str; 0], Some(Value::Missing))
+            .node("c", [] as [&str; 0], None)
+            .edge(
+                "e",
+                "a b",
+                "b",
+                [] as [&str; 0],
+                None,
+                EdgeDirection::Directed,
+            )
+            .build()
+            .unwrap();
+        assert_eq!(g, Value::from(Graph::from(want)));
+    }
+
+    /// A graph writes in the shape the reader takes, and reads back equal. Plain Ion has no
+    /// graph type.
+    #[test]
+    fn graphs_round_trip_in_partiql_encoded_ion() {
+        use partiql_value::{bag, tuple, DateTime, EdgeDirection, Graph, GraphBuilder};
+        let g = GraphBuilder::new()
+            .node(
+                "a",
+                ["Person", "Admin"],
+                Some(Value::from(tuple![("w", bag![1, 2])])),
+            )
+            .node("b", [] as [&str; 0], Some(Value::Null))
+            .node("c c", ["Person"], Some(Value::Missing))
+            .node("d", [] as [&str; 0], None)
+            .edge(
+                "e",
+                "a",
+                "b",
+                ["Knows"],
+                Some(Value::from(1.5)),
+                EdgeDirection::Directed,
+            )
+            .edge(
+                "f",
+                "c c",
+                "a",
+                [] as [&str; 0],
+                None,
+                EdgeDirection::Undirected,
+            )
+            .edge(
+                "g",
+                "d",
+                "d",
+                ["Self"],
+                Some(Value::from(DateTime::from_hms_nano_tz(
+                    1,
+                    2,
+                    3,
+                    0,
+                    Some(1),
+                    None,
+                ))),
+                EdgeDirection::Directed,
+            )
+            .build()
+            .unwrap();
+        let g = Value::from(Graph::from(g));
+        let text = encode_ion_text(&g, Encoding::PartiqlEncodedAsIon).expect("encode");
+        assert!(
+            text.starts_with(r#"$graph::{nodes: [{id: a, labels: ["Admin", "Person"], payload: "#),
+            "{text}"
+        );
+        assert!(text.contains("ends: (a '->' b)"), "{text}");
+        assert!(text.contains("ends: ('c c' '--' a)"), "{text}");
+        assert!(text.contains("{id: d, labels: []}"), "{text}");
+        assert!(text.contains("payload: $missing::null"), "{text}");
+        assert_eq!(decode_graph(&text).expect("decode"), g, "{text}");
+        let err = encode_ion_text(&g, Encoding::Ion).expect_err("plain Ion");
+        assert_eq!(err, IonEncodeError::UnsupportedType("graph"));
+    }
+
+    /// The public reader works on a plain Ion stream too, and stops at a depth limit.
+    #[test]
+    fn decode_graph_reads_one_graph_with_a_depth_limit() {
+        use ion_rs_old::IonReader;
+        let deep = format!(
+            "$graph::{{nodes: [{{id: a, payload: {}1{}}}], edges: []}}",
+            "[".repeat(40),
+            "]".repeat(40)
+        );
+        let read = |max_depth| {
+            let mut reader = ion_rs_old::ReaderBuilder::new()
+                .build(deep.as_str())
+                .unwrap();
+            reader.next().unwrap();
+            assert!(crate::decode::is_graph(&reader));
+            crate::decode::decode_graph(&mut reader, max_depth)
+        };
+        assert_eq!(read(None).expect("no limit").topology().node_count(), 1);
+        let err = read(Some(20)).expect_err("too deep");
+        assert_eq!(
+            err,
+            IonDecodeError::ConversionError("values nest more than 20 levels deep".into())
+        );
     }
 
     /// Text for an Ion decimal at every edge of the exponent and coefficient ranges.

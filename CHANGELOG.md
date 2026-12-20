@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-extension-ion: a `$graph` id may be a string, and a payload `null` or `$missing::null`. Errors for duplicate ids and unknown endpoints name positions, not ids.
+- pqlite: `read()`, `stdin()`, `exec()` and `curl()` read a field annotated `$graph` as a graph value, where they read a struct. A top-level `$graph` is an error.
 - *BREAKING* partiql-parser: an unquoted `json_value`, `json_query` or `json_exists` call whose second argument is a string literal followed by `)` or a clause is now the operator. Quote the name to call a function ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
 - *BREAKING* partiql-ast (EXPERIMENTAL): `JsonExpr` has new `Value`, `Query` and `Exists` variants for `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
 - *BREAKING* partiql-logical (EXPERIMENTAL): `JsonExpr` has new `Value`, `Query` and `Exists` variants. Their options are partiql-json types, which partiql-logical re-exports. A serialized plan may hold them, and `JsonExpr::validate` checks a deserialized one ([#909](https://github.com/partiql/partiql-lang-rust/pull/909)).
@@ -90,6 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-extension-ion: PartiQL-encoded Ion writes graphs as `$graph::` values that read back equal. `decode::decode_graph` and `decode::is_graph` read one from any Ion reader.
 - partiql-vm: graph values (`ValueType::Graph`, now `#[non_exhaustive]`). `VmGraph::try_from_simple` and `to_simple` convert from and to `SimpleGraph`, sharing its topology ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
 - partiql-vm: graph values compare as in `partiql-eval`, structurally, for `=`, `DISTINCT`, `GROUP BY` and `ORDER BY`, where a graph sorts after a bag ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
 - partiql-value: `SimpleGraph::try_from_parts` builds a graph from a shared topology and its payloads, or fails with `GraphBuildError::PayloadCountMismatch` ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).

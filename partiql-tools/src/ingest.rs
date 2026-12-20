@@ -9,11 +9,11 @@
 use crate::row_codec::MAX_RECURSION_DEPTH;
 use ion_rs::types::IntAccess;
 use ion_rs::{IonData, IonReader, IonType, ReaderBuilder, StreamItem};
-use partiql_extension_ion::decode::ion_decimal_exponent;
+use partiql_extension_ion::decode::{decode_graph, ion_decimal_exponent, is_graph};
 use partiql_vm::source::{
     DataSource, RegisterWriter, ScanLayout, ScanSourceType, TableFunction, ValueWriter,
 };
-use partiql_vm::value::{Date, Offset, RegisterReader, Timestamp, MAX_PRECISION};
+use partiql_vm::value::{Date, Offset, RegisterReader, Timestamp, VmGraph, MAX_PRECISION};
 use partiql_vm::{EngineError, Result};
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
@@ -567,6 +567,11 @@ impl DataSource for IonDataSource {
         self.scratch.clear();
         loop {
             match reader.next().map_err(decode_error)? {
+                StreamItem::Value(IonType::Struct) if is_graph(reader) => {
+                    return Err(reader_error(
+                        "a top-level graph is not a row; put it in a field, as {g: $graph::{...}}",
+                    ));
+                }
                 StreamItem::Value(IonType::Struct) => {
                     let row = RowTarget {
                         field_to_slot: &self.field_to_slot,
@@ -642,6 +647,10 @@ fn read_row(
         let Some(&slot) = field.text().and_then(|name| row.field_to_slot.get(name)) else {
             continue;
         };
+        if ion_type == IonType::Struct && is_graph(reader) {
+            writer.write_graph(slot, read_graph(reader, 1)?)?;
+            continue;
+        }
         match read_scalar(reader, scratch, ion_type)? {
             Some(scalar) => scalar.write(writer, slot)?,
             None => {
@@ -652,6 +661,20 @@ fn read_row(
         }
     }
     reader.step_out().map_err(decode_error)
+}
+
+/// The `$graph` struct the reader is on, at `depth`, as a VM graph. Its payloads are
+/// PartiQL-encoded Ion, and nest at most as deep as other values.
+fn read_graph(reader: &mut ion_rs::Reader<'static>, depth: u32) -> Result<Arc<VmGraph>> {
+    if depth > MAX_RECURSION_DEPTH {
+        return Err(reader_error(format!(
+            "values nest more than {MAX_RECURSION_DEPTH} levels deep"
+        )));
+    }
+    let room = (MAX_RECURSION_DEPTH - depth) as usize;
+    let graph = decode_graph(reader, Some(reader.depth() + room))
+        .map_err(|e| reader_error(e.to_string()))?;
+    VmGraph::try_from_simple(&graph)
 }
 
 /// The type of the reader's next value in its container, `IonType::Null` for any null,
@@ -690,6 +713,10 @@ fn read_container(
                 continue;
             };
             vw.put_field_name(scratch.str(name))?;
+        }
+        if child_type == IonType::Struct && is_graph(reader) {
+            vw.put_graph(read_graph(reader, depth + 1)?)?;
+            continue;
         }
         match read_scalar(reader, scratch, child_type)? {
             Some(scalar) => scalar.put(vw)?,

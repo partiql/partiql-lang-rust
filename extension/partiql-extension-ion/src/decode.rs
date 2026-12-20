@@ -2,12 +2,12 @@ use delegate::delegate;
 use ion_rs_old::{Decimal, Int, IonError, IonReader, IonType, StreamItem, Symbol};
 use once_cell::sync::Lazy;
 use partiql_value::{
-    Bag, DateTime, EdgeSpec, Graph, Interval, IntervalKind, List, SimpleGraph, Tuple, Value,
-    Variant,
+    Bag, DateTime, EdgeDirection, Graph, GraphBuildError, GraphBuilder, Interval, IntervalKind,
+    List, SimpleGraph, Tuple, Value, Variant,
 };
 use regex::RegexSet;
 use rust_decimal::prelude::ToPrimitive;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::boxed_ion::BoxedIonType;
 use crate::common::{
@@ -113,7 +113,10 @@ impl IonDecoderBuilder {
         let inner: Box<dyn Iterator<Item = IonDecodeResult>> = match self.config.mode {
             crate::Encoding::Ion => Box::new(IonValueIterInner::new(reader, decoder)),
             crate::Encoding::PartiqlEncodedAsIon => {
-                let decoder = PartiqlEncodedIonValueDecoder { inner: decoder };
+                let decoder = PartiqlEncodedIonValueDecoder {
+                    inner: decoder,
+                    max_depth: None,
+                };
                 Box::new(IonValueIterInner::new(reader, decoder))
             }
         };
@@ -515,6 +518,34 @@ where
 
 struct PartiqlEncodedIonValueDecoder {
     inner: SimpleIonValueDecoder,
+    /// The deepest reader depth a value may start at, if limited.
+    max_depth: Option<usize>,
+}
+
+/// Whether the value the reader is on is annotated `$graph`: a graph in PartiQL-encoded Ion.
+pub fn is_graph(reader: &impl IonReader<Item = StreamItem, Symbol = Symbol>) -> bool {
+    has_annotation(reader, GRAPH_ANNOT)
+}
+
+/// Reads the `$graph` struct the reader is on into a graph, whatever the encoding of the values
+/// around it: payloads are always PartiQL-encoded Ion (`$bag::`, `$missing::`, datetimes), so
+/// one text gives one graph. An id is a symbol or a string, and a payload may be `null` or
+/// `$missing::null`. Errors name elements by position, never by id or payload.
+///
+/// With `max_depth`, a value nested deeper than that reader depth is an error rather than a
+/// deeper recursion, for readers of untrusted input.
+pub fn decode_graph<R>(
+    reader: &mut R,
+    max_depth: Option<usize>,
+) -> Result<SimpleGraph, IonDecodeError>
+where
+    R: IonReader<Item = StreamItem, Symbol = Symbol>,
+{
+    PartiqlEncodedIonValueDecoder {
+        inner: SimpleIonValueDecoder {},
+        max_depth,
+    }
+    .decode_graph_value(reader)
 }
 
 #[inline]
@@ -528,22 +559,43 @@ fn has_annotation(
 static TIME_PARTS_PATTERN_SET: Lazy<RegexSet> =
     Lazy::new(|| RegexSet::new(RE_SET_TIME_PARTS).unwrap());
 
-type GNode = (String, HashSet<String>, Option<Value>);
-type GNodes = (Vec<String>, Vec<HashSet<String>>, Vec<Option<Value>>);
-#[allow(clippy::type_complexity)]
-type GEdge = (
-    String,
-    HashSet<String>,
-    (String, String, String),
-    Option<Value>,
-);
-#[allow(clippy::type_complexity)]
-type GEdges = (
-    Vec<String>,
-    Vec<HashSet<String>>,
-    Vec<(String, String, String)>,
-    Vec<Option<Value>>,
-);
+/// A node or edge of a `$graph` as read, before the graph is built.
+struct GElem {
+    id: String,
+    labels: Vec<String>,
+    /// An edge's ends: from, direction (`->`, `<-` or `--`), to.
+    ends: Option<(String, String, String)>,
+    payload: Option<Value>,
+}
+
+/// The error for a `$graph` of the wrong shape.
+fn invalid_graph() -> IonDecodeError {
+    IonDecodeError::ConversionError("Invalid graph specified".into())
+}
+
+/// The error for a `$graph` whose elements do not make a graph.
+fn graph_error(why: String) -> IonDecodeError {
+    IonDecodeError::ConversionError(format!("invalid graph: {why}"))
+}
+
+/// `node 4` or `edge 3`, from an element's kind and position.
+fn element_name((is_edge, i): (bool, usize)) -> String {
+    match is_edge {
+        true => format!("edge {i}"),
+        false => format!("node {i}"),
+    }
+}
+
+/// The text of the symbol or string the reader is on.
+fn read_text<R>(reader: &mut R) -> Result<String, IonDecodeError>
+where
+    R: IonReader<Item = StreamItem, Symbol = Symbol>,
+{
+    Ok(match reader.current() {
+        StreamItem::Value(IonType::Symbol) => reader.read_symbol()?.text_or_error()?.to_string(),
+        _ => reader.read_string()?.text().to_string(),
+    })
+}
 
 impl PartiqlEncodedIonValueDecoder {
     fn decode_date<R>(&self, reader: &mut R) -> IonDecodeResult
@@ -709,205 +761,178 @@ impl PartiqlEncodedIonValueDecoder {
     where
         R: IonReader<Item = StreamItem, Symbol = Symbol>,
     {
-        let err = || IonDecodeError::ConversionError("Invalid graph specified".into());
-        let mut nodes = None;
-        let mut edges = None;
-        reader.step_in()?;
-        'kv: loop {
-            match reader.next()? {
-                StreamItem::Value(typ) => match typ {
-                    IonType::List => match reader.field_name()?.text_or_error()? {
-                        "nodes" => nodes = Some(self.decode_nodes(reader)?),
-                        "edges" => edges = Some(self.decode_edges(reader)?),
-                        _ => return Err(err()),
-                    },
-                    _ => return Err(err()),
-                },
-                StreamItem::Null(_) => return Err(err()),
-                StreamItem::Nothing => break 'kv,
-            }
-        }
-        reader.step_out()?;
-
-        let nodes = nodes.ok_or_else(err)?;
-        let (ids, labels, ends, payloads) = edges.ok_or_else(err)?;
-        let edge_specs = ends
-            .into_iter()
-            .map(|(l, dir, r)| match dir.as_str() {
-                "->" => Ok(EdgeSpec::Directed(l, r)),
-                "<-" => Ok(EdgeSpec::Directed(r, l)),
-                "--" => Ok(EdgeSpec::Undirected(l, r)),
-                _ => Err(err()),
-            })
-            .collect::<Result<Vec<EdgeSpec>, _>>()?;
-        let graph = SimpleGraph::try_from_spec(nodes, (ids, labels, edge_specs, payloads))
-            .map_err(|e| IonDecodeError::ConversionError(e.to_string()))?;
+        let graph = self.decode_graph_value(reader)?;
         Ok(Value::Graph(Box::new(Graph::Simple(Rc::new(graph)))))
     }
 
-    fn decode_nodes<R>(&self, reader: &mut R) -> Result<GNodes, IonDecodeError>
+    /// The `$graph` struct the reader is on, as a graph. Errors name elements by position,
+    /// never by id.
+    fn decode_graph_value<R>(&self, reader: &mut R) -> Result<SimpleGraph, IonDecodeError>
     where
         R: IonReader<Item = StreamItem, Symbol = Symbol>,
     {
-        let err = || IonDecodeError::ConversionError("Invalid graph specified".into());
+        let mut nodes = None;
+        let mut edges = None;
         reader.step_in()?;
-        let mut ids = vec![];
-        let mut labels = vec![];
-        let mut payloads = vec![];
-        'values: loop {
-            let item = reader.next()?;
-            match item {
-                StreamItem::Nothing => break 'values,
-                StreamItem::Value(IonType::Struct) => {
-                    let (id, labelset, payload) = self.decode_node(reader)?;
-                    ids.push(id);
-                    labels.push(labelset);
-                    payloads.push(payload);
-                }
-                _ => return Err(err()),
-            }
-        }
-        reader.step_out()?;
-        Ok((ids, labels, payloads))
-    }
-
-    fn decode_node<R>(&self, reader: &mut R) -> Result<GNode, IonDecodeError>
-    where
-        R: IonReader<Item = StreamItem, Symbol = Symbol>,
-    {
-        let err = || IonDecodeError::ConversionError("Invalid graph specified".into());
-        let mut id = None;
-        let mut labels = None;
-        let mut payload = None;
-        reader.step_in()?;
-        'kv: loop {
-            let item = reader.next()?;
-            if item == StreamItem::Nothing {
-                break 'kv;
-            }
-            let fname = reader.field_name()?;
-            let fname = fname.text_or_error()?;
-            match (fname, item) {
-                ("id", StreamItem::Value(IonType::Symbol)) => {
-                    id = Some(reader.read_symbol()?.text_or_error()?.to_string());
-                }
-                ("labels", StreamItem::Value(IonType::List)) => {
-                    let mut labelset = HashSet::new();
-                    reader.step_in()?;
-                    #[allow(irrefutable_let_patterns)]
-                    while let item = reader.next()? {
-                        match item {
-                            StreamItem::Value(IonType::String) => {
-                                labelset.insert(reader.read_string()?.text().to_string());
-                            }
-                            StreamItem::Nothing => break,
-                            _ => return Err(err()),
-                        }
+        loop {
+            match reader.next()? {
+                StreamItem::Value(IonType::List) => match reader.field_name()?.text_or_error()? {
+                    "nodes" if nodes.is_none() => {
+                        nodes = Some(self.decode_elements(reader, false)?)
                     }
-                    reader.step_out()?;
-                    labels = Some(labelset);
-                }
-                ("payload", StreamItem::Value(typ)) => {
-                    payload = Some(self.decode_value(reader, typ)?);
-                }
-                _ => return Err(err()),
+                    "edges" if edges.is_none() => edges = Some(self.decode_elements(reader, true)?),
+                    _ => return Err(invalid_graph()),
+                },
+                StreamItem::Nothing => break,
+                _ => return Err(invalid_graph()),
             }
         }
         reader.step_out()?;
+        let (nodes, edges) = (
+            nodes.ok_or_else(invalid_graph)?,
+            edges.ok_or_else(invalid_graph)?,
+        );
 
-        let id = id.ok_or_else(err)?;
-        let labels = labels.unwrap_or_else(Default::default);
-        Ok((id, labels, payload))
+        // Checked here, so that the errors name positions rather than ids
+        let mut positions: HashMap<&str, (bool, usize)> =
+            HashMap::with_capacity(nodes.len() + edges.len());
+        for (is_edge, elems) in [(false, &nodes), (true, &edges)] {
+            for (i, elem) in elems.iter().enumerate() {
+                if let Some(&first) = positions.get(elem.id.as_str()) {
+                    return Err(graph_error(format!(
+                        "{} and {} have the same id",
+                        element_name(first),
+                        element_name((is_edge, i))
+                    )));
+                }
+                positions.insert(&elem.id, (is_edge, i));
+            }
+        }
+        for (i, edge) in edges.iter().enumerate() {
+            let (from, _, to) = edge.ends.as_ref().ok_or_else(invalid_graph)?;
+            for end in [from, to] {
+                if !matches!(positions.get(end.as_str()), Some((false, _))) {
+                    return Err(graph_error(format!(
+                        "edge {i} names an endpoint that is not a node"
+                    )));
+                }
+            }
+        }
+
+        let mut builder = GraphBuilder::new();
+        for node in nodes {
+            builder = builder.node(node.id, node.labels, node.payload);
+        }
+        for edge in edges {
+            let (from, dir, to) = edge.ends.ok_or_else(invalid_graph)?;
+            let (from, to, dir) = match dir.as_str() {
+                "->" => (from, to, EdgeDirection::Directed),
+                "<-" => (to, from, EdgeDirection::Directed),
+                "--" => (from, to, EdgeDirection::Undirected),
+                _ => return Err(invalid_graph()),
+            };
+            builder = builder.edge(edge.id, from, to, edge.labels, edge.payload, dir);
+        }
+        builder.build().map_err(|e| match e {
+            // The checks above leave only limits, whose messages hold no ids
+            GraphBuildError::TooLarge { .. } => graph_error(e.to_string()),
+            _ => invalid_graph(),
+        })
     }
 
-    fn decode_edges<R>(&self, reader: &mut R) -> Result<GEdges, IonDecodeError>
+    /// The nodes or edges of a `$graph`: a list of structs with an `id` (a symbol or a string),
+    /// optional `labels` (strings), an optional `payload` (any value, `null` and
+    /// `$missing::null` included), and for an edge its `ends`, `(a -> b)`, `(a <- b)` or
+    /// `(a -- b)`.
+    fn decode_elements<R>(&self, reader: &mut R, edges: bool) -> Result<Vec<GElem>, IonDecodeError>
     where
         R: IonReader<Item = StreamItem, Symbol = Symbol>,
     {
-        let err = || IonDecodeError::ConversionError("Invalid graph specified".into());
         reader.step_in()?;
-        let mut ids = vec![];
-        let mut labels = vec![];
-        let mut ends = vec![];
-        let mut payloads = vec![];
-        'values: loop {
-            let item = reader.next()?;
-            match item {
-                StreamItem::Nothing => break 'values,
+        let mut elems = vec![];
+        loop {
+            match reader.next()? {
+                StreamItem::Nothing => break,
                 StreamItem::Value(IonType::Struct) => {
-                    let (id, labelset, end, payload) = self.decode_edge(reader)?;
-                    ids.push(id);
-                    labels.push(labelset);
-                    ends.push(end);
-                    payloads.push(payload);
+                    elems.push(self.decode_element(reader, edges)?)
                 }
-                _ => return Err(err()),
+                _ => return Err(invalid_graph()),
             }
         }
         reader.step_out()?;
-        Ok((ids, labels, ends, payloads))
+        Ok(elems)
     }
 
-    fn decode_edge<R>(&self, reader: &mut R) -> Result<GEdge, IonDecodeError>
+    fn decode_element<R>(&self, reader: &mut R, edge: bool) -> Result<GElem, IonDecodeError>
     where
         R: IonReader<Item = StreamItem, Symbol = Symbol>,
     {
-        let err = || IonDecodeError::ConversionError("Invalid graph specified".into());
         let mut id = None;
-        let mut labels = None;
+        let mut labels: Option<Vec<String>> = None;
         let mut ends = None;
         let mut payload = None;
         reader.step_in()?;
-        'kv: loop {
+        loop {
             let item = reader.next()?;
             if item == StreamItem::Nothing {
-                break 'kv;
+                break;
             }
             let fname = reader.field_name()?;
-            let fname = fname.text_or_error()?;
-            match (fname, item) {
-                ("id", StreamItem::Value(IonType::Symbol)) => {
-                    id = Some(reader.read_symbol()?.text_or_error()?.to_string());
+            match (fname.text_or_error()?, item) {
+                ("id", StreamItem::Value(IonType::Symbol | IonType::String)) if id.is_none() => {
+                    id = Some(read_text(reader)?);
                 }
-                ("labels", StreamItem::Value(IonType::List)) => {
-                    let mut labelset = HashSet::new();
+                ("labels", StreamItem::Value(IonType::List)) if labels.is_none() => {
+                    let mut names = vec![];
                     reader.step_in()?;
-                    #[allow(irrefutable_let_patterns)]
-                    while let item = reader.next()? {
-                        match item {
-                            StreamItem::Value(IonType::String) => {
-                                labelset.insert(reader.read_string()?.text().to_string());
-                            }
+                    loop {
+                        match reader.next()? {
+                            StreamItem::Value(IonType::String) => names.push(read_text(reader)?),
                             StreamItem::Nothing => break,
-                            _ => return Err(err()),
+                            _ => return Err(invalid_graph()),
                         }
                     }
                     reader.step_out()?;
-                    labels = Some(labelset);
+                    labels = Some(names);
                 }
-                ("ends", StreamItem::Value(IonType::SExp)) => {
+                ("ends", StreamItem::Value(IonType::SExp)) if edge && ends.is_none() => {
+                    let mut parts = vec![];
                     reader.step_in()?;
-                    reader.next()?;
-                    let l = reader.read_symbol()?.text_or_error()?.to_string();
-                    reader.next()?;
-                    let dir = reader.read_symbol()?.text_or_error()?.to_string();
-                    reader.next()?;
-                    let r = reader.read_symbol()?.text_or_error()?.to_string();
+                    loop {
+                        match reader.next()? {
+                            StreamItem::Value(IonType::Symbol | IonType::String)
+                                if parts.len() < 3 =>
+                            {
+                                parts.push(read_text(reader)?)
+                            }
+                            StreamItem::Nothing => break,
+                            _ => return Err(invalid_graph()),
+                        }
+                    }
                     reader.step_out()?;
-                    ends = Some((l, dir, r));
+                    let [from, dir, to]: [String; 3] =
+                        parts.try_into().map_err(|_| invalid_graph())?;
+                    ends = Some((from, dir, to));
                 }
-                ("payload", StreamItem::Value(typ)) => {
+                ("payload", StreamItem::Value(typ)) if payload.is_none() => {
                     payload = Some(self.decode_value(reader, typ)?);
                 }
-                _ => return Err(err()),
+                ("payload", StreamItem::Null(_)) if payload.is_none() => {
+                    payload = Some(self.decode_null(reader)?);
+                }
+                _ => return Err(invalid_graph()),
             }
         }
         reader.step_out()?;
-
-        let id = id.ok_or_else(err)?;
-        let labels = labels.unwrap_or_else(Default::default);
-        let ends = ends.ok_or_else(err)?;
-        Ok((id, labels, ends, payload))
+        if edge && ends.is_none() {
+            return Err(invalid_graph());
+        }
+        Ok(GElem {
+            id: id.ok_or_else(invalid_graph)?,
+            labels: labels.unwrap_or_default(),
+            ends,
+            payload,
+        })
     }
 }
 
@@ -916,6 +941,13 @@ where
     R: IonReader<Item = StreamItem, Symbol = Symbol>,
 {
     fn decode_value(&self, reader: &mut R, typ: IonType) -> IonDecodeResult {
+        if let Some(max) = self.max_depth {
+            if reader.depth() > max {
+                return Err(IonDecodeError::ConversionError(format!(
+                    "values nest more than {max} levels deep"
+                )));
+            }
+        }
         if json::has_json_annotation(reader)? {
             json::decode_json(reader, StreamItem::Value(typ))
         } else if has_annotation(reader, BOXED_ION_ANNOT) {

@@ -86,8 +86,9 @@ $graph::{
 }
 ```
 
-Both `nodes` and `edges` are required, even when empty. Each element needs an `id`. `labels`
-and `payload` are optional. `ends` is required on an edge and is one of:
+Both `nodes` and `edges` are required, even when empty. Each element needs an `id`, a symbol
+or a string. `labels` and `payload` are optional, and a payload may be `null` or
+`$missing::null`; an element without one has no payload, which differs from both. `ends` is required on an edge and is one of:
 
 - `(a -> b)`: a directed edge from `a` to `b`;
 - `(a <- b)`: a directed edge from `b` to `a`;

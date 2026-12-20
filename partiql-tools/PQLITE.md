@@ -175,6 +175,12 @@ curl(url)            HTTP GET, read body
 Lines) or a top-level array of them, each object a row. A null holds no row; any other value
 where a row should be is an error. Values nest at most 128 levels deep.
 
+A struct annotated `$graph` in a field is a graph value, in the shape of the Ion `$graph::`
+literal (see `docs/graph-queries.md`). Its payloads are always PartiQL-encoded Ion, so
+`$bag::`, `$missing::null` and datetimes keep their meaning. `--format ion` writes a graph
+back in that shape. A graph cannot be a row, and a table cannot store one yet. Graph queries
+(`GRAPH_TABLE`) do not run in pqlite yet.
+
 `stdin()` reads piped input only (`cat rows.json | pqlite exec "SELECT * FROM stdin()"`); it
 is an error when stdin is a terminal, as in the REPL.
 
