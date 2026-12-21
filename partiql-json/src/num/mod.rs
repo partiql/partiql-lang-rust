@@ -63,6 +63,21 @@ impl Meter {
     }
 }
 
+/// How a value is rounded to a smaller scale, as Java's `RoundingMode` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rounding {
+    /// Toward zero.
+    Down,
+    /// Toward positive infinity.
+    Ceiling,
+    /// Toward negative infinity.
+    Floor,
+    /// To the nearer neighbor, and away from zero at a tie.
+    HalfUp,
+    /// To the nearer neighbor, and to the even one at a tie.
+    HalfEven,
+}
+
 /// Why a numeric operation failed. Each is an SQL exception condition, which a path reports with its SQLSTATE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -272,6 +287,50 @@ impl Dec {
     pub fn from_f64(v: f64) -> Option<Dec> {
         cmp::f64_to_dec(v)
     }
+}
+
+/// The number a `<signed numeric literal>` writes, typed as PLK's `JsonTextParser.numberOf` types it
+/// (`JsonTextParser.kt:88-101`): DOUBLE PRECISION with an exponent, DECIMAL with a point, and otherwise INTEGER,
+/// BIGINT or DECIMAL by size. An exact number keeps every digit, and its precision is its digit count.
+///
+/// `text` is a signed numeric literal of at most [`MAX_NUMBER_LENGTH`](crate::MAX_NUMBER_LENGTH) characters, such
+/// as `-1.5`, `+7`, `.5`, `5.` or `1e3`, which the caller checked. An approximate literal too large for DOUBLE
+/// PRECISION is [`NumericCause::OutOfRange`], and one too close to zero is `0.0`.
+pub(crate) fn literal(text: &str, meter: &mut Meter) -> Result<Num, NumericCause> {
+    if text.contains(['e', 'E']) {
+        // Rust's parser accepts a sign, `5.` and `.5`, and rounds correctly, as Java's `toDouble` does.
+        let d: f64 = text.parse().map_err(|_| NumericCause::OutOfRange)?;
+        return Num::double(d).ok_or(NumericCause::OutOfRange);
+    }
+    let (negative, unsigned) = match text.as_bytes().first() {
+        Some(b'-') => (true, text.get(1..).unwrap_or("")),
+        Some(b'+') => (false, text.get(1..).unwrap_or("")),
+        _ => (false, text),
+    };
+    // About 19 digits per limb, and parsing costs about the square of the limb count.
+    let limbs = u64::try_from(unsigned.len().div_ceil(19)).unwrap_or(u64::MAX);
+    meter.charge(limbs.saturating_mul(limbs));
+    if let Some((int, frac)) = unsigned.split_once('.') {
+        let digits = format!("{int}{frac}");
+        let scale = i64::try_from(frac.len()).map_err(|_| NumericCause::OutOfRange)?;
+        let significant = digits.trim_start_matches('0').len().max(1);
+        let precision = i64::try_from(significant).map_err(|_| NumericCause::OutOfRange)?;
+        return Dec::from_digits(negative, &digits, scale, precision)
+            .map(Num::Dec)
+            .ok_or(NumericCause::OutOfRange);
+    }
+    // `integerOf`: INTEGER below 2^31 in magnitude, BIGINT below 2^63, and DECIMAL beyond.
+    if let Ok(v) = text.parse::<i64>() {
+        return Ok(match i32::try_from(v) {
+            Ok(i) => Num::Int(i),
+            Err(_) => Num::BigInt(v),
+        });
+    }
+    let significant = unsigned.trim_start_matches('0').len().max(1);
+    let precision = i64::try_from(significant).map_err(|_| NumericCause::OutOfRange)?;
+    Dec::from_digits(negative, unsigned, 0, precision)
+        .map(Num::Dec)
+        .ok_or(NumericCause::OutOfRange)
 }
 
 fn normal(v: f64) -> f64 {

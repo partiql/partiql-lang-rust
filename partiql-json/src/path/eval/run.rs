@@ -6,12 +6,13 @@
 //! of an operator, and into a chain longer than [`CHAIN`]. So its stack depth grows with the path's nesting, which
 //! the reader bounds by [`MAX_NESTING`](crate::path::MAX_NESTING), not with its length.
 
+use std::collections::HashMap;
 use std::mem;
 
 use partiql_json_item::{JsonKind, JsonScalar, JsonView};
 
 use super::cmp::{self, Val};
-use super::item::{Item, Tag, ITEM_BYTES};
+use super::item::{Computed, Datetime, Item, Tag, ITEM_BYTES, KEY_VALUE_NAMES};
 use super::tape::{self, Container, Fast};
 use super::{var_slot, EvalError, PassingValue, PathLimits, PathScratch, PathStatus, SqlState};
 use crate::error::JsonLimit;
@@ -20,8 +21,8 @@ use crate::path::ir::{
     BinaryOp, JsonPath, PathExpr, PathMode, PathPredicate, StartsWithInitial, Subscript, UnaryOp,
 };
 
-type R<T> = Result<T, EvalError>;
-type Buf = Vec<Item>;
+pub(super) type R<T> = Result<T, EvalError>;
+pub(super) type Buf = Vec<Item>;
 type Ranges = Vec<(i64, i64)>;
 
 /// The links of an accessor or operator chain the evaluator walks in one loop. A longer chain recurses once per
@@ -32,6 +33,9 @@ const CHAIN: usize = 32;
 /// doesn't keep its memory for every later call.
 const POOL_KEEP_ITEMS: usize = 1 << 16;
 
+/// An arena or id map with a larger capacity than this, in entries, is dropped instead of kept.
+const ARENA_KEEP_ENTRIES: usize = 1 << 16;
+
 /// The most buffers the pool keeps.
 const POOL_KEEP_BUFFERS: usize = 64;
 
@@ -39,7 +43,13 @@ const POOL_KEEP_BUFFERS: usize = 64;
 const RANGE_BYTES: usize = mem::size_of::<(i64, i64)>();
 
 /// A string comparison or scan costs one step per this many bytes it reads.
-const BYTES_PER_STEP: usize = 64;
+pub(super) const BYTES_PER_STEP: usize = 64;
+
+/// The bytes an arena entry takes in the arena's buffer.
+const COMPUTED_BYTES: usize = mem::size_of::<Computed>();
+
+/// The bytes one entry of the `.keyvalue()` id map takes, about: a key, an id and a control byte.
+const ID_ENTRY_BYTES: usize = mem::size_of::<(usize, i32)>() + 1;
 
 /// The tapes the items of one call point into: the context item, the path's literals, and the `PASSING` items.
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +113,17 @@ impl<'a> Roots<'a> {
         Some(JsonView::from_trusted(root.get(start..end)?))
     }
 
+    /// The UTF-8 bytes of a key item.
+    pub(crate) fn key_bytes(&self, item: Item) -> Option<&'a [u8]> {
+        if item.tag() != Tag::Key {
+            return None;
+        }
+        let root = self.root(item.slot())?;
+        let (offset, len) = item.span();
+        let start = usize::try_from(offset).ok()?;
+        root.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+    }
+
     /// The item for `node`, a node of the tape in `slot`.
     fn item(&self, slot: u16, node: JsonView<'_>) -> R<Item> {
         let root = self
@@ -137,11 +158,13 @@ struct Saved {
 }
 
 pub(crate) struct Run<'a, 'm> {
-    roots: Roots<'a>,
-    strict: bool,
-    sx: &'m mut PathScratch,
-    limits: PathLimits,
+    pub(super) roots: Roots<'a>,
+    pub(super) strict: bool,
+    pub(super) sx: &'m mut PathScratch,
+    pub(super) limits: PathLimits,
     steps: u64,
+    /// The next `.keyvalue()` id. It only goes up, so an arena entry reused after a mark never gets a stale id.
+    pub(super) next_id: i32,
     /// `@`, the current item of the innermost filter.
     current: Option<Item>,
     /// `last`, the last index of the innermost array accessor.
@@ -163,6 +186,7 @@ impl<'a, 'm> Run<'a, 'm> {
             sx: scratch,
             limits: *limits,
             steps: 0,
+            next_id: 0,
             current: None,
             last: None,
         };
@@ -173,7 +197,7 @@ impl<'a, 'm> Run<'a, 'm> {
 
     // ---- budget, buffers and arena ----
 
-    fn tick(&mut self, n: u64) -> R<()> {
+    pub(super) fn tick(&mut self, n: u64) -> R<()> {
         self.steps = self.steps.saturating_add(n);
         if self.steps > self.limits.max_steps() {
             return Err(EvalError::limit(
@@ -184,11 +208,11 @@ impl<'a, 'm> Run<'a, 'm> {
         Ok(())
     }
 
-    fn tick_bytes(&mut self, bytes: usize) -> R<()> {
+    pub(super) fn tick_bytes(&mut self, bytes: usize) -> R<()> {
         self.tick(u64::try_from(bytes / BYTES_PER_STEP).unwrap_or(u64::MAX))
     }
 
-    fn charge(&mut self, meter: Meter) -> R<()> {
+    pub(super) fn charge(&mut self, meter: Meter) -> R<()> {
         self.tick(meter.steps())
     }
 
@@ -246,7 +270,7 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 
     /// Reserves room for `n` more items, capped at the sequence limit so the limit fires before the byte cap.
-    fn reserve(&mut self, buf: &mut Buf, n: usize) -> R<()> {
+    pub(super) fn reserve(&mut self, buf: &mut Buf, n: usize) -> R<()> {
         let room = self
             .limits
             .max_sequence_length()
@@ -257,7 +281,7 @@ impl<'a, 'm> Run<'a, 'm> {
 
     /// Adds `item` to a step's result, which may hold at most the sequence limit, and charges a step
     /// (`JsonPathEvaluator.kt:185-193`).
-    fn add(&mut self, buf: &mut Buf, item: Item) -> R<()> {
+    pub(super) fn add(&mut self, buf: &mut Buf, item: Item) -> R<()> {
         if buf.len() >= self.limits.max_sequence_length() {
             return Err(EvalError::limit(
                 JsonLimit::PathSequenceLength,
@@ -269,7 +293,7 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 
     /// Adds `item` without a charge, where PLK builds a list without `add`.
-    fn push(&mut self, buf: &mut Buf, item: Item) -> R<()> {
+    pub(super) fn push(&mut self, buf: &mut Buf, item: Item) -> R<()> {
         if buf.len() == buf.capacity() {
             self.grow(buf, 1, false, ITEM_BYTES)?;
         }
@@ -285,7 +309,7 @@ impl<'a, 'm> Run<'a, 'm> {
 
     /// Runs `f` over `input` into a new buffer. Both buffers go back to the pool on an error too, so a status that
     /// a predicate turns into Unknown costs no allocation on a warm scratch.
-    fn with_out(
+    pub(super) fn with_out(
         &mut self,
         input: Buf,
         f: impl FnOnce(&mut Self, &[Item], &mut Buf) -> R<()>,
@@ -310,8 +334,8 @@ impl<'a, 'm> Run<'a, 'm> {
         }
     }
 
-    /// Frees what a failed operand held: its buffers were dropped, and nothing alive points into the arena past
-    /// the mark.
+    /// Frees what a failed operand held: its buffers were given back to the pool, and nothing alive points into the
+    /// arena past the mark.
     fn restore(&mut self, s: Saved) {
         self.sx.live_bytes = s.live_bytes;
         self.truncate_arena(s.arena_len, s.arena_bytes);
@@ -323,52 +347,95 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 
     /// The item of a computed number: inline for INTEGER, BIGINT and DOUBLE, else an arena entry.
-    fn num_item(&mut self, n: Num) -> R<Item> {
+    pub(super) fn num_item(&mut self, n: Num) -> R<Item> {
         Ok(match n {
             Num::Int(v) => Item::int(v),
             Num::BigInt(v) => Item::bigint(v),
             Num::Double(v) => Item::double(v),
-            Num::Dec(d) => {
-                let limit = || {
-                    EvalError::limit(
-                        JsonLimit::PathArenaBytes,
-                        self.limits.max_arena_bytes() as u64,
-                    )
-                };
-                let bytes = mem::size_of::<Dec>().saturating_add(d.heap_bytes());
-                let total = self.sx.arena_bytes.saturating_add(bytes);
-                if total > self.limits.max_arena_bytes() {
-                    return Err(limit());
-                }
-                let index = u32::try_from(self.sx.arena.len()).map_err(|_| limit())?;
-                if self.sx.arena.len() == self.sx.arena.capacity() {
-                    let more = self.sx.arena.capacity().max(4);
-                    self.sx.arena.try_reserve(more).map_err(|_| limit())?;
-                }
-                self.sx.arena.push(d);
-                self.sx.arena_bytes = total;
-                Item::dec(index)
+            Num::Dec(d) => self.computed(Computed::Dec(d))?,
+        })
+    }
+
+    pub(super) fn arena_limit(&self) -> EvalError {
+        EvalError::limit(
+            JsonLimit::PathArenaBytes,
+            self.limits.max_arena_bytes() as u64,
+        )
+    }
+
+    /// Checks that the arena, with `capacity` entries and `heap` bytes outside them, and the id map, with
+    /// `ids` entries of capacity, fit the arena cap.
+    pub(super) fn check_arena(&self, capacity: usize, heap: usize, ids: usize) -> R<()> {
+        let total = capacity
+            .saturating_mul(COMPUTED_BYTES)
+            .saturating_add(heap)
+            .saturating_add(ids.saturating_mul(ID_ENTRY_BYTES));
+        if total > self.limits.max_arena_bytes() {
+            return Err(self.arena_limit());
+        }
+        Ok(())
+    }
+
+    /// Adds `c` to the arena and returns its item. The arena counts its buffer by capacity, the bytes its entries
+    /// hold outside it, and the id map, against [`PathLimits::max_arena_bytes`].
+    pub(super) fn computed(&mut self, c: Computed) -> R<Item> {
+        let heap = self.sx.arena_bytes.saturating_add(c.heap_bytes());
+        let mut capacity = self.sx.arena.capacity();
+        if self.sx.arena.len() == capacity {
+            capacity = capacity.saturating_mul(2).max(4);
+        }
+        self.check_arena(capacity, heap, self.sx.ids.capacity())?;
+        let index = u32::try_from(self.sx.arena.len()).map_err(|_| self.arena_limit())?;
+        if self.sx.arena.len() == self.sx.arena.capacity() {
+            let more = capacity.saturating_sub(self.sx.arena.len());
+            if self.sx.arena.try_reserve_exact(more).is_err() {
+                return Err(self.arena_limit());
             }
+        }
+        self.sx.arena.push(c);
+        self.sx.arena_bytes = heap;
+        Ok(Item::computed(index))
+    }
+
+    /// The arena entry a computed item names.
+    pub(super) fn entry(&self, item: Item) -> R<&Computed> {
+        item.arena_index()
+            .and_then(|i| self.sx.arena.get(i))
+            .ok_or_else(|| EvalError::internal("an arena index past the arena"))
+    }
+
+    /// The members of a `.keyvalue()` object, in order: `key`, `value` and `id`. `None` for any other item.
+    pub(super) fn key_value_members(&self, item: Item) -> R<Option<[(u32, Item); 3]>> {
+        if item.tag() != Tag::Computed {
+            return Ok(None);
+        }
+        Ok(match self.entry(item)? {
+            Computed::KeyValue { key, value, id, .. } => Some([
+                (KEY_VALUE_NAMES[0], *key),
+                (KEY_VALUE_NAMES[1], *value),
+                (KEY_VALUE_NAMES[2], Item::int(*id)),
+            ]),
+            _ => None,
         })
     }
 
     // ---- reading items ----
 
-    fn view(&self, item: Item) -> Option<JsonView<'a>> {
+    pub(super) fn view(&self, item: Item) -> Option<JsonView<'a>> {
         self.roots.view(item)
     }
 
-    fn is_array(&self, item: Item) -> bool {
+    pub(super) fn is_array(&self, item: Item) -> bool {
         self.container(item).is_some_and(|c| !c.is_object())
     }
 
     /// The array or object a view item names.
-    fn container(&self, item: Item) -> Option<Container<'a>> {
+    pub(super) fn container(&self, item: Item) -> Option<Container<'a>> {
         Container::new(self.view(item)?)
     }
 
     /// The item of a child of `parent`, a container item, at `span` in its node.
-    fn child(&self, parent: Item, span: (usize, usize)) -> R<Item> {
+    pub(super) fn child(&self, parent: Item, span: (usize, usize)) -> R<Item> {
         let (offset, _) = parent.span();
         let start = u32::try_from(span.0)
             .ok()
@@ -391,19 +458,47 @@ impl<'a, 'm> Run<'a, 'm> {
         self.child(parent, span)
     }
 
-    /// The item read as a value, for a comparison or an operator.
-    fn val(&self, item: Item, meter: &mut Meter) -> R<Val<'a>> {
+    /// The item read as a value, for a comparison, an operator or an item method.
+    pub(super) fn val<'b>(&'b self, item: Item, meter: &mut Meter) -> R<Val<'b>>
+    where
+        'a: 'b,
+    {
         Ok(match item.tag() {
             Tag::Int => Val::Num(Num::Int(item.as_i32())),
             Tag::BigInt => Val::Num(Num::BigInt(item.as_i64())),
             Tag::Double => Val::Num(Num::Double(item.as_f64())),
             Tag::Bool => Val::Bool(item.as_bool()),
-            Tag::Dec => Val::Num(Num::Dec(
-                item.arena_index()
-                    .and_then(|i| self.sx.arena.get(i))
-                    .cloned()
-                    .ok_or_else(|| EvalError::internal("an arena index past the arena"))?,
-            )),
+            Tag::Name => Val::Str(
+                item.as_name()
+                    .ok_or_else(|| EvalError::internal("a name past the name table"))?
+                    .as_bytes(),
+            ),
+            Tag::Key => Val::Str(
+                self.roots
+                    .key_bytes(item)
+                    .ok_or_else(|| EvalError::internal("a key outside its tape"))?,
+            ),
+            Tag::Computed => match self.entry(item)? {
+                Computed::Dec(d) => Val::Num(Num::Dec(d.clone())),
+                Computed::Str(s) => Val::Str(s.as_bytes()),
+                Computed::Datetime(d) => match *d {
+                    Datetime::Date(d) => Val::Date(d),
+                    Datetime::Time { time, .. } => Val::Time(time),
+                    Datetime::TimeTz {
+                        time,
+                        offset_minutes,
+                        ..
+                    } => Val::TimeTz(time, offset_minutes),
+                    Datetime::Timestamp { date, time, .. } => Val::Timestamp(date, time),
+                    Datetime::TimestampTz {
+                        date,
+                        time,
+                        offset_minutes,
+                        ..
+                    } => Val::TimestampTz(date, time, offset_minutes),
+                },
+                Computed::KeyValue { .. } => Val::Container,
+            },
             Tag::View => {
                 let v = self
                     .view(item)
@@ -436,7 +531,7 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 
     /// The number in an item, or `None` for any other item.
-    fn number(&self, item: Item, meter: &mut Meter) -> R<Option<Num>> {
+    pub(super) fn number(&self, item: Item, meter: &mut Meter) -> R<Option<Num>> {
         Ok(match self.val(item, meter)? {
             Val::Num(n) => Some(n),
             _ => None,
@@ -526,7 +621,7 @@ impl<'a, 'm> Run<'a, 'm> {
             PathExpr::Elements { subscripts, .. } => self.elements(seq, Some(subscripts)),
             PathExpr::WildcardElements { .. } => self.elements(seq, None),
             PathExpr::Filter { predicate, .. } => self.filter(seq, predicate),
-            PathExpr::Method { .. } => self.method(seq),
+            PathExpr::Method { method, .. } => self.method(method, seq),
             PathExpr::Binary { op, right, .. } => self.binary(*op, seq, right),
             _ => Err(EvalError::internal("a primary as a chain link")),
         }
@@ -534,7 +629,7 @@ impl<'a, 'm> Run<'a, 'm> {
 
     /// GR 8, Unwrap: each array is replaced by its elements, one level only. A sequence with no array is returned
     /// as it is, at no charge (`JsonPathEvaluator.kt:216-224`).
-    fn unwrap(&mut self, seq: Buf) -> R<Buf> {
+    pub(super) fn unwrap(&mut self, seq: Buf) -> R<Buf> {
         if !seq.iter().any(|i| self.is_array(*i)) {
             return Ok(seq);
         }
@@ -571,6 +666,13 @@ impl<'a, 'm> Run<'a, 'm> {
     fn member_into(&mut self, items: &[Item], key: Option<&'a str>, out: &mut Buf) -> R<()> {
         for &item in items {
             self.tick(1)?;
+            // Only a computed item can be a `.keyvalue()` object, so a view skips the arena lookup.
+            if item.tag() == Tag::Computed {
+                if let Some(members) = self.key_value_members(item)? {
+                    self.key_value_member(members, key, out)?;
+                    continue;
+                }
+            }
             let Some(obj) = self.container(item).filter(|c| c.is_object()) else {
                 if !self.strict {
                     continue;
@@ -621,6 +723,36 @@ impl<'a, 'm> Run<'a, 'm> {
             }
         }
         Ok(())
+    }
+
+    /// A member step on a `.keyvalue()` object, with the same charges as on a tape's object.
+    fn key_value_member(
+        &mut self,
+        members: [(u32, Item); 3],
+        key: Option<&'a str>,
+        out: &mut Buf,
+    ) -> R<()> {
+        let Some(k) = key else {
+            self.reserve(out, members.len())?;
+            for (_, value) in members {
+                self.add(out, value)?;
+            }
+            return Ok(());
+        };
+        let found = members
+            .iter()
+            .position(|(name, _)| Item::name(*name).as_name() == Some(k));
+        let examined = found.map_or(members.len(), |i| i.saturating_add(1));
+        self.tick(u64::try_from(examined.saturating_sub(1)).unwrap_or(u64::MAX))?;
+        match found.and_then(|i| members.get(i)) {
+            Some((_, value)) => self.add(out, *value),
+            None if self.strict => Err(PathStatus::new(
+                SqlState::MemberNotFound,
+                "an object has no member with the key",
+            )
+            .into()),
+            None => Ok(()),
+        }
     }
 
     /// GR 11g.ii.3 and 4: `[...]` and `[*]` (when `subscripts` is `None`).
@@ -679,36 +811,34 @@ impl<'a, 'm> Run<'a, 'm> {
         ranges: &[(i64, i64)],
         out: &mut Buf,
     ) -> R<()> {
-        {
-            for &(from, to) in ranges {
-                let bad = from < 0 || from >= size || to < 0 || to >= size || from > to;
-                if bad && self.strict {
-                    return Err(PathStatus::new(
-                        SqlState::InvalidSubscript,
-                        "a subscript is out of range",
-                    )
-                    .into());
-                }
-                let lo = from.max(0);
-                let hi = to.min(size.saturating_sub(1));
-                if lo <= hi {
-                    let n = usize::try_from(hi.saturating_sub(lo).saturating_add(1))
-                        .unwrap_or(usize::MAX);
-                    self.reserve(out, n)?;
-                }
-                let mut i = lo;
-                while i <= hi {
-                    let it = match arr {
-                        Some(a) => {
-                            let i = usize::try_from(i)
-                                .map_err(|_| EvalError::internal("an element past its array"))?;
-                            self.child_at(item, &a, i)?
-                        }
-                        None => item,
-                    };
-                    self.add(out, it)?;
-                    i = i.saturating_add(1);
-                }
+        for &(from, to) in ranges {
+            let bad = from < 0 || from >= size || to < 0 || to >= size || from > to;
+            if bad && self.strict {
+                return Err(PathStatus::new(
+                    SqlState::InvalidSubscript,
+                    "a subscript is out of range",
+                )
+                .into());
+            }
+            let lo = from.max(0);
+            let hi = to.min(size.saturating_sub(1));
+            if lo <= hi {
+                let n =
+                    usize::try_from(hi.saturating_sub(lo).saturating_add(1)).unwrap_or(usize::MAX);
+                self.reserve(out, n)?;
+            }
+            let mut i = lo;
+            while i <= hi {
+                let it = match arr {
+                    Some(a) => {
+                        let i = usize::try_from(i)
+                            .map_err(|_| EvalError::internal("an element past its array"))?;
+                        self.child_at(item, &a, i)?
+                    }
+                    None => item,
+                };
+                self.add(out, it)?;
+                i = i.saturating_add(1);
             }
         }
         Ok(())
@@ -820,13 +950,6 @@ impl<'a, 'm> Run<'a, 'm> {
         Ok(())
     }
 
-    /// GR 11g.ii.6: the item methods, which this version doesn't support yet. The method's input is evaluated
-    /// first, so a status or a limit there comes before it.
-    fn method(&mut self, seq: Buf) -> R<Buf> {
-        self.give(seq);
-        Err(EvalError::not_supported("SQL/JSON item methods"))
-    }
-
     /// GR 11h: unary `+` and `-`. Every item must be a number, checked before any is negated, so `lax -$` on
     /// `[-2147483648, "a"]` is 2203B, not 22003.
     fn unary(&mut self, op: UnaryOp, operand: &'a PathExpr) -> R<Buf> {
@@ -836,9 +959,12 @@ impl<'a, 'm> Run<'a, 'm> {
         } else {
             self.unwrap(base)?
         };
+        // The decodes are charged on every exit, a status included, as `binary` charges them: a lax filter turns
+        // the status into Unknown and runs the operand again for its next item.
         let mut meter = Meter::new();
         if let Err(e) = self.check_numbers(op, &base, &mut meter) {
             self.give(base);
+            self.charge(meter)?;
             return Err(e);
         }
         if matches!(op, UnaryOp::Plus) {
@@ -846,17 +972,23 @@ impl<'a, 'm> Run<'a, 'm> {
             return Ok(base);
         }
         self.with_out(base, |s, base, out| {
-            s.reserve(out, base.len())?;
-            for &item in base {
-                let n = s
-                    .number(item, &mut meter)?
-                    .ok_or_else(|| EvalError::internal("a number that isn't one"))?;
-                let neg = n.negate(&mut meter).map_err(PathStatus::numeric)?;
-                let it = s.num_item(neg)?;
-                s.push(out, it)?;
-            }
-            s.charge(meter)
+            let r = s.negate_into(base, out, &mut meter);
+            s.charge(meter)?;
+            r
         })
+    }
+
+    fn negate_into(&mut self, base: &[Item], out: &mut Buf, meter: &mut Meter) -> R<()> {
+        self.reserve(out, base.len())?;
+        for &item in base {
+            let n = self
+                .number(item, meter)?
+                .ok_or_else(|| EvalError::internal("a number that isn't one"))?;
+            let neg = n.negate(meter).map_err(PathStatus::numeric)?;
+            let it = self.num_item(neg)?;
+            self.push(out, it)?;
+        }
+        Ok(())
     }
 
     fn check_numbers(&self, op: UnaryOp, base: &[Item], meter: &mut Meter) -> R<()> {
@@ -922,10 +1054,11 @@ impl<'a, 'm> Run<'a, 'm> {
         self.one(item)
     }
 
-    fn kind(&self, item: Item) -> R<&'static str> {
+    pub(super) fn kind(&self, item: Item) -> R<&'static str> {
         Ok(match self.view(item).map(|v| v.kind()) {
             Some(JsonKind::Array) => "an array",
             Some(JsonKind::Object) => "an object",
+            _ if self.key_value_members(item)?.is_some() => "an object",
             _ => self.val(item, &mut Meter::new())?.kind(),
         })
     }
@@ -1061,25 +1194,15 @@ impl<'a, 'm> Run<'a, 'm> {
     fn compare_pairs(&mut self, op: crate::path::ir::CompOp, a: &[Item], b: &[Item]) -> R<Truth> {
         let mut err = false;
         let mut found = false;
+        if b.is_empty() {
+            return Ok(Truth::False);
+        }
         for &x in a {
-            for &y in b {
-                self.tick(1)?;
-                let mut meter = Meter::new();
-                let vx = self.val(x, &mut meter)?;
-                let vy = self.val(y, &mut meter)?;
-                let c = cmp::compare(op, &vx, &vy, &mut meter);
-                self.charge(meter)?;
-                match c? {
-                    None => err = true,
-                    Some(true) => found = true,
-                    Some(false) => {}
-                }
-                if self.strict && err {
-                    return Ok(Truth::Unknown);
-                }
-                if !self.strict && found {
-                    return Ok(Truth::True);
-                }
+            let mut used = 0;
+            let r = self.compare_row(op, x, b, &mut used, &mut err, &mut found);
+            self.tick(used)?;
+            if let Some(t) = r? {
+                return Ok(t);
             }
         }
         Ok(if found {
@@ -1089,6 +1212,52 @@ impl<'a, 'm> Run<'a, 'm> {
         } else {
             Truth::False
         })
+    }
+
+    /// Compares `x` with each item of `b`. The left item is decoded and charged once, not once per pair. The
+    /// steps go into `used`, which the caller charges, since the decoded item borrows the run. It returns the
+    /// predicate's truth when a pair settles it.
+    fn compare_row(
+        &self,
+        op: crate::path::ir::CompOp,
+        x: Item,
+        b: &[Item],
+        used: &mut u64,
+        err: &mut bool,
+        found: &mut bool,
+    ) -> R<Option<Truth>> {
+        let add = |used: &mut u64, n: u64| -> R<()> {
+            *used = used.saturating_add(n);
+            if self.steps.saturating_add(*used) > self.limits.max_steps() {
+                return Err(EvalError::limit(
+                    JsonLimit::PathSteps,
+                    self.limits.max_steps(),
+                ));
+            }
+            Ok(())
+        };
+        let mut meter = Meter::new();
+        let vx = self.val(x, &mut meter)?;
+        add(used, meter.steps())?;
+        for &y in b {
+            add(used, 1)?;
+            let mut meter = Meter::new();
+            let vy = self.val(y, &mut meter)?;
+            let c = cmp::compare(op, &vx, &vy, &mut meter);
+            add(used, meter.steps())?;
+            match c? {
+                None => *err = true,
+                Some(true) => *found = true,
+                Some(false) => {}
+            }
+            if self.strict && *err {
+                return Ok(Some(Truth::Unknown));
+            }
+            if !self.strict && *found {
+                return Ok(Some(Truth::True));
+            }
+        }
+        Ok(None)
     }
 
     /// GR 12e: `starts with`. A `$v` that isn't one string makes the predicate Unknown at runtime
@@ -1190,8 +1359,12 @@ impl PathScratch {
         let r = mem::take(&mut self.result);
         self.recycle(r);
         self.arena.clear();
-        if self.arena.capacity() > POOL_KEEP_ITEMS {
+        if self.arena.capacity() > ARENA_KEEP_ENTRIES {
             self.arena = Vec::new();
+        }
+        self.ids.clear();
+        if self.ids.capacity() > ARENA_KEEP_ENTRIES {
+            self.ids = HashMap::new();
         }
         self.arena_bytes = 0;
         self.live_bytes = 0;
