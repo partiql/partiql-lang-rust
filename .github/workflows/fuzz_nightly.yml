@@ -76,6 +76,12 @@ jobs:
           toolchain: nightly
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
+      # Encoded graphs, so that inputs get past the counts and label table to the elements
+      - name: Seed the corpus
+        working-directory: partiql-tools
+        run: |
+          mkdir -p fuzz/corpus/fuzz_graph_codec
+          cp fuzz/inputs/seed/* fuzz/corpus/fuzz_graph_codec/
       - name: Fuzz for 5 minutes
         working-directory: partiql-tools
         run: cargo fuzz run -O fuzz_graph_codec -- -max_total_time=300 -timeout=10
