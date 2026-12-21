@@ -298,3 +298,13 @@ fn planning_errors_in_the_common_errors_table() {
         "<< { 'b': 'Alice' }, { 'b': 'Bob' }, { 'b': 'Carol' } >>",
     );
 }
+
+#[test]
+fn the_seeded_start_example_gives_the_documented_rows() {
+    // "Finding the start of a path": this checks only the documented rows, which the scan also
+    // gives. `graph_seed.rs` checks that the index is used and matches the scan.
+    assert_query_rows(
+        "SELECT t.n, r.knows FROM << {'n': 1}, {'n': 2} >> AS t, GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]-> (b) COLUMNS (b.name AS knows)) AS r",
+        "<< { 'n': 1, 'knows': 'Bob' }, { 'n': 2, 'knows': 'Bob' } >>",
+    );
+}
