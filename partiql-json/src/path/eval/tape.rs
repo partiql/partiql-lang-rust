@@ -94,6 +94,15 @@ impl<'a> Container<'a> {
         (value < end).then_some((value, end))
     }
 
+    /// Member `i` of an object: the start and end of its key's bytes, and of its value, in the node.
+    pub(crate) fn member(&self, i: usize) -> Option<((usize, usize), (usize, usize))> {
+        let (start, _) = self.span(i)?;
+        let klen = usize_at(self.node, start)?;
+        let k = start.checked_add(4)?;
+        let key = (k, k.checked_add(klen)?);
+        Some((key, self.child(i)?))
+    }
+
     /// The key of member `i`, as bytes.
     fn key(&self, i: usize) -> Option<&'a [u8]> {
         let (start, _) = self.span(i)?;

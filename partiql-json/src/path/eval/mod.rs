@@ -26,7 +26,8 @@
 //!   [`MAX_PATH_SEQUENCE_LENGTH`] by default, as in PLK. The cap is on each sequence, not the call, because a
 //!   filter evaluates its operands again for each item.
 //! - **Memory.** The live sequences of a call hold at most [`MAX_PATH_SEQUENCE_BYTES`], counted by capacity, and
-//!   its computed items at most [`MAX_PATH_ARENA_BYTES`]. Every buffer grows with `try_reserve`, so a large path
+//!   its computed items at most [`MAX_PATH_ARENA_BYTES`], counted by the arena's capacity, the bytes its strings
+//!   and big numbers hold, and the `.keyvalue()` id map. Every buffer grows with `try_reserve`, so a large path
 //!   fails with JSON_LIMIT_EXCEEDED instead of aborting the process. PLK has no memory limit of its own.
 //!
 //! # Scratch
@@ -35,19 +36,29 @@
 //! caller keeps one per path site and passes it to every call, so a warm scratch allocates nothing for an ordinary
 //! path. The [`PathResult`] borrows it, so no item outlives its call.
 //!
-//! An item is 12 bytes: a view into the context item, a `PASSING` item or the path's literals, an INTEGER, BIGINT,
-//! DOUBLE PRECISION or BOOLEAN held inline, or an index into the arena. A step copies nothing from its input.
+//! An item is 12 bytes: a view into the context item, a `PASSING` item or the path's literals, a member's key in one
+//! of those, an INTEGER, BIGINT, DOUBLE PRECISION, BOOLEAN or fixed name, such as a `.type()` result, held inline,
+//! or an index into the arena. A step copies nothing from its input.
 //!
 //! # Item methods
 //!
-//! The item methods of §9.46 GR 11g.ii.6 are not supported yet: a path that calls one compiles, and its call
-//! raises FEATURE_NOT_SUPPORTED, fatal, after the method's input is evaluated.
+//! The item methods of §9.46 GR 11g.ii.6 port PLK's `JsonPathMethods`. In lax mode, every method but `type()` and
+//! `size()` unwraps its input first. `.datetime()` is refused when the path compiles. Three cases raise
+//! FEATURE_NOT_SUPPORTED, fatal, as in PLK: `.time_tz()` and `.timestamp_tz()` on a number or on a string with no
+//! time zone, which would need the session time zone, and `.boolean()` on `'unknown'`. Each item a method converts
+//! costs a step, each member `.keyvalue()` returns costs one more, and a string a method reads costs one step per 64
+//! bytes. A `.keyvalue()` result counts as 10 items against the sequence cap, as in PLK.
 
 mod cmp;
 mod item;
+mod methods;
 mod run;
 mod tape;
+mod text;
 
+pub use item::Datetime;
+
+use std::collections::HashMap;
 use std::fmt;
 
 use partiql_json_item::JsonView;
@@ -57,7 +68,7 @@ use super::Bound;
 use crate::error::{JsonError, JsonLimit};
 use crate::num::{Dec, NumericCause};
 
-use item::{Item, Tag};
+use item::{Computed, Item, Tag};
 
 /// The most work one SQL/JSON path call may do. One step is one item visited or added, one pair compared, or one
 /// item converted, at the places where PLK's evaluator checks for an interrupt. A key scan, a long string or a big
@@ -81,7 +92,8 @@ pub const MAX_PATH_SEQUENCE_LENGTH: usize = 10_000_000;
 /// JSON_LIMIT_EXCEEDED, fatal, instead of an allocation failure, which aborts the process.
 pub const MAX_PATH_SEQUENCE_BYTES: usize = 536_870_912; // 512 MiB
 
-/// The most bytes the computed items of one path call may hold. It is the tape cap,
+/// The most bytes the computed items of one path call may hold: the arena's buffer by capacity, the strings and
+/// big numbers its entries own, and the `.keyvalue()` id map. It is the tape cap,
 /// [`MAX_TAPE_BYTES`](partiql_json_item::MAX_TAPE_BYTES), the cap that bounds every item the engine builds.
 pub const MAX_PATH_ARENA_BYTES: usize = partiql_json_item::MAX_TAPE_BYTES;
 
@@ -251,6 +263,9 @@ pub struct PathStatus {
     state: SqlState,
     what: &'static str,
     on: Option<&'static str>,
+    /// Whether the reason ends with " in strict mode", as `.size()`'s does. A flag, not a string, keeps the
+    /// status, and so every `Result` of the evaluator, small.
+    in_strict_mode: bool,
     cause: Option<NumericCause>,
 }
 
@@ -260,6 +275,7 @@ impl PathStatus {
             state,
             what,
             on: None,
+            in_strict_mode: false,
             cause: None,
         }
     }
@@ -269,6 +285,7 @@ impl PathStatus {
             state,
             what,
             on: Some(kind),
+            in_strict_mode: false,
             cause: None,
         }
     }
@@ -285,7 +302,16 @@ impl PathStatus {
                 NumericCause::DivisionByZero => "division by zero",
             },
             on: None,
+            in_strict_mode: false,
             cause: Some(cause),
+        }
+    }
+
+    /// This status with " in strict mode" after its reason.
+    pub(crate) fn in_strict_mode(self) -> Self {
+        PathStatus {
+            in_strict_mode: true,
+            ..self
         }
     }
 
@@ -296,9 +322,14 @@ impl PathStatus {
 
     /// A short description, such as "a member step on an array".
     pub fn reason(&self) -> String {
+        let tail = if self.in_strict_mode {
+            " in strict mode"
+        } else {
+            ""
+        };
         match self.on {
-            Some(kind) => format!("{} on {kind}", self.what),
-            None => self.what.to_string(),
+            Some(kind) => format!("{} on {kind}{tail}", self.what),
+            None => format!("{}{tail}", self.what),
         }
     }
 
@@ -384,9 +415,12 @@ pub struct PathScratch {
     /// Subscript range buffers that no step holds.
     range_pool: Vec<Vec<(i64, i64)>>,
     /// The computed items that aren't held inline.
-    arena: Vec<Dec>,
-    /// The bytes the arena's entries hold.
+    arena: Vec<Computed>,
+    /// The bytes the arena's entries hold outside the arena's buffer.
     arena_bytes: usize,
+    /// The `.keyvalue()` id of each object of a tape the call has met, by the address of its node, so an object
+    /// gets the same id however the path reaches it.
+    ids: HashMap<usize, i32>,
     /// The bytes the live sequence buffers hold, by capacity.
     live_bytes: usize,
     /// The last call's result.
@@ -416,13 +450,96 @@ pub enum ItemRef<'s> {
     Bool(bool),
     /// A computed DECIMAL, with its declared precision.
     Decimal(&'s Dec),
+    /// A computed string: a `.type()` name, `.string()` of a number or a boolean, or the key of a `.keyvalue()`
+    /// object.
+    String(&'s str),
+    /// A datetime `.date()`, `.time()`, `.time_tz()`, `.timestamp()` or `.timestamp_tz()` made.
+    Datetime(Datetime),
+    /// An object `{"key": k, "value": v, "id": n}` that `.keyvalue()` made.
+    KeyValue(KeyValue<'s>),
+}
+
+/// An object that `.keyvalue()` made: one member of an object, with the id of that object. EXPERIMENTAL.
+///
+/// Its members are `key`, `value` and `id`, in that order. The id is an INTEGER that counts from 0 in the order
+/// the path call first meets each object, so the members of one object share it (§9.46 GR 11g.ii.6.C.VIII).
+#[derive(Debug, Clone, Copy)]
+pub struct KeyValue<'s> {
+    key: &'s str,
+    value: Item,
+    id: i32,
+    arena: &'s [Computed],
+    roots: run::Roots<'s>,
+}
+
+impl<'s> KeyValue<'s> {
+    /// The member's key.
+    pub fn key(&self) -> &'s str {
+        self.key
+    }
+
+    /// The member's value. [`JsonPath::evaluate`] checks that it resolves before it returns, so this is `None`
+    /// only for a result built some other way, which can't happen.
+    pub fn value(&self) -> Option<ItemRef<'s>> {
+        resolve(self.value, self.arena, self.roots)
+    }
+
+    /// The id of the object the member is from.
+    pub fn id(&self) -> i32 {
+        self.id
+    }
+}
+
+/// The item `it` names in a call's arena and tapes, or `None` if it names nothing there.
+fn resolve<'s>(it: Item, arena: &'s [Computed], roots: run::Roots<'s>) -> Option<ItemRef<'s>> {
+    Some(match it.tag() {
+        Tag::View => ItemRef::View(roots.view(it)?),
+        Tag::Int => ItemRef::Int(it.as_i32()),
+        Tag::BigInt => ItemRef::BigInt(it.as_i64()),
+        Tag::Double => ItemRef::Double(it.as_f64()),
+        Tag::Bool => ItemRef::Bool(it.as_bool()),
+        Tag::Name => ItemRef::String(it.as_name()?),
+        Tag::Key => ItemRef::String(std::str::from_utf8(roots.key_bytes(it)?).ok()?),
+        Tag::Computed => match arena.get(it.arena_index()?)? {
+            Computed::Dec(d) => ItemRef::Decimal(d),
+            Computed::Str(s) => ItemRef::String(s),
+            Computed::Datetime(d) => ItemRef::Datetime(*d),
+            Computed::KeyValue { key, value, id, .. } => {
+                let ItemRef::String(key) = resolve(*key, arena, roots)? else {
+                    return None;
+                };
+                ItemRef::KeyValue(KeyValue {
+                    key,
+                    value: *value,
+                    id: *id,
+                    arena,
+                    roots,
+                })
+            }
+        },
+    })
+}
+
+/// Whether `it` and, for a `.keyvalue()` object, its value, resolve.
+fn resolves(it: Item, arena: &[Computed], roots: run::Roots<'_>) -> bool {
+    match it.tag() {
+        // An inline item always resolves. A view is made only from a node of a bound tape, by `Roots::item`,
+        // which checks its bounds, or as a child inside such a node, so it resolves too.
+        Tag::Int | Tag::BigInt | Tag::Double | Tag::Bool | Tag::View => return true,
+        Tag::Computed | Tag::Name | Tag::Key => {}
+    }
+    match resolve(it, arena, roots) {
+        Some(ItemRef::KeyValue(kv)) => kv.value().is_some(),
+        Some(_) => true,
+        None => false,
+    }
 }
 
 /// The SQL/JSON sequence a path call returned. It borrows the call's [`PathScratch`]. EXPERIMENTAL.
 #[derive(Debug, Clone, Copy)]
 pub struct PathResult<'s> {
     items: &'s [Item],
-    arena: &'s [Dec],
+    arena: &'s [Computed],
     roots: run::Roots<'s>,
     steps: u64,
 }
@@ -443,7 +560,8 @@ impl<'s> PathResult<'s> {
         self.items.get(i).and_then(|it| self.item(*it))
     }
 
-    /// The items, in order.
+    /// The items, in order. [`JsonPath::evaluate`] checks that every item resolves, so this yields
+    /// [`len`](Self::len) items.
     pub fn iter(&self) -> impl Iterator<Item = ItemRef<'s>> + '_ {
         self.items.iter().filter_map(|it| self.item(*it))
     }
@@ -454,14 +572,7 @@ impl<'s> PathResult<'s> {
     }
 
     fn item(&self, it: Item) -> Option<ItemRef<'s>> {
-        Some(match it.tag() {
-            Tag::View => ItemRef::View(self.roots.view(it)?),
-            Tag::Int => ItemRef::Int(it.as_i32()),
-            Tag::BigInt => ItemRef::BigInt(it.as_i64()),
-            Tag::Double => ItemRef::Double(it.as_f64()),
-            Tag::Bool => ItemRef::Bool(it.as_bool()),
-            Tag::Dec => ItemRef::Decimal(self.arena.get(it.arena_index()?)?),
-        })
+        resolve(it, self.arena, self.roots)
     }
 }
 
@@ -490,6 +601,15 @@ impl JsonPath {
         let roots = run::Roots::new(input.as_bytes(), self.literals.view().as_bytes(), variables)?;
         let steps = run::Run::start(self, roots, scratch, limits)?;
         let scratch: &'s PathScratch = scratch;
+        // An item that names nothing is a broken invariant. Report it, rather than return a shorter sequence. Only
+        // names, keys and arena items are checked, which costs nothing on a result of views.
+        if !scratch
+            .result
+            .iter()
+            .all(|it| resolves(*it, &scratch.arena, roots))
+        {
+            return Err(EvalError::internal("a result item that names nothing"));
+        }
         Ok(PathResult {
             items: &scratch.result,
             arena: &scratch.arena,
