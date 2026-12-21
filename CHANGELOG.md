@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-eval: a fused `COUNT(*)` over one quantified edge `{m,n}` with `n <= 4`, in `WALK` or `TRAIL` mode, counts its paths level by level instead of searching them. It charges the work it does, so `used()` drops ([#PR](https://github.com/partiql/partiql-lang-rust/pull/PR)).
 - pqlite: the first graph written to a file stamps it with schema version 2, which an older pqlite refuses to open ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
 - partiql-extension-ion: a `$graph` id may be a string, and a payload `null` or `$missing::null`. Errors say what is wrong and name elements by position, not by id ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
 - pqlite: `read()`, `stdin()`, `exec()` and `curl()` read a field annotated `$graph` as a graph value, where they read a struct. A top-level `$graph` is an error ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).

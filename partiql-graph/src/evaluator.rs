@@ -102,7 +102,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// than matching charges.
     pub fn count_rows(&self, matcher: &PathPatternMatch<StringGraphTypes>) -> Option<usize> {
         let matcher = self.graph.convert_pathpattern_match(matcher);
-        // A small bounded quantifier is counted level by level, not searched.
+        // A small bounded quantifier is counted level by level, not searched. Like the counts
+        // above, it charges the work it does (see `Unrolled::count`).
         if let Some(unrolled) = Unrolled::of(&matcher) {
             self.graph.set_pattern(0, 1);
             let rows = unrolled.count(&self.graph).ok()?;

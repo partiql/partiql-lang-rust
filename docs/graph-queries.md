@@ -938,7 +938,7 @@ column cannot raise an error: a literal; `ELEMENT_ID`, `IS LABELED` or
 `PROPERTY_EXISTS` of one element variable, when the pattern has no quantified or parenthesized
 part; and, in `Permissive` mode only, a property read such as `a.id`. In `Strict` mode a property
 read can be an error, so the rows are built. Such a count does the same graph work and raises the
-same errors as building the rows, except for the two-step count below. Other forms, such as
+same errors as building the rows, except for the counts below. Other forms, such as
 `COUNT(r.k)`, `COUNT(DISTINCT 1)` or a column `a.id + 1`, build the rows.
 
 A counted `COUNT(*)` over a `GRAPH_TABLE` whose pattern is two steps from every node, such as
@@ -951,6 +951,17 @@ node of the graph, not the work of the paths it counts. So it can pass a budget 
 the paths would not, or, on a graph with few steps per node, fail a budget that matching would
 pass. A count of more paths than a graph pattern join can hold is the same error
 as for matching them.
+
+A counted `COUNT(*)` over a path pattern with one quantified edge, such as
+`TRAIL (a WHERE a.id = 3) -[:E]->{1,3} (b)`, counts its paths level by level instead of
+searching them. That holds when the quantifier is `{m,n}` with `1 <= m <= n <= 4`, the path mode
+is `WALK` or `TRAIL`, nothing has a `WHERE` but the first node, no node but the first has a
+label, and no variable repeats. Each level keeps its paths, and the last level is counted from
+the number of steps at each path's end. Under `TRAIL`, the path's own edges are looked up in
+those steps and taken off. Such a count charges the work it does: the first node's work as
+matching charges it, one unit for each step read and each path kept below the last level, and
+one unit for each step count read at the last level, plus one for each edge looked up. So
+`used()` is much lower than the search's for these patterns.
 
 Whether a query fits a budget can then depend on its columns and its mode. Over the two-step
 shape, `COLUMNS (a.id AS k)` is counted at three units per node in `Permissive` mode, but in
