@@ -4,6 +4,7 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::graph::binding::MatchBindings;
+use crate::eval::graph::kernel::ProvenKernels;
 use crate::eval::graph::seed::{QuietContext, SeedCache, SeedHint};
 use crate::eval::{EvalContext, GraphWork};
 use partiql_graph::{FilterId, GraphHost};
@@ -120,6 +121,8 @@ pub(crate) struct EvalHost<'a, 'o> {
     pub(crate) node_wheres: &'a NodeWheres,
     /// Their results so far.
     pub(crate) kept: KeptTests,
+    /// The node WHERE expressions whose kernel is proven over this graph, by [`FilterId`].
+    pub(crate) proven: Rc<ProvenKernels>,
 }
 
 impl EvalHost<'_, '_> {
@@ -147,6 +150,13 @@ impl EvalHost<'_, '_> {
     fn kept_test(&self, id: FilterId, variable: &str, node: GNodeId) -> Option<bool> {
         if self.ctx.has_errors() {
             return None;
+        }
+        // A proven kernel gives what the WHERE gives, with no error, while the context holds
+        // none.
+        if let Some(Some(kernel)) = self.proven.get(id.0 as usize) {
+            if let Some(result) = kernel.test(self.graph, node) {
+                return Some(result);
+            }
         }
         let index = node.index();
         let known = {
@@ -309,6 +319,7 @@ mod tests {
             strict: false,
             node_wheres: &NodeWheres::default(),
             kept: KeptTests::default(),
+            proven: Rc::default(),
         };
         let x = [("x", GElemRef::Node(GNodeId::new(0)))];
         assert!(!host.filter(&[FilterId(0)], &x, &[]));
@@ -382,6 +393,7 @@ mod tests {
             strict: false,
             node_wheres: &node_wheres,
             kept: KeptTests::default(),
+            proven: Rc::default(),
         };
         let ask = |node: u32, name: &str| {
             NODE.with(|n| n.set(node as usize));

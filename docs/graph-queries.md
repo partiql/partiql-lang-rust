@@ -963,6 +963,14 @@ per node, and its result is kept for the node's later tests in the same evaluati
 still charged as a `WHERE`, so this changes no result, error or work. The result is not kept at
 a node where the `WHERE` raises an error, nor once the query has recorded any error.
 
+Such a `WHERE` that only compares properties of its node with integer or string literals, tests
+its labels with `IS LABELED`, and combines these with `NOT`, `AND` and `OR`, runs as a direct
+comparison when the graph value allows it. That holds when every node the pattern's label admits
+has a struct payload whose property is an integer, for an integer literal, or a string, for a
+string literal. Then the comparison cannot raise an error or give `NULL` or `MISSING`, in either
+mode. The check is made once per graph value and query plan. Otherwise the `WHERE` is evaluated
+as written. Either way the results, errors and work are the same.
+
 Whether a query fits a budget can then depend on its columns and its mode. Over the two-step
 shape, `COLUMNS (a.id AS k)` is counted at three units per node in `Permissive` mode, but in
 `Strict` mode every row is built and charged as matching charges it.

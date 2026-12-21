@@ -14,6 +14,7 @@ use crate::eval::expr::{
     EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalPathLength, EvalSearchedCaseExpr,
     EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
 };
+use crate::eval::graph::kernel::{CmpOp, Kernel, KernelHint, Scalar};
 use crate::eval::graph::plan::{FilterId, ValueFilter};
 use crate::eval::graph::seed::{SeedHint, SeedKey, SeedRead};
 use crate::eval::graph::string_graph::StringGraphTypes;
@@ -79,6 +80,9 @@ pub struct EvaluatorPlanner<'c> {
     /// For each graph match being planned, innermost last, its node WHERE clauses whose result
     /// at a node can be kept ([`node_only_reads`]), with the variables each one reads.
     graph_node_wheres: Vec<Vec<(FilterId, Vec<BindingsName<'static>>)>>,
+    /// For each graph match being planned, innermost last, its node WHERE expressions that have
+    /// a proven kernel ([`kernel`](crate::eval::graph::kernel)).
+    graph_kernels: Vec<Vec<KernelHint>>,
 }
 
 impl From<(&str, BindError)> for PlanningError {
@@ -161,6 +165,7 @@ impl<'c> EvaluatorPlanner<'c> {
             graph_filters: vec![],
             graph_seeds: vec![],
             graph_node_wheres: vec![],
+            graph_kernels: vec![],
         }
     }
 
@@ -544,6 +549,7 @@ impl<'c> EvaluatorPlanner<'c> {
         self.graph_filters.push(vec![]);
         self.graph_seeds.push(vec![]);
         self.graph_node_wheres.push(vec![]);
+        self.graph_kernels.push(vec![]);
         let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
         let filters = self
             .graph_filters
@@ -557,6 +563,10 @@ impl<'c> EvaluatorPlanner<'c> {
             .graph_node_wheres
             .pop()
             .expect("graph node WHERE table pushed for this match");
+        let kernels = self
+            .graph_kernels
+            .pop()
+            .expect("graph kernel table pushed for this match");
         let planned = match (output, planned) {
             (_, Err(e)) => Err(self.err(e) as Box<dyn EvalExpr>),
             (GraphMatchOutput::Payloads, Ok(pattern)) => Ok(EvalGraphMatch::new(pattern, filters)),
@@ -576,7 +586,14 @@ impl<'c> EvaluatorPlanner<'c> {
             _ => Err(self.err_nyi("graph match output") as Box<dyn EvalExpr>),
         };
         self.graph_scopes.pop();
-        planned.map(|m| (m.with_seeds(seeds).with_node_wheres(node_wheres), args))
+        planned.map(|m| {
+            (
+                m.with_seeds(seeds)
+                    .with_node_wheres(node_wheres)
+                    .with_kernels(kernels),
+                args,
+            )
+        })
     }
 
     fn plan_values<'v, const STRICT: bool, I>(&mut self, vals: I) -> Vec<Box<dyn EvalExpr>>
@@ -1330,6 +1347,15 @@ impl<'c> EvaluatorPlanner<'c> {
                 for (expr, id) in exprs.iter().zip(ids.iter()) {
                     let mut reads = vec![];
                     if node_only_reads(expr, elements, &mut reads) {
+                        if let Some(kernel) = self.plan_kernel::<{ STRICT }>(expr) {
+                            if let Some(table) = self.graph_kernels.last_mut() {
+                                table.push(KernelHint {
+                                    filter: *id,
+                                    kernel,
+                                    label: label.clone(),
+                                });
+                            }
+                        }
                         if let Some(table) = self.graph_node_wheres.last_mut() {
                             table.push((*id, reads));
                         }
@@ -1352,6 +1378,79 @@ impl<'c> EvaluatorPlanner<'c> {
             }
         }
         Ok(physical::NodeFilter { label, filter })
+    }
+
+    /// The kernel of `expr`, one expression of a node WHERE that reads only its own node
+    /// ([`node_only_reads`]): comparisons of a property with an integer or string literal,
+    /// `IS LABELED`, boolean literals, and `NOT`, `AND` and `OR` of these. `None` for any other
+    /// expression, which is evaluated as written.
+    fn plan_kernel<const STRICT: bool>(&mut self, expr: &ValueExpr) -> Option<Kernel> {
+        let property = |e: &ValueExpr| match e {
+            ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
+                (ValueExpr::VarRef(_, VarRefType::GraphElement), [PathComponent::Key(key)]) => {
+                    Some(key.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let literal = |e: &ValueExpr| match e {
+            ValueExpr::Lit(lit) => match lit.as_ref() {
+                Lit::Int8(i) => Some(Scalar::Int(i64::from(*i))),
+                Lit::Int16(i) => Some(Scalar::Int(i64::from(*i))),
+                Lit::Int32(i) => Some(Scalar::Int(i64::from(*i))),
+                Lit::Int64(i) => Some(Scalar::Int(*i)),
+                Lit::String(s) => Some(Scalar::Str(s.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        Some(match expr {
+            ValueExpr::Lit(lit) => match lit.as_ref() {
+                Lit::Bool(b) => Kernel::Bool(*b),
+                _ => return None,
+            },
+            ValueExpr::UnExpr(UnaryOp::Not, e) => {
+                Kernel::Not(Box::new(self.plan_kernel::<STRICT>(e)?))
+            }
+            ValueExpr::BinaryExpr(BinaryOp::And, l, r) => Kernel::And(
+                Box::new(self.plan_kernel::<STRICT>(l)?),
+                Box::new(self.plan_kernel::<STRICT>(r)?),
+            ),
+            ValueExpr::BinaryExpr(BinaryOp::Or, l, r) => Kernel::Or(
+                Box::new(self.plan_kernel::<STRICT>(l)?),
+                Box::new(self.plan_kernel::<STRICT>(r)?),
+            ),
+            ValueExpr::BinaryExpr(op, l, r) => {
+                let op = match op {
+                    BinaryOp::Eq => CmpOp::Eq,
+                    BinaryOp::Neq => CmpOp::Neq,
+                    BinaryOp::Lt => CmpOp::Lt,
+                    BinaryOp::Lteq => CmpOp::Lteq,
+                    BinaryOp::Gt => CmpOp::Gt,
+                    BinaryOp::Gteq => CmpOp::Gteq,
+                    _ => return None,
+                };
+                if let (Some(key), Some(lit)) = (property(l), literal(r)) {
+                    Kernel::Cmp { key, op, lit }
+                } else if let (Some(lit), Some(key)) = (literal(l), property(r)) {
+                    Kernel::Cmp {
+                        key,
+                        op: op.flip(),
+                        lit,
+                    }
+                } else {
+                    return None;
+                }
+            }
+            ValueExpr::GraphElementCall(call) if call.args.len() == 1 => match &call.func {
+                logical::GraphElementFn::IsLabeled(label) => {
+                    Kernel::Labeled(self.plan_label_filter::<{ STRICT }>(label).ok()?)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        })
     }
 
     fn plan_edge_filter<const STRICT: bool>(
