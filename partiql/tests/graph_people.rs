@@ -265,7 +265,7 @@ fn planning_errors_in_the_common_errors_table() {
         ),
         (
             gt("(a) (TRAIL () -[:Knows]-> ())* (b)", "b.name AS b"),
-            "a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, or give an upper bound such as `{1,10}`",
+            "a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{1,10}`",
         ),
         (
             gt(

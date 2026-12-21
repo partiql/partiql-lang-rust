@@ -163,7 +163,9 @@ impl fmt::Display for InvalidTextReason {
     }
 }
 
-/// EXPERIMENTAL: a limit on JSON text. Every length counts UTF-16 code units, as PLK's do.
+/// EXPERIMENTAL: a limit on JSON text or on an SQL/JSON path call. The text limits count lengths in UTF-16 code
+/// units, as PLK's do. The path limits count steps, items and bytes, and a [`PathLimits`](crate::path::PathLimits)
+/// may set each of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum JsonLimit {
@@ -180,8 +182,9 @@ pub enum JsonLimit {
     /// An item larger than the tape cap of `partiql-json-item`, in bytes. A text within the text limit never
     /// reaches it.
     TapeSize,
-    /// An SQL/JSON path call that does more work than its budget, in steps
-    /// ([`DEFAULT_MAX_JSON_STEPS`](crate::path::eval::DEFAULT_MAX_JSON_STEPS)).
+    /// An SQL/JSON path call that does more work than its budget, in steps:
+    /// [`PathLimits::max_steps`](crate::path::PathLimits::max_steps), by default
+    /// [`DEFAULT_MAX_JSON_STEPS`](crate::path::eval::DEFAULT_MAX_JSON_STEPS).
     PathSteps,
     /// An SQL/JSON sequence longer than
     /// [`MAX_PATH_SEQUENCE_LENGTH`](crate::path::eval::MAX_PATH_SEQUENCE_LENGTH) items.
@@ -211,7 +214,7 @@ impl JsonLimit {
         }
     }
 
-    /// The limit's value.
+    /// The limit's default value. A path limit's error carries the configured value in its `max`.
     pub fn default_max(&self) -> u64 {
         match self {
             JsonLimit::NestingDepth => crate::MAX_DEPTH as u64,

@@ -570,3 +570,5 @@ impl EvalContext for WorkContext<'_> {
         Some(&self.work)
     }
 }
+
+pub mod search;

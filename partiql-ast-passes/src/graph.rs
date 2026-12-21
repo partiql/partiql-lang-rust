@@ -82,6 +82,110 @@ pub struct GraphAnalysis {
     /// For a `GRAPH_TABLE`, each reference to a path variable, by the id of its `VarRef`: the
     /// index of the variable in [`Self::paths`].
     pub path_references: HashMap<NodeId, usize>,
+    /// For each path pattern, in order: its boundary variables if it is selective (SQL/PGQ
+    /// §10.5 SR 4 and 5), or `None`. Only the tests read it until something seeds from it.
+    #[cfg(test)]
+    pub(crate) selective: Vec<Option<SelectiveInfo>>,
+}
+
+/// The boundary variables of a selective path pattern (SQL/PGQ §10.5 SR 5): the variables
+/// declared in its first and last vertex pattern that it exposes as unconditional singletons.
+/// Only these join other path patterns (SR 7, NOTE 127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub(crate) struct SelectiveInfo {
+    /// The index in [`GraphAnalysis::variables`] of the left boundary variable, if any.
+    pub left: Option<usize>,
+    /// The index in [`GraphAnalysis::variables`] of the right boundary variable, if any.
+    pub right: Option<usize>,
+}
+
+/// The prefix that applies to a path pattern after `KEEP` is applied (SQL/PGQ §10.4 SR 6 and
+/// 7), from [`effective_prefix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct EffectivePrefix<'a> {
+    /// The search prefix, when it is one other than `ALL`, which makes the path pattern
+    /// selective (§10.5 SR 4).
+    pub search: Option<&'a ast::GraphPathSearchPrefix>,
+    /// The path mode of the prefix, around the whole path pattern.
+    pub mode: Option<&'a ast::GraphPathMode>,
+    /// Under `KEEP`, the path pattern's own path mode, which §10.4 SR 6 puts in parentheses
+    /// around the path pattern, inside the `KEEP` prefix.
+    pub inner: Option<&'a ast::GraphPathMode>,
+    /// Whether the path pattern or `KEEP` has a kind of prefix this version does not know,
+    /// which the planner refuses.
+    pub unsupported: bool,
+}
+
+impl EffectivePrefix<'_> {
+    /// Whether the path pattern is selective (§10.5 SR 4).
+    pub fn is_selective(&self) -> bool {
+        self.search.is_some()
+    }
+}
+
+/// The prefix of `path` once the graph pattern's `KEEP` prefix, if any, is applied (SQL/PGQ
+/// §10.4 SR 6 and 7): `KEEP`'s prefix replaces the path pattern's, whose path mode moves to a
+/// scope inside it. `ALL` and `ALL M` are the path mode prefix `M`. A path pattern with its
+/// own search prefix under `KEEP` breaks SR 6b i, which [`analyze_graph_match`] reports; here
+/// its mode is kept as the inner one.
+pub fn effective_prefix<'a>(
+    path: &'a ast::GraphPathPattern,
+    keep: Option<&'a ast::GraphPathPrefix>,
+) -> EffectivePrefix<'a> {
+    type Split<'a> = (
+        Option<&'a ast::GraphPathSearchPrefix>,
+        Option<&'a ast::GraphPathMode>,
+        bool,
+    );
+    fn split(prefix: Option<&ast::GraphPathPrefix>) -> Split<'_> {
+        match prefix {
+            Some(ast::GraphPathPrefix::Mode(mode)) => (None, Some(mode), false),
+            Some(ast::GraphPathPrefix::Search(ast::GraphPathSearchPrefix::All, mode)) => {
+                (None, mode.as_ref(), false)
+            }
+            Some(ast::GraphPathPrefix::Search(search, mode)) => {
+                (Some(search), mode.as_ref(), false)
+            }
+            None => (None, None, false),
+            Some(_) => (None, None, true),
+        }
+    }
+    let (own_search, own_mode, own_unsupported) = split(path.prefix.as_ref());
+    match keep {
+        None => EffectivePrefix {
+            search: own_search,
+            mode: own_mode,
+            inner: None,
+            unsupported: own_unsupported,
+        },
+        Some(keep) => {
+            let (search, mode, unsupported) = split(Some(keep));
+            EffectivePrefix {
+                search,
+                mode,
+                inner: own_mode,
+                unsupported: unsupported || own_unsupported,
+            }
+        }
+    }
+}
+
+/// A search prefix as an error message writes it.
+pub(crate) fn search_prefix_text(prefix: &ast::GraphPathSearchPrefix) -> String {
+    use ast::GraphPathSearchPrefix as S;
+    match prefix {
+        S::All => "ALL".into(),
+        S::Any => "ANY".into(),
+        S::AnyK(k) => format!("ANY {k}"),
+        S::AllShortest => "ALL SHORTEST".into(),
+        S::AnyShortest => "ANY SHORTEST".into(),
+        S::ShortestK(k) => format!("SHORTEST {k}"),
+        S::ShortestKGroup(None) => "SHORTEST GROUP".into(),
+        S::ShortestKGroup(Some(k)) => format!("SHORTEST {k} GROUP"),
+        _ => "a search prefix".into(),
+    }
 }
 
 /// A path variable, such as `p` in `MATCH p = (a) -[e]-> (b)` (SQL/PGQ §10.4). It binds to the
@@ -125,6 +229,8 @@ pub fn analyze_graph_match(
     let mut errors = std::mem::take(&mut collector.errors);
     let mut analysis = GraphAnalysis {
         variables: collector.vars.iter().map(|d| d.var.clone()).collect(),
+        #[cfg(test)]
+        selective: collector.boundaries.clone(),
         ..GraphAnalysis::default()
     };
 
@@ -170,6 +276,18 @@ pub fn analyze_graph_match(
 
     let columns = match (form, &shape.cols) {
         (GraphForm::Match, None) => {
+            for site in &collector.wheres {
+                if let (Some(expr), Some(path)) = (site.expr, site.path) {
+                    let mut outside = OutsideRefs {
+                        collector: &collector,
+                        path,
+                        nodes: vec![],
+                        attribute_names: HashSet::new(),
+                        errors: &mut errors,
+                    };
+                    expr.visit(&mut outside);
+                }
+            }
             let mut find = FindElementCall(None);
             graph_match.pattern.visit(&mut find);
             if let Some(func) = find.0 {
@@ -205,20 +323,14 @@ pub fn analyze_graph_match(
     };
 
     for site in &collector.wheres {
-        let mut check = RefCheck::new(
-            &collector.vars,
-            &collector.paths,
-            &collector.unrestricted,
-            site,
-            &mut analysis,
-            &mut errors,
-        );
+        let mut check = RefCheck::new(&collector, site, &mut analysis, &mut errors);
         site.expr.visit(&mut check);
     }
     let all = WhereSite {
         expr: None,
         scopes: vec![],
         locals: Locals::All,
+        path: None,
     };
     for (i, column) in columns.iter().enumerate() {
         let ast::GraphTableColumnDef::Expr(expr, alias) = column else {
@@ -227,14 +339,7 @@ pub fn analyze_graph_match(
             ));
             continue;
         };
-        let mut check = RefCheck::new(
-            &collector.vars,
-            &collector.paths,
-            &collector.unrestricted,
-            &all,
-            &mut analysis,
-            &mut errors,
-        );
+        let mut check = RefCheck::new(&collector, &all, &mut analysis, &mut errors);
         expr.visit(&mut check);
         match alias.clone().or_else(|| implicit_column_name(expr)) {
             Some(name) => analysis.columns.push(name),
@@ -442,6 +547,23 @@ fn can_be_empty(path: &ast::GraphMatchPathPattern) -> bool {
     }
 }
 
+/// The variable of the first vertex pattern of `path`, or with `last` of its last one, when
+/// the path exposes it as an unconditional singleton (§10.5 SR 5b and c). An edge pattern at
+/// that end has an implicit vertex pattern, with no variable. A vertex pattern under a
+/// quantifier, a questioned path, a union or a multiset alternation is not one.
+fn end_vertex(path: &ast::GraphMatchPathPattern, last: bool) -> Option<&SymbolPrimitive> {
+    use ast::GraphMatchPathPattern as P;
+    match path {
+        P::Path(parts) => {
+            let part = if last { parts.last() } else { parts.first() }?;
+            end_vertex(&part.node, last)
+        }
+        P::Sub(sub) => end_vertex(&sub.node.path.node, last),
+        P::Node(node) => node.node.variable.as_ref(),
+        _ => None,
+    }
+}
+
 /// An element variable and the innermost quantifier it is declared under, if any.
 #[derive(Debug)]
 struct Declared {
@@ -480,6 +602,9 @@ struct WhereSite<'a> {
     expr: Option<&'a Expr>,
     scopes: Vec<u32>,
     locals: Locals,
+    /// The path pattern the WHERE is inside, from 0; `None` for the graph pattern's WHERE and
+    /// for `COLUMNS`.
+    path: Option<usize>,
 }
 
 /// Collects the element variables and the WHERE clauses of a pattern, tracking one scope per
@@ -515,6 +640,12 @@ struct Collector<'a> {
     paths: Vec<GraphPathVariable>,
     /// Whether a subpath variable has been reported.
     subpath_reported: bool,
+    /// Whether the path pattern being walked is selective (§10.5 SR 4).
+    selective: bool,
+    /// For each path pattern, its search prefix as written if it is selective.
+    prefixes: Vec<Option<String>>,
+    /// For each path pattern, its boundary variables if it is selective.
+    boundaries: Vec<Option<SelectiveInfo>>,
 }
 
 impl<'a> Collector<'a> {
@@ -523,6 +654,7 @@ impl<'a> Collector<'a> {
             pattern.match_mode,
             Some(ast::GraphMatchMode::DifferentEdges)
         );
+        let keep = pattern.keep.as_ref();
         for (i, path) in pattern.patterns.iter().enumerate() {
             self.path = i;
             if let Some(name) = &path.node.variable {
@@ -531,14 +663,38 @@ impl<'a> Collector<'a> {
                     pattern: i,
                 });
             }
-            let restrictive = match &path.node.prefix {
-                Some(ast::GraphPathPrefix::Mode(mode))
-                | Some(ast::GraphPathPrefix::Search(_, Some(mode))) => is_restrictive(mode),
-                _ => false,
-            };
-            self.restrictive += u32::from(restrictive);
+            // §10.4 SR 6b i: under KEEP, no path pattern has its own search prefix.
+            if let (Some(_), Some(ast::GraphPathPrefix::Search(own, _))) = (keep, &path.node.prefix)
+            {
+                self.errors.push(invalid(format!(
+                    "path pattern {} has its own search prefix {}, so KEEP cannot apply its prefix: remove one of them",
+                    i + 1,
+                    search_prefix_text(own)
+                )));
+            }
+            let prefix = effective_prefix(&path.node, keep);
+            let restrictive = u32::from(prefix.mode.is_some_and(is_restrictive))
+                + u32::from(prefix.inner.is_some_and(is_restrictive));
+            self.selective = prefix.is_selective();
+            self.prefixes.push(prefix.search.map(search_prefix_text));
+            self.restrictive += restrictive;
             self.path(&path.node.path.node);
-            self.restrictive -= u32::from(restrictive);
+            self.restrictive -= restrictive;
+            self.selective = false;
+            let boundaries = prefix.is_selective().then(|| {
+                let named = |name: Option<&SymbolPrimitive>| {
+                    name.and_then(|name| {
+                        self.vars
+                            .iter()
+                            .position(|d| refers_to(name, &d.var.name.value))
+                    })
+                };
+                SelectiveInfo {
+                    left: named(end_vertex(&path.node.path.node, false)),
+                    right: named(end_vertex(&path.node.path.node, true)),
+                }
+            });
+            self.boundaries.push(boundaries);
             // §10.6 SR 15: a path pattern's minimum vertex count is above 0.
             if can_be_empty(&path.node.path.node) {
                 self.errors.push(invalid(format!(
@@ -562,12 +718,65 @@ impl<'a> Collector<'a> {
                 )));
             }
         }
+        self.selective_rules(pattern);
         if let Some(expr) = &pattern.where_clause {
             self.wheres.push(WhereSite {
                 expr: Some(expr),
                 scopes: vec![],
                 locals: Locals::All,
+                path: None,
             });
+        }
+    }
+
+    /// The rules of selective path patterns that span path patterns: §10.4 SR 12 and §10.5
+    /// SR 7. §10.5 SR 8 is checked with the references.
+    fn selective_rules(&mut self, pattern: &ast::GraphPattern) {
+        let selective = self.prefixes.iter().filter(|p| p.is_some()).count();
+        let count = pattern.patterns.len();
+        // §10.4 SR 12: under DIFFERENT EDGES, a selective path pattern is the only one.
+        if self.different_edges && selective > 0 && count > 1 {
+            let other = if count > 2 {
+                "the other path patterns to their own GRAPH_TABLE"
+            } else {
+                "the other path pattern to its own GRAPH_TABLE"
+            };
+            let keep = if pattern
+                .keep
+                .as_ref()
+                .is_some_and(|k| matches!(k, ast::GraphPathPrefix::Search(s, _) if *s != ast::GraphPathSearchPrefix::All))
+            {
+                ", or drop KEEP"
+            } else {
+                ""
+            };
+            self.errors.push(invalid(format!(
+                "MATCH DIFFERENT EDGES with a search prefix allows only one path pattern, but this graph pattern has {count}: move {other}, or drop DIFFERENT EDGES{keep}"
+            )));
+        }
+        // §10.5 SR 7: a strict interior variable of a selective path pattern joins nothing.
+        for (i, boundaries) in self.boundaries.iter().enumerate() {
+            let (Some(boundaries), Some(prefix)) = (boundaries, &self.prefixes[i]) else {
+                continue;
+            };
+            for (v, declared) in self.vars.iter().enumerate() {
+                if !declared.paths.contains(&i)
+                    || boundaries.left == Some(v)
+                    || boundaries.right == Some(v)
+                    // §10.4 SR 3 already reports a joined variable under a quantifier.
+                    || declared.quantified_in.is_some()
+                {
+                    continue;
+                }
+                if let Some(other) = declared.paths.iter().find(|p| **p != i) {
+                    self.errors.push(invalid(format!(
+                        "variable `{}` is inside the {prefix} path pattern {}, so it cannot join path pattern {}; only its first and last node variables can join",
+                        declared.var.name.value,
+                        i + 1,
+                        other + 1
+                    )));
+                }
+            }
         }
     }
 
@@ -645,6 +854,7 @@ impl<'a> Collector<'a> {
                 expr: Some(expr),
                 scopes: self.scopes.clone(),
                 locals: Locals::Only(idx.into_iter().collect(), NonLocal::Element),
+                path: Some(self.path),
             });
         }
     }
@@ -669,14 +879,17 @@ impl<'a> Collector<'a> {
             body,
             ast::GraphMatchPathPattern::Sub(sub) if sub.node.mode.as_ref().is_some_and(is_restrictive)
         );
-        if self.restrictive == 0 && !self.different_edges && inner_mode {
+        // §10.4 SR 14: a restrictive path mode around the quantifier, a selective path
+        // pattern or DIFFERENT EDGES keeps its matches finite.
+        let bounded = self.restrictive > 0 || self.selective || self.different_edges;
+        if !bounded && inner_mode {
             // §9.6 GR 16d: a mode inside the repeated part applies to each repetition.
             self.errors.push(invalid(format!(
-                "a path mode inside the repeated part applies to each repetition, so it does not bound {written}: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, or give an upper bound such as `{{1,10}}`"
+                "a path mode inside the repeated part applies to each repetition, so it does not bound {written}: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{{1,10}}`"
             )));
-        } else if self.restrictive == 0 && !self.different_edges {
+        } else if !bounded {
             self.errors.push(invalid(format!(
-                "the unbounded quantifier {written} could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain {written}, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`"
+                "the unbounded quantifier {written} could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain {written}, use MATCH DIFFERENT EDGES, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{{1,10}}`"
             )));
         }
         // An implementation restriction: each repetition must add an edge, so that a
@@ -749,6 +962,7 @@ impl<'a> Collector<'a> {
                         expr: Some(expr),
                         scopes: self.scopes.clone(),
                         locals: Locals::Only(declared, NonLocal::Parenthesized),
+                        path: Some(self.path),
                     });
                 }
             }
@@ -768,6 +982,101 @@ impl<'a> Collector<'a> {
     }
 }
 
+/// The error for a reference to `variable` from `site` when `site` is inside a selective path
+/// pattern that does not declare it (§10.5 SR 8). A reference to an outer query variable is
+/// allowed: it is constant during the match.
+fn outside_reference(
+    vars: &[Declared],
+    prefixes: &[Option<String>],
+    site: &WhereSite<'_>,
+    variable: usize,
+) -> Option<AstTransformError> {
+    let path = site.path?;
+    let prefix = prefixes.get(path)?.as_ref()?;
+    let declared = &vars[variable];
+    if declared.paths.contains(&path) {
+        return None;
+    }
+    let other = match declared.paths.first() {
+        Some(p) => format!("path pattern {}", p + 1),
+        None => "another path pattern".to_string(),
+    };
+    Some(invalid(format!(
+        "the {prefix} path pattern {} references `{}`, which {other} declares; a path pattern with a search prefix can reference only its own variables, so move the condition to the WHERE after the whole pattern",
+        path + 1,
+        declared.var.name.value
+    )))
+}
+
+/// Finds references from a WHERE inside a selective path pattern of the `(g MATCH ...)` form to
+/// variables that other path patterns declare (§10.5 SR 8). That form checks no other rule of
+/// references.
+struct OutsideRefs<'s, 'a> {
+    collector: &'s Collector<'a>,
+    path: usize,
+    /// The ids of the AST nodes entered and not yet exited.
+    nodes: Vec<NodeId>,
+    /// `VarRef`s that are attribute names in a path step (`b` in `a.b`), not variables.
+    attribute_names: HashSet<NodeId>,
+    errors: &'s mut Vec<AstTransformError>,
+}
+
+impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
+    fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
+        self.nodes.push(id);
+        Traverse::Continue
+    }
+
+    fn exit_ast_node(&mut self, _id: NodeId) -> Traverse {
+        self.nodes.pop();
+        Traverse::Continue
+    }
+
+    fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
+        for step in &path.steps {
+            if let PathStep::PathProject(step) | PathStep::PathIndex(step) = step {
+                if let Expr::VarRef(var) = &*step.index {
+                    self.attribute_names.insert(var.id);
+                }
+            }
+        }
+        Traverse::Continue
+    }
+
+    fn enter_var_ref(&mut self, var_ref: &'ast ast::VarRef) -> Traverse {
+        if self
+            .nodes
+            .last()
+            .is_some_and(|id| self.attribute_names.contains(id))
+        {
+            return Traverse::Continue;
+        }
+        let Some(variable) = self
+            .collector
+            .vars
+            .iter()
+            .position(|d| refers_to(&var_ref.name, &d.var.name.value))
+        else {
+            return Traverse::Continue;
+        };
+        let site = WhereSite {
+            expr: None,
+            scopes: vec![],
+            locals: Locals::All,
+            path: Some(self.path),
+        };
+        if let Some(error) = outside_reference(
+            &self.collector.vars,
+            &self.collector.prefixes,
+            &site,
+            variable,
+        ) {
+            self.errors.push(error);
+        }
+        Traverse::Continue
+    }
+}
+
 /// Checks the references to element variables in one WHERE clause or `COLUMNS` item, and
 /// records them.
 struct RefCheck<'s, 'a> {
@@ -775,6 +1084,8 @@ struct RefCheck<'s, 'a> {
     paths: &'s [GraphPathVariable],
     /// For each quantifier, whether it is unbounded with no restrictive path mode around it.
     unrestricted: &'s [bool],
+    /// For each path pattern, its search prefix as written if it is selective.
+    prefixes: &'s [Option<String>],
     site: &'s WhereSite<'a>,
     analysis: &'s mut GraphAnalysis,
     errors: &'s mut Vec<AstTransformError>,
@@ -799,17 +1110,16 @@ struct RefCheck<'s, 'a> {
 
 impl<'s, 'a> RefCheck<'s, 'a> {
     fn new(
-        vars: &'s [Declared],
-        paths: &'s [GraphPathVariable],
-        unrestricted: &'s [bool],
+        collector: &'s Collector<'a>,
         site: &'s WhereSite<'a>,
         analysis: &'s mut GraphAnalysis,
         errors: &'s mut Vec<AstTransformError>,
     ) -> Self {
         RefCheck {
-            vars,
-            paths,
-            unrestricted,
+            vars: &collector.vars,
+            paths: &collector.paths,
+            unrestricted: &collector.unrestricted,
+            prefixes: &collector.prefixes,
             site,
             analysis,
             errors,
@@ -949,6 +1259,10 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
             self.errors.push(AstTransformError::NotYetImplemented(
                 "element variables in a subquery".into(),
             ));
+            return Traverse::Continue;
+        }
+        if let Some(error) = outside_reference(self.vars, self.prefixes, self.site, variable) {
+            self.errors.push(error);
             return Traverse::Continue;
         }
         if let Locals::Only(locals, non_local) = &self.site.locals {
@@ -1457,7 +1771,7 @@ mod tests {
         in_both("(a)-[e]->{1,1001}(b)", &too_large(1001));
         in_both("TRAIL (a)-[e]->{1001,}(b)", &too_large(1001));
         let unbounded = |q: &str| {
-            format!("the unbounded quantifier `{q}` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `{q}`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`")
+            format!("the unbounded quantifier `{q}` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `{q}`, use MATCH DIFFERENT EDGES, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{{1,10}}`")
         };
         in_both("(a)-[e]->*(b)", &unbounded("*"));
         in_both("(a)-[e]->+(b)", &unbounded("+"));
@@ -1465,7 +1779,7 @@ mod tests {
         in_both("(a)-[e]->{,}(b)", &unbounded("*"));
         in_both(
             "(a) (TRAIL () -[e]-> ())* (b)",
-            "a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, or give an upper bound such as `{1,10}`",
+            "a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{1,10}`",
         );
         in_both(
             "(a) -[e]->{1,2} (b) -[e]-> (c)",
@@ -1845,5 +2159,186 @@ mod tests {
         let g048 = "Not yet implemented: subpath variables `(q = ...)` (SQL/PGQ feature G048)";
         match_fails_with("SELECT 1 FROM (g MATCH (q = (a) -> (b)))", g048);
         fails_with(&gt("(q = (a) -> (b))", "a.id AS id"), g048);
+    }
+
+    fn gt_ok(pattern: &str) -> GraphAnalysis {
+        let q = format!("SELECT 1 FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS c))");
+        table(&q).unwrap_or_else(|e| panic!("`{q}`: {e:?}"))
+    }
+
+    fn in_both_forms(pattern: &str, message: &str) {
+        fails_with(
+            &format!("SELECT 1 FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS c))"),
+            message,
+        );
+        match_fails_with(&format!("SELECT * FROM (g MATCH {pattern})"), message);
+    }
+
+    /// §10.4 SR 14c: a selective path pattern allows an unbounded quantifier, in both forms,
+    /// and E26 still holds.
+    #[test]
+    fn selective_prefixes_bound_quantifiers() {
+        for prefix in [
+            "ANY",
+            "ANY 2",
+            "ANY SHORTEST",
+            "ALL SHORTEST",
+            "SHORTEST 3",
+            "SHORTEST 2 GROUP",
+            "SHORTEST GROUP",
+            "ANY SHORTEST WALK",
+        ] {
+            for q in ["*", "+", "{2,}"] {
+                let pattern = format!("{prefix} (a)-[e]->{q}(b)");
+                gt_ok(&pattern);
+                analyze(
+                    &format!("SELECT * FROM (g MATCH {pattern})"),
+                    GraphForm::Match,
+                )
+                .unwrap_or_else(|e| panic!("`{pattern}`: {e:?}"));
+            }
+            gt_ok(&format!("{prefix} (a) (() -[e]-> ())* (b)"));
+            gt_ok(&format!("(a) -[e]->* (b) KEEP {prefix}"));
+        }
+        // KEEP makes every path pattern selective.
+        gt_ok("(a)-[e]->*(b) KEEP ANY SHORTEST");
+        // ALL is not a search prefix that selects (§10.5 SR 4).
+        in_both_forms(
+            "ALL (a)-[e]->*(b)",
+            "the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{1,10}`",
+        );
+        gt_ok("ALL TRAIL (a)-[e]->*(b)");
+        gt_ok("(a)-[e]->*(b) KEEP TRAIL");
+        in_both_forms(
+            "ANY SHORTEST TRAIL (x) ((a))*",
+            "the unbounded quantifier `*` repeats a path that can match no edge, so it could repeat without end: put an edge in it, or give an upper bound",
+        );
+    }
+
+    /// §10.10 SR 4 with §10.6 SR 21e iii: inside parentheses, an aggregate cannot read an
+    /// unbounded group variable of a selective WALK pattern, though COLUMNS and the graph
+    /// pattern WHERE can (SR 21h ii, NOTE 141).
+    #[test]
+    fn selective_aggregates() {
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH ANY SHORTEST ((a)-[e]->*(b) WHERE SUM(e.w) > 1) COLUMNS (1 AS c))",
+            "variable `e` can repeat without end inside these parentheses, so an aggregate here cannot read it; move the condition to the graph pattern WHERE or to COLUMNS",
+        );
+        table("SELECT 1 FROM GRAPH_TABLE (g MATCH ANY SHORTEST (a)-[e]->*(b) WHERE SUM(e.w) > 1 COLUMNS (SUM(e.w) AS w))")
+            .expect("an aggregate in COLUMNS and the graph pattern WHERE");
+        table("SELECT 1 FROM GRAPH_TABLE (g MATCH ANY SHORTEST ((a)-[e]->{1,5}(b) WHERE SUM(e.w) > 1) COLUMNS (1 AS c))")
+            .expect("a bounded group variable");
+    }
+
+    /// §10.4 SR 6b i: under KEEP, no path pattern has its own search prefix.
+    #[test]
+    fn keep_over_a_search_prefix() {
+        in_both_forms(
+            "(a) -> (b), ANY SHORTEST (b) -> (c) KEEP ANY",
+            "path pattern 2 has its own search prefix ANY SHORTEST, so KEEP cannot apply its prefix: remove one of them",
+        );
+        in_both_forms(
+            "ALL TRAIL (a) -> (b) KEEP TRAIL",
+            "path pattern 1 has its own search prefix ALL, so KEEP cannot apply its prefix: remove one of them",
+        );
+        // A path mode prefix is allowed under KEEP.
+        gt_ok("TRAIL (a) -[e]->* (b), SIMPLE (b) -> (c) KEEP ANY SHORTEST");
+    }
+
+    /// §10.4 SR 12: under DIFFERENT EDGES, a selective path pattern is the only path pattern.
+    #[test]
+    fn different_edges_with_a_selective_pattern() {
+        in_both_forms(
+            "DIFFERENT EDGES ANY SHORTEST (a) ->* (b), (b) -> (c)",
+            "MATCH DIFFERENT EDGES with a search prefix allows only one path pattern, but this graph pattern has 2: move the other path pattern to its own GRAPH_TABLE, or drop DIFFERENT EDGES",
+        );
+        in_both_forms(
+            "DIFFERENT EDGES (a) -> (b), (b) -> (c), (c) -> (d) KEEP ANY",
+            "MATCH DIFFERENT EDGES with a search prefix allows only one path pattern, but this graph pattern has 3: move the other path patterns to their own GRAPH_TABLE, or drop DIFFERENT EDGES, or drop KEEP",
+        );
+        gt_ok("DIFFERENT EDGES ANY SHORTEST (a) -[e]->* (b)");
+        gt_ok("DIFFERENT EDGES (a) -[e]->* (b), (b) -> (c)");
+    }
+
+    /// §10.5 SR 5 and 7, NOTE 127: only the boundary variables of a selective path pattern join
+    /// other path patterns.
+    #[test]
+    fn selective_interior_variables() {
+        in_both_forms(
+            "ANY SHORTEST (a) -> (m) ->* (b), (m) -> (c)",
+            "variable `m` is inside the ANY SHORTEST path pattern 1, so it cannot join path pattern 2; only its first and last node variables can join",
+        );
+        in_both_forms(
+            "(m) -> (c), SHORTEST 2 GROUP (a) -[e]-> (m) -> (b)",
+            "variable `m` is inside the SHORTEST 2 GROUP path pattern 2, so it cannot join path pattern 1; only its first and last node variables can join",
+        );
+        in_both_forms(
+            "(a) -[e]-> (b), ANY (c) -[e]-> (d)",
+            "variable `e` is inside the ANY path pattern 2, so it cannot join path pattern 1; only its first and last node variables can join",
+        );
+        // A variable at an end under a quantifier is not a boundary variable.
+        in_both_forms(
+            "ANY SHORTEST (() -[e]-> (m))+ -> (b), (x) -[e]-> (y)",
+            "variable `e` joins path patterns 1 and 2, so it must be a single element in each, but path pattern 1 declares it under a quantifier",
+        );
+        // Boundary variables join exterior variables and other selective boundary variables.
+        let analysis = gt_ok("ANY SHORTEST (a) ->* (b), ANY SHORTEST (b) ->* (c), (c) -> (d)");
+        let b = analysis.variables.iter().position(|v| v.name.value == "b");
+        let a = analysis.variables.iter().position(|v| v.name.value == "a");
+        let c = analysis.variables.iter().position(|v| v.name.value == "c");
+        assert_eq!(
+            analysis.selective,
+            vec![
+                Some(SelectiveInfo { left: a, right: b }),
+                Some(SelectiveInfo { left: b, right: c }),
+                None
+            ]
+        );
+        // The ends of parenthesized paths are boundaries; an edge at an end leaves none.
+        let analysis = gt_ok("ANY ((a) -> (m)) ->* ((b)), (a) -> (b)");
+        assert_eq!(
+            analysis.selective,
+            vec![
+                Some(SelectiveInfo {
+                    left: Some(0),
+                    right: analysis.variables.iter().position(|v| v.name.value == "b")
+                }),
+                None
+            ]
+        );
+        let analysis = gt_ok("ANY -[e]->* (b)");
+        assert_eq!(analysis.selective[0].map(|s| s.left), Some(None));
+        // A variable at both ends is a boundary variable.
+        gt_ok("ANY SHORTEST (a) ->+ (a), (a) -> (c)");
+    }
+
+    /// §10.5 SR 8: a selective path pattern references only its own variables. Outer query
+    /// variables are constants during the match.
+    #[test]
+    fn selective_outside_references() {
+        in_both_forms(
+            "(c) -> (d), ANY SHORTEST (a WHERE a.x = c.x) ->* (b)",
+            "the ANY SHORTEST path pattern 2 references `c`, which path pattern 1 declares; a path pattern with a search prefix can reference only its own variables, so move the condition to the WHERE after the whole pattern",
+        );
+        in_both_forms(
+            "ANY ((a) ->* (b) WHERE a.x = c.x), (c) -> (d)",
+            "the ANY path pattern 1 references `c`, which path pattern 2 declares; a path pattern with a search prefix can reference only its own variables, so move the condition to the WHERE after the whole pattern",
+        );
+        // An attribute named like another pattern's variable is not a reference to it.
+        gt_ok("(c) -> (d), ANY SHORTEST (a WHERE a.c = 1) ->* (b)");
+        analyze(
+            "SELECT * FROM (g MATCH (c) -> (d), ANY SHORTEST (a WHERE a.c = 1) ->* (b))",
+            GraphForm::Match,
+        )
+        .expect("an attribute name");
+        // Own variables, outer variables and the graph pattern WHERE are fine.
+        gt_ok("ANY SHORTEST ((a) -[e]->* (b) WHERE a.x = b.x), (b) -> (c) WHERE a.x = c.x");
+        table("SELECT 1 FROM t, GRAPH_TABLE (g MATCH ANY SHORTEST (a WHERE a.x = t.x) ->* (b) COLUMNS (1 AS c))")
+            .expect("an outer variable");
+        // A reference to an own variable outside the element keeps G041.
+        fails_with(
+            "SELECT 1 FROM GRAPH_TABLE (g MATCH ANY SHORTEST (a) -> (b WHERE b.x = a.x) COLUMNS (1 AS c))",
+            "Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern",
+        );
     }
 }

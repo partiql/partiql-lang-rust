@@ -6,11 +6,15 @@
 //! pattern, keeping every choice it has not tried on an explicit stack, never on the call
 //! stack, and undoing its state through an undo log when it backtracks. Every action spends
 //! work before it runs, so the budget bounds the search even past a planner bug.
+//!
+//! A selective path pattern (§9.8) runs the same search through [`Search::run_selective`],
+//! one source at a time, with a growing depth limit and a [`Selection`] per source.
 
 use crate::engine::{GraphEngine, Stop};
 use crate::plan::{
     BindSpec, GraphPlanConvert, LabelFilter, NodeFilter, NodeMatch, PathElement, PathGroup,
-    PathMode, TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
+    PathMode, SearchKind, SearchPrefix, TripleFilter, TripleStepFilter, TripleStepMatch,
+    ValueFilter,
 };
 use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes, PathSlots};
 use crate::string_graph::StringGraphTypes;
@@ -18,7 +22,9 @@ use crate::types::GraphTypes;
 use indexmap::IndexSet;
 use partiql_common::MAX_GRAPH_GROUP_DEPTH;
 use partiql_logical::graph::bind_name::BindNameExt;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
+use smallvec::SmallVec;
+use std::hash::{Hash, Hasher};
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
@@ -29,7 +35,7 @@ pub(crate) use crate::result::Slot;
 const HEAD: usize = 1;
 
 /// A node or an edge on the path being searched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Item<GT: GraphTypes> {
     Node(GT::NodeId),
     Edge(GT::EdgeId),
@@ -68,6 +74,15 @@ struct GroupInfo {
     groups: Vec<Slot>,
     /// Both of those, sorted, so that the WHERE finds a log entry's slot among them.
     seen: Vec<Slot>,
+    /// The group this one is a part of; `None` for the root.
+    parent: Option<usize>,
+    /// The slots a selective search keys an open instance of this group on, when it has a
+    /// WHERE: its singles, and each group variable unless an unbounded quantifier with no
+    /// restrictive mode around it lies between the variable and this group. The WHERE cannot
+    /// read those, which repeat without end here (§10.10 SR 4, §10.6 SR 21e iii), so leaving
+    /// them out keeps the keys finite. A restrictive mode around a quantifier bounds the
+    /// lists, so those stay in the key.
+    keyed: Vec<Slot>,
 }
 
 /// A path pattern compiled for [`Search`].
@@ -85,6 +100,12 @@ pub(crate) struct PathProgram<GT: GraphTypes> {
     slot_scope: Vec<usize>,
     /// The slot of each binder.
     slots: FxHashMap<BindSpec<GT>, Slot>,
+    /// The named slots that more than one node or edge pattern binds: a later one checks the
+    /// element an earlier one bound, so a selective search keeps it in its key.
+    joined: Vec<Slot>,
+    /// The node pattern of the path's last node, which a selective search reads its targets
+    /// from.
+    last_node: Option<usize>,
 }
 
 impl<GT: GraphTypes> PathProgram<GT> {
@@ -111,9 +132,11 @@ impl<GT: GraphTypes> PathProgram<GT> {
             named: vec![],
             slot_scope: vec![],
             slots: FxHashMap::default(),
+            joined: vec![],
+            last_node: None,
         };
         let mut subtree = vec![];
-        program.group(root, 0, &mut subtree, graph)?;
+        program.group(root, 0, None, &mut subtree, graph)?;
         program.ops.push(Op::End);
         // Every edge step has a node test on each side in program order, so the path log
         // alternates nodes and edges; the planner's normal form ensures it.
@@ -150,6 +173,56 @@ impl<GT: GraphTypes> PathProgram<GT> {
             info.seen.sort_unstable();
             info.seen.dedup();
         }
+        // Whether a restrictive mode encloses each group's repetitions: the mode of a group
+        // that contains it. A group's own mode applies to each repetition alone (§9.6 GR 16d).
+        let restricted: Vec<bool> = (0..program.groups.len())
+            .map(|q| {
+                let mut at = program.groups[q].parent;
+                while let Some(group) = at {
+                    if program.groups[group].mode != PathMode::Walk {
+                        return true;
+                    }
+                    at = program.groups[group].parent;
+                }
+                false
+            })
+            .collect();
+        for g in 0..program.groups.len() {
+            let bounded = |slot: &Slot| {
+                // The quantified groups from the slot's own scope up to, not including, `g`.
+                let mut at = Some(program.slot_scope[usize::from(*slot)]);
+                while let Some(group) = at.filter(|group| *group != g) {
+                    if program.groups[group].upper.is_none() && !restricted[group] {
+                        return false;
+                    }
+                    at = program.groups[group].parent;
+                }
+                true
+            };
+            let info = &program.groups[g];
+            let keyed: Vec<Slot> = info
+                .singles
+                .iter()
+                .copied()
+                .chain(info.groups.iter().copied().filter(bounded))
+                .collect();
+            program.groups[g].keyed = keyed;
+        }
+        let mut uses = vec![0u32; program.binders.len()];
+        for op in &program.ops {
+            if let Op::Node { slot, .. } | Op::Edge { slot, .. } = op {
+                uses[usize::from(*slot)] += 1;
+            }
+        }
+        program.joined = (0..program.binders.len())
+            .filter(|s| program.named[*s] && uses[*s] > 1)
+            .filter_map(|s| Slot::try_from(s).ok())
+            .collect();
+        // The root's last part is its last node pattern, just before the root's `Exit`.
+        program.last_node = match program.ops.iter().rev().nth(2) {
+            Some(Op::Node { node, .. }) => Some(*node),
+            _ => None,
+        };
         Ok(program)
     }
 
@@ -157,6 +230,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
         &mut self,
         group: &PathGroup<GT>,
         parent_scope: usize,
+        parent: Option<usize>,
         subtree: &mut Vec<Vec<Slot>>,
         graph: &G,
     ) -> Result<usize, &'static str> {
@@ -182,6 +256,8 @@ impl<GT: GraphTypes> PathProgram<GT> {
             singles: vec![],
             groups: vec![],
             seen: vec![],
+            parent,
+            keyed: vec![],
         });
         self.ops.push(Op::Enter(index));
         subtree.push(vec![]);
@@ -227,7 +303,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
                     });
                 }
                 PathElement::Group(inner) => {
-                    let inner = self.group(inner, scope, subtree, graph)?;
+                    let inner = self.group(inner, scope, Some(index), subtree, graph)?;
                     slots.extend(subtree[inner].iter().copied());
                 }
             }
@@ -354,6 +430,10 @@ pub(crate) struct Search<'p, GT: GraphTypes, G: GraphEngine<GT>> {
     undo: Vec<Undo<GT>>,
     frames: Vec<Frame<GT>>,
     rows: FxIndexSet<PathPatternNodes<GT>>,
+    /// For a selective path pattern: the hash of the reduced path at each entry of the log, and
+    /// what the search has selected.
+    hashes: Vec<u64>,
+    select: Option<Selection<GT>>,
 }
 
 impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
@@ -372,6 +452,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             undo: vec![],
             frames: vec![],
             rows: FxIndexSet::default(),
+            hashes: vec![],
+            select: None,
         }
     }
 
@@ -405,6 +487,53 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         self.edges = 0;
         self.undo.clear();
         self.frames.clear();
+        self.hashes.clear();
+    }
+
+    /// Appends `item`, bound to `slot`, to the path log, to undo when the search backtracks.
+    fn push_log(&mut self, slot: Slot, item: Item<GT>) {
+        if self.select.is_some() {
+            let hash = self.reduced_hash(slot, &item);
+            self.hashes.push(hash);
+        }
+        self.log.push((slot, item));
+        self.undo.push(Undo::Log);
+    }
+
+    /// The hash of the reduced path (§9.6 GR 13c) once `item`, bound to `slot`, is appended
+    /// to the log. Two paths that reduce to one binding have one hash. A node after a node is
+    /// the same vertex, so it adds nothing unless it binds a name.
+    fn reduced_hash(&self, slot: Slot, item: &Item<GT>) -> u64 {
+        let previous = self.hashes.last().copied().unwrap_or(0);
+        let mut hasher = FxHasher::default();
+        previous.hash(&mut hasher);
+        let mut changed = false;
+        match item {
+            Item::Edge(edge) => {
+                1u8.hash(&mut hasher);
+                edge.hash(&mut hasher);
+                changed = true;
+            }
+            Item::Node(node) => {
+                if !matches!(self.log.last(), Some((_, Item::Node(_)))) {
+                    2u8.hash(&mut hasher);
+                    node.hash(&mut hasher);
+                    changed = true;
+                }
+            }
+        }
+        if self.program.named[usize::from(slot)] {
+            3u8.hash(&mut hasher);
+            slot.hash(&mut hasher);
+            self.edges.hash(&mut hasher);
+            matches!(item, Item::Edge(_)).hash(&mut hasher);
+            changed = true;
+        }
+        if changed {
+            hasher.finish()
+        } else {
+            previous
+        }
     }
 
     fn undo_to(&mut self, mark: usize) {
@@ -412,6 +541,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             match self.undo.pop() {
                 Some(Undo::Log) => {
                     self.log.pop();
+                    self.hashes.pop();
                 }
                 Some(Undo::Bound(slot, previous)) => self.bound[usize::from(slot)] = previous,
                 Some(Undo::CountPush) => {
@@ -524,14 +654,21 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                     if !self.bind(slot, Item::Node(vertex.clone())) {
                         continue;
                     }
-                    self.log.push((slot, Item::Node(vertex.clone())));
-                    self.undo.push(Undo::Log);
+                    self.push_log(slot, Item::Node(vertex.clone()));
                     current = Some((pc + 1, vertex));
                 }
                 Op::Edge { step, .. } => {
+                    if self.select.is_some() && !self.selective_step(pc, &vertex)? {
+                        continue;
+                    }
                     let steps = self.graph.expand(&vertex, &self.program.steps[step])?;
                     if !steps.is_empty() {
                         self.push_frame(Resume::Edge { pc, steps, next: 0 });
+                    }
+                }
+                Op::End if self.select.is_some() => {
+                    if self.select_path()? {
+                        return Ok(());
                     }
                 }
                 Op::End => self.store()?,
@@ -656,8 +793,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         if !self.bind(slot, Item::Edge(edge.clone())) {
             return Ok(false);
         }
-        self.log.push((slot, Item::Edge(edge.clone())));
-        self.undo.push(Undo::Log);
+        self.push_log(slot, Item::Edge(edge.clone()));
         self.undo.push(Undo::LastEdge(edge.clone(), previous_edge));
         self.last_edge.insert(edge, self.edges);
         self.undo.push(Undo::Edges(self.edges));
@@ -721,6 +857,14 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
     /// with the named variables bound there (§9.6 GR 13c, GR 14). Storing costs one unit for
     /// each node and edge copied.
     fn store(&mut self) -> Result<(), Stop> {
+        if let Some(row) = self.reduced_row()? {
+            self.rows.insert(row);
+        }
+        Ok(())
+    }
+
+    /// The path found, reduced, as [`Self::store`] stores it, with its cost charged.
+    fn reduced_row(&mut self) -> Result<Option<PathPatternNodes<GT>>, Stop> {
         // Copying the path reads every entry of the log and writes a row of its nodes, edges
         // and names, and the first position of each variable: charged before any of it.
         let entries = self.log.len().saturating_add(self.program.binders.len());
@@ -756,16 +900,493 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             }
         }
         let Some(head) = head else {
-            return Ok(());
+            return Ok(None);
         };
         self.graph
             .count_stored(1usize.saturating_add(tail.len().saturating_mul(2)));
-        self.rows.insert(PathPatternNodes {
+        Ok(Some(PathPatternNodes {
             head,
             tail,
             names,
             firsts,
-        });
-        Ok(())
+        }))
+    }
+}
+
+/// The search of a selective path pattern (SQL/PGQ §9.8), from one source at a time.
+///
+/// Each source runs the depth-first search of [`Search`] with a growing depth limit: pass `d`
+/// takes no edge past `d` edges and selects only paths of exactly `d` edges. So paths reach
+/// the selection in order of length, and among paths of one length in the order the search
+/// reaches them, as a breadth-first search would. Memory stays in proportion to one path.
+///
+/// A key prunes the search: two partial paths with one key have the same continuations, so
+/// only the first `N` distinct ones at a key can lead to a selected path, or for `SHORTEST N
+/// GROUPS` the ones at its first `N` lengths. The key holds the path's place in the program,
+/// its vertex, its quantifier counts up to their lower bounds, the elements a later join
+/// reads, and for each open scope what its later steps depend on: for a scope with a WHERE,
+/// the elements of the variables the WHERE can read, and for a restrictive mode or
+/// `DIFFERENT EDGES`, the set of edges or vertices used. A WHERE reads only singles and
+/// bounded group variables (§10.10 SR 4), so there are finitely many keys, and the search
+/// stops without the budget.
+///
+/// Every field is owned and scoped to one source, so sources could run on other threads.
+pub(crate) struct Selection<GT: GraphTypes> {
+    kind: SearchKind,
+    count: u32,
+    /// The depth of the current pass, in edges.
+    limit: u32,
+    /// Whether a partial path of the pass reached `limit` edges and may go on, so that another
+    /// pass is needed.
+    reached: bool,
+    keys: FxHashMap<Key<GT>, Admitted>,
+    /// The selected paths of each partition, by its last vertex: the source is fixed.
+    partitions: FxHashMap<GT::NodeId, Kept>,
+    /// The vertices the last node pattern matches, when it has a label or a WHERE: once
+    /// each has a full partition, the source is done.
+    targets: Option<FxHashSet<GT::NodeId>>,
+    full: usize,
+    /// Every target has a full partition.
+    done: bool,
+}
+
+/// What a partition has selected.
+#[derive(Debug, Default, Clone, Copy)]
+struct Kept {
+    paths: u32,
+    groups: u32,
+    last_len: u32,
+    full: bool,
+}
+
+/// What a key has admitted (see [`Selection`]).
+#[derive(Debug)]
+enum Admitted {
+    /// For `ANY N` and `SHORTEST N PATHS`: the hashes of the reduced partial paths admitted at
+    /// each length, and how many distinct ones in all.
+    Paths {
+        lengths: SmallVec<[(u32, SmallVec<[u64; 2]>); 2]>,
+        distinct: u32,
+    },
+    /// For `SHORTEST N GROUPS`: the lengths admitted.
+    Groups { lengths: SmallVec<[u32; 2]> },
+}
+
+/// A partial path's state, as far as its continuations depend on it (see [`Selection`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Key<GT: GraphTypes> {
+    pc: usize,
+    vertex: GT::NodeId,
+    counts: SmallVec<[u32; 4]>,
+    joined: SmallVec<[Option<Item<GT>>; 2]>,
+    /// What each open scope with a restrictive mode or a WHERE holds, outermost first, and
+    /// under `DIFFERENT EDGES` the edges of the whole path.
+    scopes: Vec<ScopeKey<GT>>,
+}
+
+/// What a later step of an open scope depends on. A scope with a WHERE reads the elements of
+/// the variables its WHERE can see. A restrictive mode reads only which elements the scope holds: TRAIL its edges,
+/// ACYCLIC its vertices, SIMPLE its first vertex and the others. A set is listed in the order
+/// of its elements' hashes, so two scopes with the same set compare equal, except when two
+/// elements share a hash, which only prunes less.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ScopeKey<GT: GraphTypes> {
+    /// For each slot a WHERE can read, its elements so far.
+    Read(Vec<Vec<Item<GT>>>),
+    Edges(Vec<GT::EdgeId>),
+    Vertices(Vec<GT::NodeId>),
+    Simple {
+        first: Option<GT::NodeId>,
+        others: Vec<GT::NodeId>,
+    },
+}
+
+impl<GT: GraphTypes> ScopeKey<GT> {
+    fn len(&self) -> usize {
+        match self {
+            ScopeKey::Read(read) => read.iter().fold(0usize, |n, r| n.saturating_add(r.len())),
+            ScopeKey::Edges(e) => e.len(),
+            ScopeKey::Vertices(v) => v.len(),
+            ScopeKey::Simple { others, .. } => others.len().saturating_add(1),
+        }
+    }
+}
+
+/// `items` in the order of their hashes.
+fn by_hash<T: Hash>(mut items: Vec<T>) -> Vec<T> {
+    let hash = |t: &T| {
+        let mut hasher = FxHasher::default();
+        t.hash(&mut hasher);
+        hasher.finish()
+    };
+    items.sort_by_cached_key(hash);
+    items
+}
+
+/// The vertices of a log span, once per position: its first vertex, then each vertex an edge
+/// reaches. Its edges, in order.
+#[allow(clippy::type_complexity)]
+fn positions<GT: GraphTypes>(
+    span: &[(Slot, Item<GT>)],
+) -> (Option<GT::NodeId>, Vec<GT::NodeId>, Vec<GT::EdgeId>) {
+    let mut first = None;
+    let mut after = vec![];
+    let mut edges = vec![];
+    let mut after_edge = false;
+    for (_, item) in span {
+        match item {
+            Item::Edge(e) => {
+                edges.push(e.clone());
+                after_edge = true;
+            }
+            Item::Node(n) => {
+                if after_edge {
+                    after.push(n.clone());
+                    after_edge = false;
+                } else if first.is_none() && after.is_empty() && edges.is_empty() {
+                    first = Some(n.clone());
+                }
+            }
+        }
+    }
+    (first, after, edges)
+}
+
+impl<GT: GraphTypes> Key<GT> {
+    /// Its size, the units of work building, hashing or storing it costs.
+    fn size(&self) -> usize {
+        self.scopes.iter().fold(
+            2usize
+                .saturating_add(self.counts.len())
+                .saturating_add(self.joined.len()),
+            |n, scope| n.saturating_add(scope.len()).saturating_add(1),
+        )
+    }
+}
+
+impl<GT: GraphTypes> Selection<GT> {
+    fn new(prefix: SearchPrefix) -> Self {
+        Selection {
+            kind: prefix.kind,
+            count: prefix.count.get(),
+            limit: 0,
+            reached: false,
+            keys: FxHashMap::default(),
+            partitions: FxHashMap::default(),
+            targets: None,
+            full: 0,
+            done: false,
+        }
+    }
+
+    /// Starts the search from a new source.
+    fn reset_source(&mut self) {
+        self.limit = 0;
+        self.reached = false;
+        self.keys.clear();
+        self.partitions.clear();
+        self.full = 0;
+        self.done = false;
+    }
+
+    /// Whether the partial path with `key`, `length` edges and reduced hash `hash` may go on.
+    /// A pass whose depth is `length` decides, in the order it reaches them; a later pass finds
+    /// the same partial paths in the same order, and reads the decision.
+    fn admit(&mut self, key: Key<GT>, length: u32, hash: u64) -> (bool, usize) {
+        let deciding = length == self.limit;
+        let count = self.count;
+        let groups = self.kind == SearchKind::ShortestGroups;
+        let mut stored = 0;
+        let admitted = match self.keys.get_mut(&key) {
+            Some(Admitted::Groups { lengths }) => {
+                if lengths.contains(&length) {
+                    true
+                } else if deciding && (lengths.len() as u32) < count {
+                    lengths.push(length);
+                    stored = 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(Admitted::Paths { lengths, distinct }) => {
+                let at = lengths.iter().position(|(l, _)| *l == length);
+                if at.is_some_and(|i| lengths[i].1.contains(&hash)) {
+                    // The same reduced path again, by another way through the program: it
+                    // counts once.
+                    true
+                } else if deciding && *distinct < count {
+                    match at {
+                        Some(i) => lengths[i].1.push(hash),
+                        None => lengths.push((length, SmallVec::from_slice(&[hash]))),
+                    }
+                    *distinct += 1;
+                    stored = 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            None if deciding => {
+                stored = key.size().saturating_add(1);
+                let admitted = if groups {
+                    Admitted::Groups {
+                        lengths: SmallVec::from_slice(&[length]),
+                    }
+                } else {
+                    Admitted::Paths {
+                        lengths: SmallVec::from_elem((length, SmallVec::from_slice(&[hash])), 1),
+                        distinct: 1,
+                    }
+                };
+                self.keys.insert(key, admitted);
+                true
+            }
+            None => false,
+        };
+        (admitted, stored)
+    }
+}
+
+impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
+    /// The paths of a selective path pattern, selected per partition by `prefix` (SQL/PGQ
+    /// §9.8 GR 12 and 13), in order of source, then of length. The sources are the nodes that
+    /// match the first node pattern, or with `seeds`, those of `seeds` that match it.
+    pub(crate) fn run_selective(
+        mut self,
+        prefix: SearchPrefix,
+        seeds: Option<Vec<GT::NodeId>>,
+    ) -> Result<PathPatternBinding<GT>, Stop> {
+        let Some(Op::Node { node, .. }) = self.program.ops.get(HEAD).copied() else {
+            return Err(self.graph.invalid_plan("a path pattern with no first node"));
+        };
+        let head_match = &self.program.nodes[node];
+        let heads = match seeds {
+            None => self.graph.heads(head_match)?,
+            Some(seeds) => {
+                let mut heads = Vec::with_capacity(seeds.len());
+                for seed in seeds {
+                    if self.graph.check_node(head_match, &seed)? {
+                        heads.push(seed);
+                    }
+                }
+                heads
+            }
+        };
+        let mut select = Selection::new(prefix);
+        if let Some(last) = self.program.last_node {
+            let spec = &self.program.nodes[last].spec;
+            let open = matches!(spec.label, LabelFilter::Always)
+                && matches!(spec.filter, ValueFilter::Always);
+            if !open {
+                let targets = self.graph.heads(&self.program.nodes[last])?;
+                self.graph.charge(targets.len())?;
+                select.targets = Some(targets.into_iter().collect());
+            }
+        }
+        self.select = Some(select);
+        for head in heads {
+            if let Some(select) = &mut self.select {
+                select.reset_source();
+            }
+            loop {
+                self.reset();
+                if let Some(select) = &mut self.select {
+                    select.reached = false;
+                }
+                self.last_vertex.insert(head.clone(), 0);
+                self.drive(head.clone())?;
+                let Some(select) = &mut self.select else {
+                    break;
+                };
+                if !select.done && select.kind == SearchKind::ShortestGroups {
+                    // A partition with N lengths is full once a pass of a greater length
+                    // begins: no later pass adds a path of those lengths.
+                    self.graph.charge(select.partitions.len())?;
+                    for kept in select.partitions.values_mut() {
+                        if !kept.full && kept.groups >= select.count {
+                            kept.full = true;
+                            select.full += 1;
+                        }
+                    }
+                    select.done = select
+                        .targets
+                        .as_ref()
+                        .is_some_and(|t| select.full >= t.len());
+                }
+                if select.done || !select.reached {
+                    break;
+                }
+                match select.limit.checked_add(1) {
+                    Some(limit) => select.limit = limit,
+                    None => return Err(self.graph.too_large()),
+                }
+            }
+        }
+        let group = (0..self.program.binders.len())
+            .map(|s| self.program.named[s] && self.program.slot_scope[s] != 0)
+            .collect();
+        Ok(PathPatternBinding {
+            binders: self.program.binders.clone(),
+            bindings: self.rows,
+            slots: Some(PathSlots { group }),
+        })
+    }
+
+    /// At the edge step `pc`, at `vertex`: whether the partial path may take an edge. A
+    /// partial path at the pass's depth takes none, and notes that a deeper pass is needed if
+    /// its key admits it.
+    fn selective_step(&mut self, pc: usize, vertex: &GT::NodeId) -> Result<bool, Stop> {
+        let length = self.edges;
+        let Some(select) = &self.select else {
+            return Ok(true);
+        };
+        let limit = select.limit;
+        if length > limit {
+            return Ok(false);
+        }
+        let key = self.key(pc, vertex);
+        // Building and hashing the key reads each of its elements.
+        self.graph.charge(key.size())?;
+        let hash = self.hashes.last().copied().unwrap_or(0);
+        let Some(select) = &mut self.select else {
+            return Ok(false);
+        };
+        let (admitted, stored) = select.admit(key, length, hash);
+        self.graph.charge(stored)?;
+        if length == limit {
+            if admitted {
+                if let Some(select) = &mut self.select {
+                    select.reached = true;
+                }
+            }
+            return Ok(false);
+        }
+        Ok(admitted)
+    }
+
+    /// The key of the partial path at `pc`, at `vertex` (see [`Selection`]).
+    fn key(&self, pc: usize, vertex: &GT::NodeId) -> Key<GT> {
+        let counts = self
+            .instances
+            .iter()
+            .zip(&self.counts)
+            .map(|(instance, count)| {
+                let info = &self.program.groups[instance.group];
+                match info.upper {
+                    // Past its lower bound, an unbounded count no longer matters.
+                    None => (*count).min(info.lower),
+                    Some(_) => *count,
+                }
+            })
+            .collect();
+        let joined = self
+            .program
+            .joined
+            .iter()
+            .map(|slot| self.bound[usize::from(*slot)].clone())
+            .collect();
+        let mut scopes = vec![];
+        for instance in &self.instances {
+            let info = &self.program.groups[instance.group];
+            let span = &self.log[instance.log_start..];
+            if !matches!(info.filter, ValueFilter::Always) {
+                // What the WHERE at the group's end can read: each keyed slot's elements in
+                // the repetition so far, the first one for a single.
+                let read = info
+                    .keyed
+                    .iter()
+                    .map(|slot| {
+                        let items = span.iter().filter(|(s, _)| s == slot).map(|(_, i)| i);
+                        if info.singles.contains(slot) {
+                            items.take(1).cloned().collect()
+                        } else {
+                            items.cloned().collect()
+                        }
+                    })
+                    .collect();
+                scopes.push(ScopeKey::Read(read));
+            }
+            match info.mode {
+                PathMode::Walk => {}
+                PathMode::Trail => scopes.push(ScopeKey::Edges(by_hash(positions(span).2))),
+                PathMode::Acyclic => {
+                    let (first, mut after, _) = positions(span);
+                    after.extend(first);
+                    scopes.push(ScopeKey::Vertices(by_hash(after)));
+                }
+                PathMode::Simple => {
+                    let (first, after, _) = positions(span);
+                    scopes.push(ScopeKey::Simple {
+                        first,
+                        others: by_hash(after),
+                    });
+                }
+            }
+        }
+        if self.different_edges {
+            scopes.push(ScopeKey::Edges(by_hash(positions(&self.log).2)));
+        }
+        Key {
+            pc,
+            vertex: vertex.clone(),
+            counts,
+            joined,
+            scopes,
+        }
+    }
+
+    /// Selects the path found at `End`, if the pass is at its length and its partition takes
+    /// it, and returns whether every target is done.
+    fn select_path(&mut self) -> Result<bool, Stop> {
+        let length = self.edges;
+        match &self.select {
+            Some(select) if select.limit == length => {}
+            _ => return Ok(false),
+        }
+        let Some(row) = self.reduced_row()? else {
+            return Ok(false);
+        };
+        let target = row.tail.last().map_or(&row.head, |(_, n)| n).clone();
+        let Some(select) = &mut self.select else {
+            return Ok(false);
+        };
+        let kept = match select.partitions.get(&target) {
+            Some(kept) => *kept,
+            None => {
+                // A new partition is one entry.
+                self.graph.charge(1)?;
+                Kept::default()
+            }
+        };
+        let takes = match select.kind {
+            SearchKind::ShortestGroups => {
+                (kept.groups > 0 && kept.last_len == length) || kept.groups < select.count
+            }
+            _ => kept.paths < select.count,
+        };
+        if !takes || kept.full {
+            return Ok(false);
+        }
+        // A path counts once: §9.8 GR 10 and 11 select among distinct reduced bindings.
+        if !self.rows.insert(row) {
+            return Ok(false);
+        }
+        let mut kept = kept;
+        kept.paths += 1;
+        if kept.groups == 0 || kept.last_len != length {
+            kept.groups += 1;
+            kept.last_len = length;
+        }
+        if select.kind != SearchKind::ShortestGroups && kept.paths >= select.count {
+            kept.full = true;
+            select.full += 1;
+            select.done = select
+                .targets
+                .as_ref()
+                .is_some_and(|t| select.full >= t.len());
+        }
+        select.partitions.insert(target, kept);
+        Ok(select.done)
     }
 }
