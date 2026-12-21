@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-graph (EXPERIMENTAL): `GraphTypes::NodeId` and `EdgeId` must be `Ord`. Their order breaks ties between shortest paths.
-- partiql-graph: `ANY`, `ANY SHORTEST` and `ALL SHORTEST` run as one breadth-first search for up to 512 sources when no WHERE or path mode needs the path so far.
+- *BREAKING* partiql-graph (EXPERIMENTAL): `GraphTypes::NodeId` must be `Ord`, and `GraphExpand` has a new `work_done`. Node order breaks ties between shortest paths ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
+- partiql-graph: `ANY`, `ANY SHORTEST` and `ALL SHORTEST` run as one breadth-first search, in batches of up to 512 sources, when no WHERE or path mode needs the path so far ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
 - partiql-ast-passes: the errors for an unbounded quantifier also suggest `ANY SHORTEST` ([#921](https://github.com/partiql/partiql-lang-rust/pull/921)).
 - partiql-ast-passes: new errors for KEEP over a search prefix, DIFFERENT EDGES with a selective path pattern, and joins or references a selective path pattern does not allow ([#917](https://github.com/partiql/partiql-lang-rust/pull/917)).
 - pqlite: the first graph written to a file stamps it with schema version 2, which an older pqlite refuses to open ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
@@ -194,6 +194,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-graph: a selective path pattern with a group WHERE or a restrictive path mode now charges the work of building its search keys ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
 - partiql-tools: pqlite ingest reads a decimal out of range, such as `1d9223372036854775807`, as an error, and a zero with any positive exponent as 0. It used to panic ([#904](https://github.com/partiql/partiql-lang-rust/pull/904)).
 - partiql-extension-ion, partiql-eval: an Ion decimal out of the decimal range, such as `` `1d100000` ``, is an error, or MISSING in PERMISSIVE mode. It used to panic.
 - partiql-extension-ion: after a value fails to decode inside a container, decoding goes on with the next top-level value. It used to read the rest of the failed container and lose the values after it ([#901](https://github.com/partiql/partiql-lang-rust/pull/901)).

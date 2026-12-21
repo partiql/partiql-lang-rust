@@ -426,3 +426,62 @@ fn a_where_that_is_never_true_ends() {
     let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST ((s) -[e]->* (t) WHERE s.id <> t.id) COLUMNS (s.id AS s)) AS r";
     assert!(rows_on(&shape.value(), query, SearchPath::Auto).is_empty());
 }
+
+/// 600 nodes: a chain, and an edge from each node to the one 7 times its index, so that
+/// sources have many shortest paths and more than one batch of 512 runs.
+fn wide_shape() -> Shape {
+    let nodes = 600;
+    let mut edges: Vec<(usize, usize, bool)> = (0..nodes - 1).map(|i| (i, i + 1, true)).collect();
+    edges.extend((0..nodes).map(|i| (i, (i * 7) % nodes, true)));
+    Shape { nodes, edges }
+}
+
+#[test]
+fn more_than_one_batch_agrees_with_the_general_search() {
+    // 600 sources run as a full batch of 512 lanes and a partial one of 88.
+    let graph = wide_shape().value();
+    for query in [
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = ALL SHORTEST (a) -[e]->* (b WHERE b.id = 'n5') COLUMNS (a.id AS a, PATH_LENGTH(p) AS n, MIN(e.id) AS lo, MAX(e.id) AS hi)) AS r",
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = ANY SHORTEST (a) -[e]->* (b WHERE b.id = 'n5') COLUMNS (a.id AS a, PATH_LENGTH(p) AS n)) AS r",
+    ] {
+        let fast = rows_on(&graph, query, SearchPath::Auto);
+        assert_eq!(fast.len() >= 500, true, "{}", fast.len());
+        assert_eq!(fast, rows_on(&graph, query, SearchPath::General), "`{query}`");
+    }
+}
+
+#[test]
+fn a_source_does_not_depend_on_its_batch() {
+    // A source alone and in a batch with 599 others: the same tied path, and work charged per
+    // source, so two runs cost what one run of both costs plus one run of none.
+    let graph = wide_shape().value();
+    let q = |sources: &str| {
+        format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST (a WHERE a.id IN [{sources}]) -[e]->* (b WHERE b.id = 'n5') COLUMNS (a.id AS a, MIN(e.id) AS lo, MAX(e.id) AS hi)) AS r")
+    };
+    let alone = rows_on(&graph, &q("'n100'"), SearchPath::Auto);
+    let all: Vec<String> = (0..600).map(|i| format!("'n{i}'")).collect();
+    let together = rows_on(&graph, &q(&all.join(", ")), SearchPath::Auto);
+    assert_eq!(alone.len(), 1);
+    assert!(together.contains(&alone[0]), "{alone:?}");
+    let used = |s: &str| used_on(&graph, &q(s), SearchPath::Auto);
+    assert_eq!(
+        used("'n100'") + used("'n300'"),
+        used("'n100', 'n300'") + used("'none'")
+    );
+}
+
+#[test]
+fn rebuilding_a_long_path_is_linear() {
+    // One path of N edges costs work in proportion to N, the rebuild included, so doubling
+    // the chain at most a little more than doubles the work.
+    let used = |n: usize| {
+        let shape = Shape {
+            nodes: n,
+            edges: (0..n - 1).map(|i| (i, i + 1, true)).collect(),
+        };
+        let query = format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH ALL SHORTEST (a WHERE a.id = 'n0') -[e]->* (b WHERE b.id = 'n{}') COLUMNS (COUNT(e.id) AS c)) AS r", n - 1);
+        used_on(&shape.value(), &query, SearchPath::Auto)
+    };
+    let (short, long) = (used(200), used(400));
+    assert!(long < short * 5 / 2, "{short} and {long}");
+}

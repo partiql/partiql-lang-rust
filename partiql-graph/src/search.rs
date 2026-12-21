@@ -1299,16 +1299,23 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         Ok(admitted)
     }
 
-    /// The key of the partial path at `pc`, at `vertex` (see [`Selection`]).
-    /// The log entries [`Self::key`] reads: one pass over each open scope that it keys on, and
-    /// under `DIFFERENT EDGES` one over the whole path.
+    /// Which passes over an open scope's log [`Self::key`] makes: one for what a WHERE reads,
+    /// and one for what a restrictive mode has used. [`Self::key_reads`] charges the same.
+    fn key_passes(info: &GroupInfo) -> (bool, bool) {
+        (
+            !matches!(info.filter, ValueFilter::Always),
+            info.mode != PathMode::Walk,
+        )
+    }
+
+    /// The log entries [`Self::key`] reads: each pass over each open scope, and under
+    /// `DIFFERENT EDGES` one over the whole path.
     fn key_reads(&self) -> usize {
         let mut reads = 0usize;
         for instance in &self.instances {
-            let info = &self.program.groups[instance.group];
+            let (read, mode) = Self::key_passes(&self.program.groups[instance.group]);
             let span = self.log.len().saturating_sub(instance.log_start);
-            let passes = usize::from(!matches!(info.filter, ValueFilter::Always))
-                + usize::from(info.mode != PathMode::Walk);
+            let passes = usize::from(read) + usize::from(mode);
             reads = reads.saturating_add(span.saturating_mul(passes));
         }
         if self.different_edges {
@@ -1317,6 +1324,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         reads
     }
 
+    /// The key of the partial path at `pc`, at `vertex` (see [`Selection`]).
     fn key(&self, pc: usize, vertex: &GT::NodeId) -> Key<GT> {
         let counts = self
             .instances
@@ -1341,7 +1349,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         for instance in &self.instances {
             let info = &self.program.groups[instance.group];
             let span = &self.log[instance.log_start..];
-            if !matches!(info.filter, ValueFilter::Always) {
+            let (read_pass, mode_pass) = Self::key_passes(info);
+            if read_pass {
                 // What the WHERE at the group's end can read: each keyed slot's elements in
                 // the repetition so far, the first one for a single.
                 // One pass over the span sorts its entries into the keyed slots.
@@ -1356,6 +1365,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 scopes.push(ScopeKey::Read(read));
             }
             match info.mode {
+                _ if !mode_pass => {}
                 PathMode::Walk => {}
                 PathMode::Trail => scopes.push(ScopeKey::Edges(by_hash(positions(span).2))),
                 PathMode::Acyclic => {
