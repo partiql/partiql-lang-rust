@@ -3,6 +3,7 @@ use crate::ValueExpr;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
+use std::num::NonZeroU32;
 
 pub mod bind_name;
 
@@ -190,6 +191,47 @@ pub enum PathPatternMatch {
     /// A path pattern with a quantifier, or with a path mode on a parenthesized part of it
     /// (SQL/PGQ §10.6, §10.7). Its path mode, WHERE and quantifier are those of the root group.
     Group(PathGroup),
+    /// A selective path pattern: a path pattern with a search prefix other than `ALL`
+    /// (SQL/PGQ §10.5 SR 4), whose matches are selected per partition by §9.8. The root group
+    /// has the prefix's path mode, no WHERE and no quantifier. It is always one of the
+    /// patterns of a [`PathPatternMatch::Graph`], so that the graph pattern's WHERE runs after
+    /// selection (§4.7.6).
+    Selective(SearchPrefix, PathGroup),
+}
+
+/// What a search prefix selects from each partition of a selective path pattern's matches
+/// (SQL/PGQ §9.8 GR 13). Every prefix other than `ALL` is one of these with a count
+/// (§10.5 SR 2).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum SearchKind {
+    /// `ANY N`: any N paths. `ANY` is `ANY 1`.
+    Any,
+    /// `SHORTEST N PATHS`: the N shortest paths. `ANY SHORTEST` is `SHORTEST 1 PATH`.
+    ShortestPaths,
+    /// `SHORTEST N GROUPS`: every path of the N smallest lengths. `ALL SHORTEST` is
+    /// `SHORTEST 1 GROUP`.
+    ShortestGroups,
+}
+
+/// A search prefix in its normal form (SQL/PGQ §10.5 SR 2c): a kind and a positive count.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct SearchPrefix {
+    /// What the prefix selects.
+    pub kind: SearchKind,
+    /// How many paths, or for [`SearchKind::ShortestGroups`] how many lengths, it keeps per
+    /// partition.
+    pub count: NonZeroU32,
+}
+
+impl SearchPrefix {
+    /// A prefix that keeps `count` of `kind` per partition.
+    pub fn new(kind: SearchKind, count: NonZeroU32) -> Self {
+        SearchPrefix { kind, count }
+    }
 }
 
 impl PathPatternMatch {
@@ -211,7 +253,7 @@ impl PathPatternMatch {
                 binders
             }
             PathPatternMatch::Graph(g) => g.patterns.iter().flat_map(|p| p.binders()).collect(),
-            PathPatternMatch::Group(g) => {
+            PathPatternMatch::Group(g) | PathPatternMatch::Selective(_, g) => {
                 let mut binders = vec![];
                 g.collect_binders(&mut binders);
                 binders
@@ -330,6 +372,30 @@ impl PathGroup {
         max_depth: usize,
         different_edges: bool,
     ) -> Result<(), &'static str> {
+        self.check_root(max_bound, max_depth, different_edges)
+    }
+
+    /// The checks of [`Self::check`] for the root group of a selective path pattern
+    /// ([`PathPatternMatch::Selective`]), where an unbounded quantifier needs no restrictive
+    /// path mode, since the search prefix keeps the selected matches finite (§10.4 SR 14c).
+    /// Every other rule holds, so an unbounded quantifier still repeats at least one edge, and
+    /// the root has no WHERE, since the graph pattern's runs after selection.
+    pub fn check_selective(&self, max_bound: u32, max_depth: usize) -> Result<(), &'static str> {
+        // The graph pattern's WHERE runs after selection (§4.7.6), so the root has none.
+        if !matches!(self.filter, ValueFilter::Always) {
+            return Err("a WHERE on its root");
+        }
+        self.check_root(max_bound, max_depth, true)
+    }
+
+    /// `unbounded_allowed`: `DIFFERENT EDGES` or a search prefix makes an unbounded quantifier
+    /// legal outside a restrictive path mode (§10.4 SR 14c and d).
+    fn check_root(
+        &self,
+        max_bound: u32,
+        max_depth: usize,
+        unbounded_allowed: bool,
+    ) -> Result<(), &'static str> {
         if !matches!(self.elements.first(), Some(PathElement::Node(_)))
             || !matches!(self.elements.last(), Some(PathElement::Node(_)))
         {
@@ -351,13 +417,13 @@ impl PathGroup {
                 }
             }
         }
-        self.check_group(max_bound, different_edges, self.mode != PathMode::Walk)
+        self.check_group(max_bound, unbounded_allowed, self.mode != PathMode::Walk)
     }
 
     fn check_group(
         &self,
         max_bound: u32,
-        different_edges: bool,
+        unbounded_allowed: bool,
         restrictive: bool,
     ) -> Result<(), &'static str> {
         if self.elements.is_empty() {
@@ -373,7 +439,7 @@ impl PathGroup {
                     }
                     if q.upper.is_none() {
                         // The group's own mode applies to one repetition, not to all of them.
-                        if !restrictive && !different_edges {
+                        if !restrictive && !unbounded_allowed {
                             return Err("an unbounded quantifier outside a restrictive path mode");
                         }
                         if g.min_edges() == 0 {
@@ -381,7 +447,7 @@ impl PathGroup {
                         }
                     }
                 }
-                g.check_group(max_bound, different_edges, restrictive)?;
+                g.check_group(max_bound, unbounded_allowed, restrictive)?;
             }
         }
         Ok(())
@@ -619,6 +685,36 @@ mod tests {
             .is_err());
         let headless = PathGroup::new(vec![edge("e")], PathMode::Walk, ValueFilter::Always, None);
         assert!(headless.check(1000, 256, false).is_err());
+
+        // §10.4 SR 14c: a search prefix allows an unbounded quantifier under WALK, and every
+        // other rule still holds.
+        assert_eq!(
+            root(body(unbounded, PathMode::Walk), PathMode::Walk).check_selective(1000, 256),
+            Ok(())
+        );
+        let no_edge = PathElement::Group(Box::new(PathGroup::new(
+            vec![n("x")],
+            PathMode::Walk,
+            ValueFilter::Always,
+            Some(unbounded),
+        )));
+        assert!(root(no_edge, PathMode::Walk)
+            .check_selective(1000, 256)
+            .is_err());
+        assert!(quantified.check_selective(1000, 256).is_err());
+        assert!(headless.check_selective(1000, 256).is_err());
+        let mut filtered = root(body(unbounded, PathMode::Walk), PathMode::Walk);
+        filtered.filter = ValueFilter::Filter(vec![]);
+        assert_eq!(
+            filtered.check_selective(1000, 256),
+            Err("a WHERE on its root")
+        );
+        assert!(root(
+            body(Quantifier::new(1, Some(1001)), PathMode::Walk),
+            PathMode::Walk
+        )
+        .check_selective(1000, 256)
+        .is_err());
     }
 
     fn node(name: &str) -> NodeMatch {
