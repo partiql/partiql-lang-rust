@@ -46,15 +46,18 @@ pub(crate) fn kept_path_cost(edges: usize) -> usize {
 ///
 /// # Work
 ///
-/// Every method that reads the graph charges the budget (`max_graph_bindings`) for the work it
-/// does, in units:
+/// Matching charges the budget (`max_graph_bindings`) for the work it does, in units. The
+/// engine charges, in the method that does the work:
 ///
 /// - one unit per node visited: a node tested as a head or in place, and each node
 ///   [`Self::count_two_steps`] visits;
+/// - one unit per head kept as a path of length 0, in [`Self::heads`];
 /// - one unit per adjacency entry read: each step [`Self::expand`] reads, and each step count
 ///   [`Self::count_steps`] and [`Self::count_two_steps`] read from the index;
-/// - the units of each WHERE evaluated, and of each path kept or join row built, which the
-///   caller charges through [`Self::charge`].
+/// - the units of each WHERE it evaluates.
+///
+/// The caller charges, through [`Self::charge`], each path a later step keeps and each join row
+/// built.
 ///
 /// A count charges the entries it reads, not the paths it counts. So a counted pattern can
 /// charge less than matching the same paths, or, on a graph where most step counts are 0,
