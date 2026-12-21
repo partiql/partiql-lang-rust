@@ -18,7 +18,6 @@ use crate::plan::{
 };
 use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes, PathSlots};
 use crate::string_graph::StringGraphTypes;
-use crate::testing::{search_path, SearchPath};
 use crate::types::GraphTypes;
 use indexmap::IndexSet;
 use partiql_common::MAX_GRAPH_GROUP_DEPTH;
@@ -30,6 +29,19 @@ use std::hash::{Hash, Hasher};
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
 mod msbfs;
+
+/// Whether a selective path pattern may take the multi-source search: always, unless a test
+/// has set the switch of [`crate::testing`] to the general search.
+fn fast_path_allowed() -> bool {
+    #[cfg(feature = "test-support")]
+    {
+        crate::testing::search_path() == crate::testing::SearchPath::Auto
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        true
+    }
+}
 
 pub(crate) use crate::result::Slot;
 
@@ -77,6 +89,13 @@ struct GroupInfo {
     groups: Vec<Slot>,
     /// Both of those, sorted, so that the WHERE finds a log entry's slot among them.
     seen: Vec<Slot>,
+    /// The group this one is a part of; `None` for the root.
+    parent: Option<usize>,
+    /// The slots a selective search keys an open instance of this group on, when it has a
+    /// WHERE: its singles, and the group variables with no unbounded quantifier between them
+    /// and this group. The WHERE cannot read the others, which repeat without end here
+    /// (§10.10 SR 4, §10.6 SR 21e iii), so leaving them out keeps the keys finite.
+    keyed: Vec<Slot>,
 }
 
 /// A path pattern compiled for [`Search`].
@@ -130,7 +149,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
             last_node: None,
         };
         let mut subtree = vec![];
-        program.group(root, 0, &mut subtree, graph)?;
+        program.group(root, 0, None, &mut subtree, graph)?;
         program.ops.push(Op::End);
         // Every edge step has a node test on each side in program order, so the path log
         // alternates nodes and edges; the planner's normal form ensures it.
@@ -167,6 +186,27 @@ impl<GT: GraphTypes> PathProgram<GT> {
             info.seen.sort_unstable();
             info.seen.dedup();
         }
+        for g in 0..program.groups.len() {
+            let bounded = |slot: &Slot| {
+                // The quantified groups from the slot's own scope up to, not including, `g`.
+                let mut at = Some(program.slot_scope[usize::from(*slot)]);
+                while let Some(group) = at.filter(|group| *group != g) {
+                    if program.groups[group].upper.is_none() {
+                        return false;
+                    }
+                    at = program.groups[group].parent;
+                }
+                true
+            };
+            let info = &program.groups[g];
+            let keyed: Vec<Slot> = info
+                .singles
+                .iter()
+                .copied()
+                .chain(info.groups.iter().copied().filter(bounded))
+                .collect();
+            program.groups[g].keyed = keyed;
+        }
         let mut uses = vec![0u32; program.binders.len()];
         for op in &program.ops {
             if let Op::Node { slot, .. } | Op::Edge { slot, .. } = op {
@@ -189,6 +229,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
         &mut self,
         group: &PathGroup<GT>,
         parent_scope: usize,
+        parent: Option<usize>,
         subtree: &mut Vec<Vec<Slot>>,
         graph: &G,
     ) -> Result<usize, &'static str> {
@@ -214,6 +255,8 @@ impl<GT: GraphTypes> PathProgram<GT> {
             singles: vec![],
             groups: vec![],
             seen: vec![],
+            parent,
+            keyed: vec![],
         });
         self.ops.push(Op::Enter(index));
         subtree.push(vec![]);
@@ -259,7 +302,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
                     });
                 }
                 PathElement::Group(inner) => {
-                    let inner = self.group(inner, scope, subtree, graph)?;
+                    let inner = self.group(inner, scope, Some(index), subtree, graph)?;
                     slots.extend(subtree[inner].iter().copied());
                 }
             }
@@ -880,10 +923,11 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
 /// only the first `N` distinct ones at a key can lead to a selected path, or for `SHORTEST N
 /// GROUPS` the ones at its first `N` lengths. The key holds the path's place in the program,
 /// its vertex, its quantifier counts up to their lower bounds, the elements a later join
-/// reads, and for each open scope what its later steps depend on: the elements of a scope
-/// with a WHERE, in order, and the set of edges or vertices a restrictive mode or
-/// `DIFFERENT EDGES` has used. There are finitely many keys, so the search stops without the
-/// budget.
+/// reads, and for each open scope what its later steps depend on: for a scope with a WHERE,
+/// the elements of the variables the WHERE can read, and for a restrictive mode or
+/// `DIFFERENT EDGES`, the set of edges or vertices used. A WHERE reads only singles and
+/// bounded group variables (§10.10 SR 4), so there are finitely many keys, and the search
+/// stops without the budget.
 ///
 /// Every field is owned and scoped to one source, so sources could run on other threads.
 pub(crate) struct Selection<GT: GraphTypes> {
@@ -939,14 +983,15 @@ struct Key<GT: GraphTypes> {
     scopes: Vec<ScopeKey<GT>>,
 }
 
-/// What a later step of an open scope depends on. A scope with a WHERE reads its elements in
-/// order. A restrictive mode reads only which elements the scope holds: TRAIL its edges,
+/// What a later step of an open scope depends on. A scope with a WHERE reads the elements of
+/// the variables its WHERE can see. A restrictive mode reads only which elements the scope holds: TRAIL its edges,
 /// ACYCLIC its vertices, SIMPLE its first vertex and the others. A set is listed in the order
 /// of its elements' hashes, so two scopes with the same set compare equal, except when two
 /// elements share a hash, which only prunes less.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ScopeKey<GT: GraphTypes> {
-    Span(Vec<(Slot, Item<GT>)>),
+    /// For each slot a WHERE can read, its elements so far.
+    Read(Vec<Vec<Item<GT>>>),
     Edges(Vec<GT::EdgeId>),
     Vertices(Vec<GT::NodeId>),
     Simple {
@@ -958,7 +1003,7 @@ enum ScopeKey<GT: GraphTypes> {
 impl<GT: GraphTypes> ScopeKey<GT> {
     fn len(&self) -> usize {
         match self {
-            ScopeKey::Span(span) => span.len(),
+            ScopeKey::Read(read) => read.iter().fold(0usize, |n, r| n.saturating_add(r.len())),
             ScopeKey::Edges(e) => e.len(),
             ScopeKey::Vertices(v) => v.len(),
             ScopeKey::Simple { others, .. } => others.len().saturating_add(1),
@@ -1139,7 +1184,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             }
         }
         let fast = msbfs::applies(self.program, &prefix, self.different_edges)
-            .filter(|_| search_path() == SearchPath::Auto);
+            .filter(|_| fast_path_allowed());
         if let Some(fast) = fast {
             for row in msbfs::run(
                 self.program,
@@ -1265,8 +1310,21 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             let info = &self.program.groups[instance.group];
             let span = &self.log[instance.log_start..];
             if !matches!(info.filter, ValueFilter::Always) {
-                scopes.push(ScopeKey::Span(span.to_vec()));
-                continue;
+                // What the WHERE at the group's end can read: each keyed slot's elements in
+                // the repetition so far, the first one for a single.
+                let read = info
+                    .keyed
+                    .iter()
+                    .map(|slot| {
+                        let items = span.iter().filter(|(s, _)| s == slot).map(|(_, i)| i);
+                        if info.singles.contains(slot) {
+                            items.take(1).cloned().collect()
+                        } else {
+                            items.cloned().collect()
+                        }
+                    })
+                    .collect();
+                scopes.push(ScopeKey::Read(read));
             }
             match info.mode {
                 PathMode::Walk => {}
