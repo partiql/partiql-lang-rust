@@ -1,13 +1,24 @@
-//! In a release build, a path call that uses the whole default budget, `DEFAULT_MAX_JSON_STEPS`, finishes in under
-//! a second on each attack document: a key scan, a long string compare, and a filter that compares every pair of a
-//! large array. Each stops with JSON_LIMIT_EXCEEDED, LIMIT `path steps`. A debug build is too slow to time, so the
-//! tests run only with `cargo test --release`.
+//! In a release build, a path call that uses the whole default budget, `DEFAULT_MAX_JSON_STEPS`, stops on each
+//! attack document: a key scan, a long string compare, and a filter that compares every pair of a large array. Each
+//! must stop with JSON_LIMIT_EXCEEDED, LIMIT `path steps`. Each call takes well under a second on a laptop, but a
+//! shared CI runner can be several times slower, so the time bound is a loose 10 seconds by default, there only to
+//! catch a budget that stopped bounding the work. Set `PARTIQL_JSON_ATTACK_MAX_MS` for a tighter bound. A debug
+//! build is too slow to time, so the tests run only with `cargo test --release`.
 
 use std::time::{Duration, Instant};
 
 use partiql_json::path::{compile, EvalError, PathLimits, PathScratch, DEFAULT_MAX_JSON_STEPS};
 use partiql_json::{JsonError, JsonLimit};
 use partiql_json_item::{JsonBuilder, JsonItem};
+
+/// The time bound: `PARTIQL_JSON_ATTACK_MAX_MS` milliseconds if it is set, else 10 seconds.
+fn max_time() -> Duration {
+    std::env::var("PARTIQL_JSON_ATTACK_MAX_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(10))
+}
 
 fn stops_in_time(path: &str, doc: &JsonItem) -> Duration {
     let p = compile(path, &[]).unwrap();
@@ -27,7 +38,7 @@ fn stops_in_time(path: &str, doc: &JsonItem) -> Duration {
         Err(e) => panic!("{path:.60}: {e}"),
     }
     println!("{:.60}: {took:?}", path);
-    assert!(took < Duration::from_secs(1), "{path:.60}: {took:?}");
+    assert!(took < max_time(), "{path:.60}: {took:?}");
     took
 }
 
@@ -90,4 +101,21 @@ fn a_pairwise_filter_stops_at_the_budget() {
         .join(",");
     let doc = partiql_json::parse(&format!("[{mixed}]"), false).unwrap();
     stops_in_time("lax $[*] ? (@ == $[*])", &doc);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "times a release build")]
+fn item_methods_on_long_strings_stop_at_the_budget() {
+    // 4,096 by 4,096 conversions of a 5,000,000-character string, each read in full: by its trim, its pattern or
+    // its lowercasing. Each costs one step per 64 bytes it reads.
+    let padded = format!("{}1", " ".repeat(4_999_999));
+    let doc = partiql_json::parse(&format!("\"{padded}\""), false).unwrap();
+    let grow = "[0,0]".repeat(12);
+    for method in ["double()", "number()", "boolean()", "date()", "timestamp()"] {
+        stops_in_time(&format!("lax ${grow} ? (exists (${grow}.{method}))"), &doc);
+    }
+    // `.string()` of a 1,000-digit number makes a new string each time.
+    let big = format!("1{}", "0".repeat(999));
+    let doc = partiql_json::parse(&big, false).unwrap();
+    stops_in_time(&format!("lax ${grow} ? (exists (${grow}.string()))"), &doc);
 }

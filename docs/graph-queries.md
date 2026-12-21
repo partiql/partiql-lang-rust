@@ -758,6 +758,10 @@ The element function `SAME` is not allowed in this form, so `a.name = d.name` ta
 It finds the same matches as the `TRAIL` example because no two nodes of this graph share a
 name.
 
+`ALL M` is the same as the mode `M`, so `ALL TRAIL` is `TRAIL`. `KEEP M` after the path
+patterns applies `M` to each of them, as in `MATCH (a) -> (b), (b) -> (c) KEEP TRAIL`, and a
+path pattern's own mode still applies inside it.
+
 ## Quantifiers and path modes
 
 A quantifier after an edge pattern or a parenthesized path repeats it (SQL/PGQ §10.7):
@@ -1071,5 +1075,5 @@ Three more things to check when a query returns fewer rows than you expect:
 
 ## Coming soon
 
-Questioned paths such as `(a) -[e]->? (b)` and search prefixes such as `ANY SHORTEST` are coming
-soon.
+Search prefixes such as `ANY SHORTEST` parse and plan, but evaluation does not run them yet.
+Questioned paths such as `(a) -[e]->? (b)` are coming soon.

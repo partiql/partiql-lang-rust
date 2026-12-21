@@ -82,14 +82,28 @@ checks that PLR gives the same answer. Each line is `path <tab> document <tab> a
 - `COMPILE`, a path PLK's reader refuses.
 
 `gen_eval.py` makes the pairs from a small grammar of §9.46 with a fixed seed: both modes, every accessor, `last`,
-filters with every predicate, and arithmetic at each numeric type's boundaries. Item methods are left out. To make
-the file again, with the classpath of step 2 above (JDK 17 is enough, because doubles are written as bits):
+filters with every predicate, and arithmetic at each numeric type's boundaries. Item methods are left out, for
+`methods_golden.tsv` below. A DATE renders as `DATE(2024-01-31)`, and the other datetimes as their type and Java's
+`toString` of their value, such as `TIMEZ(2)(10:20:30.990-05:30)`, as `JsonPathMethodsTest.renderItem` writes
+them. To make the file again, with the classpath of step 2 above (JDK 17 is enough, because doubles are written as bits):
 
 ```sh
 python3 gen_eval.py > /tmp/cases.hex
 javac -d /tmp/oracle -cp "$CP" PlkEvalOracle.java
 java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.path.PlkEvalOracle < /tmp/cases.hex > /tmp/answers.hex
 python3 build_eval_golden.py /tmp/cases.hex /tmp/answers.hex > ../data/eval_golden.tsv
+```
+
+`../data/methods_golden.tsv` is the same for the item methods: 20,000 pairs from `gen_methods.py`, run by the same
+oracle. They are single scalars converted by one or two methods, filters over arrays of scalars on a method,
+`.keyvalue()` with its ids and member steps, and paths that mix methods with accessors, filters and arithmetic. The
+scalars include numbers at type boundaries, numeric, boolean and datetime strings, and strings that are close to
+one of these but not one:
+
+```sh
+python3 gen_methods.py > /tmp/cases.hex
+java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.path.PlkEvalOracle < /tmp/cases.hex > /tmp/answers.hex
+python3 build_eval_golden.py /tmp/cases.hex /tmp/answers.hex > ../data/methods_golden.tsv
 ```
 
 # The cast oracle

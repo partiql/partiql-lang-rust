@@ -5,7 +5,7 @@ use std::fmt;
 use num_bigint::{BigInt, Sign};
 
 use super::int::Int;
-use super::{Meter, NumericCause};
+use super::{Meter, NumericCause, Rounding};
 
 /// The largest declared precision a [`Dec`] may have. It is far above the tape's cap of 1,000
 /// ([`partiql_json_item::MAX_DECIMAL_PRECISION`]), so every value a path reads or computes fits, and it keeps every
@@ -174,6 +174,68 @@ impl Dec {
             scale: self.scale,
             precision: self.precision,
         }
+    }
+
+    /// The same value at scale `scale`, as `BigDecimal.setScale(scale, mode)` gives it: exact when the scale grows,
+    /// and rounded with `mode` when it shrinks. Its declared precision is its digit count, as
+    /// `BigDecimal.precision()` counts it. `None` for a scale beyond [`MAX_DEC_SCALE`] or a result of more than
+    /// [`MAX_DEC_PRECISION`] digits.
+    pub(crate) fn set_scale(&self, scale: i64, mode: Rounding, meter: &mut Meter) -> Option<Dec> {
+        if !(-MAX_DEC_SCALE..=MAX_DEC_SCALE).contains(&scale) {
+            return None;
+        }
+        let u = if scale >= self.scale {
+            let k = scale.saturating_sub(self.scale).unsigned_abs();
+            // Growing the scale adds k digits to a nonzero value, so check the length before multiplying.
+            let digits = self.unscaled.digits(meter);
+            if !self.is_zero() && digits.saturating_add(k) > MAX_DEC_PRECISION.unsigned_abs() {
+                return None;
+            }
+            self.unscaled.mul_pow10(k, meter)
+        } else {
+            let k = self.scale.saturating_sub(scale).unsigned_abs();
+            self.unscaled.div_pow10_round(k, mode, meter)
+        };
+        let precision = i64::try_from(u.digits(meter)).ok()?;
+        Dec::checked(u, scale, precision)
+    }
+
+    /// The same value with declared precision `precision`. `None` when it is below the digit count or outside 1 to
+    /// [`MAX_DEC_PRECISION`].
+    pub(crate) fn with_precision(&self, precision: i64) -> Option<Dec> {
+        Dec::checked(self.unscaled.clone(), self.scale, precision)
+    }
+
+    /// The absolute value, keeping the precision and scale.
+    pub(crate) fn abs(&self, meter: &mut Meter) -> Dec {
+        if self.signum() < 0 {
+            self.negate(meter)
+        } else {
+            self.clone()
+        }
+    }
+
+    /// The value rounded to an integer with `mode`, when that fits an `i128`. It divides once and counts no digits,
+    /// so `.integer()` on an ordinary DECIMAL costs one `i128` division.
+    pub(crate) fn round_to_i128(&self, mode: Rounding, meter: &mut Meter) -> Option<i128> {
+        if self.scale >= 0 {
+            return self
+                .unscaled
+                .div_pow10_round(self.scale.unsigned_abs(), mode, meter)
+                .to_i128();
+        }
+        // A value of more than 39 integer digits is beyond i128 whatever they are.
+        if self.adjusted(meter) > 39 {
+            return None;
+        }
+        self.unscaled
+            .mul_pow10(self.scale.unsigned_abs(), meter)
+            .to_i128()
+    }
+
+    /// The number of digits of the unscaled value, where zero has one, charging `meter` for a big one.
+    pub(crate) fn digit_count(&self, meter: &mut Meter) -> i64 {
+        i64::try_from(self.unscaled.digits(meter)).unwrap_or(i64::MAX)
     }
 
     /// The value with its unscaled value at `scale`, which is at least the value's own scale. Exact.
@@ -350,11 +412,15 @@ pub(crate) fn fit(
 /// The value in plain digits with its scale, as `BigDecimal.toPlainString()`: `1.50`, `-0.05`, `100` for `1E+2`.
 impl fmt::Display for Dec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let digits = self
-            .unscaled
-            .to_big(&mut Meter::new())
-            .magnitude()
-            .to_string();
+        // An `i128` prints without building a `BigInt`.
+        let digits = match self.unscaled.to_i128() {
+            Some(v) => v.unsigned_abs().to_string(),
+            None => self
+                .unscaled
+                .to_big(&mut Meter::new())
+                .magnitude()
+                .to_string(),
+        };
         if self.signum() < 0 {
             f.write_str("-")?;
         }

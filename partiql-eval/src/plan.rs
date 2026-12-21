@@ -1166,15 +1166,45 @@ impl<'c> EvaluatorPlanner<'c> {
                     PlanningError::IllegalState(format!("invalid graph path plan: {what}"))
                 })
         };
+        let invalid =
+            |what: &str| PlanningError::IllegalState(format!("invalid graph path plan: {what}"));
         match pattern {
             logical::graph::PathPatternMatch::Group(group) => check(group, false)?,
             logical::graph::PathPatternMatch::Graph(g) => {
                 let different_edges = g.match_mode == logical::graph::MatchMode::DifferentEdges;
-                for p in &g.patterns {
-                    if let logical::graph::PathPatternMatch::Group(group) = p {
-                        check(group, different_edges)?;
+                for (i, p) in g.patterns.iter().enumerate() {
+                    match p {
+                        logical::graph::PathPatternMatch::Group(group) => {
+                            check(group, different_edges)?
+                        }
+                        logical::graph::PathPatternMatch::Selective(_, group) => {
+                            // §10.4 SR 12: under DIFFERENT EDGES, a selective path pattern is
+                            // the only one.
+                            if different_edges && g.patterns.len() > 1 {
+                                return Err(invalid(&format!(
+                                    "path pattern {} has a search prefix under DIFFERENT EDGES with other path patterns",
+                                    i + 1
+                                )));
+                            }
+                            group
+                                .check_selective(MAX_GRAPH_QUANTIFIER_BOUND, MAX_GRAPH_GROUP_DEPTH)
+                                .map_err(|what| {
+                                    invalid(&format!(
+                                        "path pattern {} has a search prefix and {what}",
+                                        i + 1
+                                    ))
+                                })?
+                        }
+                        _ => {}
                     }
                 }
+            }
+            // A selective path pattern is one of a graph pattern's, so that the graph pattern's
+            // WHERE runs after selection (§4.7.6).
+            logical::graph::PathPatternMatch::Selective(..) => {
+                return Err(invalid(
+                    "a path pattern with a search prefix outside a graph pattern",
+                ))
             }
             _ => {}
         }
@@ -1499,6 +1529,12 @@ impl<'c> EvaluatorPlanner<'c> {
             }
             logical::graph::PathPatternMatch::Group(g) => {
                 physical::PathPatternMatch::Group(self.plan_path_group::<{ STRICT }>(g)?)
+            }
+            logical::graph::PathPatternMatch::Selective(..) => {
+                return Err(PlanningError::NotYetImplemented(
+                    "path search prefixes such as ANY SHORTEST (SQL/PGQ features G016 to G020)"
+                        .into(),
+                ))
             }
             _ => {
                 return Err(PlanningError::NotYetImplemented(
