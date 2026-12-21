@@ -38,7 +38,7 @@ pub const MAX_RECURSION_DEPTH: u32 = 128;
 /// (possibly adversarial) on-disk container payload.
 pub const MAX_CONTAINER_ELEMENTS: u32 = 65_536;
 
-// Tag taxonomy: scalars 0x00-0x07 and 0x0B-0x0D, containers 0x08-0x0A.
+// Tag taxonomy: scalars 0x00-0x07 and 0x0B-0x0D, containers 0x08-0x0A, graphs 0x0E.
 // deserialize_row_into tells a container-rooted row from a scalar-rooted one
 // by `is_container_tag`. Tags are never renumbered: rows stay readable.
 pub const TAG_NULL: u8 = 0x00;
@@ -58,6 +58,8 @@ pub const TAG_DATE: u8 = 0x0B;
 pub const TAG_TIME: u8 = 0x0C;
 /// payload = micros since 1970-01-01T00:00 (i64 LE) offset (i16 LE) precision (u8)
 pub const TAG_TIMESTAMP: u8 = 0x0D;
+/// payload = a graph: see `graph_codec`
+pub const TAG_GRAPH: u8 = 0x0E;
 
 /// Whether a value's tag is a container's.
 fn is_container_tag(tag: u8) -> bool {
@@ -151,7 +153,7 @@ fn write_value_at_root(
 /// empty over-deep container (whose element loop never fires) is still caught by
 /// the callee's own check.
 #[inline]
-fn check_encode_depth(depth: u32) -> Result<(), SerializeError> {
+pub(crate) fn check_encode_depth(depth: u32) -> Result<(), SerializeError> {
     if depth > MAX_RECURSION_DEPTH {
         return Err(SerializeError::Unsupported(format!(
             "nesting depth {depth} exceeds MAX_RECURSION_DEPTH ({MAX_RECURSION_DEPTH})"
@@ -234,7 +236,7 @@ fn write_value(
 /// This is the ONE recursive core: scalars, runtime tuples (`{...}` literals),
 /// lists, and bags all pass through here. `field_name` is used only to build an
 /// error-message prefix on a cap violation.
-fn write_value_from_view(
+pub(crate) fn write_value_from_view(
     view: &mut ValueView<'_>,
     field_name: Option<&str>,
     depth: u32,
@@ -242,17 +244,24 @@ fn write_value_from_view(
 ) -> Result<(), SerializeError> {
     check_encode_depth(depth)?;
     match view.get_type() {
-        // The row format has no tag for an interval or a graph (yet); storing one is refused,
-        // not approximated.
-        ty @ (ValueType::Interval | ValueType::Graph) => {
+        // The row format has no tag for an interval; storing one is refused, not approximated.
+        ValueType::Interval => {
             let prefix = location(field_name);
-            let what = match ty {
-                ValueType::Interval => "an interval value",
-                _ => "a graph value",
-            };
             return Err(SerializeError::Unsupported(format!(
-                "{prefix}: {what} cannot be stored"
+                "{prefix}: an interval value cannot be stored"
             )));
+        }
+        ValueType::Graph => {
+            let handle = view
+                .get_graph()
+                .map_err(|e| SerializeError::Unsupported(format!("graph view: {e}")))?;
+            let graph = handle.as_value().ok_or_else(|| {
+                SerializeError::Unsupported(format!(
+                    "{}: a graph from an external store cannot be stored",
+                    location(field_name)
+                ))
+            })?;
+            crate::graph_codec::write_graph(graph, field_name, depth, buf)?;
         }
         ValueType::Null => {
             buf.push(TAG_NULL);
@@ -350,7 +359,7 @@ fn write_value_from_view(
 }
 
 /// Where a value that cannot be stored is, for an error: `field 'g'` or `top-level value`.
-fn location(field_name: Option<&str>) -> String {
+pub(crate) fn location(field_name: Option<&str>) -> String {
     match field_name {
         Some(name) => format!("field '{name}'"),
         None => "top-level value".to_string(),
@@ -484,6 +493,8 @@ pub enum DeserializeError {
     DepthExceeded(u32),
     /// Reserved tag or `ValueWriter` failure; symmetric to encoder rejection.
     Unsupported(String),
+    /// A stored graph that does not decode: why, naming positions and limits only.
+    CorruptGraph(String),
 }
 
 impl std::fmt::Display for DeserializeError {
@@ -530,6 +541,7 @@ impl std::fmt::Display for DeserializeError {
                 )
             }
             DeserializeError::Unsupported(m) => write!(f, "unsupported: {m}"),
+            DeserializeError::CorruptGraph(m) => write!(f, "stored graph is corrupt: {m}"),
         }
     }
 }
@@ -600,7 +612,20 @@ pub unsafe fn deserialize_row_into(
     // Container-rooted rows use the ValueWriter frame-stack path. Scalar-rooted
     // rows write straight to the register (a bare scalar has no frame for
     // ValueWriter::put_*).
-    if is_container_tag(bytes[0]) {
+    if bytes[0] == TAG_GRAPH {
+        let mut cursor = 1usize;
+        let graph = crate::graph_codec::read_graph(bytes, &mut cursor, 0)?;
+        if cursor != bytes.len() {
+            return Err(DeserializeError::Unsupported(format!(
+                "trailing bytes after row decode: {} of {} consumed",
+                cursor,
+                bytes.len()
+            )));
+        }
+        writer
+            .write_graph(target_slot, graph)
+            .map_err(|e| DeserializeError::Unsupported(format!("write_graph: {e}")))?;
+    } else if is_container_tag(bytes[0]) {
         let mut cursor = 0usize;
         let mut vw = writer.value_writer(target_slot).map_err(|e| {
             DeserializeError::Unsupported(format!("value_writer({target_slot}): {e}"))
@@ -624,7 +649,7 @@ pub unsafe fn deserialize_row_into(
 
 /// A decoded scalar value. `Str`/`Bytes` carry arena-lifetime borrows
 /// laundered from the source buffer.
-enum Scalar<'a> {
+pub(crate) enum Scalar<'a> {
     Null,
     Missing,
     Bool(bool),
@@ -650,7 +675,7 @@ enum Scalar<'a> {
 /// lifetime. See [`deserialize_row_into`]'s `# Safety` block: `bytes` must
 /// outlive every arena reset that touches the register the value is written
 /// into.
-unsafe fn decode_scalar_payload<'a>(
+pub(crate) unsafe fn decode_scalar_payload<'a>(
     tag: u8,
     bytes: &[u8],
     cursor: &mut usize,
@@ -787,6 +812,10 @@ fn decode_tagged_into(
             }
             vw.step_out().map_err(io_err)?;
         }
+        TAG_GRAPH => {
+            let graph = crate::graph_codec::read_graph(bytes, cursor, depth)?;
+            vw.put_graph(graph).map_err(io_err)?;
+        }
         _ => {
             // Safety: decode_tagged_into is only reached from deserialize_row_into,
             // which upholds the # Safety contract; delegated to the helper.
@@ -810,14 +839,14 @@ fn decode_tagged_into(
 }
 
 #[inline]
-fn take_byte(bytes: &[u8], cursor: &mut usize) -> Result<u8, DeserializeError> {
+pub(crate) fn take_byte(bytes: &[u8], cursor: &mut usize) -> Result<u8, DeserializeError> {
     let b = *bytes.get(*cursor).ok_or(DeserializeError::Truncated)?;
     *cursor += 1;
     Ok(b)
 }
 
 #[inline]
-fn take_array<const N: usize>(
+pub(crate) fn take_array<const N: usize>(
     bytes: &[u8],
     cursor: &mut usize,
 ) -> Result<[u8; N], DeserializeError> {
@@ -829,7 +858,7 @@ fn take_array<const N: usize>(
 }
 
 #[inline]
-fn take_str<'b>(
+pub(crate) fn take_str<'b>(
     bytes: &'b [u8],
     cursor: &mut usize,
     len: u32,
