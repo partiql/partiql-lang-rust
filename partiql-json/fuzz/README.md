@@ -32,6 +32,10 @@ cargo install cargo-fuzz
 - `fuzz_num_ops`: two numbers from the input bytes, then every arithmetic operator, unary minus, the comparison,
   the conversions to and from DOUBLE PRECISION, and `Dec::fit`. None may panic, a DECIMAL result has at most 38
   digits, the comparison is antisymmetric, and a double's shortest decimal reads back as the same double.
+- `fuzz_path_eval`: a path and a JSON text, split at the first NUL byte, then `evaluate` with a budget of
+  1,000,000 steps, twice on one scratch. Nothing may panic, a call fails only with a status, JSON_LIMIT_EXCEEDED or
+  FEATURE_NOT_SUPPORTED, a result stays within its budget, and the second call gives the first call's answer. Its
+  seed corpus is `fuzz/inputs/eval_seed`, cases of the evaluator's golden file. Run it with `-timeout=1`.
 - `fuzz_cast`: the input bytes as a string and as JSON text, cast to every `RETURNING` type. No cast may panic,
   and a result must fit its type: a CHAR(n) has `n` code points, an integer is in range, and a DECIMAL has at most
   `p` digits at scale `s`.
@@ -61,6 +65,13 @@ That cap never reaches the key, string or text limits, so also run each JSON tex
 ```shell
 cargo +nightly fuzz run -O fuzz_json_text -- -dict=fuzz/json.dict -max_total_time=1800 \
   -max_len=1048576 -len_control=0 -report_slow_units=1 -timeout=10
+```
+
+For the evaluator:
+
+```shell
+mkdir -p fuzz/corpus/fuzz_path_eval && cp fuzz/inputs/eval_seed/* fuzz/corpus/fuzz_path_eval
+cargo +nightly fuzz run fuzz_path_eval -- -max_total_time=3600 -timeout=1
 ```
 
 A crash writes its input to `fuzz/artifacts`. Turn it into a `#[test]` in `tests/` once the cause is known.
