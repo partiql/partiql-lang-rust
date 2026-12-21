@@ -40,10 +40,10 @@ edge has:
 - an id, a string that is unique across all nodes and edges of the graph;
 - a set of labels, which may be empty;
 - an optional payload, any PartiQL value. A tuple payload holds the element's properties. With
-  no payload, a `NULL` payload or a payload that is not a tuple, the element has no properties.
-  A property the element does not have is `MISSING` in `Permissive` mode. In `Strict` mode it
-  is an error, as any PartiQL path step that finds no value is, even under `IS MISSING`. On a
-  `NULL` payload every property is `MISSING`, with no error in either mode.
+  no payload or a payload that is not a tuple, the element has no properties. A property the
+  element does not have is `MISSING` in `Permissive` mode. In `Strict` mode it is an error, as
+  any PartiQL path step that finds no value is, even under `IS MISSING`. A `NULL` payload is the
+  exception: every property of it is `MISSING`, with no error in either mode.
 
 An edge also has two end nodes. It is directed, from a source to a destination, or undirected.
 
@@ -1046,7 +1046,7 @@ runs.
 | `MATCH p = (a) -> (b) COLUMNS ((SELECT VALUE PATH_LENGTH(p) FROM << 1 >> AS x) AS n)` | `Not yet implemented: path variables in a subquery` | Return `PATH_LENGTH(p) AS len` as a column. |
 | `(g MATCH p = (a) -> (b))` | ``Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))` `` | Use `GRAPH_TABLE`. |
 | `('not a graph' MATCH (x))` | ``Illegal State: expected a graph, found `STRING` `` in `Strict` mode; `MISSING` in `Permissive` mode | Bind a graph value. |
-| `MATCH (p:Person) COLUMNS (p.age AS age)`, with Carol, who has no `age` | ``Illegal State: path step `.age` found no value in a value of type `STRUCT` `` in `Strict` mode, even under `IS MISSING`; `MISSING` in `Permissive` mode | Add a label that only elements with the property have, or run in `Permissive` mode. `PROPERTY_EXISTS(p, age)` tests for the property without reading it. |
+| `MATCH (p:Person) COLUMNS (p.age AS age)`, with Carol, who has no `age` | ``Illegal State: path step `.age` found no value in a value of type `STRUCT` `` in `Strict` mode, even under `IS MISSING`; `MISSING` in `Permissive` mode | Keep only the elements that have it, as in `MATCH (p:Person WHERE PROPERTY_EXISTS(p, age)) COLUMNS (p.age AS age)`, which returns Alice's and Bob's ages in both modes. `PROPERTY_EXISTS` tests for the property without reading it. Or run in `Permissive` mode. |
 
 Three more things to check when a query returns fewer rows than you expect:
 
