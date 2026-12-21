@@ -240,7 +240,7 @@ fn an_absent_property_rejects_an_edge() {
         try_rows(&g, q, false, 1_000_000),
         Ok(vec!["{'hi': 'cd'}".to_string()])
     );
-    // In STRICT mode, the absent path step is an error, as for any PartiQL path (HLD 5.6).
+    // In STRICT mode, the absent path step is an error, as for any PartiQL path.
     let errors = try_rows(&g, q, true, 1_000_000).expect_err("a path step error");
     assert!(
         errors
@@ -465,6 +465,35 @@ fn the_search_stops_without_the_budget() {
             );
         }
     }
+}
+
+#[test]
+fn a_restrictive_mode_keeps_group_variables_in_the_key() {
+    // Under ACYCLIC, two partial paths over parallel edges reach the same vertices, but their
+    // `e` lists differ, and the WHERE reads them: the `w = 10` edge must not be pruned.
+    let g = graph(
+        &["a", "x", "y"],
+        &[
+            ("ax1", "a", "x", true, Some(1)),
+            ("ax2", "a", "x", true, Some(10)),
+            ("xy", "x", "y", true, Some(0)),
+        ],
+    );
+    check(
+        &g,
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST (ACYCLIC (s WHERE s.id = 'a') -[e]->* (t WHERE t.id = 'y') WHERE SUM(e.w) > 5) COLUMNS (SUM(e.w) AS w)) AS r",
+        &["{'w': 10}"],
+    );
+    // Under TRAIL, the used edges do not say which group variable took them.
+    let g = graph(
+        &["a", "b", "c"],
+        &[("ab", "a", "b", true, None), ("bc", "b", "c", true, None)],
+    );
+    check(
+        &g,
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST TRAIL ((x WHERE x.id = 'a') -[f]->* (y) -[e]->* (b WHERE b.id = 'c') WHERE COUNT(e.id) = 1) COLUMNS (COUNT(f.id) AS nf, COUNT(e.id) AS ne)) AS r",
+        &["{'nf': 1, 'ne': 1}"],
+    );
 }
 
 /// The most units one charge of a search spends: a stored path or a key of these small
