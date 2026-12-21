@@ -13,7 +13,7 @@ mod outcome;
 mod planner;
 mod render;
 mod script;
-mod value;
+pub(crate) mod value;
 
 use std::path::Path;
 use std::sync::Arc;
