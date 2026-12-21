@@ -86,8 +86,9 @@ $graph::{
 }
 ```
 
-Both `nodes` and `edges` are required, even when empty. Each element needs an `id`. `labels`
-and `payload` are optional. `ends` is required on an edge and is one of:
+Both `nodes` and `edges` are required, even when empty. Each element needs an `id`, a symbol
+or a string. `labels` and `payload` are optional, and a payload may be `null` or
+`$missing::null`; an element without one has no payload, which differs from both. `ends` is required on an edge and is one of:
 
 - `(a -> b)`: a directed edge from `a` to `b`;
 - `(a <- b)`: a directed edge from `b` to `a`;
@@ -109,16 +110,22 @@ fn graph_from_ion(text: &str) -> Value {
 ```
 
 `ion_rs` here is the `ion-rs` crate at version 0.18, the version `partiql-extension-ion` reads
-from. A literal that breaks the rules fails to decode. For example, two elements with id `a`
-give `graph has two elements with id 'a'`, and an edge to an unknown node `z` gives
-`edge 'e' has endpoint 'z', which is not a node of the graph`.
+from. A literal that breaks the rules fails to decode, with a message that names elements by
+position, never by id. For example, two nodes with one id give
+`invalid graph: node 0 and node 1 have the same id`, and an edge to an unknown node gives
+`invalid graph: edge 0 names an endpoint that is not a node`.
+
+The PartiQL encoding of Ion also writes a graph, as a `$graph::` value in this shape that reads
+back equal. Ids are written as symbols, labels sorted, and an element with no payload has no
+`payload` field.
 
 ### With `GraphBuilder`
 
 <!-- partiql/tests/graph_people.rs copies this graph. Keep the two in sync. -->
 
 `GraphBuilder` in `partiql-value` builds the same graph in code. `build` checks the ids and the
-edge ends and returns a `GraphBuildError` with the same messages.
+edge ends and returns a `GraphBuildError`. Its messages name the ids, as in
+`graph has two elements with id 'a'`.
 
 ```rust
 use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Value};
