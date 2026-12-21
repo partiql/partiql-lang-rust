@@ -619,3 +619,135 @@ fn tables_store_graphs() {
         "{rows: $bag::[1]}"
     );
 }
+
+/// A row whose graph has `n` nodes and `n` edges in a ring, each with a payload.
+fn ring_row(n: u32) -> Vec<u8> {
+    let mut row = String::from("{g: $graph::{nodes: [");
+    for i in 0..n {
+        row.push_str(&format!("{{id: n{i}, payload: {{i: {i}}}}},"));
+    }
+    row.push_str("], edges: [");
+    for i in 0..n {
+        row.push_str(&format!(
+            "{{id: e{i}, ends: (n{i} -> n{}), payload: {i}}},",
+            (i + 1) % n
+        ));
+    }
+    row.push_str("]}}\n");
+    row.into_bytes()
+}
+
+/// A graph past 65,536 nodes and edges is stored and reads back equal, and stamps the file
+/// with schema version 3. The node, edge and byte settings hold when it is written and when it
+/// is read, and name themselves in the error.
+#[test]
+fn tables_store_graphs_past_65536_elements() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("big.pqlite");
+    let db = db.to_str().unwrap();
+    let big = ring_row(65_537);
+    let run = |args: &[&str], query: &str, input: &[u8]| {
+        let mut all = vec!["--db", db];
+        all.extend_from_slice(args);
+        run_ion_with_stdin(&all, query, input)
+    };
+    let (ok, _, err) = run(&[], "CREATE TABLE t; CREATE TABLE s", b"");
+    assert!(ok, "{err}");
+    let (ok, _, err) = run(
+        &[],
+        "INSERT INTO s SELECT t.name, t.g FROM stdin() t",
+        GRAPH_ROWS,
+    );
+    assert!(ok, "{err}");
+    assert_eq!(schema_version(db), 2, "a small graph needs 2");
+
+    // Write limits
+    for (args, message) in [
+        (
+            ["--max-graph-nodes", "65536"],
+            "a graph with 65537 nodes cannot be stored; the limit is 65536 (--max-graph-nodes)",
+        ),
+        (
+            ["--max-graph-edges", "65536"],
+            "a graph with 65537 edges cannot be stored; the limit is 65536 (--max-graph-edges)",
+        ),
+        (["--max-graph-bytes", "1000"], "(--max-graph-bytes)"),
+    ] {
+        let (ok, _, err) = run(&args, "INSERT INTO t SELECT t.g FROM stdin() t", &big);
+        assert!(!ok && err.contains(message), "{args:?}: {err}");
+    }
+    assert_eq!(schema_version(db), 2, "nothing written");
+    let (ok, _, err) = run(&[], "INSERT INTO t SELECT t.g FROM stdin() t", &big);
+    assert!(ok, "{err}");
+    assert_eq!(schema_version(db), 3);
+
+    let (ok, stored, err) = run(&[], "SELECT t.g FROM t", b"");
+    assert!(ok, "{err}");
+    let (ok, read, err) = run(&[], "SELECT t.g FROM stdin() t", &big);
+    assert!(ok, "{err}");
+    assert_eq!(stored, read);
+
+    // Read limits, for a file written with larger ones
+    for (args, message) in [
+        (
+            ["--max-graph-nodes", "65536"],
+            "stored graph is too large: it has 65537 nodes; this pqlite reads at most 65536 \
+             (--max-graph-nodes)",
+        ),
+        (
+            ["--max-graph-edges", "65536"],
+            "stored graph is too large: it has 65537 edges; this pqlite reads at most 65536 \
+             (--max-graph-edges)",
+        ),
+        (
+            ["--max-graph-bytes", "1000"],
+            "this pqlite reads at most 1000 (--max-graph-bytes)",
+        ),
+    ] {
+        let (ok, _, err) = run(&args, "SELECT t.g FROM t", b"");
+        assert!(!ok && err.contains(message), "{args:?}: {err}");
+    }
+}
+
+/// Reading a stored graph charges the statement's graph work, one unit per node, edge and
+/// payload value: GRAPH_ROWS' graph has 3 nodes, 1 edge and 5 payload values.
+#[test]
+fn reading_stored_graphs_charges_the_work_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("work.pqlite");
+    let db = db.to_str().unwrap();
+    let run = |args: &[&str], query: &str, input: &[u8]| {
+        let mut all = vec!["--db", db];
+        all.extend_from_slice(args);
+        run_ion_with_stdin(&all, query, input)
+    };
+    let (ok, _, err) = run(
+        &[],
+        "CREATE TABLE t; INSERT INTO t SELECT t.g FROM stdin() t",
+        GRAPH_ROWS,
+    );
+    assert!(ok, "{err}");
+    let (ok, _, err) = run(&["--max-graph-bindings", "9"], "SELECT t.g FROM t", b"");
+    assert!(ok, "exactly enough: {err}");
+    let (ok, _, err) = run(&["--max-graph-bindings", "8"], "SELECT t.g FROM t", b"");
+    assert!(
+        !ok && err.contains(
+            "the query's graph work passed its limit of 8 units of work \
+             (--max-graph-bindings) while reading a stored graph"
+        ),
+        "{err}"
+    );
+    // Two scans of the table share the statement's budget
+    let (ok, _, err) = run(
+        &["--max-graph-bindings", "17"],
+        "SELECT a.g FROM t a, t b",
+        b"",
+    );
+    assert!(!ok && err.contains("limit of 17 units"), "{err}");
+    let (ok, _, err) = run(
+        &["--max-graph-bindings", "18"],
+        "SELECT a.g FROM t a, t b",
+        b"",
+    );
+    assert!(ok, "{err}");
+}

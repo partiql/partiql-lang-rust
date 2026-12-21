@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- pqlite: a stored graph's node, edge and byte caps are settings (`--max-graph-nodes`, `--max-graph-edges`, `--max-graph-bytes`), checked on write and on read. A graph past 65,536 nodes or edges stamps schema version 3, which an older pqlite refuses to open.
+- pqlite: reading a stored graph charges the statement's graph work (`--max-graph-bindings`), one unit per node, edge and payload value, so `used()` now includes the decode.
 - pqlite: the first graph written to a file stamps it with schema version 2, which an older pqlite refuses to open ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
 - partiql-extension-ion: a `$graph` id may be a string, and a payload `null` or `$missing::null`. Errors say what is wrong and name elements by position, not by id ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
 - pqlite: `read()`, `stdin()`, `exec()` and `curl()` read a field annotated `$graph` as a graph value, where they read a struct. A top-level `$graph` is an error ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).

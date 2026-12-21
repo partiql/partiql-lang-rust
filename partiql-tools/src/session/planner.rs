@@ -10,8 +10,10 @@ use partiql_vm::{CompilationContext, ExecutionCatalog, ExecutionContext, PlanCom
 
 use crate::catalog::{HeedCompilationCatalog, HeedExecutionCatalog};
 use crate::common;
+use crate::row_codec::GraphRead;
 use crate::session::debug::DebugFlags;
 use crate::session::outcome::DebugCapture;
+use crate::session::GraphSettings;
 use crate::storage::{HeedDB, StorageError};
 
 /// Bundles `HeedCompilationCatalog` with the existing `TableFnCompilationCatalog`
@@ -101,11 +103,13 @@ pub(super) fn build_compiled(
 }
 
 /// The Heed catalog is `prepare()`-d from `compiled` before being boxed so
-/// `ScanId → table-name` mappings are populated before the VM calls `create()`.
+/// `ScanId → table-name` mappings are populated before the VM calls `create()`. Its scans
+/// share one graph budget, the statement's.
 pub(super) fn build_exec_context(
     db: Option<Arc<HeedDB>>,
     catalog_id: CatalogId,
     compiled: &partiql_vm::CompiledPlan,
+    graphs: &GraphSettings,
 ) -> ExecutionContext {
     let mut exec_context = ExecutionContext::new();
     exec_context.register_table_function("mem", Arc::new(common::MemTableFunction));
@@ -127,7 +131,8 @@ pub(super) fn build_exec_context(
     );
 
     if let Some(db) = db {
-        let mut heed_exec = HeedExecutionCatalog::new(db);
+        let read = GraphRead::new(graphs.limits, graphs.max_graph_bindings);
+        let mut heed_exec = HeedExecutionCatalog::new(db, Arc::new(read));
         let scans = compiled.scans_for_catalog(catalog_id);
         heed_exec.prepare(&scans);
         exec_context.add_catalog(catalog_id, Box::new(heed_exec));
@@ -136,10 +141,9 @@ pub(super) fn build_exec_context(
     exec_context
 }
 
-/// Buffered source rows plus the timing a write-path caller needs to finish its
-/// own exec timer: `(encoded rows, compile time, exec start instant)`.
-/// The encoded rows, compile time, execution start, and whether any row holds a graph.
-pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant, bool);
+/// The encoded rows, compile time, execution start, and the schema version the rows' graphs
+/// need (0 for no graph).
+pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant, u32);
 
 /// Compile the source plan, run it, and buffer every result row into owned
 /// bytes. The source is fully drained here — before any caller opens a write
@@ -150,6 +154,7 @@ pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant, boo
 pub(super) fn drain_source_rows(
     query: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
     debug: &DebugFlags,
+    graphs: &GraphSettings,
     db: &Arc<HeedDB>,
     capture: &mut DebugCapture,
 ) -> Result<DrainedSource, Box<dyn std::error::Error>> {
@@ -158,7 +163,7 @@ pub(super) fn drain_source_rows(
     let compile_time = compile_start.elapsed();
 
     let exec_start = Instant::now();
-    let exec_context = build_exec_context(Some(Arc::clone(db)), catalog_id, &compiled);
+    let exec_context = build_exec_context(Some(Arc::clone(db)), catalog_id, &compiled, graphs);
     let mut vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
         .map_err(|e| format!("Execution setup error: {:?}", e))?;
 
@@ -169,7 +174,7 @@ pub(super) fn drain_source_rows(
     // Reused warm across rows (serialize_row clears on entry); each retained row
     // is a tight clone (cap == len), so no per-row 4 KiB is held.
     let mut scratch: Vec<u8> = Vec::with_capacity(4096);
-    crate::graph_codec::take_graph_written();
+    crate::graph_codec::take_graph_schema();
     match vm.execute() {
         Ok(partiql_vm::ExecutionResult::Query(iter)) => {
             // SAFETY: QueryIterator::next lifetime-extends its RegisterReader;
@@ -178,13 +183,13 @@ pub(super) fn drain_source_rows(
                 let row = r.map_err(|e| {
                     format!("Error: {}", StorageError::Execution(format!("{:?}", e)))
                 })?;
-                crate::row_codec::serialize_row(&row, &row_shape, &mut scratch)
+                crate::row_codec::serialize_row(&row, &row_shape, &graphs.limits, &mut scratch)
                     .map_err(|e| format!("Error: {}", StorageError::Codec(format!("{e}"))))?;
                 rows.push(scratch.clone());
             }
         }
         Err(e) => return Err(format!("Execution setup error: {:?}", e).into()),
     }
-    let has_graph = crate::graph_codec::take_graph_written();
-    Ok((rows, compile_time, exec_start, has_graph))
+    let graph_schema = crate::graph_codec::take_graph_schema();
+    Ok((rows, compile_time, exec_start, graph_schema))
 }

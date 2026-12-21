@@ -29,6 +29,8 @@ partiql-ast = { path = "../partiql-ast" }
 partiql-ast-passes = { path = "../partiql-ast-passes" }
 partiql-catalog = { path = "../partiql-catalog" }
 partiql-common = { path = "../partiql-common" }
+# `GraphWork`, the budget that reading stored graphs charges
+partiql-graph = { path = "../partiql-graph" }
 partiql-vm = { path = "../partiql-vm" }
 partiql-extension-ion = { path = "../extension/partiql-extension-ion" }
 partiql-logical-planner = { path = "../partiql-logical-planner" }

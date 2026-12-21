@@ -39,12 +39,33 @@ pub enum Commands {
     },
 }
 
+use crate::row_codec::{GraphLimits, DEFAULT_STORED_GRAPH_BINDINGS};
 use crate::storage::HeedDB;
 
-/// A stateful pqlite session: an optionally-open database plus debug settings.
+/// A session's stored-graph settings: the limits a stored graph must fit when it is written and
+/// when it is read, and the graph work one statement may spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphSettings {
+    pub limits: GraphLimits,
+    /// The most graph work one statement may spend (`--max-graph-bindings`). Reading a stored
+    /// graph charges one unit per node, edge and payload value.
+    pub max_graph_bindings: usize,
+}
+
+impl Default for GraphSettings {
+    fn default() -> Self {
+        GraphSettings {
+            limits: GraphLimits::default(),
+            max_graph_bindings: DEFAULT_STORED_GRAPH_BINDINGS,
+        }
+    }
+}
+
+/// A stateful pqlite session: an optionally-open database plus debug and graph settings.
 pub struct PqliteSession {
     db: Option<Arc<HeedDB>>,
     debug: DebugFlags,
+    graphs: GraphSettings,
 }
 
 impl PqliteSession {
@@ -54,12 +75,23 @@ impl PqliteSession {
         Ok(PqliteSession {
             db: Some(db),
             debug,
+            graphs: GraphSettings::default(),
         })
     }
 
     /// A session with no database (lazy-open): only db-free queries succeed.
     pub fn open_without_db(debug: DebugFlags) -> Self {
-        PqliteSession { db: None, debug }
+        PqliteSession {
+            db: None,
+            debug,
+            graphs: GraphSettings::default(),
+        }
+    }
+
+    /// The session with stored-graph settings `graphs` in place of the defaults.
+    pub fn with_graph_settings(mut self, graphs: GraphSettings) -> Self {
+        self.graphs = graphs;
+        self
     }
 
     /// Parse + lower + compile the statement and return a `RunOutcome`. For a
@@ -73,7 +105,9 @@ impl PqliteSession {
         command: &Commands,
     ) -> (Result<RunOutcome, Box<dyn std::error::Error>>, DebugCapture) {
         match command {
-            Commands::Exec { query } => exec::run(self.db.as_ref(), &self.debug, query),
+            Commands::Exec { query } => {
+                exec::run(self.db.as_ref(), &self.debug, &self.graphs, query)
+            }
         }
     }
 
@@ -84,11 +118,15 @@ impl PqliteSession {
         &self,
         stmt: &partiql_ast::ast::AstNode<partiql_ast::ast::Statement>,
     ) -> (Result<RunOutcome, Box<dyn std::error::Error>>, DebugCapture) {
-        exec::run_parsed(self.db.as_ref(), &self.debug, stmt)
+        exec::run_parsed(self.db.as_ref(), &self.debug, &self.graphs, stmt)
     }
 
     pub fn debug_flags(&self) -> &DebugFlags {
         &self.debug
+    }
+
+    pub fn graph_settings(&self) -> &GraphSettings {
+        &self.graphs
     }
 }
 

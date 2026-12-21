@@ -2,10 +2,14 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use partiql_tools::highlight::{color_enabled, PqliteHighlighter};
+use partiql_tools::row_codec::{
+    GraphLimits, DEFAULT_MAX_GRAPH_BYTES, DEFAULT_MAX_GRAPH_EDGES, DEFAULT_MAX_GRAPH_NODES,
+    DEFAULT_STORED_GRAPH_BINDINGS,
+};
 use partiql_tools::session::{
     flush_debug, normalize_query, parse_script, render_outcome_ion, render_outcome_text,
     render_query_ion, render_query_text, render_statement_timing, render_total_timing, DebugFlags,
-    OutputFormat, PqliteSession, RunOutcome, Script, StatementTiming,
+    GraphSettings, OutputFormat, PqliteSession, RunOutcome, Script, StatementTiming,
 };
 
 use clap::builder::{PossibleValue, PossibleValuesParser};
@@ -35,8 +39,41 @@ struct Cli {
     #[arg(long, global = true, value_delimiter = ',', value_parser = debug_values())]
     debug: Vec<String>,
 
+    /// The most nodes a stored graph may have, when it is written and when it is read (at most
+    /// 4294967295).
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_GRAPH_NODES)]
+    max_graph_nodes: u32,
+
+    /// The most edges a stored graph may have, when it is written and when it is read (at most
+    /// 4294967295).
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_GRAPH_EDGES)]
+    max_graph_edges: u32,
+
+    /// The most bytes a stored graph may take in a row, when it is written and when it is read
+    /// (at most 4294967295).
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_GRAPH_BYTES)]
+    max_graph_bytes: u32,
+
+    /// The most graph work one statement may spend. Reading a stored graph charges one unit per
+    /// node, edge and payload value.
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_STORED_GRAPH_BINDINGS)]
+    max_graph_bindings: usize,
+
     #[command(subcommand)]
     command: CliCommand,
+}
+
+impl Cli {
+    fn graph_settings(&self) -> GraphSettings {
+        GraphSettings {
+            limits: GraphLimits {
+                nodes: self.max_graph_nodes,
+                edges: self.max_graph_edges,
+                bytes: self.max_graph_bytes,
+            },
+            max_graph_bindings: self.max_graph_bindings,
+        }
+    }
 }
 
 /// Values accepted by `--debug`. `*` is a hidden alias of `all`: completion
@@ -88,6 +125,7 @@ enum CliCommand {
 fn main() {
     let cli = Cli::parse();
     let debug = DebugFlags::from_args(&cli.debug);
+    let graphs = cli.graph_settings();
 
     match cli.command {
         CliCommand::Exec { query, db, format } => {
@@ -118,7 +156,8 @@ fn main() {
                     }
                 },
                 None => PqliteSession::open_without_db(debug),
-            };
+            }
+            .with_graph_settings(graphs);
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             if let Err(e) = run_script(&session, &script, format, &mut stdout, &mut stderr) {
@@ -126,7 +165,7 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        CliCommand::Open { db, no_color } => run_repl(debug, &db, color_enabled(no_color)),
+        CliCommand::Open { db, no_color } => run_repl(debug, graphs, &db, color_enabled(no_color)),
         CliCommand::Completions { shell } => {
             let mut command = Cli::command();
             let bin_name = command.get_name().to_string();
@@ -381,11 +420,11 @@ fn handle_entry(
 }
 
 /// Per-statement errors are reported but never terminate the session.
-fn run_repl(debug: DebugFlags, db_path: &std::path::Path, color: bool) {
+fn run_repl(debug: DebugFlags, graphs: GraphSettings, db_path: &std::path::Path, color: bool) {
     // Hard-fail rather than fall back to in-memory: a silently non-persisting
     // db is worse than refusing to start.
     let session = match PqliteSession::open(db_path, debug) {
-        Ok(s) => s,
+        Ok(s) => s.with_graph_settings(graphs),
         Err(e) => {
             eprintln!(
                 "Error: could not open database at {}: {}",
