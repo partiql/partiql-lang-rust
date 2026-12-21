@@ -225,7 +225,7 @@ fn selection_runs_before_the_graph_pattern_where() {
 #[test]
 fn an_absent_property_rejects_an_edge() {
     // In PERMISSIVE mode, `e.w` of an edge with no `w` is MISSING, so `e.w > 0` is not TRUE
-    // and the edge is not taken. `ab` has no `w`, so the shortest path goes through `c`.
+    // and the edge is not taken. In STRICT mode it is an error. `ab` has no `w`, so the shortest path goes through `c`.
     let g = graph(
         &["a", "b", "c", "d"],
         &[
@@ -239,6 +239,14 @@ fn an_absent_property_rejects_an_edge() {
     assert_eq!(
         try_rows(&g, q, false, 1_000_000),
         Ok(vec!["{'hi': 'cd'}".to_string()])
+    );
+    // In STRICT mode, the absent path step is an error, as for any PartiQL path (HLD 5.6).
+    let errors = try_rows(&g, q, true, 1_000_000).expect_err("a path step error");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("Illegal State: path step ")),
+        "{errors:?}"
     );
 }
 
@@ -445,12 +453,28 @@ fn the_search_stops_without_the_budget() {
         "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = ANY SHORTEST (s WHERE s.id = 'a') -[e]->* (t) COLUMNS (t.id AS t, PATH_LENGTH(p) AS n)) AS r",
         &["{'t': 'a', 'n': 0}", "{'t': 'b', 'n': 1}", "{'t': 'c', 'n': 2}"],
     );
+    // A WHERE around an unbounded WALK quantifier reads only its singles, so the keys stay
+    // finite with no limit: with a match, and with none.
+    for (target, expected) in [("c", vec!["{'n': 2}"]), ("z", vec![])] {
+        let q = format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = ANY SHORTEST ((s WHERE s.id = 'a') -[e]->* (t) WHERE t.id = '{target}') COLUMNS (PATH_LENGTH(p) AS n)) AS r");
+        for strict in [false, true] {
+            assert_eq!(
+                try_rows(&g, &q, strict, usize::MAX),
+                Ok(expected.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+                "`{q}`"
+            );
+        }
+    }
 }
+
+/// The most units one charge of a search spends: a stored path or a key of these small
+/// graphs, its elements and names, as in `graph_quantifiers.rs`.
+const LARGEST_CHARGE: usize = 64;
 
 #[test]
 fn the_search_spends_the_budget() {
-    // Under any limit, a search either succeeds with the same rows or fails with E18, and never
-    // spends more than one charge past the limit.
+    // Under any limit, a search either succeeds with the same rows or fails with E18, and stops
+    // on the charge that passes the limit.
     let g = diamond();
     let q = from_a("SHORTEST 2 GROUP", "COUNT(e.id) AS n");
     let parsed = parse(&q).expect("parse");
@@ -467,7 +491,7 @@ fn the_search_spends_the_budget() {
     for limit in [0, 1, all / 3, all / 2, all - 1] {
         let (ok, used) = run(limit);
         assert!(!ok, "{limit} of {all}");
-        assert!(used <= limit + 64, "used {used} of {limit}");
+        assert!(used <= limit + LARGEST_CHARGE, "used {used} of {limit}");
     }
     assert!(run(all).0);
 }

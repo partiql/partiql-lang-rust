@@ -18,6 +18,7 @@ pub(crate) mod search;
 pub mod simple_graph;
 pub(crate) mod stats;
 pub mod string_graph;
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod testing;
 pub mod types;
