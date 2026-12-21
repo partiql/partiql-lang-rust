@@ -21,6 +21,10 @@ const GRAPHS_SCHEMA_VERSION: u32 = 2;
 
 /// Stamp `db` with the version that has graph columns, before a graph is written to it.
 pub(super) fn require_graphs(db: &Arc<HeedDB>) -> Result<(), Box<dyn std::error::Error>> {
+    // A read first, so that a file already at 2 takes no write transaction per statement
+    if db.read_schema_version()? >= GRAPHS_SCHEMA_VERSION {
+        return Ok(());
+    }
     let stamped = db.set_schema_version(GRAPHS_SCHEMA_VERSION)?;
     if stamped > CURRENT_SCHEMA_VERSION {
         return Err(format!(
@@ -54,7 +58,8 @@ pub(super) fn open_and_bootstrap(path: &Path) -> Result<Arc<HeedDB>, Box<dyn std
     }
     // Migration ladder: each future migration is its own `version < N` block
     // that stamps N, so an older DB runs every step in order. Bumping
-    // CURRENT_SCHEMA_VERSION alone is not enough — add a block.
+    // CURRENT_SCHEMA_VERSION alone is not enough — add a block. Version 2 is the exception: it
+    // has no migration, and `require_graphs` stamps it when the first graph is written.
     if version < 1 {
         bootstrap_v1(&db)?;
         let stamped = db.set_schema_version(1)?;
