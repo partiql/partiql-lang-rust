@@ -9,12 +9,16 @@
 //! checker that applies the rules a grammar can't state and builds the IR. Its work is linear in the path's
 //! length, and its stack use is bounded by [`MAX_NESTING`], whatever the input.
 //!
+//! [`JsonPath::evaluate`] runs a compiled path over an SQL/JSON item, in lax or strict mode. The [`eval`] module
+//! describes its errors, its budget and its memory caps.
+//!
 //! Identifier characters are classified by Unicode general category: here with the tables of the `regex` crate,
 //! and in PLK with the JDK's `Character.getType`. The two can follow different Unicode versions, so a code point
 //! assigned in only one of them can start an identifier in one and be INVALID_JSON_PATH in the other. No PLK test
 //! uses such a code point.
 
 mod error;
+pub mod eval;
 pub mod ir;
 mod lexer;
 mod printer;
@@ -24,6 +28,11 @@ mod reader;
 mod serde_impl;
 
 pub use error::{PathError, PathErrorCode, PathLimit};
+pub use eval::{
+    EvalError, ItemRef, PassingValue, PathLimits, PathResult, PathScratch, PathStatus, SqlState,
+    DEFAULT_MAX_JSON_STEPS, MAX_PATH_ARENA_BYTES, MAX_PATH_SEQUENCE_BYTES,
+    MAX_PATH_SEQUENCE_LENGTH,
+};
 pub use ir::JsonPath;
 
 use std::collections::{HashMap, HashSet};

@@ -129,6 +129,28 @@ impl Dec {
         self.unscaled.to_big(&mut Meter::new())
     }
 
+    /// A DECIMAL node's fields, read from a tape the validator checked: at most 38 digits, and a precision of at
+    /// least the digit count. The path evaluator reads them without counting the digits again.
+    pub(crate) fn from_tape(mantissa: i128, scale: u16, precision: u16) -> Dec {
+        Dec {
+            unscaled: Int::from_i128(mantissa),
+            scale: i64::from(scale),
+            precision: i64::from(precision),
+        }
+    }
+
+    /// The bytes the value holds outside the `Dec` itself: none for an `i128`, and the limbs and header of a
+    /// `BigInt`. The path evaluator counts them against its arena cap.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match &self.unscaled {
+            Int::Small(_) => 0,
+            Int::Big(b) => usize::try_from(super::int::limbs(b))
+                .unwrap_or(usize::MAX)
+                .saturating_mul(8)
+                .saturating_add(32),
+        }
+    }
+
     /// The number of digits of the unscaled value, where zero has one: `BigDecimal.precision()`.
     pub fn digits(&self) -> u64 {
         self.unscaled.digits(&mut Meter::new())
