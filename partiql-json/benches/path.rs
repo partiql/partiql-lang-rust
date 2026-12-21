@@ -9,6 +9,7 @@
 //! | P3 | `lax $.items[*].sku` over 10-element arrays | Array steps and unwrapping |
 //! | P4 | `lax $.xs ? (@ > 5)` over 1,000-element arrays, of integers, and of doubles against a decimal literal | Filters, comparison, and the cost of a step |
 //! | P5 | `lax $.a.n * 2 + 1`, over INTEGER and over DECIMAL | Arithmetic |
+//! | P6 | `lax $.a.n.double()`, `lax $.a.b.string()`, `lax $.o.keyvalue()` over 20-member objects, and `.date()` in a filter | Item methods and the arena |
 //!
 //! P1 to P3 and P5 run on a working set that fits in cache (1,000 documents of about 300 bytes) and on a larger
 //! one (100,000 documents). Each reports time per document.
@@ -124,5 +125,48 @@ fn bench_filter(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench_compile, bench_paths, bench_filter);
+fn bench_methods(c: &mut Criterion) {
+    let decs = docs(SMALL, true);
+    let objects: Vec<JsonItem> = (0..SMALL)
+        .map(|i| {
+            let members: Vec<String> = (0..20).map(|k| format!(r#""m{k}":{}"#, i + k)).collect();
+            partiql_json::parse(&format!(r#"{{"o":{{{}}}}}"#, members.join(",")), false).unwrap()
+        })
+        .collect();
+    let dates: Vec<JsonItem> = (0..100)
+        .map(|i| {
+            let xs: Vec<String> = (0..100)
+                .map(|k| format!(r#""2024-{:02}-{:02}""#, (i + k) % 12 + 1, k % 28 + 1))
+                .collect();
+            partiql_json::parse(&format!(r#"{{"xs":[{}]}}"#, xs.join(",")), false).unwrap()
+        })
+        .collect();
+    let mut g = c.benchmark_group("P6");
+    let mut scratch = PathScratch::new();
+    for (name, path, docs) in [
+        ("double", "lax $.a.n.double()", &decs),
+        ("string", "lax $.a.n.string()", &decs),
+        ("keyvalue", "lax $.o.keyvalue()", &objects),
+        (
+            "date filter",
+            "lax $.xs ? (@.date() > \"2024-06-30\".date())",
+            &dates,
+        ),
+    ] {
+        let p = compile(path, &[]).unwrap();
+        g.throughput(Throughput::Elements(docs.len() as u64));
+        g.bench_with_input(BenchmarkId::new(name, path), docs, |b, docs| {
+            b.iter(|| run_all(&p, docs, &mut scratch))
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_compile,
+    bench_paths,
+    bench_filter,
+    bench_methods
+);
 criterion_main!(benches);
