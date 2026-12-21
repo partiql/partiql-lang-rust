@@ -105,6 +105,69 @@ jobs:
       - name: Cargo Test of experimental features (partiql-catalog typed module)
         run: cargo test --verbose -p partiql-catalog --features experimental
 
+  # On wasm32 `usize` has 32 bits, so this checks the graph code's checked arithmetic and the
+  # playground target. wasm32-unknown-unknown builds the graph crates; wasm32-wasip1 runs the
+  # graph tests under a pinned wasmtime, with the workspace mapped in for insta snapshots.
+  wasm32:
+    name: wasm32 build and graph tests
+    runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      contents: read
+    env:
+      WASMTIME_VERSION: v51.0.2
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Rust Toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown, wasm32-wasip1
+      - name: Install wasmtime
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=x86_64; sum=e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe ;;
+            aarch64) arch=aarch64; sum=fdf4d72d805860fe370c1f97d4ff92558525f817a58d0f0020add8479bc6f875 ;;
+            *) echo "no pinned wasmtime for $(uname -m)"; exit 1 ;;
+          esac
+          name="wasmtime-${WASMTIME_VERSION}-${arch}-linux"
+          curl -sSfL -o "$RUNNER_TEMP/$name.tar.xz" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/$name.tar.xz"
+          echo "$sum  $RUNNER_TEMP/$name.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: Build for wasm32-unknown-unknown
+        run: cargo build --target wasm32-unknown-unknown -p partiql-graph -p partiql-vm -p partiql-eval
+      - name: Graph tests on wasm32-wasip1
+        run: |
+          export CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime --dir=$PWD::$PWD --env INSTA_WORKSPACE_ROOT=$PWD --env INSTA_UPDATE=no"
+          cargo test --target wasm32-wasip1 -p partiql-graph -p partiql-vm -p partiql-eval
+          cargo test --target wasm32-wasip1 -p partiql-value --lib -- graph::
+          cargo test --target wasm32-wasip1 -p partiql --test graph --test graph_quantifiers \
+            --test graph_count --test graph_seed --test graph_people --test graph_bench_targets
+  # Miri checks the VM arena's unsafe code, which hands out references to graphs it owns.
+  # The nightly is pinned so that a new Miri cannot fail CI on its own.
+  miri:
+    name: Miri (partiql-vm arena and graph values)
+    runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      contents: read
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Rust Toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly-2026-12-17
+          components: miri
+      - name: Cargo Miri Test
+        run: "cargo miri test -p partiql-vm --lib -- value::graph arena::"
+
   coverage:
     name: Code Coverage
     runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}

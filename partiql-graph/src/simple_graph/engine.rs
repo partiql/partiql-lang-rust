@@ -1,4 +1,6 @@
-use crate::engine::{GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop};
+use crate::engine::{
+    GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop, STEP_READ_COST, TWO_STEP_COUNT_COST,
+};
 use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
 
@@ -235,6 +237,20 @@ impl GraphAccess<SimpleGraphTypes> for SimpleGraph {
     }
 }
 
+/// Whether [`GraphExpand::expand`] evaluates no WHERE for `step`: none on its edge, its
+/// right-hand node or the triple. It leaves out the label tests, which evaluate nothing. Keep it
+/// in step with the tests `expand` runs on each step it reads.
+fn no_where(step: &TripleStepMatch<SimpleGraphTypes>) -> bool {
+    let TripleStepMatch {
+        spec: TripleStepFilter { triple, .. },
+        filter,
+        ..
+    } = step;
+    [filter, &triple.e.filter, &triple.rhs.filter]
+        .into_iter()
+        .all(|f| matches!(f, ValueFilter::Always))
+}
+
 impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     fn heads(&self, spec: &NodeMatch<SimpleGraphTypes>) -> Result<Vec<GNodeId>, Stop> {
         let NodeMatch { binder, spec } = spec;
@@ -290,7 +306,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             };
             for step in steps {
                 MatchStats::add(&self.stats.steps_read, 1);
-                self.charge(1)?;
+                self.charge(STEP_READ_COST)?;
                 // A directed self-loop is in both `Out` and `In`; yield it once.
                 if adjacent == Adjacent::In && out && step.other == *from {
                     continue;
@@ -300,6 +316,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
                     e: step.edge,
                     rhs: step.other,
                 };
+                // `no_where` lists the WHEREs of these tests; keep the two in step.
                 if self.edge_matches(&binders.1, &triple.e, &step.edge)
                     && self.node_matches(&binders.2, &triple.rhs, &step.other)
                     && self.triple_value_matches(binders, filter, &candidate)
@@ -378,15 +395,9 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     ) -> Option<Result<usize, Stop>> {
         let TripleStepMatch {
             spec: TripleStepFilter { dir, triple },
-            filter,
             ..
         } = step;
-        let untested = |f: &ValueFilter| matches!(f, ValueFilter::Always);
-        if !untested(filter)
-            || !untested(&triple.e.filter)
-            || !untested(&triple.rhs.filter)
-            || !matches!(triple.rhs.label, LabelFilter::Always)
-        {
+        if !no_where(step) || !matches!(triple.rhs.label, LabelFilter::Always) {
             return None;
         }
         // One direction, so `expand` skips no directed self-loop.
@@ -403,12 +414,93 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             LabelFilter::Named(label) => self.index().labeled_steps(*from, adjacent, *label).len(),
             _ => return None,
         };
-        let units = steps.checked_mul(kept.checked_add(1)?)?;
+        let units = steps.checked_mul(kept.checked_add(STEP_READ_COST)?)?;
         if self.stopped.get().is_some() || !self.fits(units) {
             return None;
         }
         MatchStats::add(&self.stats.steps_read, steps);
         Some(self.charge(units).map(|()| steps))
+    }
+
+    fn count_two_steps(
+        &self,
+        head: &NodeMatch<SimpleGraphTypes>,
+        first: &TripleStepMatch<SimpleGraphTypes>,
+        second: &TripleStepMatch<SimpleGraphTypes>,
+    ) -> Option<Result<usize, Stop>> {
+        // `second.spec.triple.lhs` is never read: a series tests each step's left-hand node
+        // only for its first step, as the head, and later steps start from a node the step
+        // before has already tested through its right-hand node (see `expand`). So the middle
+        // node's tests are all on `first.spec.triple.rhs`.
+        if !matches!(head.spec.label, LabelFilter::Always)
+            || !matches!(head.spec.filter, ValueFilter::Always)
+            || !no_where(first)
+            || !no_where(second)
+            || !matches!(second.spec.triple.rhs.label, LabelFilter::Always)
+        {
+            return None;
+        }
+        // One direction each, so no directed self-loop is skipped. The paths that reach a
+        // middle node `m` through `first` are its steps in the opposite slot: a step from `a`
+        // to `m` is listed at `m` once, with `a` at its other end.
+        let into = match first.spec.dir {
+            DirectionFilter::R => Adjacent::In,
+            DirectionFilter::L => Adjacent::Out,
+            DirectionFilter::U => Adjacent::Undirected,
+            _ => return None,
+        };
+        let onward = match second.spec.dir {
+            DirectionFilter::R => Adjacent::Out,
+            DirectionFilter::L => Adjacent::In,
+            DirectionFilter::U => Adjacent::Undirected,
+            _ => return None,
+        };
+        for label in [&first.spec.triple.e.label, &second.spec.triple.e.label] {
+            // A label the graph does not have matches nothing, which matching finds at once.
+            if !matches!(label, LabelFilter::Always | LabelFilter::Named(_)) {
+                return None;
+            }
+        }
+        let steps = |node: GNodeId, adjacent: Adjacent, label: &LabelFilter<SimpleGraphTypes>| {
+            match label {
+                LabelFilter::Named(label) => {
+                    self.index().labeled_steps(node, adjacent, *label).len()
+                }
+                _ => self.index().steps(node, adjacent).len(),
+            }
+        };
+        // One unit per node, and one per step count read: the work done, not the work of the
+        // paths counted. Unlike `count_steps`, which charges what matching charges and so gives
+        // way to matching when its charge does not fit, this charge is not matching's, so there
+        // is no unit of matching to stop at. It is made at once, and a budget it does not fit
+        // stops the count with the budget error.
+        let nodes = self.graph.topology().node_count();
+        let units = nodes.checked_mul(TWO_STEP_COUNT_COST)?;
+        MatchStats::add(&self.stats.nodes_tested, nodes);
+        if let Err(stop) = self.charge(units) {
+            return Some(Err(stop));
+        }
+        let middle = &first.spec.triple.rhs;
+        let mut total: usize = 0;
+        for m in self.graph.topology().nodes() {
+            // A label test evaluates nothing and charges nothing.
+            if !self.node_matches(&first.binders.2, middle, &m) {
+                continue;
+            }
+            let reached = steps(m, into, &first.spec.triple.e.label);
+            if reached == 0 {
+                continue;
+            }
+            let from = steps(m, onward, &second.spec.triple.e.label);
+            match reached
+                .checked_mul(from)
+                .and_then(|paths| total.checked_add(paths))
+            {
+                Some(sum) => total = sum,
+                None => return Some(Err(self.too_large())),
+            }
+        }
+        Some(Ok(total))
     }
 }
 

@@ -436,3 +436,161 @@ fn stdin_is_replayed_for_a_later_statement() {
         "got: {stdout}"
     );
 }
+
+fn run_ion_with_stdin(args: &[&str], query: &str, input: &[u8]) -> (bool, String, String) {
+    let mut child = Command::new(PQLITE)
+        .arg("exec")
+        .args(args)
+        .arg("--format")
+        .arg("ion")
+        .arg(query)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn pqlite");
+    // pqlite may stop reading at an error before taking all the input
+    match child.stdin.as_mut().expect("child stdin").write_all(input) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        other => other.expect("write stdin"),
+    }
+    let out = child.wait_with_output().expect("wait pqlite");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A row with two graphs, one in a list, with absent, NULL and MISSING payloads.
+const GRAPH_ROWS: &[u8] = br#"{name: "small",
+ g: $graph::{nodes: [{id: a, labels: ["P"], payload: {w: 1}}, {id: "b", payload: null},
+                     {id: c, payload: $missing::null}],
+             edges: [{id: e, labels: ["K"], ends: (a -> b), payload: 2}]},
+ gs: [$graph::{nodes: [], edges: []}]}
+"#;
+
+/// `read()`, `stdin()` and the other sources read a struct annotated `$graph` as a graph, and
+/// Ion output writes it back in the same shape.
+#[test]
+fn stdin_reads_graphs() {
+    let (ok, stdout, stderr) =
+        run_ion_with_stdin(&[], "SELECT t.g, t.gs FROM stdin() t", GRAPH_ROWS);
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "{rows: $bag::[{g: $graph::{nodes: [{id: a, labels: [\"P\"], payload: {w: 1}}, \
+         {id: b, labels: [], payload: null}, {id: c, labels: [], payload: $missing::null}], \
+         edges: [{id: e, labels: [\"K\"], ends: (a '->' b), payload: 2}]}, \
+         gs: [$graph::{nodes: [], edges: []}]}]}"
+    );
+}
+
+/// Two graphs with the same elements in a different order are one value.
+#[test]
+fn graphs_compare_structurally() {
+    let input = br#"{g: $graph::{nodes: [{id: a}, {id: b}], edges: [{id: e, ends: (a -> b)}]}}
+{g: $graph::{nodes: [{id: b}, {id: a}], edges: [{id: e, ends: (b <- a)}]}}
+{g: $graph::{nodes: [{id: a}], edges: []}}
+"#;
+    let (ok, stdout, stderr) = run_ion_with_stdin(
+        &[],
+        "SELECT VALUE COUNT(DISTINCT t.g) FROM stdin() t",
+        input,
+    );
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(stdout.trim(), "{rows: $bag::[2]}");
+}
+
+/// A graph is not a row, and a `$graph` that is no graph is an error that names positions.
+#[test]
+fn bad_graphs_are_errors() {
+    for (input, message) in [
+        (
+            &b"$graph::{nodes: [], edges: []}"[..],
+            "a top-level graph is not a row",
+        ),
+        (
+            &b"{g: $graph::{nodes: [{id: a}], edges: [{id: e, ends: (a -> z)}]}}"[..],
+            "invalid graph: edge 0 names an endpoint that is not a node",
+        ),
+        (
+            &b"{g: $graph::{nodes: [{id: a}, {id: a}], edges: []}}"[..],
+            "invalid graph: node 0 and node 1 have the same id",
+        ),
+        (
+            &b"{g: $graph::{nodes: []}}"[..],
+            "invalid graph: a graph has one `nodes` list and one `edges` list",
+        ),
+        // Payloads the VM cannot hold exactly
+        (
+            &b"{g: $graph::{nodes: [{id: a, payload: $ion::x}], edges: []}}"[..],
+            "an `$ion::` payload cannot be read under a depth limit",
+        ),
+        (
+            &b"{g: $graph::{nodes: [{id: a, payload: $time::{hour: 1, minute: 2, second: 3.123456789e0}}], edges: []}}"[..],
+            "node 0's payload has a time with 9 fractional digits; the VM keeps 6",
+        ),
+    ] {
+        let (ok, _stdout, stderr) = run_ion_with_stdin(&[], "SELECT * FROM stdin() t", input);
+        assert!(!ok, "{}", String::from_utf8_lossy(input));
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
+/// Every value in a graph, its own lists and structs included, nests at most 128 levels deep.
+/// The graph is a field, at level 1, and its payload 3 levels below it, so a payload can hold
+/// 124 lists around a scalar and not 125. A deep `$ion::` payload is refused before it is read.
+#[test]
+fn deep_graph_payloads_are_errors() {
+    let graph = |lists: usize, inner: &str| {
+        format!(
+            "{{g: $graph::{{nodes: [{{id: a, payload: {}{inner}{}}}], edges: []}}}}",
+            "[".repeat(lists),
+            "]".repeat(lists)
+        )
+    };
+    let (ok, stdout, stderr) = run_ion_with_stdin(
+        &[],
+        "SELECT VALUE 1 FROM stdin() t",
+        graph(124, "1").as_bytes(),
+    );
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(stdout.trim(), "{rows: $bag::[1]}");
+    for input in [
+        graph(125, "1"),
+        format!(
+            "{{g: $graph::{{nodes: [{{id: a, payload: $ion::{}1{}}}], edges: []}}}}",
+            "[".repeat(200_000),
+            "]".repeat(200_000)
+        ),
+    ] {
+        let (ok, _stdout, stderr) =
+            run_ion_with_stdin(&[], "SELECT * FROM stdin() t", input.as_bytes());
+        assert!(!ok);
+        assert!(
+            stderr.contains("levels deep than allowed") || stderr.contains("`$ion::` payload"),
+            "{stderr}"
+        );
+    }
+}
+
+/// A table cannot store a graph yet.
+#[test]
+fn graphs_cannot_be_stored_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("g.pqlite");
+    let db = db.to_str().unwrap();
+    let (ok, _stdout, stderr) = run_ion_with_stdin(&["--db", db], "CREATE TABLE t", b"");
+    assert!(ok, "stderr: {stderr}");
+    let (ok, _stdout, stderr) = run_ion_with_stdin(
+        &["--db", db],
+        "INSERT INTO t SELECT t.g FROM stdin() t",
+        GRAPH_ROWS,
+    );
+    assert!(!ok);
+    assert!(
+        stderr.contains("field 'g': a graph value cannot be stored"),
+        "{stderr}"
+    );
+}

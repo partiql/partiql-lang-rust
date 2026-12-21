@@ -121,6 +121,17 @@ impl<'w, 'a> RegisterWriter<'w, 'a> {
         self.write_to_slot(slot, ValueRef::Interval(value))
     }
 
+    /// Write a graph to the specified slot. The arena keeps the graph alive until it is reset
+    /// or rewound past this point.
+    pub fn write_graph(
+        &mut self,
+        slot: SlotId,
+        value: impl Into<crate::value::GraphHandle>,
+    ) -> Result<()> {
+        let graph = self.arena.alloc_graph(value.into());
+        self.write_to_slot(slot, ValueRef::Graph(graph))
+    }
+
     /// Internal helper for slot-targeted writes with bounds checking
     #[inline]
     fn write_to_slot(&mut self, slot: SlotId, value: ValueRef<'a>) -> Result<()> {
@@ -415,6 +426,13 @@ impl<'w, 'a> ValueWriter<'w, 'a> {
             ));
         }
         Ok(())
+    }
+
+    /// Put a graph into the current container. The arena keeps the graph alive until it is
+    /// reset or rewound past this point.
+    pub fn put_graph(&mut self, value: impl Into<crate::value::GraphHandle>) -> Result<()> {
+        let graph = self.arena.alloc_graph(value.into());
+        self.put_scalar(ValueRef::Graph(graph))
     }
 
     /// Put a scalar value into the current container context

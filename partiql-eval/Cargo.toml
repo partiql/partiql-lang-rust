@@ -49,9 +49,12 @@ serde = { version = "1", features = ["derive"], optional = true }
 once_cell = "1"
 
 [dev-dependencies]
-criterion = "0.5"
 partiql-parser = { path = "../partiql-parser", version = "0.15.*" }
 partiql-logical-planner = { path = "../partiql-logical-planner", version = "0.15.*" }
+
+# Benches only. Its default `rayon` does not build for wasm32, where the graph tests also run.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+criterion = "0.5"
 
 
 [features]

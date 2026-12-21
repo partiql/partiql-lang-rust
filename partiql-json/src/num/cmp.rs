@@ -105,6 +105,13 @@ pub(crate) fn cmp_double_dec(x: f64, d: &Dec, meter: &mut Meter) -> Ordering {
         };
     }
     let flip = |o: Ordering| if sx < 0 { o.reverse() } else { o };
+    // The common case first: a small decimal's nearest double takes one division, and a different double orders
+    // the pair.
+    if let Some(nearest) = small_dec_to_f64(d) {
+        if nearest != x {
+            return cmp_doubles(x, nearest);
+        }
+    }
     // |x| is in [2^b, 2^(b+1)) and |d| in [10^(a-1), 10^a). A margin of 1 covers the rounding of the products.
     let b = x.abs().log2().floor();
     let a = d.adjusted(meter) as f64;
@@ -155,17 +162,8 @@ pub(crate) fn cmp_double_int(x: f64, i: i64, meter: &mut Meter) -> Ordering {
 /// The double nearest the decimal, as `BigDecimal.doubleValue()`: correctly rounded, half to even, and infinite
 /// beyond the range of a double.
 pub(crate) fn dec_to_f64(d: &Dec, meter: &mut Meter) -> f64 {
-    if let Some(u) = d.unscaled.to_i128() {
-        if u.unsigned_abs() < u128::from(EXACT_DOUBLE_INT) {
-            // `u` and the power of ten are exact doubles, so one operation rounds once, correctly.
-            let v = u as f64;
-            let power = usize::try_from(d.scale.unsigned_abs())
-                .ok()
-                .and_then(|k| POW10_F64.get(k));
-            if let Some(power) = power {
-                return if d.scale >= 0 { v / power } else { v * power };
-            }
-        }
+    if let Some(v) = small_dec_to_f64(d) {
+        return v;
     }
     // Rust's parser rounds correctly, as Java's `Double.parseDouble` does.
     let u = d.unscaled.to_big(meter);
@@ -173,6 +171,20 @@ pub(crate) fn dec_to_f64(d: &Dec, meter: &mut Meter) -> f64 {
     meter.charge(limbs(&u).saturating_mul(limbs(&u)));
     let text = format!("{u}e{}", d.scale.saturating_neg());
     text.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// The double nearest a decimal whose unscaled value and power of ten are exact doubles, by one correctly rounded
+/// operation. `None` for any other decimal.
+fn small_dec_to_f64(d: &Dec) -> Option<f64> {
+    let u = d.unscaled.to_i128()?;
+    if u.unsigned_abs() >= u128::from(EXACT_DOUBLE_INT) {
+        return None;
+    }
+    let v = u as f64;
+    let power = usize::try_from(d.scale.unsigned_abs())
+        .ok()
+        .and_then(|k| POW10_F64.get(k))?;
+    Some(if d.scale >= 0 { v / power } else { v * power })
 }
 
 /// The decimal of a finite double: the fewest significant digits that read back as `x`, and of two with that many,

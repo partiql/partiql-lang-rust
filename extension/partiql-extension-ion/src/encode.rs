@@ -5,14 +5,18 @@ use ion_rs_old::element::writer::ElementWriter;
 use ion_rs_old::{IonError, IonType, IonWriter};
 use ordered_float::OrderedFloat;
 use partiql_value::json::JsonItem;
-use partiql_value::{Bag, DateTime, Interval, IntervalKind, List, Tuple, Value, Variant};
+use partiql_value::{
+    Bag, DateTime, EdgeDirection, GElemRef, Graph, Interval, IntervalKind, List, SimpleGraph,
+    Tuple, Value, Variant,
+};
 use rust_decimal::Decimal;
 
 use crate::boxed_ion::{dynvar_to_boxed_ion, BoxedIonType};
 use crate::common::{
-    BAG_ANNOT, BOXED_ION_ANNOT, DATE_ANNOT, INTERVAL_DT_ANNOT, INTERVAL_DT_KEYS, INTERVAL_SIGN_KEY,
-    INTERVAL_YM_ANNOT, INTERVAL_YM_KEYS, MISSING_ANNOT, TIME_ANNOT, TIME_PART_HOUR_KEY,
-    TIME_PART_MINUTE_KEY, TIME_PART_SECOND_KEY, TIME_PART_TZ_HOUR_KEY, TIME_PART_TZ_MINUTE_KEY,
+    BAG_ANNOT, BOXED_ION_ANNOT, DATE_ANNOT, GRAPH_ANNOT, INTERVAL_DT_ANNOT, INTERVAL_DT_KEYS,
+    INTERVAL_SIGN_KEY, INTERVAL_YM_ANNOT, INTERVAL_YM_KEYS, MISSING_ANNOT, TIME_ANNOT,
+    TIME_PART_HOUR_KEY, TIME_PART_MINUTE_KEY, TIME_PART_SECOND_KEY, TIME_PART_TZ_HOUR_KEY,
+    TIME_PART_TZ_MINUTE_KEY,
 };
 use crate::json;
 use crate::Encoding;
@@ -139,7 +143,7 @@ where
             Value::List(l) => self.encode_list(l.as_ref()),
             Value::Bag(b) => self.encode_bag(b.as_ref()),
             Value::Tuple(t) => self.encode_tuple(t.as_ref()),
-            Value::Graph(_) => Err(IonEncodeError::UnsupportedType("graph")),
+            Value::Graph(g) => self.encode_graph(g),
             Value::Variant(v) => self.encode_variant(v),
             Value::Json(j) => self.encode_json(j),
             _ => Err(IonEncodeError::UnsupportedType("unknown value variant")),
@@ -161,6 +165,7 @@ where
     fn encode_tuple(&mut self, val: &Tuple) -> IonEncodeResult;
     fn encode_variant(&mut self, val: &Variant) -> IonEncodeResult;
     fn encode_json(&mut self, val: &JsonItem) -> IonEncodeResult;
+    fn encode_graph(&mut self, val: &Graph) -> IonEncodeResult;
 }
 
 impl<'a, W, I> ValueEncoder<W, I> for SimpleIonValueEncoder<'a, W, I>
@@ -309,6 +314,11 @@ where
         // Plain Ion has no JSON type.
         Err(IonEncodeError::UnsupportedType("json"))
     }
+
+    fn encode_graph(&mut self, _: &Graph) -> IonEncodeResult {
+        // Plain Ion has no graph type.
+        Err(IonEncodeError::UnsupportedType("graph"))
+    }
 }
 
 #[inline]
@@ -394,6 +404,70 @@ where
 
         writer.step_out()?;
 
+        Ok(())
+    }
+}
+
+impl<'a, W, I> PartiqlEncodedIonValueEncoder<'a, W, I>
+where
+    W: 'a,
+    I: IonWriter<Output = W>,
+{
+    fn write_graph(&mut self, g: &SimpleGraph) -> IonEncodeResult {
+        let t = g.topology();
+        self.inner
+            .writer
+            .set_annotations(std::iter::once(GRAPH_ANNOT));
+        self.inner.writer.step_in(IonType::Struct)?;
+        self.inner.writer.set_field_name("nodes");
+        self.inner.writer.step_in(IonType::List)?;
+        for node in t.nodes() {
+            self.write_element(g, GElemRef::Node(node))?;
+        }
+        self.inner.writer.step_out()?;
+        self.inner.writer.set_field_name("edges");
+        self.inner.writer.step_in(IonType::List)?;
+        for edge in t.edges() {
+            self.write_element(g, GElemRef::Edge(edge))?;
+        }
+        self.inner.writer.step_out()?;
+        self.inner.writer.step_out()?;
+        Ok(())
+    }
+
+    fn write_element(&mut self, g: &SimpleGraph, elem: GElemRef) -> IonEncodeResult {
+        let t = g.topology();
+        let missing = || IonEncodeError::UnsupportedType("graph element");
+        let writer = &mut self.inner.writer;
+        writer.step_in(IonType::Struct)?;
+        writer.set_field_name("id");
+        writer.write_symbol(t.id(elem).ok_or_else(missing)?)?;
+        writer.set_field_name("labels");
+        writer.step_in(IonType::List)?;
+        for label in t.label_names(elem) {
+            writer.write_string(label)?;
+        }
+        writer.step_out()?;
+        if let GElemRef::Edge(edge) = elem {
+            let ends = t.ends(edge).ok_or_else(missing)?;
+            let id = |n| t.id(GElemRef::Node(n)).ok_or_else(missing);
+            let dir = match ends.direction {
+                EdgeDirection::Directed => "->",
+                EdgeDirection::Undirected => "--",
+                _ => return Err(IonEncodeError::UnsupportedType("edge direction")),
+            };
+            writer.set_field_name("ends");
+            writer.step_in(IonType::SExp)?;
+            writer.write_symbol(id(ends.from)?)?;
+            writer.write_symbol(dir)?;
+            writer.write_symbol(id(ends.to)?)?;
+            writer.step_out()?;
+        }
+        if let Some(payload) = g.payload(elem) {
+            self.inner.writer.set_field_name("payload");
+            self.encode_value(payload)?;
+        }
+        self.inner.writer.step_out()?;
         Ok(())
     }
 }
@@ -504,6 +578,16 @@ where
 
     fn encode_json(&mut self, val: &JsonItem) -> IonEncodeResult {
         json::encode_json(self.inner.writer, val)
+    }
+
+    /// A graph in the shape the `$graph` reader takes: ids as symbols, labels sorted, `ends` as
+    /// `(a -> b)` or `(a -- b)`, and no `payload` field when an element has none. Payloads are
+    /// PartiQL-encoded, so `NULL` is `null` and `MISSING` is `$missing::null`.
+    fn encode_graph(&mut self, val: &Graph) -> IonEncodeResult {
+        match val {
+            Graph::Simple(g) => self.write_graph(g),
+            _ => Err(IonEncodeError::UnsupportedType("graph kind")),
+        }
     }
 
     delegate! {

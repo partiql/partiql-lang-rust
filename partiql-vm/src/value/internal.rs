@@ -1,4 +1,5 @@
 use super::datetime::{Date, Time, Timestamp};
+use super::graph::GraphRef;
 use super::value_owned::{TupleFieldOwned, TupleOwned, ValueOwned};
 use crate::arena::Arena;
 use crate::error::{EngineError, Result};
@@ -40,6 +41,8 @@ pub(crate) enum ValueRef<'a> {
     Interval(partiql_value::Interval),
     /// Ion variant literal: (raw_bytes, type_name)
     Variant(&'a [u8], &'a str),
+    /// A graph, kept alive by the arena that made the reference.
+    Graph(GraphRef<'a>),
 }
 
 impl<'a> ValueRef<'a> {
@@ -96,6 +99,7 @@ impl<'a> ValueRef<'a> {
             ValueOwned::Variant(bytes, type_name) => {
                 ValueRef::Variant(bytes.as_slice(), type_name.as_str())
             }
+            ValueOwned::Graph(g) => ValueRef::Graph(g.as_ref()),
         }
     }
 
@@ -177,6 +181,7 @@ pub(crate) fn value_ref_to_owned(value: ValueRef<'_>) -> ValueOwned {
         ValueRef::Variant(bytes, type_name) => {
             ValueOwned::Variant(bytes.to_vec(), type_name.to_string())
         }
+        ValueRef::Graph(g) => ValueOwned::Graph(g.to_handle()),
     }
 }
 
@@ -190,8 +195,14 @@ mod size_tests {
     #[test]
     fn values_stay_small() {
         assert_eq!(std::mem::size_of::<partiql_value::Interval>(), 16);
-        assert_eq!(std::mem::size_of::<ValueRef<'_>>(), 40);
         assert_eq!(std::mem::align_of::<ValueRef<'_>>(), 8);
-        assert_eq!(std::mem::size_of::<ValueOwned>(), 48);
+        // Pointers and lengths are 4 bytes on 32-bit targets, so values there are smaller
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<ValueRef<'_>>(), 40);
+            assert_eq!(std::mem::size_of::<ValueOwned>(), 48);
+        }
+        assert!(std::mem::size_of::<ValueRef<'_>>() <= 40);
+        assert!(std::mem::size_of::<ValueOwned>() <= 48);
     }
 }

@@ -142,7 +142,7 @@ struct JsonContext {
     depth: usize,
     /// The number of open `<<`, so that the `>>` of a nested MAP type doesn't close one.
     bags: usize,
-    /// The number of open map type angles, `MAP <`.
+    /// The number of open map type angles, `MAP <`. A comma inside one is not the operator's.
     map_angles: usize,
     /// Whether the last token was `MAP`.
     after_map: bool,
@@ -216,7 +216,7 @@ impl JsonContext {
             Token::Comma => {
                 if let Some((d, frame @ JsonFrame::Query { clauses: false })) = self.open.last_mut()
                 {
-                    if *d == self.depth {
+                    if *d == self.depth && self.map_angles == 0 {
                         *frame = JsonFrame::Call;
                     }
                 }

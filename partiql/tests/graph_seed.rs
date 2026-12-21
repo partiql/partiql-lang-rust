@@ -137,7 +137,7 @@ fn same_shapes(seeded: &str, scanned: &str, graph: &Value) {
 
 #[test]
 fn a_seeded_head_is_the_scan() {
-    // `AND TRUE` keeps the same WHERE from being seeded.
+    // `(...) = TRUE` keeps the same WHERE from being seeded.
     for graph in [mixed_graph(), clean_graph()] {
         for seed in [
             "a.id = 3",
@@ -150,7 +150,7 @@ fn a_seeded_head_is_the_scan() {
             "'n3' = ELEMENT_ID(a)",
             "ELEMENT_ID(a) = 'e3'",
         ] {
-            same_shapes(seed, &format!("{seed} AND TRUE"), &graph);
+            same_shapes(seed, &format!("({seed}) = TRUE"), &graph);
         }
     }
 }
@@ -165,25 +165,92 @@ fn seeds_on_two_heads_share_one_read() {
             "1 AS k",
         ),
         &count(
-            "(a WHERE a.id = 3 AND TRUE) -[:E]-> (b), (c WHERE c.id = 5 AND TRUE) -[:E]-> (b)",
+            "(a WHERE (a.id = 3) = TRUE) -[:E]-> (b), (c WHERE (c.id = 5) = TRUE) -[:E]-> (b)",
             "1 AS k",
         ),
         &g,
     );
     same(
         &count("(a) -[:E]-> (b WHERE b.id = 3)", "1 AS k"),
-        &count("(a) -[:E]-> (b WHERE b.id = 3 AND TRUE)", "1 AS k"),
+        &count("(a) -[:E]-> (b WHERE (b.id = 3) = TRUE)", "1 AS k"),
         &g,
     );
 }
 
 #[test]
 fn a_seeded_head_in_strict_mode_raises_the_scans_errors() {
-    // Node 7 has no `id`: the scan raises an error in strict mode, and so does the seed.
-    let g = mixed_graph();
+    // Node 7 has no `id`, and every other node an integer one: the scan raises an error in
+    // strict mode, and so does the seed. The first run scans and the second builds the index,
+    // so the later runs ask the index.
+    let g = graph(40, |i| {
+        (i != 7).then(|| Value::from(tuple![("id", i), ("w", (i * 37) % 100)]))
+    });
     let query = count("(a WHERE a.id = 3) -[:E]-> (b)", "1 AS k");
-    let (strict, _) = run(&plan(&query, true).0, &g, usize::MAX);
-    assert!(strict.is_err(), "{strict:?}");
-    let (permissive, _) = run(&plan(&query, false).0, &g, usize::MAX);
-    assert!(permissive.is_ok(), "{permissive:?}");
+    let (strict_plan, _) = plan(&query, true);
+    for _ in 0..3 {
+        let (strict, _) = run(&strict_plan, &g, usize::MAX);
+        let errors = strict.expect_err("strict mode raises an error");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("path step `.id` found no value")),
+            "{errors:?}"
+        );
+    }
+    // In strict mode node 7's missing `id` makes the index not exact, so the head scans.
+    assert!(
+        strict_plan.to_dot_graph().contains("not exact"),
+        "{}",
+        strict_plan.to_dot_graph()
+    );
+    let (permissive_plan, _) = plan(&query, false);
+    let (first, _) = run(&permissive_plan, &g, usize::MAX);
+    assert!(first.is_ok(), "{first:?}");
+    for _ in 0..2 {
+        assert_eq!(run(&permissive_plan, &g, usize::MAX).0, first);
+    }
+    // In permissive mode the missing `id` is left out of an exact index, and the later runs
+    // give the first run's count.
+    assert!(
+        permissive_plan.to_dot_graph().contains("built"),
+        "{}",
+        permissive_plan.to_dot_graph()
+    );
+}
+
+#[test]
+fn an_equality_seeds_when_the_other_conjuncts_cannot_fail() {
+    for graph in [mixed_graph(), clean_graph()] {
+        for seed in [
+            "a.id = 3 AND TRUE",
+            "TRUE AND a.id = 3",
+            "a.id = 3 AND ELEMENT_ID(a) <> 'n4'",
+            "ELEMENT_ID(a) >= 'n2' AND a.id = 3 AND NOT (a IS LABELED B)",
+            "(a IS LABELED A OR PROPERTY_EXISTS(a, w)) AND a.id = 'eleven'",
+            "ELEMENT_ID(a) = 'n3' AND (PROPERTY_EXISTS(a, id) OR NULL)",
+            "a.id = 7 AND (MISSING OR ELEMENT_ID(a) = 'n7')",
+            "a.id = 3 AND NOT MISSING",
+            "a.id = 3 AND NOT NULL",
+        ] {
+            same_shapes(seed, &format!("({seed}) = TRUE"), &graph);
+        }
+    }
+}
+
+#[test]
+fn a_conjunct_that_can_fail_keeps_the_scan() {
+    // A property read can be an error in strict mode, and a comparison of a payload value can
+    // be one in either mode, so these scan.
+    for query in [
+        "(a WHERE a.id = 3 AND a.w > 3) -[:E]-> (b)",
+        "(a WHERE a.w = a.w AND a.id = 3) -[:E]-> (b)",
+        "(a WHERE a.id = 3 AND ELEMENT_ID(a) < 3) -[:E]-> (b)",
+        "(a WHERE a.id = 3 AND a.id + 1 = 4) -[:E]-> (b)",
+        "(a WHERE a.id = 3 OR TRUE) -[:E]-> (b)",
+    ] {
+        for strict in [false, true] {
+            let (_, seeded) = plan(&count(query, "1 AS k"), strict);
+            assert!(!seeded, "{query}");
+        }
+    }
 }
