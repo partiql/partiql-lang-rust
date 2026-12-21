@@ -255,10 +255,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                         break;
                     }
                     Op::Node { node, slot } => {
-                        if pc != HEAD {
-                            if !self.graph.check_node(&program.nodes[node], vertex)? {
-                                break;
-                            }
+                        if pc != HEAD && !self.graph.check_node(&program.nodes[node], vertex)? {
+                            break;
                         }
                         if program.named[usize::from(slot)] {
                             slots.push(slot);
