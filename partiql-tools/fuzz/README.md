@@ -1,9 +1,9 @@
 # partiql-tools fuzz targets
 
 `fuzz_graph_codec` decodes arbitrary bytes as a graph stored by pqlite. Decoding must never
-panic, and a graph that decodes must encode and decode back to an equal graph. The node, edge
-and byte limits and the work budget must hold at their boundaries: the graph decodes at its
-exact counts, bytes and work, and one less of any refuses it.
+panic, and a graph that decodes must encode and decode back to an equal graph. The work budget
+must hold at its boundary: the graph decodes at exactly its units and one less refuses it, and
+the writer counts the same units as the reader charges.
 
 `inputs/seed` holds encoded graphs without their tag byte, written by the ignored test
 `write_fuzz_seeds` in `src/graph_codec.rs`; copy them into `corpus/fuzz_graph_codec` to start

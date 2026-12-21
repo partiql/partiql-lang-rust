@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- pqlite: a stored graph's node, edge and byte caps are settings (`--max-graph-nodes`, `--max-graph-edges`, `--max-graph-bytes`), checked on write and on read. A graph past 65,536 nodes or edges stamps schema version 3, which an older pqlite refuses to open.
-- pqlite: reading a stored graph charges the statement's graph work (`--max-graph-bindings`), one unit per node, edge and payload value, so `used()` now includes the decode.
+- pqlite: a stored graph may have more than 65,536 nodes and edges. The first such graph stamps the file with schema version 3, which an older pqlite refuses to open ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
+- pqlite: reading a stored graph counts against `--max-graph-bindings`, one unit per node, edge and payload value, so the graph work counted (`used()`) now includes the decode ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - pqlite: the first graph written to a file stamps it with schema version 2, which an older pqlite refuses to open ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
 - partiql-extension-ion: a `$graph` id may be a string, and a payload `null` or `$missing::null`. Errors say what is wrong and name elements by position, not by id ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
 - pqlite: `read()`, `stdin()`, `exec()` and `curl()` read a field annotated `$graph` as a graph value, where they read a struct. A top-level `$graph` is an error ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
@@ -94,6 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- pqlite: `--max-graph-nodes`, `--max-graph-edges` and `--max-graph-bytes` cap a graph when it is stored. `--max-graph-bindings` and `--max-query-budget` set the graph work budget and its cap, and `.budget` changes it in the REPL ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - pqlite: tables store graph values, as fields and as whole rows ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
 - partiql-extension-ion: PartiQL-encoded Ion writes graphs as `$graph::` values that read back equal. `decode::decode_graph` and `decode::is_graph` read one from any Ion reader, and under its depth limit a value too deep is `IonDecodeError::TooDeep` and an `$ion::` payload `IonDecodeError::BoxedUnderDepthLimit` ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
 - partiql-vm: graph values (`ValueType::Graph`, now `#[non_exhaustive]`). `VmGraph::try_from_simple` and `to_simple` convert from and to `SimpleGraph`, sharing its topology, and `visit_payloads` visits each element's payload as a value view ([#913](https://github.com/partiql/partiql-lang-rust/pull/913), [#924](https://github.com/partiql/partiql-lang-rust/pull/924)).

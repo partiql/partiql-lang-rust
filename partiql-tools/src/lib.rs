@@ -30,16 +30,15 @@ pub mod test_support {
         db.read_row_for_tests(table, row_id)
     }
 
-    /// Decode `bytes` as a stored graph (`TAG_GRAPH` first) within the default limits, for
-    /// the fuzz target.
+    /// Decode `bytes` as a stored graph (`TAG_GRAPH` first) within the default budget, for the
+    /// fuzz target.
     pub fn decode_graph(
         bytes: &[u8],
     ) -> Result<std::sync::Arc<partiql_vm::value::VmGraph>, String> {
         decode_graph_with(bytes, &crate::row_codec::GraphRead::default()).map_err(|e| e.to_string())
     }
 
-    /// Decode `bytes` as a stored graph (`TAG_GRAPH` first), within `graphs`' limits and
-    /// charging its work.
+    /// Decode `bytes` as a stored graph (`TAG_GRAPH` first), charging `graphs`' budget.
     pub fn decode_graph_with(
         bytes: &[u8],
         graphs: &crate::row_codec::GraphRead,
@@ -57,19 +56,19 @@ pub mod test_support {
         }
     }
 
-    /// Encode `graph` as a stored graph within the default limits, for the fuzz target.
+    /// Encode `graph` as a stored graph within the default caps and budget, for the fuzz target.
     pub fn encode_graph(graph: &partiql_vm::value::VmGraph) -> Result<Vec<u8>, String> {
-        encode_graph_with(graph, &crate::row_codec::GraphLimits::default())
+        encode_graph_with(graph, &crate::row_codec::GraphWrite::default())
             .map_err(|e| e.to_string())
     }
 
-    /// Encode `graph` as a stored graph within `limits`.
+    /// Encode `graph` as a stored graph within `graphs`' caps and budget.
     pub fn encode_graph_with(
         graph: &partiql_vm::value::VmGraph,
-        limits: &crate::row_codec::GraphLimits,
+        graphs: &crate::row_codec::GraphWrite,
     ) -> Result<Vec<u8>, crate::row_codec::SerializeError> {
         let mut buf = vec![];
-        crate::graph_codec::write_graph(graph, None, 0, limits, &mut buf)?;
+        crate::graph_codec::write_graph(graph, None, 0, graphs, &mut buf)?;
         Ok(buf)
     }
 }

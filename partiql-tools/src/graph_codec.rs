@@ -9,18 +9,19 @@
 //! ```
 //!
 //! Every count is checked against its cap when writing and when reading, and every position
-//! against its count. The node, edge and byte caps are settings ([`GraphLimits`]); the others
-//! are fixed. Labels and endpoints are positions, so nothing derived (index, order) is read from
+//! against its count. The writer's node, edge and byte caps are settings ([`GraphLimits`]); a
+//! reader takes any count the bytes can hold, so a file never depends on the reader's caps. Labels and endpoints are positions, so nothing derived (index, order) is read from
 //! disk: decoding builds the graph with `GraphBuilder`, which rejects duplicate ids and builds
 //! the index again. Errors name positions and limits, never ids or payloads.
 //!
-//! Reading charges the statement's graph work ([`GraphRead`]) one unit per node, edge and
-//! payload value, before it reads each one. Every unit reads at least one byte, so a graph's
-//! units are fewer than its bytes.
+//! Reading charges one unit per node, edge and payload value, before it reads each one, against
+//! a budget per stored graph ([`GraphRead`]). Every unit reads at least one byte, so a graph's
+//! units are fewer than its bytes. The writer counts the same units and refuses a graph that
+//! needs more than its budget, so a graph it stores reads back with the same settings.
 
 use crate::row_codec::{
     check_encode_depth, decode_scalar_payload, location, take_array, take_byte, take_str,
-    write_value_from_view, DeserializeError, GraphLimits, GraphRead, Scalar, SerializeError,
+    write_value_from_view, DeserializeError, GraphRead, GraphWrite, Scalar, SerializeError,
     MAX_CONTAINER_ELEMENTS, MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES, MAX_RECURSION_DEPTH,
     MAX_STRING_LEN, TAG_BAG, TAG_GRAPH, TAG_LIST, TAG_TUPLE, V2_MAX_GRAPH_ELEMENTS,
 };
@@ -46,6 +47,24 @@ thread_local! {
     /// it need, or 0 for no graph. The encoder is a set of free functions over a byte buffer,
     /// so this records what one statement wrote without threading it through every one of them.
     static GRAPH_SCHEMA: Cell<u32> = const { Cell::new(0) };
+    /// The decode units this thread has encoded: one per value through `write_value_from_view`
+    /// and one per graph element. Its change while a graph is written is what decoding that
+    /// graph charges. A counter, not an argument, for the same reason as `GRAPH_SCHEMA`.
+    static UNITS_WRITTEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts `n` decode units encoded.
+fn units_written(n: usize) {
+    UNITS_WRITTEN.with(|v| v.set(v.get().wrapping_add(n)));
+}
+
+/// Counts one value encoded; `write_value_from_view` calls it for every value.
+pub(crate) fn value_written() {
+    units_written(1);
+}
+
+fn units_so_far() -> usize {
+    UNITS_WRITTEN.with(|v| v.get())
 }
 
 /// The schema version the graphs this thread encoded since the last call need (0 for none),
@@ -70,15 +89,17 @@ const MIN_EDGE_BYTES: u64 = MIN_NODE_BYTES + 1 + 4 + 4;
 const MIN_LABEL_BYTES: u64 = 4;
 
 /// Write `graph`, the value of field `field_name` (or a top-level value), at `depth`, within
-/// `limits`. Its payloads are one level deeper.
+/// `graphs`' caps and budget. Its payloads are one level deeper.
 pub(crate) fn write_graph(
     graph: &VmGraph,
     field_name: Option<&str>,
     depth: u32,
-    limits: &GraphLimits,
+    graphs: &GraphWrite,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializeError> {
     check_encode_depth(depth)?;
+    let limits = &graphs.limits;
+    let units_before = units_so_far();
     let t = graph.topology();
     let refuse =
         |why: &str| SerializeError::Unsupported(format!("{}: {why}", location(field_name)));
@@ -115,6 +136,7 @@ pub(crate) fn write_graph(
         MAX_CONTAINER_ELEMENTS,
         None,
     )?;
+    units_written(nodes as usize + edges as usize);
     if nodes > V2_MAX_GRAPH_ELEMENTS || edges > V2_MAX_GRAPH_ELEMENTS {
         needs_schema(LARGE_GRAPHS_SCHEMA_VERSION);
     }
@@ -124,8 +146,8 @@ pub(crate) fn write_graph(
     let fits = |buf: &Vec<u8>| match buf.len() - start <= limits.bytes as usize {
         true => Ok(()),
         false => Err(refuse(&format!(
-            "a graph of more than {} bytes cannot be stored; the limit is {} (--max-graph-bytes)",
-            limits.bytes, limits.bytes
+            "a graph of more than {} bytes cannot be stored (--max-graph-bytes)",
+            limits.bytes
         ))),
     };
     buf.push(TAG_GRAPH);
@@ -185,7 +207,7 @@ pub(crate) fn write_graph(
             Some(view) => {
                 buf.push(1);
                 // A payload's errors name the graph's field
-                write_value_from_view(view, field_name, depth + 1, limits, buf)?;
+                write_value_from_view(view, field_name, depth + 1, graphs, buf)?;
             }
         }
         if let GElemRef::Edge(e) = elem {
@@ -211,6 +233,16 @@ pub(crate) fn write_graph(
     // reader expects exactly that many elements.
     if visited != nodes as usize + edges as usize {
         return Err(refuse("a graph's payloads do not match its elements"));
+    }
+    // What decoding it charges: one unit per element and per payload value, nested graphs'
+    // included. A nested graph checks its own, which is never more than its outer graph's.
+    let units = units_so_far().wrapping_sub(units_before);
+    if units > graphs.budget {
+        return Err(refuse(&format!(
+            "reading this graph back takes {units} units of graph work, more than the {} \
+             of --max-graph-bindings; raise it to store the graph",
+            graphs.budget
+        )));
     }
     Ok(())
 }
@@ -251,16 +283,18 @@ fn charge(work: &GraphWork) -> Result<(), DeserializeError> {
     }
 }
 
-/// Read the graph whose tag was just read, at `depth`, as a VM graph, within `graphs`' limits
-/// and charging its work.
+/// Read the graph whose tag was just read, at `depth`, as a VM graph, charging its decode to a
+/// budget of its own and adding it to the statement's work.
 pub(crate) fn read_graph(
     bytes: &[u8],
     cursor: &mut usize,
     depth: u32,
     graphs: &GraphRead,
 ) -> Result<Arc<VmGraph>, DeserializeError> {
-    let work = graphs.work()?;
-    let graph = read_simple_graph(bytes, cursor, depth, graphs.limits(), &work)?;
+    let work = graphs.work();
+    let graph = read_simple_graph(bytes, cursor, depth, &work);
+    graphs.spent(&work);
+    let graph = graph?;
     // One conversion per stored graph, nested graphs included: they stay `partiql_value`
     // graphs until here. Decoding payloads straight into VM values would skip it, if the
     // stored-graph benchmark shows the need.
@@ -272,28 +306,14 @@ fn read_simple_graph(
     bytes: &[u8],
     cursor: &mut usize,
     depth: u32,
-    limits: &GraphLimits,
     work: &GraphWork,
 ) -> Result<SimpleGraph, DeserializeError> {
     if depth > MAX_RECURSION_DEPTH {
         return Err(DeserializeError::DepthExceeded(depth));
     }
-    // The bytes the graph has taken up to `cursor`, its tag (just before `start`) included
     let start = *cursor;
-    let taken = |cursor: usize| (cursor - start) as u64 + 1;
-    let too_large = |why: String| DeserializeError::GraphTooLarge(why);
     let nodes = take_u32(bytes, cursor)?;
     let edges = take_u32(bytes, cursor)?;
-    for (n, what, limit, setting) in [
-        (nodes, "nodes", limits.nodes, "--max-graph-nodes"),
-        (edges, "edges", limits.edges, "--max-graph-edges"),
-    ] {
-        if n > limit {
-            return Err(too_large(format!(
-                "it has {n} {what}; this pqlite reads at most {limit} ({setting})"
-            )));
-        }
-    }
     let label_count = take_count(
         bytes,
         cursor,
@@ -301,29 +321,15 @@ fn read_simple_graph(
         MAX_CONTAINER_ELEMENTS,
         MIN_LABEL_BYTES,
     )?;
-    // The fewest bytes these counts take, checked before anything is allocated for them
-    let least = taken(*cursor)
+    // The fewest bytes these counts take, which the bytes left must hold before anything is
+    // allocated for them
+    let least = (*cursor - start) as u64
         + label_count as u64 * MIN_LABEL_BYTES
         + u64::from(nodes) * MIN_NODE_BYTES
         + u64::from(edges) * MIN_EDGE_BYTES;
-    let bytes_past = |n: String| {
-        too_large(format!(
-            "it takes {n} bytes; this pqlite reads at most {} (--max-graph-bytes)",
-            limits.bytes
-        ))
-    };
-    if least > u64::from(limits.bytes) {
-        return Err(bytes_past(format!("at least {least}")));
-    }
-    if least > taken(bytes.len().max(start)) {
+    if least > bytes.len().saturating_sub(start) as u64 {
         return Err(DeserializeError::Truncated);
     }
-    // Checked after each label and each element, so a graph past the limit stops within one
-    // element of it
-    let fits = |cursor: usize| match taken(cursor) <= u64::from(limits.bytes) {
-        true => Ok(()),
-        false => Err(bytes_past(format!("more than {}", limits.bytes))),
-    };
     // Both fit in `usize`: each takes at least one byte of `bytes`
     let (nodes, edges) = (nodes as usize, edges as usize);
 
@@ -335,7 +341,6 @@ fn read_simple_graph(
             return Err(DeserializeError::NameTooLong(len));
         }
         let name = take_str(bytes, cursor, len)?;
-        fits(*cursor)?;
         if let Some(first) = seen.insert(name, i) {
             return Err(corrupt(format!(
                 "labels {first} and {i} have the same name"
@@ -358,9 +363,6 @@ fn read_simple_graph(
         } else {
             (true, i - nodes)
         };
-        if i > 0 {
-            fits(*cursor)?;
-        }
         charge(work)?;
         let id_len = take_u32(bytes, cursor)?;
         if id_len > MAX_STRING_LEN {
@@ -394,7 +396,7 @@ fn read_simple_graph(
         }
         let payload = match take_byte(bytes, cursor)? {
             0 => None,
-            1 => Some(read_payload(bytes, cursor, depth + 1, limits, work)?),
+            1 => Some(read_payload(bytes, cursor, depth + 1, work)?),
             b => return Err(corrupt(format!("{} has payload flag 0x{b:02x}", name(at)))),
         };
         if !at.0 {
@@ -419,7 +421,6 @@ fn read_simple_graph(
         let (from, to) = (end()?, end()?);
         builder = builder.edge(id, from, to, elem_labels, payload, direction);
     }
-    fits(*cursor)?;
     // The checks above find what `build` would name by id
     builder
         .build()
@@ -432,7 +433,6 @@ fn read_payload(
     bytes: &[u8],
     cursor: &mut usize,
     depth: u32,
-    limits: &GraphLimits,
     work: &GraphWork,
 ) -> Result<Value, DeserializeError> {
     if depth > MAX_RECURSION_DEPTH {
@@ -450,7 +450,7 @@ fn read_payload(
                     return Err(DeserializeError::NameTooLong(len));
                 }
                 let name = take_str(bytes, cursor, len)?.to_string();
-                let value = read_payload(bytes, cursor, depth + 1, limits, work)?;
+                let value = read_payload(bytes, cursor, depth + 1, work)?;
                 tuple.insert(&name, value);
             }
             Value::from(tuple)
@@ -459,7 +459,7 @@ fn read_payload(
             let n = take_count(bytes, cursor, "elements", MAX_CONTAINER_ELEMENTS, 1)?;
             let mut items = Vec::with_capacity(n);
             for _ in 0..n {
-                items.push(read_payload(bytes, cursor, depth + 1, limits, work)?);
+                items.push(read_payload(bytes, cursor, depth + 1, work)?);
             }
             match tag {
                 TAG_LIST => Value::from(List::from(items)),
@@ -467,7 +467,7 @@ fn read_payload(
             }
         }
         TAG_GRAPH => Value::from(Graph::Simple(Rc::new(read_simple_graph(
-            bytes, cursor, depth, limits, work,
+            bytes, cursor, depth, work,
         )?))),
         _ => {
             // Safety: the scalar's text and bytes are copied out below, before `bytes` can go.
@@ -495,28 +495,43 @@ fn read_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::row_codec::DEFAULT_STORED_GRAPH_BINDINGS;
+    use crate::row_codec::{GraphLimits, DEFAULT_STORED_GRAPH_BINDINGS};
     use partiql_value::{bag, list, tuple, DateTime};
 
     fn vm(g: &SimpleGraph) -> Arc<VmGraph> {
         VmGraph::try_from_simple(g).expect("a VM graph")
     }
 
-    /// No limit but the format's.
-    const UNLIMITED: GraphLimits = GraphLimits {
-        nodes: u32::MAX,
-        edges: u32::MAX,
-        bytes: u32::MAX,
+    /// No cap but the format's, and no budget.
+    const UNLIMITED: GraphWrite = GraphWrite {
+        limits: GraphLimits {
+            nodes: u32::MAX,
+            edges: u32::MAX,
+            bytes: u32::MAX,
+        },
+        budget: usize::MAX,
     };
 
-    fn write(g: &VmGraph, limits: &GraphLimits) -> Result<Vec<u8>, SerializeError> {
+    fn write(g: &VmGraph, graphs: &GraphWrite) -> Result<Vec<u8>, SerializeError> {
         let mut buf = vec![];
-        write_graph(g, Some("g"), 0, limits, &mut buf)?;
+        write_graph(g, Some("g"), 0, graphs, &mut buf)?;
         Ok(buf)
     }
 
+    /// Caps of `nodes`, `edges` and `bytes`, and no budget.
+    fn caps(nodes: u32, edges: u32, bytes: u32) -> GraphWrite {
+        GraphWrite {
+            limits: GraphLimits {
+                nodes,
+                edges,
+                bytes,
+            },
+            budget: usize::MAX,
+        }
+    }
+
     fn encode(g: &VmGraph) -> Vec<u8> {
-        write(g, &GraphLimits::default()).expect("encodes")
+        write(g, &GraphWrite::default()).expect("encodes")
     }
 
     fn read(buf: &[u8], graphs: &GraphRead) -> Result<Arc<VmGraph>, DeserializeError> {
@@ -529,11 +544,6 @@ mod tests {
 
     fn decode(buf: &[u8]) -> Result<Arc<VmGraph>, DeserializeError> {
         read(buf, &GraphRead::default())
-    }
-
-    /// Reads within `limits`, with no work limit.
-    fn within(limits: GraphLimits) -> GraphRead {
-        GraphRead::new(limits, usize::MAX)
     }
 
     /// `n` nodes and `n` edges, each with a payload, the edges in a ring.
@@ -559,6 +569,11 @@ mod tests {
             .build()
             .unwrap()
     }
+
+    /// What decoding `sample()` charges: 5 nodes, 3 edges, and payload values: a's tuple, bag and
+    /// 2 numbers (4), b's NULL (1), c's MISSING (1), the list of "e e" with 4 scalars and a graph
+    /// (6) whose one node has a payload (2), and k's boolean (1).
+    const SAMPLE_UNITS: usize = 5 + 3 + 4 + 1 + 1 + 6 + 2 + 1;
 
     /// A graph with every kind of payload, labels shared between elements, both edge kinds and
     /// a self-loop.
@@ -638,132 +653,110 @@ mod tests {
         assert_eq!(take_graph_schema(), 0, "taking resets it");
     }
 
-    /// The node, edge and byte limits hold on write at their boundaries, and the error names
-    /// the setting that raises them.
+    /// The node, edge and byte caps hold on write at their boundaries, and the error names the
+    /// setting that raises them.
     #[test]
-    fn write_limits_hold_at_their_boundaries() {
+    fn write_caps_hold_at_their_boundaries() {
         let g = vm(&ring(3));
         let bytes = encode(&g).len() as u32;
-        let exact = GraphLimits {
-            nodes: 3,
-            edges: 3,
-            bytes,
-        };
-        assert_eq!(write(&g, &exact).expect("fits").len() as u32, bytes);
-        for (limits, message) in [
+        assert_eq!(
+            write(&g, &caps(3, 3, bytes)).expect("fits").len() as u32,
+            bytes
+        );
+        for (graphs, message) in [
             (
-                GraphLimits { nodes: 2, ..exact },
+                caps(2, 3, bytes),
                 "field 'g': a graph with 3 nodes cannot be stored; the limit is 2 \
-                 (--max-graph-nodes)",
+                 (--max-graph-nodes)"
+                    .to_string(),
             ),
             (
-                GraphLimits { edges: 2, ..exact },
+                caps(3, 2, bytes),
                 "field 'g': a graph with 3 edges cannot be stored; the limit is 2 \
-                 (--max-graph-edges)",
+                 (--max-graph-edges)"
+                    .to_string(),
             ),
             (
-                GraphLimits {
-                    bytes: bytes - 1,
-                    ..exact
-                },
-                &*format!(
-                    "field 'g': a graph of more than {0} bytes cannot be stored; the limit is \
-                     {0} (--max-graph-bytes)",
-                    bytes - 1
-                ),
-            ),
-        ] {
-            let err = write(&g, &limits).expect_err(message);
-            assert_eq!(err.to_string(), format!("unsupported: {message}"));
-        }
-        // A nested graph has the same limits, and counts toward its outer graph's bytes
-        let inner = ring(3);
-        let outer = GraphBuilder::new()
-            .node("a", [] as [&str; 0], Some(Value::from(Graph::from(inner))))
-            .build()
-            .unwrap();
-        let outer = vm(&outer);
-        let err = write(
-            &outer,
-            &GraphLimits {
-                nodes: 2,
-                ..UNLIMITED
-            },
-        )
-        .expect_err("inner");
-        assert!(err.to_string().contains("a graph with 3 nodes"), "{err}");
-        let outer_bytes = encode(&outer).len() as u32;
-        assert!(outer_bytes > bytes);
-        let err = write(
-            &outer,
-            &GraphLimits {
-                bytes: outer_bytes - 1,
-                ..UNLIMITED
-            },
-        )
-        .expect_err("outer bytes");
-        assert!(err.to_string().contains("--max-graph-bytes"), "{err}");
-    }
-
-    /// The node, edge and byte limits hold on read at their boundaries, so a graph written
-    /// with larger limits is refused with the setting that raises them.
-    #[test]
-    fn read_limits_hold_at_their_boundaries() {
-        let g = vm(&ring(3));
-        let buf = write(&g, &UNLIMITED).expect("encodes");
-        let bytes = buf.len() as u32;
-        let exact = GraphLimits {
-            nodes: 3,
-            edges: 3,
-            bytes,
-        };
-        assert_eq!(*read(&buf, &within(exact)).expect("fits"), *g);
-        for (limits, message) in [
-            (
-                GraphLimits { nodes: 2, ..exact },
-                "it has 3 nodes; this pqlite reads at most 2 (--max-graph-nodes)".to_string(),
-            ),
-            (
-                GraphLimits { edges: 2, ..exact },
-                "it has 3 edges; this pqlite reads at most 2 (--max-graph-edges)".to_string(),
-            ),
-            (
-                GraphLimits {
-                    bytes: bytes - 1,
-                    ..exact
-                },
+                caps(3, 3, bytes - 1),
                 format!(
-                    "it takes more than {0} bytes; this pqlite reads at most {0} \
+                    "field 'g': a graph of more than {} bytes cannot be stored \
                      (--max-graph-bytes)",
                     bytes - 1
                 ),
             ),
-            // Past the least the counts can take, 13 + 2 x 4 + 3 x 9 + 3 x 18, refused before any
-            // element is read
-            (
-                GraphLimits {
-                    bytes: 101,
-                    ..exact
-                },
-                "it takes at least 102 bytes; this pqlite reads at most 101 (--max-graph-bytes)"
-                    .to_string(),
-            ),
         ] {
-            let graphs = within(limits);
-            let err = read(&buf, &graphs).expect_err(&message);
-            assert_eq!(
-                err.to_string(),
-                format!("stored graph is too large: {message}")
-            );
+            let err = write(&g, &graphs).expect_err(&message);
+            assert_eq!(err.to_string(), format!("unsupported: {message}"));
         }
-        // The count and byte checks come first: nothing is decoded or charged
-        let graphs = GraphRead::new(GraphLimits { nodes: 2, ..exact }, usize::MAX);
-        read(&buf, &graphs).expect_err("too many nodes");
-        assert_eq!(graphs.used(), 0);
+        // A nested graph has the same caps, and counts toward its outer graph's bytes
+        let outer = GraphBuilder::new()
+            .node(
+                "a",
+                [] as [&str; 0],
+                Some(Value::from(Graph::from(ring(3)))),
+            )
+            .build()
+            .unwrap();
+        let outer = vm(&outer);
+        let err = write(&outer, &caps(2, u32::MAX, u32::MAX)).expect_err("inner");
+        assert!(err.to_string().contains("a graph with 3 nodes"), "{err}");
+        let outer_bytes = encode(&outer).len() as u32;
+        assert!(outer_bytes > bytes);
+        let err = write(&outer, &caps(u32::MAX, u32::MAX, outer_bytes - 1)).expect_err("bytes");
+        assert!(err.to_string().contains("--max-graph-bytes"), "{err}");
     }
 
-    /// A header that claims more than the limits, or than the bytes left, is refused before
-    /// anything is allocated for it, even at the largest limits.
+    /// The writer counts what decoding will charge, and refuses a graph that needs more than its
+    /// budget, so a graph it stores reads back with the same budget.
+    #[test]
+    fn writes_refuse_graphs_past_the_budget() {
+        let g = vm(&sample());
+        let fits = GraphWrite {
+            budget: SAMPLE_UNITS,
+            ..UNLIMITED
+        };
+        let buf = write(&g, &fits).expect("exactly enough");
+        let graphs = GraphRead::new(SAMPLE_UNITS);
+        read(&buf, &graphs).expect("reads back with the same budget");
+        assert_eq!(graphs.used(), SAMPLE_UNITS);
+        let over = GraphWrite {
+            budget: SAMPLE_UNITS - 1,
+            ..UNLIMITED
+        };
+        let err = write(&g, &over).expect_err("one unit short");
+        assert_eq!(
+            err.to_string(),
+            "unsupported: field 'g': reading this graph back takes 23 units of graph work, more \
+             than the 22 of --max-graph-bindings; raise it to store the graph"
+        );
+    }
+
+    /// A reader takes any graph the format holds, whatever caps wrote it: a nested graph larger
+    /// than its outer graph, and graphs past the default caps.
+    #[test]
+    fn reads_take_any_graph_the_format_holds() {
+        let outer = GraphBuilder::new()
+            .node(
+                "a",
+                [] as [&str; 0],
+                Some(Value::from(Graph::from(ring(3)))),
+            )
+            .build()
+            .unwrap();
+        let outer = vm(&outer);
+        assert_eq!(*decode(&encode(&outer)).expect("decodes"), *outer);
+        // 1 node, its payload graph (1), and that graph's 3 nodes, 3 edges and 9 payload values:
+        // a tuple and a number per node, a number per edge
+        let graphs = GraphRead::new(usize::MAX);
+        read(&encode(&outer), &graphs).expect("decodes");
+        assert_eq!(graphs.used(), 1 + 1 + 3 + 3 + 9);
+        let g = vm(&ring(5));
+        let buf = write(&g, &caps(u32::MAX, u32::MAX, u32::MAX)).expect("encodes");
+        assert_eq!(*decode(&buf).expect("no reader caps"), *g);
+    }
+
+    /// A header that claims more than the bytes left is refused before anything is allocated
+    /// for it, at any count the format holds.
     #[test]
     fn oversized_headers_are_refused_early() {
         let buf = encode(&vm(&ring(3)));
@@ -773,48 +766,36 @@ mod tests {
             b[5..9].copy_from_slice(&edges.to_le_bytes());
             b
         };
-        // Past the default limits
-        let err = decode(&patch(u32::MAX, 3)).expect_err("nodes");
-        assert_eq!(
-            err.to_string(),
-            "stored graph is too large: it has 4294967295 nodes; this pqlite reads at most \
-             4194304 (--max-graph-nodes)"
-        );
-        let err = decode(&patch(3, u32::MAX)).expect_err("edges");
-        assert!(err.to_string().contains("--max-graph-edges"), "{err}");
-        // Within the largest limits, but past the least bytes they allow or the bytes left
-        let err = read(&patch(u32::MAX, u32::MAX), &within(UNLIMITED)).expect_err("bytes");
-        assert!(
-            err.to_string()
-                .contains("it takes at least 115964116986 bytes"),
-            "{err}"
-        );
-        let graphs = within(UNLIMITED);
-        let err = read(&patch(100_000_000, 0), &graphs).expect_err("truncated");
-        assert!(matches!(err, DeserializeError::Truncated), "{err}");
-        assert_eq!(graphs.used(), 0);
+        for (nodes, edges) in [
+            (u32::MAX, 3),
+            (3, u32::MAX),
+            (u32::MAX, u32::MAX),
+            (100_000_000, 0),
+        ] {
+            let graphs = GraphRead::new(usize::MAX);
+            let err = read(&patch(nodes, edges), &graphs).expect_err("truncated");
+            assert!(matches!(err, DeserializeError::Truncated), "{err}");
+            assert_eq!(graphs.used(), 0, "nothing decoded");
+        }
     }
 
     /// Decoding charges one unit per node, edge and payload value, before it reads each one,
-    /// and stops at the first unit past the limit: `used()` is then the limit plus one.
+    /// and stops at the first unit past the budget. Each stored graph has the whole budget, and
+    /// `used()` sums what every decode charged.
     #[test]
     fn decoding_charges_the_work_budget() {
-        // 5 nodes, 3 edges, and payload values: a's tuple, bag and 2 numbers (4), b's NULL (1),
-        // c's MISSING (1), the list of "e e" with 4 scalars and a graph (6) whose one node has
-        // a payload (2), and k's boolean (1)
-        const UNITS: usize = 5 + 3 + 4 + 1 + 1 + 6 + 2 + 1;
         let buf = encode(&vm(&sample()));
-        let graphs = GraphRead::new(GraphLimits::default(), usize::MAX);
+        let graphs = GraphRead::new(usize::MAX);
         read(&buf, &graphs).expect("decodes");
-        assert_eq!(graphs.used(), UNITS);
+        assert_eq!(graphs.used(), SAMPLE_UNITS);
         // Exactly enough
-        let graphs = GraphRead::new(GraphLimits::default(), UNITS);
+        let graphs = GraphRead::new(SAMPLE_UNITS);
         read(&buf, &graphs).expect("fits");
-        assert_eq!(graphs.used(), UNITS);
-        for limit in [0, 1, 10, UNITS - 1] {
+        assert_eq!(graphs.used(), SAMPLE_UNITS);
+        for limit in [0, 1, 10, SAMPLE_UNITS - 1] {
             // The same stop point on every run
             for _ in 0..2 {
-                let graphs = GraphRead::new(GraphLimits::default(), limit);
+                let graphs = GraphRead::new(limit);
                 let err = read(&buf, &graphs).expect_err("past the limit");
                 assert!(
                     matches!(err, DeserializeError::GraphWorkExceeded(l) if l == limit),
@@ -823,22 +804,20 @@ mod tests {
                 assert_eq!(graphs.used(), limit + 1);
             }
         }
-        let err = read(&buf, &GraphRead::new(GraphLimits::default(), 10)).unwrap_err();
+        let err = read(&buf, &GraphRead::new(10)).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "the query's graph work passed its limit of 10 units of work \
-             (--max-graph-bindings) while reading a stored graph"
+            "reading a stored graph passed the limit of 10 units of graph work \
+             (--max-graph-bindings)"
         );
-        // One budget for a statement's graphs
-        let graphs = GraphRead::new(GraphLimits::default(), 2 * UNITS);
-        read(&buf, &graphs).expect("the first");
-        read(&buf, &graphs).expect("the second");
-        let graphs = GraphRead::new(GraphLimits::default(), 2 * UNITS - 1);
-        read(&buf, &graphs).expect("the first");
-        read(&buf, &graphs).expect_err("the second");
-        assert_eq!(graphs.used(), 2 * UNITS);
-        // The default budget fits the default byte limit, since every unit reads a byte
-        assert!(UNITS < buf.len());
+        // Each graph has the whole budget, and the work sums
+        let graphs = GraphRead::new(SAMPLE_UNITS);
+        for _ in 0..3 {
+            read(&buf, &graphs).expect("each fits");
+        }
+        assert_eq!(graphs.used(), 3 * SAMPLE_UNITS);
+        // The default budget fits the default byte cap, since every unit reads a byte
+        assert!(SAMPLE_UNITS < buf.len());
         assert_eq!(
             DEFAULT_STORED_GRAPH_BINDINGS,
             GraphLimits::default().bytes as usize
@@ -898,7 +877,7 @@ mod tests {
             ),
             (deep, "nesting depth 129 exceeds MAX_RECURSION_DEPTH (128)"),
         ] {
-            let err = write(&vm(&g), &GraphLimits::default()).expect_err(message);
+            let err = write(&vm(&g), &GraphWrite::default()).expect_err(message);
             assert!(err.to_string().contains(message), "{err}");
         }
         // One list less fits

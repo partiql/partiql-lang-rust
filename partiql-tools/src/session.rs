@@ -39,17 +39,65 @@ pub enum Commands {
     },
 }
 
-use crate::row_codec::{GraphLimits, DEFAULT_STORED_GRAPH_BINDINGS};
+use crate::row_codec::{GraphLimits, DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS};
 use crate::storage::HeedDB;
 
-/// A session's stored-graph settings: the limits a stored graph must fit when it is written and
-/// when it is read, and the graph work one statement may spend.
+/// A session's stored-graph settings: the caps a graph must fit when it is stored, and the graph
+/// work budget.
+///
+/// The budget follows the rule for graph stores: pqlite declares a default budget and a hard
+/// cap, and a statement's budget may be lowered, or raised up to the cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphSettings {
+    /// The caps a graph must fit when it is stored.
     pub limits: GraphLimits,
-    /// The most graph work one statement may spend (`--max-graph-bindings`). Reading a stored
-    /// graph charges one unit per node, edge and payload value.
-    pub max_graph_bindings: usize,
+    /// The graph work budget (`--max-graph-bindings`), at most `max_query_budget`. Decoding a
+    /// stored graph charges one unit per node, edge and payload value, and must fit it.
+    max_graph_bindings: usize,
+    /// The most the budget may be raised to (`--max-query-budget`).
+    max_query_budget: usize,
+}
+
+impl GraphSettings {
+    /// Settings with `limits`, a budget of `max_graph_bindings` and a cap of
+    /// `max_query_budget`, or an error if the budget is above the cap.
+    pub fn new(
+        limits: GraphLimits,
+        max_graph_bindings: usize,
+        max_query_budget: usize,
+    ) -> Result<Self, String> {
+        let mut settings = GraphSettings {
+            limits,
+            max_graph_bindings: 0,
+            max_query_budget,
+        };
+        settings.set_max_graph_bindings(max_graph_bindings)?;
+        Ok(settings)
+    }
+
+    /// The graph work budget.
+    pub fn max_graph_bindings(&self) -> usize {
+        self.max_graph_bindings
+    }
+
+    /// The most the budget may be raised to.
+    pub fn max_query_budget(&self) -> usize {
+        self.max_query_budget
+    }
+
+    /// Lowers the budget, or raises it up to the cap. A budget above the cap is refused and
+    /// leaves the settings as they were.
+    pub fn set_max_graph_bindings(&mut self, budget: usize) -> Result<(), String> {
+        if budget > self.max_query_budget {
+            return Err(format!(
+                "a graph work budget of {budget} units is above the cap of {} \
+                 (--max-query-budget)",
+                self.max_query_budget
+            ));
+        }
+        self.max_graph_bindings = budget;
+        Ok(())
+    }
 }
 
 impl Default for GraphSettings {
@@ -57,6 +105,7 @@ impl Default for GraphSettings {
         GraphSettings {
             limits: GraphLimits::default(),
             max_graph_bindings: DEFAULT_STORED_GRAPH_BINDINGS,
+            max_query_budget: DEFAULT_MAX_QUERY_BUDGET,
         }
     }
 }
@@ -125,14 +174,45 @@ impl PqliteSession {
         &self.debug
     }
 
+    /// The session's stored-graph settings.
     pub fn graph_settings(&self) -> &GraphSettings {
         &self.graphs
+    }
+
+    /// Lowers the graph work budget for the statements that follow, or raises it up to the cap.
+    pub fn set_max_graph_bindings(&mut self, budget: usize) -> Result<(), String> {
+        self.graphs.set_max_graph_bindings(budget)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A budget may be lowered, or raised up to the cap, and one above the cap is refused.
+    #[test]
+    fn graph_budget_is_capped() {
+        let defaults = GraphSettings::default();
+        assert_eq!(defaults.max_graph_bindings(), 134_217_728);
+        assert_eq!(defaults.max_query_budget(), 4 * 134_217_728);
+        let mut s = defaults;
+        s.set_max_graph_bindings(10).expect("lower");
+        assert_eq!(s.max_graph_bindings(), 10);
+        s.set_max_graph_bindings(s.max_query_budget())
+            .expect("raise to the cap");
+        assert_eq!(s.max_graph_bindings(), 4 * 134_217_728);
+        let err = s
+            .set_max_graph_bindings(s.max_query_budget() + 1)
+            .expect_err("above the cap");
+        assert_eq!(
+            err,
+            "a graph work budget of 536870913 units is above the cap of 536870912 \
+             (--max-query-budget)"
+        );
+        assert_eq!(s.max_graph_bindings(), 4 * 134_217_728, "unchanged");
+        assert!(GraphSettings::new(GraphLimits::default(), 11, 10).is_err());
+        assert!(GraphSettings::new(GraphLimits::default(), 10, 10).is_ok());
+    }
 
     /// End-to-end: a lower error must still flush its captured AST.
     #[test]

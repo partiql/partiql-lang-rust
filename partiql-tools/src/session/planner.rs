@@ -10,7 +10,7 @@ use partiql_vm::{CompilationContext, ExecutionCatalog, ExecutionContext, PlanCom
 
 use crate::catalog::{HeedCompilationCatalog, HeedExecutionCatalog};
 use crate::common;
-use crate::row_codec::GraphRead;
+use crate::row_codec::{GraphRead, GraphWrite};
 use crate::session::debug::DebugFlags;
 use crate::session::outcome::DebugCapture;
 use crate::session::GraphSettings;
@@ -104,7 +104,7 @@ pub(super) fn build_compiled(
 
 /// The Heed catalog is `prepare()`-d from `compiled` before being boxed so
 /// `ScanId → table-name` mappings are populated before the VM calls `create()`. Its scans
-/// share one graph budget, the statement's.
+/// read stored graphs within the statement's budget, each graph on its own.
 pub(super) fn build_exec_context(
     db: Option<Arc<HeedDB>>,
     catalog_id: CatalogId,
@@ -131,7 +131,7 @@ pub(super) fn build_exec_context(
     );
 
     if let Some(db) = db {
-        let read = GraphRead::new(graphs.limits, graphs.max_graph_bindings);
+        let read = GraphRead::new(graphs.max_graph_bindings());
         let mut heed_exec = HeedExecutionCatalog::new(db, Arc::new(read));
         let scans = compiled.scans_for_catalog(catalog_id);
         heed_exec.prepare(&scans);
@@ -174,6 +174,10 @@ pub(super) fn drain_source_rows(
     // Reused warm across rows (serialize_row clears on entry); each retained row
     // is a tight clone (cap == len), so no per-row 4 KiB is held.
     let mut scratch: Vec<u8> = Vec::with_capacity(4096);
+    let write = GraphWrite {
+        limits: graphs.limits,
+        budget: graphs.max_graph_bindings(),
+    };
     crate::graph_codec::take_graph_schema();
     match vm.execute() {
         Ok(partiql_vm::ExecutionResult::Query(iter)) => {
@@ -183,7 +187,7 @@ pub(super) fn drain_source_rows(
                 let row = r.map_err(|e| {
                     format!("Error: {}", StorageError::Execution(format!("{:?}", e)))
                 })?;
-                crate::row_codec::serialize_row(&row, &row_shape, &graphs.limits, &mut scratch)
+                crate::row_codec::serialize_row(&row, &row_shape, &write, &mut scratch)
                     .map_err(|e| format!("Error: {}", StorageError::Codec(format!("{e}"))))?;
                 rows.push(scratch.clone());
             }
