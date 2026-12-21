@@ -185,10 +185,13 @@ digits; the VM keeps 6`). A graph cannot be a top-level value of `read()` and fr
 run in pqlite yet.
 
 Tables store graphs, as fields and as whole rows (`INSERT INTO t SELECT VALUE s.g FROM ...`).
-A stored graph holds at most 65,536 nodes and 65,536 edges, 1,024 labels per element, ids of
-at most 1 MiB, and label names of at most 1 MiB; a larger graph is refused when it is written.
-The first graph written stamps the file with schema version 2. An older pqlite then refuses to
-open the file, rather than failing on the first row with a graph.
+A stored graph holds at most 65,536 nodes, 65,536 edges and 65,536 distinct labels, 1,024
+labels per element, and ids and label names of at most 1 MiB each; a larger graph is refused
+when it is written. The first graph written stamps the file with schema version 2, so an older
+pqlite refuses to open it rather than failing on the first row with a graph. The stamp is
+permanent: dropping the graphs does not make the file readable by an older pqlite again. An
+older pqlite that already has the file open when the stamp happens still fails on each row with
+a graph.
 
 `--format ion` writes a graph back in the `$graph::` shape, which reads back equal. Text output
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to

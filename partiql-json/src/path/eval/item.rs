@@ -1,5 +1,9 @@
 //! The 12-byte item of an SQL/JSON sequence.
 
+use partiql_json_item::{JsonDate, JsonTime};
+
+use crate::num::Dec;
+
 /// What an [`Item`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -14,8 +18,96 @@ pub(crate) enum Tag {
     Double,
     /// A BOOLEAN in `a`.
     Bool,
-    /// A DECIMAL in the arena, at index `a`.
-    Dec,
+    /// A computed item in the arena, at index `a`: a DECIMAL, a string, a datetime or a `.keyvalue()` object.
+    Computed,
+    /// A string of [`NAMES`], at index `a`: a `.type()` name, a member name of a `.keyvalue()` object, or the
+    /// `.string()` of a boolean.
+    Name,
+    /// A member's key, as a string: `slot` names the tape, `a` is the offset of the key's UTF-8 bytes and `b` their
+    /// length. `.keyvalue()` makes these, so its `key` copies nothing.
+    Key,
+}
+
+/// The strings a [`Tag::Name`] item names.
+pub(crate) const NAMES: [&str; 16] = [
+    "null",
+    "boolean",
+    "number",
+    "string",
+    "array",
+    "object",
+    "date",
+    "time without time zone",
+    "time with time zone",
+    "timestamp without time zone",
+    "timestamp with time zone",
+    "key",
+    "value",
+    "id",
+    "TRUE",
+    "FALSE",
+];
+
+/// The index in [`NAMES`] of each member name of a `.keyvalue()` object, in member order.
+pub(crate) const KEY_VALUE_NAMES: [u32; 3] = [11, 12, 13];
+
+/// A datetime an item method computed, with its fractional-seconds precision. EXPERIMENTAL.
+///
+/// An offset is in minutes east of UTC, from -1,080 to 1,080, as in `partiql-json-item`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Datetime {
+    /// DATE.
+    Date(JsonDate),
+    /// TIME(`precision`).
+    Time { time: JsonTime, precision: u8 },
+    /// TIME(`precision`) WITH TIME ZONE.
+    TimeTz {
+        time: JsonTime,
+        offset_minutes: i16,
+        precision: u8,
+    },
+    /// TIMESTAMP(`precision`).
+    Timestamp {
+        date: JsonDate,
+        time: JsonTime,
+        precision: u8,
+    },
+    /// TIMESTAMP(`precision`) WITH TIME ZONE.
+    TimestampTz {
+        date: JsonDate,
+        time: JsonTime,
+        offset_minutes: i16,
+        precision: u8,
+    },
+}
+
+/// An entry of a path call's arena: an item that is neither held inline nor read from a tape.
+#[derive(Debug, Clone)]
+pub(crate) enum Computed {
+    Dec(Dec),
+    /// A string `.string()` made from a number or a boolean.
+    Str(Box<str>),
+    Datetime(Datetime),
+    /// An object `{"key": k, "value": v, "id": n}` that `.keyvalue()` returned. `own_id` is the id `.keyvalue()`
+    /// gave this object itself, once it meets it.
+    KeyValue {
+        key: Item,
+        value: Item,
+        id: i32,
+        own_id: Option<i32>,
+    },
+}
+
+impl Computed {
+    /// The bytes the entry holds outside itself, for the arena cap.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Computed::Dec(d) => d.heap_bytes(),
+            Computed::Str(s) => s.len(),
+            Computed::Datetime(_) | Computed::KeyValue { .. } => 0,
+        }
+    }
 }
 
 /// One item of an SQL/JSON sequence: a tag and 8 bytes of payload, 12 bytes aligned to 4.
@@ -28,6 +120,9 @@ pub(crate) struct Item {
 }
 
 const _: () = assert!(std::mem::size_of::<Item>() == 12);
+
+// One arena entry stays small, because a `.keyvalue()` chain can make a million of them.
+const _: () = assert!(std::mem::size_of::<Computed>() <= 64);
 
 /// The size of an item, for the byte counts of sequences.
 pub(crate) const ITEM_BYTES: usize = std::mem::size_of::<Item>();
@@ -83,7 +178,6 @@ impl Item {
         }
     }
 
-    #[allow(dead_code)] // `.boolean()` makes these, in the item methods.
     pub(crate) fn bool(v: bool) -> Item {
         Item {
             tag: Tag::Bool,
@@ -93,12 +187,32 @@ impl Item {
         }
     }
 
-    pub(crate) fn dec(index: u32) -> Item {
+    pub(crate) fn computed(index: u32) -> Item {
         Item {
-            tag: Tag::Dec,
+            tag: Tag::Computed,
             slot: 0,
             a: index,
             b: 0,
+        }
+    }
+
+    /// A string of [`NAMES`].
+    pub(crate) fn name(index: u32) -> Item {
+        Item {
+            tag: Tag::Name,
+            slot: 0,
+            a: index,
+            b: 0,
+        }
+    }
+
+    /// A member's key in the tape in `slot`, at `offset` with `len` bytes.
+    pub(crate) fn key(slot: u16, offset: u32, len: u32) -> Item {
+        Item {
+            tag: Tag::Key,
+            slot,
+            a: offset,
+            b: len,
         }
     }
 
@@ -110,7 +224,7 @@ impl Item {
         self.slot
     }
 
-    /// A view's offset and length.
+    /// A view's or a key's offset and length.
     pub(crate) fn span(&self) -> (u32, u32) {
         (self.a, self.b)
     }
@@ -133,6 +247,11 @@ impl Item {
 
     pub(crate) fn arena_index(&self) -> Option<usize> {
         usize::try_from(self.a).ok()
+    }
+
+    /// The string a [`Tag::Name`] item names.
+    pub(crate) fn as_name(&self) -> Option<&'static str> {
+        NAMES.get(usize::try_from(self.a).ok()?).copied()
     }
 }
 
