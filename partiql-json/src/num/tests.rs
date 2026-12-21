@@ -81,7 +81,7 @@ use BinaryOp::{Add, Divide, Modulo, Multiply, Subtract};
 
 /// The arithmetic rows of `JsonPathEvaluatorTest.kt:161-202`, in order, at the `Num` level. A path's operands
 /// become the numbers they evaluate to. The rows that test unwrapping or a non-number operand belong to the
-/// evaluator (PR 10) and are left out.
+/// path evaluator's tests and are left out.
 #[test]
 fn plk_evaluator_arithmetic_rows() {
     let n = lit;
