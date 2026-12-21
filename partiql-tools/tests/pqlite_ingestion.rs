@@ -525,7 +525,7 @@ fn bad_graphs_are_errors() {
         // Payloads the VM cannot hold exactly
         (
             &b"{g: $graph::{nodes: [{id: a, payload: $ion::x}], edges: []}}"[..],
-            "an `$ion::` payload cannot be read under a depth limit",
+            "invalid graph: a payload cannot hold an `$ion::` value",
         ),
         (
             &b"{g: $graph::{nodes: [{id: a, payload: $time::{hour: 1, minute: 2, second: 3.123456789e0}}], edges: []}}"[..],
@@ -557,21 +557,22 @@ fn deep_graph_payloads_are_errors() {
     );
     assert!(ok, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "{rows: $bag::[1]}");
-    for input in [
-        graph(125, "1"),
-        format!(
-            "{{g: $graph::{{nodes: [{{id: a, payload: $ion::{}1{}}}], edges: []}}}}",
-            "[".repeat(200_000),
-            "]".repeat(200_000)
+    let deep_ion = format!(
+        "{{g: $graph::{{nodes: [{{id: a, payload: $ion::{}1{}}}], edges: []}}}}",
+        "[".repeat(200_000),
+        "]".repeat(200_000)
+    );
+    for (input, message) in [
+        (graph(125, "1"), "values nest more than 128 levels deep"),
+        (
+            deep_ion,
+            "invalid graph: a payload cannot hold an `$ion::` value",
         ),
     ] {
         let (ok, _stdout, stderr) =
             run_ion_with_stdin(&[], "SELECT * FROM stdin() t", input.as_bytes());
         assert!(!ok);
-        assert!(
-            stderr.contains("levels deep than allowed") || stderr.contains("`$ion::` payload"),
-            "{stderr}"
-        );
+        assert!(stderr.contains(message), "{stderr}");
     }
 }
 

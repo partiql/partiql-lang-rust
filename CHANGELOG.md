@@ -92,7 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-extension-ion: PartiQL-encoded Ion writes graphs as `$graph::` values that read back equal. `decode::decode_graph` and `decode::is_graph` read one from any Ion reader ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
+- partiql-extension-ion: PartiQL-encoded Ion writes graphs as `$graph::` values that read back equal. `decode::decode_graph` and `decode::is_graph` read one from any Ion reader, and a value past its depth limit is `IonDecodeError::TooDeep` ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
 - partiql-vm: graph values (`ValueType::Graph`, now `#[non_exhaustive]`). `VmGraph::try_from_simple` and `to_simple` convert from and to `SimpleGraph`, sharing its topology ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
 - partiql-vm: graph values compare as in `partiql-eval`, structurally, for `=`, `DISTINCT`, `GROUP BY` and `ORDER BY`, where a graph sorts after a bag ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
 - partiql-value: `SimpleGraph::try_from_parts` builds a graph from a shared topology and its payloads, or fails with `GraphBuildError::PayloadCountMismatch` ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
