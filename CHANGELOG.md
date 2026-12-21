@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-eval: in `Strict` mode, `FROM` over a value of type JSON that is not an array is TYPE_UNEXPECTED.
+- partiql-json (EXPERIMENTAL): a new `JsonError::TypeUnexpected` variant, which is not fatal.
 - pqlite: the first graph written to a file stamps it with schema version 2, which an older pqlite refuses to open ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
 - partiql-extension-ion: a `$graph` id may be a string, and a payload `null` or `$missing::null`. Errors say what is wrong and name elements by position, not by id ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
 - pqlite: `read()`, `stdin()`, `exec()` and `curl()` read a field annotated `$graph` as a graph value, where they read a struct. A top-level `$graph` is an error ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
@@ -92,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-eval (EXPERIMENTAL): runs `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` as partiql-lang-kotlin 1.9.0 does. `BasicContext::with_max_json_steps` sets the work budget of each path call.
+- partiql-json (EXPERIMENTAL): `ops::json_value`, `json_query` and `json_exists` hold the operators' semantics for both engines. `JsonItem::sub_item` shares a node's tape.
 - pqlite: tables store graph values, as fields and as whole rows ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
 - partiql-extension-ion: PartiQL-encoded Ion writes graphs as `$graph::` values that read back equal. `decode::decode_graph` and `decode::is_graph` read one from any Ion reader, and under its depth limit a value too deep is `IonDecodeError::TooDeep` and an `$ion::` payload `IonDecodeError::BoxedUnderDepthLimit` ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
 - partiql-vm: graph values (`ValueType::Graph`, now `#[non_exhaustive]`). `VmGraph::try_from_simple` and `to_simple` convert from and to `SimpleGraph`, sharing its topology, and `visit_payloads` visits each element's payload as a value view ([#913](https://github.com/partiql/partiql-lang-rust/pull/913), [#924](https://github.com/partiql/partiql-lang-rust/pull/924)).

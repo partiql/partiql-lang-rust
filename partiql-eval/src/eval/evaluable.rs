@@ -60,6 +60,9 @@ pub(crate) struct EvalScan {
     pub(crate) expr: Box<dyn EvalExpr>,
     pub(crate) as_key: String,
     pub(crate) at_key: Option<String>,
+    /// Whether the plan runs in strict mode, where `FROM` over a value of type JSON that is not an array is an
+    /// error.
+    pub(crate) strict: bool,
 
     // cached values
     attrs: Vec<String>,
@@ -87,16 +90,24 @@ impl EvalScan {
             expr,
             as_key: as_key.to_string(),
             at_key: None,
+            strict: false,
 
             attrs,
         }
     }
+    /// This scan, in strict mode when `strict` is set.
+    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
     pub(crate) fn new_with_at_key(expr: Box<dyn EvalExpr>, as_key: &str, at_key: &str) -> Self {
         let attrs = vec![as_key.to_string(), at_key.to_string()];
         EvalScan {
             expr,
             as_key: as_key.to_string(),
             at_key: Some(at_key.to_string()),
+            strict: false,
 
             attrs,
         }
@@ -116,6 +127,21 @@ impl Evaluable for EvalScan {
         bindings.iter().for_each(|binding| {
             let binding_tuple = binding.as_datum_tuple_ref();
             let v = self.expr.evaluate(&binding_tuple, ctx).into_owned();
+            // `FROM` over a value of type JSON that is not an array is TYPE_UNEXPECTED in strict mode, as in PLK
+            // (`RelOpScan.kt:23`). In permissive mode it is one row.
+            if self.strict {
+                if let Value::Json(item) = &v {
+                    if item.kind() != partiql_value::json::JsonKind::Array {
+                        ctx.add_error(crate::error::EvaluationError::Json(
+                            partiql_json::JsonError::type_unexpected(
+                                "JSON",
+                                &["an SQL/JSON array"],
+                            ),
+                        ));
+                        return;
+                    }
+                }
+            }
             let mut at_index_counter: i64 = 0;
             if let Some(at_key) = &self.at_key {
                 let ordered = v.is_ordered();

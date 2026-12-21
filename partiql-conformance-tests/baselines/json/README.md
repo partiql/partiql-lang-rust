@@ -54,9 +54,10 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
   of type JSON come from the environment.
 - "no member on a value whose type is not known follows each row" in strict mode, on the legacy engine. In strict
   mode a path step on a value of type JSON is an error, and the case expects an error for another reason.
-- 4 strict EvaluationFail `target` rows, on both engines, pass because neither engine runs `JSON_VALUE`,
-  `JSON_QUERY` or `JSON_EXISTS` yet and both refuse the plan: "input whose type is not known and is not a string or
-  JSON" for each operator, and "json FROM over a value that is not an array".
+- 4 strict EvaluationFail `target` rows, on the VM, pass because the VM doesn't run `JSON_VALUE`, `JSON_QUERY` or
+  `JSON_EXISTS` yet and refuses the plan: "input whose type is not known and is not a string or JSON" for each
+  operator, and "json FROM over a value that is not an array". The legacy engine passes them for the reason they
+  test: TYPE_UNEXPECTED in strict mode.
 
 `plk-parity-drop` marks 11 rows that PLR passed only by accident and now fails, because PLR follows PLK 1.9.0:
 - 6 static-analysis rows, which PLK compiles: `CAST` from JSON to STRING (a warning on PLK), and the `COALESCE`,
@@ -71,8 +72,9 @@ rows the VM passes, "a step on a value whose type is not known follows each row"
 type is not known gives NULL", also fail on the legacy engine for the same reason, and keep `plr-accidental`.
 
 The other PLR passes are real. On the legacy engine, they are "json accessor a string is not parsed" in both modes,
-a path step on a string, which gives MISSING in permissive mode and an error in strict mode, and 78 `target` rows
-that use `JSON(...)`.
+a path step on a string, which gives MISSING in permissive mode and an error in strict mode, 78 `target` rows that
+use `JSON(...)`, and 110 `target` rows that use `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS`. Of the operator
+`target` rows, the legacy engine fails 4, which use `IS STRING`, a predicate lowering doesn't take yet.
 
 The VM runs no JSON operator yet. Besides the accidental rows above and "a string is not parsed", it passes 10
 strict EvaluationFail rows in `parse.ion`, because it refuses the plan with `UnsupportedExpr`. The legacy engine
@@ -89,7 +91,7 @@ passes whether PLR returns NULL or MISSING. When either side holds JSON, `result
 |---|---|
 | All rows | 479 |
 | PLK passes | 225 |
-| PLR passes, legacy | 101 |
+| PLR passes, legacy | 211 |
 | PLR passes, VM | 28 |
 
 The EvaluationFail cases PLK passes, by error code:

@@ -34,6 +34,7 @@ pub mod expr;
 pub mod graph;
 
 pub use partiql_graph::{GraphWork, DEFAULT_MAX_GRAPH_BINDINGS};
+pub use partiql_json::path::DEFAULT_MAX_JSON_STEPS;
 
 /// Represents a `PartiQL` evaluation query plan which is a plan that can be evaluated to produce
 /// a result. The plan uses a directed `petgraph::StableGraph`.
@@ -241,6 +242,14 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
     fn graph_work(&self) -> Option<&GraphWork> {
         None
     }
+
+    /// The most steps one SQL/JSON path call of `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` may take (EXPERIMENTAL).
+    /// Each call on each row has its own budget, so a large scan is not capped. Past it, the query stops with
+    /// JSON_LIMIT_EXCEEDED, which is fatal in both modes. The default is [`DEFAULT_MAX_JSON_STEPS`]. Set another
+    /// with [`BasicContext::with_max_json_steps`].
+    fn max_json_steps(&self) -> u64 {
+        DEFAULT_MAX_JSON_STEPS
+    }
 }
 
 /// The context of one query: `inner`, with the query's [`GraphWork`].
@@ -273,6 +282,7 @@ impl EvalContext for QueryContext<'_> {
             fn errors(&self) -> Vec<EvaluationError>;
             fn max_graph_bindings(&self) -> usize;
             fn has_fatal_error(&self) -> bool;
+            fn max_json_steps(&self) -> u64;
         }
     }
 
@@ -293,6 +303,9 @@ pub struct BasicContext<'u> {
     /// What [`EvalContext::has_fatal_error`] has learned of `errors`: how many it has checked, and the
     /// position of the first fatal one. Each error is checked once while errors are only added.
     fatal_scan: Cell<FatalScan>,
+
+    /// [`EvalContext::max_json_steps`].
+    max_json_steps: u64,
 }
 
 impl BasicContext<'_> {
@@ -304,7 +317,15 @@ impl BasicContext<'_> {
             user: Default::default(),
             errors: RefCell::new(vec![]),
             fatal_scan: Cell::new(FatalScan::default()),
+            max_json_steps: DEFAULT_MAX_JSON_STEPS,
         }
+    }
+
+    /// This context with [`EvalContext::max_json_steps`] set to `steps` (EXPERIMENTAL).
+    #[must_use]
+    pub fn with_max_json_steps(mut self, steps: u64) -> Self {
+        self.max_json_steps = steps;
+        self
     }
 }
 
@@ -367,6 +388,7 @@ impl<C: EvalContext> EvalContext for GraphLimitContext<C> {
             fn errors(&self) -> Vec<EvaluationError>;
             fn graph_work(&self) -> Option<&GraphWork>;
             fn has_fatal_error(&self) -> bool;
+            fn max_json_steps(&self) -> u64;
         }
     }
 
@@ -400,6 +422,10 @@ struct FatalScan {
 }
 
 impl EvalContext for BasicContext<'_> {
+    fn max_json_steps(&self) -> u64 {
+        self.max_json_steps
+    }
+
     fn add_error(&self, error: EvaluationError) {
         self.errors.borrow_mut().push(error);
     }
@@ -478,6 +504,7 @@ impl EvalContext for NestedContext<'_> {
             fn has_fatal_error(&self) -> bool;
             fn max_graph_bindings(&self) -> usize;
             fn graph_work(&self) -> Option<&GraphWork>;
+            fn max_json_steps(&self) -> u64;
         }
     }
 }
