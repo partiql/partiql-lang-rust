@@ -1855,7 +1855,7 @@ fn quantified_path_patterns_join() {
 
 #[test]
 fn quantifier_errors_in_both_forms() {
-    let unbounded = "the unbounded quantifier `*` could repeat without end: write ANY SHORTEST or TRAIL, ACYCLIC or SIMPLE before the path pattern, put TRAIL, ACYCLIC or SIMPLE in parentheses around `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}`";
+    let unbounded = "the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{1,10}`";
     let cases = [
         (
             "(a) -[e]->{1,1001} (b)",
