@@ -77,9 +77,11 @@ struct GroupInfo {
     /// The group this one is a part of; `None` for the root.
     parent: Option<usize>,
     /// The slots a selective search keys an open instance of this group on, when it has a
-    /// WHERE: its singles, and the group variables with no unbounded quantifier between them
-    /// and this group. The WHERE cannot read the others, which repeat without end here
-    /// (§10.10 SR 4, §10.6 SR 21e iii), so leaving them out keeps the keys finite.
+    /// WHERE: its singles, and each group variable unless an unbounded quantifier with no
+    /// restrictive mode around it lies between the variable and this group. The WHERE cannot
+    /// read those, which repeat without end here (§10.10 SR 4, §10.6 SR 21e iii), so leaving
+    /// them out keeps the keys finite. A restrictive mode around a quantifier bounds the
+    /// lists, so those stay in the key.
     keyed: Vec<Slot>,
 }
 
@@ -171,12 +173,26 @@ impl<GT: GraphTypes> PathProgram<GT> {
             info.seen.sort_unstable();
             info.seen.dedup();
         }
+        // Whether a restrictive mode encloses each group's repetitions: the mode of a group
+        // that contains it. A group's own mode applies to each repetition alone (§9.6 GR 16d).
+        let restricted: Vec<bool> = (0..program.groups.len())
+            .map(|q| {
+                let mut at = program.groups[q].parent;
+                while let Some(group) = at {
+                    if program.groups[group].mode != PathMode::Walk {
+                        return true;
+                    }
+                    at = program.groups[group].parent;
+                }
+                false
+            })
+            .collect();
         for g in 0..program.groups.len() {
             let bounded = |slot: &Slot| {
                 // The quantified groups from the slot's own scope up to, not including, `g`.
                 let mut at = Some(program.slot_scope[usize::from(*slot)]);
                 while let Some(group) = at.filter(|group| *group != g) {
-                    if program.groups[group].upper.is_none() {
+                    if program.groups[group].upper.is_none() && !restricted[group] {
                         return false;
                     }
                     at = program.groups[group].parent;
