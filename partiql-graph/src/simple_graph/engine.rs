@@ -1,4 +1,6 @@
-use crate::engine::{GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop};
+use crate::engine::{
+    GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop, STEP_READ_COST, TWO_STEP_COUNT_COST,
+};
 use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
 
@@ -235,6 +237,20 @@ impl GraphAccess<SimpleGraphTypes> for SimpleGraph {
     }
 }
 
+/// Whether [`GraphExpand::expand`] evaluates no WHERE for `step`: none on its edge, its
+/// right-hand node or the triple. It leaves out the label tests, which evaluate nothing. Keep it
+/// in step with the tests `expand` runs on each step it reads.
+fn no_where(step: &TripleStepMatch<SimpleGraphTypes>) -> bool {
+    let TripleStepMatch {
+        spec: TripleStepFilter { triple, .. },
+        filter,
+        ..
+    } = step;
+    [filter, &triple.e.filter, &triple.rhs.filter]
+        .into_iter()
+        .all(|f| matches!(f, ValueFilter::Always))
+}
+
 impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     fn heads(&self, spec: &NodeMatch<SimpleGraphTypes>) -> Result<Vec<GNodeId>, Stop> {
         let NodeMatch { binder, spec } = spec;
@@ -290,7 +306,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             };
             for step in steps {
                 MatchStats::add(&self.stats.steps_read, 1);
-                self.charge(1)?;
+                self.charge(STEP_READ_COST)?;
                 // A directed self-loop is in both `Out` and `In`; yield it once.
                 if adjacent == Adjacent::In && out && step.other == *from {
                     continue;
@@ -300,6 +316,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
                     e: step.edge,
                     rhs: step.other,
                 };
+                // `no_where` lists the WHEREs of these tests; keep the two in step.
                 if self.edge_matches(&binders.1, &triple.e, &step.edge)
                     && self.node_matches(&binders.2, &triple.rhs, &step.other)
                     && self.triple_value_matches(binders, filter, &candidate)
@@ -378,15 +395,9 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     ) -> Option<Result<usize, Stop>> {
         let TripleStepMatch {
             spec: TripleStepFilter { dir, triple },
-            filter,
             ..
         } = step;
-        let untested = |f: &ValueFilter| matches!(f, ValueFilter::Always);
-        if !untested(filter)
-            || !untested(&triple.e.filter)
-            || !untested(&triple.rhs.filter)
-            || !matches!(triple.rhs.label, LabelFilter::Always)
-        {
+        if !no_where(step) || !matches!(triple.rhs.label, LabelFilter::Always) {
             return None;
         }
         // One direction, so `expand` skips no directed self-loop.
@@ -403,7 +414,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             LabelFilter::Named(label) => self.index().labeled_steps(*from, adjacent, *label).len(),
             _ => return None,
         };
-        let units = steps.checked_mul(kept.checked_add(1)?)?;
+        let units = steps.checked_mul(kept.checked_add(STEP_READ_COST)?)?;
         if self.stopped.get().is_some() || !self.fits(units) {
             return None;
         }
@@ -417,16 +428,14 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
         first: &TripleStepMatch<SimpleGraphTypes>,
         second: &TripleStepMatch<SimpleGraphTypes>,
     ) -> Option<Result<usize, Stop>> {
-        let untested = |f: &ValueFilter| matches!(f, ValueFilter::Always);
-        let plain = |step: &TripleStepMatch<SimpleGraphTypes>| {
-            untested(&step.filter)
-                && untested(&step.spec.triple.e.filter)
-                && untested(&step.spec.triple.rhs.filter)
-        };
+        // `second.spec.triple.lhs` is never read: a series tests each step's left-hand node
+        // only for its first step, as the head, and later steps start from a node the step
+        // before has already tested through its right-hand node (see `expand`). So the middle
+        // node's tests are all on `first.spec.triple.rhs`.
         if !matches!(head.spec.label, LabelFilter::Always)
-            || !untested(&head.spec.filter)
-            || !plain(first)
-            || !plain(second)
+            || !matches!(head.spec.filter, ValueFilter::Always)
+            || !no_where(first)
+            || !no_where(second)
             || !matches!(second.spec.triple.rhs.label, LabelFilter::Always)
         {
             return None;
@@ -461,9 +470,12 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             }
         };
         // One unit per node, and one per step count read: the work done, not the work of the
-        // paths counted.
+        // paths counted. Unlike `count_steps`, which charges what matching charges and so gives
+        // way to matching when its charge does not fit, this charge is not matching's, so there
+        // is no unit of matching to stop at. It is made at once, and a budget it does not fit
+        // stops the count with the budget error.
         let nodes = self.graph.topology().node_count();
-        let units = nodes.checked_mul(3)?;
+        let units = nodes.checked_mul(TWO_STEP_COUNT_COST)?;
         MatchStats::add(&self.stats.nodes_tested, nodes);
         if let Err(stop) = self.charge(units) {
             return Some(Err(stop));

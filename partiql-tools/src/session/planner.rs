@@ -138,7 +138,8 @@ pub(super) fn build_exec_context(
 
 /// Buffered source rows plus the timing a write-path caller needs to finish its
 /// own exec timer: `(encoded rows, compile time, exec start instant)`.
-pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant);
+/// The encoded rows, compile time, execution start, and whether any row holds a graph.
+pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant, bool);
 
 /// Compile the source plan, run it, and buffer every result row into owned
 /// bytes. The source is fully drained here — before any caller opens a write
@@ -168,6 +169,7 @@ pub(super) fn drain_source_rows(
     // Reused warm across rows (serialize_row clears on entry); each retained row
     // is a tight clone (cap == len), so no per-row 4 KiB is held.
     let mut scratch: Vec<u8> = Vec::with_capacity(4096);
+    crate::graph_codec::take_graph_written();
     match vm.execute() {
         Ok(partiql_vm::ExecutionResult::Query(iter)) => {
             // SAFETY: QueryIterator::next lifetime-extends its RegisterReader;
@@ -183,5 +185,6 @@ pub(super) fn drain_source_rows(
         }
         Err(e) => return Err(format!("Execution setup error: {:?}", e).into()),
     }
-    Ok((rows, compile_time, exec_start))
+    let has_graph = crate::graph_codec::take_graph_written();
+    Ok((rows, compile_time, exec_start, has_graph))
 }
