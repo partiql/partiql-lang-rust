@@ -385,10 +385,11 @@ other conjunct is a test that cannot raise an error: a boolean, `NULL` or `MISSI
 `PROPERTY_EXISTS(a, key)`, `ELEMENT_ID(a)` compared with a literal (ordered comparisons with a
 string literal only), or `NOT`, `AND` and `OR` of these. A conjunct that compares a property,
 such as `a.w > 3`, keeps the scan. So does a `WHERE` that compares with a column of an earlier
-`FROM` item, such as `a.name = t.who` above, since the value is not a literal. The plan builds
-the index the second time it starts such a path over the same graph value, so a query that runs
-more than once, or once per row of an earlier `FROM` item, gains from it. The results, the errors
-and the work budget are the same either way.
+`FROM` item, such as `a.name = t.who` above, since the value is not a literal. The index is
+built the second time any plan starts such a path over the same graph value, and the graph value
+keeps it, so a query that runs more than once, a new plan of it, or a query that runs once per row
+of an earlier `FROM` item gains from it. The results, the errors and the work budget are the same
+either way.
 
 Here the `GRAPH_TABLE` runs once per row of `t`, and from the second row on, its start comes from
 the index of `name`:

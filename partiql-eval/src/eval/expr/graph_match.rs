@@ -3,7 +3,7 @@ use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::graph::binding::MatchBindings;
 use crate::eval::graph::evaluator::GraphEvaluator;
 use crate::eval::graph::host::EvalHost;
-use crate::eval::graph::seed::{SeedCache, SeedHint};
+use crate::eval::graph::seed::SeedHint;
 use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
 
 use crate::eval::graph::plan::PathPatternMatch;
@@ -111,7 +111,6 @@ impl EvalGraphMatch {
             paths: self.paths,
             output: self.output,
             seeds: self.seeds,
-            seed_cache: SeedCache::default(),
         })
     }
 
@@ -168,9 +167,9 @@ struct BoundGraphMatch<const STRICT: bool> {
     declared: Vec<String>,
     paths: Vec<(usize, usize)>,
     output: GraphOutput,
+    /// The WHERE clauses that can seed a path's head. Their indexes are kept with each graph
+    /// value, so every plan over it shares them.
     seeds: Vec<SeedHint>,
-    /// The seed indexes of the last graph, built once per graph value.
-    seed_cache: SeedCache,
 }
 
 /// The evaluator [`BoundGraphMatch::with_graph`] runs a match with.
@@ -229,7 +228,6 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
             outer: bindings,
             ctx,
             seeds: &self.seeds,
-            seed_cache: &self.seed_cache,
             strict: STRICT,
         };
         let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(g.clone(), &host));

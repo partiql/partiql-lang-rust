@@ -4,7 +4,7 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::graph::binding::MatchBindings;
-use crate::eval::graph::seed::{SeedCache, SeedHint};
+use crate::eval::graph::seed::{SeedHint, SeedIndexes};
 use crate::eval::{EvalContext, GraphWork};
 use partiql_graph::{FilterId, GraphHost};
 use partiql_value::datum::RefTupleView;
@@ -23,9 +23,9 @@ pub(crate) struct EvalHost<'a, 'o> {
     /// The row of the enclosing query, which the pattern's WHERE clauses can read.
     pub(crate) outer: &'o dyn RefTupleView<'o, Value>,
     pub(crate) ctx: &'a dyn EvalContext,
-    /// The WHERE clauses that can seed a path's head, and the indexes that answer them.
+    /// The WHERE clauses that can seed a path's head. The graph value keeps the indexes that
+    /// answer them.
     pub(crate) seeds: &'a [SeedHint],
-    pub(crate) seed_cache: &'a SeedCache,
     /// Whether the match runs in strict mode, where a MISSING read makes a seed index not exact.
     pub(crate) strict: bool,
 }
@@ -86,13 +86,11 @@ impl GraphHost for EvalHost<'_, '_> {
             return None;
         }
         // The read is evaluated as the scan evaluates the WHERE: with only the head bound.
-        let index =
-            self.seed_cache
-                .index(self.graph, hint, self.strict, self.ctx, |node, quiet| {
-                    let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
-                    bindings.bind(variable, GElemRef::Node(node));
-                    hint.expr.evaluate(&bindings, quiet).into_owned()
-                })?;
+        let index = SeedIndexes::index(self.graph, hint, self.strict, self.ctx, |node, quiet| {
+            let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
+            bindings.bind(variable, GElemRef::Node(node));
+            hint.expr.evaluate(&bindings, quiet).into_owned()
+        })?;
         index.lookup(&hint.key).map(<[GNodeId]>::to_vec)
     }
 }
@@ -129,7 +127,6 @@ mod tests {
             outer: &outer,
             ctx: &ctx,
             seeds: &[],
-            seed_cache: &SeedCache::default(),
             strict: false,
         };
         let x = [("x", GElemRef::Node(GNodeId::new(0)))];
