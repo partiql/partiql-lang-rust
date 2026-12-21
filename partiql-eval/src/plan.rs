@@ -1636,7 +1636,7 @@ fn test_cannot_fail(expr: &ValueExpr, elements: usize) -> bool {
 ///
 /// When every read is the node's own variable, the WHERE's result and errors at a node depend
 /// only on the node, so the host can keep its result at each node where it records no error
-/// (N2 in the performance design). The planner does not prove that it cannot fail: the host
+/// (see "Counting matches" in `docs/graph-queries.md`). The planner does not prove that it cannot fail: the host
 /// finds that out per node, by evaluating it in a context that notes errors.
 fn node_only_reads(
     expr: &ValueExpr,
@@ -1667,12 +1667,24 @@ fn node_only_reads(
         }
         ValueExpr::IsTypeExpr(logical::IsTypeExpr { expr, .. }) => each(expr),
         ValueExpr::GraphElementCall(call) => {
-            call.args.iter().all(|arg| {
+            // Each of these reads only its element arguments. A variant added later is not
+            // kept until it is checked and listed here.
+            matches!(
+                call.func,
+                logical::GraphElementFn::ElementId
+                    | logical::GraphElementFn::Same
+                    | logical::GraphElementFn::AllDifferent
+                    | logical::GraphElementFn::PropertyExists(_)
+                    | logical::GraphElementFn::IsLabeled(_)
+                    | logical::GraphElementFn::IsDirected
+                    | logical::GraphElementFn::IsSourceOf
+                    | logical::GraphElementFn::IsDestinationOf
+            ) && call.args.iter().all(|arg| {
                 arg.index < elements && {
                     reads.push(BindingsName::CaseSensitive(arg.name.clone().into()));
                     true
                 }
-            }) && !matches!(call.func, logical::GraphElementFn::PathLength)
+            })
         }
         _ => false,
     }
@@ -2044,6 +2056,35 @@ mod tests {
             3,
             &mut vec![]
         ));
+        // Every operator form the integration tests keep is kept: `BETWEEN`, `NOT`,
+        // `IS NOT NULL`, `||` and element functions.
+        let ten = ValueExpr::Lit(Box::new(Lit::Int64(10)));
+        let between = ValueExpr::BetweenExpr(logical::BetweenExpr {
+            value: Box::new(m_w.clone()),
+            from: Box::new(ten.clone()),
+            to: Box::new(fifty.clone()),
+        });
+        let not = ValueExpr::UnExpr(UnaryOp::Not, Box::new(lt(m_w.clone(), fifty.clone())));
+        let is_not_null = ValueExpr::IsTypeExpr(logical::IsTypeExpr {
+            not: true,
+            expr: Box::new(m_w.clone()),
+            is_type: logical::Type::NullType,
+        });
+        let element_id = ValueExpr::GraphElementCall(Box::new(logical::GraphElementCallExpr::new(
+            logical::GraphElementFn::ElementId,
+            vec![logical::GraphElementArg::new("m".to_string(), 1)],
+        )));
+        let concat = lt(
+            ValueExpr::BinaryExpr(
+                BinaryOp::Concat,
+                Box::new(element_id),
+                Box::new(ValueExpr::Lit(Box::new(Lit::String(String::new())))),
+            ),
+            ValueExpr::Lit(Box::new(Lit::String("n3".into()))),
+        );
+        for kept in [between, not, is_not_null, concat] {
+            assert!(node_only_reads(&kept, 3, &mut vec![]), "{kept:?}");
+        }
         // Nor is a function call, which may do work.
         let call = ValueExpr::Call(CallExpr {
             name: CallName::Abs,

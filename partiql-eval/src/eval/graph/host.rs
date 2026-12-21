@@ -221,13 +221,9 @@ impl GraphHost for EvalHost<'_, '_> {
             ([(name, GElemRef::Node(node))], []) => Some((*name, *node)),
             _ => None,
         };
-        let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
-        for (name, element) in singles {
-            bindings.bind(name, *element);
-        }
-        for (name, list) in groups {
-            bindings.bind_group(name, list);
-        }
+        // The bindings are built only for a WHERE that is evaluated, so a test answered from
+        // the table builds none.
+        let mut bindings = None;
         filters.iter().all(|id| {
             if let Some((name, node)) = node {
                 if self.node_wheres.keeps(*id, name) {
@@ -236,7 +232,17 @@ impl GraphHost for EvalHost<'_, '_> {
                     }
                 }
             }
-            self.test(*id, &bindings, self.ctx)
+            let bindings = bindings.get_or_insert_with(|| {
+                let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
+                for (name, element) in singles {
+                    bindings.bind(name, *element);
+                }
+                for (name, list) in groups {
+                    bindings.bind_group(name, list);
+                }
+                bindings
+            });
+            self.test(*id, bindings, self.ctx)
         })
     }
 
@@ -342,7 +348,7 @@ mod tests {
                 ctx.add_error(EvaluationError::IllegalState("node 3".into()));
                 return Cow::Owned(Value::Missing);
             }
-            Cow::Owned(Value::Boolean(index % 2 == 0))
+            Cow::Owned(Value::Boolean(index.is_multiple_of(2)))
         }
     }
 
