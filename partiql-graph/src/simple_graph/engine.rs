@@ -12,6 +12,7 @@ use crate::plan::{
 };
 use crate::simple_graph::types::SimpleGraphTypes;
 use crate::string_graph::StringGraphTypes;
+use crate::unroll::{EDGE_LOOKUP_COST, RANGE_COUNT_COST};
 use crate::work::GraphWork;
 use delegate::delegate;
 use indexmap::IndexSet;
@@ -501,6 +502,49 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             }
         }
         Some(Ok(total))
+    }
+
+    fn count_steps_except(
+        &self,
+        from: &GNodeId,
+        step: &TripleStepMatch<SimpleGraphTypes>,
+        except: &[GEdgeId],
+    ) -> Option<Result<usize, Stop>> {
+        let TripleStepMatch {
+            spec: TripleStepFilter { dir, triple },
+            ..
+        } = step;
+        if !no_where(step) || !matches!(triple.rhs.label, LabelFilter::Always) {
+            return None;
+        }
+        // One direction, so `expand` skips no directed self-loop.
+        let adjacent = match dir {
+            DirectionFilter::R => Adjacent::Out,
+            DirectionFilter::L => Adjacent::In,
+            DirectionFilter::U => Adjacent::Undirected,
+            _ => return None,
+        };
+        let steps = match &triple.e.label {
+            // `expand` reads nothing for a label the graph does not have.
+            LabelFilter::Never => return Some(Ok(0)),
+            LabelFilter::Always => self.index().steps(*from, adjacent),
+            LabelFilter::Named(label) => self.index().labeled_steps(*from, adjacent, *label),
+            _ => return None,
+        };
+        let units = except
+            .len()
+            .saturating_mul(EDGE_LOOKUP_COST)
+            .saturating_add(RANGE_COUNT_COST);
+        if let Err(stop) = self.charge(units) {
+            return Some(Err(stop));
+        }
+        // A slot lists each edge at most once, sorted by edge, and `except` holds distinct
+        // edges, so each one found is one step fewer.
+        let found = except
+            .iter()
+            .filter(|edge| steps.binary_search_by_key(*edge, |s| s.edge).is_ok())
+            .count();
+        Some(Ok(steps.len() - found))
     }
 }
 

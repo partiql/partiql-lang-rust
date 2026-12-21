@@ -19,6 +19,7 @@ pub mod simple_graph;
 pub(crate) mod stats;
 pub mod string_graph;
 pub mod types;
+pub(crate) mod unroll;
 pub mod work;
 
 pub use error::GraphError;

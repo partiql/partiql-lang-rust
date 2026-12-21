@@ -9,6 +9,7 @@ use crate::plan::{
 use crate::search::{PathProgram, Search};
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
+use crate::unroll::Unrolled;
 use indexmap::IndexSet;
 use partiql_value::{Bag, List, Tuple, Value};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -101,6 +102,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// than matching charges.
     pub fn count_rows(&self, matcher: &PathPatternMatch<StringGraphTypes>) -> Option<usize> {
         let matcher = self.graph.convert_pathpattern_match(matcher);
+        // A small bounded quantifier is counted level by level, not searched.
+        if let Some(unrolled) = Unrolled::of(&matcher) {
+            self.graph.set_pattern(0, 1);
+            let rows = unrolled.count(&self.graph).ok()?;
+            return self.joinable_rows(rows);
+        }
         if !counts_last_level(&matcher) {
             let matches = self.eval_matches(matcher).ok()?;
             self.emit_rows(&matches, false, |_, _, _| {}).ok()?;
@@ -110,7 +117,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let mut rows = 0usize;
         self.eval_path_pattern(matcher, false, Some(&mut rows))
             .ok()?;
-        // `eval_matches` gives each path a `u32` row index.
+        self.joinable_rows(rows)
+    }
+
+    /// `rows`, or `None` as too large when `eval_matches` could not give each path a `u32` row
+    /// index.
+    fn joinable_rows(&self, rows: usize) -> Option<usize> {
         if rows > (u32::MAX as usize).saturating_add(1) {
             let _ = self.graph.too_large();
             return None;

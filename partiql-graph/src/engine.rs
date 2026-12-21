@@ -126,6 +126,27 @@ pub trait GraphExpand<GT: GraphTypes> {
     ) -> Option<Result<usize, Stop>> {
         None
     }
+
+    /// The number of steps from `from` that [`Self::expand`] returns for `step` and whose edge
+    /// is not one of `except`, when `step` has nothing to test, as for [`Self::count_steps`]:
+    /// no WHERE on its edge, its right-hand node or the triple, no right-hand node label, one
+    /// direction, and a named label or none on the edge. `except` holds distinct edges: the
+    /// edges of a `TRAIL` path that `step` extends.
+    ///
+    /// It charges the work it does, not the work of the steps it counts: one unit for the step
+    /// count it reads, and one for each edge of `except` it looks up. An edge label the graph
+    /// does not have reads nothing and charges nothing, as in [`Self::expand`].
+    ///
+    /// `None`, with nothing charged, when `step` has a test to run. That depends on `step`
+    /// alone, so a caller that expands instead does so for every path of the step.
+    fn count_steps_except(
+        &self,
+        _from: &GT::NodeId,
+        _step: &TripleStepMatch<GT>,
+        _except: &[GT::EdgeId],
+    ) -> Option<Result<usize, Stop>> {
+        None
+    }
 }
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
