@@ -334,8 +334,8 @@ impl<'a, 'm> Run<'a, 'm> {
         }
     }
 
-    /// Frees what a failed operand held: its buffers were dropped, and nothing alive points into the arena past
-    /// the mark.
+    /// Frees what a failed operand held: its buffers were given back to the pool, and nothing alive points into the
+    /// arena past the mark.
     fn restore(&mut self, s: Saved) {
         self.sx.live_bytes = s.live_bytes;
         self.truncate_arena(s.arena_len, s.arena_bytes);
@@ -811,36 +811,34 @@ impl<'a, 'm> Run<'a, 'm> {
         ranges: &[(i64, i64)],
         out: &mut Buf,
     ) -> R<()> {
-        {
-            for &(from, to) in ranges {
-                let bad = from < 0 || from >= size || to < 0 || to >= size || from > to;
-                if bad && self.strict {
-                    return Err(PathStatus::new(
-                        SqlState::InvalidSubscript,
-                        "a subscript is out of range",
-                    )
-                    .into());
-                }
-                let lo = from.max(0);
-                let hi = to.min(size.saturating_sub(1));
-                if lo <= hi {
-                    let n = usize::try_from(hi.saturating_sub(lo).saturating_add(1))
-                        .unwrap_or(usize::MAX);
-                    self.reserve(out, n)?;
-                }
-                let mut i = lo;
-                while i <= hi {
-                    let it = match arr {
-                        Some(a) => {
-                            let i = usize::try_from(i)
-                                .map_err(|_| EvalError::internal("an element past its array"))?;
-                            self.child_at(item, &a, i)?
-                        }
-                        None => item,
-                    };
-                    self.add(out, it)?;
-                    i = i.saturating_add(1);
-                }
+        for &(from, to) in ranges {
+            let bad = from < 0 || from >= size || to < 0 || to >= size || from > to;
+            if bad && self.strict {
+                return Err(PathStatus::new(
+                    SqlState::InvalidSubscript,
+                    "a subscript is out of range",
+                )
+                .into());
+            }
+            let lo = from.max(0);
+            let hi = to.min(size.saturating_sub(1));
+            if lo <= hi {
+                let n =
+                    usize::try_from(hi.saturating_sub(lo).saturating_add(1)).unwrap_or(usize::MAX);
+                self.reserve(out, n)?;
+            }
+            let mut i = lo;
+            while i <= hi {
+                let it = match arr {
+                    Some(a) => {
+                        let i = usize::try_from(i)
+                            .map_err(|_| EvalError::internal("an element past its array"))?;
+                        self.child_at(item, &a, i)?
+                    }
+                    None => item,
+                };
+                self.add(out, it)?;
+                i = i.saturating_add(1);
             }
         }
         Ok(())
@@ -961,9 +959,12 @@ impl<'a, 'm> Run<'a, 'm> {
         } else {
             self.unwrap(base)?
         };
+        // The decodes are charged on every exit, a status included, as `binary` charges them: a lax filter turns
+        // the status into Unknown and runs the operand again for its next item.
         let mut meter = Meter::new();
         if let Err(e) = self.check_numbers(op, &base, &mut meter) {
             self.give(base);
+            self.charge(meter)?;
             return Err(e);
         }
         if matches!(op, UnaryOp::Plus) {
@@ -971,17 +972,23 @@ impl<'a, 'm> Run<'a, 'm> {
             return Ok(base);
         }
         self.with_out(base, |s, base, out| {
-            s.reserve(out, base.len())?;
-            for &item in base {
-                let n = s
-                    .number(item, &mut meter)?
-                    .ok_or_else(|| EvalError::internal("a number that isn't one"))?;
-                let neg = n.negate(&mut meter).map_err(PathStatus::numeric)?;
-                let it = s.num_item(neg)?;
-                s.push(out, it)?;
-            }
-            s.charge(meter)
+            let r = s.negate_into(base, out, &mut meter);
+            s.charge(meter)?;
+            r
         })
+    }
+
+    fn negate_into(&mut self, base: &[Item], out: &mut Buf, meter: &mut Meter) -> R<()> {
+        self.reserve(out, base.len())?;
+        for &item in base {
+            let n = self
+                .number(item, meter)?
+                .ok_or_else(|| EvalError::internal("a number that isn't one"))?;
+            let neg = n.negate(meter).map_err(PathStatus::numeric)?;
+            let it = self.num_item(neg)?;
+            self.push(out, it)?;
+        }
+        Ok(())
     }
 
     fn check_numbers(&self, op: UnaryOp, base: &[Item], meter: &mut Meter) -> R<()> {
@@ -1187,25 +1194,15 @@ impl<'a, 'm> Run<'a, 'm> {
     fn compare_pairs(&mut self, op: crate::path::ir::CompOp, a: &[Item], b: &[Item]) -> R<Truth> {
         let mut err = false;
         let mut found = false;
+        if b.is_empty() {
+            return Ok(Truth::False);
+        }
         for &x in a {
-            for &y in b {
-                self.tick(1)?;
-                let mut meter = Meter::new();
-                let vx = self.val(x, &mut meter)?;
-                let vy = self.val(y, &mut meter)?;
-                let c = cmp::compare(op, &vx, &vy, &mut meter);
-                self.charge(meter)?;
-                match c? {
-                    None => err = true,
-                    Some(true) => found = true,
-                    Some(false) => {}
-                }
-                if self.strict && err {
-                    return Ok(Truth::Unknown);
-                }
-                if !self.strict && found {
-                    return Ok(Truth::True);
-                }
+            let mut used = 0;
+            let r = self.compare_row(op, x, b, &mut used, &mut err, &mut found);
+            self.tick(used)?;
+            if let Some(t) = r? {
+                return Ok(t);
             }
         }
         Ok(if found {
@@ -1215,6 +1212,52 @@ impl<'a, 'm> Run<'a, 'm> {
         } else {
             Truth::False
         })
+    }
+
+    /// Compares `x` with each item of `b`. The left item is decoded and charged once, not once per pair. The
+    /// steps go into `used`, which the caller charges, since the decoded item borrows the run. It returns the
+    /// predicate's truth when a pair settles it.
+    fn compare_row(
+        &self,
+        op: crate::path::ir::CompOp,
+        x: Item,
+        b: &[Item],
+        used: &mut u64,
+        err: &mut bool,
+        found: &mut bool,
+    ) -> R<Option<Truth>> {
+        let add = |used: &mut u64, n: u64| -> R<()> {
+            *used = used.saturating_add(n);
+            if self.steps.saturating_add(*used) > self.limits.max_steps() {
+                return Err(EvalError::limit(
+                    JsonLimit::PathSteps,
+                    self.limits.max_steps(),
+                ));
+            }
+            Ok(())
+        };
+        let mut meter = Meter::new();
+        let vx = self.val(x, &mut meter)?;
+        add(used, meter.steps())?;
+        for &y in b {
+            add(used, 1)?;
+            let mut meter = Meter::new();
+            let vy = self.val(y, &mut meter)?;
+            let c = cmp::compare(op, &vx, &vy, &mut meter);
+            add(used, meter.steps())?;
+            match c? {
+                None => *err = true,
+                Some(true) => *found = true,
+                Some(false) => {}
+            }
+            if self.strict && *err {
+                return Ok(Some(Truth::Unknown));
+            }
+            if !self.strict && *found {
+                return Ok(Some(Truth::True));
+            }
+        }
+        Ok(None)
     }
 
     /// GR 12e: `starts with`. A `$v` that isn't one string makes the predicate Unknown at runtime
