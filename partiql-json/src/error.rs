@@ -6,7 +6,7 @@ use std::fmt;
 
 use partiql_json_item::BuildError;
 
-/// EXPERIMENTAL: an error from JSON text, or from `JSON(...)` at runtime.
+/// EXPERIMENTAL: an error from JSON text, or from `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` at runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JsonError {

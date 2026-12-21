@@ -59,11 +59,11 @@ impl JsonOpSite {
         if names.len() != passing.len() {
             return Err(internal("a site has a flag for each PASSING name"));
         }
-        let bound = path
-            .bind(names)
-            .map_err(|e: PathError| JsonError::Internal {
-                detail: format!("a site whose path doesn't bind its PASSING names: {e}"),
-            })?;
+        let bound = path.bind(names).map_err(|e: PathError| {
+            JsonError::internal(format!(
+                "a site whose path doesn't bind its PASSING names: {e}"
+            ))
+        })?;
         Ok(JsonOpSite {
             path: path.clone(),
             bound,
@@ -159,14 +159,23 @@ impl OpScratch {
 /// What a call takes from its engine: the path limits, with the work budget of each path call, and today's date,
 /// which a TIME takes when `RETURNING TIMESTAMP` casts it. EXPERIMENTAL.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct OpCx {
     pub limits: PathLimits,
     pub today: JsonDate,
 }
 
+impl OpCx {
+    /// A call with `limits` and the date `today`.
+    pub fn new(limits: PathLimits, today: JsonDate) -> Self {
+        OpCx { limits, today }
+    }
+}
+
 /// The clauses of `JSON_VALUE` the operator reads. A `DEFAULT` is the engine's: the outcome says when to use it.
 /// EXPERIMENTAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct JsonValueOptions {
     /// The `RETURNING` type, STRING without the clause.
     pub returning: SqlJsonType,
@@ -176,8 +185,20 @@ pub struct JsonValueOptions {
     pub default_on_error: bool,
 }
 
+impl JsonValueOptions {
+    /// `RETURNING returning`, with `DEFAULT` behaviors where the flags are set and `NULL` ones otherwise.
+    pub fn new(returning: SqlJsonType, default_on_empty: bool, default_on_error: bool) -> Self {
+        JsonValueOptions {
+            returning,
+            default_on_empty,
+            default_on_error,
+        }
+    }
+}
+
 /// The clauses of `JSON_QUERY`. EXPERIMENTAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct JsonQueryOptions {
     /// The `RETURNING` type, a character string type, or `None` without the clause.
     pub returning: Option<SqlJsonType>,
@@ -185,6 +206,25 @@ pub struct JsonQueryOptions {
     pub quotes: JsonQuotes,
     pub on_empty: JsonQueryOn,
     pub on_error: JsonQueryOn,
+}
+
+impl JsonQueryOptions {
+    /// The clauses of one `JSON_QUERY`.
+    pub fn new(
+        returning: Option<SqlJsonType>,
+        wrapper: JsonWrapper,
+        quotes: JsonQuotes,
+        on_empty: JsonQueryOn,
+        on_error: JsonQueryOn,
+    ) -> Self {
+        JsonQueryOptions {
+            returning,
+            wrapper,
+            quotes,
+            on_empty,
+            on_error,
+        }
+    }
 }
 
 /// The result of `JSON_VALUE`. EXPERIMENTAL.
@@ -240,8 +280,8 @@ pub enum ExistsOutcome {
 
 /// A failure inside an operator: a status, which goes to `ON EMPTY` or `ON ERROR`, or an error raised as it is.
 enum Fail {
-    /// An exception condition (§9.47), by its SQLSTATE. Only tests read it.
-    Status(#[allow(dead_code)] &'static str),
+    /// An exception condition (§9.47), by its SQLSTATE. The behaviors don't read it; the unit tests check it.
+    Status(#[cfg_attr(not(test), allow(dead_code))] &'static str),
     Raise(JsonError),
 }
 
@@ -258,9 +298,7 @@ const MORE_THAN_ONE_ITEM: &str = "22034";
 const INVALID_JSON_TEXT: &str = "22032";
 
 fn internal(detail: &str) -> JsonError {
-    JsonError::Internal {
-        detail: detail.to_string(),
-    }
+    JsonError::internal(detail)
 }
 
 fn not_supported(feature: &'static str) -> Fail {
@@ -282,9 +320,9 @@ fn build_error(e: BuildError) -> Fail {
         BuildError::DecimalSize { .. } => JsonError::FeatureNotSupported {
             feature: "a DECIMAL of more than 1,000 digits or scale in an SQL/JSON item",
         },
-        other => JsonError::Internal {
-            detail: format!("an SQL/JSON query operator made an invalid builder call: {other}"),
-        },
+        other => JsonError::internal(format!(
+            "an SQL/JSON query operator made an invalid builder call: {other}"
+        )),
     })
 }
 
@@ -628,17 +666,24 @@ pub fn json_value<'a>(
         SqlIn::Null => return Ok(ValueOutcome::Null),
         _ => {}
     }
-    let outcome = run(site, &input, passing, scratch, cx, |seq| match seq.len() {
-        0 if options.default_on_empty => Ok(ValueOutcome::EmptyDefault),
-        0 => Ok(ValueOutcome::Null),
-        1 => cast(seq.first()?, &options.returning, cx.today),
-        _ => Err(Fail::Status(MORE_THAN_ONE_ITEM)),
+    let outcome = run(site, &input, passing, scratch, cx, |seq| {
+        value_of(seq, options, cx.today)
     });
     match outcome {
         Ok(v) => Ok(v),
         Err(Fail::Status(_)) if options.default_on_error => Ok(ValueOutcome::ErrorDefault),
         Err(Fail::Status(_)) => Ok(ValueOutcome::Null),
         Err(Fail::Raise(e)) => Err(e),
+    }
+}
+
+/// `JSON_VALUE`'s result from the sequence (`JsonQueryOperators.kt:169-180`), or a status for `ON ERROR`.
+fn value_of(seq: &Seq<'_, '_>, options: &JsonValueOptions, today: JsonDate) -> R<ValueOutcome> {
+    match seq.len() {
+        0 if options.default_on_empty => Ok(ValueOutcome::EmptyDefault),
+        0 => Ok(ValueOutcome::Null),
+        1 => cast(seq.first()?, &options.returning, today),
+        _ => Err(Fail::Status(MORE_THAN_ONE_ITEM)),
     }
 }
 
@@ -650,9 +695,9 @@ fn cast(item: ItemRef<'_>, ty: &SqlJsonType, today: JsonDate) -> R<ValueOutcome>
         Err(e @ (CastError::Undefined | CastError::InvalidCharValue | CastError::OutOfRange)) => {
             Err(Fail::Status(e.sqlstate().unwrap_or(INVALID_JSON_TEXT)))
         }
-        Err(e) => Err(Fail::Raise(JsonError::Internal {
-            detail: format!("the RETURNING cast failed: {e}"),
-        })),
+        Err(e) => Err(Fail::Raise(JsonError::internal(format!(
+            "the RETURNING cast failed: {e}"
+        )))),
     };
     let built;
     let view = match item {
@@ -723,46 +768,7 @@ pub fn json_query<'a>(
         });
     }
     let outcome = run(site, &input, passing, scratch, cx, |seq| {
-        let n = seq.len();
-        let wrap = n > 0
-            && match options.wrapper {
-                JsonWrapper::Without => false,
-                JsonWrapper::Unconditional => true,
-                JsonWrapper::Conditional => match text_type {
-                    None => n != 1,
-                    Some(_) => !(n == 1 && is_container(seq.first()?)),
-                },
-            };
-        if wrap {
-            let mut b = JsonBuilder::new();
-            b.begin_array().map_err(build_error)?;
-            for item in seq.items() {
-                push(&mut b, item)?;
-            }
-            b.end().map_err(build_error)?;
-            let array = b.finish().map_err(build_error)?;
-            return match text_type {
-                None => Ok(QueryOutcome::Json(JsonOut::Item(array))),
-                Some(ty) => serialize(ItemRef::View(array.view()), options.quotes, &ty, cx.today),
-            };
-        }
-        match n {
-            0 => match empty(options.on_empty)? {
-                None => Ok(QueryOutcome::Null),
-                Some(v) => match text_type {
-                    None => Ok(QueryOutcome::Json(JsonOut::Item(v))),
-                    Some(ty) => serialize(ItemRef::View(v.view()), options.quotes, &ty, cx.today),
-                },
-            },
-            1 => {
-                let item = seq.first()?;
-                match text_type {
-                    None => Ok(QueryOutcome::Json(seq.json_out(item)?)),
-                    Some(ty) => serialize(item, options.quotes, &ty, cx.today),
-                }
-            }
-            _ => Err(Fail::Status(MORE_THAN_ONE_ITEM)),
-        }
+        query_of(seq, options, text_type, cx.today)
     });
     match outcome {
         Ok(v) => Ok(v),
@@ -793,6 +799,56 @@ pub fn json_query<'a>(
                 },
             }
         }
+    }
+}
+
+/// `JSON_QUERY`'s result from the sequence (`JsonQueryOperators.kt:235-251`), or a status for `ON ERROR`.
+/// `text_type` is the character string result type, or `None` for a JSON result.
+fn query_of<'a>(
+    seq: &Seq<'_, 'a>,
+    options: &JsonQueryOptions,
+    text_type: Option<SqlJsonType>,
+    today: JsonDate,
+) -> R<QueryOutcome<'a>> {
+    let n = seq.len();
+    let wrap = n > 0
+        && match options.wrapper {
+            JsonWrapper::Without => false,
+            JsonWrapper::Unconditional => true,
+            JsonWrapper::Conditional => match text_type {
+                None => n != 1,
+                Some(_) => !(n == 1 && is_container(seq.first()?)),
+            },
+        };
+    if wrap {
+        let mut b = JsonBuilder::new();
+        b.begin_array().map_err(build_error)?;
+        for item in seq.items() {
+            push(&mut b, item)?;
+        }
+        b.end().map_err(build_error)?;
+        let array = b.finish().map_err(build_error)?;
+        return match text_type {
+            None => Ok(QueryOutcome::Json(JsonOut::Item(array))),
+            Some(ty) => serialize(ItemRef::View(array.view()), options.quotes, &ty, today),
+        };
+    }
+    match n {
+        0 => match empty(options.on_empty)? {
+            None => Ok(QueryOutcome::Null),
+            Some(v) => match text_type {
+                None => Ok(QueryOutcome::Json(JsonOut::Item(v))),
+                Some(ty) => serialize(ItemRef::View(v.view()), options.quotes, &ty, today),
+            },
+        },
+        1 => {
+            let item = seq.first()?;
+            match text_type {
+                None => Ok(QueryOutcome::Json(seq.json_out(item)?)),
+                Some(ty) => serialize(item, options.quotes, &ty, today),
+            }
+        }
+        _ => Err(Fail::Status(MORE_THAN_ONE_ITEM)),
     }
 }
 
@@ -934,6 +990,90 @@ mod tests {
         assert_eq!(offset_in(&outer[1..], &outer[..2]), None);
         assert_eq!(offset_in(&outer[..2], &outer[1..3]), None);
         assert_eq!(offset_in(&outer, &outer[2..2]), None);
+    }
+
+    const TODAY: JsonDate = JsonDate {
+        year: 2026,
+        month: 12,
+        day: 21,
+    };
+
+    fn status<T>(r: R<T>) -> Option<&'static str> {
+        match r {
+            Err(Fail::Status(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The status `JSON_VALUE` sends to `ON ERROR` for `path` over the JSON text `doc`, if any.
+    fn value_status(path: &str, doc: &str, ty: SqlJsonType) -> Option<&'static str> {
+        let p = crate::path::compile(path, &[]).expect("a path");
+        let site = JsonOpSite::new(&p, &[], vec![]).expect("a site");
+        let options = JsonValueOptions::new(ty, false, false);
+        let cx = OpCx::new(PathLimits::default(), TODAY);
+        status(run(
+            &site,
+            &SqlIn::String(doc),
+            &[],
+            &mut OpScratch::new(),
+            &cx,
+            |seq| value_of(seq, &options, TODAY),
+        ))
+    }
+
+    fn query_status(path: &str, doc: &str, ty: SqlJsonType) -> Option<&'static str> {
+        let p = crate::path::compile(path, &[]).expect("a path");
+        let site = JsonOpSite::new(&p, &[], vec![]).expect("a site");
+        let options = JsonQueryOptions::new(
+            Some(ty),
+            JsonWrapper::Without,
+            JsonQuotes::Keep,
+            JsonQueryOn::Null,
+            JsonQueryOn::Null,
+        );
+        let cx = OpCx::new(PathLimits::default(), TODAY);
+        status(run(
+            &site,
+            &SqlIn::String(doc),
+            &[],
+            &mut OpScratch::new(),
+            &cx,
+            |seq| query_of(seq, &options, Some(ty), TODAY),
+        ))
+    }
+
+    #[test]
+    fn each_failure_has_its_sqlstate() {
+        use SqlJsonType::*;
+        assert_eq!(
+            value_status("lax $.a", r#"{"a": {}}"#, String),
+            Some("2203F")
+        );
+        assert_eq!(
+            value_status("lax $.a", r#"{"a": []}"#, String),
+            Some("2203F")
+        );
+        assert_eq!(
+            value_status("lax $.keyvalue()", r#"{"a": 1}"#, String),
+            Some("2203F")
+        );
+        assert_eq!(value_status("lax $[*]", "[1, 2]", String), Some("22034"));
+        assert_eq!(value_status("lax $", "abc", String), Some("22032"));
+        assert_eq!(value_status("lax $", "1e400", String), Some("22032"));
+        assert_eq!(value_status("lax $", "3000000000", Integer), Some("22003"));
+        assert_eq!(value_status("lax $", r#""x""#, Integer), Some("22018"));
+        assert_eq!(
+            value_status("lax $", r#""2024-01-31""#, Date),
+            Some("2203G")
+        );
+        assert_eq!(value_status("strict $.a", "{}", String), Some("2203A"));
+        assert_eq!(value_status("lax $", "null", Integer), None);
+        assert_eq!(query_status("lax $[*]", "[1, 2]", String), Some("22034"));
+        assert_eq!(
+            query_status("lax $", "[1, 2]", Varchar(Some(4))),
+            Some("22032")
+        );
+        assert_eq!(query_status("lax $", "[1]", Varchar(Some(3))), None);
     }
 
     #[test]

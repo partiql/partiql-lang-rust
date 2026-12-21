@@ -469,7 +469,12 @@ fn a_fatal_error_is_reported_once() {
 fn a_passing_argument_is_evaluated_on_a_null_input() {
     // PLK evaluates every argument before the operator runs, so a failing argument fails in strict mode.
     let query = "JSON_VALUE(NULL, 'lax $x' PASSING 'a' + 1 AS x)";
-    assert!(eval(query, true).is_err());
+    let strict = show(eval(query, true));
+    assert!(
+        strict.starts_with("error ") && !strict.contains("compile"),
+        "{strict}"
+    );
+    assert_ne!(strict, "error ", "the argument's own error is recorded");
     assert_eq!(show(eval(query, false)), "NULL");
 }
 
@@ -486,4 +491,50 @@ fn from_over_a_json_value_that_is_not_an_array() {
         ["1"]
     );
     assert_eq!(show(eval(query, true)), "error TYPE_UNEXPECTED");
+}
+
+// An SQL/JSON array is still one row: iterating it is not built yet. This pins today's result, so the change is
+// visible when it lands.
+#[test]
+fn from_over_a_json_array_is_one_row_for_now() {
+    let query = "SELECT VALUE x FROM JSON('[1, 2]') AS x";
+    for strict in [false, true] {
+        let Ok(Value::Bag(rows)) = eval(query, strict) else {
+            panic!("{query} (strict: {strict})");
+        };
+        let rows: Vec<String> = rows.iter().map(|v| show(Ok(v.clone()))).collect();
+        assert_eq!(rows, ["JSON:[1,2]"], "strict: {strict}");
+    }
+}
+
+// A plan that doesn't come from the logical planner, such as a deserialized one, is checked again when it
+// compiles: here the PASSING name no longer matches the path's variable.
+#[test]
+fn an_invalid_plan_node_is_refused_when_it_compiles() {
+    use partiql_logical::{BindingsOp, ExprQuery, JsonExpr, ValueExpr};
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse("JSON_VALUE('{}', 'lax $x' PASSING 1 AS x)")
+        .expect("parse");
+    let mut logical = LogicalPlanner::new(&catalog).lower(&parsed).expect("lower");
+    let ids: Vec<_> = logical.operators_by_id().map(|(id, _)| id).collect();
+    let mut changed = false;
+    for id in ids {
+        if let Some(BindingsOp::ExprQuery(ExprQuery {
+            expr: ValueExpr::Json(JsonExpr::Value(v)),
+            ..
+        })) = logical.operator_as_mut(id)
+        {
+            v.api.passing[0].name = "y".to_string();
+            changed = true;
+        }
+    }
+    assert!(changed, "the plan has a JSON_VALUE node");
+    for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+        let err = EvaluatorPlanner::new(mode, &catalog)
+            .compile(&logical)
+            .err()
+            .expect("an invalid plan is refused");
+        assert!(format!("{err:?}").contains("INVALID_JSON_PATH"), "{err:?}");
+    }
 }

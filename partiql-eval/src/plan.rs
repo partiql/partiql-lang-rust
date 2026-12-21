@@ -625,22 +625,22 @@ impl<'c> EvaluatorPlanner<'c> {
                     (Err(e), _) | (_, Err(e)) => return self.err(e),
                 };
                 JsonOpKind::Value {
-                    options: JsonValueOptions {
-                        returning: v.returning,
-                        default_on_empty: matches!(v.on_empty, logical::JsonValueOn::Default(_)),
-                        default_on_error: matches!(v.on_error, logical::JsonValueOn::Default(_)),
-                    },
+                    options: JsonValueOptions::new(
+                        v.returning,
+                        matches!(v.on_empty, logical::JsonValueOn::Default(_)),
+                        matches!(v.on_error, logical::JsonValueOn::Default(_)),
+                    ),
                     on_empty,
                     on_error,
                 }
             }
-            JsonExpr::Query(q) => JsonOpKind::Query(JsonQueryOptions {
-                returning: q.returning,
-                wrapper: q.wrapper,
-                quotes: q.quotes,
-                on_empty: q.on_empty,
-                on_error: q.on_error,
-            }),
+            JsonExpr::Query(q) => JsonOpKind::Query(JsonQueryOptions::new(
+                q.returning,
+                q.wrapper,
+                q.quotes,
+                q.on_empty,
+                q.on_error,
+            )),
             JsonExpr::Exists(e) => JsonOpKind::Exists(e.on_error),
             _ => return self.err_nyi("this JSON operator"),
         };

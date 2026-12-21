@@ -247,6 +247,9 @@ pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
     /// Each call on each row has its own budget, so a large scan is not capped. Past it, the query stops with
     /// JSON_LIMIT_EXCEEDED, which is fatal in both modes. The default is [`DEFAULT_MAX_JSON_STEPS`]. Set another
     /// with [`BasicContext::with_max_json_steps`].
+    ///
+    /// The budget bounds one call, not the query: a query that runs many calls can do many budgets of work. This
+    /// engine has no cancellation, so an embedder that runs untrusted queries needs its own timeout.
     fn max_json_steps(&self) -> u64 {
         DEFAULT_MAX_JSON_STEPS
     }

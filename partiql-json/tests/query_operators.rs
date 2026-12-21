@@ -25,10 +25,7 @@ const TODAY: JsonDate = JsonDate {
 };
 
 fn cx() -> OpCx {
-    OpCx {
-        limits: PathLimits::default(),
-        today: TODAY,
-    }
+    OpCx::new(PathLimits::default(), TODAY)
 }
 
 fn json(text: &str) -> JsonItem {
@@ -120,11 +117,7 @@ impl<'a> Value<'a> {
             Ok(s) => s,
             Err(code) => return format!("error {code}"),
         };
-        let options = JsonValueOptions {
-            returning: self.returning,
-            default_on_empty: self.on_empty,
-            default_on_error: self.on_error,
-        };
+        let options = JsonValueOptions::new(self.returning, self.on_empty, self.on_error);
         let passing: Vec<SqlIn<'_>> = self.args.iter().map(|a| a.value).collect();
         show_value(json_value(
             &site,
@@ -148,13 +141,13 @@ fn q<'a>(input: SqlIn<'a>, path: &'a str) -> Query<'a> {
     Query {
         input,
         path,
-        options: JsonQueryOptions {
-            returning: None,
-            wrapper: JsonWrapper::Without,
-            quotes: JsonQuotes::Keep,
-            on_empty: JsonQueryOn::Null,
-            on_error: JsonQueryOn::Null,
-        },
+        options: JsonQueryOptions::new(
+            None,
+            JsonWrapper::Without,
+            JsonQuotes::Keep,
+            JsonQueryOn::Null,
+            JsonQueryOn::Null,
+        ),
         args: vec![],
     }
 }
@@ -872,10 +865,7 @@ fn computed_items_are_built() {
 fn the_work_budget_is_per_call_and_fatal() {
     let site = site("lax $[*]", &[]).expect("a path");
     let options = q(SqlIn::Null, "").options;
-    let small = OpCx {
-        limits: PathLimits::default().with_max_steps(3),
-        today: TODAY,
-    };
+    let small = OpCx::new(PathLimits::default().with_max_steps(3), TODAY);
     let mut scratch = OpScratch::new();
     let out = json_query(&site, &options, s("[1,2,3,4,5]"), &[], &mut scratch, &small);
     let Err(err) = out else { panic!("{out:?}") };

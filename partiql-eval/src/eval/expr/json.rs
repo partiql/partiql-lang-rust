@@ -4,7 +4,7 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::{value_type_name, EvalExpr};
 use crate::eval::EvalContext;
-use partiql_json::cast::CastValue;
+use partiql_json::cast::{CastValue, SqlJsonType};
 use partiql_json::ops::{
     json_exists, json_query, json_value, ExistsOutcome, JsonExistsOn, JsonOpSite, JsonOut,
     JsonQueryOptions, JsonValueOptions, OpCx, OpScratch, QueryOutcome, SqlIn, ValueOutcome,
@@ -169,6 +169,15 @@ impl EvalJsonOp {
             strict,
             scratch: RefCell::new(OpScratch::new()),
         }
+    }
+
+    /// Whether a cast of this operator may read today's date: `JSON_VALUE ... RETURNING TIMESTAMP`.
+    fn reads_today(&self) -> bool {
+        matches!(
+            self.kind,
+            JsonOpKind::Value { options, .. }
+                if matches!(options.returning, SqlJsonType::Timestamp | SqlJsonType::TimestampTz)
+        )
     }
 
     fn name(&self) -> &'static str {
@@ -368,20 +377,23 @@ fn json_out(
         .map_err(|e| internal(&format!("copying a JSON_QUERY result: {e}")))
 }
 
-/// Today's date in UTC, from the query's clock, for a TIME that `RETURNING TIMESTAMP` casts.
-fn today(ctx: &dyn EvalContext) -> JsonDate {
+/// The date a call passes when no cast reads it: only `JSON_VALUE ... RETURNING TIMESTAMP` of a TIME does.
+const UNUSED_DATE: JsonDate = JsonDate {
+    year: 1970,
+    month: 1,
+    day: 1,
+};
+
+/// Today's date in UTC, from the query's clock, for a TIME that `RETURNING TIMESTAMP` casts. A clock that holds
+/// no date, or a year an SQL/JSON item can't hold, is an internal error.
+fn today(ctx: &dyn EvalContext) -> Result<JsonDate, JsonError> {
     let date = match &ctx.system_context().now {
-        DateTime::TimestampWithTz(ts) => Some(ts.to_offset(time::UtcOffset::UTC).date()),
-        DateTime::Timestamp(ts) => Some(ts.date()),
-        DateTime::Date(d) => Some(*d),
-        _ => None,
-    }
-    .unwrap_or_else(|| time::OffsetDateTime::now_utc().date());
-    json_date(&date).unwrap_or(JsonDate {
-        year: 1970,
-        month: 1,
-        day: 1,
-    })
+        DateTime::TimestampWithTz(ts) => ts.to_offset(time::UtcOffset::UTC).date(),
+        DateTime::Timestamp(ts) => ts.date(),
+        DateTime::Date(d) => *d,
+        _ => return Err(internal("the query clock holds no date")),
+    };
+    json_date(&date).ok_or_else(|| internal("the query clock's year is out of range"))
 }
 
 impl Debug for EvalJsonOp {
@@ -417,16 +429,23 @@ impl EvalExpr for EvalJsonOp {
             .iter()
             .map(|p| lowered(p.evaluate(bindings, ctx)))
             .collect();
-        let cx = OpCx {
-            limits: PathLimits::default().with_max_steps(ctx.max_json_steps()),
-            today: today(ctx),
+        let today = if self.reads_today() {
+            today(ctx)
+        } else {
+            Ok(UNUSED_DATE)
         };
-        let result = match self.scratch.try_borrow_mut() {
-            Ok(mut scratch) => self.run(input.as_ref(), &passing, &cx, &mut scratch),
-            // Defensive: the arguments are evaluated before the borrow, so nothing else holds it. If a later
-            // change breaks that, fresh buffers give the same result.
-            Err(_) => self.run(input.as_ref(), &passing, &cx, &mut OpScratch::new()),
-        };
+        let result = today.and_then(|today| {
+            let cx = OpCx::new(
+                PathLimits::default().with_max_steps(ctx.max_json_steps()),
+                today,
+            );
+            match self.scratch.try_borrow_mut() {
+                Ok(mut scratch) => self.run(input.as_ref(), &passing, &cx, &mut scratch),
+                // Defensive: the arguments are evaluated before the borrow, so nothing else holds it. If a later
+                // change breaks that, fresh buffers give the same result.
+                Err(_) => self.run(input.as_ref(), &passing, &cx, &mut OpScratch::new()),
+            }
+        });
         match result {
             Ok(v) => Cow::Owned(v),
             Err(error) => {

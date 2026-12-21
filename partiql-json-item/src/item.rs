@@ -118,7 +118,6 @@ impl JsonItem {
         if v.as_bytes().is_empty() || end > node.len() {
             return None;
         }
-        debug_assert!(crate::validate::validate_node(v.as_bytes(), crate::MAX_DEPTH).is_ok());
         Some(self.sub(v))
     }
 

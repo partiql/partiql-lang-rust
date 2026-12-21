@@ -114,6 +114,9 @@ impl EvalScan {
     }
 }
 
+/// The types a strict `FROM` takes, as PLK's `collectionExpectedException` names them.
+const COLLECTION_TYPES: &[&str] = &["BAG", "ARRAY"];
+
 impl Evaluable for EvalScan {
     fn evaluate(&self, mut inputs: [Option<Value>; 2], ctx: &dyn EvalContext) -> Value {
         let input_value = inputs[0].take().unwrap_or(Missing);
@@ -128,15 +131,15 @@ impl Evaluable for EvalScan {
             let binding_tuple = binding.as_datum_tuple_ref();
             let v = self.expr.evaluate(&binding_tuple, ctx).into_owned();
             // `FROM` over a value of type JSON that is not an array is TYPE_UNEXPECTED in strict mode, as in PLK
-            // (`RelOpScan.kt:23`). In permissive mode it is one row.
+            // (`RelOpScan.kt:23`), and one row in permissive mode. PLK's strict scan rejects every value that is not
+            // a collection; this checks only values of type JSON, and other values keep this engine's rule.
+            // TODO: PLK iterates an SQL/JSON array in both modes (`RelOpScan.kt:23`, `RelOpScanPermissive.kt:22`).
+            // Until the JSON `FROM` work lands, an array is one row, like any value that doesn't iterate.
             if self.strict {
                 if let Value::Json(item) = &v {
                     if item.kind() != partiql_value::json::JsonKind::Array {
                         ctx.add_error(crate::error::EvaluationError::Json(
-                            partiql_json::JsonError::type_unexpected(
-                                "JSON",
-                                &["an SQL/JSON array"],
-                            ),
+                            partiql_json::JsonError::type_unexpected("JSON", COLLECTION_TYPES),
                         ));
                         return;
                     }
