@@ -320,9 +320,10 @@ mod tests {
     /// is still live — the shape that would move the fields on a single buffer.
     #[test]
     fn alloc_tuple_fields_survive_a_chunk_boundary() {
-        // Fields fit with alignment slack; TupleRef (needs 16 more bytes) does not.
+        // Fields fit with the most alignment padding they can need; the TupleRef after them
+        // (at least 8 bytes, on 32-bit targets too) does not fit in what is left.
         let fields_bytes = 8 * std::mem::size_of::<TupleField<'_>>();
-        let capacity = fields_bytes + std::mem::align_of::<TupleField<'_>>();
+        let capacity = fields_bytes + std::mem::align_of::<TupleField<'_>>() - 1;
 
         let arena = Arena::new(capacity);
         let chunks_before = chunk_count(&arena);

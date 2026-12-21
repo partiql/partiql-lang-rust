@@ -175,6 +175,25 @@ curl(url)            HTTP GET, read body
 Lines) or a top-level array of them, each object a row. A null holds no row; any other value
 where a row should be is an error. Values nest at most 128 levels deep.
 
+A struct annotated `$graph` in a field is a graph value, in the shape of the Ion `$graph::`
+literal (see `docs/graph-queries.md`). Its payloads are always PartiQL-encoded Ion, so
+`$bag::`, `$missing::null` and datetimes keep their meaning. Every value in a graph, its own
+lists and structs included, nests at most 128 levels deep, so a payload has 3 fewer levels
+than a plain field. A payload cannot hold an `$ion::` or `$json::` value, or a time or
+timestamp with more than 6 fractional digits (`node 0's payload has a time with 9 fractional
+digits; the VM keeps 6`). A graph cannot be a top-level value of `read()` and friends. Graph queries (`GRAPH_TABLE`) do not
+run in pqlite yet.
+
+Tables store graphs, as fields and as whole rows (`INSERT INTO t SELECT VALUE s.g FROM ...`).
+A stored graph holds at most 65,536 nodes and 65,536 edges, 1,024 labels per element, ids of
+at most 1 MiB, and label names of at most 1 MiB; a larger graph is refused when it is written.
+The first graph written stamps the file with schema version 2. An older pqlite then refuses to
+open the file, rather than failing on the first row with a graph.
+
+`--format ion` writes a graph back in the `$graph::` shape, which reads back equal. Text output
+prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to
+read one.
+
 `stdin()` reads piped input only (`cat rows.json | pqlite exec "SELECT * FROM stdin()"`); it
 is an error when stdin is a terminal, as in the REPL.
 

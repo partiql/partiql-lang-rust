@@ -37,9 +37,9 @@ jobs:
         shell: bash
         env:
           # Each bench target is built with fat LTO and full debug info (see `[profile.bench]`), which takes a lot of
-          # memory per rustc. Cargo defaults to one job per vCPU, which ran out of memory on the CodeBuild runner
-          # (8 vCPU, 15 GB), so cap it at 4 jobs, as on the previous 4-core runner.
-          CARGO_BUILD_JOBS: 4
+          # memory per rustc. Each `partiql` bench links the whole workspace, so its link takes 4 to 6.5 GB. Four such
+          # links at once ran out of memory on the CodeBuild runner (8 vCPU, 15 GB), so cap it at 2 jobs.
+          CARGO_BUILD_JOBS: 2
           # The graph suite runs in the `graph` job below, in its own series.
           PARTIQL_SKIP_GRAPH_BENCH: 1
         run: cargo bench -- --output-format bencher | tee output.txt

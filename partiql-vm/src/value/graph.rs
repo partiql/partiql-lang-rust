@@ -14,7 +14,10 @@
 //! agree on every comparison.
 
 use super::datetime::{Date, Offset, Time, Timestamp, MAX_PRECISION};
+use super::internal::ValueRef;
 use super::value_owned::{TupleFieldOwned, TupleOwned, ValueOwned};
+use super::value_view::ValueView;
+use crate::arena::Arena;
 use crate::error::{EngineError, Result};
 use ordered_float::OrderedFloat;
 use partiql_value::{BindingsName, Graph, GraphPayload, GraphTopology, SimpleGraph, Tuple, Value};
@@ -93,6 +96,27 @@ impl VmGraph {
     /// The graph's ids, labels, edge ends, adjacency index and order.
     pub fn topology(&self) -> &Arc<GraphTopology> {
         &self.topology
+    }
+
+    /// Calls `f` with each element's position (the nodes, then the edges) and a view of its
+    /// payload, `None` for an element with none, in order. Stops at the first error.
+    pub fn visit_payloads<E>(
+        &self,
+        mut f: impl FnMut(usize, Option<&mut ValueView<'_>>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        // A payload's tuples and lists are laid out in a scratch arena, reset after each
+        let arena = Arena::default();
+        for (i, payload) in self.payloads.iter().enumerate() {
+            match payload {
+                None => f(i, None)?,
+                Some(v) => {
+                    let mut view = ValueView::from_ref(ValueRef::from_owned(v, &arena));
+                    f(i, Some(&mut view))?;
+                }
+            }
+            arena.reset();
+        }
+        Ok(())
     }
 }
 
