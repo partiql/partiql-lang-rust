@@ -87,39 +87,86 @@ fn as_int(v: &Value) -> Option<i64> {
 /// comes from the query and its data, so it can be as large as the input.
 const STEP_PREVIEW_CHARS: usize = 32;
 
-/// `value` as text, cut after [`STEP_PREVIEW_CHARS`] characters, with `...` after a cut. It
-/// writes the one-line `Debug` text, which streams, so formatting stops at the limit and a large
-/// value costs no more than a short one. (`Display` builds the whole pretty text first.)
+/// `value` as a Strict error message shows a computed key or index, in at most
+/// [`STEP_PREVIEW_CHARS`] characters, with `...` after a cut. A string is a PartiQL string
+/// literal: `'` is written `''` and a control character as its Rust escape, such as `\n`, so
+/// the text stays on one line and a reader can see where the key ends. Each escape counts whole
+/// toward the limit and is never split. A tuple, collection, graph, variant or JSON value shows
+/// only its type, as `<STRUCT>`. Other scalars write their `Debug` text, which streams, so a
+/// large value stops formatting at the limit.
 fn preview(value: &Value) -> String {
-    struct Bounded {
-        text: String,
-        chars: usize,
-        cut: bool,
+    match value {
+        Value::Tuple(_)
+        | Value::List(_)
+        | Value::Bag(_)
+        | Value::Graph(_)
+        | Value::Variant(_)
+        | Value::Json(_) => return format!("<{}>", value_type_name(value)),
+        _ => {}
     }
-    impl Write for Bounded {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            for c in s.chars() {
-                if self.chars == STEP_PREVIEW_CHARS {
-                    self.cut = true;
-                    return Err(std::fmt::Error);
-                }
-                self.text.push(c);
-                self.chars += 1;
-            }
-            Ok(())
+    let mut out = Bounded::default();
+    // An error here only means the text reached the limit.
+    let _ = match value {
+        Value::String(s) => out.string_literal(s),
+        _ => write!(out, "{value:?}"),
+    };
+    out.finish()
+}
+
+/// Text of at most [`STEP_PREVIEW_CHARS`] characters, for [`preview`].
+#[derive(Default)]
+struct Bounded {
+    text: String,
+    chars: usize,
+    cut: bool,
+}
+
+impl Bounded {
+    /// Adds `unit` whole, or fails and marks the text cut if it does not fit.
+    fn push(&mut self, unit: &str) -> std::fmt::Result {
+        let len = unit.chars().count();
+        if self.chars + len > STEP_PREVIEW_CHARS {
+            self.cut = true;
+            return Err(std::fmt::Error);
+        }
+        self.text.push_str(unit);
+        self.chars += len;
+        Ok(())
+    }
+
+    /// Adds `c`, escaped if it is a control character.
+    fn push_char(&mut self, c: char) -> std::fmt::Result {
+        if c.is_control() {
+            self.push(&c.escape_default().to_string())
+        } else {
+            self.push(c.encode_utf8(&mut [0; 4]))
         }
     }
-    let mut out = Bounded {
-        text: String::new(),
-        chars: 0,
-        cut: false,
-    };
-    // An error here only means the text reached the limit.
-    let _ = write!(out, "{value:?}");
-    if out.cut {
-        out.text.push_str("...");
+
+    fn string_literal(&mut self, s: &str) -> std::fmt::Result {
+        self.push("'")?;
+        for c in s.chars() {
+            if c == '\'' {
+                self.push("''")?;
+            } else {
+                self.push_char(c)?;
+            }
+        }
+        self.push("'")
     }
-    out.text
+
+    fn finish(mut self) -> String {
+        if self.cut {
+            self.text.push_str("...");
+        }
+        self.text
+    }
+}
+
+impl Write for Bounded {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        s.chars().try_for_each(|c| self.push_char(c))
+    }
 }
 
 impl EvalPathComponent {
@@ -382,5 +429,19 @@ impl EvalExpr for EvalGlobalVarRef {
             None => Cow::Owned(Value::Missing),
             Some(v) => v,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview;
+    use partiql_value::Value;
+
+    #[test]
+    fn preview_escapes_quotes_and_control_characters() {
+        // A query's string literal cannot hold a control character, but data can.
+        assert_eq!(preview(&Value::from("a\nb'c")), r"'a\nb''c'");
+        assert_eq!(preview(&Value::from("\t")), r"'\t'");
+        assert_eq!(preview(&Value::from(7)), "7");
     }
 }

@@ -198,32 +198,48 @@ fn a_step_that_fails_on_every_row_records_one_error() {
 }
 
 #[test]
-fn a_large_computed_key_or_index_is_cut_in_the_error() {
-    let long = "k".repeat(10_000);
-    // A long string key, and a tuple index. The message keeps 32 characters of each.
+fn a_computed_key_or_index_in_the_error() {
+    let message = |step: &str, base: &str| {
+        format!("Illegal State: path step `{step}` found no value in a value of type `{base}`")
+    };
+    let key = |k: &str| format!("SELECT VALUE {{'a': 1}}[t.k] FROM << {{'k': '{k}'}} >> AS t");
+    let k = |n: usize| "k".repeat(n);
     let cases = [
+        // A short key shows whole, as a string literal.
+        (key("c"), message("['c']", "STRUCT")),
+        (key("it''s"), message("['it''s']", "STRUCT")),
+        // The message keeps 32 characters: a 30-character key fits with its quotes, and a
+        // longer one is cut.
+        (key(&k(30)), message(&format!("['{}']", k(30)), "STRUCT")),
+        (key(&k(31)), message(&format!("['{}...]", k(31)), "STRUCT")),
         (
-            format!("SELECT VALUE {{'a': 1}}[t.k] FROM << {{'k': '{long}'}} >> AS t"),
-            format!("['{}...]", "k".repeat(31)),
-            "STRUCT",
+            key(&k(10_000)),
+            message(&format!("['{}...]", k(31)), "STRUCT"),
+        ),
+        // An escape is never split by the cut. Here `''` would take characters 32 and 33.
+        (
+            key(&format!("{}''", k(30))),
+            message(&format!("['{}...]", k(30)), "STRUCT"),
+        ),
+        // An escape that ends at character 32 fits whole.
+        (
+            key(&format!("{}''", k(29))),
+            message(&format!("['{}''...]", k(29)), "STRUCT"),
+        ),
+        // A tuple or list index shows only its type.
+        (
+            format!(
+                "SELECT VALUE [1][t.k] FROM << {{'k': {{'s': '{}'}}}} >> AS t",
+                k(10_000)
+            ),
+            message("[<STRUCT>]", "LIST"),
         ),
         (
-            format!("SELECT VALUE [1][t.k] FROM << {{'k': {{'s': '{long}'}}}} >> AS t"),
-            format!("[{{ 's': '{}...]", "k".repeat(24)),
-            "LIST",
+            "SELECT VALUE [1][t.k] FROM << {'k': [1, 2]} >> AS t".to_string(),
+            message("[<LIST>]", "LIST"),
         ),
     ];
-    for (query, step, base) in &cases {
-        assert_eq!(
-            strict_errors(query),
-            [format!(
-                "Illegal State: path step `{step}` found no value in a value of type `{base}`"
-            )],
-        );
+    for (query, expected) in &cases {
+        assert_eq!(strict_errors(query), [expected.clone()], "{query}");
     }
-    // A short key shows whole.
-    assert_strict_path_error(
-        "SELECT VALUE {'a': 1}[t.k] FROM << {'k': 'c'} >> AS t",
-        "Illegal State: path step `['c']` found no value in a value of type `STRUCT`",
-    );
 }
