@@ -170,3 +170,76 @@ fn an_unqualified_name_is_still_looked_up() {
     let query = "SELECT VALUE [v] FROM << MISSING >> AS v";
     assert_eq!(permissive(query), strict(query));
 }
+
+/// The messages of the errors `query` fails with in Strict mode.
+#[track_caller]
+fn strict_errors(query: &str) -> Vec<String> {
+    match eval_query(query, EvaluationMode::Strict) {
+        Ok(evaluated) => panic!(
+            "`{query}` succeeded in Strict mode with {}",
+            evaluated.result
+        ),
+        Err(TestError::Eval(err)) => err.errors.iter().map(ToString::to_string).collect(),
+        Err(err) => panic!("`{query}` failed before evaluation: {err:?}"),
+    }
+}
+
+#[test]
+fn a_step_that_fails_on_every_row_records_one_error() {
+    let rows = (0..100)
+        .map(|i| format!("{{'a': {i}}}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query = format!("SELECT t.b FROM << {rows} >> AS t");
+    assert_eq!(
+        strict_errors(&query),
+        ["Illegal State: path step `.b` found no value in a value of type `STRUCT`"]
+    );
+}
+
+#[test]
+fn a_computed_key_or_index_in_the_error() {
+    let message = |step: &str, base: &str| {
+        format!("Illegal State: path step `{step}` found no value in a value of type `{base}`")
+    };
+    let key = |k: &str| format!("SELECT VALUE {{'a': 1}}[t.k] FROM << {{'k': '{k}'}} >> AS t");
+    let k = |n: usize| "k".repeat(n);
+    let cases = [
+        // A short key shows whole, as a string literal.
+        (key("c"), message("['c']", "STRUCT")),
+        (key("it''s"), message("['it''s']", "STRUCT")),
+        // The message keeps 32 characters: a 30-character key fits with its quotes, and a
+        // longer one is cut.
+        (key(&k(30)), message(&format!("['{}']", k(30)), "STRUCT")),
+        (key(&k(31)), message(&format!("['{}...]", k(31)), "STRUCT")),
+        (
+            key(&k(10_000)),
+            message(&format!("['{}...]", k(31)), "STRUCT"),
+        ),
+        // An escape is never split by the cut. Here `''` would take characters 32 and 33.
+        (
+            key(&format!("{}''", k(30))),
+            message(&format!("['{}...]", k(30)), "STRUCT"),
+        ),
+        // An escape that ends at character 32 fits whole.
+        (
+            key(&format!("{}''", k(29))),
+            message(&format!("['{}''...]", k(29)), "STRUCT"),
+        ),
+        // A tuple or list index shows only its type.
+        (
+            format!(
+                "SELECT VALUE [1][t.k] FROM << {{'k': {{'s': '{}'}}}} >> AS t",
+                k(10_000)
+            ),
+            message("[<STRUCT>]", "LIST"),
+        ),
+        (
+            "SELECT VALUE [1][t.k] FROM << {'k': [1, 2]} >> AS t".to_string(),
+            message("[<LIST>]", "LIST"),
+        ),
+    ];
+    for (query, expected) in &cases {
+        assert_eq!(strict_errors(query), [expected.clone()], "{query}");
+    }
+}
