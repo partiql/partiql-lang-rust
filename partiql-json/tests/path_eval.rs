@@ -898,8 +898,13 @@ fn a_status_in_a_filter_operand_restores_the_current_item() {
 }
 
 #[test]
-fn item_methods_are_not_supported_yet() {
-    assert_eq!(run("lax $.size()", "[1]"), "fatal FEATURE_NOT_SUPPORTED");
+fn lax_mode_unwraps_a_methods_input_except_for_type_and_size() {
+    // GR 11g.ii.6.A (`JsonPathEvaluator.kt:207-212`). Unwrap goes one level, so `[-2]` is not a number.
+    assert_eq!(run("lax $.abs()", "[-1,[-2]]"), "error 22036");
+    assert_eq!(run("lax $.abs()", "[-1,-2]"), "(1 2)");
+    assert_eq!(run("lax $.type()", "[1]"), "(\"array\")");
+    assert_eq!(run("lax $.size()", "[[1,2]]"), "(1)");
+    assert_eq!(run("strict $.abs()", "[1]"), "error 22036");
     // The method's input is evaluated first, so a status there wins.
     assert_eq!(run("strict $.a.type()", "1"), "error 2203A");
 }

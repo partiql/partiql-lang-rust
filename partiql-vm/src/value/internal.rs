@@ -198,11 +198,10 @@ mod size_tests {
         assert_eq!(std::mem::align_of::<ValueRef<'_>>(), 8);
         // Pointers and lengths are 4 bytes on 32-bit targets, so values there are smaller
         #[cfg(target_pointer_width = "64")]
-        {
-            assert_eq!(std::mem::size_of::<ValueRef<'_>>(), 40);
-            assert_eq!(std::mem::size_of::<ValueOwned>(), 48);
-        }
-        assert!(std::mem::size_of::<ValueRef<'_>>() <= 40);
-        assert!(std::mem::size_of::<ValueOwned>() <= 48);
+        let (value_ref, value_owned) = (40, 48);
+        #[cfg(target_pointer_width = "32")]
+        let (value_ref, value_owned) = (24, 24);
+        assert_eq!(std::mem::size_of::<ValueRef<'_>>(), value_ref);
+        assert_eq!(std::mem::size_of::<ValueOwned>(), value_owned);
     }
 }

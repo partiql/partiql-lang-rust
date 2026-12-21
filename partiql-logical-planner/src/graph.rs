@@ -1,17 +1,18 @@
 use num::Integer;
 use partiql_ast::ast;
 
-use partiql_ast::ast::GraphPathPrefix;
 use partiql_ast_passes::error::AstTransformError;
-use partiql_ast_passes::graph::GraphAnalysis;
+use partiql_ast_passes::graph::{effective_prefix, EffectivePrefix, GraphAnalysis};
 use partiql_logical::graph::bind_name::FreshBinder;
 use partiql_logical::graph::{
     BindSpec, DirectionFilter, EdgeFilter, EdgeMatch, GraphPatternMatch, LabelFilter, MatchMode,
     NodeFilter, NodeMatch, PathElement, PathGroup, PathMode, PathPattern, PathPatternMatch,
-    Quantifier, StepFilter, TripleFilter, TripleMatch, TripleSeriesMatch, ValueFilter,
+    Quantifier, SearchKind, SearchPrefix, StepFilter, TripleFilter, TripleMatch, TripleSeriesMatch,
+    ValueFilter,
 };
 use partiql_logical::ValueExpr;
 use std::mem::take;
+use std::num::NonZeroU32;
 
 type Result<T> = std::result::Result<T, AstTransformError>;
 
@@ -213,10 +214,6 @@ where
     }
 
     fn plan_graph_pattern(&mut self, pattern: &ast::GraphPattern) -> Result<PathPatternMatch> {
-        if pattern.keep.is_some() {
-            // TODO... this overrides mode and search prefixes
-            not_yet_implemented_result!("MATCH expression KEEP is not yet supported.");
-        }
         let match_mode = match &pattern.match_mode {
             None | Some(ast::GraphMatchMode::RepeatableElements) => MatchMode::RepeatableElements,
             Some(ast::GraphMatchMode::DifferentEdges) => MatchMode::DifferentEdges,
@@ -224,36 +221,68 @@ where
         };
 
         let filter = self.filter(pattern.where_clause.as_deref())?;
-        let mode = plan_path_mode(None)?; // TODO replace with processing of `keep`
+        // KEEP applies its prefix to every path pattern (§10.4 SR 6).
+        let keep = pattern.keep.as_ref();
+        let prefixes: Vec<EffectivePrefix<'_>> = pattern
+            .patterns
+            .iter()
+            .map(|path| effective_prefix(path, keep))
+            .collect();
 
-        if let ([path], MatchMode::RepeatableElements) = (pattern.patterns.as_slice(), match_mode) {
+        if let ([path], [prefix], MatchMode::RepeatableElements) =
+            (pattern.patterns.as_slice(), prefixes.as_slice(), match_mode)
+        {
             // One path pattern in the default match mode: the graph pattern's WHERE is the
-            // path's own.
-            if needs_group(&path.path.node) {
-                return self.plan_group_path(path, filter);
+            // path's own. A selective one keeps it outside the search, since it runs after
+            // selection (§4.7.6).
+            if !prefix.is_selective() {
+                return self.plan_path_pattern(path, prefix, filter);
             }
-            let planned = self.plan_graph_path_pattern(path)?;
-            return self.plan_path(vec![MatchElement::Pattern(planned, filter, mode)]);
         }
 
-        // Several path patterns, or an explicit match mode: each path pattern is planned on its
-        // own, and the graph pattern's WHERE applies after they are joined (§10.4 GR 9b).
+        // Several path patterns, an explicit match mode, or a selective path pattern: each path
+        // pattern is planned on its own, and the graph pattern's WHERE applies after they are
+        // joined (§10.4 GR 9b).
         let mut patterns = Vec::with_capacity(pattern.patterns.len());
-        for path in &pattern.patterns {
-            if needs_group(&path.path.node) {
-                patterns.push(self.plan_group_path(path, ValueFilter::Always)?);
-                continue;
-            }
-            let planned = self.plan_graph_path_pattern(path)?;
-            patterns.push(self.plan_path(vec![MatchElement::Pattern(
-                planned,
-                ValueFilter::Always,
-                mode,
-            )])?);
+        for (path, prefix) in pattern.patterns.iter().zip(&prefixes) {
+            patterns.push(self.plan_path_pattern(path, prefix, ValueFilter::Always)?);
         }
         Ok(PathPatternMatch::Graph(GraphPatternMatch::new(
             patterns, filter, match_mode,
         )))
+    }
+
+    /// Plans one path pattern under its effective prefix, with `filter` as its WHERE.
+    fn plan_path_pattern(
+        &mut self,
+        path: &ast::GraphPathPattern,
+        prefix: &EffectivePrefix<'_>,
+        filter: ValueFilter,
+    ) -> Result<PathPatternMatch> {
+        if prefix.unsupported {
+            return Err(nyi("Unsupported MATCH path prefix"));
+        }
+        // A path variable changes nothing in the pattern's plan: the match binds it to the
+        // path the pattern finds.
+        let outer = plan_path_mode(prefix.mode)?;
+        let inner = plan_path_mode(prefix.inner)?;
+        // Under KEEP, the path pattern's own mode applies inside KEEP's (§10.4 SR 6b v). When
+        // one mode implies the other, the stronger one stands for both.
+        let (mode, nested) = match both_modes(outer, inner) {
+            Some(mode) => (mode, None),
+            None => (outer, Some(inner)),
+        };
+        if let Some(search) = prefix.search {
+            let search = plan_search_prefix(search)?;
+            let group = self.plan_group_path(path, mode, nested, filter)?;
+            return Ok(PathPatternMatch::Selective(search, group));
+        }
+        if nested.is_some() || needs_group(&path.path.node) {
+            let group = self.plan_group_path(path, mode, nested, filter)?;
+            return Ok(PathPatternMatch::Group(group));
+        }
+        let planned = self.plan_graph_match_path_pattern(&path.path, mode)?;
+        self.plan_path(vec![MatchElement::Pattern(planned, filter, mode)])
     }
 
     /// Plans the elements of one path pattern as one path.
@@ -263,34 +292,16 @@ where
         self.plan(expanded)
     }
 
-    fn plan_graph_path_pattern(
-        &mut self,
-        pattern: &ast::GraphPathPattern,
-    ) -> Result<Vec<MatchElement>> {
-        let (mode, prefix) = match &pattern.prefix {
-            None => (None, None),
-            Some(GraphPathPrefix::Mode(mode)) => (Some(mode), None),
-            Some(GraphPathPrefix::Search(prefix, mode)) => (mode.as_ref(), Some(prefix)),
-            _ => return Err(nyi("Unsupported MATCH path prefix")),
-        };
-        if prefix.is_some() {
-            not_yet_implemented_result!("MATCH pattern SEARCH prefix are not yet supported.");
-        }
-        // A path variable changes nothing in the pattern's plan: the match binds it to the
-        // path the pattern finds.
-
-        let elts = self.plan_graph_match_path_pattern(&pattern.path, mode)?;
-        let mode = plan_path_mode(mode)?;
-        Ok(vec![MatchElement::Pattern(elts, ValueFilter::Always, mode)])
-    }
-
     fn plan_graph_subpath_pattern(
         &mut self,
         pattern: &ast::GraphPathSubPattern,
-        mode: Option<&ast::GraphPathMode>,
+        mode: PathMode,
     ) -> Result<Vec<MatchElement>> {
         // override mode if supplied in sub-path
-        let mode = pattern.mode.as_ref().or(mode);
+        let mode = match &pattern.mode {
+            Some(own) => plan_path_mode(Some(own))?,
+            None => mode,
+        };
 
         if pattern.variable.is_some() {
             not_yet_implemented_result!("subpath variables `(q = ...)` (SQL/PGQ feature G048)");
@@ -299,14 +310,13 @@ where
         let filter = self.filter(pattern.where_clause.as_deref())?;
 
         let elts = self.plan_graph_match_path_pattern(&pattern.path, mode)?;
-        let mode = plan_path_mode(mode)?;
         Ok(vec![MatchElement::Pattern(elts, filter, mode)])
     }
 
     fn plan_graph_match_path_pattern(
         &mut self,
         pattern: &ast::GraphMatchPathPattern,
-        mode: Option<&ast::GraphPathMode>,
+        mode: PathMode,
     ) -> Result<Vec<MatchElement>> {
         match pattern {
             ast::GraphMatchPathPattern::Path(path) => {
@@ -387,31 +397,28 @@ where
         Ok(vec![MatchElement::Edge(direction, edge_match)])
     }
 
-    /// Plans a path pattern with a quantifier, or with a path mode on a part of it, as a tree
-    /// of groups (SQL/PGQ §10.6, §10.7). `filter` is its WHERE, after the path is matched.
+    /// Plans a path pattern with a quantifier, a path mode on a part of it, or a search prefix,
+    /// as a tree of groups (SQL/PGQ §10.6, §10.7). `mode` is the root's path mode, and
+    /// `nested` a path mode for a parenthesized scope around all of it. `filter` is its WHERE,
+    /// after the path is matched.
     fn plan_group_path(
         &mut self,
         pattern: &ast::GraphPathPattern,
+        mode: PathMode,
+        nested: Option<PathMode>,
         filter: ValueFilter,
-    ) -> Result<PathPatternMatch> {
-        let mode = match &pattern.prefix {
-            None => None,
-            Some(GraphPathPrefix::Mode(mode)) => Some(mode),
-            Some(GraphPathPrefix::Search(..)) => {
-                not_yet_implemented_result!("MATCH pattern SEARCH prefix are not yet supported.");
-            }
-            _ => return Err(nyi("Unsupported MATCH path prefix")),
-        };
-        // A path variable changes nothing in the pattern's plan: the match binds it to the
-        // path the pattern finds.
-        let elements = self.group_elements(&pattern.path.node)?;
+    ) -> Result<PathGroup> {
+        let mut elements = self.group_elements(&pattern.path.node)?;
+        if let Some(nested) = nested {
+            elements = vec![PathElement::Group(Box::new(PathGroup::new(
+                self.normalize_group(elements, false)?,
+                nested,
+                ValueFilter::Always,
+                None,
+            )))];
+        }
         let elements = self.normalize_group(elements, true)?;
-        Ok(PathPatternMatch::Group(PathGroup::new(
-            elements,
-            plan_path_mode(mode)?,
-            filter,
-            None,
-        )))
+        Ok(PathGroup::new(elements, mode, filter, None))
     }
 
     /// The parts of `pattern`, as written, for a group.
@@ -685,6 +692,39 @@ fn merge_adjacent(node: &mut NodeMatch, next: NodeMatch) -> Result<()> {
     };
     node.spec.filter.extend(next.spec.filter);
     Ok(())
+}
+
+/// The one path mode that means both `outer` and `inner` hold, if there is one. A walk
+/// restricts nothing, and an acyclic path is also a trail and a simple path. A trail need not
+/// be simple, and a simple path need not be a trail, as `(a) -[e]- (b) -[e]- (a)` shows.
+fn both_modes(outer: PathMode, inner: PathMode) -> Option<PathMode> {
+    match (outer, inner) {
+        (PathMode::Walk, mode) | (mode, PathMode::Walk) => Some(mode),
+        (a, b) if a == b => Some(a),
+        (PathMode::Acyclic, _) | (_, PathMode::Acyclic) => Some(PathMode::Acyclic),
+        _ => None,
+    }
+}
+
+/// A search prefix other than `ALL` in its normal form (SQL/PGQ §10.5 SR 2).
+fn plan_search_prefix(prefix: &ast::GraphPathSearchPrefix) -> Result<SearchPrefix> {
+    use ast::GraphPathSearchPrefix as S;
+    let one = NonZeroU32::MIN;
+    let (kind, count) = match prefix {
+        S::Any => (SearchKind::Any, one),
+        S::AnyK(k) => (SearchKind::Any, *k),
+        S::AnyShortest => (SearchKind::ShortestPaths, one),
+        S::ShortestK(k) => (SearchKind::ShortestPaths, *k),
+        S::AllShortest => (SearchKind::ShortestGroups, one),
+        S::ShortestKGroup(k) => (SearchKind::ShortestGroups, k.unwrap_or(one)),
+        S::All => {
+            return Err(AstTransformError::IllegalState(
+                "ALL planned as a selective search prefix".into(),
+            ))
+        }
+        _ => return Err(nyi("Unsupported MATCH search prefix")),
+    };
+    Ok(SearchPrefix::new(kind, count))
 }
 
 fn plan_path_mode(mode: Option<&ast::GraphPathMode>) -> Result<PathMode> {
