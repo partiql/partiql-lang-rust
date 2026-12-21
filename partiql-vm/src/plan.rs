@@ -1359,6 +1359,8 @@ fn copy_value_ref_to_bank<'a>(value: ValueRef<'_>, bank: &'a Arena) -> ValueRef<
             let copied_name = unsafe { std::str::from_utf8_unchecked(name_bytes) };
             ValueRef::Variant(copied_bytes, copied_name)
         }
+        // The bank keeps its own `Arc`, so the copy outlives the arena it came from
+        ValueRef::Graph(g) => ValueRef::Graph(bank.alloc_graph(g.to_handle())),
     }
 }
 

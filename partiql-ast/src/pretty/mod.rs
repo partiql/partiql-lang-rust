@@ -932,6 +932,9 @@ impl PrettyDoc for JsonExpr {
     {
         match self {
             JsonExpr::Parse(parse) => parse.pretty_doc(arena),
+            JsonExpr::Value(value) => value.pretty_doc(arena),
+            JsonExpr::Query(query) => query.pretty_doc(arena),
+            JsonExpr::Exists(exists) => exists.pretty_doc(arena),
         }
     }
 }
@@ -953,6 +956,153 @@ impl PrettyDoc for JsonParse {
             .append(inner.nest(PRETTY_INDENT_MINOR_NEST))
             .append(arena.text(")"))
             .group()
+    }
+}
+
+/// `name(` the parts, separated by spaces, `)`.
+fn pretty_json_operator<'b, D, A>(
+    name: &'static str,
+    parts: Vec<DocBuilder<'b, D, A>>,
+    arena: &'b D,
+) -> DocBuilder<'b, D, A>
+where
+    D: DocAllocator<'b, A>,
+    D::Doc: Clone,
+    A: Clone,
+{
+    let inner = arena.intersperse(parts, arena.text(" "));
+    arena
+        .text(name)
+        .append(arena.text("("))
+        .append(inner.nest(PRETTY_INDENT_MINOR_NEST))
+        .append(arena.text(")"))
+        .group()
+}
+
+impl JsonApiCommon {
+    /// The input, `FORMAT JSON`, the path and the `PASSING` clause, as parts separated by spaces.
+    fn pretty_parts<'b, D, A>(&'b self, arena: &'b D) -> Vec<DocBuilder<'b, D, A>>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let mut input = self.input.pretty_doc(arena);
+        if self.input_format_json {
+            input = input.append(arena.text(" FORMAT JSON"));
+        }
+        let mut parts = vec![input.append(arena.text(",")), self.path.pretty_doc(arena)];
+        if !self.passing.is_empty() {
+            let args = self.passing.iter().map(|p| {
+                let mut value = p.value.pretty_doc(arena);
+                if p.format_json {
+                    value = value.append(arena.text(" FORMAT JSON"));
+                }
+                value
+                    .append(arena.text(" AS "))
+                    .append(p.name.pretty_doc(arena))
+            });
+            parts.push(
+                arena
+                    .text("PASSING ")
+                    .append(arena.intersperse(args, arena.text(", "))),
+            );
+        }
+        parts
+    }
+}
+
+impl PrettyDoc for JsonValue {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let mut parts = self.common.pretty_parts(arena);
+        if let Some(ty) = &self.returning {
+            parts.push(arena.text("RETURNING ").append(ty.pretty_doc(arena)));
+        }
+        let behavior = |b: &'b JsonValueBehavior, on: &'static str| match b {
+            JsonValueBehavior::Error => arena.text("ERROR").append(arena.text(on)),
+            JsonValueBehavior::Null => arena.text("NULL").append(arena.text(on)),
+            JsonValueBehavior::Default(e) => arena
+                .text("DEFAULT ")
+                .append(e.pretty_doc(arena))
+                .append(arena.text(on)),
+        };
+        if let Some(b) = &self.on_empty {
+            parts.push(behavior(b, " ON EMPTY"));
+        }
+        if let Some(b) = &self.on_error {
+            parts.push(behavior(b, " ON ERROR"));
+        }
+        pretty_json_operator("JSON_VALUE", parts, arena)
+    }
+}
+
+impl PrettyDoc for JsonQuery {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let mut parts = self.common.pretty_parts(arena);
+        if let Some(ty) = &self.returning {
+            let mut returning = arena.text("RETURNING ").append(ty.pretty_doc(arena));
+            if self.returning_format_json {
+                returning = returning.append(arena.text(" FORMAT JSON"));
+            }
+            parts.push(returning);
+        }
+        if let Some(w) = self.wrapper {
+            parts.push(arena.text(match w {
+                JsonWrapper::Without => "WITHOUT WRAPPER",
+                JsonWrapper::Conditional => "WITH CONDITIONAL WRAPPER",
+                JsonWrapper::Unconditional => "WITH UNCONDITIONAL WRAPPER",
+            }));
+        }
+        if let Some(q) = self.quotes {
+            parts.push(arena.text(match q {
+                JsonQuotes::Keep => "KEEP QUOTES",
+                JsonQuotes::Omit => "OMIT QUOTES",
+            }));
+        }
+        let behavior = |b: JsonQueryBehavior| match b {
+            JsonQueryBehavior::Error => "ERROR",
+            JsonQueryBehavior::Null => "NULL",
+            JsonQueryBehavior::EmptyArray => "EMPTY ARRAY",
+            JsonQueryBehavior::EmptyObject => "EMPTY OBJECT",
+        };
+        if let Some(b) = self.on_empty {
+            parts.push(arena.text(behavior(b)).append(arena.text(" ON EMPTY")));
+        }
+        if let Some(b) = self.on_error {
+            parts.push(arena.text(behavior(b)).append(arena.text(" ON ERROR")));
+        }
+        pretty_json_operator("JSON_QUERY", parts, arena)
+    }
+}
+
+impl PrettyDoc for JsonExists {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let mut parts = self.common.pretty_parts(arena);
+        if let Some(b) = self.on_error {
+            let b = match b {
+                JsonExistsBehavior::True => "TRUE",
+                JsonExistsBehavior::False => "FALSE",
+                JsonExistsBehavior::Unknown => "UNKNOWN",
+                JsonExistsBehavior::Error => "ERROR",
+            };
+            parts.push(arena.text(b).append(arena.text(" ON ERROR")));
+        }
+        pretty_json_operator("JSON_EXISTS", parts, arena)
     }
 }
 
@@ -1258,12 +1408,22 @@ impl PrettyDoc for Call {
         D::Doc: Clone,
         A: Clone,
     {
-        // An unquoted `json(x)` with one argument parses as the `JSON(...)` operator.
-        let shadowed =
-            matches!(self.args.as_slice(), [arg] if !matches!(arg.node, CallArg::Star()));
+        // An unquoted `json(x)` with one argument parses as the `JSON(...)` operator, and an
+        // unquoted query operator name with two arguments, the second a string literal, as that
+        // operator.
+        let shadowed = if self.func_name.value.eq_ignore_ascii_case("json") {
+            matches!(self.args.as_slice(), [arg] if !matches!(arg.node, CallArg::Star()))
+        } else {
+            matches!(self.args.as_slice(), [_, path]
+                if matches!(&path.node, CallArg::Positional(e)
+                    if matches!(&**e, Expr::Lit(l) if matches!(l.node, Lit::CharStringLit(_)))))
+        };
         pretty_call(&self.func_name, &self.args, shadowed, arena)
     }
 }
+
+/// The function names a JSON operator can shadow.
+const SHADOWED_NAMES: [&str; 4] = ["json", "json_value", "json_query", "json_exists"];
 
 /// `name(args)`. With `shadowed`, a case-insensitive name `json` prints as `"json"`, which
 /// reads back as a call rather than as the `JSON(...)` operator. The name comes back
@@ -1282,9 +1442,12 @@ where
 {
     let quote = shadowed
         && func_name.case == CaseSensitivity::CaseInsensitive
-        && func_name.value.eq_ignore_ascii_case("json");
+        && SHADOWED_NAMES
+            .iter()
+            .any(|n| func_name.value.eq_ignore_ascii_case(n));
+    let lower = func_name.value.to_ascii_lowercase();
     let name = if quote {
-        arena.text("\"json\"")
+        arena.text(format!("\"{lower}\""))
     } else {
         func_name.pretty_doc(arena)
     };

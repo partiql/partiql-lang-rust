@@ -1,5 +1,6 @@
 // Public types
 mod datetime;
+mod graph;
 mod register_reader;
 mod shape;
 mod value_owned;
@@ -12,6 +13,8 @@ pub(crate) mod variant;
 // Public exports
 pub(crate) use datetime::days_in_month;
 pub use datetime::{Date, Offset, Time, Timestamp, MAX_PRECISION};
+pub(crate) use graph::GraphRef;
+pub use graph::{GraphHandle, VmGraph};
 pub use register_reader::RegisterReader;
 pub use shape::{FieldName, FieldShape, PhysicalType, RowShape, Shape};
 pub(crate) use value_owned::{TupleFieldOwned, TupleOwned, ValueOwned};

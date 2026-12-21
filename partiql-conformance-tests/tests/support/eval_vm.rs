@@ -11,7 +11,7 @@ use partiql_vm::source::{
     BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
     RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType, ValueWriter,
 };
-use partiql_vm::value::{RegisterReader, RowShape, Shape, ValueType, ValueView};
+use partiql_vm::value::{RegisterReader, RowShape, Shape, ValueType, ValueView, VmGraph};
 use partiql_vm::{
     CompilationCatalog, CompilationContext, EngineError, ExecutionCatalog, ExecutionContext,
     ExecutionResult, PartiQLVM, PlanCompiler,
@@ -167,6 +167,13 @@ fn view_to_value(view: &mut ValueView<'_>) -> Value {
                 partiql_value::Variant::new(bytes.to_vec(), type_tag).expect("variant decode");
             Value::from(variant)
         }
+        ValueType::Graph => {
+            let graph = view.get_graph().unwrap();
+            let graph = graph.as_value().expect("a graph value").to_simple();
+            let graph = graph.expect("a graph partiql-value holds");
+            Value::from(partiql_value::Graph::Simple(std::rc::Rc::new(graph)))
+        }
+        other => panic!("a value of type {other:?}"),
     }
 }
 
@@ -298,7 +305,16 @@ fn write_value_to_slot(
             None => Err(unsupported_datetime(dt)),
         },
         Value::Interval(i) => writer.write_interval(slot, **i),
+        Value::Graph(g) => writer.write_graph(slot, vm_graph(g)?),
         _ => writer.write_null(slot),
+    }
+}
+
+/// A `partiql_value` graph as the VM holds it, sharing its topology.
+fn vm_graph(graph: &partiql_value::Graph) -> partiql_vm::Result<std::sync::Arc<VmGraph>> {
+    match graph {
+        partiql_value::Graph::Simple(g) => VmGraph::try_from_simple(g),
+        _ => Err(EngineError::NotImplemented),
     }
 }
 
@@ -428,6 +444,7 @@ fn write_nested_value(vw: &mut ValueWriter<'_, '_>, value: &Value) -> partiql_vm
             None => Err(unsupported_datetime(dt)),
         },
         Value::Interval(i) => vw.put_interval(**i),
+        Value::Graph(g) => vw.put_graph(vm_graph(g)?),
         _ => vw.put_null(),
     }
 }

@@ -137,9 +137,9 @@ fn partiql_encoded_error_inside_container() {
         "{a: [$time::{hour: 1, minute: 2, bogus: 3}, 7], b: 8}",
         "$bag::[[$interval_dt::{days: 1, hours: sym}, 7], 8]",
         "$graph::{nodes: [{id: n1, labels: [\"a\", 1]}], edges: []}",
-        // valid Ion of the wrong shape, which the decoder reports as an `IonReaderError`
         "$graph::{nodes: [{id: a}], edges: [{id: e, ends: ()}]}",
         "$graph::{nodes: [{id: a}], edges: [{id: e, ends: (a ->)}]}",
+        // valid Ion of the wrong shape, which the decoder reports as an `IonReaderError`
         "{a: [{b: $0}, 7], c: 8}",
         "[1, {$0: 2}, 7]",
     ] {
@@ -241,10 +241,7 @@ fn bad_ion_after_a_decode_error_ends_the_stream() {
 #[test]
 fn reader_error_for_valid_ion_recovers() {
     for (encoding, bad) in [
-        (
-            Encoding::PartiqlEncodedAsIon,
-            "$graph::{nodes: [{id: a}], edges: [{id: e, ends: ()}]}",
-        ),
+        (Encoding::PartiqlEncodedAsIon, "{a: [{b: $0}, 7], c: 8}"),
         (Encoding::Ion, "{a: [{b: $0}, 7], c: 8}"),
         (Encoding::Ion, "$0"),
     ] {

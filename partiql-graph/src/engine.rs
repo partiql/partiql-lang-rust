@@ -24,6 +24,20 @@ pub struct Stop;
 /// The steps found from one node: each edge and the node at its other end.
 pub type Steps<GT> = Vec<(<GT as GraphTypes>::EdgeId, <GT as GraphTypes>::NodeId)>;
 
+/// The work of reading one step of a node's adjacency, which [`GraphExpand::expand`] charges
+/// for each step it reads, and [`GraphExpand::count_steps`] for each step it counts.
+pub(crate) const STEP_READ_COST: usize = 1;
+
+/// The work per node of [`GraphExpand::count_two_steps`]: one unit for the node, and one for
+/// each of the two step counts it reads.
+pub(crate) const TWO_STEP_COUNT_COST: usize = 3;
+
+/// The work of keeping a path of `edges` edges, which a series charges for each path it keeps
+/// or counts, as the path is copied.
+pub(crate) fn kept_path_cost(edges: usize) -> usize {
+    edges.saturating_add(1)
+}
+
 /// A trait to find path heads and to extend paths one step at a time.
 pub trait GraphExpand<GT: GraphTypes> {
     /// The nodes that match `spec`, in node order. Each node tested, and each node kept as a
@@ -33,6 +47,12 @@ pub trait GraphExpand<GT: GraphTypes> {
     /// The steps from `from` that match `step`: its direction, its edge filter, its right-hand
     /// node filter and its triple filter. `from` already matches the left-hand node filter.
     /// Each step read from the graph spends one unit of work.
+    ///
+    /// Each `(edge, node)` step is returned at most once: a directed self-loop that `step`
+    /// matches in both directions, and an undirected self-loop, are one step each. A series of
+    /// steps then yields each path once, which lets
+    /// [`GraphEvaluator::count_rows`](crate::evaluator::GraphEvaluator::count_rows) count paths
+    /// without keeping them in a set.
     fn expand(&self, from: &GT::NodeId, step: &TripleStepMatch<GT>) -> Result<Steps<GT>, Stop>;
 
     /// Spends `units` units of work, for paths kept and join rows.
@@ -70,7 +90,8 @@ pub trait GraphExpand<GT: GraphTypes> {
     /// WHERE on its edge, its right-hand node or the triple, no right-hand node label, one
     /// direction, and a named label or none on the edge. It charges in one go what
     /// [`Self::expand`] charges for them, one unit per step read, plus `kept` units per step,
-    /// what the caller charges per kept path.
+    /// what the caller charges per kept path. The count is the number of steps
+    /// [`Self::expand`] returns, so it follows the same one-step-per-edge rule.
     ///
     /// `None`, with nothing charged, when `step` has a test to run or the charge does not fit
     /// in the budget. The caller then expands one step at a time, so that it stops at the same
@@ -80,6 +101,28 @@ pub trait GraphExpand<GT: GraphTypes> {
         _from: &GT::NodeId,
         _step: &TripleStepMatch<GT>,
         _kept: usize,
+    ) -> Option<Result<usize, Stop>> {
+        None
+    }
+
+    /// The number of paths of `first` then `second` from every node, counted per middle node
+    /// as the product of its two step counts, when nothing but the middle node's label is
+    /// tested: `head` has no label and no WHERE, each step has one direction and a label of
+    /// the graph or none on its edge, no WHERE on its edge, its right-hand node or the triple,
+    /// and the last node has no label. No path is built and no step is read.
+    ///
+    /// It charges the work it does, not the work of the paths it counts: one unit per node,
+    /// and one for each of the two step counts it reads per node. It records each node as
+    /// tested. A sum that does not fit in a `usize` stops as too large.
+    ///
+    /// `None`, with nothing charged, when something else is tested, or when the charge of
+    /// three units per node does not fit in a `usize`. The caller then matches the steps one
+    /// at a time.
+    fn count_two_steps(
+        &self,
+        _head: &NodeMatch<GT>,
+        _first: &TripleStepMatch<GT>,
+        _second: &TripleStepMatch<GT>,
     ) -> Option<Result<usize, Stop>> {
         None
     }
