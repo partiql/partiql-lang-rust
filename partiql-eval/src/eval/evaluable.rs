@@ -151,12 +151,18 @@ impl Evaluable for EvalScan {
 /// that is not NULL or MISSING, as `COUNT(*)` plans. It gives the one row the two operators
 /// give, records the same errors and does the same graph work, but counts the matches instead
 /// of building a row for each.
+///
+/// It gives its row also after an error. It relies on being evaluated directly by `EvalPlan`,
+/// which checks for errors after each operator it evaluates, as it would have after the scan,
+/// and stops there with the errors recorded so far, so the row is not read. That holds because
+/// planning fuses only a scan and a `GROUP BY` joined by a plan flow, and only `EvalPlan`
+/// evaluates plan flows. An operator that evaluates its own inputs, such as a join's `left`
+/// and `right`, holds them inline, so it never holds a fused count.
 #[derive(Debug)]
 pub(crate) struct EvalGraphCount {
     pub(crate) source: GraphCountSource,
     /// The name of each `COUNT`, in order.
     pub(crate) names: Vec<String>,
-    pub(crate) strict: bool,
 }
 
 /// What [`EvalGraphCount`] scans.
@@ -192,11 +198,6 @@ impl Evaluable for EvalGraphCount {
                     .count(),
             };
             rows = rows.saturating_add(found);
-        }
-        // The plan stops between the scan and the `GROUP BY` on these errors (`EvalPlan`), with
-        // the errors recorded so far.
-        if ctx.has_errors() && (self.strict || ctx.has_fatal_error()) {
-            return Missing;
         }
         // The `GROUP BY`: one group, even when empty, in which each `COUNT` counts every row.
         let count = Value::from(i64::try_from(rows).unwrap_or(i64::MAX));

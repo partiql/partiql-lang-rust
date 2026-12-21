@@ -7,6 +7,8 @@ use partiql_json_item::JsonItem;
 use partiql_json_item::{JsonDecimal, JsonKind, JsonScalar, JsonView};
 use serde_json::{Map, Value};
 
+pub mod eval;
+
 /// Renders an item as PLK's `JsonTextParserTest.render` does, with each scalar's PartiQL type. A DOUBLE shows
 /// Java's `Double.toString` when `java_doubles` is set, else its bits, as the golden file does.
 pub fn render(v: JsonView<'_>, java_doubles: bool) -> String {
@@ -63,7 +65,7 @@ fn render_into(v: JsonView<'_>, java_doubles: bool, out: &mut String) {
 }
 
 /// `BigDecimal.toPlainString`.
-fn plain_decimal(d: &JsonDecimal<'_>) -> String {
+pub fn plain_decimal(d: &JsonDecimal<'_>) -> String {
     let (neg, digits, scale) = match d {
         JsonDecimal::Small {
             mantissa, scale, ..
