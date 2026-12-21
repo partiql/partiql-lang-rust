@@ -1027,6 +1027,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_family = "wasm",
+        ignore = "needs a thread with a small stack; wasm32 has no threads"
+    )]
     fn deep_values_do_not_overflow_the_stack() {
         for wrap in [in_bag, in_list, in_tuple] {
             // A stack overflow aborts the whole test process rather than panicking, so a

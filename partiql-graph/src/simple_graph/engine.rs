@@ -1,4 +1,6 @@
-use crate::engine::{GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop};
+use crate::engine::{
+    GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop, STEP_READ_COST, TWO_STEP_COUNT_COST,
+};
 use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
 
@@ -120,14 +122,19 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
         self.stop(StopReason::Limit { pattern, patterns })
     }
 
+    /// The work of evaluating one WHERE with no group bound: it binds every declared
+    /// variable, so it costs one unit for each, and at least one.
+    fn where_units(&self) -> usize {
+        self.declared.max(1)
+    }
+
     /// Whether every expression of a WHERE clause is true for the elements in `bound`.
     fn filter_matches<'n>(
         &'n self,
         exprs: &[FilterId],
         bound: impl IntoIterator<Item = (&'n str, GElemRef)>,
     ) -> bool {
-        // Evaluating a WHERE binds every declared variable, so it costs one unit for each.
-        if self.charge(self.declared.max(1)).is_err() {
+        if self.charge(self.where_units()).is_err() {
             return false;
         }
         let singles: SmallVec<[(&str, GElemRef); 4]> = bound.into_iter().collect();
@@ -230,9 +237,26 @@ impl GraphAccess<SimpleGraphTypes> for SimpleGraph {
     }
 }
 
+/// Whether [`GraphExpand::expand`] evaluates no WHERE for `step`: none on its edge, its
+/// right-hand node or the triple. It leaves out the label tests, which evaluate nothing. Keep it
+/// in step with the tests `expand` runs on each step it reads.
+fn no_where(step: &TripleStepMatch<SimpleGraphTypes>) -> bool {
+    let TripleStepMatch {
+        spec: TripleStepFilter { triple, .. },
+        filter,
+        ..
+    } = step;
+    [filter, &triple.e.filter, &triple.rhs.filter]
+        .into_iter()
+        .all(|f| matches!(f, ValueFilter::Always))
+}
+
 impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     fn heads(&self, spec: &NodeMatch<SimpleGraphTypes>) -> Result<Vec<GNodeId>, Stop> {
         let NodeMatch { binder, spec } = spec;
+        if let Some(heads) = self.seeded_heads(binder, spec) {
+            return heads;
+        }
         let mut heads = vec![];
         for node in self.graph.topology().nodes() {
             MatchStats::add(&self.stats.nodes_tested, 1);
@@ -282,7 +306,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             };
             for step in steps {
                 MatchStats::add(&self.stats.steps_read, 1);
-                self.charge(1)?;
+                self.charge(STEP_READ_COST)?;
                 // A directed self-loop is in both `Out` and `In`; yield it once.
                 if adjacent == Adjacent::In && out && step.other == *from {
                     continue;
@@ -292,6 +316,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
                     e: step.edge,
                     rhs: step.other,
                 };
+                // `no_where` lists the WHEREs of these tests; keep the two in step.
                 if self.edge_matches(&binders.1, &triple.e, &step.edge)
                     && self.node_matches(&binders.2, &triple.rhs, &step.other)
                     && self.triple_value_matches(binders, filter, &candidate)
@@ -370,15 +395,9 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     ) -> Option<Result<usize, Stop>> {
         let TripleStepMatch {
             spec: TripleStepFilter { dir, triple },
-            filter,
             ..
         } = step;
-        let untested = |f: &ValueFilter| matches!(f, ValueFilter::Always);
-        if !untested(filter)
-            || !untested(&triple.e.filter)
-            || !untested(&triple.rhs.filter)
-            || !matches!(triple.rhs.label, LabelFilter::Always)
-        {
+        if !no_where(step) || !matches!(triple.rhs.label, LabelFilter::Always) {
             return None;
         }
         // One direction, so `expand` skips no directed self-loop.
@@ -395,12 +414,93 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             LabelFilter::Named(label) => self.index().labeled_steps(*from, adjacent, *label).len(),
             _ => return None,
         };
-        let units = steps.checked_mul(kept.checked_add(1)?)?;
+        let units = steps.checked_mul(kept.checked_add(STEP_READ_COST)?)?;
         if self.stopped.get().is_some() || !self.fits(units) {
             return None;
         }
         MatchStats::add(&self.stats.steps_read, steps);
         Some(self.charge(units).map(|()| steps))
+    }
+
+    fn count_two_steps(
+        &self,
+        head: &NodeMatch<SimpleGraphTypes>,
+        first: &TripleStepMatch<SimpleGraphTypes>,
+        second: &TripleStepMatch<SimpleGraphTypes>,
+    ) -> Option<Result<usize, Stop>> {
+        // `second.spec.triple.lhs` is never read: a series tests each step's left-hand node
+        // only for its first step, as the head, and later steps start from a node the step
+        // before has already tested through its right-hand node (see `expand`). So the middle
+        // node's tests are all on `first.spec.triple.rhs`.
+        if !matches!(head.spec.label, LabelFilter::Always)
+            || !matches!(head.spec.filter, ValueFilter::Always)
+            || !no_where(first)
+            || !no_where(second)
+            || !matches!(second.spec.triple.rhs.label, LabelFilter::Always)
+        {
+            return None;
+        }
+        // One direction each, so no directed self-loop is skipped. The paths that reach a
+        // middle node `m` through `first` are its steps in the opposite slot: a step from `a`
+        // to `m` is listed at `m` once, with `a` at its other end.
+        let into = match first.spec.dir {
+            DirectionFilter::R => Adjacent::In,
+            DirectionFilter::L => Adjacent::Out,
+            DirectionFilter::U => Adjacent::Undirected,
+            _ => return None,
+        };
+        let onward = match second.spec.dir {
+            DirectionFilter::R => Adjacent::Out,
+            DirectionFilter::L => Adjacent::In,
+            DirectionFilter::U => Adjacent::Undirected,
+            _ => return None,
+        };
+        for label in [&first.spec.triple.e.label, &second.spec.triple.e.label] {
+            // A label the graph does not have matches nothing, which matching finds at once.
+            if !matches!(label, LabelFilter::Always | LabelFilter::Named(_)) {
+                return None;
+            }
+        }
+        let steps = |node: GNodeId, adjacent: Adjacent, label: &LabelFilter<SimpleGraphTypes>| {
+            match label {
+                LabelFilter::Named(label) => {
+                    self.index().labeled_steps(node, adjacent, *label).len()
+                }
+                _ => self.index().steps(node, adjacent).len(),
+            }
+        };
+        // One unit per node, and one per step count read: the work done, not the work of the
+        // paths counted. Unlike `count_steps`, which charges what matching charges and so gives
+        // way to matching when its charge does not fit, this charge is not matching's, so there
+        // is no unit of matching to stop at. It is made at once, and a budget it does not fit
+        // stops the count with the budget error.
+        let nodes = self.graph.topology().node_count();
+        let units = nodes.checked_mul(TWO_STEP_COUNT_COST)?;
+        MatchStats::add(&self.stats.nodes_tested, nodes);
+        if let Err(stop) = self.charge(units) {
+            return Some(Err(stop));
+        }
+        let middle = &first.spec.triple.rhs;
+        let mut total: usize = 0;
+        for m in self.graph.topology().nodes() {
+            // A label test evaluates nothing and charges nothing.
+            if !self.node_matches(&first.binders.2, middle, &m) {
+                continue;
+            }
+            let reached = steps(m, into, &first.spec.triple.e.label);
+            if reached == 0 {
+                continue;
+            }
+            let from = steps(m, onward, &second.spec.triple.e.label);
+            match reached
+                .checked_mul(from)
+                .and_then(|paths| total.checked_add(paths))
+            {
+                Some(sum) => total = sum,
+                None => return Some(Err(self.too_large())),
+            }
+        }
+        Some(Ok(total))
     }
 }
 
@@ -604,6 +704,66 @@ impl<H: GraphHost> SimpleGraphEngine<'_, H> {
             }
         }
     }
+
+    /// The heads of `spec` from the host's index ([`GraphHost::seed`]), with the results,
+    /// errors, counts and work of the scan in [`GraphExpand::heads`]. `None`, with nothing
+    /// done, when the head has a label or more than one WHERE, when the host has no index, or
+    /// when the scan's work might pass the limit, so that the scan runs and stops where it
+    /// always does.
+    fn seeded_heads(
+        &self,
+        binder: &BindSpec<SimpleGraphTypes>,
+        spec: &NodeFilter<SimpleGraphTypes>,
+    ) -> Option<Result<Vec<GNodeId>, Stop>> {
+        let NodeFilter {
+            label: LabelFilter::Always,
+            filter: ValueFilter::Filter(exprs),
+        } = spec
+        else {
+            return None;
+        };
+        let [filter] = exprs.as_ref() else {
+            return None;
+        };
+        // The scan charges one unit per node, one per variable for each WHERE (at least one),
+        // and one per node kept. Asking for the index only when that fits keeps a small
+        // budget from paying for an index build.
+        let nodes = self.graph.topology().node_count();
+        let per_where = self.where_units();
+        let tested = nodes.checked_mul(per_where.checked_add(1)?)?;
+        if !self.fits(tested) {
+            return None;
+        }
+        let found = {
+            let resolver = self.binder.borrow();
+            self.host.seed(resolver.resolve(&binder.0), *filter)?
+        };
+        // A list that breaks the contract, not strictly increasing or with a node the graph
+        // does not have, is not used: the scan runs instead.
+        let ordered =
+            found.windows(2).all(|w| w[0] < w[1]) && found.last().is_none_or(|n| n.index() < nodes);
+        if !ordered || !self.fits(tested.checked_add(found.len())?) {
+            return None;
+        }
+        // Every node is tested; the nodes not found cost their test and their WHERE at once,
+        // and each node found is tested as the scan tests it.
+        MatchStats::add(&self.stats.nodes_tested, nodes);
+        let others = (nodes - found.len()).saturating_mul(per_where);
+        if let Err(stop) = self.charge(nodes.saturating_add(others)) {
+            return Some(Err(stop));
+        }
+        let mut heads = Vec::with_capacity(found.len());
+        for node in found {
+            if self.node_matches(binder, spec, &node) {
+                MatchStats::add(&self.stats.paths, 1);
+                if let Err(stop) = self.charge(1) {
+                    return Some(Err(stop));
+                }
+                heads.push(node);
+            }
+        }
+        Some(Ok(heads))
+    }
 }
 
 #[cfg(test)]
@@ -611,6 +771,93 @@ mod tests {
     use super::*;
     use crate::test_host::TestHost;
     use partiql_value::GraphBuilder;
+
+    /// Ten nodes, and a WHERE true for nodes 3 and 7.
+    fn seeded_host(limit: usize, seeded: bool) -> TestHost {
+        let mut host = TestHost::new(limit);
+        host.declared = 2;
+        let filter = host.add(Box::new(
+            |singles, _| matches!(singles, [(_, GElemRef::Node(n))] if [3, 7].contains(&n.index())),
+        ));
+        if seeded {
+            host.seeds = vec![(
+                "a".to_string(),
+                filter,
+                vec![GNodeId::new(3), GNodeId::new(7)],
+            )];
+        }
+        host
+    }
+
+    fn heads_of(
+        host: &TestHost,
+        label: LabelFilter<StringGraphTypes>,
+    ) -> (Option<Vec<GNodeId>>, MatchStats) {
+        let mut g = GraphBuilder::new();
+        for i in 0..10 {
+            g = g.node(format!("n{i}"), ["A"], None);
+        }
+        let engine = SimpleGraphEngine::new(Rc::new(g.build().expect("graph")), host);
+        let spec = NodeMatch {
+            binder: engine.convert_binder(&BindSpec("a".to_string())),
+            spec: NodeFilter {
+                label: engine.convert_label_filter(&label),
+                filter: ValueFilter::Filter(Box::new([FilterId(0)])),
+            },
+        };
+        // A WHERE past the limit is false, and the stop is noted for the caller.
+        let heads = engine
+            .heads(&spec)
+            .ok()
+            .filter(|_| engine.stop_error().is_none());
+        (heads, engine.stats.clone())
+    }
+
+    #[test]
+    fn a_seeded_head_is_the_scan_at_every_limit() {
+        // The scan costs 10 tests, 10 WHEREs of 2 units and 2 kept nodes: 32 units.
+        let (heads, stats) = heads_of(&seeded_host(usize::MAX, false), LabelFilter::Always);
+        assert_eq!(heads, Some(vec![GNodeId::new(3), GNodeId::new(7)]));
+        assert_eq!(stats.work.get(), 32);
+        for limit in (0..=33).chain([usize::MAX]) {
+            for label in [LabelFilter::Always, LabelFilter::Named("A".to_string())] {
+                let scanned = heads_of(&seeded_host(limit, false), label.clone());
+                let seeded = heads_of(&seeded_host(limit, true), label);
+                assert_eq!(seeded.0, scanned.0, "limit {limit}");
+                assert_eq!(seeded.1.work.get(), scanned.1.work.get(), "limit {limit}");
+                assert_eq!(seeded.1.nodes_tested.get(), scanned.1.nodes_tested.get());
+                assert_eq!(seeded.1.paths.get(), scanned.1.paths.get());
+            }
+        }
+    }
+
+    #[test]
+    fn a_seed_is_read_only_for_its_variable_and_within_the_limit() {
+        let mut host = seeded_host(usize::MAX, true);
+        // A seed that is wrong for `a` shows whether it was read.
+        host.seeds[0].0 = "b".to_string();
+        host.seeds.push(("b".to_string(), FilterId(0), vec![]));
+        let (heads, _) = heads_of(&host, LabelFilter::Always);
+        assert_eq!(heads, Some(vec![GNodeId::new(3), GNodeId::new(7)]));
+        // The same wrong seed for `a` is read, when the scan's work fits.
+        host.seeds[0].0 = "a".to_string();
+        host.seeds[0].2 = vec![GNodeId::new(7)];
+        let (heads, _) = heads_of(&host, LabelFilter::Always);
+        assert_eq!(heads, Some(vec![GNodeId::new(7)]));
+        host.limit = 30;
+        let (heads, _) = heads_of(&host, LabelFilter::Always);
+        assert_eq!(heads, None);
+    }
+
+    #[test]
+    fn a_seed_out_of_order_or_out_of_range_is_not_used() {
+        for wrong in [vec![3, 3], vec![7, 3], vec![3, 10]] {
+            let mut host = seeded_host(usize::MAX, true);
+            host.seeds[0].2 = wrong.into_iter().map(GNodeId::new).collect();
+            let (heads, _) = heads_of(&host, LabelFilter::Always);
+            assert_eq!(heads, Some(vec![GNodeId::new(3), GNodeId::new(7)]));
+        }
+    }
 
     #[test]
     fn a_pattern_too_large_to_join_is_reported() {

@@ -77,6 +77,17 @@ pub enum AstTransformError {
         expected: Vec<&'static str>,
     },
 
+    /// A JSON operator that lowering refuses, with partiql-lang-kotlin's error code (EXPERIMENTAL), such as
+    /// `FEATURE_NOT_SUPPORTED` for `ERROR ON ERROR` or `INVALID_JSON_PATH` for a bad path. `operator` names the
+    /// operator, as in [`AstTransformError::JsonTypeUnexpected`]. The message names the cause, never row data or
+    /// a literal's text.
+    #[error("{code}: {message}")]
+    Json {
+        operator: &'static str,
+        code: partiql_json::JsonErrorCode,
+        message: String,
+    },
+
     /// Some other error; likely from a plugin
     #[error(transparent)]
     Other(Box<dyn Error>),

@@ -62,6 +62,12 @@ pub enum JsonErrorCode {
     /// A string that isn't a value of the cast's type.
     InvalidCharValueForCast,
     FunctionTypeMismatch,
+    /// A path that is not a `<JSON path expression>`, or that is not a character string literal.
+    InvalidJsonPath,
+    /// An operand of a type the operator doesn't take. Lowering reports it as
+    /// `AstTransformError::JsonTypeUnexpected`, with the types; this code is for errors raised when a query runs,
+    /// such as a context item that is neither a string nor JSON.
+    TypeUnexpected,
 }
 
 impl JsonErrorCode {
@@ -77,6 +83,8 @@ impl JsonErrorCode {
             JsonErrorCode::UndefinedCast => "UNDEFINED_CAST",
             JsonErrorCode::InvalidCharValueForCast => "INVALID_CHAR_VALUE_FOR_CAST",
             JsonErrorCode::FunctionTypeMismatch => "FUNCTION_TYPE_MISMATCH",
+            JsonErrorCode::InvalidJsonPath => "INVALID_JSON_PATH",
+            JsonErrorCode::TypeUnexpected => "TYPE_UNEXPECTED",
         }
     }
 }
@@ -163,6 +171,18 @@ pub enum JsonLimit {
     /// An item larger than the tape cap of `partiql-json-item`, in bytes. A text within the text limit never
     /// reaches it.
     TapeSize,
+    /// An SQL/JSON path call that does more work than its budget, in steps
+    /// ([`DEFAULT_MAX_JSON_STEPS`](crate::path::eval::DEFAULT_MAX_JSON_STEPS)).
+    PathSteps,
+    /// An SQL/JSON sequence longer than
+    /// [`MAX_PATH_SEQUENCE_LENGTH`](crate::path::eval::MAX_PATH_SEQUENCE_LENGTH) items.
+    PathSequenceLength,
+    /// The live SQL/JSON sequences of one path call past
+    /// [`MAX_PATH_SEQUENCE_BYTES`](crate::path::eval::MAX_PATH_SEQUENCE_BYTES).
+    PathSequenceBytes,
+    /// The computed items of one path call past
+    /// [`MAX_PATH_ARENA_BYTES`](crate::path::eval::MAX_PATH_ARENA_BYTES).
+    PathArenaBytes,
 }
 
 impl JsonLimit {
@@ -175,6 +195,10 @@ impl JsonLimit {
             JsonLimit::KeyLength => "key length",
             JsonLimit::TextLength => "text length",
             JsonLimit::TapeSize => "tape size",
+            JsonLimit::PathSteps => "path steps",
+            JsonLimit::PathSequenceLength => "path sequence length",
+            JsonLimit::PathSequenceBytes => "path sequence bytes",
+            JsonLimit::PathArenaBytes => "path arena bytes",
         }
     }
 
@@ -187,7 +211,22 @@ impl JsonLimit {
             JsonLimit::KeyLength => crate::MAX_KEY_LENGTH as u64,
             JsonLimit::TextLength => crate::MAX_TEXT_LENGTH as u64,
             JsonLimit::TapeSize => partiql_json_item::MAX_TAPE_BYTES as u64,
+            JsonLimit::PathSteps => crate::path::eval::DEFAULT_MAX_JSON_STEPS,
+            JsonLimit::PathSequenceLength => crate::path::eval::MAX_PATH_SEQUENCE_LENGTH as u64,
+            JsonLimit::PathSequenceBytes => crate::path::eval::MAX_PATH_SEQUENCE_BYTES as u64,
+            JsonLimit::PathArenaBytes => crate::path::eval::MAX_PATH_ARENA_BYTES as u64,
         }
+    }
+
+    /// Whether the limit is one of an SQL/JSON path call, not of JSON text.
+    pub fn is_path_limit(&self) -> bool {
+        matches!(
+            self,
+            JsonLimit::PathSteps
+                | JsonLimit::PathSequenceLength
+                | JsonLimit::PathSequenceBytes
+                | JsonLimit::PathArenaBytes
+        )
     }
 }
 
@@ -273,12 +312,16 @@ impl fmt::Display for JsonError {
                 reason,
                 offset: None,
             } => write!(f, "Invalid JSON text: {reason}."),
-            JsonError::JsonLimitExceeded {
-                limit,
-                max: Some(m),
-            } => write!(f, "JSON text exceeds the {} limit of {m}.", limit.name()),
-            JsonError::JsonLimitExceeded { limit, max: None } => {
-                write!(f, "JSON text exceeds the {} limit.", limit.name())
+            JsonError::JsonLimitExceeded { limit, max } => {
+                let what = if limit.is_path_limit() {
+                    "The SQL/JSON path"
+                } else {
+                    "JSON text"
+                };
+                match max {
+                    Some(m) => write!(f, "{what} exceeds the {} limit of {m}.", limit.name()),
+                    None => write!(f, "{what} exceeds the {} limit.", limit.name()),
+                }
             }
             JsonError::JsonDuplicateKey { offset } => write!(
                 f,

@@ -1,4 +1,4 @@
-use crate::value::{TupleField, TupleRef, ValueRef};
+use crate::value::{GraphHandle, GraphRef, TupleField, TupleRef, ValueRef};
 use std::cell::{Cell, UnsafeCell};
 
 pub type SlotId = u16;
@@ -17,11 +17,16 @@ pub type SlotId = u16;
 /// valid until `reset`. The row bank holds the ingested row alongside the
 /// per-field temporaries computed from it, so growing the bank for a temporary
 /// must not move the row still being read.
+///
+/// Graphs are not bytes: the arena holds a [`GraphHandle`] (an `Arc`) for each [`GraphRef`]
+/// it hands out, in allocation order, and `rewind` and `reset` drop those allocated after the
+/// mark.
 #[derive(Debug)]
 pub struct Arena {
     chunks: UnsafeCell<Vec<Vec<u8>>>,
     current: Cell<usize>,
     offset: Cell<usize>,
+    graphs: UnsafeCell<Vec<GraphHandle>>,
 }
 
 impl Default for Arena {
@@ -36,6 +41,7 @@ impl Arena {
             chunks: UnsafeCell::new(vec![vec![0u8; capacity.max(1)]]),
             current: Cell::new(0),
             offset: Cell::new(0),
+            graphs: UnsafeCell::new(Vec::new()),
         }
     }
 
@@ -143,6 +149,20 @@ impl Arena {
         }
     }
 
+    /// Keep `graph` alive until the arena is rewound past this point, and lend it.
+    pub(crate) fn alloc_graph(&self, graph: GraphHandle) -> GraphRef<'_> {
+        // A `GraphRef` points at the graph inside the handle's `Arc`, which stays put when the
+        // handle moves into the list or the list grows.
+        // SAFETY: the list holds the `Arc` until a rewind past this point. No reference into
+        // the list escapes; only `rewind` drops its handles, and its callers drop every
+        // reference allocated after the mark first, as for bytes.
+        unsafe {
+            let graph_ref = graph.as_ref_for();
+            (*self.graphs.get()).push(graph);
+            graph_ref
+        }
+    }
+
     /// Reset the arena for reuse
     ///
     /// Rewinds the allocation cursor; chunks are retained. Callers must drop
@@ -157,6 +177,8 @@ impl Arena {
         ArenaMark {
             chunk: self.current.get(),
             offset: self.offset.get(),
+            // SAFETY: a length read; no reference into the list escapes
+            graphs: unsafe { (*self.graphs.get()).len() },
         }
     }
 
@@ -165,6 +187,12 @@ impl Arena {
     pub(crate) fn rewind(&self, mark: ArenaMark) {
         self.current.set(mark.chunk);
         self.offset.set(mark.offset);
+        // SAFETY: as in `alloc_graph`. Dropping an `Arc` here may drop a graph whose payloads
+        // hold graphs, which never touches this arena.
+        let graphs = unsafe { &mut *self.graphs.get() };
+        if mark.graphs < graphs.len() {
+            graphs.truncate(mark.graphs);
+        }
     }
 }
 
@@ -173,6 +201,8 @@ impl Arena {
 pub(crate) struct ArenaMark {
     chunk: usize,
     offset: usize,
+    /// The number of graphs the arena held.
+    graphs: usize,
 }
 
 #[cfg(test)]
@@ -290,9 +320,10 @@ mod tests {
     /// is still live — the shape that would move the fields on a single buffer.
     #[test]
     fn alloc_tuple_fields_survive_a_chunk_boundary() {
-        // Fields fit with alignment slack; TupleRef (needs 16 more bytes) does not.
+        // Fields fit with the most alignment padding they can need; the TupleRef after them
+        // (at least 8 bytes, on 32-bit targets too) does not fit in what is left.
         let fields_bytes = 8 * std::mem::size_of::<TupleField<'_>>();
-        let capacity = fields_bytes + std::mem::align_of::<TupleField<'_>>();
+        let capacity = fields_bytes + std::mem::align_of::<TupleField<'_>>() - 1;
 
         let arena = Arena::new(capacity);
         let chunks_before = chunk_count(&arena);
