@@ -162,9 +162,28 @@ impl SeedIndex {
 /// alive, and a graph dropped and another allocated at its address does not reuse its indexes.
 /// The indexes of a dropped graph stay until the match asks about another graph, or the plan is
 /// dropped: at most one graph's indexes per match.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct SeedCache {
     last: RefCell<Option<SeedEntry>>,
+}
+
+/// Prints the state of each read's slot, not the indexes, so a plan's `Debug` output and
+/// `to_dot_graph()` stay small after a run that builds one.
+impl Debug for SeedCache {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let mut slots = f.debug_map();
+        if let Ok(last) = self.last.try_borrow() {
+            for (read, slot) in last.iter().flat_map(|(_, slots)| slots) {
+                let state = match slot {
+                    SeedSlot::Asked => "asked",
+                    SeedSlot::Built(Some(_)) => "built",
+                    SeedSlot::Built(None) => "not exact",
+                };
+                slots.entry(read, &state);
+            }
+        }
+        slots.finish()
+    }
 }
 
 type SeedEntry = (Weak<SimpleGraph>, FxHashMap<SeedRead, SeedSlot>);

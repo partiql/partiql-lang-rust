@@ -403,3 +403,17 @@ fn a_property_column_is_counted_in_permissive_mode_only() {
     let strict = outcome(&count("(a) -[:E]-> (b)", "a.id AS k"), true, &g, usize::MAX);
     assert!(strict.0.is_err(), "{strict:?}");
 }
+
+#[test]
+fn a_count_in_a_correlated_subquery() {
+    // A subquery plans the same way, so its count is fused too, and the pattern's WHERE reads
+    // the enclosing row.
+    let g = graph();
+    let query = |columns: &str| {
+        format!(
+            "SELECT x.t, (SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a WHERE a.w < x.t) \
+             -[:E]-> (b) COLUMNS ({columns})) AS r) AS c FROM <<{{'t': 30}}, {{'t': 70}}>> AS x"
+        )
+    };
+    same(&query("1 AS k"), &query(REFERENCE), &g);
+}

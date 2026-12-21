@@ -1,0 +1,32 @@
+[package]
+name = "partiql-tools-fuzz"
+# Not published, so its version never moves with the crate's.
+version = "0.0.0"
+publish = false
+license = "Apache-2.0"
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.partiql-tools]
+path = ".."
+features = ["test-support"]
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+# Overflow checks and debug assertions on, as in a debug build. cargo-fuzz turns debug assertions on already.
+[profile.release]
+overflow-checks = true
+debug-assertions = true
+
+[[bin]]
+name = "fuzz_graph_codec"
+path = "fuzz_targets/fuzz_graph_codec.rs"
+test = false
+doc = false

@@ -6,7 +6,8 @@
 //!   §9.42, "Parsing JSON text", describes.
 //! - [`write`]: an SQL/JSON item as JSON text, as SQL:2023 §9.43, "Serializing an SQL/JSON item", describes.
 //! - [`ops`]: the options of `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` that a plan keeps.
-//! - [`path`]: the SQL/JSON path language of SQL:2023 §9.45 and §9.46, compiled to an IR.
+//! - [`path`]: the SQL/JSON path language of SQL:2023 §9.45 and §9.46, compiled to an IR and run over SQL/JSON
+//!   items in lax and strict mode, with a work budget and memory caps per call.
 //!
 //! PLK (partiql-lang-kotlin) 1.9.0 is the reference for every behavior here. Untrusted input never panics: the crate
 //! forbids `unsafe`, and the hand-written modules deny `unwrap`, `expect`, slice indexing, unchecked arithmetic and

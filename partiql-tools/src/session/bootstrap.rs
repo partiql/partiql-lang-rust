@@ -10,7 +10,27 @@ use crate::session::exec;
 use crate::storage::{HeedDB, StorageError};
 
 /// The schema version this binary bootstraps to and requires.
-pub(super) const CURRENT_SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 adds graph columns (`TAG_GRAPH`). A version 1 file is a valid version 2 file, so
+/// opening one migrates nothing; the first graph written stamps the file 2 (see
+/// [`require_graphs`]), so that an older binary refuses it at open rather than failing per row.
+pub(super) const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+/// The schema version that first has graph columns.
+const GRAPHS_SCHEMA_VERSION: u32 = 2;
+
+/// Stamp `db` with the version that has graph columns, before a graph is written to it.
+pub(super) fn require_graphs(db: &Arc<HeedDB>) -> Result<(), Box<dyn std::error::Error>> {
+    let stamped = db.set_schema_version(GRAPHS_SCHEMA_VERSION)?;
+    if stamped > CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "database schema version {stamped} is newer than this binary \
+             supports ({CURRENT_SCHEMA_VERSION}); upgrade pqlite"
+        )
+        .into());
+    }
+    Ok(())
+}
 
 /// Open the DB and bring it to CURRENT_SCHEMA_VERSION. Idempotent + crash-safe.
 pub(super) fn open_and_bootstrap(path: &Path) -> Result<Arc<HeedDB>, Box<dyn std::error::Error>> {
@@ -25,10 +45,12 @@ pub(super) fn open_and_bootstrap(path: &Path) -> Result<Arc<HeedDB>, Box<dyn std
     }
     // A stamped current version must satisfy its postcondition (one extra
     // catalog lookup at startup — a deliberate integrity check).
-    if version == CURRENT_SCHEMA_VERSION && !db.tables_has_self_entry()? {
-        return Err("database reports schema version 1 but the _tables catalog \
-                    is missing or incomplete"
-            .into());
+    if version >= 1 && !db.tables_has_self_entry()? {
+        return Err(format!(
+            "database reports schema version {version} but the _tables catalog \
+             is missing or incomplete"
+        )
+        .into());
     }
     // Migration ladder: each future migration is its own `version < N` block
     // that stamps N, so an older DB runs every step in order. Bumping
