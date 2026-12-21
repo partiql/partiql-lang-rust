@@ -1,14 +1,14 @@
 //! The multi-source breadth-first search of a selective path pattern: the fast path for
 //! `ANY`, `ANY SHORTEST` and `ALL SHORTEST` when a partial path's future depends only on its
-//! state (LLD-08 S4).
+//! state.
 //!
 //! A state is a vertex, a place in the program at an edge step or at `End`, and the counts of
-//! the open quantifiers, an unbounded one counted only up to its lower bound (S9). Up to 512
+//! the open quantifiers, an unbounded one counted only up to its lower bound, so that a source reached again after a cycle is told apart from the source itself while the lower bound matters. Up to 512
 //! sources run together, one lane each, as bits of a [`LaneMask`]. Each level expands a state
 //! once for all of its lanes. A lane keeps, for each state it reaches, its parents at the
 //! first level it reaches it: the smallest one for `ANY`, every one for `ALL SHORTEST`. The
 //! frontier is sorted by state, so a lane's choice among tied parents does not depend on the
-//! other lanes of its batch (S11).
+//! other lanes of its batch.
 //!
 //! The state, parents and finished lanes of a batch are one owned [`Batch`], so batches could
 //! run on other threads. Work is charged per lane: what a search from that source alone would
@@ -25,6 +25,9 @@ use std::rc::Rc;
 
 /// The most sources a batch runs together.
 pub(super) const LANES: usize = 512;
+
+/// The most sources a batch with a one-word mask runs.
+const NARROW_LANES: usize = u64::BITS as usize;
 
 /// A set of lanes.
 pub(super) trait LaneMask: Copy + Eq + Default {
@@ -149,7 +152,7 @@ fn min_edges<GT: GraphTypes>(program: &PathProgram<GT>, enter: usize) -> u64 {
 /// How the fast path runs a selective path pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FastPath {
-    /// A WALK pattern whose states are path-independent (S4).
+    /// A WALK pattern whose states are path-independent.
     Walk,
     /// The chain rule: `(a) -[e]->{l,u} (b)` with `l` at most 1 under TRAIL, ACYCLIC, SIMPLE
     /// or `DIFFERENT EDGES`, searched as a walk. A shortest walk between two different
@@ -163,14 +166,17 @@ pub(super) enum FastPath {
 /// Whether the fast path runs this selective path pattern, and how: a count of 1, no WHERE on
 /// a group, no variable bound twice, and no repetition that can match no edge. Then a state
 /// sequence is one path binding, and under WALK a state's future does not depend on the path
-/// that reached it (S4). Under a restrictive mode or `DIFFERENT EDGES`, only the chain rule
+/// that reached it. Under a restrictive mode or `DIFFERENT EDGES`, only the chain rule
 /// applies.
 pub(super) fn applies<GT: GraphTypes>(
     program: &PathProgram<GT>,
     prefix: &SearchPrefix,
     different_edges: bool,
 ) -> Option<FastPath> {
-    let plain = prefix.count.get() == 1
+    let plain = matches!(
+        prefix.kind,
+        SearchKind::Any | SearchKind::ShortestPaths | SearchKind::ShortestGroups
+    ) && prefix.count.get() == 1
         && program.joined.is_empty()
         && program.groups.iter().all(|g| {
             matches!(g.filter, ValueFilter::Always)
@@ -249,7 +255,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         pc: usize,
         vertex: &GT::NodeId,
         counts: &SmallVec<[u32; 4]>,
-    ) -> Result<Rc<[Reached<GT>]>, Stop> {
+    ) -> Result<Closure<GT>, Stop> {
         let at = State {
             vertex: vertex.clone(),
             pc,
@@ -257,25 +263,27 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         };
         if let Some((reached, units)) = self.memo.get(&at) {
             self.graph.charge(*units)?;
-            return Ok(reached.clone());
+            return Ok((reached.clone(), *units));
         }
-        let (reached, units) = self.closure(pc, vertex, counts)?;
+        let before = self.graph.work_done();
+        let reached = self.closure(pc, vertex, counts)?;
+        // What the closure charged, its WHEREs included.
+        let units = self.graph.work_done().saturating_sub(before);
         let reached: Rc<[Reached<GT>]> = reached.into();
         self.memo.insert(at, (reached.clone(), units));
-        Ok(reached)
+        Ok((reached, units))
     }
 
     /// The states that node-only moves reach from `pc` at `vertex` with `counts`, in the order
-    /// the depth-first search tries them, and the units of work it charged.
+    /// the depth-first search tries them.
     fn closure(
         &self,
         pc: usize,
         vertex: &GT::NodeId,
         counts: &SmallVec<[u32; 4]>,
-    ) -> Result<(Vec<Reached<GT>>, usize), Stop> {
+    ) -> Result<Vec<Reached<GT>>, Stop> {
         let program = self.program;
         let mut out = vec![];
-        let mut units = 0usize;
         let mut stack: Vec<Pending> = vec![(pc, counts.clone(), SmallVec::new())];
         while let Some((mut pc, mut counts, mut slots)) = stack.pop() {
             loop {
@@ -293,7 +301,6 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                     }
                     Op::Node { node, slot } => {
                         if pc != HEAD {
-                            units += 1;
                             if !self.graph.check_node(&program.nodes[node], vertex)? {
                                 break;
                             }
@@ -304,7 +311,6 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                         pc += 1;
                     }
                     Op::Enter(group) | Op::Exit(group) => {
-                        units += 1;
                         self.graph.charge(1)?;
                         let info = &program.groups[group];
                         if matches!(program.ops[pc], Op::Enter(_)) {
@@ -320,7 +326,6 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                         let repeat = info.upper.is_none_or(|upper| count < upper);
                         if repeat {
                             let cost = 1usize.saturating_add(info.resets.len());
-                            units += cost;
                             if leave {
                                 // Tried after leaving, as the depth-first search does.
                                 self.graph.charge(cost)?;
@@ -342,7 +347,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
             }
         }
         // `stack` is LIFO, so a repetition pushed while leaving is tried after the leave.
-        Ok((out, units))
+        Ok(out)
     }
 
     fn intern(&mut self, state: State<GT>) -> u32 {
@@ -367,7 +372,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         let mut next: FxHashMap<u32, M> = FxHashMap::default();
         for (lane, source) in sources.iter().enumerate() {
             active = active.or(M::bit(lane));
-            let reached = self.reach(0, source, &SmallVec::new())?;
+            let (reached, _) = self.reach(0, source, &SmallVec::new())?;
             for (state, _) in reached.iter() {
                 self.graph.charge(1)?;
                 let id = self.intern(state.clone());
@@ -412,21 +417,15 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                 };
                 // The adjacency is read once for every lane, and charged as each lane would
                 // read it alone.
+                let before = self.graph.work_done();
                 let steps = self
                     .graph
                     .expand(&state.vertex, &self.program.steps[step])?;
+                let read = self.graph.work_done().saturating_sub(before);
                 let others = lanes.count() - 1;
-                self.graph.charge(steps.len().saturating_mul(others))?;
+                self.graph.charge(read.saturating_mul(others))?;
                 for (edge, vertex) in steps {
-                    let reached = self.reach(state.pc + 1, &vertex, &state.counts)?;
-                    let units = self
-                        .memo
-                        .get(&State {
-                            vertex: vertex.clone(),
-                            pc: state.pc + 1,
-                            counts: state.counts.clone(),
-                        })
-                        .map_or(0, |(_, units)| *units);
+                    let (reached, units) = self.reach(state.pc + 1, &vertex, &state.counts)?;
                     self.graph.charge(units.saturating_mul(others))?;
                     for (to, _) in reached.iter() {
                         let to = self.intern(to.clone());
@@ -438,7 +437,13 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                         let arriving = match self.kind {
                             // Only the first, smallest parent of each lane.
                             SearchKind::Any | SearchKind::ShortestPaths => new.and_not(*entry),
-                            _ => new,
+                            // Every parent at the first level, for every shortest path.
+                            SearchKind::ShortestGroups => new,
+                            _ => {
+                                return Err(self
+                                    .graph
+                                    .invalid_plan("a search kind the fast path does not know"))
+                            }
                         };
                         // One unit per new state of a lane, and per parent link.
                         self.graph
@@ -468,24 +473,34 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         out: &mut Vec<PathPatternNodes<GT>>,
     ) -> Result<(), Stop> {
         for end in self.ends[lane].clone() {
-            // Each path, from its end back to its first state, depth first.
-            let mut stack: Vec<Vec<(u32, Option<GT::EdgeId>)>> = vec![vec![(end, None)]];
-            while let Some(back) = stack.pop() {
-                let (id, _) = back[back.len() - 1];
-                match self.parents.get(&(id, lane as u16)).cloned() {
+            // Each path, from its end back to its first state, depth first, with one path
+            // buffer: a step forward or back costs one unit, and each path found is copied
+            // once, which `rebuild` charges.
+            let mut back: Vec<(u32, Option<GT::EdgeId>)> = vec![(end, None)];
+            let mut next: Vec<usize> = vec![0];
+            while let Some(&(id, _)) = back.last() {
+                let depth = back.len() - 1;
+                let at = next[depth];
+                next[depth] += 1;
+                let step = match self.parents.get(&(id, lane as u16)) {
                     None => {
-                        let mut path = back;
-                        path.reverse();
-                        out.push(self.rebuild(source, &path)?);
-                    }
-                    Some(parents) => {
-                        self.graph.charge(parents.len())?;
-                        // Reversed, so that the first parent's paths come out first.
-                        for (parent, edge) in parents.iter().rev() {
-                            let mut longer = back.clone();
-                            longer.push((*parent, Some(edge.clone())));
-                            stack.push(longer);
+                        if at == 0 {
+                            let path: Vec<_> = back.iter().rev().cloned().collect();
+                            out.push(self.rebuild(source, &path)?);
                         }
+                        None
+                    }
+                    Some(parents) => parents.get(at).cloned(),
+                };
+                self.graph.charge(1)?;
+                match step {
+                    Some((parent, edge)) => {
+                        back.push((parent, Some(edge)));
+                        next.push(0);
+                    }
+                    None => {
+                        back.pop();
+                        next.pop();
                     }
                 }
             }
@@ -549,7 +564,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
 
 impl<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'_, GT, G, M> {
     /// The named slots node-only moves bind from `pc` at `vertex` with `counts` to `to`. A state
-    /// sequence is one binding (S4), so there is one such route.
+    /// sequence is one binding, so there is one such route.
     fn route(
         &mut self,
         pc: usize,
@@ -557,7 +572,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'_, GT, G, M> {
         counts: &SmallVec<[u32; 4]>,
         to: &State<GT>,
     ) -> Result<SmallVec<[Slot; 4]>, Stop> {
-        let reached = self.reach(pc, vertex, counts)?;
+        let (reached, _) = self.reach(pc, vertex, counts)?;
         reached
             .iter()
             .find(|(state, _)| state == to)
@@ -577,7 +592,7 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     targets: Option<&FxHashSet<GT::NodeId>>,
 ) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
     let mut rows = vec![];
-    if heads.len() <= 64 {
+    if heads.len() <= NARROW_LANES {
         batch::<GT, G, u64>(program, graph, kind, heads, targets, &mut rows)?;
     } else {
         for sources in heads.chunks(LANES) {
@@ -615,4 +630,28 @@ fn batch<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask>(
         batch.rows(lane, source, rows)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaneMask, Wide};
+
+    #[test]
+    fn wide_masks_match_one_word_masks() {
+        // Across the word boundaries, eight words act as one wide bit set.
+        let lanes = [0usize, 1, 63, 64, 65, 127, 128, 255, 256, 300, 511];
+        let mut wide = Wide::default();
+        for lane in lanes {
+            wide = wide.or(Wide::bit(lane));
+        }
+        assert_eq!(wide.count(), lanes.len());
+        assert_eq!(wide.lanes().as_slice(), lanes.as_slice());
+        let some = Wide::bit(64).or(Wide::bit(511));
+        assert_eq!(wide.and(some).lanes().as_slice(), &[64, 511]);
+        assert_eq!(wide.and_not(some).count(), lanes.len() - 2);
+        assert!(Wide::default().is_empty() && !some.is_empty());
+        let narrow = 1u64.or(1u64 << 63);
+        assert_eq!(narrow.lanes().as_slice(), &[0, 63]);
+        assert_eq!(narrow.and_not(1).lanes().as_slice(), &[63]);
+    }
 }
