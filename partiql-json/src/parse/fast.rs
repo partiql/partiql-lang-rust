@@ -484,6 +484,44 @@ fn hex4(s: &[u8], at: usize) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// Every agreement test still passes if the fast path gives up on every text, so this checks that it takes the
+    /// texts it is for, and gives up on the cases it leaves to the exact path.
+    #[test]
+    fn the_fast_path_takes_valid_text_and_gives_up_on_rare_cases() {
+        let takes = [
+            r#"{"id":1234567,"name":"ab cd","active":true,"score":12.34,"tags":["a","bc",""],"geo":{"lat":1.5,"lon":-0.25}}"#,
+            r#"[0,-0,2147483648,-2.5e-3,0.001,null,false,"a\n\u00e9\uD83D\uDE00"]"#,
+            "  {\n\t\"a\" : [ 1 , 2 ] ,\r\n \"b\" : { } }  ",
+            "\"caf\u{e9}\"",
+            "12",
+        ];
+        for unique_keys in [false, true] {
+            for text in takes {
+                let mut p = JsonTextParser::new();
+                assert!(
+                    parse(&mut p, text, unique_keys).is_some(),
+                    "{text:?}, unique keys {unique_keys}"
+                );
+            }
+        }
+        let gives_up = [
+            (r#""\uD800""#, false),
+            ("123456789012345678901234567890123456789", false),
+            ("1e400", false),
+            (r#"{"\u0061":1}"#, true),
+            (r#"{"a":1,"a":2}"#, true),
+            ("[1,]", false),
+            ("", false),
+        ];
+        for (text, unique_keys) in gives_up {
+            let mut p = JsonTextParser::new();
+            assert!(
+                parse(&mut p, text, unique_keys).is_none(),
+                "{text:?}, unique keys {unique_keys}"
+            );
+        }
+    }
+
     /// The byte scan that `find_stop` must agree with.
     fn naive(s: &[u8], p: usize) -> usize {
         (p..s.len()).find(|&i| is_stop(s[i])).unwrap_or(s.len())
