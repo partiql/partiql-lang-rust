@@ -381,6 +381,17 @@ fn a_selective_pattern_joins_on_its_boundary() {
     );
     assert_eq!(joined, outside);
     assert_eq!(joined.len(), 10);
+    // A seed that fails the selective pattern's own first node pattern is not a source.
+    let joined = rows(
+        &g,
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x WHERE x.id = 'a') -[]-> (s), ANY SHORTEST (s WHERE s.id = 'b') -[e]->* (t) COLUMNS (s.id AS s, t.id AS t)) AS r",
+    );
+    let outside = rows(
+        &g,
+        "SELECT VALUE {'s': l.s, 't': r.t} FROM GRAPH_TABLE (g MATCH (x WHERE x.id = 'a') -[]-> (s) COLUMNS (s.id AS s)) AS l, GRAPH_TABLE (g MATCH ANY SHORTEST (s WHERE s.id = 'b') -[e]->* (t) COLUMNS (s.id AS s, t.id AS t)) AS r WHERE l.s = r.s",
+    );
+    assert_eq!(joined, outside);
+    assert_eq!(joined.len(), 3);
     // Two selective patterns joined on their boundary variables (NOTE 127).
     check(
         &g,

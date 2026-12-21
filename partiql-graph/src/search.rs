@@ -1199,9 +1199,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 select.targets = Some(targets.into_iter().collect());
             }
         }
-        if fast_path_allowed()
-            && msbfs::applies(self.program, &prefix, self.different_edges)
-        {
+        if fast_path_allowed() && msbfs::applies(self.program, &prefix, self.different_edges) {
             for row in msbfs::run(
                 self.program,
                 self.graph,
@@ -1279,8 +1277,10 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         if length > limit {
             return Ok(false);
         }
+        // Building the key reads each open scope's log once, charged first; hashing and keeping
+        // it reads each of its elements.
+        self.graph.charge(self.key_reads())?;
         let key = self.key(pc, vertex);
-        // Building and hashing the key reads each of its elements.
         self.graph.charge(key.size())?;
         let hash = self.hashes.last().copied().unwrap_or(0);
         let Some(select) = &mut self.select else {
@@ -1300,6 +1300,23 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
     }
 
     /// The key of the partial path at `pc`, at `vertex` (see [`Selection`]).
+    /// The log entries [`Self::key`] reads: one pass over each open scope that it keys on, and
+    /// under `DIFFERENT EDGES` one over the whole path.
+    fn key_reads(&self) -> usize {
+        let mut reads = 0usize;
+        for instance in &self.instances {
+            let info = &self.program.groups[instance.group];
+            let span = self.log.len().saturating_sub(instance.log_start);
+            let passes = usize::from(!matches!(info.filter, ValueFilter::Always))
+                + usize::from(info.mode != PathMode::Walk);
+            reads = reads.saturating_add(span.saturating_mul(passes));
+        }
+        if self.different_edges {
+            reads = reads.saturating_add(self.log.len());
+        }
+        reads
+    }
+
     fn key(&self, pc: usize, vertex: &GT::NodeId) -> Key<GT> {
         let counts = self
             .instances
@@ -1327,18 +1344,15 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             if !matches!(info.filter, ValueFilter::Always) {
                 // What the WHERE at the group's end can read: each keyed slot's elements in
                 // the repetition so far, the first one for a single.
-                let read = info
-                    .keyed
-                    .iter()
-                    .map(|slot| {
-                        let items = span.iter().filter(|(s, _)| s == slot).map(|(_, i)| i);
-                        if info.singles.contains(slot) {
-                            items.take(1).cloned().collect()
-                        } else {
-                            items.cloned().collect()
+                // One pass over the span sorts its entries into the keyed slots.
+                let mut read: Vec<Vec<Item<GT>>> = vec![vec![]; info.keyed.len()];
+                for (slot, item) in span {
+                    if let Some(at) = info.keyed.iter().position(|k| k == slot) {
+                        if read[at].is_empty() || !info.singles.contains(slot) {
+                            read[at].push(item.clone());
                         }
-                    })
-                    .collect();
+                    }
+                }
                 scopes.push(ScopeKey::Read(read));
             }
             match info.mode {
