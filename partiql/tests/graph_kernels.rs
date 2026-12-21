@@ -79,7 +79,7 @@ fn graph(seed: u64, nodes: usize, edges: usize, shape: u64) -> Value {
     let words = ["abc", "k", "m", "x", "zz", ""];
     let mut g = GraphBuilder::new();
     for i in 0..nodes {
-        let a = next() % 2 == 0;
+        let a = next().is_multiple_of(2);
         let w = (next() % 100) as i64;
         let s = words[(next() % words.len() as u64) as usize];
         let clean = Some(Value::from(tuple![("w", w), ("s", s)]));

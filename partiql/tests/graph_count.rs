@@ -536,6 +536,11 @@ const KEPT: &[(&str, &str)] = &[
 /// evaluated at every test. Both charge the same work at every test, so the results, the errors
 /// and the work are equal at every budget, in both modes, whether the rows are built or
 /// counted. Node 7 has no payload, so in strict mode most of these WHEREs record errors.
+///
+/// It guards the rule that a kept result is read only while the context holds no error: in
+/// strict mode an operator gives MISSING once its context holds an error, so without the rule
+/// the kept WHERE matches more paths after node 7's error than the reference does. The planner
+/// unit test checks that each WHERE here is one the planner keeps.
 #[test]
 fn a_node_where_kept_per_node_gives_what_testing_it_each_time_gives() {
     let g = graph();

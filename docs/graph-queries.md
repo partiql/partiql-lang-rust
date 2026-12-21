@@ -758,6 +758,10 @@ The element function `SAME` is not allowed in this form, so `a.name = d.name` ta
 It finds the same matches as the `TRAIL` example because no two nodes of this graph share a
 name.
 
+`ALL M` is the same as the mode `M`, so `ALL TRAIL` is `TRAIL`. `KEEP M` after the path
+patterns applies `M` to each of them, as in `MATCH (a) -> (b), (b) -> (c) KEEP TRAIL`, and a
+path pattern's own mode still applies inside it.
+
 ## Quantifiers and path modes
 
 A quantifier after an edge pattern or a parenthesized path repeats it (SQL/PGQ §10.7):
@@ -952,15 +956,17 @@ the paths would not, or, on a graph with few steps per node, fail a budget that 
 pass. A count of more paths than a graph pattern join can hold is the same error
 as for matching them.
 
-The middle node may have a label, and a `WHERE` that reads only its own variable and literals,
-such as `(m:A WHERE m.w < 50)`. The `WHERE` is then tested once at each middle node that a step
+The middle node may have a label, and a `WHERE` that reads only its own variable and literals
+through operators, with no function call or subquery, such as `(m:A WHERE m.w < 50)`. The `WHERE` is then tested once at each middle node that a step
 reaches and the label admits, and each test is charged as one `WHERE`. If it raises an error at
 any of those nodes, as `m.w` does in `Strict` mode for a node with no `w`, the paths are matched
 one at a time, so the error is raised as often as building the rows raises it.
 
 In any match, a node `WHERE` that reads only its own variable and literals is evaluated once
-per node, and its result is kept for the node's later tests in the same evaluation. Each test is
-still charged as a `WHERE`, so this changes no result, error or work. The result is not kept at
+per node. It may use comparison, arithmetic, logical and string operators, `BETWEEN`,
+`IS [NOT] NULL` and the other `IS` tests, property reads with constant steps, and the graph
+element functions. A `WHERE` with a function call or a subquery is evaluated at every test.
+The kept result serves the node's later tests in the same evaluation. Each test is still charged as a `WHERE`, so this changes no result, error or work. The result is not kept at
 a node where the `WHERE` raises an error, nor once the query has recorded any error.
 
 Such a `WHERE` that only compares properties of its node with integer or string literals, tests
@@ -1079,5 +1085,5 @@ Three more things to check when a query returns fewer rows than you expect:
 
 ## Coming soon
 
-Questioned paths such as `(a) -[e]->? (b)` and search prefixes such as `ANY SHORTEST` are coming
-soon.
+Search prefixes such as `ANY SHORTEST` parse and plan, but evaluation does not run them yet.
+Questioned paths such as `(a) -[e]->? (b)` are coming soon.

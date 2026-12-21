@@ -1183,15 +1183,45 @@ impl<'c> EvaluatorPlanner<'c> {
                     PlanningError::IllegalState(format!("invalid graph path plan: {what}"))
                 })
         };
+        let invalid =
+            |what: &str| PlanningError::IllegalState(format!("invalid graph path plan: {what}"));
         match pattern {
             logical::graph::PathPatternMatch::Group(group) => check(group, false)?,
             logical::graph::PathPatternMatch::Graph(g) => {
                 let different_edges = g.match_mode == logical::graph::MatchMode::DifferentEdges;
-                for p in &g.patterns {
-                    if let logical::graph::PathPatternMatch::Group(group) = p {
-                        check(group, different_edges)?;
+                for (i, p) in g.patterns.iter().enumerate() {
+                    match p {
+                        logical::graph::PathPatternMatch::Group(group) => {
+                            check(group, different_edges)?
+                        }
+                        logical::graph::PathPatternMatch::Selective(_, group) => {
+                            // §10.4 SR 12: under DIFFERENT EDGES, a selective path pattern is
+                            // the only one.
+                            if different_edges && g.patterns.len() > 1 {
+                                return Err(invalid(&format!(
+                                    "path pattern {} has a search prefix under DIFFERENT EDGES with other path patterns",
+                                    i + 1
+                                )));
+                            }
+                            group
+                                .check_selective(MAX_GRAPH_QUANTIFIER_BOUND, MAX_GRAPH_GROUP_DEPTH)
+                                .map_err(|what| {
+                                    invalid(&format!(
+                                        "path pattern {} has a search prefix and {what}",
+                                        i + 1
+                                    ))
+                                })?
+                        }
+                        _ => {}
                     }
                 }
+            }
+            // A selective path pattern is one of a graph pattern's, so that the graph pattern's
+            // WHERE runs after selection (§4.7.6).
+            logical::graph::PathPatternMatch::Selective(..) => {
+                return Err(invalid(
+                    "a path pattern with a search prefix outside a graph pattern",
+                ))
             }
             _ => {}
         }
@@ -1599,6 +1629,12 @@ impl<'c> EvaluatorPlanner<'c> {
             logical::graph::PathPatternMatch::Group(g) => {
                 physical::PathPatternMatch::Group(self.plan_path_group::<{ STRICT }>(g)?)
             }
+            logical::graph::PathPatternMatch::Selective(..) => {
+                return Err(PlanningError::NotYetImplemented(
+                    "path search prefixes such as ANY SHORTEST (SQL/PGQ features G016 to G020)"
+                        .into(),
+                ))
+            }
             _ => {
                 return Err(PlanningError::NotYetImplemented(
                     "graph path pattern".into(),
@@ -1699,7 +1735,7 @@ fn test_cannot_fail(expr: &ValueExpr, elements: usize) -> bool {
 ///
 /// When every read is the node's own variable, the WHERE's result and errors at a node depend
 /// only on the node, so the host can keep its result at each node where it records no error
-/// (N2 in the performance design). The planner does not prove that it cannot fail: the host
+/// (see "Counting matches" in `docs/graph-queries.md`). The planner does not prove that it cannot fail: the host
 /// finds that out per node, by evaluating it in a context that notes errors.
 fn node_only_reads(
     expr: &ValueExpr,
@@ -1730,12 +1766,24 @@ fn node_only_reads(
         }
         ValueExpr::IsTypeExpr(logical::IsTypeExpr { expr, .. }) => each(expr),
         ValueExpr::GraphElementCall(call) => {
-            call.args.iter().all(|arg| {
+            // Each of these reads only its element arguments. A variant added later is not
+            // kept until it is checked and listed here.
+            matches!(
+                call.func,
+                logical::GraphElementFn::ElementId
+                    | logical::GraphElementFn::Same
+                    | logical::GraphElementFn::AllDifferent
+                    | logical::GraphElementFn::PropertyExists(_)
+                    | logical::GraphElementFn::IsLabeled(_)
+                    | logical::GraphElementFn::IsDirected
+                    | logical::GraphElementFn::IsSourceOf
+                    | logical::GraphElementFn::IsDestinationOf
+            ) && call.args.iter().all(|arg| {
                 arg.index < elements && {
                     reads.push(BindingsName::CaseSensitive(arg.name.clone().into()));
                     true
                 }
-            }) && !matches!(call.func, logical::GraphElementFn::PathLength)
+            })
         }
         _ => false,
     }
@@ -2107,6 +2155,35 @@ mod tests {
             3,
             &mut vec![]
         ));
+        // Every operator form the integration tests keep is kept: `BETWEEN`, `NOT`,
+        // `IS NOT NULL`, `||` and element functions.
+        let ten = ValueExpr::Lit(Box::new(Lit::Int64(10)));
+        let between = ValueExpr::BetweenExpr(logical::BetweenExpr {
+            value: Box::new(m_w.clone()),
+            from: Box::new(ten.clone()),
+            to: Box::new(fifty.clone()),
+        });
+        let not = ValueExpr::UnExpr(UnaryOp::Not, Box::new(lt(m_w.clone(), fifty.clone())));
+        let is_not_null = ValueExpr::IsTypeExpr(logical::IsTypeExpr {
+            not: true,
+            expr: Box::new(m_w.clone()),
+            is_type: logical::Type::NullType,
+        });
+        let element_id = ValueExpr::GraphElementCall(Box::new(logical::GraphElementCallExpr::new(
+            logical::GraphElementFn::ElementId,
+            vec![logical::GraphElementArg::new("m".to_string(), 1)],
+        )));
+        let concat = lt(
+            ValueExpr::BinaryExpr(
+                BinaryOp::Concat,
+                Box::new(element_id),
+                Box::new(ValueExpr::Lit(Box::new(Lit::String(String::new())))),
+            ),
+            ValueExpr::Lit(Box::new(Lit::String("n3".into()))),
+        );
+        for kept in [between, not, is_not_null, concat] {
+            assert!(node_only_reads(&kept, 3, &mut vec![]), "{kept:?}");
+        }
         // Nor is a function call, which may do work.
         let call = ValueExpr::Call(CallExpr {
             name: CallName::Abs,

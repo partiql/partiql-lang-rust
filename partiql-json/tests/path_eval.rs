@@ -787,6 +787,46 @@ fn a_big_number_costs_more_than_a_small_one() {
 }
 
 #[test]
+fn a_unary_status_still_charges_its_decodes() {
+    // `-$.ys[*]` decodes the big number, then fails on "a" with 2203B, which `exists` makes Unknown. The decode is
+    // charged on that path too, so the run costs more with the big number than with a small one.
+    let big = format!("1{}.5", "0".repeat(400));
+    let path = "lax $.xs ? (exists (-$.ys[*]))";
+    let doc = |n: &str| json(&format!(r#"{{"xs":[1,2,3],"ys":[{n},"a"]}}"#));
+    let (r, small) = eval(path, &doc("1.5"), &PathLimits::default()).unwrap();
+    assert_eq!(r, "()");
+    let (r, large) = eval(path, &doc(&big), &PathLimits::default()).unwrap();
+    assert_eq!(r, "()");
+    assert!(large > small, "{large} <= {small}");
+    // The same holds when the negation itself fails, with 22003, after the decode.
+    let path = "lax $.xs ? (exists (-$.ys[*]))";
+    let doc = |n: &str| json(&format!(r#"{{"xs":[1],"ys":[{n},-2147483648]}}"#));
+    let (_, small) = eval(path, &doc("1.5"), &PathLimits::default()).unwrap();
+    let (_, large) = eval(path, &doc(&big), &PathLimits::default()).unwrap();
+    assert!(large > small, "{large} <= {small}");
+}
+
+#[test]
+fn a_comparison_decodes_its_left_item_once() {
+    // The 402-digit left item is charged once for its 3 pairs. Charged per pair, the gap to a small left item
+    // would be 3 times as large. The right items are strings, so no pair does number work of its own.
+    let big = format!("1{}.5", "0".repeat(400));
+    let path = "lax $ ? (@.a == @.b[*])";
+    let doc = |a: &str, n: usize| {
+        json(&format!(
+            r#"{{"a":{a},"b":[{}]}}"#,
+            vec!["\"x\""; n].join(",")
+        ))
+    };
+    let (_, small1) = eval(path, &doc("1.5", 1), &PathLimits::default()).unwrap();
+    let (_, large1) = eval(path, &doc(&big, 1), &PathLimits::default()).unwrap();
+    let (_, small3) = eval(path, &doc("1.5", 3), &PathLimits::default()).unwrap();
+    let (_, large3) = eval(path, &doc(&big, 3), &PathLimits::default()).unwrap();
+    assert!(large1 > small1, "{large1} <= {small1}");
+    assert_eq!(large3 - small3, large1 - small1);
+}
+
+#[test]
 fn the_budget_error_fires_at_exactly_the_limit() {
     let doc = json("[1,2,3]");
     let path = "lax $[*] ? (@ > 1)";
@@ -898,8 +938,13 @@ fn a_status_in_a_filter_operand_restores_the_current_item() {
 }
 
 #[test]
-fn item_methods_are_not_supported_yet() {
-    assert_eq!(run("lax $.size()", "[1]"), "fatal FEATURE_NOT_SUPPORTED");
+fn lax_mode_unwraps_a_methods_input_except_for_type_and_size() {
+    // GR 11g.ii.6.A (`JsonPathEvaluator.kt:207-212`). Unwrap goes one level, so `[-2]` is not a number.
+    assert_eq!(run("lax $.abs()", "[-1,[-2]]"), "error 22036");
+    assert_eq!(run("lax $.abs()", "[-1,-2]"), "(1 2)");
+    assert_eq!(run("lax $.type()", "[1]"), "(\"array\")");
+    assert_eq!(run("lax $.size()", "[[1,2]]"), "(1)");
+    assert_eq!(run("strict $.abs()", "[1]"), "error 22036");
     // The method's input is evaluated first, so a status there wins.
     assert_eq!(run("strict $.a.type()", "1"), "error 2203A");
 }

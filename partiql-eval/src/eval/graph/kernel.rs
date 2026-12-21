@@ -304,7 +304,7 @@ mod tests {
     fn graph(payloads: Vec<Option<Value>>) -> SimpleGraph {
         let mut g = GraphBuilder::new();
         for (i, p) in payloads.into_iter().enumerate() {
-            let label = if i % 2 == 0 { "A" } else { "B" };
+            let label = if i.is_multiple_of(2) { "A" } else { "B" };
             g = g.node(format!("n{i}"), [label], p);
         }
         g.build().expect("graph")
