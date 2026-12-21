@@ -300,7 +300,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let different_edges = match_mode == MatchMode::DifferentEdges;
         // The path patterns that are not selective go first, in written order, so that a
         // selective one can start from the vertices an earlier one binds to its left boundary
-        // variable (LLD S6). Selection is per partition, so the joined rows are the same.
+        // variable (§10.5 SR 5, NOTE 127). Selection is per partition, so the joined rows are the same.
         let mut slots: Vec<Option<PathPatternBinding<GT>>> = vec![None; count];
         let mut selective = vec![];
         for (i, pattern) in patterns.into_iter().enumerate() {
