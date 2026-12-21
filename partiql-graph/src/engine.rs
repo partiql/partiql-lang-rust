@@ -28,6 +28,10 @@ pub type Steps<GT> = Vec<(<GT as GraphTypes>::EdgeId, <GT as GraphTypes>::NodeId
 /// for each step it reads, and [`GraphExpand::count_steps`] for each step it counts.
 pub(crate) const STEP_READ_COST: usize = 1;
 
+/// The work per node of [`GraphExpand::count_two_steps`]: one unit for the node, and one for
+/// each of the two step counts it reads.
+pub(crate) const TWO_STEP_COUNT_COST: usize = 3;
+
 /// The work of keeping a path of `edges` edges, which a series charges for each path it keeps
 /// or counts, as the path is copied.
 pub(crate) fn kept_path_cost(edges: usize) -> usize {

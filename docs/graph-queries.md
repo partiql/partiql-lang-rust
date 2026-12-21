@@ -924,10 +924,10 @@ SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (
 the query's graph matching passed its limit of 40 units of work (max_graph_bindings) at path pattern 2 of 2
 ```
 
-A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal, over a single `GRAPH_TABLE`
-`FROM` item with no `AT`, no outer `WHERE` and no `GROUP BY` keys, counts the matches without
-building their rows. That holds
-when every column cannot raise an error: a literal; `ELEMENT_ID`, `IS LABELED` or
+A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal that is not `NULL` or
+`MISSING`, over a single `GRAPH_TABLE` `FROM` item with no `AT`, no outer `WHERE`, no `GROUP BY`
+keys and no `GROUP AS`, counts the matches without building their rows. That holds when every
+column cannot raise an error: a literal; `ELEMENT_ID`, `IS LABELED` or
 `PROPERTY_EXISTS` of one element variable, when the pattern has no quantified or parenthesized
 part; and, in `Permissive` mode only, a property read such as `a.id`. In `Strict` mode a property
 read can be an error, so the rows are built. Such a count does the same graph work and raises the
@@ -940,8 +940,9 @@ steps into and out of it, without matching them. That holds when nothing is test
 middle node's label: the first node has no label and no `WHERE`, each step has one direction and
 at most one edge label of the graph, no element has a `WHERE`, the last node has no label, no variable
 repeats, and the path mode is `WALK`. Such a count charges the work it does, three units per
-node of the graph, not the work of the paths it counts, so it can pass a budget that matching
-the paths would not. A count of more paths than a graph pattern join can hold is the same error
+node of the graph, not the work of the paths it counts. So it can pass a budget that matching
+the paths would not, or, on a graph with few steps per node, fail a budget that matching would
+pass. A count of more paths than a graph pattern join can hold is the same error
 as for matching them.
 
 Whether a query fits a budget can then depend on its columns and its mode. Over the two-step

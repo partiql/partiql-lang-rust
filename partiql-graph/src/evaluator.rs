@@ -92,12 +92,13 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// column of a row. `None` when matching stopped; the engine has recorded why.
     ///
     /// A series of steps with no filter on the whole path counts its last level instead of
-    /// keeping it, since a series yields distinct paths: each step of a node's adjacency is
-    /// one edge. Other patterns match as for [`Self::eval_rows`], and only the rows are not
+    /// keeping it, since a series yields distinct paths: [`expand`](crate::engine::GraphExpand::expand) returns each
+    /// `(edge, node)` step once. Other patterns match as for [`Self::eval_rows`], and only the rows are not
     /// built. Both do the same work, keep the same counts and stop at the same point as
     /// [`Self::eval_rows`], except for a two-step series that
-    /// [`count_two_steps`](crate::engine::GraphExpand::count_two_steps) counts per middle node: it charges only the work it
-    /// does, so it can finish within a budget that matching would pass.
+    /// [`count_two_steps`](crate::engine::GraphExpand::count_two_steps) counts per middle
+    /// node: it charges only the work it does, which can be less or, on a sparse graph, more
+    /// than matching charges.
     pub fn count_rows(&self, matcher: &PathPatternMatch<StringGraphTypes>) -> Option<usize> {
         let matcher = self.graph.convert_pathpattern_match(matcher);
         if !counts_last_level(&matcher) {

@@ -300,9 +300,9 @@ fn planning_errors_in_the_common_errors_table() {
 }
 
 #[test]
-fn a_seeded_start_once_per_row() {
-    // "Finding the start of a path": the start comes from the index of `name` from the second
-    // row on, and the rows are the scan's.
+fn the_seeded_start_example_gives_the_documented_rows() {
+    // "Finding the start of a path": this checks only the documented rows, which the scan also
+    // gives. `graph_seed.rs` checks that the index is used and matches the scan.
     assert_query_rows(
         "SELECT t.n, r.knows FROM << {'n': 1}, {'n': 2} >> AS t, GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]-> (b) COLUMNS (b.name AS knows)) AS r",
         "<< { 'n': 1, 'knows': 'Bob' }, { 'n': 2, 'knows': 'Bob' } >>",

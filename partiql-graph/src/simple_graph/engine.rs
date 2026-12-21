@@ -1,4 +1,6 @@
-use crate::engine::{GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop, STEP_READ_COST};
+use crate::engine::{
+    GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop, STEP_READ_COST, TWO_STEP_COUNT_COST,
+};
 use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
 
@@ -473,7 +475,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
         // is no unit of matching to stop at. It is made at once, and a budget it does not fit
         // stops the count with the budget error.
         let nodes = self.graph.topology().node_count();
-        let units = nodes.checked_mul(3)?;
+        let units = nodes.checked_mul(TWO_STEP_COUNT_COST)?;
         MatchStats::add(&self.stats.nodes_tested, nodes);
         if let Err(stop) = self.charge(units) {
             return Some(Err(stop));

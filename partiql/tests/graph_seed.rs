@@ -179,9 +179,12 @@ fn seeds_on_two_heads_share_one_read() {
 
 #[test]
 fn a_seeded_head_in_strict_mode_raises_the_scans_errors() {
-    // Node 7 has no `id`: the scan raises an error in strict mode, and so does the seed.
-    // The first run scans and the second builds the index, so the later runs ask the index.
-    let g = mixed_graph();
+    // Node 7 has no `id`, and every other node an integer one: the scan raises an error in
+    // strict mode, and so does the seed. The first run scans and the second builds the index,
+    // so the later runs ask the index.
+    let g = graph(40, |i| {
+        (i != 7).then(|| Value::from(tuple![("id", i), ("w", (i * 37) % 100)]))
+    });
     let query = count("(a WHERE a.id = 3) -[:E]-> (b)", "1 AS k");
     let (strict_plan, _) = plan(&query, true);
     for _ in 0..3 {
@@ -194,11 +197,25 @@ fn a_seeded_head_in_strict_mode_raises_the_scans_errors() {
             "{errors:?}"
         );
     }
+    // In strict mode node 7's missing `id` makes the index not exact, so the head scans.
+    assert!(
+        strict_plan.to_dot_graph().contains("not exact"),
+        "{}",
+        strict_plan.to_dot_graph()
+    );
     let (permissive_plan, _) = plan(&query, false);
-    for _ in 0..3 {
-        let (permissive, _) = run(&permissive_plan, &g, usize::MAX);
-        assert!(permissive.is_ok(), "{permissive:?}");
+    let (first, _) = run(&permissive_plan, &g, usize::MAX);
+    assert!(first.is_ok(), "{first:?}");
+    for _ in 0..2 {
+        assert_eq!(run(&permissive_plan, &g, usize::MAX).0, first);
     }
+    // In permissive mode the missing `id` is left out of an exact index, and the later runs
+    // give the first run's count.
+    assert!(
+        permissive_plan.to_dot_graph().contains("built"),
+        "{}",
+        permissive_plan.to_dot_graph()
+    );
 }
 
 #[test]

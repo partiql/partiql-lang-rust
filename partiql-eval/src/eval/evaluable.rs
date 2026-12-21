@@ -152,9 +152,12 @@ impl Evaluable for EvalScan {
 /// give, records the same errors and does the same graph work, but counts the matches instead
 /// of building a row for each.
 ///
-/// It gives its row also after an error. The plan checks for errors after each operator
-/// (`EvalPlan`), as it would have after the scan, and stops there with the errors recorded so
-/// far, so the row is not read.
+/// It gives its row also after an error. It relies on being evaluated directly by `EvalPlan`,
+/// which checks for errors after each operator it evaluates, as it would have after the scan,
+/// and stops there with the errors recorded so far, so the row is not read. That holds because
+/// planning fuses only a scan and a `GROUP BY` joined by a plan flow, and only `EvalPlan`
+/// evaluates plan flows. An operator that evaluates its own inputs, such as a join's `left`
+/// and `right`, holds them inline, so it never holds a fused count.
 #[derive(Debug)]
 pub(crate) struct EvalGraphCount {
     pub(crate) source: GraphCountSource,
