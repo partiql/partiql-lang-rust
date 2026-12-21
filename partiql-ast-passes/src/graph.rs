@@ -885,11 +885,11 @@ impl<'a> Collector<'a> {
         if !bounded && inner_mode {
             // §9.6 GR 16d: a mode inside the repeated part applies to each repetition.
             self.errors.push(invalid(format!(
-                "a path mode inside the repeated part applies to each repetition, so it does not bound {written}: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, write ANY SHORTEST before the path pattern, or give an upper bound such as `{{1,10}}`"
+                "a path mode inside the repeated part applies to each repetition, so it does not bound {written}: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{{1,10}}`"
             )));
         } else if !bounded {
             self.errors.push(invalid(format!(
-                "the unbounded quantifier {written} could repeat without end: write ANY SHORTEST or TRAIL, ACYCLIC or SIMPLE before the path pattern, put TRAIL, ACYCLIC or SIMPLE in parentheses around {written}, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`"
+                "the unbounded quantifier {written} could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain {written}, use MATCH DIFFERENT EDGES, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{{1,10}}`"
             )));
         }
         // An implementation restriction: each repetition must add an edge, so that a
@@ -1771,7 +1771,7 @@ mod tests {
         in_both("(a)-[e]->{1,1001}(b)", &too_large(1001));
         in_both("TRAIL (a)-[e]->{1001,}(b)", &too_large(1001));
         let unbounded = |q: &str| {
-            format!("the unbounded quantifier `{q}` could repeat without end: write ANY SHORTEST or TRAIL, ACYCLIC or SIMPLE before the path pattern, put TRAIL, ACYCLIC or SIMPLE in parentheses around `{q}`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{{1,10}}`")
+            format!("the unbounded quantifier `{q}` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `{q}`, use MATCH DIFFERENT EDGES, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{{1,10}}`")
         };
         in_both("(a)-[e]->*(b)", &unbounded("*"));
         in_both("(a)-[e]->+(b)", &unbounded("+"));
@@ -1779,7 +1779,7 @@ mod tests {
         in_both("(a)-[e]->{,}(b)", &unbounded("*"));
         in_both(
             "(a) (TRAIL () -[e]-> ())* (b)",
-            "a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, write ANY SHORTEST before the path pattern, or give an upper bound such as `{1,10}`",
+            "a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{1,10}`",
         );
         in_both(
             "(a) -[e]->{1,2} (b) -[e]-> (c)",
@@ -2205,7 +2205,7 @@ mod tests {
         // ALL is not a search prefix that selects (§10.5 SR 4).
         in_both_forms(
             "ALL (a)-[e]->*(b)",
-            "the unbounded quantifier `*` could repeat without end: write ANY SHORTEST or TRAIL, ACYCLIC or SIMPLE before the path pattern, put TRAIL, ACYCLIC or SIMPLE in parentheses around `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}`",
+            "the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{1,10}`",
         );
         gt_ok("ALL TRAIL (a)-[e]->*(b)");
         gt_ok("(a)-[e]->*(b) KEEP TRAIL");
