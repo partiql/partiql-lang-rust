@@ -142,7 +142,7 @@ fn value_view_to_value(
 
 /// A VM datetime as `partiql_value` has it, if it can: the `time` crate it is built on holds
 /// the years -9999 to 9999.
-fn date_to_value(date: partiql_vm::value::Date) -> Option<partiql_value::DateTime> {
+pub(crate) fn date_to_value(date: partiql_vm::value::Date) -> Option<partiql_value::DateTime> {
     let (year, month, day) = date.ymd();
     let month = std::num::NonZeroU8::new(month)?;
     (-9999..=9999)
@@ -150,7 +150,7 @@ fn date_to_value(date: partiql_vm::value::Date) -> Option<partiql_value::DateTim
         .then(|| partiql_value::DateTime::from_ymd(year, month, day))
 }
 
-fn time_to_value(time: partiql_vm::value::Time) -> partiql_value::DateTime {
+pub(crate) fn time_to_value(time: partiql_vm::value::Time) -> partiql_value::DateTime {
     let (hour, minute, second, micros) = time.hms_micro();
     let (tz_hours, tz_minutes) = match time.offset().get() {
         Some(m) => (Some((m / 60) as i8), Some((m % 60) as i8)),
@@ -166,7 +166,9 @@ fn time_to_value(time: partiql_vm::value::Time) -> partiql_value::DateTime {
     )
 }
 
-fn timestamp_to_value(ts: partiql_vm::value::Timestamp) -> Option<partiql_value::DateTime> {
+pub(crate) fn timestamp_to_value(
+    ts: partiql_vm::value::Timestamp,
+) -> Option<partiql_value::DateTime> {
     let (date, time) = ts.local();
     let (year, month, day) = date.ymd();
     let (hour, minute, second, micros) = time.hms_micro();

@@ -86,8 +86,9 @@ $graph::{
 }
 ```
 
-Both `nodes` and `edges` are required, even when empty. Each element needs an `id`. `labels`
-and `payload` are optional. `ends` is required on an edge and is one of:
+Both `nodes` and `edges` are required, even when empty. Each element needs an `id`, a symbol
+or a string. `labels` and `payload` are optional, and a payload may be `null` or
+`$missing::null`; an element without one has no payload, which differs from both. `ends` is required on an edge and is one of:
 
 - `(a -> b)`: a directed edge from `a` to `b`;
 - `(a <- b)`: a directed edge from `b` to `a`;
@@ -109,16 +110,22 @@ fn graph_from_ion(text: &str) -> Value {
 ```
 
 `ion_rs` here is the `ion-rs` crate at version 0.18, the version `partiql-extension-ion` reads
-from. A literal that breaks the rules fails to decode. For example, two elements with id `a`
-give `graph has two elements with id 'a'`, and an edge to an unknown node `z` gives
-`edge 'e' has endpoint 'z', which is not a node of the graph`.
+from. A literal that breaks the rules fails to decode, with a message that names elements by
+position, never by id. For example, two nodes with one id give
+`invalid graph: node 0 and node 1 have the same id`, and an edge to an unknown node gives
+`invalid graph: edge 0 names an endpoint that is not a node`.
+
+The PartiQL encoding of Ion also writes a graph, as a `$graph::` value in this shape that reads
+back equal. Ids are written as symbols, labels sorted, and an element with no payload has no
+`payload` field.
 
 ### With `GraphBuilder`
 
 <!-- partiql/tests/graph_people.rs copies this graph. Keep the two in sync. -->
 
 `GraphBuilder` in `partiql-value` builds the same graph in code. `build` checks the ids and the
-edge ends and returns a `GraphBuildError` with the same messages.
+edge ends and returns a `GraphBuildError`. Its messages name the ids, as in
+`graph has two elements with id 'a'`.
 
 ```rust
 use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Value};
@@ -374,12 +381,27 @@ FROM << {'who': 'Alice'}, {'who': 'Bob'} >> AS t,
 A path whose first node has no label and one `WHERE` of the form `a.key = literal` or
 `ELEMENT_ID(a) = literal`, with an integer or string literal, can find its start in an index
 instead of testing every node. The equality can also be one conjunct of an `AND`, when every
-other conjunct is a test that cannot raise an error: a boolean literal, `a IS LABELED L`,
+other conjunct is a test that cannot raise an error: a boolean, `NULL` or `MISSING` literal, `a IS LABELED L`,
 `PROPERTY_EXISTS(a, key)`, `ELEMENT_ID(a)` compared with a literal (ordered comparisons with a
 string literal only), or `NOT`, `AND` and `OR` of these. A conjunct that compares a property,
-such as `a.w > 3`, keeps the scan. The plan builds the index the second time it starts such a path
-over the same graph value, so a query that runs more than once, or once per row of an earlier
-`FROM` item, gains from it. The results, the errors and the work budget are the same either way.
+such as `a.w > 3`, keeps the scan. So does a `WHERE` that compares with a column of an earlier
+`FROM` item, such as `a.name = t.who` above, since the value is not a literal. The plan builds
+the index the second time it starts such a path over the same graph value, so a query that runs
+more than once, or once per row of an earlier `FROM` item, gains from it. The results, the errors
+and the work budget are the same either way.
+
+Here the `GRAPH_TABLE` runs once per row of `t`, and from the second row on, its start comes from
+the index of `name`:
+
+```sql
+SELECT t.n, r.knows
+FROM << {'n': 1}, {'n': 2} >> AS t,
+     GRAPH_TABLE (g MATCH (a WHERE a.name = 'Alice') -[:Knows]-> (b) COLUMNS (b.name AS knows)) AS r
+```
+
+```text
+<< { 'n': 1, 'knows': 'Bob' }, { 'n': 2, 'knows': 'Bob' } >>
+```
 
 The index is used only if every node gives the same kind of value as the literal, or `NULL`, or
 no value at all. In `Strict` mode every node must have the property. Otherwise the path tests
@@ -986,15 +1008,30 @@ SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (
 the query's graph matching passed its limit of 40 units of work (max_graph_bindings) at path pattern 2 of 2
 ```
 
-A `COUNT(*)` over a `GRAPH_TABLE` whose pattern is two steps from every node, such as
+A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal that is not `NULL` or
+`MISSING`, over a single `GRAPH_TABLE` `FROM` item with no `AT`, no outer `WHERE`, no `GROUP BY`
+keys and no `GROUP AS`, counts the matches without building their rows. That holds when every
+column cannot raise an error: a literal; `ELEMENT_ID`, `IS LABELED` or
+`PROPERTY_EXISTS` of one element variable, when the pattern has no quantified or parenthesized
+part; and, in `Permissive` mode only, a property read such as `a.id`. In `Strict` mode a property
+read can be an error, so the rows are built. Such a count does the same graph work and raises the
+same errors as building the rows, except for the two-step count below. Other forms, such as
+`COUNT(r.k)`, `COUNT(DISTINCT 1)` or a column `a.id + 1`, build the rows.
+
+A counted `COUNT(*)` over a `GRAPH_TABLE` whose pattern is two steps from every node, such as
 `(a) -[:E]-> (m) -[:E]-> (b)`, counts the paths through each middle node `m` from the number of
 steps into and out of it, without matching them. That holds when nothing is tested but the
 middle node's label: the first node has no label and no `WHERE`, each step has one direction and
-at most one edge label, no element has a `WHERE`, the last node has no label, no variable
+at most one edge label of the graph, no element has a `WHERE`, the last node has no label, no variable
 repeats, and the path mode is `WALK`. Such a count charges the work it does, three units per
-node of the graph, not the work of the paths it counts, so it can pass a budget that matching
-the paths would not. A count of more paths than a graph pattern join can hold is the same error
+node of the graph, not the work of the paths it counts. So it can pass a budget that matching
+the paths would not, or, on a graph with few steps per node, fail a budget that matching would
+pass. A count of more paths than a graph pattern join can hold is the same error
 as for matching them.
+
+Whether a query fits a budget can then depend on its columns and its mode. Over the two-step
+shape, `COLUMNS (a.id AS k)` is counted at three units per node in `Permissive` mode, but in
+`Strict` mode every row is built and charged as matching charges it.
 
 `usize::MAX` is in effect no limit; use it only for trusted queries. `0` allows no work.
 
