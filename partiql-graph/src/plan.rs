@@ -4,6 +4,8 @@ use partiql_logical::graph::bind_name::BindNameExt;
 use std::fmt::Debug;
 use std::hash::Hash;
 
+pub use partiql_logical::graph::{SearchKind, SearchPrefix};
+
 /// A plan specification for an edge's direction filtering.
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +144,9 @@ pub enum PathPatternMatch<GT: GraphTypes> {
     Graph(GraphPatternMatch<GT>),
     /// A path pattern with quantifiers or path modes on its parts, searched depth first.
     Group(PathGroup<GT>),
+    /// A selective path pattern (SQL/PGQ §10.5 SR 4): its root group, searched in order of
+    /// length, and the prefix that selects from each partition of its paths (§9.8).
+    Selective(SearchPrefix, PathGroup<GT>),
 }
 
 impl<GT: GraphTypes> From<TripleStepMatch<GT>> for PathPatternMatch<GT> {
@@ -183,7 +188,9 @@ impl PathPatternMatch<StringGraphTypes> {
                     part.declare_variables(declared);
                 }
             }
-            PathPatternMatch::Group(g) => group_variables(g, &mut add),
+            PathPatternMatch::Group(g) | PathPatternMatch::Selective(_, g) => {
+                group_variables(g, &mut add)
+            }
         }
     }
 }
@@ -274,6 +281,9 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
                 join: g.join.clone(),
             }),
             PathPatternMatch::Group(g) => PathPatternMatch::Group(self.convert_group(g)),
+            PathPatternMatch::Selective(prefix, g) => {
+                PathPatternMatch::Selective(*prefix, self.convert_group(g))
+            }
         }
     }
     fn convert_group(&self, group: &PathGroup<In>) -> PathGroup<Out> {
