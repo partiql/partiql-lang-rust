@@ -97,6 +97,7 @@ pub(crate) fn write_graph(
     for l in 0..labels {
         let name = t
             .label_name(GLabelId::new(l))
+            // Defensive: every label of a built topology has a name
             .ok_or_else(|| refuse("a graph label has no name"))?;
         let len = count(
             name.len(),
@@ -115,6 +116,7 @@ pub(crate) fn write_graph(
     graph.visit_payloads(|i, payload| {
         visited += 1;
         let elem = elem(i);
+        // Defensive: every element of a built topology has an id
         let id = t
             .id(elem)
             .ok_or_else(|| refuse("a graph element has no id"))?;
@@ -163,7 +165,8 @@ pub(crate) fn write_graph(
         }
         Ok(())
     })?;
-    // The counts were written first, so a reader expects exactly that many elements
+    // Defensive: a VM graph has one payload per element. The counts were written first, so a
+    // reader expects exactly that many elements.
     if visited != nodes as usize + edges as usize {
         return Err(refuse("a graph's payloads do not match its elements"));
     }

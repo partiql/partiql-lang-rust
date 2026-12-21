@@ -798,9 +798,7 @@ mod tests {
         assert!(read(boxed, None).is_ok());
         assert_eq!(
             read(boxed, Some(100)).expect_err("boxed Ion"),
-            IonDecodeError::ConversionError(
-                "invalid graph: a payload cannot hold an `$ion::` value".into()
-            )
+            IonDecodeError::BoxedUnderDepthLimit
         );
     }
 

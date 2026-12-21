@@ -55,6 +55,11 @@ pub enum IonDecodeError {
     #[error("Ion read error: values nest more than {0} levels below the graph")]
     TooDeep(usize),
 
+    /// An `$ion::` value in a `$graph` read with a depth limit: it would be read whole, with
+    /// no depth count.
+    #[error("Ion read error: an `$ion::` graph payload is not read under a depth limit")]
+    BoxedUnderDepthLimit,
+
     /// Any other reading error.
     #[error("Ion read error: unknown error")]
     Unknown,
@@ -867,7 +872,7 @@ impl PartiqlEncodedIonValueDecoder {
     where
         R: IonReader<Item = StreamItem, Symbol = Symbol>,
     {
-        self.decode_list_of(reader, false, |node, _| Ok(node))
+        self.decode_list_of(reader, false, |node, _| Some(node))
     }
 
     /// The edges of a `$graph`: as nodes, each with its `ends`, `(a -> b)`, `(a <- b)` or
@@ -876,19 +881,16 @@ impl PartiqlEncodedIonValueDecoder {
     where
         R: IonReader<Item = StreamItem, Symbol = Symbol>,
     {
-        self.decode_list_of(reader, true, |edge, ends| match ends {
-            Some(ends) => Ok((edge, ends)),
-            None => Err(()),
-        })
+        self.decode_list_of(reader, true, |edge, ends| ends.map(|ends| (edge, ends)))
     }
 
     /// The list of elements the reader is on, each made by `make` from the element and its
-    /// `ends`; `make` fails for an edge with none.
+    /// `ends`; `make` gives `None` for an edge with none.
     fn decode_list_of<R, T>(
         &self,
         reader: &mut R,
         edges: bool,
-        make: impl Fn(GElem, Option<Ends>) -> Result<T, ()>,
+        make: impl Fn(GElem, Option<Ends>) -> Option<T>,
     ) -> Result<Vec<T>, IonDecodeError>
     where
         R: IonReader<Item = StreamItem, Symbol = Symbol>,
@@ -902,7 +904,7 @@ impl PartiqlEncodedIonValueDecoder {
                 StreamItem::Value(IonType::Struct) => {
                     let (elem, ends) = self.decode_element(reader, edges, &name)?;
                     let elem = make(elem, ends)
-                        .map_err(|()| graph_error(format!("{name} has no `ends`")))?;
+                        .ok_or_else(|| graph_error(format!("{name} has no `ends`")))?;
                     elems.push(elem);
                 }
                 _ => return Err(graph_error(format!("{name} is not a struct"))),
@@ -1015,9 +1017,7 @@ impl PartiqlEncodedIonValueDecoder {
             return Err(IonDecodeError::TooDeep(max));
         }
         if has_annotation(reader, BOXED_ION_ANNOT) {
-            return Err(graph_error(
-                "a payload cannot hold an `$ion::` value".into(),
-            ));
+            return Err(IonDecodeError::BoxedUnderDepthLimit);
         }
         Ok(())
     }

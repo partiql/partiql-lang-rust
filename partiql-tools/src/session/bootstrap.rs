@@ -20,20 +20,63 @@ pub(super) const CURRENT_SCHEMA_VERSION: u32 = 2;
 const GRAPHS_SCHEMA_VERSION: u32 = 2;
 
 /// Stamp `db` with the version that has graph columns, before a graph is written to it.
+///
+/// The open checks the version once, so this check also catches a newer pqlite that stamped the
+/// file past this binary's version while it was open.
 pub(super) fn require_graphs(db: &Arc<HeedDB>) -> Result<(), Box<dyn std::error::Error>> {
     // A read first, so that a file already at 2 takes no write transaction per statement
-    if db.read_schema_version()? >= GRAPHS_SCHEMA_VERSION {
-        return Ok(());
-    }
-    let stamped = db.set_schema_version(GRAPHS_SCHEMA_VERSION)?;
-    if stamped > CURRENT_SCHEMA_VERSION {
-        return Err(format!(
-            "database schema version {stamped} is newer than this binary \
-             supports ({CURRENT_SCHEMA_VERSION}); upgrade pqlite"
-        )
-        .into());
+    let version = match db.read_schema_version()? {
+        v if v >= GRAPHS_SCHEMA_VERSION => v,
+        _ => db.set_schema_version(GRAPHS_SCHEMA_VERSION)?,
+    };
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(newer_than_this_binary(version));
     }
     Ok(())
+}
+
+fn newer_than_this_binary(version: u32) -> Box<dyn std::error::Error> {
+    format!(
+        "database schema version {version} is newer than this binary \
+         supports ({CURRENT_SCHEMA_VERSION}); upgrade pqlite"
+    )
+    .into()
+}
+
+#[cfg(test)]
+mod graph_stamp_tests {
+    use super::*;
+
+    fn db_at(version: u32) -> (tempfile::TempDir, Arc<HeedDB>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(HeedDB::open(&dir.path().join("g.pqlite")).unwrap());
+        if version > 0 {
+            db.set_schema_version(version).unwrap();
+        }
+        (dir, db)
+    }
+
+    /// A file below 2 is stamped 2; one at 2 stays; one past this binary is refused, also
+    /// when a newer pqlite stamped it after this one opened it.
+    #[test]
+    fn graphs_stamp_version_2_and_refuse_newer_files() {
+        for (before, after) in [(0, 2), (1, 2), (2, 2)] {
+            let (_dir, db) = db_at(before);
+            require_graphs(&db).expect("stamps or keeps 2");
+            assert_eq!(db.read_schema_version().unwrap(), after);
+        }
+        let (_dir, db) = db_at(CURRENT_SCHEMA_VERSION + 1);
+        let err = require_graphs(&db).expect_err("a newer file");
+        assert!(
+            err.to_string()
+                .contains("newer than this binary supports (2)"),
+            "{err}"
+        );
+        assert_eq!(
+            db.read_schema_version().unwrap(),
+            CURRENT_SCHEMA_VERSION + 1
+        );
+    }
 }
 
 /// Open the DB and bring it to CURRENT_SCHEMA_VERSION. Idempotent + crash-safe.

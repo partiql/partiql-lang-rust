@@ -677,6 +677,10 @@ fn read_graph(reader: &mut ion_rs::Reader<'static>, depth: u32) -> Result<Arc<Vm
         IonDecodeError::TooDeep(_) => reader_error(format!(
             "values nest more than {MAX_RECURSION_DEPTH} levels deep"
         )),
+        // The rule as PQLITE.md states it: pqlite always reads with a limit
+        IonDecodeError::BoxedUnderDepthLimit => {
+            reader_error("invalid graph: a payload cannot hold an `$ion::` value")
+        }
         e => reader_error(e.to_string()),
     })?;
     VmGraph::try_from_simple(&graph)
