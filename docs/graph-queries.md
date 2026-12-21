@@ -937,9 +937,16 @@ keys and no `GROUP AS`, counts the matches without building their rows. That hol
 column cannot raise an error: a literal; `ELEMENT_ID`, `IS LABELED` or
 `PROPERTY_EXISTS` of one element variable, when the pattern has no quantified or parenthesized
 part; and, in `Permissive` mode only, a property read such as `a.id`. In `Strict` mode a property
-read can be an error, so the rows are built. Such a count does the same graph work and raises the
-same errors as building the rows, except for the two-step count below. Other forms, such as
-`COUNT(r.k)`, `COUNT(DISTINCT 1)` or a column `a.id + 1`, build the rows.
+read can be an error, so the rows are built. Such a count raises the same errors as building the
+rows. Other forms, such as `COUNT(r.k)`, `COUNT(DISTINCT 1)` or a column `a.id + 1`, build the
+rows.
+
+When the last step of a path has nothing to test, such as `-[:E]-> (b)` in
+`(a:A) -[:E]-> (m) -[:E]-> (b)`, the count reads the number of steps from each path that reaches
+it, without matching them. That holds when the step has one direction, at most one edge label,
+no `WHERE` and no label on its last node, no variable repeats, and the path mode is `WALK`. Such
+a count charges one unit for each path the last step extends, not the work of the paths it
+counts. Every other step is charged as matching charges it.
 
 A counted `COUNT(*)` over a `GRAPH_TABLE` whose pattern is two steps from every node, such as
 `(a) -[:E]-> (m) -[:E]-> (b)`, counts the paths through each middle node `m` from the number of
@@ -952,6 +959,7 @@ the paths would not, or, on a graph with few steps per node, fail a budget that 
 pass. A count of more paths than a graph pattern join can hold is the same error
 as for matching them.
 
+Both counts charge the work they do, so each charge depends only on the query and the graph.
 Whether a query fits a budget can then depend on its columns and its mode. Over the two-step
 shape, `COLUMNS (a.id AS k)` is counted at three units per node in `Permissive` mode, but in
 `Strict` mode every row is built and charged as matching charges it.

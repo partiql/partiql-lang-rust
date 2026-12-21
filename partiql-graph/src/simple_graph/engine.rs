@@ -1,5 +1,6 @@
 use crate::engine::{
-    GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop, STEP_READ_COST, TWO_STEP_COUNT_COST,
+    GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop, STEP_COUNT_COST, STEP_READ_COST,
+    TWO_STEP_COUNT_COST,
 };
 use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
@@ -391,7 +392,6 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
         &self,
         from: &GNodeId,
         step: &TripleStepMatch<SimpleGraphTypes>,
-        kept: usize,
     ) -> Option<Result<usize, Stop>> {
         let TripleStepMatch {
             spec: TripleStepFilter { dir, triple },
@@ -414,12 +414,8 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             LabelFilter::Named(label) => self.index().labeled_steps(*from, adjacent, *label).len(),
             _ => return None,
         };
-        let units = steps.checked_mul(kept.checked_add(STEP_READ_COST)?)?;
-        if self.stopped.get().is_some() || !self.fits(units) {
-            return None;
-        }
-        MatchStats::add(&self.stats.steps_read, steps);
-        Some(self.charge(units).map(|()| steps))
+        // One unit for the count read, the work done. No step is read.
+        Some(self.charge(STEP_COUNT_COST).map(|()| steps))
     }
 
     fn count_two_steps(
@@ -470,10 +466,8 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             }
         };
         // One unit per node, and one per step count read: the work done, not the work of the
-        // paths counted. Unlike `count_steps`, which charges what matching charges and so gives
-        // way to matching when its charge does not fit, this charge is not matching's, so there
-        // is no unit of matching to stop at. It is made at once, and a budget it does not fit
-        // stops the count with the budget error.
+        // paths counted. It is made at once, before any node is read, and a budget it does not
+        // fit stops the count with the budget error.
         let nodes = self.graph.topology().node_count();
         let units = nodes.checked_mul(TWO_STEP_COUNT_COST)?;
         MatchStats::add(&self.stats.nodes_tested, nodes);
