@@ -575,22 +575,46 @@ fn deep_graph_payloads_are_errors() {
     }
 }
 
-/// A table cannot store a graph yet.
+/// The schema version a pqlite file is stamped with.
+fn schema_version(db: &str) -> u32 {
+    partiql_tools::storage::HeedDB::open(Path::new(db))
+        .expect("open")
+        .read_schema_version()
+        .expect("schema version")
+}
+
+/// A table stores graphs, as fields and as whole rows, and reads them back equal. The first
+/// graph written stamps the file with schema version 2, so an older pqlite refuses it.
 #[test]
-fn graphs_cannot_be_stored_yet() {
+fn tables_store_graphs() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("g.pqlite");
     let db = db.to_str().unwrap();
-    let (ok, _stdout, stderr) = run_ion_with_stdin(&["--db", db], "CREATE TABLE t", b"");
-    assert!(ok, "stderr: {stderr}");
-    let (ok, _stdout, stderr) = run_ion_with_stdin(
-        &["--db", db],
-        "INSERT INTO t SELECT t.g FROM stdin() t",
+    let run = |query: &str, input: &[u8]| {
+        let (ok, stdout, stderr) = run_ion_with_stdin(&["--db", db], query, input);
+        assert!(ok, "{query}: {stderr}");
+        stdout
+    };
+    run(
+        "CREATE TABLE t; CREATE TABLE u; INSERT INTO t SELECT VALUE {'x': 1} FROM << 1 >>",
+        b"",
+    );
+    assert_eq!(schema_version(db), 1, "no graph yet");
+    run(
+        "INSERT INTO t SELECT t.name, t.g, t.gs FROM stdin() t",
         GRAPH_ROWS,
     );
-    assert!(!ok);
-    assert!(
-        stderr.contains("field 'g': a graph value cannot be stored"),
-        "{stderr}"
+    assert_eq!(schema_version(db), 2);
+    run("INSERT INTO u SELECT VALUE t.g FROM stdin() t", GRAPH_ROWS);
+
+    let stored = run("SELECT t.g, t.gs FROM t WHERE t.name = 'small'", b"");
+    let read = run("SELECT t.g, t.gs FROM stdin() t", GRAPH_ROWS);
+    assert_eq!(stored, read);
+    let stored = run("SELECT VALUE x FROM u x", b"");
+    let read = run("SELECT VALUE t.g FROM stdin() t", GRAPH_ROWS);
+    assert_eq!(stored, read);
+    assert_eq!(
+        run("SELECT VALUE COUNT(*) FROM t, u WHERE t.g = u", b"").trim(),
+        "{rows: $bag::[1]}"
     );
 }

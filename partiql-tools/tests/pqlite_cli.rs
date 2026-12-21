@@ -1937,10 +1937,14 @@ fn newer_schema_version_is_rejected() {
     let db_path = dir.path().join("newer.pqlite");
     {
         let db = partiql_tools::storage::HeedDB::open(&db_path).unwrap();
-        db.set_schema_version(2).unwrap();
+        // One past this binary's version (2, the first with graph columns)
+        db.set_schema_version(3).unwrap();
     }
     let (ok, _, err) = run_exec("SELECT t.a FROM mem(1,1) t", Some(&db_path));
-    assert!(!ok && err.contains("newer than this binary"), "got: {err}");
+    assert!(
+        !ok && err.contains("newer than this binary supports (2)"),
+        "got: {err}"
+    );
 }
 
 #[test]
