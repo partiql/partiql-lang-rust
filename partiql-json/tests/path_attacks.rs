@@ -91,3 +91,20 @@ fn a_pairwise_filter_stops_at_the_budget() {
     let doc = partiql_json::parse(&format!("[{mixed}]"), false).unwrap();
     stops_in_time("lax $[*] ? (@ == $[*])", &doc);
 }
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "times a release build")]
+fn item_methods_on_long_strings_stop_at_the_budget() {
+    // 4,096 by 4,096 conversions of a 5,000,000-character string, each read in full: by its trim, its pattern or
+    // its lowercasing. Each costs one step per 64 bytes it reads.
+    let padded = format!("{}1", " ".repeat(4_999_999));
+    let doc = partiql_json::parse(&format!("\"{padded}\""), false).unwrap();
+    let grow = "[0,0]".repeat(12);
+    for method in ["double()", "number()", "boolean()", "date()", "timestamp()"] {
+        stops_in_time(&format!("lax ${grow} ? (exists (${grow}.{method}))"), &doc);
+    }
+    // `.string()` of a 1,000-digit number makes a new string each time.
+    let big = format!("1{}", "0".repeat(999));
+    let doc = partiql_json::parse(&big, false).unwrap();
+    stops_in_time(&format!("lax ${grow} ? (exists (${grow}.string()))"), &doc);
+}

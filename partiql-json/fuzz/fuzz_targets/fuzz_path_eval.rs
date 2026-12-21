@@ -43,6 +43,8 @@ fuzz_target!(|data: &[u8]| {
         let answer = match compiled.evaluate(&bound, &mut scratch, doc.view(), &values, &limits) {
             Ok(r) => {
                 assert!(r.steps() <= BUDGET);
+                // Every item resolves, so no item is dropped.
+                assert_eq!(r.iter().count(), r.len());
                 format!("ok {} {}", r.len(), r.steps())
             }
             Err(EvalError::Status(s)) => format!("status {}", s.state()),

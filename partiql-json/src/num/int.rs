@@ -15,7 +15,7 @@ use std::sync::Arc;
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 
-use super::Meter;
+use super::{Meter, Rounding};
 
 /// 10^0 to 10^38, every power of ten an `i128` holds.
 // A const block can't use `get`, and the loop stays in bounds.
@@ -262,6 +262,52 @@ impl Int {
         }
     }
 
+    /// The value divided by 10^k, rounded with `mode`, as `BigDecimal.setScale` rounds.
+    pub(crate) fn div_pow10_round(&self, k: u64, mode: Rounding, meter: &mut Meter) -> Int {
+        if k == 0 || self.is_zero() {
+            return self.clone();
+        }
+        let sign = self.signum();
+        if let Int::Small(a) = self {
+            if !force_big() {
+                return Int::Small(match pow10_small(k) {
+                    Some(p) => {
+                        let (q, r) = (a / p, a % p);
+                        // |r| < p <= 10^38, so 2|r| fits a u128, and |q| < 2^127 / 10, so q ± 1 fits too.
+                        let twice = r.unsigned_abs().saturating_mul(2);
+                        q + round_step(
+                            mode,
+                            r.signum() as i32,
+                            twice.cmp(&p.unsigned_abs()),
+                            q % 2 != 0,
+                        )
+                    }
+                    // |a| < 2^127 < 10^39 / 2, so the quotient is below one half.
+                    None => round_step(mode, sign, Ordering::Less, false),
+                });
+            }
+        }
+        // A value with d digits is below 10^d, so for k > d the quotient is below one tenth.
+        if k > self.digits(meter) {
+            return Int::from_i128(round_step(mode, sign, Ordering::Less, false));
+        }
+        let p = pow10_big(k, meter);
+        let v = self.to_big(meter);
+        meter.charge(limbs(&v).saturating_mul(limbs(&p)));
+        let (q, r) = (&v / &p, &v % &p);
+        let twice: BigInt = r.abs() * 2u8;
+        let odd = q.bit(0);
+        let r_sign = if r.is_negative() {
+            -1
+        } else if r.is_zero() {
+            0
+        } else {
+            1
+        };
+        let step = round_step(mode, r_sign, twice.cmp(&p), odd);
+        Int::from_big(q + step)
+    }
+
     /// The quotient rounded half up. `other` is not zero.
     pub(crate) fn div_half_up(&self, other: &Int, meter: &mut Meter) -> Int {
         if let (Int::Small(a), Int::Small(b)) = (self, other) {
@@ -323,6 +369,23 @@ fn signed_u128(q: u128, negative: bool) -> Int {
         // Only 2^127, as -2^127.
         Err(_) if negative && q == i128::MIN.unsigned_abs() => Int::Small(i128::MIN),
         Err(_) => Int::from_big(big()),
+    }
+}
+
+/// What rounding adds to a quotient truncated toward zero: -1, 0 or 1. `r_sign` is the sign of the remainder,
+/// `half` compares twice the remainder's magnitude with the divisor, and `odd` says whether the quotient is odd.
+fn round_step(mode: Rounding, r_sign: i32, half: Ordering, odd: bool) -> i128 {
+    if r_sign == 0 {
+        return 0;
+    }
+    let away = i128::from(r_sign);
+    match mode {
+        Rounding::Down => 0,
+        Rounding::Ceiling => i128::from(r_sign > 0),
+        Rounding::Floor => -i128::from(r_sign < 0),
+        Rounding::HalfUp if half != Ordering::Less => away,
+        Rounding::HalfEven if half == Ordering::Greater || (half == Ordering::Equal && odd) => away,
+        Rounding::HalfUp | Rounding::HalfEven => 0,
     }
 }
 

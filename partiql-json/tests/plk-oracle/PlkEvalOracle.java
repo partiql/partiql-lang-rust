@@ -111,6 +111,16 @@ public final class PlkEvalOracle {
                 case PType.DOUBLE:
                     b.append(String.format("0x%016x", Double.doubleToRawLongBits(s.getDouble()))).append('e');
                     break;
+                // Datetimes, which only item methods make, as `JsonPathMethodsTest.renderItem` writes them.
+                case PType.DATE: b.append("DATE(").append(s.getLocalDate()).append(')'); break;
+                case PType.TIME: b.append(s.getType()).append('(').append(s.getLocalTime()).append(')'); break;
+                case PType.TIMEZ: b.append(s.getType()).append('(').append(s.getOffsetTime()).append(')'); break;
+                case PType.TIMESTAMP:
+                    b.append(s.getType()).append('(').append(s.getLocalDateTime()).append(')');
+                    break;
+                case PType.TIMESTAMPZ:
+                    b.append(s.getType()).append('(').append(s.getOffsetDateTime()).append(')');
+                    break;
                 default: b.append("OTHER");
             }
         }
