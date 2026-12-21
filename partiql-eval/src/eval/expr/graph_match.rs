@@ -443,8 +443,9 @@ mod tests {
     #[test]
     fn column_property_of_a_payload_that_is_not_a_struct() {
         // Query: GRAPH_TABLE (graph MATCH (x:a) COLUMNS (x.p AS p)). The payloads are integers,
-        // so `x.p` is MISSING and the column is left out. STRICT mode also reports an error
-        // for each match, as for any path step that finds no value.
+        // so `x.p` is MISSING and the column is left out. STRICT mode also reports an error,
+        // as for any path step that finds no value. It reports only one, though both matches
+        // fail.
         fn run<const STRICT: bool>() {
             let matcher = NodeMatch {
                 binder: BindSpec("x".to_string()),
@@ -475,7 +476,7 @@ mod tests {
             let res = eval.evaluate(&bindings, &ctx);
             let expected = crate::test_value::parse_partiql_value_str("<< {}, {} >>");
             assert_eq!(&expected, res.as_ref(), "strict: {STRICT}");
-            assert_eq!(ctx.has_errors(), STRICT, "strict: {STRICT}");
+            assert_eq!(ctx.errors().len(), usize::from(STRICT), "strict: {STRICT}");
         }
         run::<false>();
         run::<true>();

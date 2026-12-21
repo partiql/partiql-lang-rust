@@ -1,5 +1,5 @@
-//! The evaluator's differential test: 20,000 random paths over random documents, each with PLK 1.9.0's answer
-//! (`data/eval_golden.tsv`). The answer is the rendered sequence, the SQLSTATE of a status, the code and LIMIT of a
+//! The evaluator's differential tests: 20,000 random paths over random documents (`data/eval_golden.tsv`), and
+//! 20,000 random item method paths (`data/methods_golden.tsv`), each with PLK 1.9.0's answer. The answer is the rendered sequence, the SQLSTATE of a status, the code and LIMIT of a
 //! fatal error, or `COMPILE` for a path PLK's reader refuses. `plk-oracle/README.md` says how the file is made. The
 //! expected value of a mismatch is PLK's.
 
@@ -50,9 +50,8 @@ fn answer(path: &str, doc: &str, scratch: &mut PathScratch) -> String {
     }
 }
 
-#[test]
-fn the_evaluator_matches_plk() {
-    let text = include_str!("data/eval_golden.tsv");
+/// Runs every case of a golden file and reports the ones that differ from PLK.
+fn check(text: &str, count: usize) {
     let mut scratch = PathScratch::new();
     let mut failures = Vec::new();
     let mut n = 0;
@@ -69,7 +68,7 @@ fn the_evaluator_matches_plk() {
             ));
         }
     }
-    assert_eq!(n, 20_000);
+    assert_eq!(n, count);
     assert!(
         failures.is_empty(),
         "{} of {n} cases differ:\n{}",
@@ -81,4 +80,14 @@ fn the_evaluator_matches_plk() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+#[test]
+fn the_evaluator_matches_plk() {
+    check(include_str!("data/eval_golden.tsv"), 20_000);
+}
+
+#[test]
+fn the_item_methods_match_plk() {
+    check(include_str!("data/methods_golden.tsv"), 20_000);
 }

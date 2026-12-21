@@ -771,9 +771,6 @@ mod tests {
             assert!(crate::decode::is_graph(&reader));
             crate::decode::decode_graph(&mut reader, max_depth)
         };
-        let too_deep = IonDecodeError::ConversionError(
-            "invalid graph: values nest more levels deep than allowed".into(),
-        );
         assert_eq!(
             read(&deep, None).expect("no limit").topology().node_count(),
             1
@@ -785,19 +782,23 @@ mod tests {
                 .node_count(),
             1
         );
-        assert_eq!(read(&deep, Some(42)).expect_err("past the limit"), too_deep);
+        assert_eq!(
+            read(&deep, Some(42)).expect_err("past the limit"),
+            IonDecodeError::TooDeep(42)
+        );
         // A null payload at the limit counts too
         let null = "{g: $graph::{nodes: [{id: a, payload: null}], edges: []}}";
         assert!(read(null, Some(3)).is_ok());
-        assert_eq!(read(null, Some(2)).expect_err("past the limit"), too_deep);
+        assert_eq!(
+            read(null, Some(2)).expect_err("past the limit"),
+            IonDecodeError::TooDeep(2)
+        );
         // An `$ion::` payload would be read whole, so a limit refuses it
         let boxed = "{g: $graph::{nodes: [{id: a, payload: $ion::[[1]]}], edges: []}}";
         assert!(read(boxed, None).is_ok());
         assert_eq!(
             read(boxed, Some(100)).expect_err("boxed Ion"),
-            IonDecodeError::ConversionError(
-                "invalid graph: an `$ion::` payload cannot be read under a depth limit".into()
-            )
+            IonDecodeError::BoxedUnderDepthLimit
         );
     }
 
