@@ -155,9 +155,33 @@ pub fn query(graph: &GenGraph, starts: Starts, query: SearchQuery) -> (String, u
     }
 }
 
+/// The search benchmarks that run at `edges` edges. The 512 pairs of W2-B2 are 512 searches
+/// on the general path, so they run at 10k edges only, and W2-B1 up to 100k edges.
+pub fn runs(edges: usize) -> &'static [SearchQuery] {
+    use SearchQuery as Q;
+    match edges {
+        e if e <= 10_000 => &Q::ALL,
+        e if e <= 100_000 => &[
+            Q::AnyShortestMedian,
+            Q::AnyShortestMax,
+            Q::AnyShortestPair,
+            Q::AllShortestPair,
+        ],
+        _ => &[Q::AnyShortestPair, Q::AllShortestPair],
+    }
+}
+
 /// The `max_graph_bindings` of `query` at `edges` edges: a round number at least twice the
 /// work it uses, and at least the default of 1,000,000.
 pub fn budget(edges: usize, query: SearchQuery) -> usize {
-    let _ = (edges, query);
-    usize::MAX
+    use SearchQuery as Q;
+    match (edges, query) {
+        (10_000, Q::AnyShortestPairs) => 100_000_000,
+        (10_000, Q::AnyShortestMedian | Q::AnyShortestMax) => 2_000_000,
+        (10_000, _) => 1_000_000,
+        (100_000, Q::AnyShortestPair) => 5_000_000,
+        (100_000, _) => 20_000_000,
+        (_, Q::AnyShortestPair) => 50_000_000,
+        _ => 200_000_000,
+    }
 }

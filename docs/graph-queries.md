@@ -736,6 +736,10 @@ The element function `SAME` is not allowed in this form, so `a.name = d.name` ta
 It finds the same matches as the `TRAIL` example because no two nodes of this graph share a
 name.
 
+`ALL M` is the same as the mode `M`, so `ALL TRAIL` is `TRAIL`. `KEEP M` after the path
+patterns applies `M` to each of them, as in `MATCH (a) -> (b), (b) -> (c) KEEP TRAIL`, and a
+path pattern's own mode still applies inside it.
+
 ## Quantifiers and path modes
 
 A quantifier after an edge pattern or a parenthesized path repeats it (SQL/PGQ §10.7):
@@ -1067,10 +1071,10 @@ runs.
 | `COLUMNS (ELEMENT_ID(p.name) AS i)` | ``argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is a path `` | Pass the variable, `ELEMENT_ID(p)`. |
 | `MATCH (p:Person) COLUMNS (COUNT(p.name) AS n)` | ``an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)` `` | Aggregate in the outer `SELECT`, or over a group variable. |
 | `MATCH (a) -[k:Knows]->{1,2} (b) COLUMNS (k.since AS s)` | ``variable `k` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(k.id)` `` | Aggregate it, as in `MIN(k.since) AS s`. |
-| `MATCH (a) -[:Knows]->* (b)` | ``the unbounded quantifier `*` could repeat without end: write ANY SHORTEST, or TRAIL, ACYCLIC or SIMPLE, before the path pattern, put one of those modes in parentheses around `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}` `` | Write `MATCH TRAIL (a) -[:Knows]->* (b)`. |
+| `MATCH (a) -[:Knows]->* (b)` | ``the unbounded quantifier `*` could repeat without end: write ANY SHORTEST or TRAIL, ACYCLIC or SIMPLE before the path pattern, put TRAIL, ACYCLIC or SIMPLE in parentheses around `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}` `` | Write `MATCH TRAIL (a) -[:Knows]->* (b)`. |
 | `MATCH TRAIL (a) ((b))*` | ``the unbounded quantifier `*` repeats a path that can match no edge, so it could repeat without end: put an edge in it, or give an upper bound`` | Put an edge in the repeated part, as in `TRAIL (a) (-[:Knows]->)* (b)`. |
 | `MATCH TRAIL -[:Knows]->*` | `path pattern 1 can match an empty path: give its quantifier a lower bound of at least 1, or add a node pattern outside the quantifier` | Add the end nodes, as in `TRAIL (a) -[:Knows]->* (b)`. |
-| `MATCH (a) (TRAIL () -[:Knows]-> ())* (b)` | ``a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, or write ANY SHORTEST before the path pattern, or give an upper bound such as `{1,10}` `` | Write `MATCH TRAIL (a) (() -[:Knows]-> ())* (b)`. |
+| `MATCH (a) (TRAIL () -[:Knows]-> ())* (b)` | ``a path mode inside the repeated part applies to each repetition, so it does not bound `*`: put the mode around the quantified part, as in `TRAIL (a) (() -[e]-> ())* (b)`, write ANY SHORTEST before the path pattern, or give an upper bound such as `{1,10}` `` | Write `MATCH TRAIL (a) (() -[:Knows]-> ())* (b)`. |
 | `MATCH (a) -[:Knows]->{1,1001} (b)` | `the graph pattern quantifier bound 1001 is above the limit of 1000` | Use a bound of at most 1,000. |
 | `MATCH p = (a) -[:Knows]-> (b) WHERE PATH_LENGTH(p) > 1` | ``path variable `p` can only be used in COLUMNS: return `PATH_LENGTH(p) AS len` as a column and filter on `len` outside the GRAPH_TABLE`` | Return `PATH_LENGTH(p) AS len` and filter in the outer `WHERE`. |
 | `COLUMNS (p AS route)`, with `p` a path variable | ``path variable `p` can only be used as the argument of PATH_LENGTH, such as `PATH_LENGTH(p)` `` | Return `PATH_LENGTH(p) AS len`. |

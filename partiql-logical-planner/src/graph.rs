@@ -259,6 +259,9 @@ where
         prefix: &EffectivePrefix<'_>,
         filter: ValueFilter,
     ) -> Result<PathPatternMatch> {
+        if prefix.unsupported {
+            return Err(nyi("Unsupported MATCH path prefix"));
+        }
         // A path variable changes nothing in the pattern's plan: the match binds it to the
         // path the pattern finds.
         let outer = plan_path_mode(prefix.mode)?;
