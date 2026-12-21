@@ -322,6 +322,12 @@ mod tests {
     fn alloc_tuple_fields_survive_a_chunk_boundary() {
         // Fields fit with the most alignment padding they can need; the TupleRef after them
         // (at least 8 bytes, on 32-bit targets too) does not fit in what is left.
+        const {
+            assert!(
+                std::mem::size_of::<TupleRef<'_>>() >= std::mem::align_of::<TupleField<'_>>(),
+                "the TupleRef must not fit in the padding the fields may leave"
+            )
+        };
         let fields_bytes = 8 * std::mem::size_of::<TupleField<'_>>();
         let capacity = fields_bytes + std::mem::align_of::<TupleField<'_>>() - 1;
 

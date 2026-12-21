@@ -9,7 +9,7 @@
 use crate::row_codec::MAX_RECURSION_DEPTH;
 use ion_rs::types::IntAccess;
 use ion_rs::{IonData, IonReader, IonType, ReaderBuilder, StreamItem};
-use partiql_extension_ion::decode::{decode_graph, ion_decimal_exponent, is_graph};
+use partiql_extension_ion::decode::{decode_graph, ion_decimal_exponent, is_graph, IonDecodeError};
 use partiql_vm::source::{
     DataSource, RegisterWriter, ScanLayout, ScanSourceType, TableFunction, ValueWriter,
 };
@@ -672,8 +672,17 @@ fn read_graph(reader: &mut ion_rs::Reader<'static>, depth: u32) -> Result<Arc<Vm
             "values nest more than {MAX_RECURSION_DEPTH} levels deep"
         ))
     })?;
-    let graph =
-        decode_graph(reader, Some(room as usize)).map_err(|e| reader_error(e.to_string()))?;
+    let graph = decode_graph(reader, Some(room as usize)).map_err(|e| match e {
+        // The same text as for any other value, whose depth counts from the row
+        IonDecodeError::TooDeep(_) => reader_error(format!(
+            "values nest more than {MAX_RECURSION_DEPTH} levels deep"
+        )),
+        // The rule as PQLITE.md states it: pqlite always reads with a limit
+        IonDecodeError::BoxedUnderDepthLimit => {
+            reader_error("invalid graph: a payload cannot hold an `$ion::` value")
+        }
+        e => reader_error(e.to_string()),
+    })?;
     VmGraph::try_from_simple(&graph)
 }
 

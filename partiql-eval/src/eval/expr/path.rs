@@ -12,7 +12,7 @@ use partiql_value::datum::{
     RefSequenceView, RefTupleView,
 };
 use std::borrow::Cow;
-use std::fmt::{Debug, Formatter};
+use std::fmt::{Debug, Formatter, Write};
 
 /// Represents an evaluation operator for path navigation expressions as outlined in Section `4` of
 /// [PartiQL Specification — August 1, 2019](https://partiql.org/assets/PartiQL-Specification.pdf).
@@ -83,10 +83,96 @@ fn as_int(v: &Value) -> Option<i64> {
     }
 }
 
+/// The most characters of a computed key or index that a Strict error message shows. The value
+/// comes from the query and its data, so it can be as large as the input.
+const STEP_PREVIEW_CHARS: usize = 32;
+
+/// `value` as a Strict error message shows a computed key or index, in at most
+/// [`STEP_PREVIEW_CHARS`] characters, with `...` after a cut. A string is a PartiQL string
+/// literal: `'` is written `''` and a control character as its Rust escape, such as `\n`, so
+/// the text stays on one line and a reader can see where the key ends. Each escape counts whole
+/// toward the limit and is never split. A tuple, collection, graph, variant or JSON value shows
+/// only its type, as `<STRUCT>`. Other scalars write their `Debug` text, which streams, so a
+/// large value stops formatting at the limit.
+fn preview(value: &Value) -> String {
+    match value {
+        Value::Tuple(_)
+        | Value::List(_)
+        | Value::Bag(_)
+        | Value::Graph(_)
+        | Value::Variant(_)
+        | Value::Json(_) => return format!("<{}>", value_type_name(value)),
+        _ => {}
+    }
+    let mut out = Bounded::default();
+    // An error here only means the text reached the limit.
+    let _ = match value {
+        Value::String(s) => out.string_literal(s),
+        _ => write!(out, "{value:?}"),
+    };
+    out.finish()
+}
+
+/// Text of at most [`STEP_PREVIEW_CHARS`] characters, for [`preview`].
+#[derive(Default)]
+struct Bounded {
+    text: String,
+    chars: usize,
+    cut: bool,
+}
+
+impl Bounded {
+    /// Adds `unit` whole, or fails and marks the text cut if it does not fit.
+    fn push(&mut self, unit: &str) -> std::fmt::Result {
+        let len = unit.chars().count();
+        if self.chars + len > STEP_PREVIEW_CHARS {
+            self.cut = true;
+            return Err(std::fmt::Error);
+        }
+        self.text.push_str(unit);
+        self.chars += len;
+        Ok(())
+    }
+
+    /// Adds `c`, escaped if it is a control character.
+    fn push_char(&mut self, c: char) -> std::fmt::Result {
+        if c.is_control() {
+            self.push(&c.escape_default().to_string())
+        } else {
+            self.push(c.encode_utf8(&mut [0; 4]))
+        }
+    }
+
+    fn string_literal(&mut self, s: &str) -> std::fmt::Result {
+        self.push("'")?;
+        for c in s.chars() {
+            if c == '\'' {
+                self.push("''")?;
+            } else {
+                self.push_char(c)?;
+            }
+        }
+        self.push("'")
+    }
+
+    fn finish(mut self) -> String {
+        if self.cut {
+            self.text.push_str("...");
+        }
+        self.text
+    }
+}
+
+impl Write for Bounded {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        s.chars().try_for_each(|c| self.push_char(c))
+    }
+}
+
 impl EvalPathComponent {
     /// The step as an error message shows it: `.name` for a key, and the index or the key in
-    /// brackets otherwise, as `[3]` or `['c']`. A computed key or index shows its value, so this
-    /// evaluates it again; it runs once, for the error.
+    /// brackets otherwise, as `[3]` or `['c']`. A computed key or index shows its value, cut by
+    /// [`preview`], so this evaluates it again; it runs once, for the error.
     fn text<'a, 'c>(
         &'a self,
         bindings: &'a dyn RefTupleView<'a, Value>,
@@ -98,7 +184,7 @@ impl EvalPathComponent {
         match self {
             EvalPathComponent::Key(_) | EvalPathComponent::Index(_) => format!("{self:?}"),
             EvalPathComponent::KeyExpr(e) | EvalPathComponent::IndexExpr(e) => {
-                format!("[{}]", e.evaluate(bindings, ctx))
+                format!("[{}]", preview(e.evaluate(bindings, ctx).as_ref()))
             }
         }
     }
@@ -343,5 +429,19 @@ impl EvalExpr for EvalGlobalVarRef {
             None => Cow::Owned(Value::Missing),
             Some(v) => v,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview;
+    use partiql_value::Value;
+
+    #[test]
+    fn preview_escapes_quotes_and_control_characters() {
+        // A query's string literal cannot hold a control character, but data can.
+        assert_eq!(preview(&Value::from("a\nb'c")), r"'a\nb''c'");
+        assert_eq!(preview(&Value::from("\t")), r"'\t'");
+        assert_eq!(preview(&Value::from(7)), "7");
     }
 }

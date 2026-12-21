@@ -91,6 +91,9 @@ impl std::error::Error for SerializeError {}
 /// Every multi-byte VALUE field is written `to_le_bytes()` and the symmetric
 /// decoder reads `from_le_bytes()`. An LE/BE asymmetry compiles cleanly and
 /// silently corrupts every persisted row.
+///
+/// A caller that must know whether the row holds a graph (to stamp the schema version) clears
+/// `graph_codec::take_graph_written` before encoding and reads it after, on the same thread.
 pub fn serialize_row(
     row: &RegisterReader<'_>,
     row_shape: &RowShape,
