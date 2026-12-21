@@ -68,20 +68,12 @@ impl EvalContext for WorkContext<'_> {
     }
 }
 
-/// 40 nodes and 130 edges: node labels A and B, most nodes with `{id, w}`, node 7 with no
-/// payload, node 11 with a string id, parallel edges and self-loops, edges labeled E, F, or
-/// both, and 10 undirected edges.
-fn graph() -> Value {
-    let mut g = GraphBuilder::new();
-    for i in 0..40i64 {
-        let label = if i % 2 == 0 { "A" } else { "B" };
-        let payload = match i {
-            7 => None,
-            11 => Some(Value::from(tuple![("id", "eleven"), ("w", i)])),
-            _ => Some(Value::from(tuple![("id", i), ("w", (i * 37) % 100)])),
-        };
-        g = g.node(format!("n{i}"), [label], payload);
-    }
+/// One edge of [`graph`]: its source, its destination, its labels and its direction.
+type TestEdge = (usize, usize, &'static [&'static str], EdgeDirection);
+
+/// The 130 edges of [`graph`].
+fn edges() -> Vec<TestEdge> {
+    let mut edges = vec![];
     let mut x: u64 = 0x5EED;
     for k in 0..130 {
         x = x
@@ -100,6 +92,26 @@ fn graph() -> Value {
         } else {
             EdgeDirection::Directed
         };
+        edges.push((src, dst, labels, direction));
+    }
+    edges
+}
+
+/// 40 nodes and 130 edges: node labels A and B, most nodes with `{id, w}`, node 7 with no
+/// payload, node 11 with a string id, parallel edges and self-loops, edges labeled E, F, or
+/// both, and 10 undirected edges.
+fn graph() -> Value {
+    let mut g = GraphBuilder::new();
+    for i in 0..40i64 {
+        let label = if i % 2 == 0 { "A" } else { "B" };
+        let payload = match i {
+            7 => None,
+            11 => Some(Value::from(tuple![("id", "eleven"), ("w", i)])),
+            _ => Some(Value::from(tuple![("id", i), ("w", (i * 37) % 100)])),
+        };
+        g = g.node(format!("n{i}"), [label], payload);
+    }
+    for (k, (src, dst, labels, direction)) in edges().into_iter().enumerate() {
         g = g.edge(
             format!("e{k}"),
             format!("n{src}"),
@@ -110,6 +122,18 @@ fn graph() -> Value {
         );
     }
     Value::from(Graph::from(g.build().expect("graph")))
+}
+
+/// The nodes of [`graph`] that a directed `E` edge points to, which `(a) -[:E]-> (m)` reaches.
+fn reached_by_e() -> Vec<usize> {
+    let mut reached: Vec<usize> = edges()
+        .into_iter()
+        .filter(|(_, _, labels, dir)| labels.contains(&"E") && *dir == EdgeDirection::Directed)
+        .map(|(_, dst, _, _)| dst)
+        .collect();
+    reached.sort_unstable();
+    reached.dedup();
+    reached
 }
 
 fn plan(query: &str, strict: bool) -> partiql_eval::eval::EvalPlan {
@@ -204,8 +228,13 @@ const NODES: usize = 40;
 /// node, and the budget error at that budget otherwise.
 #[track_caller]
 fn factored(counted: &str, reference: &str, g: &Value) {
-    let work = 3 * NODES;
-    for strict in [false, true] {
+    factored_in(counted, reference, g, &[false, true], 3 * NODES);
+}
+
+/// [`factored`] in `modes`, with a work of `work` units.
+#[track_caller]
+fn factored_in(counted: &str, reference: &str, g: &Value, modes: &[bool], work: usize) {
+    for &strict in modes {
         assert!(is_counted_in(counted, strict), "{counted} is not counted");
         assert!(!is_counted_in(reference, strict), "{reference} is counted");
         let (expected, _) = outcome(reference, strict, g, usize::MAX);
@@ -250,8 +279,57 @@ fn a_factored_middle_node_charges_its_work() {
     }
 }
 
+/// The variables `a`, `m` and `b`: each WHERE costs three units.
+const WHERE_UNITS: usize = 3;
+
+#[test]
+fn a_factored_middle_node_tests_its_where_once_per_node() {
+    // The WHERE is evaluated once at each middle node that a step reaches and its label admits,
+    // for three units, on top of three units per node.
+    let g = graph();
+    let reached = reached_by_e();
+    let a_nodes = reached.iter().filter(|m| *m % 2 == 0).count();
+    for (pattern, tested) in [
+        ("(a) -[:E]-> (m:A WHERE m.w < 50) -[:E]-> (b)", a_nodes),
+        (
+            "(a) -[:E]-> (m:A WHERE m.w < 50 AND m.id > 3) -[:E]-> (b)",
+            a_nodes,
+        ),
+        ("(a) -[:E]-> (m:A WHERE m.w < 50) -[]-> (b)", a_nodes),
+        (
+            "(a) -[:E]-> (m WHERE ELEMENT_ID(m) < 'n5') -[:E]-> (b)",
+            reached.len(),
+        ),
+        (
+            "(a) -[:E]-> (m WHERE m IS LABELED A) -[:E]-> (b)",
+            reached.len(),
+        ),
+    ] {
+        factored_in(
+            &count(pattern, "1 AS k"),
+            &count(pattern, REFERENCE),
+            &g,
+            &[false, true],
+            3 * NODES + WHERE_UNITS * tested,
+        );
+    }
+    // Node 7 has no payload and a step reaches it. In permissive mode `m.w` is MISSING there,
+    // with no error, so the count is factored. In strict mode it is an error, so the WHERE is
+    // matched path by path and records its error as often as building the rows does.
+    assert!(reached.contains(&7));
+    let pattern = "(a) -[:E]-> (m WHERE m.w < 50) -[:E]-> (b)";
+    let (counted, reference) = (count(pattern, "1 AS k"), count(pattern, REFERENCE));
+    factored_in(
+        &counted,
+        &reference,
+        &g,
+        &[false],
+        3 * NODES + WHERE_UNITS * reached.len(),
+    );
+    same_in(&counted, &reference, &g, &[true]);
+}
+
 const PATTERNS: &[&str] = &[
-    "(a) -[:E]-> (m:A WHERE m.w < 50) -[:E]-> (b)",
     "(a:A) -[:E]-> (m) -[:E]-> (b)",
     "(a WHERE a.w < 50) -[:E]-> (m) -[:E]-> (b)",
     "(a) -[:E]-> (m) -[:E]-> (b) -[:E]-> (c)",
@@ -416,4 +494,70 @@ fn a_count_in_a_correlated_subquery() {
         )
     };
     same(&query("1 AS k"), &query(REFERENCE), &g);
+}
+
+/// A query over [`graph`] inside a row of the enclosing query, `x`, with `t` equal to 1.
+fn in_row(query: &str) -> String {
+    format!("SELECT x.t, ({query}) AS c FROM <<{{'t': 1}}>> AS x")
+}
+
+/// Node WHERE clauses that read only their node, in patterns that are not factored. Each `{w}`
+/// is replaced by the WHERE.
+const KEPT: &[(&str, &str)] = &[
+    ("(a:A) -[:E]-> (m WHERE {w}) -[:E]-> (b)", "m.w < 50"),
+    (
+        "(a) -[:E]-> (m WHERE {w}) -[:E]-> (b) -[:E]-> (c)",
+        "m.id > 5",
+    ),
+    (
+        "(a) -[:E]-> (m WHERE {w}) -[:E]-> (b WHERE b.w > 20)",
+        "m.w < 50",
+    ),
+    (
+        "TRAIL (a) -[:E]-> (m WHERE {w}) -[:E]-> (b)",
+        "m.w BETWEEN 10 AND 60",
+    ),
+    ("(a) -[:E|F]-> (m WHERE {w}) -[:E]-> (b)", "NOT (m.w < 50)"),
+    ("(a) -[]-> (m WHERE {w}) -[]- (b)", "m.w IS NOT NULL"),
+    ("(a WHERE a.w < 60) -[:E]-> (m WHERE {w})", "m.id > 10"),
+    (
+        "WALK (a WHERE a.w < 30) -[:E]->{1,3} (b WHERE {w})",
+        "b.w < 50",
+    ),
+    ("(a) -[:E]-> (m WHERE {w}), (m) -[:F]-> (b)", "m.w < 50"),
+    (
+        "(a:B) -[:E]-> (m WHERE {w}) -[:E]-> (b)",
+        "ELEMENT_ID(m) || '' < 'n3'",
+    ),
+];
+
+/// A node WHERE that reads only its node is evaluated once per node where it records no
+/// error, and its result is kept. The reference WHERE also reads the enclosing row, so it is
+/// evaluated at every test. Both charge the same work at every test, so the results, the errors
+/// and the work are equal at every budget, in both modes, whether the rows are built or
+/// counted. Node 7 has no payload, so in strict mode most of these WHEREs record errors.
+#[test]
+fn a_node_where_kept_per_node_gives_what_testing_it_each_time_gives() {
+    let g = graph();
+    for (pattern, w) in KEPT {
+        let kept = pattern.replace("{w}", w);
+        let reference = pattern.replace("{w}", &format!("({w}) AND x.t = 1"));
+        for columns in ["1 AS k", REFERENCE] {
+            let (kept, reference) = (
+                in_row(&count(&kept, columns)),
+                in_row(&count(&reference, columns)),
+            );
+            for strict in [false, true] {
+                let (_, used) = outcome(&reference, strict, &g, usize::MAX);
+                assert!(used > 0, "{reference}");
+                for limit in (0..=used + 1).chain([usize::MAX]) {
+                    assert_eq!(
+                        outcome(&kept, strict, &g, limit),
+                        outcome(&reference, strict, &g, limit),
+                        "strict {strict} at limit {limit}:\n  {kept}\n  {reference}"
+                    );
+                }
+            }
+        }
+    }
 }

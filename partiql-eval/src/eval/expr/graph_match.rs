@@ -2,7 +2,7 @@ use crate::error::EvaluationError;
 use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::graph::binding::MatchBindings;
 use crate::eval::graph::evaluator::GraphEvaluator;
-use crate::eval::graph::host::EvalHost;
+use crate::eval::graph::host::{EvalHost, KeptTests, NodeWheres};
 use crate::eval::graph::seed::{SeedCache, SeedHint};
 use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
 
@@ -10,8 +10,9 @@ use crate::eval::graph::plan::PathPatternMatch;
 use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
+use partiql_graph::FilterId;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{GElemRef, Graph, SimpleGraph, Tuple, Value};
+use partiql_value::{BindingsName, GElemRef, Graph, SimpleGraph, Tuple, Value};
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::rc::Rc;
@@ -30,6 +31,8 @@ pub(crate) struct EvalGraphMatch {
     output: GraphOutput,
     /// The WHERE clauses that can seed a path's head.
     seeds: Vec<SeedHint>,
+    /// The node WHERE clauses whose result at a node can be kept, by [`FilterId`].
+    node_wheres: NodeWheres,
 }
 
 /// How each match becomes a row.
@@ -83,12 +86,23 @@ impl EvalGraphMatch {
             paths: vec![],
             output,
             seeds: vec![],
+            node_wheres: NodeWheres::default(),
         }
     }
 
     /// This match with `seeds`, the WHERE clauses that can seed a path's head.
     pub(crate) fn with_seeds(mut self, seeds: Vec<SeedHint>) -> Self {
         self.seeds = seeds;
+        self
+    }
+
+    /// This match with `node_wheres`, the node WHERE clauses that read only element variables
+    /// and do no work, each with the variables it reads.
+    pub(crate) fn with_node_wheres(
+        mut self,
+        node_wheres: Vec<(FilterId, Vec<BindingsName<'static>>)>,
+    ) -> Self {
+        self.node_wheres = NodeWheres::new(self.filters.len(), node_wheres);
         self
     }
 }
@@ -112,6 +126,7 @@ impl EvalGraphMatch {
             output: self.output,
             seeds: self.seeds,
             seed_cache: SeedCache::default(),
+            node_wheres: self.node_wheres,
         })
     }
 
@@ -171,6 +186,7 @@ struct BoundGraphMatch<const STRICT: bool> {
     seeds: Vec<SeedHint>,
     /// The seed indexes of the last graph, built once per graph value.
     seed_cache: SeedCache,
+    node_wheres: NodeWheres,
 }
 
 /// The evaluator [`BoundGraphMatch::with_graph`] runs a match with.
@@ -231,6 +247,8 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
             seeds: &self.seeds,
             seed_cache: &self.seed_cache,
             strict: STRICT,
+            node_wheres: &self.node_wheres,
+            kept: KeptTests::default(),
         };
         let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(g.clone(), &host));
         let result = run(g, &evaluator);

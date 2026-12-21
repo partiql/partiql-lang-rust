@@ -944,13 +944,24 @@ same errors as building the rows, except for the two-step count below. Other for
 A counted `COUNT(*)` over a `GRAPH_TABLE` whose pattern is two steps from every node, such as
 `(a) -[:E]-> (m) -[:E]-> (b)`, counts the paths through each middle node `m` from the number of
 steps into and out of it, without matching them. That holds when nothing is tested but the
-middle node's label: the first node has no label and no `WHERE`, each step has one direction and
-at most one edge label of the graph, no element has a `WHERE`, the last node has no label, no variable
-repeats, and the path mode is `WALK`. Such a count charges the work it does, three units per
-node of the graph, not the work of the paths it counts. So it can pass a budget that matching
+middle node: the first node has no label and no `WHERE`, each step has one direction and at most
+one edge label of the graph, no edge has a `WHERE`, the last node has no label and no `WHERE`, no
+variable repeats, and the path mode is `WALK`. Such a count charges the work it does, three units
+per node of the graph, not the work of the paths it counts. So it can pass a budget that matching
 the paths would not, or, on a graph with few steps per node, fail a budget that matching would
 pass. A count of more paths than a graph pattern join can hold is the same error
 as for matching them.
+
+The middle node may have a label, and a `WHERE` that reads only its own variable and literals,
+such as `(m:A WHERE m.w < 50)`. The `WHERE` is then tested once at each middle node that a step
+reaches and the label admits, and each test is charged as one `WHERE`. If it raises an error at
+any of those nodes, as `m.w` does in `Strict` mode for a node with no `w`, the paths are matched
+one at a time, so the error is raised as often as building the rows raises it.
+
+In any match, a node `WHERE` that reads only its own variable and literals is evaluated once
+per node, and its result is kept for the node's later tests in the same evaluation. Each test is
+still charged as a `WHERE`, so this changes no result, error or work. The result is not kept at
+a node where the `WHERE` raises an error, nor once the query has recorded any error.
 
 Whether a query fits a budget can then depend on its columns and its mode. Over the two-step
 shape, `COLUMNS (a.id AS k)` is counted at three units per node in `Permissive` mode, but in
