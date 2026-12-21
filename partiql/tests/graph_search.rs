@@ -4,7 +4,7 @@
 //! For WALK, the oracle counts the walks of each length between each pair of nodes with a
 //! dynamic program, since each walk of `(a) -[e]->{l,u} (b)` is one binding. For TRAIL, ACYCLIC
 //! and SIMPLE, it lists every path that keeps the mode. Then it applies §9.8 GR 13: `ANY k` and
-//! `SHORTEST k` keep the k shortest (PLR's `ANY k` is shortest-first), and `SHORTEST k GROUP`
+//! `SHORTEST k` keep the k shortest (the `ANY k` of this crate is shortest-first), and `SHORTEST k GROUP`
 //! every path of the k smallest lengths.
 
 use std::collections::BTreeMap;
@@ -327,7 +327,7 @@ fn prefixes_match_the_oracle() {
 
 /// The rows of `query` on `path`, sorted, as text.
 fn rows_on(graph: &Value, query: &str, path: SearchPath) -> Vec<String> {
-    let previous = set_search_path(path);
+    let _guard = set_search_path(path);
     let parsed = parse(query).expect("parse");
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let lowered = lower(&catalog, &parsed).expect("lower");
@@ -338,7 +338,6 @@ fn rows_on(graph: &Value, query: &str, path: SearchPath) -> Vec<String> {
     let ctx = BasicContext::new(tuple![("g", graph.clone())].into(), sys)
         .with_max_graph_bindings(50_000_000);
     let result = plan.execute(&ctx);
-    set_search_path(previous);
     let result = result.unwrap_or_else(|e| panic!("`{query}`: {:?}", e.errors));
     let Value::Bag(bag) = result.result else {
         panic!("`{query}`: not a bag");
@@ -352,7 +351,8 @@ fn rows_on(graph: &Value, query: &str, path: SearchPath) -> Vec<String> {
 fn both_search_paths_agree() {
     // Every query runs on the general path and on the path a query picks. Per partition, the
     // lengths and counts agree, and ALL SHORTEST, which keeps every tied path, gives the same
-    // rows. ANY SHORTEST may break a tie another way, so its rows give only lengths.
+    // rows. ANY SHORTEST may break a tie another way, so its rows give only lengths. Until the
+    // multi-source search lands, the general search is the only one, so both settings run it.
     let mut rng = StdRng::seed_from_u64(0xD1FF);
     let patterns = [
         "ANY SHORTEST (a) -[e]->* (b)",
@@ -386,4 +386,16 @@ fn both_search_paths_agree() {
             "{shape:?} `{query}`"
         );
     }
+}
+
+#[test]
+fn a_where_that_is_never_true_ends() {
+    // A parenthesized WHERE around an unbounded WALK quantifier, never true on a node with a
+    // self-loop: the search ends with no rows and no limit.
+    let shape = Shape {
+        nodes: 1,
+        edges: vec![(0, 0, true)],
+    };
+    let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST ((s) -[e]->* (t) WHERE s.id <> t.id) COLUMNS (s.id AS s)) AS r";
+    assert!(rows_on(&shape.value(), query, SearchPath::Auto).is_empty());
 }
