@@ -300,6 +300,28 @@ fn planning_errors_in_the_common_errors_table() {
 }
 
 #[test]
+fn an_absent_property_in_the_common_errors_table() {
+    let query = "SELECT * FROM GRAPH_TABLE (g MATCH (p:Person) COLUMNS (p.age AS age)) AS r";
+    let limit = partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS;
+    assert_eq!(
+        run(EvaluationMode::Strict, query, limit),
+        Err(vec![
+            "Illegal State: path step `.age` found no value in a value of type `STRUCT`"
+                .to_string()
+        ]),
+    );
+    assert_eq!(
+        run(EvaluationMode::Permissive, query, limit),
+        Ok(literal("<< { 'age': 34 }, { 'age': 29 }, {} >>")),
+    );
+    // The fix the table gives runs in both modes.
+    assert_query_rows(
+        "SELECT * FROM GRAPH_TABLE (g MATCH (p:Person WHERE PROPERTY_EXISTS(p, age)) COLUMNS (p.age AS age)) AS r",
+        "<< { 'age': 34 }, { 'age': 29 } >>",
+    );
+}
+
+#[test]
 fn the_seeded_start_example_gives_the_documented_rows() {
     // "Finding the start of a path": this checks only the documented rows, which the scan also
     // gives. `graph_seed.rs` checks that the index is used and matches the scan.

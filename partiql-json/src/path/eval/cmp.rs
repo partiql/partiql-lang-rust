@@ -92,7 +92,7 @@ fn compare_scalars(
         (Val::Num(a), Val::Num(b)) => a.compare(b, meter),
         (Val::Str(a), Val::Str(b)) => {
             // UTF-8 byte order is code point order. A compare reads at most the shorter string.
-            let read = a.len().min(b.len()) / 64;
+            let read = a.len().min(b.len()) / super::run::BYTES_PER_STEP;
             meter_charge(meter, read);
             a.cmp(b)
         }

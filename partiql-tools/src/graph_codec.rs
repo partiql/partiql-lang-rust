@@ -21,8 +21,8 @@ use crate::row_codec::{
 };
 use crate::session::value::{date_to_value, time_to_value, timestamp_to_value};
 use partiql_value::{
-    Bag, EdgeDirection, GEdgeId, GElemRef, GLabelId, GNodeId, Graph, GraphBuilder, List, Tuple,
-    Value,
+    Bag, EdgeDirection, GEdgeId, GElemRef, GLabelId, GNodeId, Graph, GraphBuilder, List,
+    SimpleGraph, Tuple, Value,
 };
 use partiql_vm::value::VmGraph;
 use std::cell::Cell;
@@ -62,13 +62,12 @@ pub(crate) fn write_graph(
 ) -> Result<(), SerializeError> {
     check_encode_depth(depth)?;
     let t = graph.topology();
+    let refuse =
+        |why: &str| SerializeError::Unsupported(format!("{}: {why}", location(field_name)));
     let too_large = |what: String, limit: u32| {
-        SerializeError::Unsupported(format!(
-            "{}: a graph with {what} cannot be stored; the limit is {limit}",
-            location(field_name)
-        ))
+        refuse(&format!("{what} cannot be stored; the limit is {limit}"))
     };
-    // `what` describes `n` things: `{n} nodes`, `an element id of {n} bytes`
+    // `what` describes `n` things: `a graph with {n} nodes`, `a graph element id of {n} bytes`
     let count = |n: usize, what: &dyn Fn(usize) -> String, limit: u32| {
         u32::try_from(n)
             .ok()
@@ -78,17 +77,17 @@ pub(crate) fn write_graph(
     GRAPH_WRITTEN.with(|w| w.set(true));
     let nodes = count(
         t.node_count(),
-        &|n| format!("{n} nodes"),
+        &|n| format!("a graph with {n} nodes"),
         MAX_CONTAINER_ELEMENTS,
     )?;
     let edges = count(
         t.edge_count(),
-        &|n| format!("{n} edges"),
+        &|n| format!("a graph with {n} edges"),
         MAX_CONTAINER_ELEMENTS,
     )?;
     let labels = count(
         t.label_count(),
-        &|n| format!("{n} labels"),
+        &|n| format!("a graph with {n} labels"),
         MAX_CONTAINER_ELEMENTS,
     )?;
     buf.push(TAG_GRAPH);
@@ -96,10 +95,13 @@ pub(crate) fn write_graph(
         buf.extend_from_slice(&n.to_le_bytes());
     }
     for l in 0..labels {
-        let name = t.label_name(GLabelId::new(l)).unwrap_or_default();
+        let name = t
+            .label_name(GLabelId::new(l))
+            // Defensive: every label of a built topology has a name
+            .ok_or_else(|| refuse("a graph label has no name"))?;
         let len = count(
             name.len(),
-            &|n| format!("a label name of {n} bytes"),
+            &|n| format!("a graph label name of {n} bytes"),
             MAX_NAME_LEN_BYTES,
         )?;
         buf.extend_from_slice(&len.to_le_bytes());
@@ -110,12 +112,17 @@ pub(crate) fn write_graph(
         // `i` is below nodes + edges, both within u32
         _ => GElemRef::Edge(GEdgeId::new((i - nodes as usize) as u32)),
     };
+    let mut visited = 0usize;
     graph.visit_payloads(|i, payload| {
+        visited += 1;
         let elem = elem(i);
-        let id = t.id(elem).unwrap_or_default();
+        // Defensive: every element of a built topology has an id
+        let id = t
+            .id(elem)
+            .ok_or_else(|| refuse("a graph element has no id"))?;
         let id_len = count(
             id.len(),
-            &|n| format!("an element id of {n} bytes"),
+            &|n| format!("a graph element id of {n} bytes"),
             MAX_STRING_LEN,
         )?;
         buf.extend_from_slice(&id_len.to_le_bytes());
@@ -123,7 +130,7 @@ pub(crate) fn write_graph(
         let elem_labels = t.labels(elem);
         let n = count(
             elem_labels.len(),
-            &|n| format!("an element with {n} labels"),
+            &|n| format!("a graph element with {n} labels"),
             MAX_FIELDS_PER_ROW,
         )?;
         buf.extend_from_slice(&n.to_le_bytes());
@@ -140,15 +147,15 @@ pub(crate) fn write_graph(
             }
         }
         if let GElemRef::Edge(e) = elem {
-            let ends = t.ends(e).ok_or_else(|| {
-                SerializeError::Unsupported("a graph edge has no ends".to_string())
-            })?;
+            let ends = t
+                .ends(e)
+                .ok_or_else(|| refuse("a graph edge has no ends"))?;
             buf.push(match ends.direction {
                 EdgeDirection::Directed => DIRECTED,
                 EdgeDirection::Undirected => UNDIRECTED,
                 _ => {
-                    return Err(SerializeError::Unsupported(
-                        "a graph edge direction cannot be stored".to_string(),
+                    return Err(refuse(
+                        "only directed and undirected graph edges can be stored",
                     ))
                 }
             });
@@ -157,7 +164,13 @@ pub(crate) fn write_graph(
             }
         }
         Ok(())
-    })
+    })?;
+    // Defensive: a VM graph has one payload per element. The counts were written first, so a
+    // reader expects exactly that many elements.
+    if visited != nodes as usize + edges as usize {
+        return Err(refuse("a graph's payloads do not match its elements"));
+    }
+    Ok(())
 }
 
 /// The error for a stored graph that does not decode.
@@ -188,12 +201,25 @@ fn take_count(
     Ok(n as usize)
 }
 
-/// Read the graph whose tag was just read, at `depth`.
+/// Read the graph whose tag was just read, at `depth`, as a VM graph.
 pub(crate) fn read_graph(
     bytes: &[u8],
     cursor: &mut usize,
     depth: u32,
 ) -> Result<Arc<VmGraph>, DeserializeError> {
+    let graph = read_simple_graph(bytes, cursor, depth)?;
+    // One conversion per stored graph, nested graphs included: they stay `partiql_value`
+    // graphs until here. Decoding payloads straight into VM values would skip it, if the
+    // stored-graph benchmark shows the need.
+    VmGraph::try_from_simple(&graph).map_err(|e| corrupt(e.to_string()))
+}
+
+/// Read the graph whose tag was just read, at `depth`.
+fn read_simple_graph(
+    bytes: &[u8],
+    cursor: &mut usize,
+    depth: u32,
+) -> Result<SimpleGraph, DeserializeError> {
     if depth > MAX_RECURSION_DEPTH {
         return Err(DeserializeError::DepthExceeded(depth));
     }
@@ -273,7 +299,7 @@ pub(crate) fn read_graph(
             let l = take_u32(bytes, cursor)? as usize;
             let label = labels.get(l).ok_or_else(|| {
                 corrupt(format!(
-                    "{} names label position {l}, but the graph has {label_count} labels",
+                    "{} names label position {l}; the label count is {label_count}",
                     name(at)
                 ))
             })?;
@@ -298,7 +324,7 @@ pub(crate) fn read_graph(
             let p = take_u32(bytes, cursor)?;
             node_ids.get(p as usize).copied().ok_or_else(|| {
                 corrupt(format!(
-                    "{} names node position {p}, but the graph has {nodes} nodes",
+                    "{} names node position {p}; the node count is {nodes}",
                     name(at)
                 ))
             })
@@ -307,10 +333,9 @@ pub(crate) fn read_graph(
         builder = builder.edge(id, from, to, elem_labels, payload, direction);
     }
     // The checks above find what `build` would name by id
-    let graph = builder
+    builder
         .build()
-        .map_err(|_| corrupt("its elements do not make a graph".into()))?;
-    VmGraph::try_from_simple(&graph).map_err(|e| corrupt(e.to_string()))
+        .map_err(|_| corrupt("its elements do not make a graph".into()))
 }
 
 /// A graph payload, as `partiql_value` has it.
@@ -345,11 +370,9 @@ fn read_payload(bytes: &[u8], cursor: &mut usize, depth: u32) -> Result<Value, D
                 _ => Value::from(Bag::from(items)),
             }
         }
-        TAG_GRAPH => {
-            let graph = read_graph(bytes, cursor, depth)?;
-            let graph = graph.to_simple().map_err(|e| corrupt(e.to_string()))?;
-            Value::from(Graph::Simple(Rc::new(graph)))
-        }
+        TAG_GRAPH => Value::from(Graph::Simple(Rc::new(read_simple_graph(
+            bytes, cursor, depth,
+        )?))),
         _ => {
             // Safety: the scalar's text and bytes are copied out below, before `bytes` can go.
             let scalar = unsafe { decode_scalar_payload(tag, bytes, cursor)? };
@@ -376,7 +399,7 @@ fn read_payload(bytes: &[u8], cursor: &mut usize, depth: u32) -> Result<Value, D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use partiql_value::{bag, list, tuple, DateTime, SimpleGraph};
+    use partiql_value::{bag, list, tuple, DateTime};
 
     fn vm(g: &SimpleGraph) -> Arc<VmGraph> {
         VmGraph::try_from_simple(g).expect("a VM graph")
@@ -463,40 +486,99 @@ mod tests {
     /// Writing past a cap names the field, the count and the limit, never an id.
     #[test]
     fn graphs_past_a_cap_are_not_stored() {
-        let many = (0..=MAX_CONTAINER_ELEMENTS)
+        let no_labels = [] as [&str; 0];
+        let nodes = |n: u32| {
+            (0..n).fold(GraphBuilder::new(), |b, i| {
+                b.node(format!("n{i}"), no_labels, None)
+            })
+        };
+        let many_nodes = nodes(MAX_CONTAINER_ELEMENTS + 1).build().unwrap();
+        let many_edges = (0..=MAX_CONTAINER_ELEMENTS)
+            .fold(nodes(1), |b, i| {
+                b.edge(
+                    format!("e{i}"),
+                    "n0",
+                    "n0",
+                    no_labels,
+                    None,
+                    EdgeDirection::Directed,
+                )
+            })
+            .build()
+            .unwrap();
+        // 65 elements of up to 1,024 labels each give 65,537 distinct labels
+        let many_labels = (0..65u32)
             .fold(GraphBuilder::new(), |b, i| {
-                b.node(format!("n{i}"), [] as [&str; 0], None)
+                let labels: Vec<String> = (0..MAX_FIELDS_PER_ROW)
+                    .map(|l| format!("L{}", i * MAX_FIELDS_PER_ROW + l))
+                    .take(if i == 64 {
+                        1
+                    } else {
+                        MAX_FIELDS_PER_ROW as usize
+                    })
+                    .collect();
+                b.node(format!("n{i}"), labels, None)
             })
             .build()
             .unwrap();
         let labels: Vec<String> = (0..=MAX_FIELDS_PER_ROW).map(|i| format!("L{i}")).collect();
         let labeled = GraphBuilder::new().node("a", labels, None).build().unwrap();
         let long_id = GraphBuilder::new()
-            .node(
-                "x".repeat(MAX_STRING_LEN as usize + 1),
-                [] as [&str; 0],
-                None,
-            )
+            .node("x".repeat(MAX_STRING_LEN as usize + 1), no_labels, None)
+            .build()
+            .unwrap();
+        let long_label = GraphBuilder::new()
+            .node("a", ["x".repeat(MAX_NAME_LEN_BYTES as usize + 1)], None)
+            .build()
+            .unwrap();
+        // A payload's lists count from the graph's own level, plus one
+        let deep = GraphBuilder::new()
+            .node("a", no_labels, Some(nested(MAX_RECURSION_DEPTH)))
             .build()
             .unwrap();
         for (g, message) in [
             (
-                many,
-                "field 'g': a graph with 65537 nodes cannot be stored; the limit is 65536",
+                many_nodes,
+                "a graph with 65537 nodes cannot be stored; the limit is 65536",
+            ),
+            (
+                many_edges,
+                "a graph with 65537 edges cannot be stored; the limit is 65536",
+            ),
+            (
+                many_labels,
+                "a graph with 65537 labels cannot be stored; the limit is 65536",
             ),
             (
                 labeled,
-                "field 'g': a graph with an element with 1025 labels cannot be stored; the limit is 1024",
+                "a graph element with 1025 labels cannot be stored; the limit is 1024",
             ),
             (
                 long_id,
-                "field 'g': a graph with an element id of 1048577 bytes cannot be stored; the limit is 1048576",
+                "a graph element id of 1048577 bytes cannot be stored; the limit is 1048576",
             ),
+            (
+                long_label,
+                "a graph label name of 1048577 bytes cannot be stored; the limit is 1048576",
+            ),
+            (deep, "nesting depth 129 exceeds MAX_RECURSION_DEPTH (128)"),
         ] {
             let mut buf = vec![];
             let err = write_graph(&vm(&g), Some("g"), 0, &mut buf).expect_err(message);
             assert!(err.to_string().contains(message), "{err}");
         }
+        // One list less fits
+        let fits = GraphBuilder::new()
+            .node("a", no_labels, Some(nested(MAX_RECURSION_DEPTH - 1)))
+            .build()
+            .unwrap();
+        let fits = vm(&fits);
+        assert_eq!(*decode(&encode(&fits)).expect("decodes"), *fits);
+    }
+
+    /// A value inside `lists` nested lists.
+    fn nested(lists: u32) -> Value {
+        (0..lists).fold(Value::from(1), |v, _| Value::from(list![v]))
     }
 
     /// The decoder checks every count, position and flag, and names positions.
@@ -530,11 +612,11 @@ mod tests {
         for (bad, message) in [
             (
                 patch(node_a - 4, &7u32.to_le_bytes()),
-                "node 0 names label position 7, but the graph has 1 labels",
+                "node 0 names label position 7; the label count is 1",
             ),
             (
                 patch(edge_from, &9u32.to_le_bytes()),
-                "edge 0 names node position 9, but the graph has 2 nodes",
+                "edge 0 names node position 9; the node count is 2",
             ),
             (patch(node_a, &[2]), "node 0 has payload flag 0x02"),
             (
@@ -557,9 +639,81 @@ mod tests {
                 format!("stored graph is corrupt: {message}")
             );
         }
+        // Counts past their caps
+        let mut over = |at: usize, n: u32, message: &str| {
+            let err = decode(&patch(at, &n.to_le_bytes())).expect_err(message);
+            assert_eq!(
+                err.to_string(),
+                format!("stored graph is corrupt: {message}")
+            );
+        };
+        over(5, 70_000, "it has 70000 edges; the limit is 65536");
+        over(9, 70_000, "it has 70000 labels; the limit is 65536");
+        over(
+            node_a - 8,
+            2_000,
+            "it has 2000 labels on one element; the limit is 1024",
+        );
+        // Two labels with one name
+        let two_labels = GraphBuilder::new()
+            .node("a", ["L", "M"], None)
+            .build()
+            .unwrap();
+        let mut b = encode(&vm(&two_labels));
+        let m = b.iter().rposition(|&c| c == b'M').expect("label M");
+        b[m] = b'L';
+        let err = decode(&b).expect_err("duplicate labels");
+        assert_eq!(
+            err.to_string(),
+            "stored graph is corrupt: labels 0 and 1 have the same name"
+        );
+        // A graph read one level deeper has a payload one level too deep
+        let deep = GraphBuilder::new()
+            .node("a", [] as [&str; 0], Some(nested(MAX_RECURSION_DEPTH - 1)))
+            .build()
+            .unwrap();
+        let deep = encode(&vm(&deep));
+        let mut cursor = 1;
+        assert!(matches!(
+            read_graph(&deep, &mut cursor, 1),
+            Err(DeserializeError::DepthExceeded(129))
+        ));
         // A count that the bytes left cannot hold fails before any allocation
         let err = decode(&patch(1, &60_000u32.to_le_bytes())).expect_err("too few bytes");
         assert!(matches!(err, DeserializeError::Truncated), "{err}");
+    }
+
+    /// The fuzz target's seed inputs: stored graphs without their tag byte.
+    fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        let empty = GraphBuilder::new().build().unwrap();
+        [("empty", empty), ("sample", sample())]
+            .into_iter()
+            .map(|(name, g)| (name, encode(&vm(&g))[1..].to_vec()))
+            .collect()
+    }
+
+    fn fuzz_seed_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/inputs/seed")
+    }
+
+    /// Writes the fuzz seeds again after a format change:
+    /// `cargo test -p partiql-tools --lib write_fuzz_seeds -- --ignored`.
+    #[test]
+    #[ignore]
+    fn write_fuzz_seeds() {
+        std::fs::create_dir_all(fuzz_seed_dir()).unwrap();
+        for (name, bytes) in fuzz_seeds() {
+            std::fs::write(fuzz_seed_dir().join(name), bytes).unwrap();
+        }
+    }
+
+    /// The committed fuzz seeds are this format's graphs.
+    #[test]
+    fn fuzz_seeds_are_current() {
+        for (name, bytes) in fuzz_seeds() {
+            let committed = std::fs::read(fuzz_seed_dir().join(name)).expect(name);
+            assert_eq!(committed, bytes, "{name}: run write_fuzz_seeds");
+        }
     }
 
     /// Every truncation and every one-byte flip of a small graph decodes to an error or a
