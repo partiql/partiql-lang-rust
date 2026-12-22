@@ -65,3 +65,26 @@ fn the_generator_is_pinned() {
         assert_eq!(g.edges.len(), edges);
     }
 }
+
+/// At 10k edges, every path search benchmark returns the oracle's count and uses at most half
+/// its pinned budget, the headroom `bench_graph.rs` checks before it times anything. A change
+/// to how the search charges work fails here, not first in the benchmark job.
+#[test]
+fn the_10k_search_targets_fit_their_budgets() {
+    use graph::search::{budget, query, runs};
+    let edges = SCALES[0];
+    let generated = GenGraph::generate(edges);
+    let starts = generated.starts();
+    let value = generated.to_value();
+    for &q in runs(edges) {
+        let (text, expected) = query(&generated, starts, q);
+        let limit = budget(edges, q);
+        let (count, used) = run(&plan(&text), bindings(&value), limit);
+        assert_eq!(count, expected, "{}", q.name());
+        assert!(
+            used.saturating_mul(2) <= limit,
+            "{} used {used} of {limit}",
+            q.name()
+        );
+    }
+}
