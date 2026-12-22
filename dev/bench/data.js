@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797878648347,
+  "lastUpdate": 1797966632363,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -77395,6 +77395,390 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 18886,
             "range": "± 33",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "122423248+XuechunHHH@users.noreply.github.com",
+            "name": "Xuechun Hua",
+            "username": "XuechunHHH"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5e8f9a7e77bc90e678616f635bf63843b412f643",
+          "message": "perf(graph)!: run ANY SHORTEST and ALL SHORTEST as a multi-source breadth-first search (#933)\n\n* feat(graph): plan path search prefixes, KEEP and explicit ALL\n\nThe graph pass applies KEEP's prefix to each path pattern (SQL/PGQ §10.4 SR 6), lets a\nselective path pattern hold an unbounded quantifier (§10.4 SR 14c), and checks the selective\nrules: KEEP over a search prefix, DIFFERENT EDGES with another path pattern, strict interior\njoins and outside references (§10.4 SR 12, §10.5 SR 7 and 8). The planner lowers a selective\npath pattern to PathPatternMatch::Selective inside a graph pattern, so the graph pattern WHERE\nruns after selection (§4.7.6). Evaluation planning checks the plan and returns\nNotYetImplemented for now.\n\n* feat(graph): evaluate path search prefixes\n\nA selective path pattern runs the depth-first search of its program from one source at a\ntime, with a growing depth limit, so that paths reach the selection in order of length.\nA key of the partial path's place, counts, joined elements and open scopes prunes it, so the\nsearch ends without the budget. Selection follows SQL/PGQ §9.8: distinct reduced bindings,\nper first and last vertex, then ANY k, SHORTEST k or SHORTEST k GROUP. A selective pattern\nstarts from the vertices an earlier path pattern binds to its first node variable.\n\n* test(graph): check path search prefixes against an oracle, with a switch between searches\n\nOn 300 random graphs, the lengths each prefix selects per partition equal those of a test-only\noracle, for every path mode and direction. A test-only switch runs a selective path pattern on\nthe general search, so that later searches can be compared with it.\n\n* perf(graph)!: run ANY SHORTEST and ALL SHORTEST as a multi-source breadth-first search\n\nWhen a partial path's future depends only on its state (a WALK pattern with no WHERE on a\ngroup, no variable bound twice and no repetition without an edge), up to 512 sources run as\none breadth-first search over the program's states, one lane each. Ties go to the smallest\nparent state, so a source's path does not depend on its batch, and work is charged per lane.\nGraphTypes ids must now be Ord.\n\n* fix(graph): review follow-ups for planning search prefixes\n\nRefuse a prefix kind the planner does not know, keep the unbounded-quantifier advice until\nsearch prefixes run, require no WHERE on a selective root, keep the boundary table and the\nprefix text crate-private, and add result tests for ALL and KEEP with path modes.\n\n* test(graph): pin the budgets of the path search benchmarks\n\n* fix(graph): key a filtered scope on what its WHERE reads, and review follow-ups\n\nA WHERE around an unbounded WALK quantifier made every key unique, so the search never ended.\nA filtered scope now keys on its singles and bounded group variables, the only ones its\nWHERE can read. Also: test the STRICT path step error, say when a prefix search needs a\nlarger budget, and list ANY SHORTEST last in the unbounded-quantifier advice.\n\n* test(graph): gate the search switch behind test-support, with a guard\n\nThe switch is a test-only hook, so it builds only with the new test-support feature, and\nsetting it returns a guard that puts the old value back, also on a panic. A parenthesized\nWHERE that is never true around an unbounded quantifier now has a test that it ends.\n\n* test(graph): run W2-B1 at 1M edges on the multi-source search\n\n* fix(graph): keep group lists a restrictive mode bounds in a filtered scope's key\n\nUnder TRAIL, ACYCLIC or SIMPLE, a parenthesized WHERE may aggregate a group variable under an\nunbounded quantifier, and the key left its list out, so a partial path the WHERE would accept\ncould be pruned. Only a quantifier with no restrictive mode around it drops a list from the\nkey now.\n\n* chore: keep main's CHANGELOG entries, with this PR's two lines\n\n* fix(graph): charge the log a selective key reads, and review follow-ups from #921\n\nBuilding a key read each filtered or restrictive scope's log without charging it, so a\nWHERE over a late single on a cycle did work the budget did not see. The log entries are\nnow charged before the key is built, and a filtered scope sorts its span into slots in one\npass. Also: a seeded selective pattern tests its own first node, and the benchmarks check\nthat each budget is at least twice the work used.\n\n* fix(graph): review follow-ups for the multi-source search\n\nRebuild paths with one buffer and backtracking, so a path of L edges costs O(L) and the\nbudget bounds it. Charge the work a shared adjacency read or node-only move really did,\nmeasured through the new GraphExpand::work_done, once more for each other lane, so used()\ndoes not depend on batching. Refuse unknown search kinds on the fast path, drop the unused\nOrd bound on EdgeId, keep one definition of a key's read cost, and test two Wide batches,\nbatch independence and linear rebuilds.\n\n* style(graph): collapse a nested if",
+          "timestamp": "2026-12-22T10:47:19-08:00",
+          "tree_id": "db45bede05d1e763530af08a3a08fa9878f2411d",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/5e8f9a7e77bc90e678616f635bf63843b412f643"
+        },
+        "date": 1797966630100,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 488236,
+            "range": "± 1776",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 753870,
+            "range": "± 1232",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 725433,
+            "range": "± 7322",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 750917,
+            "range": "± 1598",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 726461,
+            "range": "± 885",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 751340,
+            "range": "± 915",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 732744,
+            "range": "± 710",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 757718,
+            "range": "± 1337",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 726235,
+            "range": "± 1000",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 753639,
+            "range": "± 1667",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 943733,
+            "range": "± 2389",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1209224,
+            "range": "± 2919",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1687622,
+            "range": "± 3604",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1085589,
+            "range": "± 1772",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1379755,
+            "range": "± 2925",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1851665,
+            "range": "± 4844",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3732,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 34101,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 68315,
+            "range": "± 731",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1050,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 14304,
+            "range": "± 29",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 29156,
+            "range": "± 74",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 43478,
+            "range": "± 71",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 729910,
+            "range": "± 730",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1466818,
+            "range": "± 2045",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11733520,
+            "range": "± 25646",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 72479966,
+            "range": "± 517540",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 142286764,
+            "range": "± 534784",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 479617244,
+            "range": "± 18500428",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 362629896,
+            "range": "± 427425",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7148,
+            "range": "± 32",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2136,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 242,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "json_text_rows/parse/10000",
+            "value": 9771896,
+            "range": "± 16776",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "json_text_rows/parse_unique_keys/10000",
+            "value": 12036852,
+            "range": "± 25462",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P0 compile/lax $.a.b",
+            "value": 788,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P0 compile/200 chars",
+            "value": 18310,
+            "range": "± 28",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P1/lax $.a.b/cached",
+            "value": 89697,
+            "range": "± 169",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P1/lax $.a.b/large",
+            "value": 10040759,
+            "range": "± 62254",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P2/strict $.a.b/cached",
+            "value": 64598,
+            "range": "± 293",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P2/strict $.a.b/large",
+            "value": 7639665,
+            "range": "± 103289",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P3/lax $.items[*].sku/cached",
+            "value": 242775,
+            "range": "± 568",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P3/lax $.items[*].sku/large",
+            "value": 25245454,
+            "range": "± 205751",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 integer/lax $.a.n * 2 + 1/cached",
+            "value": 251373,
+            "range": "± 389",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 integer/lax $.a.n * 2 + 1/large",
+            "value": 26133293,
+            "range": "± 41171",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 decimal/lax $.a.n * 2 + 1/cached",
+            "value": 351489,
+            "range": "± 2516",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 decimal/lax $.a.n * 2 + 1/large",
+            "value": 36164454,
+            "range": "± 45486",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P4/integers",
+            "value": 4409092,
+            "range": "± 5785",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P4/doubles",
+            "value": 6007223,
+            "range": "± 13355",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/double/lax $.a.n.double()",
+            "value": 147702,
+            "range": "± 356",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/string/lax $.a.n.string()",
+            "value": 188613,
+            "range": "± 322",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/keyvalue/lax $.o.keyvalue()",
+            "value": 999449,
+            "range": "± 6469",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/date filter/lax $.xs ? (@.date() > \"2024-06-30\".date())",
+            "value": 2519689,
+            "range": "± 2938",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 586,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1729,
+            "range": "± 31",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5228,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13026,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 19048,
+            "range": "± 87",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 16130,
+            "range": "± 28",
             "unit": "ns/iter"
           }
         ]
