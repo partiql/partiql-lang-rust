@@ -949,11 +949,15 @@ A path pattern with a search prefix runs on its own, so it has these rules:
 Inside a parenthesized `WHERE` of a WALK pattern with a prefix, an aggregate can read only a
 bounded group variable, such as `e` in `ANY SHORTEST ((a) -[e]->{1,5} (b) WHERE SUM(e.w) < 10)`.
 
-`ANY`, `ANY SHORTEST` and `ALL SHORTEST` run as one breadth-first search over all their
-sources, which reads each node and edge once per source. This holds when the pattern has no
-`WHERE` on a parenthesized part, no variable bound twice, no `DIFFERENT EDGES`, and no TRAIL,
-ACYCLIC or SIMPLE mode. Other prefixes, and those patterns, use a search that walks
-its paths again for each length it tries, so it can spend more than the default work budget on
+`ANY`, `ANY SHORTEST` and `ALL SHORTEST`, with a count of 1, run as one breadth-first search
+over all their sources, which reads each node and edge once per source and quantifier count.
+This holds when the pattern has no `WHERE` on a parenthesized part, no variable bound twice, no
+unbounded repetition of a part that can match no edge, no `DIFFERENT EDGES`, and no TRAIL,
+ACYCLIC or SIMPLE mode. The one exception is a single quantified edge with a lower bound of 0
+or 1, as in `ANY SHORTEST TRAIL (a) -[e]->+ (b)`: it runs as the same search under those modes
+and `DIFFERENT EDGES`, if the edge is directed (`->` or `<-`) or the mode is ACYCLIC. Other
+prefixes, and the patterns this paragraph leaves out, use a search that walks its paths again
+for each length it tries, so it can spend more than the default work budget on
 a large graph. A label or a `WHERE` on the last node pattern lets each source stop as soon as it
 has found its paths. Otherwise, raise `max_graph_bindings`.
 
@@ -1018,9 +1022,18 @@ keys and no `GROUP AS`, counts the matches without building their rows. That hol
 column cannot raise an error: a literal; `ELEMENT_ID`, `IS LABELED` or
 `PROPERTY_EXISTS` of one element variable, when the pattern has no quantified or parenthesized
 part; and, in `Permissive` mode only, a property read such as `a.id`. In `Strict` mode a property
-read can be an error, so the rows are built. Such a count does the same graph work and raises the
-same errors as building the rows, except for the two-step count below. Other forms, such as
-`COUNT(r.k)`, `COUNT(DISTINCT 1)` or a column `a.id + 1`, build the rows.
+read can be an error, so the rows are built. Such a count raises the same errors as building the
+rows, except where it runs out of the work budget at another point, as below. Other forms, such as `COUNT(r.k)`, `COUNT(DISTINCT 1)` or a column `a.id + 1`, build the
+rows.
+
+When the last step of a path has nothing to test, such as `-[:E]-> (b)` in
+`(a:A) -[:E]-> (m) -[:E]-> (b)`, the count reads the number of steps from each path that reaches
+it, without matching them. That holds when the step has one direction, at most one edge label,
+no `WHERE` on its edge or last node, no label on its last node, no variable repeats, and the
+path mode is `WALK`. Such a count charges one unit for each path the last step extends, not the
+work of the paths it counts, and nothing for an edge label the graph does not have. Every other
+step is charged as matching charges it. So it can pass a budget that matching the paths would
+not, or, when most paths have no step to extend them, fail a budget that matching would pass.
 
 A counted `COUNT(*)` over a `GRAPH_TABLE` whose pattern is two steps from every node, such as
 `(a) -[:E]-> (m) -[:E]-> (b)`, counts the paths through each middle node `m` from the number of
@@ -1033,9 +1046,10 @@ the paths would not, or, on a graph with few steps per node, fail a budget that 
 pass. A count of more paths than a graph pattern join can hold is the same error
 as for matching them.
 
-Whether a query fits a budget can then depend on its columns and its mode. Over the two-step
-shape, `COLUMNS (a.id AS k)` is counted at three units per node in `Permissive` mode, but in
-`Strict` mode every row is built and charged as matching charges it.
+Because a count's charge differs from matching's, whether a query fits a budget can depend on
+its columns and its mode. `(a) -[:E]-> (b) COLUMNS (a.id AS k)` is counted at one unit per path
+of `(a)` in `Permissive` mode, and over the two-step shape the same column is counted at three
+units per node. In `Strict` mode both build every row and charge as matching charges it.
 
 `usize::MAX` is in effect no limit; use it only for trusted queries. `0` allows no work.
 
