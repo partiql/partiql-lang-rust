@@ -1,5 +1,4 @@
-//! Counting the paths of a small bounded quantifier level by level, in place of the search
-//! (LLD-11 N4).
+//! Counting the paths of a small bounded quantifier level by level, in place of the search.
 //!
 //! A counted pattern such as `TRAIL (a WHERE a.id = 5) -[:E]->{1,3} (b)` has a fixed series of
 //! at most [`MAX_UNROLLED`] steps. [`Unrolled::count`] expands its heads one level at a time,
@@ -17,16 +16,15 @@ use crate::plan::{
 use crate::types::GraphTypes;
 use smallvec::SmallVec;
 
-/// The most repetitions of a quantifier that [`Unrolled`] counts.
+/// The most repetitions of a quantifier that [`Unrolled`] counts. Each level is kept in memory,
+/// one entry per path, where the depth-first search keeps one path at a time; the budget bounds
+/// both. 4 covers the bounded patterns of the graph benchmarks (`{1,3}`, W1-B5) with a margin,
+/// and is a limit chosen for this change, not a measured crossover: a longer quantifier stays
+/// on the search until a benchmark shows that keeping its levels still wins.
 pub(crate) const MAX_UNROLLED: u32 = 4;
 
 /// The work of keeping one path of a level below the last: one entry, its parent and its step.
 pub(crate) const LEVEL_PATH_COST: usize = 1;
-
-/// The work of looking one edge up in a range of steps sorted by edge, which
-/// [`GraphExpand::count_steps_except`](crate::engine::GraphExpand::count_steps_except) charges
-/// for each edge it takes off.
-pub(crate) const EDGE_LOOKUP_COST: usize = 1;
 
 /// The edges of a path of a level: at most [`MAX_UNROLLED`] - 1 of them are looked up.
 type PathEdges<GT> = SmallVec<[<GT as GraphTypes>::EdgeId; MAX_UNROLLED as usize]>;

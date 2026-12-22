@@ -1,6 +1,6 @@
 use crate::engine::{
-    GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop, STEP_COUNT_COST, STEP_READ_COST,
-    TWO_STEP_COUNT_COST,
+    GraphAccess, GraphEngine, GraphExpand, GraphFilter, Stop, EDGE_LOOKUP_COST, STEP_COUNT_COST,
+    STEP_READ_COST, TWO_STEP_COUNT_COST,
 };
 use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
@@ -13,7 +13,6 @@ use crate::plan::{
 };
 use crate::simple_graph::types::SimpleGraphTypes;
 use crate::string_graph::StringGraphTypes;
-use crate::unroll::EDGE_LOOKUP_COST;
 use crate::work::GraphWork;
 use delegate::delegate;
 use indexmap::IndexSet;

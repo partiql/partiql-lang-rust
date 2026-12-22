@@ -42,6 +42,10 @@ pub(crate) fn kept_path_cost(edges: usize) -> usize {
     edges.saturating_add(1)
 }
 
+/// The work of looking one edge up in a range of steps sorted by edge, which
+/// [`GraphExpand::count_steps_except`] charges for each edge it takes off.
+pub(crate) const EDGE_LOOKUP_COST: usize = 1;
+
 /// A trait to find path heads and to extend paths one step at a time.
 ///
 /// # Work

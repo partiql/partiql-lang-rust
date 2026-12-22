@@ -102,7 +102,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// [`Self::eval_rows`], except where a count replaces matching: a last step that
     /// [`count_steps`](crate::engine::GraphExpand::count_steps) counts per path, and a
     /// two-step series that [`count_two_steps`](crate::engine::GraphExpand::count_two_steps)
-    /// counts per middle node. Those charge only the work they do (see
+    /// counts per middle node, and one quantified edge that [`Unrolled`] counts level by level.
+    /// Those charge only the work they do (see
     /// [`GraphExpand`](crate::engine::GraphExpand)), which can be less or, on a sparse graph,
     /// more than matching charges. The results and errors are the same.
     pub fn count_rows(&self, matcher: &PathPatternMatch<StringGraphTypes>) -> Option<usize> {

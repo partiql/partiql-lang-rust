@@ -35,8 +35,8 @@ struct TestGraph {
 }
 
 /// 40 nodes and 130 edges: labels A and B, node 7 with no payload, node 11 with a string id,
-/// parallel edges, directed and undirected self-loops, edges labeled E, F or both, and 10
-/// undirected edges. With `clean`, every node has an integer `id` and `w`, so a WHERE raises
+/// parallel edges, four directed self-loops and one undirected one (edges 0, 31, 62, 93 and
+/// 124), edges labeled E, F or both, and 10 undirected edges (120 to 129). With `clean`, every node has an integer `id` and `w`, so a WHERE raises
 /// no error in strict mode.
 fn graph(clean: bool) -> TestGraph {
     let nodes = 40;
@@ -63,14 +63,15 @@ fn graph(clean: bool) -> TestGraph {
             src,
             dst,
             labels,
-            directed: k < 120 || k == 124,
+            directed: k < 120,
         });
     }
     build(nodes, edges, clean)
 }
 
 /// A dense graph of 6 nodes, so that paths of 4 edges are many: every ordered pair has an edge
-/// E, node 0 has two parallel self-loops, and nodes 1 and 2 have an undirected edge E.
+/// E, node 0 has two parallel self-loops, nodes 1 and 2 have an undirected edge E, and node 3 has an
+/// undirected self-loop E.
 fn dense() -> TestGraph {
     let mut edges = vec![];
     for src in 0..6 {
@@ -93,12 +94,14 @@ fn dense() -> TestGraph {
             directed: true,
         });
     }
-    edges.push(Edge {
-        src: 1,
-        dst: 2,
-        labels: vec!["E"],
-        directed: false,
-    });
+    for (src, dst) in [(1, 2), (3, 3)] {
+        edges.push(Edge {
+            src,
+            dst,
+            labels: vec!["E"],
+            directed: false,
+        });
+    }
     build(6, edges, true)
 }
 

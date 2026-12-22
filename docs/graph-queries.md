@@ -1050,12 +1050,14 @@ A counted `COUNT(*)` over a path pattern with one quantified edge, such as
 `TRAIL (a WHERE a.id = 3) -[:E]->{1,3} (b)`, counts its paths level by level instead of
 searching them. That holds when the quantifier is `{m,n}` with `1 <= m <= n <= 4`, the path mode
 is `WALK` or `TRAIL`, nothing has a `WHERE` but the first node, no node but the first has a
-label, and no variable repeats. Each level keeps its paths, and the last level is counted from
-the number of steps at each path's end. Under `TRAIL`, the path's own edges are looked up in
-those steps and taken off. Such a count charges the work it does: the first node's work as
-matching charges it, one unit for each step read and each path kept below the last level, and
-one unit for each step count read at the last level, plus one for each edge looked up. So
-`used()` is much lower than the search's for these patterns.
+label, and no variable repeats. Each level keeps its paths. When the edge has one direction and
+at most one edge label, as in `-[:E]->`, `<-[]-` or `~[:E]~`, the last level is counted from the
+number of steps at each path's end, and under `TRAIL` the path's own edges are looked up in
+those steps and taken off. Other edges, such as `-[:E]-` or `-[:E|F]->`, read every step at the
+last level too. Such a count charges the work it does: the first node's work as matching charges
+it, one unit for each step read and each path kept below the last level, and at the last level
+one unit for each step count read plus one for each edge looked up, or one for each step read.
+So `used()` is lower than the search's for these patterns.
 
 Because a count's charge differs from matching's, whether a query fits a budget can depend on
 its columns and its mode. `(a) -[:E]-> (b) COLUMNS (a.id AS k)` is counted at one unit per path
