@@ -64,7 +64,7 @@ const COUNTS: &[(&str, usize)] = &[
     ("note plk-cast-bug", 1),
     ("note plr-accidental", 23),
     ("note plk-parity-drop", 11),
-    ("legacy pass", 101),
+    ("legacy pass", 211),
     ("vm pass", 28),
     ("code FEATURE_NOT_SUPPORTED compile", 10),
     ("code FEATURE_NOT_SUPPORTED runtime", 1),
