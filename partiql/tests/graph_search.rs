@@ -1,0 +1,487 @@
+//! Property tests of path search prefixes (SQL/PGQ §9.8): on random small graphs, the lengths
+//! of the paths each prefix selects per partition equal those of a test-only oracle.
+//!
+//! For WALK, the oracle counts the walks of each length between each pair of nodes with a
+//! dynamic program, since each walk of `(a) -[e]->{l,u} (b)` is one binding. For TRAIL, ACYCLIC
+//! and SIMPLE, it lists every path that keeps the mode. Then it applies §9.8 GR 13: `ANY k` and
+//! `SHORTEST k` keep the k shortest (the `ANY k` of this crate is shortest-first), and `SHORTEST k GROUP`
+//! every path of the k smallest lengths.
+
+use std::collections::BTreeMap;
+
+use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_catalog::context::SystemContext;
+use partiql_eval::eval::BasicContext;
+use partiql_eval::plan::EvaluationMode;
+use partiql_value::{tuple, DateTime, EdgeDirection, Graph, GraphBuilder, Value};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+use crate::common::{compile, lower, parse, CountingContext};
+use partiql_graph::testing::{set_search_path, SearchPath};
+
+mod common;
+
+/// A random graph of up to 8 nodes, with directed, undirected, parallel and self-loop edges.
+#[derive(Debug, Clone)]
+struct Shape {
+    nodes: usize,
+    edges: Vec<(usize, usize, bool)>,
+}
+
+impl Shape {
+    fn random(rng: &mut StdRng) -> Self {
+        let nodes = rng.random_range(1..=8);
+        let count = rng.random_range(0..=12);
+        let edges = (0..count)
+            .map(|_| {
+                (
+                    rng.random_range(0..nodes),
+                    rng.random_range(0..nodes),
+                    rng.random_bool(0.7),
+                )
+            })
+            .collect();
+        Shape { nodes, edges }
+    }
+
+    fn value(&self) -> Value {
+        let none = Vec::<String>::new;
+        let id = |s: String| Some(Value::from(tuple![("id", s)]));
+        let mut g = GraphBuilder::new();
+        for n in 0..self.nodes {
+            g = g.node(format!("n{n}"), none(), id(format!("n{n}")));
+        }
+        for (i, (from, to, directed)) in self.edges.iter().enumerate() {
+            let direction = if *directed {
+                EdgeDirection::Directed
+            } else {
+                EdgeDirection::Undirected
+            };
+            g = g.edge(
+                format!("e{i}"),
+                format!("n{from}"),
+                format!("n{to}"),
+                none(),
+                id(format!("e{i}")),
+                direction,
+            );
+        }
+        Value::from(Graph::from(g.build().expect("graph")))
+    }
+
+    /// The steps from `node` along an edge pattern of `direction`: each edge and the node at
+    /// its other end. A self-loop is one step.
+    fn steps(&self, node: usize, direction: &str) -> Vec<(usize, usize)> {
+        let mut steps = vec![];
+        for (i, (from, to, directed)) in self.edges.iter().enumerate() {
+            let (right, left, undirected) = match direction {
+                "->" => (true, false, false),
+                "<-" => (false, true, false),
+                "-" => (true, true, true),
+                "~" => (false, false, true),
+                "<->" => (true, true, false),
+                _ => unreachable!("a direction this test uses"),
+            };
+            if *directed {
+                if right && *from == node {
+                    steps.push((i, *to));
+                } else if left && *to == node {
+                    steps.push((i, *from));
+                }
+            } else if undirected {
+                if *from == node {
+                    steps.push((i, *to));
+                } else if *to == node {
+                    steps.push((i, *from));
+                }
+            }
+        }
+        steps
+    }
+}
+
+/// Whether a path keeps `mode` (§9.6 GR 16d).
+fn keeps(mode: &str, nodes: &[usize], edges: &[usize]) -> bool {
+    let distinct = |items: &[usize]| {
+        let mut seen = items.to_vec();
+        seen.sort_unstable();
+        seen.dedup();
+        seen.len() == items.len()
+    };
+    match mode {
+        "WALK" => true,
+        "TRAIL" => distinct(edges),
+        "ACYCLIC" => distinct(nodes),
+        "SIMPLE" => {
+            distinct(&nodes[..nodes.len() - 1])
+                && (distinct(&nodes[1..]) || nodes.first() == nodes.last())
+        }
+        _ => unreachable!("a path mode this test uses"),
+    }
+}
+
+/// The number of paths of each length, by partition `(a, b)`, of `(a) -[e]->{lower,upper} (b)`
+/// under `mode`, up to `cap` edges.
+fn lengths(
+    shape: &Shape,
+    mode: &str,
+    direction: &str,
+    lower: usize,
+    upper: Option<usize>,
+    cap: usize,
+) -> BTreeMap<(usize, usize), BTreeMap<usize, u128>> {
+    let top = upper.unwrap_or(cap).min(cap);
+    let mut out: BTreeMap<(usize, usize), BTreeMap<usize, u128>> = BTreeMap::new();
+    if mode == "WALK" {
+        for a in 0..shape.nodes {
+            // walks[n]: the number of walks from `a` to `n` of the current length.
+            let mut walks = vec![0u128; shape.nodes];
+            walks[a] = 1;
+            for length in 0..=top {
+                if length >= lower {
+                    for (b, count) in walks.iter().enumerate() {
+                        if *count > 0 {
+                            *out.entry((a, b)).or_default().entry(length).or_default() += count;
+                        }
+                    }
+                }
+                let mut next = vec![0u128; shape.nodes];
+                for (n, count) in walks.iter().enumerate() {
+                    if *count == 0 {
+                        continue;
+                    }
+                    for (_, m) in shape.steps(n, direction) {
+                        next[m] = next[m].saturating_add(*count);
+                    }
+                }
+                walks = next;
+            }
+        }
+        return out;
+    }
+    // Every path that keeps the mode, depth first.
+    let mut stack: Vec<(Vec<usize>, Vec<usize>)> =
+        (0..shape.nodes).map(|n| (vec![n], vec![])).collect();
+    while let Some((nodes, edges)) = stack.pop() {
+        if !keeps(mode, &nodes, &edges) {
+            continue;
+        }
+        let length = edges.len();
+        if length >= lower {
+            let key = (nodes[0], *nodes.last().expect("a node"));
+            *out.entry(key).or_default().entry(length).or_default() += 1;
+        }
+        if length < top {
+            for (e, m) in shape.steps(*nodes.last().expect("a node"), direction) {
+                let mut nodes = nodes.clone();
+                nodes.push(m);
+                let mut edges = edges.clone();
+                edges.push(e);
+                stack.push((nodes, edges));
+            }
+        }
+    }
+    out
+}
+
+/// The lengths a prefix selects from one partition's counts per length, in order.
+fn select(kind: &str, k: usize, counts: &BTreeMap<usize, u128>) -> Vec<usize> {
+    // More than this many paths fails the size check of the caller anyway.
+    const MOST: u128 = 10_000;
+    let mut selected = vec![];
+    let nonzero = counts.iter().filter(|(_, c)| **c > 0);
+    if kind == "GROUP" {
+        for (length, count) in nonzero.take(k) {
+            for _ in 0..(*count).min(MOST) {
+                selected.push(*length);
+            }
+        }
+        return selected;
+    }
+    for (length, count) in nonzero {
+        for _ in 0..(*count).min(k as u128) {
+            if selected.len() < k {
+                selected.push(*length);
+            }
+        }
+    }
+    selected
+}
+
+/// The lengths of the selected paths, by partition, from the engine.
+fn run(graph: &Value, query: &str, strict: bool) -> BTreeMap<(usize, usize), Vec<usize>> {
+    let mode = if strict {
+        EvaluationMode::Strict
+    } else {
+        EvaluationMode::Permissive
+    };
+    let parsed = parse(query).expect("parse");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(mode, &catalog, lowered).expect("compile");
+    let sys = SystemContext {
+        now: DateTime::from_system_now_utc(),
+    };
+    let ctx = BasicContext::new(tuple![("g", graph.clone())].into(), sys)
+        .with_max_graph_bindings(50_000_000);
+    let result = plan
+        .execute(&ctx)
+        .unwrap_or_else(|e| panic!("`{query}`: {:?}", e.errors));
+    let Value::Bag(bag) = result.result else {
+        panic!("`{query}`: not a bag");
+    };
+    let node = |v: &Value| -> usize {
+        let Value::String(s) = v else {
+            panic!("`{query}`: an id {v}");
+        };
+        s[1..].parse().expect("a node id")
+    };
+    let mut out: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for row in bag.into_iter() {
+        let Value::List(row) = row else {
+            panic!("`{query}`: {row}");
+        };
+        let row: Vec<Value> = row.into_iter().collect();
+        let Value::Integer(n) = row[2] else {
+            panic!("`{query}`: a length {}", row[2]);
+        };
+        out.entry((node(&row[0]), node(&row[1])))
+            .or_default()
+            .push(usize::try_from(n).expect("a length"));
+    }
+    for lengths in out.values_mut() {
+        lengths.sort_unstable();
+    }
+    out
+}
+
+#[test]
+fn prefixes_match_the_oracle() {
+    let mut rng = StdRng::seed_from_u64(0x5EA4C4);
+    let prefixes = [
+        ("ANY {M}", "PATHS", 1),
+        ("ANY 2 {M}", "PATHS", 2),
+        ("ANY SHORTEST {M}", "PATHS", 1),
+        ("SHORTEST 3 {M}", "PATHS", 3),
+        ("ALL SHORTEST {M}", "GROUP", 1),
+        ("SHORTEST 2 {M} GROUP", "GROUP", 2),
+    ];
+    let quantifiers: [(&str, usize, Option<usize>); 5] = [
+        ("*", 0, None),
+        ("+", 1, None),
+        ("{2,}", 2, None),
+        ("{0,3}", 0, Some(3)),
+        ("{2,4}", 2, Some(4)),
+    ];
+    let mut checked = 0;
+    for i in 0..300 {
+        let mut shape = Shape::random(&mut rng);
+        let (prefix, kind, k) = prefixes[rng.random_range(0..prefixes.len())];
+        let (quant, lower, upper) = quantifiers[rng.random_range(0..quantifiers.len())];
+        let mode = ["WALK", "WALK", "TRAIL", "ACYCLIC", "SIMPLE"][rng.random_range(0..5)];
+        // A restrictive search lists the restricted paths, which grow fast with the edges.
+        if mode != "WALK" {
+            shape.edges.truncate(8);
+        }
+        let graph = shape.value();
+        let direction = ["->", "-", "~", "<->", "<-"][rng.random_range(0..5)];
+        let edge = match direction {
+            "->" => "-[e]->",
+            "<-" => "<-[e]-",
+            "-" => "-[e]-",
+            "~" => "~[e]~",
+            _ => "<-[e]->",
+        };
+        // Long enough for k paths or k lengths of every partition that has them: past the
+        // lower bound, a partition with paths of unbounded length has one within each
+        // stretch of `nodes` lengths.
+        let cap = lower + (k + 2) * shape.nodes.max(1) * 2;
+        let oracle = lengths(&shape, mode, direction, lower, upper, cap);
+        let mut expected: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        let mut total = 0usize;
+        for (pair, counts) in &oracle {
+            let selected = select(kind, k, counts);
+            total += selected.len();
+            if !selected.is_empty() {
+                expected.insert(*pair, selected);
+            }
+        }
+        // ALL SHORTEST can select very many walks of one length; keep the cases small.
+        if total > 2_000 {
+            continue;
+        }
+        let prefix = prefix.replace("{M}", mode);
+        let query = format!(
+            "SELECT VALUE [r.a, r.b, r.n] FROM GRAPH_TABLE (g MATCH p = {prefix} (a) {edge}{quant} (b) COLUMNS (a.id AS a, b.id AS b, PATH_LENGTH(p) AS n)) AS r"
+        );
+        assert_eq!(
+            run(&graph, &query, i % 2 == 0),
+            expected,
+            "{shape:?} `{query}`"
+        );
+        checked += 1;
+    }
+    assert!(checked > 250, "{checked} cases checked");
+}
+
+/// The rows of `query` on `path`, sorted, as text.
+fn rows_on(graph: &Value, query: &str, path: SearchPath) -> Vec<String> {
+    let _guard = set_search_path(path);
+    let parsed = parse(query).expect("parse");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(EvaluationMode::Permissive, &catalog, lowered).expect("compile");
+    let sys = SystemContext {
+        now: DateTime::from_system_now_utc(),
+    };
+    let ctx = BasicContext::new(tuple![("g", graph.clone())].into(), sys)
+        .with_max_graph_bindings(50_000_000);
+    let result = plan.execute(&ctx);
+    let result = result.unwrap_or_else(|e| panic!("`{query}`: {:?}", e.errors));
+    let Value::Bag(bag) = result.result else {
+        panic!("`{query}`: not a bag");
+    };
+    let mut rows: Vec<String> = bag.into_iter().map(|v| v.to_string()).collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn both_search_paths_agree() {
+    // Every query runs on the general path and on the path a query picks. Per partition, the
+    // lengths and counts agree, and ALL SHORTEST, which keeps every tied path, gives the same
+    // rows. ANY SHORTEST may break a tie another way, so its rows give only lengths.
+    let mut rng = StdRng::seed_from_u64(0xD1FF);
+    let patterns = [
+        "ANY SHORTEST (a) -[e]->* (b)",
+        "ANY SHORTEST (a) -[e]-+ (b)",
+        "ANY (a) <-[e]->{2,} (b)",
+        "ALL SHORTEST (a) -[e]->* (b)",
+        "ALL SHORTEST (a) ~[e]~{1,4} (b)",
+        "ANY SHORTEST (a) (() -[e]-> () -[f]-> ())+ (b)",
+        "ANY SHORTEST TRAIL (a) -[e]->+ (b)",
+        "ALL SHORTEST ACYCLIC (a) -[e]-* (b)",
+        "ANY SHORTEST SIMPLE (a) -[e]->+ (b)",
+        "ANY SHORTEST (a) -[e]->* (b WHERE b.id = 'n0')",
+    ];
+    for _ in 0..200 {
+        let mut shape = Shape::random(&mut rng);
+        shape.edges.truncate(9);
+        let graph = shape.value();
+        let pattern = patterns[rng.random_range(0..patterns.len())];
+        let all = pattern.starts_with("ALL");
+        let columns = if all {
+            "a.id AS a, b.id AS b, PATH_LENGTH(p) AS n, MAX(e.id) AS hi, MIN(e.id) AS lo, COUNT(e.id) AS c"
+        } else {
+            "a.id AS a, b.id AS b, PATH_LENGTH(p) AS n"
+        };
+        let query = format!(
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = {pattern} COLUMNS ({columns})) AS r"
+        );
+        assert_eq!(
+            rows_on(&graph, &query, SearchPath::General),
+            rows_on(&graph, &query, SearchPath::Auto),
+            "{shape:?} `{query}`"
+        );
+    }
+}
+
+/// The work `query` uses over `graph` on `path`.
+fn used_on(graph: &Value, query: &str, path: SearchPath) -> usize {
+    let _guard = set_search_path(path);
+    let parsed = parse(query).expect("parse");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(EvaluationMode::Permissive, &catalog, lowered).expect("compile");
+    let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), usize::MAX);
+    let ok = plan.execute(&ctx).is_ok();
+    assert!(ok, "`{query}`");
+    ctx.used()
+}
+
+#[test]
+fn the_fast_path_spends_less() {
+    // On a chain of 40 nodes, the general search walks the chain again for each depth, and
+    // the multi-source search once, for every source together.
+    let shape = Shape {
+        nodes: 40,
+        edges: (0..39).map(|i| (i, i + 1, true)).collect(),
+    };
+    let graph = shape.value();
+    let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST (a) -[e]->* (b) COLUMNS (a.id AS a)) AS r";
+    let general = used_on(&graph, query, SearchPath::General);
+    let fast = used_on(&graph, query, SearchPath::Auto);
+    assert!(fast < general, "{fast} and {general}");
+}
+
+#[test]
+fn a_where_that_is_never_true_ends() {
+    // A parenthesized WHERE around an unbounded WALK quantifier, never true on a node with a
+    // self-loop: the search ends with no rows and no limit.
+    let shape = Shape {
+        nodes: 1,
+        edges: vec![(0, 0, true)],
+    };
+    let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST ((s) -[e]->* (t) WHERE s.id <> t.id) COLUMNS (s.id AS s)) AS r";
+    assert!(rows_on(&shape.value(), query, SearchPath::Auto).is_empty());
+}
+
+/// 600 nodes: a chain, and an edge from each node to the one 7 times its index, so that
+/// sources have many shortest paths and more than one batch of 512 runs.
+fn wide_shape() -> Shape {
+    let nodes = 600;
+    let mut edges: Vec<(usize, usize, bool)> = (0..nodes - 1).map(|i| (i, i + 1, true)).collect();
+    edges.extend((0..nodes).map(|i| (i, (i * 7) % nodes, true)));
+    Shape { nodes, edges }
+}
+
+#[test]
+fn more_than_one_batch_agrees_with_the_general_search() {
+    // 600 sources run as a full batch of 512 lanes and a partial one of 88.
+    let graph = wide_shape().value();
+    for query in [
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = ALL SHORTEST (a) -[e]->* (b WHERE b.id = 'n5') COLUMNS (a.id AS a, PATH_LENGTH(p) AS n, MIN(e.id) AS lo, MAX(e.id) AS hi)) AS r",
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = ANY SHORTEST (a) -[e]->* (b WHERE b.id = 'n5') COLUMNS (a.id AS a, PATH_LENGTH(p) AS n)) AS r",
+    ] {
+        let fast = rows_on(&graph, query, SearchPath::Auto);
+        assert_eq!(fast.len() >= 500, true, "{}", fast.len());
+        assert_eq!(fast, rows_on(&graph, query, SearchPath::General), "`{query}`");
+    }
+}
+
+#[test]
+fn a_source_does_not_depend_on_its_batch() {
+    // A source alone and in a batch with 599 others: the same tied path, and work charged per
+    // source, so two runs cost what one run of both costs plus one run of none.
+    let graph = wide_shape().value();
+    let q = |sources: &str| {
+        format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST (a WHERE a.id IN [{sources}]) -[e]->* (b WHERE b.id = 'n5') COLUMNS (a.id AS a, MIN(e.id) AS lo, MAX(e.id) AS hi)) AS r")
+    };
+    let alone = rows_on(&graph, &q("'n100'"), SearchPath::Auto);
+    let all: Vec<String> = (0..600).map(|i| format!("'n{i}'")).collect();
+    let together = rows_on(&graph, &q(&all.join(", ")), SearchPath::Auto);
+    assert_eq!(alone.len(), 1);
+    assert!(together.contains(&alone[0]), "{alone:?}");
+    let used = |s: &str| used_on(&graph, &q(s), SearchPath::Auto);
+    assert_eq!(
+        used("'n100'") + used("'n300'"),
+        used("'n100', 'n300'") + used("'none'")
+    );
+}
+
+#[test]
+fn rebuilding_a_long_path_is_linear() {
+    // One path of N edges costs work in proportion to N, the rebuild included, so doubling
+    // the chain at most a little more than doubles the work.
+    let used = |n: usize| {
+        let shape = Shape {
+            nodes: n,
+            edges: (0..n - 1).map(|i| (i, i + 1, true)).collect(),
+        };
+        let query = format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH ALL SHORTEST (a WHERE a.id = 'n0') -[e]->* (b WHERE b.id = 'n{}') COLUMNS (COUNT(e.id) AS c)) AS r", n - 1);
+        used_on(&shape.value(), &query, SearchPath::Auto)
+    };
+    let (short, long) = (used(200), used(400));
+    assert!(long < short * 5 / 2, "{short} and {long}");
+}

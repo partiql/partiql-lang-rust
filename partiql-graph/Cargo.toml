@@ -20,6 +20,10 @@ edition.workspace = true
 [lib]
 bench = false
 
+[features]
+# Test-only hooks, such as the switch between the searches of a selective path pattern.
+test-support = []
+
 [dependencies]
 partiql-common = { path = "../partiql-common", version = "0.15.*" }
 partiql-logical = { path = "../partiql-logical", version = "0.15.*" }
