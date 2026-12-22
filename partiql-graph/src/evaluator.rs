@@ -487,6 +487,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         match matcher {
             PathPatternMatch::Group(_)
             | PathPatternMatch::Selective(..)
+            | PathPatternMatch::Reach(_)
             | PathPatternMatch::Node(_)
                 if count.is_some() =>
             {
@@ -499,6 +500,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     .map_err(|what| self.graph.invalid_plan(what))?;
                 self.graph.charge(program.size())?;
                 Search::new(&program, &self.graph, different_edges).run()
+            }
+            PathPatternMatch::Reach(group) => {
+                let program = PathProgram::compile(&group, &self.graph)
+                    .map_err(|what| self.graph.invalid_plan(what))?;
+                self.graph.charge(program.size())?;
+                Search::new(&program, &self.graph, different_edges).run_reach()
             }
             PathPatternMatch::Selective(prefix, group) => {
                 self.eval_selective(prefix, group, different_edges, None)
@@ -792,9 +799,9 @@ fn flatten_series<GT: GraphTypes>(
             // A node part adds no step: the series already starts or ends at a node.
             PathPatternMatch::Node(_) => {}
             PathPatternMatch::Graph(_) => return Err("a graph pattern inside a path pattern"),
-            PathPatternMatch::Group(_) | PathPatternMatch::Selective(..) => {
-                return Err("a group inside a path of steps")
-            }
+            PathPatternMatch::Group(_)
+            | PathPatternMatch::Selective(..)
+            | PathPatternMatch::Reach(_) => return Err("a group inside a path of steps"),
         }
     }
     Ok(())
