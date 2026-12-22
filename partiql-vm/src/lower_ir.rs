@@ -26,6 +26,7 @@ use crate::source::{
 use crate::value::{variant, FieldName, FieldShape, PhysicalType, RowShape, Shape, ValueOwned};
 use partiql_graph::lower::{self as graph_lower, LowerError, WhereLowering, WhereSite};
 use partiql_graph::plan::{FilterId, PathPatternMatch};
+use partiql_graph::reach as graph_reach;
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_logical::{
     BagOp, BagOperator, BindingsOp, CallName, DBRef, GroupBy, JoinKind, LogicalPlan, OpId, OrderBy,
@@ -391,6 +392,8 @@ pub(crate) fn lower(
         scopes: Vec::new(),
         globals: FxHashMap::default(),
         graph_scopes: Vec::new(),
+        reach_scans: vec![graph_reach::reach_scans(plan, false)],
+        reach_next: false,
     };
     let graph = PlanGraph::new(plan);
     let top = graph.single_input(graph.find_sink()?)?;
@@ -546,6 +549,11 @@ struct Lowerer<'a> {
     globals: FxHashMap<ObjectId, Expr>,
     /// The graph matches whose WHERE clauses and columns are being lowered, innermost last.
     graph_scopes: Vec<GraphScope>,
+    /// For the plan being lowered, and each plan around it, the scans whose graph match may
+    /// run as reachability ([`graph_reach::reach_scans`]), as `partiql-eval` runs them.
+    reach_scans: Vec<FxHashSet<OpId>>,
+    /// Set while such a scan's expression is lowered; its graph match takes it.
+    reach_next: bool,
 }
 
 /// A graph match whose expressions are being lowered.
@@ -634,6 +642,8 @@ struct ScanSlots<'p> {
     window: Range<SlotId>,
     whole_row: bool,
     position: Option<SlotId>,
+    /// The scan's graph match may run as reachability.
+    reach: bool,
 }
 
 struct JoinLayout<'p> {
@@ -1000,6 +1010,10 @@ impl<'a> Lowerer<'a> {
                     window,
                     whole_row: binding.base_row_slot.is_some(),
                     position,
+                    reach: self
+                        .reach_scans
+                        .last()
+                        .is_some_and(|scans| scans.contains(&id)),
                 };
                 Ok((ResolverKind::Pipeline(binding), Layout::Scan(slots)))
             }
@@ -1056,7 +1070,10 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Op> {
         match layout {
             Layout::Scan(scan) => {
-                let open = self.lower_open(scan.scan_id, scan.expr, &scope_of(left.clone()))?;
+                self.reach_next = scan.reach;
+                let open = self.lower_open(scan.scan_id, scan.expr, &scope_of(left.clone()));
+                self.reach_next = false;
+                let open = open?;
                 left.push(scan.binding.clone());
                 Ok(Op::Scan(ScanLoop {
                     cursor: scan.cursor,
@@ -1141,7 +1158,8 @@ impl<'a> Lowerer<'a> {
         expr_refs(expr, &mut refs);
         let mut subqueries = LoweredSubqueries::default();
         for subquery in refs.subqueries {
-            let lowered = self.lower_subquery(subquery, resolver)?;
+            let exists = refs.exists.contains(&std::ptr::from_ref(subquery));
+            let lowered = self.lower_subquery(subquery, resolver, exists)?;
             subqueries.insert(std::ptr::from_ref(subquery).cast(), lowered);
         }
         let mut globals = LoweredGlobals::default();
@@ -1193,6 +1211,7 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Expr> {
         let patterns = graph_lower::path_patterns(&gm.pattern);
         graph_lower::check_paths(&gm.variables, &gm.paths, patterns).map_err(lower_error)?;
+        let reach = std::mem::take(&mut self.reach_next);
         if self.scopes.len() >= MAX_SUBQUERY_DEPTH {
             return Err(EngineError::TooLarge("subquery nesting"));
         }
@@ -1206,6 +1225,12 @@ impl<'a> Lowerer<'a> {
         // The WHERE clauses are lowered once the pattern's variables are known
         let mut wheres = CollectWheres::default();
         let plan = graph_lower::lower_pattern(&gm.pattern, &mut wheres).map_err(lower_error)?;
+        // A path pattern read only through its endpoints, under an operator that removes
+        // duplicates, keeps one path per pair of endpoints, as in `partiql-eval`
+        let plan = match plan {
+            PathPatternMatch::Group(group) if reach => PathPatternMatch::Reach(group),
+            other => other,
+        };
         let mut declared = gm.variables.clone();
         plan.declare_variables(&mut declared);
         let var_regs: Vec<SlotId> = self.alloc(declared.len())?.collect();
@@ -1441,7 +1466,14 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower a subquery of an expression that names things with `resolver`.
-    fn lower_subquery(&mut self, subquery: &SubQueryExpr, resolver: &ResolverKind) -> Result<Expr> {
+    /// `exists` says the subquery is the argument of an `EXISTS`, which reads only whether it
+    /// has a row.
+    fn lower_subquery(
+        &mut self,
+        subquery: &SubQueryExpr,
+        resolver: &ResolverKind,
+        exists: bool,
+    ) -> Result<Expr> {
         let graph = PlanGraph::new(&subquery.plan);
         let top = match graph.find_sink() {
             Ok(sink) => graph.single_input(sink)?,
@@ -1460,7 +1492,10 @@ impl<'a> Lowerer<'a> {
             resolver: resolver.clone(),
             correlated: Cell::new(false),
         });
+        self.reach_scans
+            .push(graph_reach::reach_scans(&subquery.plan, exists));
         let lowered = self.lower_op(&graph, top, &mut CompileContext::new());
+        self.reach_scans.pop();
         let scope = self.scopes.pop().expect("pushed above");
         let lowered = lowered?;
 
@@ -2115,6 +2150,8 @@ struct ExprRefs<'e> {
     /// Graph matches, and aggregates over group variables, lowered like subqueries.
     graphs: Vec<&'e GraphMatchExpr>,
     groups: Vec<&'e GraphGroupExpr>,
+    /// The subqueries that are the argument of an `EXISTS`.
+    exists: Vec<*const SubQueryExpr>,
 }
 
 /// Add what `expr` reads that is lowered before it to `out`.
@@ -2165,7 +2202,16 @@ fn expr_refs<'e>(expr: &'e ValueExpr, out: &mut ExprRefs<'e>) {
         ValueExpr::CastExpr(c) => walk_all(&mut std::iter::once(&*c.expr)),
         ValueExpr::NullIfExpr(n) => walk_all(&mut [&*n.lhs, &*n.rhs].into_iter()),
         ValueExpr::CoalesceExpr(c) => walk_all(&mut c.elements.iter()),
-        ValueExpr::Call(c) => walk_all(&mut c.arguments.iter()),
+        ValueExpr::Call(c) => {
+            walk_all(&mut c.arguments.iter());
+            if c.name == CallName::Exists {
+                for arg in &c.arguments {
+                    if let ValueExpr::SubQueryExpr(subquery) = arg {
+                        out.exists.push(std::ptr::from_ref(subquery));
+                    }
+                }
+            }
+        }
         // Expression lowering rejects the rest
         _ => {}
     }

@@ -38,8 +38,6 @@ use partiql_value::{Bag, BindingsName, GraphVarIndex, List, Tuple, Value, Varian
 use petgraph::prelude::StableGraph;
 use rustc_hash::FxHashMap;
 
-mod reach;
-
 #[macro_export]
 macro_rules! correct_num_args_or_err {
     ($self:expr, $args:expr, $exact_num:literal, $name:expr) => {
@@ -87,7 +85,7 @@ pub struct EvaluatorPlanner<'c> {
     /// Set while the subquery of an `EXISTS` is planned, which reads only whether it has a
     /// row; [`Self::plan_eval`] takes it.
     exists_subquery: bool,
-    /// Set while a scan that [`reach::reach_scans`] chose is planned; its graph match takes
+    /// Set while a scan that [`partiql_graph::reach::reach_scans`] chose is planned; its graph match takes
     /// it, and runs its path pattern as [`physical::PathPatternMatch::Reach`].
     reach_next: bool,
 }
@@ -196,7 +194,8 @@ impl<'c> EvaluatorPlanner<'c> {
         let flows = lg.flows();
         // The graph scans read only through their endpoints, under an operator that removes
         // duplicates, which may run as reachability.
-        let reach = reach::reach_scans(lg, std::mem::take(&mut self.exists_subquery));
+        let reach =
+            partiql_graph::reach::reach_scans(lg, std::mem::take(&mut self.exists_subquery));
 
         let mut plan_graph: StableGraph<_, _> = Default::default();
         let mut seen = FxHashMap::default();
