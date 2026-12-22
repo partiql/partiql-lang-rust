@@ -9,9 +9,11 @@
 //! A path call fails in one of two ways, and [`EvalError`] keeps them apart:
 //! - [`EvalError::Status`] is an exception condition of §9.46, such as 2203A for a missing member in strict mode.
 //!   The query operator applies its `ON ERROR` clause to it.
-//! - [`EvalError::Fatal`] is JSON_LIMIT_EXCEEDED or FEATURE_NOT_SUPPORTED. It skips `ON ERROR` in both typing
-//!   modes, because its result would depend on a limit or on a missing feature, not on the data. This is PLK's
-//!   split between `PathFailure` and `PRuntimeException` (`JsonPathEvaluator.kt:120-131`).
+//! - [`EvalError::Fatal`] is JSON_LIMIT_EXCEEDED, FEATURE_NOT_SUPPORTED or INTERNAL_ERROR. It skips `ON ERROR` in
+//!   both typing modes, because its result would depend on a limit or on a missing feature, not on the data. This
+//!   is PLK's split between `PathFailure` and `PRuntimeException` (`JsonPathEvaluator.kt:120-131`).
+//!   INTERNAL_ERROR is a broken invariant, such as a call whose `PASSING` values do not match the path's variable
+//!   slots. It is a bug in the caller or in this crate, never a property of the data.
 //!
 //! # Resource bounds
 //!
@@ -74,6 +76,11 @@ use item::{Computed, Item, Tag};
 /// item converted, at the places where PLK's evaluator checks for an interrupt. A key scan, a long string or a big
 /// number costs one step per member, per 64 bytes or per `BigInt` limb on top. Each call of `JSON_VALUE`,
 /// `JSON_QUERY` or `JSON_EXISTS` on one row gets its own budget.
+///
+/// The budget bounds one call, not a statement. A step takes a few nanoseconds, so one call at this default can
+/// run for about half a second, and a query that runs a path over many rows multiplies that. PLR can't cancel a
+/// running statement, so a caller that runs user-supplied paths over many rows needs a statement-level limit or
+/// timeout of its own. Such a caller can also set a lower budget with [`PathLimits::with_max_steps`].
 ///
 /// This value is a judgment call, not a derived bound. SQL:2023 has no such limit. It is high enough that no PLK
 /// test and no benchmark in this crate comes near it, and low enough to stop a filter that compares two
@@ -351,7 +358,7 @@ impl fmt::Display for PathStatus {
 pub enum EvalError {
     /// An exception condition of §9.46, such as 2203A. The operator applies `ON ERROR`.
     Status(PathStatus),
-    /// JSON_LIMIT_EXCEEDED or FEATURE_NOT_SUPPORTED. It skips `ON ERROR`, in both typing modes.
+    /// JSON_LIMIT_EXCEEDED, FEATURE_NOT_SUPPORTED or INTERNAL_ERROR. It skips `ON ERROR`, in both typing modes.
     Fatal(JsonError),
 }
 
@@ -595,7 +602,7 @@ impl JsonPath {
     {
         if bound.slot_count() != self.variables.len() || variables.len() != bound.slot_count() {
             return Err(EvalError::internal(
-                "the path call has a value for each PASSING argument, not for each variable slot",
+                "the PASSING values do not match the path's variable slots",
             ));
         }
         let roots = run::Roots::new(input.as_bytes(), self.literals.view().as_bytes(), variables)?;

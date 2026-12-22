@@ -1855,7 +1855,7 @@ fn quantified_path_patterns_join() {
 
 #[test]
 fn quantifier_errors_in_both_forms() {
-    let unbounded = "the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, or give an upper bound such as `{1,10}`";
+    let unbounded = "the unbounded quantifier `*` could repeat without end: write TRAIL, ACYCLIC or SIMPLE before the path pattern or inside parentheses that contain `*`, use MATCH DIFFERENT EDGES, write ANY SHORTEST before the path pattern to keep one shortest path per pair of end nodes, or give an upper bound such as `{1,10}`";
     let cases = [
         (
             "(a) -[e]->{1,1001} (b)",
@@ -2223,30 +2223,27 @@ fn edit_graph_patterns(
 }
 
 #[test]
-fn search_prefixes_are_not_evaluated_yet() {
-    // The planner plans every search prefix (G016 to G020) and KEEP (G006, G007); evaluation
-    // comes next.
+fn search_prefixes_compile() {
+    // The planner plans every search prefix (G016 to G020), KEEP (G006, G007) and ALL (G015),
+    // and evaluation planning accepts them; partiql/tests/graph_prefixes.rs runs them.
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     for query in [
         "SELECT * FROM (g MATCH ANY SHORTEST (a) -[e]->* (b))",
         "SELECT * FROM GRAPH_TABLE (g MATCH ALL SHORTEST (a) -[e]->+ (b) WHERE a.x = 1 COLUMNS (a.x AS x))",
         "SELECT * FROM GRAPH_TABLE (g MATCH p = SHORTEST 2 TRAIL GROUP (a) -[e]->* (b), (b) -> (c) COLUMNS (PATH_LENGTH(p) AS n))",
         "SELECT * FROM (g MATCH (a) -[e]->* (b) KEEP ANY 2)",
+        "SELECT * FROM (g MATCH ALL TRAIL (a) -[e]->* (b))",
     ] {
         let parsed = parse(query).expect("parse");
         for strict in [false, true] {
             let plan = lower(&catalog, &parsed).expect("lower");
             assert_eq!(
                 compile_errors(strict, &catalog, plan),
-                vec!["Not yet implemented: path search prefixes such as ANY SHORTEST (SQL/PGQ features G016 to G020)".to_string()],
+                Vec::<String>::new(),
                 "`{query}`"
             );
         }
     }
-    // ALL is the path mode prefix (G015), which runs today.
-    let parsed = parse("SELECT * FROM (g MATCH ALL TRAIL (a) -[e]->* (b))").expect("parse");
-    let plan = lower(&catalog, &parsed).expect("lower");
-    assert_eq!(compile_errors(false, &catalog, plan), Vec::<String>::new());
 }
 
 /// `a` and `b` share an undirected edge, and `b` and `c` an edge each way: `a ~ b ~ a` is
