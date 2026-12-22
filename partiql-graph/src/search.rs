@@ -30,8 +30,9 @@ type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
 mod msbfs;
 
-/// Whether a selective path pattern may take the multi-source search: always, unless a test
-/// has set the switch of [`crate::testing`] to the general search.
+/// Whether a selective path pattern, or a path pattern read only through its endpoints, may
+/// take the multi-source search: always, unless a test has set the switch of
+/// [`crate::testing`] to the general search.
 fn fast_path_allowed() -> bool {
     #[cfg(feature = "test-support")]
     {
@@ -1164,6 +1165,27 @@ impl<GT: GraphTypes> Selection<GT> {
 }
 
 impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
+    /// The paths of a path pattern that the query reads only through its endpoints and
+    /// whose duplicate rows it removes ([`crate::plan::PathPatternMatch::Reach`]: one
+    /// path per pair of endpoints, from the multi-source search for `ANY`, where that search
+    /// applies; every path, as [`Self::run`] finds them, elsewhere.
+    ///
+    /// `ANY` keeps one path of each partition, and a partition is a pair of endpoints
+    /// (SQL/PGQ §9.8 GR 13), so its pairs are those of every path. [`msbfs::applies`] admits
+    /// WALK, and under TRAIL, ACYCLIC and SIMPLE only the chain rule, where a shortest walk
+    /// keeps the mode. Any other mode, and `DIFFERENT EDGES`, is matched path by path.
+    pub(crate) fn run_reach(self) -> Result<PathPatternBinding<GT>, Stop> {
+        let any = SearchPrefix::new(SearchKind::Any, std::num::NonZeroU32::MIN);
+        let fast = !self.different_edges
+            && fast_path_allowed()
+            && msbfs::applies(self.program, &any, false).is_some();
+        if fast {
+            self.run_selective(any, None)
+        } else {
+            self.run()
+        }
+    }
+
     /// The paths of a selective path pattern, selected per partition by `prefix` (SQL/PGQ
     /// §9.8 GR 12 and 13), in order of source, then of length. The sources are the nodes that
     /// match the first node pattern, or with `seeds`, those of `seeds` that match it.
@@ -1199,11 +1221,14 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 select.targets = Some(targets.into_iter().collect());
             }
         }
-        if fast_path_allowed() && msbfs::applies(self.program, &prefix, self.different_edges) {
+        let fast = msbfs::applies(self.program, &prefix, self.different_edges)
+            .filter(|_| fast_path_allowed());
+        if let Some(fast) = fast {
             for row in msbfs::run(
                 self.program,
                 self.graph,
                 prefix.kind,
+                fast,
                 &heads,
                 select.targets.as_ref(),
             )? {
