@@ -159,7 +159,7 @@ pub(super) enum FastPath {
     /// vertices repeats no vertex, or a cycle could be cut out of it, so it keeps every mode.
     /// A shortest closed walk over directed steps is a cycle that repeats no other vertex and
     /// no edge, so it keeps TRAIL, SIMPLE and `DIFFERENT EDGES`; under ACYCLIC a closed path
-    /// of one edge or more is never a match (NOTE 120), so `drop_cycles` drops it.
+    /// of one edge or more is never a match (SQL/PGQ §10.4 NOTE 120), so `drop_cycles` drops it.
     Chain { drop_cycles: bool },
 }
 
@@ -191,18 +191,21 @@ pub(super) fn applies<GT: GraphTypes>(
         return Some(FastPath::Walk);
     }
     // The chain rule: one quantified edge, with a lower bound of at most 1.
-    let edges: Vec<usize> = program
+    let edges: Vec<(usize, usize)> = program
         .ops
         .iter()
-        .filter_map(|op| match op {
-            Op::Edge { step, .. } => Some(*step),
+        .enumerate()
+        .filter_map(|(pc, op)| match op {
+            Op::Edge { step, .. } => Some((pc, *step)),
             _ => None,
         })
         .collect();
-    let ([step], [_, quantified]) = (edges.as_slice(), program.groups.as_slice()) else {
+    let ([(pc, step)], [_, quantified]) = (edges.as_slice(), program.groups.as_slice()) else {
         return None;
     };
-    if !inner_walk || quantified.lower > 1 || quantified.upper == Some(1) {
+    // The one edge is the body of the one inner group: the argument needs it repeated.
+    let inside = quantified.enter < *pc && *pc < quantified.exit;
+    if !inner_walk || !inside || quantified.lower > 1 {
         return None;
     }
     let directed = matches!(

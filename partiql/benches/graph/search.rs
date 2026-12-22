@@ -19,9 +19,9 @@ pub enum SearchQuery {
     AnyShortestPair,
     /// W2-B4: `ALL SHORTEST` between the pair of W2-B3.
     AllShortestPair,
-    /// W2-B6: W2-B1 from the median-degree node under TRAIL, with `*`.
+    /// W2-B6a: W2-B1 from the median-degree node under TRAIL, with `*`.
     AnyShortestTrailStar,
-    /// W2-B6: the same with `+`, which can come back to the source.
+    /// W2-B6b: the same with `+`, which can come back to the source.
     AnyShortestTrailPlus,
 }
 
@@ -44,8 +44,8 @@ impl SearchQuery {
             SearchQuery::AnyShortestPairs => "w2_b2_any_shortest_512_pairs",
             SearchQuery::AnyShortestPair => "w2_b3_any_shortest_pair",
             SearchQuery::AllShortestPair => "w2_b4_all_shortest_pair",
-            SearchQuery::AnyShortestTrailStar => "w2_b6_any_shortest_trail_star",
-            SearchQuery::AnyShortestTrailPlus => "w2_b6_any_shortest_trail_plus",
+            SearchQuery::AnyShortestTrailStar => "w2_b6a_any_shortest_trail_star",
+            SearchQuery::AnyShortestTrailPlus => "w2_b6b_any_shortest_trail_plus",
         }
     }
 }

@@ -949,13 +949,15 @@ A path pattern with a search prefix runs on its own, so it has these rules:
 Inside a parenthesized `WHERE` of a WALK pattern with a prefix, an aggregate can read only a
 bounded group variable, such as `e` in `ANY SHORTEST ((a) -[e]->{1,5} (b) WHERE SUM(e.w) < 10)`.
 
-`ANY`, `ANY SHORTEST` and `ALL SHORTEST` run as one breadth-first search over all their
-sources, which reads each node and edge once per source. This holds when the pattern has no
-`WHERE` on a parenthesized part, no variable bound twice, no `DIFFERENT EDGES`, and no TRAIL,
-ACYCLIC or SIMPLE mode. The one exception is a single quantified edge, as in
-`ANY SHORTEST TRAIL (a) -[e]->+ (b)`, which runs as the same search under those modes and
-`DIFFERENT EDGES` (over undirected steps only under ACYCLIC). Other prefixes, and those patterns, use a search that walks
-its paths again for each length it tries, so it can spend more than the default work budget on
+`ANY`, `ANY SHORTEST` and `ALL SHORTEST`, with a count of 1, run as one breadth-first search
+over all their sources, which reads each node and edge once per source and quantifier count.
+This holds when the pattern has no `WHERE` on a parenthesized part, no variable bound twice, no
+unbounded repetition of a part that can match no edge, no `DIFFERENT EDGES`, and no TRAIL,
+ACYCLIC or SIMPLE mode. The one exception is a single quantified edge with a lower bound of 0
+or 1, as in `ANY SHORTEST TRAIL (a) -[e]->+ (b)`: it runs as the same search under those modes
+and `DIFFERENT EDGES`, if the edge is directed (`->` or `<-`) or the mode is ACYCLIC. Other
+prefixes, and the patterns this paragraph leaves out, use a search that walks its paths again
+for each length it tries, so it can spend more than the default work budget on
 a large graph. A label or a `WHERE` on the last node pattern lets each source stop as soon as it
 has found its paths. Otherwise, raise `max_graph_bindings`.
 
