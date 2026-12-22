@@ -4,33 +4,18 @@
 
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
-use crate::eval::graph::plan::LabelFilter;
-use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
-use partiql_graph::element::{self, ElementError, ElementValue};
+use partiql_graph::element::{self, ElementError, ElementFn, ElementValue};
 use partiql_value::datum::RefTupleView;
 use partiql_value::{BindingsName, GElemBinding, GElemRef, GraphPayload, GraphVarIndex, Value};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
-/// Which element function or predicate an [`EvalGraphElementCall`] computes.
-#[derive(Debug)]
-pub(crate) enum ElementFn {
-    ElementId,
-    Same,
-    AllDifferent,
-    PropertyExists(BindingsName<'static>),
-    IsLabeled(LabelFilter<StringGraphTypes>),
-    IsDirected,
-    IsSourceOf,
-    IsDestinationOf,
-}
-
 /// An element function or predicate applied to element variables of the current match. The
 /// function itself is `partiql-graph`'s, which the VM computes too.
 #[derive(Debug)]
 pub(crate) struct EvalGraphElementCall {
-    func: element::ElementFn,
+    func: ElementFn,
     /// The property `PROPERTY_EXISTS` names.
     property: Option<BindingsName<'static>>,
     /// Each argument's name, for errors, and its index among the pattern's variables.
@@ -38,17 +23,12 @@ pub(crate) struct EvalGraphElementCall {
 }
 
 impl EvalGraphElementCall {
-    pub(crate) fn new(func: ElementFn, args: Vec<(String, GraphVarIndex)>) -> Self {
-        let (func, property) = match func {
-            ElementFn::ElementId => (element::ElementFn::ElementId, None),
-            ElementFn::Same => (element::ElementFn::Same, None),
-            ElementFn::AllDifferent => (element::ElementFn::AllDifferent, None),
-            ElementFn::PropertyExists(name) => (element::ElementFn::PropertyExists, Some(name)),
-            ElementFn::IsLabeled(label) => (element::ElementFn::IsLabeled(label), None),
-            ElementFn::IsDirected => (element::ElementFn::IsDirected, None),
-            ElementFn::IsSourceOf => (element::ElementFn::IsSourceOf, None),
-            ElementFn::IsDestinationOf => (element::ElementFn::IsDestinationOf, None),
-        };
+    /// `func` of the elements `args`; `property` is the property `PROPERTY_EXISTS` names.
+    pub(crate) fn new(
+        func: ElementFn,
+        property: Option<BindingsName<'static>>,
+        args: Vec<(String, GraphVarIndex)>,
+    ) -> Self {
         EvalGraphElementCall {
             func,
             property,
@@ -93,7 +73,8 @@ impl EvalExpr for EvalGraphElementCall {
         // The element has the property, whatever its value (§8.8 GR 2)b)): an attribute whose
         // value is MISSING is present. A payload built by PartiQL never holds one, as tuple
         // construction drops it; one built by a caller may.
-        let has_property = |_| match &self.property {
+        // `PROPERTY_EXISTS` reads its one argument, `first`
+        let has_property = |_elem| match &self.property {
             Some(name) => first.payload().is_some_and(|p| p.has_field(name)),
             None => false,
         };
@@ -101,12 +82,22 @@ impl EvalExpr for EvalGraphElementCall {
             Ok(ElementValue::Null) => Cow::Owned(Value::Null),
             Ok(ElementValue::Bool(b)) => Cow::Owned(Value::Boolean(b)),
             Ok(ElementValue::Id(id)) => Cow::Owned(Value::from(id)),
-            Ok(_) => Cow::Owned(Value::Missing),
+            Ok(other) => {
+                ctx.add_error(EvaluationError::IllegalState(format!(
+                    "a graph element function gave {other:?}, which this engine does not read"
+                )));
+                Cow::Owned(Value::Missing)
+            }
             Err(ElementError::NoArgument(i)) => no_binding(ctx, &format!("argument {}", i + 1)),
             Err(ElementError::Unbound(i)) => {
                 no_binding(ctx, self.args.get(i).map_or("argument", |(n, _)| n))
             }
-            Err(_) => no_binding(ctx, "argument"),
+            Err(other) => {
+                ctx.add_error(EvaluationError::IllegalState(format!(
+                    "a graph element function failed with {other:?}, which this engine does not read"
+                )));
+                Cow::Owned(Value::Missing)
+            }
         }
     }
 }
@@ -163,6 +154,7 @@ impl EvalExpr for EvalPathLength {
 mod tests {
     use super::*;
     use crate::eval::graph::binding::MatchBindings;
+    use crate::eval::graph::plan::LabelFilter;
     use crate::eval::{BasicContext, MapBindings};
     use partiql_catalog::context::SystemContext;
     use partiql_value::datum::DatumTupleRef;
@@ -236,7 +228,8 @@ mod tests {
                 (name, GraphVarIndex(*i))
             })
             .collect();
-        let call = EvalGraphElementCall::new(func(), args);
+        let property = Some(BindingsName::CaseInsensitive(Cow::Borrowed("P")));
+        let call = EvalGraphElementCall::new(func(), property, args);
         let ctx = context();
         let value = call.evaluate(&mb, &ctx).into_owned();
         (value, ctx.errors().len())
@@ -278,7 +271,7 @@ mod tests {
 
     #[test]
     fn element_functions_by_binding() {
-        let p = || ElementFn::PropertyExists(BindingsName::CaseInsensitive(Cow::Borrowed("P")));
+        let p = || ElementFn::PropertyExists;
         // §8.8 GR 2)b): present even when NULL or MISSING; absent for no payload or a non-struct.
         assert_eq!(run(p, &[0]), (Value::Boolean(true), 0));
         assert_eq!(run(p, &[1]), (Value::Boolean(false), 0));

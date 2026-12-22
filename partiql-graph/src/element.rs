@@ -20,10 +20,13 @@ pub enum ElementFn {
     /// from the graph's builder or its Ion literal. Ids are unique within one graph, so they
     /// identify an element only among the elements of the same graph.
     ElementId,
+    /// Whether every argument is the same element (§8.6).
     Same,
+    /// Whether no two arguments are the same element (§8.5).
     AllDifferent,
     /// Whether the element's payload has the property; the caller reads the payload.
     PropertyExists,
+    /// Whether the element satisfies the label expression (§8.3).
     IsLabeled(LabelFilter<StringGraphTypes>),
     /// Whether the edge is directed (§8.2).
     IsDirected,
@@ -37,7 +40,9 @@ pub enum ElementFn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ElementValue<'t> {
+    /// The null value, for an unbound argument.
     Null,
+    /// A truth value, for a predicate.
     Bool(bool),
     /// An element's id, from the topology.
     Id(&'t str),
@@ -211,6 +216,21 @@ mod tests {
         assert_eq!(
             run(&ElementFn::PropertyExists, &[None]),
             Ok(ElementValue::Null)
+        );
+        // The caller's test reads the element it is given
+        let only_a = |elem| elem == a;
+        assert_eq!(
+            call(&ElementFn::PropertyExists, t, &[Some(a)], only_a),
+            Ok(ElementValue::Bool(true))
+        );
+        assert_eq!(
+            call(&ElementFn::PropertyExists, t, &[Some(b)], only_a),
+            Ok(ElementValue::Bool(false))
+        );
+        assert_eq!(run(&labeled, &[None]), Ok(ElementValue::Null));
+        assert_eq!(
+            run(&ElementFn::IsDirected, &[Some(e)]),
+            Ok(ElementValue::Bool(true))
         );
         assert_eq!(
             run(&ElementFn::Same, &[Some(a), Some(a)]),

@@ -6,7 +6,7 @@ use crate::eval::evaluable::{
     EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, GraphCountSource, Max, Min, Sum,
 };
 use crate::eval::expr::{
-    is_cast_target, BindError, BindEvalExpr, ElementFn, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
+    is_cast_target, BindError, BindEvalExpr, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
     EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
     EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch, EvalIsTypeExpr,
@@ -22,9 +22,10 @@ use eval::graph::plan as physical;
 use itertools::Itertools;
 use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
 use partiql_extension_ion::boxed_ion::BoxedIonType;
+use partiql_graph::element::ElementFn;
 use partiql_graph::lower::{
     check_element_args, check_paths, counted_graph_match, element_args, label_filter,
-    lower_pattern, LowerError, WhereLowering, WhereSite,
+    lower_pattern, path_patterns, LowerError, WhereLowering, WhereSite,
 };
 use partiql_logical as logical;
 use partiql_logical::{
@@ -507,10 +508,7 @@ impl<'c> EvaluatorPlanner<'c> {
             paths,
             ..
         } = graph_match;
-        let patterns = match pattern {
-            logical::graph::PathPatternMatch::Graph(g) => g.patterns.len(),
-            _ => 1,
-        };
+        let patterns = path_patterns(pattern);
         if let Err(e) = check_paths(variables, paths, patterns).map_err(planning_error) {
             return Err(self.err(e));
         }
@@ -825,12 +823,14 @@ impl<'c> EvaluatorPlanner<'c> {
                     .iter()
                     .map(|a| (a.name.clone(), GraphVarIndex(a.index)))
                     .collect();
+                let mut property = None;
                 let func = match &call.func {
                     logical::GraphElementFn::ElementId => ElementFn::ElementId,
                     logical::GraphElementFn::Same => ElementFn::Same,
                     logical::GraphElementFn::AllDifferent => ElementFn::AllDifferent,
                     logical::GraphElementFn::PropertyExists(name) => {
-                        ElementFn::PropertyExists(name.clone())
+                        property = Some(name.clone());
+                        ElementFn::PropertyExists
                     }
                     logical::GraphElementFn::IsLabeled(label) => {
                         match label_filter(label).map_err(planning_error) {
@@ -845,7 +845,8 @@ impl<'c> EvaluatorPlanner<'c> {
                 };
                 (
                     "graph element function",
-                    Ok(Box::new(EvalGraphElementCall::new(func, args)) as Box<dyn EvalExpr>),
+                    Ok(Box::new(EvalGraphElementCall::new(func, property, args))
+                        as Box<dyn EvalExpr>),
                 )
             }
             ValueExpr::GraphGroup(group) => {
