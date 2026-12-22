@@ -2,12 +2,18 @@
 //!
 //! A node WHERE that compares its node's properties with integer or string literals, or tests
 //! its labels, runs as a typed kernel over a graph value where the graph's shape proves it
-//! cannot fail. Each case runs such a WHERE and a reference that adds `AND x.t = 1`, where `x`
-//! is a row of the enclosing query with `t` equal to 1. The reference is always the WHERE's own
-//! value, raises no error and charges the same, but it reads the enclosing row, so it gets
-//! neither a kernel nor a kept result per node: it is evaluated as written at every test. On
-//! random graphs, some proven and some not, the results, the recorded errors and the work must
-//! be equal at several budgets in both modes.
+//! cannot fail. Each case runs such a WHERE against two references, each always equal to the
+//! WHERE's own value and raising no error:
+//!
+//! - `AND ELEMENT_ID(v) IS NOT NULL` has no kernel, but the per-node table and the two-step count
+//!   still apply to it, so the plan is the same apart from the kernel. Results, recorded errors
+//!   and work must be equal at several budgets.
+//! - `AND x.t = 1`, where `x` is a row of the enclosing query with `t` equal to 1, gets neither a
+//!   kernel nor the per-node table: it is evaluated as written at every test. It is not counted
+//!   per middle node either, so its work differs where the kernel's pattern is, and only the
+//!   results and recorded errors with no budget must be equal.
+//!
+//! The graphs are random, some proven and some not, and every case runs in both modes.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -202,7 +208,9 @@ fn a_proven_kernel_gives_what_the_evaluator_gives() {
                     .replace("v.", &format!("{var}."))
                     .replace("v IS", &format!("{var} IS"));
                 let kernel = pattern.replace("{w}", &w);
-                let reference = pattern.replace("{w}", &format!("({w}) AND x.t = 1"));
+                let reference =
+                    pattern.replace("{w}", &format!("({w}) AND ELEMENT_ID({var}) IS NOT NULL"));
+                let plain = pattern.replace("{w}", &format!("({w}) AND x.t = 1"));
                 for columns in ["1 AS k", "ELEMENT_ID(b) || '' AS r"] {
                     let query = |p: &str| {
                         format!(
@@ -210,8 +218,14 @@ fn a_proven_kernel_gives_what_the_evaluator_gives() {
                              COLUMNS ({columns})) AS r) AS c FROM <<{{'t': 1}}>> AS x"
                         )
                     };
-                    let (kernel, reference) = (query(&kernel), query(&reference));
+                    let (kernel, reference, plain) =
+                        (query(&kernel), query(&reference), query(&plain));
                     for strict in [false, true] {
+                        assert_eq!(
+                            outcome(&kernel, strict, g, usize::MAX).0,
+                            outcome(&plain, strict, g, usize::MAX).0,
+                            "strict {strict}:\n  {kernel}\n  {plain}"
+                        );
                         let (_, used) = outcome(&reference, strict, g, usize::MAX);
                         let limits = [
                             0,
