@@ -106,6 +106,21 @@ impl JsonItem {
         }
     }
 
+    /// The item for `v`, sharing this item's tape, or `None` if `v`'s bytes are not inside this item.
+    ///
+    /// `v` must be a view of a node of this item: [`view`](Self::view) or a child of it, or a path result over
+    /// it. Then the result is that node, at no cost. For other bytes inside this item, the result is unspecified,
+    /// as for [`JsonView::from_trusted`], but its accessors still never panic.
+    pub fn sub_item(&self, v: JsonView<'_>) -> Option<JsonItem> {
+        let node = self.node();
+        let start = (v.as_bytes().as_ptr() as usize).checked_sub(node.as_ptr() as usize)?;
+        let end = start.checked_add(v.as_bytes().len())?;
+        if v.as_bytes().is_empty() || end > node.len() {
+            return None;
+        }
+        Some(self.sub(v))
+    }
+
     /// The item for a view of a sub-node of this item's tape.
     fn sub(&self, v: JsonView<'_>) -> JsonItem {
         let bytes = v.as_bytes();

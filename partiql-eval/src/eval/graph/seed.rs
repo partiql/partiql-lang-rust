@@ -284,6 +284,10 @@ impl EvalContext for QuietContext<'_> {
         self.inner.max_graph_bindings()
     }
 
+    fn max_json_steps(&self) -> u64 {
+        self.inner.max_json_steps()
+    }
+
     fn graph_work(&self) -> Option<&GraphWork> {
         self.inner.graph_work()
     }
