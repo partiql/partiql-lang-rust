@@ -177,16 +177,21 @@ pub fn runs(edges: usize) -> &'static [SearchQuery] {
 }
 
 /// The `max_graph_bindings` of `query` at `edges` edges: a round number at least twice the
-/// work it uses, and at least the default of 1,000,000.
+/// work it uses, and at least the default of 1,000,000, so that the benchmark's headroom check
+/// (`used * 2 <= budget`) fails when the work grows by much.
+///
+/// The work, with the multi-source search: W2-B1 about 0.19M, 2.2M and 22M units at 10k, 100k
+/// and 1M edges; W2-B3 and W2-B4 about 0.1M, 1.2M and 12M. W2-B2 is 54M at 10k edges: 512
+/// separate `GRAPH_TABLE` runs, each scanning all 1,000 nodes for its source and again for its
+/// target, with a WHERE per node, about 106k units each.
 pub fn budget(edges: usize, query: SearchQuery) -> usize {
     use SearchQuery as Q;
     match (edges, query) {
-        (10_000, Q::AnyShortestPairs) => 100_000_000,
-        (10_000, Q::AnyShortestMedian | Q::AnyShortestMax) => 2_000_000,
+        (10_000, Q::AnyShortestPairs) => 150_000_000,
         (10_000, _) => 1_000_000,
-        (100_000, Q::AnyShortestPair) => 5_000_000,
-        (100_000, _) => 20_000_000,
-        (_, Q::AnyShortestPair) => 50_000_000,
-        _ => 200_000_000,
+        (100_000, Q::AnyShortestMedian | Q::AnyShortestMax) => 5_000_000,
+        (100_000, _) => 3_000_000,
+        (_, Q::AnyShortestMedian | Q::AnyShortestMax) => 50_000_000,
+        _ => 30_000_000,
     }
 }
