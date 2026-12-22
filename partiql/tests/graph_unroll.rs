@@ -217,6 +217,10 @@ enum Label {
     Named(&'static str),
     /// A label test the index does not list, read over every step.
     Either(&'static str, &'static str),
+    /// `!l`, read over every step.
+    Not(&'static str),
+    /// `%`, an edge with any label, read over every step.
+    Labeled,
 }
 
 const EDGES: &[EdgeSpec] = &[
@@ -263,6 +267,20 @@ const EDGES: &[EdgeSpec] = &[
         label: Label::Named("E"),
     },
     EdgeSpec {
+        pattern: "-[:!E]->",
+        out: true,
+        into: false,
+        undirected: false,
+        label: Label::Not("E"),
+    },
+    EdgeSpec {
+        pattern: "<-[:%]-",
+        out: false,
+        into: true,
+        undirected: false,
+        label: Label::Labeled,
+    },
+    EdgeSpec {
         pattern: "-[:Nope]->",
         out: true,
         into: false,
@@ -283,6 +301,8 @@ fn steps(g: &TestGraph, spec: &EdgeSpec, node: usize) -> (usize, Vec<(usize, usi
         Label::Any => true,
         Label::Named(l) => has(e, l),
         Label::Either(l, m) => has(e, l) || has(e, m),
+        Label::Not(l) => !has(e, l),
+        Label::Labeled => !e.labels.is_empty(),
     };
     let mut read = 0;
     let mut found = vec![];
@@ -324,7 +344,7 @@ fn expected_work(g: &TestGraph, shape: &Shape, spec: &EdgeSpec, heads: &[usize])
         .filter(|w| **w)
         .count()
         == 1;
-    let counted = one_slot && !matches!(spec.label, Label::Either(..));
+    let counted = one_slot && matches!(spec.label, Label::Any | Label::Named(_));
     let known = |l: &str| g.edges.iter().any(|e| e.labels.contains(&l));
     let never = matches!(spec.label, Label::Named(l) if !known(l));
     let mut level: Vec<(usize, Vec<usize>)> = heads.iter().map(|h| (*h, vec![])).collect();
@@ -524,7 +544,7 @@ fn an_unrolled_count_is_the_search_for_every_shape() {
 }
 
 #[test]
-fn the_max_node_of_a_dense_graph_counts_four_levels() {
+fn a_dense_graph_counts_four_levels() {
     // From every node of the dense graph, TRAIL and WALK of up to 4 edges differ only by the
     // paths that reuse an edge.
     let g = dense();
@@ -569,6 +589,9 @@ const SEARCHED: &[&str] = &[
     "WALK (a) -[:E]->{1,3} (b) -[:F]-> (c)",
     "WALK (a) (() -[e:E]-> () WHERE e.w < 50){1,3} (b)",
     "WALK (a) (ACYCLIC () -[:E]-> ()){1,3} (b)",
+    // A WHERE on the whole path.
+    "WALK (a) -[:E]->{1,3} (b) WHERE a.w < b.w",
+    "TRAIL ((a) -[:E]->{1,3} (b) WHERE a.w < b.w)",
 ];
 
 #[test]

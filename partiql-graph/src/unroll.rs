@@ -8,11 +8,12 @@
 //! edge. The search finds the same paths once each, so the count is the same.
 
 use crate::engine::{GraphEngine, Stop};
-use crate::evaluator::MAX_COUNTED_ROWS;
+use crate::evaluator::add_counted_rows;
 use crate::plan::{
-    LabelFilter, NodeFilter, NodeMatch, PathElement, PathGroup, PathMode, PathPatternMatch,
-    TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
+    LabelFilter, NodeMatch, PathElement, PathGroup, PathMode, PathPatternMatch, TripleStepMatch,
+    ValueFilter,
 };
+use crate::search::group_edge_step;
 use crate::types::GraphTypes;
 use smallvec::SmallVec;
 
@@ -123,28 +124,7 @@ impl<'p, GT: GraphTypes> Unrolled<'p, GT> {
         if repeats {
             return None;
         }
-        let any = || NodeFilter {
-            label: LabelFilter::Always,
-            filter: ValueFilter::Always,
-        };
-        // The step the search expands for an edge of a group (see `PathProgram::compile`).
-        let step = TripleStepMatch {
-            binders: (
-                edge.binder.clone(),
-                edge.binder.clone(),
-                edge.binder.clone(),
-            ),
-            spec: TripleStepFilter {
-                dir: edge.dir,
-                triple: TripleFilter {
-                    lhs: any(),
-                    e: edge.edge.clone(),
-                    rhs: any(),
-                },
-            },
-            filter: ValueFilter::Always,
-            path_mode: PathMode::Walk,
-        };
+        let step = group_edge_step(edge);
         Some(Unrolled {
             head,
             step,
@@ -157,12 +137,12 @@ impl<'p, GT: GraphTypes> Unrolled<'p, GT> {
     /// The number of paths of `lower` to `upper` edges from each head.
     ///
     /// It charges the work it does: the heads, as [`GraphExpand::heads`](crate::engine::GraphExpand::heads)
-    /// charges them; one unit per step read, as [`GraphExpand::expand`](crate::engine::GraphExpand::expand)
-    /// charges it, for each path below the last level but one; [`LEVEL_PATH_COST`] for each
-    /// path kept at a level below the last; and for each path of the last level but one, what
+    /// charges them; at each level before the next-to-last, one unit per step read, as
+    /// [`GraphExpand::expand`](crate::engine::GraphExpand::expand) charges it, and
+    /// [`LEVEL_PATH_COST`] for each path kept; and for each path of the next-to-last level, what
     /// [`GraphExpand::count_steps_except`](crate::engine::GraphExpand::count_steps_except)
-    /// charges, or the steps read when the engine cannot count the step. A count that does
-    /// not fit in a `usize` stops as too large.
+    /// charges, or the steps read when the engine cannot count the step. A count past the rows
+    /// a join can index stops as too large, as matching the paths would.
     pub(crate) fn count<G: GraphEngine<GT>>(&self, graph: &G) -> Result<usize, Stop> {
         let heads = graph.heads(self.head)?;
         let mut levels: Vec<Vec<LevelPath<GT>>> = vec![heads
@@ -186,7 +166,7 @@ impl<'p, GT: GraphTypes> Unrolled<'p, GT> {
                 }
                 if last {
                     if let Some(found) = graph.count_steps_except(&path.node, &self.step, &edges) {
-                        total = add(graph, total, found?)?;
+                        total = add_counted_rows(graph, total, found?)?;
                         continue;
                     }
                 }
@@ -195,7 +175,7 @@ impl<'p, GT: GraphTypes> Unrolled<'p, GT> {
                         continue;
                     }
                     if last {
-                        total = add(graph, total, 1)?;
+                        total = add_counted_rows(graph, total, 1)?;
                         continue;
                     }
                     graph.charge(LEVEL_PATH_COST)?;
@@ -210,7 +190,7 @@ impl<'p, GT: GraphTypes> Unrolled<'p, GT> {
                 break;
             }
             if depth >= self.lower {
-                total = add(graph, total, next.len())?;
+                total = add_counted_rows(graph, total, next.len())?;
             }
             if next.is_empty() {
                 // No path reaches the next level, so nothing is left to read.
@@ -219,19 +199,6 @@ impl<'p, GT: GraphTypes> Unrolled<'p, GT> {
             levels.push(next);
         }
         Ok(total)
-    }
-}
-
-/// `total + found`, or too large when the sum passes the rows a join can index, as matching
-/// the paths would (see `GraphEvaluator::count_rows`).
-fn add<GT: GraphTypes, G: GraphEngine<GT>>(
-    graph: &G,
-    total: usize,
-    found: usize,
-) -> Result<usize, Stop> {
-    match total.checked_add(found) {
-        Some(sum) if (sum as u64) <= MAX_COUNTED_ROWS => Ok(sum),
-        _ => Err(graph.too_large()),
     }
 }
 

@@ -25,7 +25,7 @@ pub struct GraphEvaluator<GT: GraphTypes, G: GraphEngine<GT>> {
 }
 
 /// The most rows a counted match may give: `eval_matches` gives each path a `u32` row index.
-pub(crate) const MAX_COUNTED_ROWS: u64 = u32::MAX as u64 + 1;
+const MAX_COUNTED_ROWS: u64 = u32::MAX as u64 + 1;
 
 impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     pub fn new(graph: G) -> Self {
@@ -132,13 +132,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// Adds `found` paths to `count`, or stops as too large when the sum passes the rows a
     /// join can index, [`MAX_COUNTED_ROWS`], or a `usize`, as matching the paths would.
     fn add_count(&self, count: &mut usize, found: usize) -> Result<(), Stop> {
-        match count.checked_add(found) {
-            Some(sum) if (sum as u64) <= MAX_COUNTED_ROWS => {
-                *count = sum;
-                Ok(())
-            }
-            _ => Err(self.graph.too_large()),
-        }
+        *count = add_counted_rows(&self.graph, *count, found)?;
+        Ok(())
     }
 
     /// Calls `row` once per match, in order, with what [`Self::eval_rows`] passes its `row`.
@@ -749,6 +744,20 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             bindings,
             slots: None,
         })
+    }
+}
+
+/// `count + found`, or too large when the sum passes the rows a join can index,
+/// [`MAX_COUNTED_ROWS`], or a `usize`, as matching the paths would. Every count that replaces
+/// matching adds through it.
+pub(crate) fn add_counted_rows<GT: GraphTypes, G: GraphEngine<GT>>(
+    graph: &G,
+    count: usize,
+    found: usize,
+) -> Result<usize, Stop> {
+    match count.checked_add(found) {
+        Some(sum) if (sum as u64) <= MAX_COUNTED_ROWS => Ok(sum),
+        _ => Err(graph.too_large()),
     }
 }
 

@@ -1095,7 +1095,8 @@ those steps and taken off. Other edges, such as `-[:E]-` or `-[:E|F]->`, read ev
 last level too. Such a count charges the work it does: the first node's work as matching charges
 it, one unit for each step read and each path kept below the last level, and at the last level
 one unit for each step count read plus one for each edge looked up, or one for each step read.
-So `used()` is lower than the search's for these patterns.
+So it can pass a budget that searching the paths would not, or, when most paths have no step to
+extend them, fail a budget that searching would pass.
 
 Because a count's charge differs from matching's, whether a query fits a budget can depend on
 its columns and its mode. `(a) -[:E]-> (b) COLUMNS (a.id AS k)` is counted at one unit per path

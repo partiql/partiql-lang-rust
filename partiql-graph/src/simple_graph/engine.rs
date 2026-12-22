@@ -397,29 +397,8 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
         from: &GNodeId,
         step: &TripleStepMatch<SimpleGraphTypes>,
     ) -> Option<Result<usize, Stop>> {
-        let TripleStepMatch {
-            spec: TripleStepFilter { dir, triple },
-            ..
-        } = step;
-        if !no_where(step) || !matches!(triple.rhs.label, LabelFilter::Always) {
-            return None;
-        }
-        // One direction, so `expand` skips no directed self-loop.
-        let adjacent = match dir {
-            DirectionFilter::R => Adjacent::Out,
-            DirectionFilter::L => Adjacent::In,
-            DirectionFilter::U => Adjacent::Undirected,
-            _ => return None,
-        };
-        let steps = match &triple.e.label {
-            // `expand` reads nothing for a label the graph does not have.
-            LabelFilter::Never => return Some(Ok(0)),
-            LabelFilter::Always => self.index().steps(*from, adjacent).len(),
-            LabelFilter::Named(label) => self.index().labeled_steps(*from, adjacent, *label).len(),
-            _ => return None,
-        };
-        // One unit for the count read, the work done. No step is read.
-        Some(self.charge(STEP_COUNT_COST).map(|()| steps))
+        // With no edge to take off, the count reads one slot and charges `STEP_COUNT_COST`.
+        self.count_steps_except(from, step, &[])
     }
 
     fn count_two_steps(
