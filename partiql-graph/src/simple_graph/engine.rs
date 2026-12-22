@@ -501,7 +501,11 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
             if let ValueFilter::Filter(exprs) = &middle.filter {
                 tested += 1;
                 // A WHERE the host cannot answer once per node is matched path by path, so that
-                // it records its errors where matching records them. Nothing is charged yet.
+                // it records its errors where matching records them. Nothing is charged yet. The
+                // answers so far stay in the host's table, and the matching that follows reads
+                // and charges them as it tests each node. The WHERE is answered before any
+                // charge on purpose: a budget error first would drop the errors matching records
+                // before it reaches that point.
                 if !self.host.node_where(variable, exprs, m)? {
                     continue;
                 }

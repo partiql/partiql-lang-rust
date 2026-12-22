@@ -10,6 +10,7 @@ use crate::eval::{EvalContext, GraphWork};
 use partiql_graph::{FilterId, GraphHost};
 use partiql_value::datum::RefTupleView;
 use partiql_value::{BindingsName, GElemRef, GNodeId, SimpleGraph, Value};
+use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
@@ -96,10 +97,51 @@ impl NodeBits {
     }
 }
 
+/// The results of one kept node WHERE at the nodes tested so far. It starts as a map of the
+/// nodes tested, so a match that reaches a few nodes, such as a seeded one run once per row of
+/// the enclosing query, pays for those nodes only. Once it holds one entry per 32 nodes of the
+/// graph it becomes two bits per node, whose size the tests already made have paid for.
+#[derive(Debug)]
+enum KeptTable {
+    Sparse(FxHashMap<u32, Kept>),
+    Dense(NodeBits),
+}
+
+impl KeptTable {
+    fn get(&self, node: usize) -> Kept {
+        match self {
+            KeptTable::Sparse(map) => u32::try_from(node)
+                .ok()
+                .and_then(|n| map.get(&n).copied())
+                .unwrap_or(Kept::Unknown),
+            KeptTable::Dense(bits) => bits.get(node),
+        }
+    }
+
+    fn set(&mut self, node: usize, kept: Kept, nodes: usize) {
+        if let KeptTable::Sparse(map) = self {
+            if map.len() < (nodes / 32).max(64) {
+                if let Ok(n) = u32::try_from(node) {
+                    map.insert(n, kept);
+                }
+                return;
+            }
+            let mut bits = NodeBits::new(nodes);
+            for (n, k) in map.drain() {
+                bits.set(n as usize, k);
+            }
+            *self = KeptTable::Dense(bits);
+        }
+        if let KeptTable::Dense(bits) = self {
+            bits.set(node, kept);
+        }
+    }
+}
+
 /// The results of the kept node WHERE clauses of one evaluation of a match, per node, by
 /// [`FilterId`]. Each table is made the first time its WHERE is tested.
 #[derive(Debug, Default)]
-pub(crate) struct KeptTests(RefCell<Vec<Option<NodeBits>>>);
+pub(crate) struct KeptTests(RefCell<Vec<Option<KeptTable>>>);
 
 /// One evaluation of a graph match: its graph, its WHERE clauses by [`FilterId`], and the row
 /// and context it is evaluated in.
@@ -164,7 +206,7 @@ impl EvalHost<'_, '_> {
             tables
                 .get(id.0 as usize)
                 .and_then(Option::as_ref)
-                .map_or(Kept::Unknown, |bits| bits.get(index))
+                .map_or(Kept::Unknown, |table| table.get(index))
         };
         match known {
             Kept::True => return Some(true),
@@ -191,8 +233,8 @@ impl EvalHost<'_, '_> {
         }
         let nodes = self.graph.topology().node_count();
         tables[id]
-            .get_or_insert_with(|| NodeBits::new(nodes))
-            .set(index, kept);
+            .get_or_insert_with(|| KeptTable::Sparse(FxHashMap::default()))
+            .set(index, kept, nodes);
         (kept != Kept::Errors).then_some(result)
     }
 }
@@ -439,5 +481,23 @@ mod tests {
         assert_eq!(once(0, "x"), None);
         // `errors` takes the errors: node 3 recorded its error at both of its tests.
         assert_eq!(ctx.errors().len(), 2);
+    }
+
+    #[test]
+    fn a_kept_table_starts_sparse_and_keeps_every_result_when_it_grows() {
+        let nodes = 10_000;
+        let mut table = KeptTable::Sparse(FxHashMap::default());
+        let kinds = [Kept::True, Kept::False, Kept::Errors];
+        for n in 0..400 {
+            table.set(n * 7, kinds[n % 3], nodes);
+            if n < 312 {
+                assert!(matches!(table, KeptTable::Sparse(_)), "dense at {n}");
+            }
+        }
+        assert!(matches!(table, KeptTable::Dense(_)));
+        for n in 0..400 {
+            assert_eq!(table.get(n * 7), kinds[n % 3], "node {}", n * 7);
+        }
+        assert_eq!(table.get(1), Kept::Unknown);
     }
 }
