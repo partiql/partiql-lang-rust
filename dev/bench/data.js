@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797980031335,
+  "lastUpdate": 1797983586383,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -80467,6 +80467,390 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 17975,
             "range": "± 184",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "122423248+XuechunHHH@users.noreply.github.com",
+            "name": "Xuechun Hua",
+            "username": "XuechunHHH"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cd39bb9bbfb79204ffbe129eacf1dd864ad3aeda",
+          "message": "perf(graph): run proven kernels for node WHERE comparisons (#931)\n\n* perf(graph): test a node WHERE once per node, and count a middle node with one\n\nA node WHERE that reads only its own variable and literals keeps its result per node for\nthe rest of an evaluation, where it records no error and the context holds none. Each test\nstill charges a WHERE, so results, errors and work do not change.\n\nThe two-step count per middle node now also takes such a WHERE on the middle node, through\na new defaulted GraphHost::node_where. It charges one WHERE per middle node tested. If the\nWHERE would record an error at any reached node, the paths are matched as before.\n\n* perf(graph): run proven kernels for node WHERE comparisons\n\nA node WHERE that compares its node's properties with integer or string literals, or tests\nits labels, compiles to a kernel. Before a match runs over a graph value, the kernel's proof\nreads the graph's shape: the kind of each property it reads at every node the pattern's\nlabel admits. Where every value is an integer, or every one a string, the kernel runs in\nplace of the evaluator while the query holds no error. Elsewhere the WHERE is evaluated as\nwritten. A differential test checks results, errors and work against the evaluator on\nrandom graphs in both modes.\n\n* fix(graph): follow-ups from the first review of the node WHERE table\n\nBuild a WHERE's bindings only when it is evaluated, list the element functions a kept WHERE\nmay call, test that the planner keeps every operator form the parity test uses, and say in\nthe docs and CHANGELOG what a kept WHERE may contain.\n\n* fix(graph): follow-ups from the first review of the proven kernels\n\nResolve a kernel's labels to None for a label form the resolver does not know, so it\nproves nothing; drop the Debug-keyed shape map; document that a proof is not charged and\nthat a kernel runs only behind the per-node read check; compare against a reference that\nreads the enclosing row, so neither the kernel nor the per-node table applies to it; and\ntest a case-sensitive key, a label the graph lacks, and a strict error raised elsewhere\nwhile a kernel is proven.\n\n* test(graph): check kernels against both the per-node table and plain evaluation\n\nThe reference that reads the enclosing row is never counted per middle node, so its work\ndiffers from the kernel's on factored patterns. Compare results, errors and work with a\nreference that keeps the per-node table, and results and errors with the plain one.\n\n* fix(graph): check kernel proofs in one pass per label, at admitted nodes only\n\nGroup kernels by their node pattern's label and read each distinct property once per\nadmitted node, so a long WHERE no longer scans the graph once per comparison. Skip the\nproof with no kernels or once the query holds an error. A proven kernel checks the label at\nthe node it is tested at. Test flip, holds and the combinators, and keys that differ only\nby case.\n\n* fix(graph): start a kept WHERE table sparse, and name the kept operators\n\nThe per-node table starts as a map of the nodes tested and becomes two bits per node only\nafter one test per 32 nodes, so a seeded match run once per outer row no longer zeroes a\ntable the size of the graph. The planner's gate names each operator it keeps, the count's\ncomment says why the WHERE is answered before the charge, and the docs state the kept forms\nonce.",
+          "timestamp": "2026-12-22T15:28:44-08:00",
+          "tree_id": "a850409d2abe3f29bd4a627433e3a38f556ef99c",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/cd39bb9bbfb79204ffbe129eacf1dd864ad3aeda"
+        },
+        "date": 1797983584683,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 512776,
+            "range": "± 4795",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 793636,
+            "range": "± 4143",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 762386,
+            "range": "± 4867",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 790812,
+            "range": "± 4307",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 762015,
+            "range": "± 4191",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 788804,
+            "range": "± 3866",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 767165,
+            "range": "± 4309",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 791043,
+            "range": "± 5048",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 754216,
+            "range": "± 4667",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 784322,
+            "range": "± 4118",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 982469,
+            "range": "± 5298",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1259949,
+            "range": "± 8069",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1770686,
+            "range": "± 14386",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1141632,
+            "range": "± 6352",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1452610,
+            "range": "± 8302",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1955753,
+            "range": "± 12698",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3953,
+            "range": "± 27",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 36885,
+            "range": "± 263",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 72370,
+            "range": "± 609",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1114,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15202,
+            "range": "± 114",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 31100,
+            "range": "± 205",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 49238,
+            "range": "± 430",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 765459,
+            "range": "± 6684",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1537078,
+            "range": "± 10622",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12283467,
+            "range": "± 59586",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 76770801,
+            "range": "± 669731",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 151387303,
+            "range": "± 767935",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 524390696,
+            "range": "± 4321497",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 381188060,
+            "range": "± 1452662",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7706,
+            "range": "± 41",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2441,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 291,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 19,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "json_text_rows/parse/10000",
+            "value": 10733819,
+            "range": "± 33362",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "json_text_rows/parse_unique_keys/10000",
+            "value": 12968709,
+            "range": "± 43608",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P0 compile/lax $.a.b",
+            "value": 848,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P0 compile/200 chars",
+            "value": 19829,
+            "range": "± 115",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P1/lax $.a.b/cached",
+            "value": 94402,
+            "range": "± 767",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P1/lax $.a.b/large",
+            "value": 11447941,
+            "range": "± 515366",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P2/strict $.a.b/cached",
+            "value": 72454,
+            "range": "± 547",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P2/strict $.a.b/large",
+            "value": 9265590,
+            "range": "± 346336",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P3/lax $.items[*].sku/cached",
+            "value": 264799,
+            "range": "± 2013",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P3/lax $.items[*].sku/large",
+            "value": 29231232,
+            "range": "± 499825",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 integer/lax $.a.n * 2 + 1/cached",
+            "value": 254391,
+            "range": "± 1925",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 integer/lax $.a.n * 2 + 1/large",
+            "value": 27573608,
+            "range": "± 365717",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 decimal/lax $.a.n * 2 + 1/cached",
+            "value": 346382,
+            "range": "± 1864",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 decimal/lax $.a.n * 2 + 1/large",
+            "value": 37604999,
+            "range": "± 649750",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P4/integers",
+            "value": 4535005,
+            "range": "± 21312",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P4/doubles",
+            "value": 6200269,
+            "range": "± 34646",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/double/lax $.a.n.double()",
+            "value": 147675,
+            "range": "± 1470",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/string/lax $.a.n.string()",
+            "value": 198847,
+            "range": "± 1625",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/keyvalue/lax $.o.keyvalue()",
+            "value": 1020458,
+            "range": "± 6035",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/date filter/lax $.xs ? (@.date() > \"2024-06-30\".date())",
+            "value": 2686499,
+            "range": "± 17230",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 599,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1821,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5514,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13754,
+            "range": "± 98",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 20194,
+            "range": "± 148",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 16949,
+            "range": "± 172",
             "unit": "ns/iter"
           }
         ]
