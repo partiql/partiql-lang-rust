@@ -925,7 +925,8 @@ SELECT * FROM GRAPH_TABLE (g MATCH p = SHORTEST 2 (a WHERE a.name = 'Alice') -[:
 A path mode can follow the prefix, as in `ANY SHORTEST TRAIL`, and for groups before `GROUP`,
 as in `SHORTEST 2 TRAIL GROUP`. The count is a positive integer literal.
 
-When several paths tie, the search keeps the first one it reaches. `ANY k` keeps the `k`
+When several paths tie, the search keeps one of them in a fixed order: node order for the
+breadth-first search below, and the order it reaches them otherwise. `ANY k` keeps the `k`
 shortest paths, as `SHORTEST k` does, so the two give the same lengths. Which of several tied
 paths a query returns is not promised across releases.
 
@@ -948,10 +949,13 @@ A path pattern with a search prefix runs on its own, so it has these rules:
 Inside a parenthesized `WHERE` of a WALK pattern with a prefix, an aggregate can read only a
 bounded group variable, such as `e` in `ANY SHORTEST ((a) -[e]->{1,5} (b) WHERE SUM(e.w) < 10)`.
 
-A search with a prefix walks its paths again for each length it tries, so it can spend more
-than the default work budget on a large graph. A label or a `WHERE` on the last node pattern
-lets each source stop as soon as it has found its paths. Otherwise, raise
-`max_graph_bindings`.
+`ANY`, `ANY SHORTEST` and `ALL SHORTEST` run as one breadth-first search over all their
+sources, which reads each node and edge once per source. This holds when the pattern has no
+`WHERE` on a parenthesized part, no variable bound twice, no `DIFFERENT EDGES`, and no TRAIL,
+ACYCLIC or SIMPLE mode. Other prefixes, and those patterns, use a search that walks
+its paths again for each length it tries, so it can spend more than the default work budget on
+a large graph. A label or a `WHERE` on the last node pattern lets each source stop as soon as it
+has found its paths. Otherwise, raise `max_graph_bindings`.
 
 ## The work budget
 

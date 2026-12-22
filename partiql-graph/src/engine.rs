@@ -64,6 +64,11 @@ pub trait GraphExpand<GT: GraphTypes> {
     /// Counts the entries of a path a search stores; the caller has charged them.
     fn count_stored(&self, entries: usize);
 
+    /// The units of work this engine has charged so far. A search that does work once for
+    /// several sources reads it before and after, and charges the difference once more for
+    /// each other source, so that the budget does not depend on how sources share work.
+    fn work_done(&self) -> usize;
+
     /// Notes the depth of a search's stack of choices.
     fn note_depth(&self, depth: usize);
 
