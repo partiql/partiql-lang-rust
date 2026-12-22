@@ -10,9 +10,9 @@ use crate::eval::expr::{
     EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
     EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch, EvalIsTypeExpr,
-    EvalJsonParse, EvalLikeMatch, EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr,
-    EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalPathLength, EvalSearchedCaseExpr,
-    EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
+    EvalJsonOp, EvalJsonParse, EvalLikeMatch, EvalLikeNonStringNonLiteralMatch, EvalListExpr,
+    EvalLitExpr, EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalPathLength,
+    EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef, JsonOpKind,
 };
 use crate::eval::graph::plan::{FilterId, ValueFilter};
 use crate::eval::graph::seed::{SeedHint, SeedKey, SeedRead};
@@ -34,6 +34,8 @@ use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
 use partiql_value::{Bag, BindingsName, GraphVarIndex, List, Tuple, Value, Variant};
 use petgraph::prelude::StableGraph;
 use rustc_hash::FxHashMap;
+
+mod reach;
 
 #[macro_export]
 macro_rules! correct_num_args_or_err {
@@ -76,6 +78,12 @@ pub struct EvaluatorPlanner<'c> {
     /// For each graph match being planned, innermost last, its node WHERE clauses that can
     /// seed a path's head from an index.
     graph_seeds: Vec<Vec<SeedHint>>,
+    /// Set while the subquery of an `EXISTS` is planned, which reads only whether it has a
+    /// row; [`Self::plan_eval`] takes it.
+    exists_subquery: bool,
+    /// Set while a scan that [`reach::reach_scans`] chose is planned; its graph match takes
+    /// it, and runs its path pattern as [`physical::PathPatternMatch::Reach`].
+    reach_next: bool,
 }
 
 impl From<(&str, BindError)> for PlanningError {
@@ -157,6 +165,8 @@ impl<'c> EvaluatorPlanner<'c> {
             graph_scopes: vec![],
             graph_filters: vec![],
             graph_seeds: vec![],
+            exists_subquery: false,
+            reach_next: false,
         }
     }
 
@@ -177,6 +187,9 @@ impl<'c> EvaluatorPlanner<'c> {
     #[inline]
     fn plan_eval<const STRICT: bool>(&mut self, lg: &LogicalPlan<BindingsOp>) -> EvalPlan {
         let flows = lg.flows();
+        // The graph scans read only through their endpoints, under an operator that removes
+        // duplicates, which may run as reachability.
+        let reach = reach::reach_scans(lg, std::mem::take(&mut self.exists_subquery));
 
         let mut plan_graph: StableGraph<_, _> = Default::default();
         let mut seen = FxHashMap::default();
@@ -211,7 +224,10 @@ impl<'c> EvaluatorPlanner<'c> {
             let mut add_node = |op_id: &OpId| {
                 let logical_op = lg.operator(*op_id).unwrap();
                 *seen.entry(*op_id).or_insert_with(|| {
-                    plan_graph.add_node(self.get_eval_node::<{ STRICT }>(logical_op))
+                    self.reach_next = reach.contains(op_id);
+                    let node = self.get_eval_node::<{ STRICT }>(logical_op);
+                    self.reach_next = false;
+                    plan_graph.add_node(node)
                 })
             };
 
@@ -300,16 +316,19 @@ impl<'c> EvaluatorPlanner<'c> {
                 at_key,
             }) => {
                 if let Some(at_key) = at_key {
-                    Box::new(eval::evaluable::EvalScan::new_with_at_key(
-                        self.plan_value::<{ STRICT }>(expr),
-                        as_key,
-                        at_key,
-                    ))
+                    Box::new(
+                        eval::evaluable::EvalScan::new_with_at_key(
+                            self.plan_value::<{ STRICT }>(expr),
+                            as_key,
+                            at_key,
+                        )
+                        .with_strict(STRICT),
+                    )
                 } else {
-                    Box::new(eval::evaluable::EvalScan::new(
-                        self.plan_value::<{ STRICT }>(expr),
-                        as_key,
-                    ))
+                    Box::new(
+                        eval::evaluable::EvalScan::new(self.plan_value::<{ STRICT }>(expr), as_key)
+                            .with_strict(STRICT),
+                    )
                 }
             }
             BindingsOp::Project(logical::Project { exprs }) => {
@@ -518,6 +537,7 @@ impl<'c> EvaluatorPlanner<'c> {
         &mut self,
         graph_match: &GraphMatchExpr,
     ) -> Result<(EvalGraphMatch, Vec<Box<dyn EvalExpr>>), Box<dyn EvalExpr>> {
+        let reach = std::mem::take(&mut self.reach_next);
         let GraphMatchExpr {
             value,
             pattern,
@@ -539,7 +559,14 @@ impl<'c> EvaluatorPlanner<'c> {
             .push((variables.len() - paths.len(), variables.len()));
         self.graph_filters.push(vec![]);
         self.graph_seeds.push(vec![]);
-        let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
+        let planned = self
+            .plan_graph_plan::<{ STRICT }>(pattern)
+            .map(|planned| match planned {
+                physical::PathPatternMatch::Group(group) if reach => {
+                    physical::PathPatternMatch::Reach(group)
+                }
+                other => other,
+            });
         let filters = self
             .graph_filters
             .pop()
@@ -568,6 +595,86 @@ impl<'c> EvaluatorPlanner<'c> {
         };
         self.graph_scopes.pop();
         planned.map(|m| (m.with_seeds(seeds), args))
+    }
+
+    /// `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS`. The node is checked again first, as lowering checks it,
+    /// since the plan may not come from `partiql-logical-planner`: a deserialized plan is untrusted.
+    fn plan_json_op<const STRICT: bool>(&mut self, json: &logical::JsonExpr) -> Box<dyn EvalExpr> {
+        use logical::JsonExpr;
+        use partiql_json::ops::{JsonOpSite, JsonQueryOptions, JsonValueOptions, PassingSpec};
+        if let Err(e) = json.validate() {
+            return self.err(PlanningError::IllegalState(format!(
+                "{}: {e}",
+                e.code().name()
+            )));
+        }
+        let api = match json {
+            JsonExpr::Value(v) => &v.api,
+            JsonExpr::Query(q) => &q.api,
+            JsonExpr::Exists(e) => &e.api,
+            JsonExpr::Parse(_) => return self.err_nyi("JSON(...) as a query operator"),
+            _ => return self.err_nyi("this JSON operator"),
+        };
+        let names: Vec<&str> = api.passing.iter().map(|p| p.name.as_str()).collect();
+        let specs = api
+            .passing
+            .iter()
+            .map(|p| PassingSpec::new(p.format_json, p.typed_json, p.int_width))
+            .collect();
+        let site = match JsonOpSite::new(&api.path.path, &names, specs) {
+            Ok(site) => site,
+            Err(e) => return self.err(PlanningError::IllegalState(e.to_string())),
+        };
+        let kind = match json {
+            JsonExpr::Value(v) => {
+                let default = |on: &logical::JsonValueOn| match on {
+                    logical::JsonValueOn::Default(lit) => match plan_lit(lit) {
+                        // A CHAR(n) default is kept unpadded in the plan: pad it once here.
+                        Ok(Value::String(s)) => match v.returning {
+                            logical::SqlJsonType::Char(n) => {
+                                let n = usize::try_from(n).unwrap_or(usize::MAX);
+                                let count = s.chars().count();
+                                let mut s = *s;
+                                s.extend(std::iter::repeat_n(' ', n.saturating_sub(count)));
+                                Ok(Value::from(s))
+                            }
+                            _ => Ok(Value::String(s)),
+                        },
+                        other => other,
+                    },
+                    _ => Ok(Value::Null),
+                };
+                let (on_empty, on_error) = match (default(&v.on_empty), default(&v.on_error)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(e), _) | (_, Err(e)) => return self.err(e),
+                };
+                JsonOpKind::Value {
+                    options: JsonValueOptions::new(
+                        v.returning,
+                        matches!(v.on_empty, logical::JsonValueOn::Default(_)),
+                        matches!(v.on_error, logical::JsonValueOn::Default(_)),
+                    ),
+                    on_empty,
+                    on_error,
+                }
+            }
+            JsonExpr::Query(q) => JsonOpKind::Query(JsonQueryOptions::new(
+                q.returning,
+                q.wrapper,
+                q.quotes,
+                q.on_empty,
+                q.on_error,
+            )),
+            JsonExpr::Exists(e) => JsonOpKind::Exists(e.on_error),
+            _ => return self.err_nyi("this JSON operator"),
+        };
+        let input = self.plan_value::<{ STRICT }>(api.input.as_ref());
+        let passing = api
+            .passing
+            .iter()
+            .map(|p| self.plan_value::<{ STRICT }>(&p.value))
+            .collect();
+        Box::new(EvalJsonOp::new(kind, site, input, passing, STRICT))
     }
 
     fn plan_values<'v, const STRICT: bool, I>(&mut self, vals: I) -> Vec<Box<dyn EvalExpr>>
@@ -694,15 +801,7 @@ impl<'c> EvaluatorPlanner<'c> {
                     STRICT,
                 )) as Box<dyn EvalExpr>),
             ),
-            // `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` lower to plan nodes, which this engine doesn't run yet.
-            // TODO: when it runs them, call `JsonExpr::validate` first, since the plan may not come from
-            // partiql-logical-planner (a deserialized one).
-            ValueExpr::Json(_) => (
-                "JSON query operator",
-                Err(BindError::NotYetImplemented(
-                    "JSON_VALUE, JSON_QUERY and JSON_EXISTS".into(),
-                )),
-            ),
+            ValueExpr::Json(json) => return self.plan_json_op::<{ STRICT }>(json),
             ValueExpr::OverlapsExpr(o) => (
                 "overlaps",
                 Ok(Box::new(EvalOverlapsExpr {
@@ -961,7 +1060,20 @@ impl<'c> EvaluatorPlanner<'c> {
                 )
             }
             ValueExpr::Call(logical::CallExpr { name, arguments }) => {
-                let args = self.plan_values::<{ STRICT }, _>(arguments.iter());
+                let args = if *name == CallName::Exists {
+                    // The subquery of an `EXISTS` is read only for whether it has a row.
+                    arguments
+                        .iter()
+                        .map(|arg| {
+                            self.exists_subquery = matches!(arg, ValueExpr::SubQueryExpr(_));
+                            let arg = self.plan_value::<{ STRICT }>(arg);
+                            self.exists_subquery = false;
+                            arg
+                        })
+                        .collect()
+                } else {
+                    self.plan_values::<{ STRICT }, _>(arguments.iter())
+                };
                 match name {
                     CallName::Lower => ("lower", EvalStringFn::Lower.bind::<{ STRICT }>(args)),
                     CallName::Upper => ("upper", EvalStringFn::Upper.bind::<{ STRICT }>(args)),

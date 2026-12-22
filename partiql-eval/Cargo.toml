@@ -36,6 +36,7 @@ ordered-float = "5"
 itertools = "0.14"
 unicase = "2"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
+time = "0.3"
 rust_decimal_macros = "1"
 thiserror = "1"
 assert_matches = "1"
@@ -51,6 +52,7 @@ once_cell = "1"
 [dev-dependencies]
 partiql-parser = { path = "../partiql-parser", version = "0.15.*" }
 partiql-logical-planner = { path = "../partiql-logical-planner", version = "0.15.*" }
+partiql-ast-passes = { path = "../partiql-ast-passes", version = "0.15.*" }
 
 # Benches only. Its default `rayon` does not build for wasm32, where the graph tests also run.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]

@@ -443,8 +443,7 @@ impl crate::JsonExpr {
     /// with a `WITH` wrapper,
     /// and requires each `DEFAULT` to be a value of the `RETURNING` type, which it casts to itself.
     ///
-    /// No engine runs these nodes yet, so none calls this. Until they do, a caller that deserializes a plan must
-    /// call it.
+    /// The legacy engine calls it before it runs a node.
     pub fn validate(&self) -> Result<(), JsonPlanError> {
         use crate::JsonExpr;
         let (api, returning) = match self {

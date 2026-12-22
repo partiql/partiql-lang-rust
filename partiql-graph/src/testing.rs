@@ -9,7 +9,8 @@ use std::cell::Cell;
 pub enum SearchPath {
     /// The search a query picks: what queries run.
     Auto,
-    /// The general search, for every selective path pattern.
+    /// The general search, for every selective path pattern. A path pattern read only
+    /// through its endpoints then matches every path, as with no rewrite.
     General,
 }
 

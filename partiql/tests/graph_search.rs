@@ -364,8 +364,15 @@ fn both_search_paths_agree() {
         "ALL SHORTEST ACYCLIC (a) -[e]-* (b)",
         "ANY SHORTEST SIMPLE (a) -[e]->+ (b)",
         "ANY SHORTEST (a) -[e]->* (b WHERE b.id = 'n0')",
+        "ALL SHORTEST TRAIL (a) <-[e]-+ (b)",
+        "DIFFERENT EDGES ANY SHORTEST (a) -[e]->+ (b)",
+        "ANY SHORTEST ACYCLIC (a) ~[e]~+ (b)",
+        "ALL SHORTEST SIMPLE (a) -[e]->{1,3} (b)",
+        "ANY SHORTEST TRAIL (a) -[e]-+ (b)",
+        "ANY SHORTEST TRAIL (a) <~[e]~+ (b)",
+        "ALL SHORTEST SIMPLE (a) ~[e]~> {1,3} (b)",
     ];
-    for _ in 0..200 {
+    for _ in 0..400 {
         let mut shape = Shape::random(&mut rng);
         shape.edges.truncate(9);
         let graph = shape.value();
@@ -376,8 +383,12 @@ fn both_search_paths_agree() {
         } else {
             "a.id AS a, b.id AS b, PATH_LENGTH(p) AS n"
         };
+        let (mode, pattern) = match pattern.strip_prefix("DIFFERENT EDGES ") {
+            Some(rest) => ("DIFFERENT EDGES ", rest),
+            None => ("", pattern),
+        };
         let query = format!(
-            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = {pattern} COLUMNS ({columns})) AS r"
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH {mode}p = {pattern} COLUMNS ({columns})) AS r"
         );
         assert_eq!(
             rows_on(&graph, &query, SearchPath::General),
@@ -445,7 +456,7 @@ fn more_than_one_batch_agrees_with_the_general_search() {
         "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = ANY SHORTEST (a) -[e]->* (b WHERE b.id = 'n5') COLUMNS (a.id AS a, PATH_LENGTH(p) AS n)) AS r",
     ] {
         let fast = rows_on(&graph, query, SearchPath::Auto);
-        assert_eq!(fast.len() >= 500, true, "{}", fast.len());
+        assert!(fast.len() >= 500, "{}", fast.len());
         assert_eq!(fast, rows_on(&graph, query, SearchPath::General), "`{query}`");
     }
 }
@@ -484,4 +495,31 @@ fn rebuilding_a_long_path_is_linear() {
     };
     let (short, long) = (used(200), used(400));
     assert!(long < short * 5 / 2, "{short} and {long}");
+}
+
+#[test]
+fn the_chain_rule_takes_the_fast_path() {
+    // On a 40-node chain, a shortest trail over directed steps takes the multi-source search,
+    // and over undirected-capable steps it stays on the general search.
+    let shape = Shape {
+        nodes: 40,
+        edges: (0..39).map(|i| (i, i + 1, true)).collect(),
+    };
+    let graph = shape.value();
+    let q = |edge: &str| {
+        format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST TRAIL (a) {edge}+ (b) COLUMNS (a.id AS a)) AS r")
+    };
+    let directed = q("-[e]->");
+    assert!(
+        used_on(&graph, &directed, SearchPath::Auto)
+            < used_on(&graph, &directed, SearchPath::General)
+    );
+    for edge in ["-[e]-", "<~[e]~"] {
+        let query = q(edge);
+        assert_eq!(
+            used_on(&graph, &query, SearchPath::Auto),
+            used_on(&graph, &query, SearchPath::General),
+            "`{query}`"
+        );
+    }
 }
