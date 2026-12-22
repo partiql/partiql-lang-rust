@@ -18,6 +18,7 @@ use crate::eval::graph::plan::FilterId;
 use crate::eval::graph::seed::{SeedHint, SeedKey, SeedRead};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalPlan;
+use eval::graph::plan as physical;
 use itertools::Itertools;
 use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
 use partiql_extension_ion::boxed_ion::BoxedIonType;
@@ -36,6 +37,8 @@ use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
 use partiql_value::{Bag, BindingsName, GraphVarIndex, List, Tuple, Value, Variant};
 use petgraph::prelude::StableGraph;
 use rustc_hash::FxHashMap;
+
+mod reach;
 
 #[macro_export]
 macro_rules! correct_num_args_or_err {
@@ -78,6 +81,15 @@ pub struct EvaluatorPlanner<'c> {
     /// For each graph match being planned, innermost last, its node WHERE clauses that can
     /// seed a path's head from an index.
     graph_seeds: Vec<Vec<SeedHint>>,
+    /// For each graph match being planned, innermost last, its node WHERE clauses whose result
+    /// at a node can be kept ([`node_only_reads`]), with the variables each one reads.
+    graph_node_wheres: Vec<Vec<(FilterId, Vec<BindingsName<'static>>)>>,
+    /// Set while the subquery of an `EXISTS` is planned, which reads only whether it has a
+    /// row; [`Self::plan_eval`] takes it.
+    exists_subquery: bool,
+    /// Set while a scan that [`reach::reach_scans`] chose is planned; its graph match takes
+    /// it, and runs its path pattern as [`physical::PathPatternMatch::Reach`].
+    reach_next: bool,
 }
 
 impl From<(&str, BindError)> for PlanningError {
@@ -159,6 +171,9 @@ impl<'c> EvaluatorPlanner<'c> {
             graph_scopes: vec![],
             graph_filters: vec![],
             graph_seeds: vec![],
+            graph_node_wheres: vec![],
+            exists_subquery: false,
+            reach_next: false,
         }
     }
 
@@ -179,6 +194,9 @@ impl<'c> EvaluatorPlanner<'c> {
     #[inline]
     fn plan_eval<const STRICT: bool>(&mut self, lg: &LogicalPlan<BindingsOp>) -> EvalPlan {
         let flows = lg.flows();
+        // The graph scans read only through their endpoints, under an operator that removes
+        // duplicates, which may run as reachability.
+        let reach = reach::reach_scans(lg, std::mem::take(&mut self.exists_subquery));
 
         let mut plan_graph: StableGraph<_, _> = Default::default();
         let mut seen = FxHashMap::default();
@@ -213,7 +231,10 @@ impl<'c> EvaluatorPlanner<'c> {
             let mut add_node = |op_id: &OpId| {
                 let logical_op = lg.operator(*op_id).unwrap();
                 *seen.entry(*op_id).or_insert_with(|| {
-                    plan_graph.add_node(self.get_eval_node::<{ STRICT }>(logical_op))
+                    self.reach_next = reach.contains(op_id);
+                    let node = self.get_eval_node::<{ STRICT }>(logical_op);
+                    self.reach_next = false;
+                    plan_graph.add_node(node)
                 })
             };
 
@@ -478,6 +499,7 @@ impl<'c> EvaluatorPlanner<'c> {
         &mut self,
         graph_match: &GraphMatchExpr,
     ) -> Result<(EvalGraphMatch, Vec<Box<dyn EvalExpr>>), Box<dyn EvalExpr>> {
+        let reach = std::mem::take(&mut self.reach_next);
         let GraphMatchExpr {
             value,
             pattern,
@@ -499,7 +521,15 @@ impl<'c> EvaluatorPlanner<'c> {
             .push((variables.len() - paths.len(), variables.len()));
         self.graph_filters.push(vec![]);
         self.graph_seeds.push(vec![]);
-        let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
+        self.graph_node_wheres.push(vec![]);
+        let planned = self
+            .plan_graph_plan::<{ STRICT }>(pattern)
+            .map(|planned| match planned {
+                physical::PathPatternMatch::Group(group) if reach => {
+                    physical::PathPatternMatch::Reach(group)
+                }
+                other => other,
+            });
         let filters = self
             .graph_filters
             .pop()
@@ -508,6 +538,10 @@ impl<'c> EvaluatorPlanner<'c> {
             .graph_seeds
             .pop()
             .expect("graph seed table pushed for this match");
+        let node_wheres = self
+            .graph_node_wheres
+            .pop()
+            .expect("graph node WHERE table pushed for this match");
         let planned = match (output, planned) {
             (_, Err(e)) => Err(self.err(e) as Box<dyn EvalExpr>),
             (GraphMatchOutput::Payloads, Ok(pattern)) => Ok(EvalGraphMatch::new(pattern, filters)),
@@ -527,7 +561,7 @@ impl<'c> EvaluatorPlanner<'c> {
             _ => Err(self.err_nyi("graph match output") as Box<dyn EvalExpr>),
         };
         self.graph_scopes.pop();
-        planned.map(|m| (m.with_seeds(seeds), args))
+        planned.map(|m| (m.with_seeds(seeds).with_node_wheres(node_wheres), args))
     }
 
     /// `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS`. The node is checked again first, as lowering checks it,
@@ -995,7 +1029,20 @@ impl<'c> EvaluatorPlanner<'c> {
                 )
             }
             ValueExpr::Call(logical::CallExpr { name, arguments }) => {
-                let args = self.plan_values::<{ STRICT }, _>(arguments.iter());
+                let args = if *name == CallName::Exists {
+                    // The subquery of an `EXISTS` is read only for whether it has a row.
+                    arguments
+                        .iter()
+                        .map(|arg| {
+                            self.exists_subquery = matches!(arg, ValueExpr::SubQueryExpr(_));
+                            let arg = self.plan_value::<{ STRICT }>(arg);
+                            self.exists_subquery = false;
+                            arg
+                        })
+                        .collect()
+                } else {
+                    self.plan_values::<{ STRICT }, _>(arguments.iter())
+                };
                 match name {
                     CallName::Lower => ("lower", EvalStringFn::Lower.bind::<{ STRICT }>(args)),
                     CallName::Upper => ("upper", EvalStringFn::Upper.bind::<{ STRICT }>(args)),
@@ -1210,21 +1257,33 @@ impl<'c> EvaluatorPlanner<'c> {
         // A WHERE that failed to plan gets no seed, so planning its read again reports nothing
         // twice.
         let planned = self.errors.len() == errors;
-        if let (WhereSite::Node, [expr], [id], true) = (site, exprs, ids.as_slice(), planned) {
+        if site == WhereSite::Node {
             let elements = self
                 .graph_scopes
                 .last()
                 .map_or(0, |&(elements, _)| elements);
-            if let Some((var, read, read_expr, key)) = seed_conjunct(expr, elements) {
-                let expr = self.plan_value::<{ STRICT }>(read_expr);
-                if let Some(seeds) = self.graph_seeds.last_mut() {
-                    seeds.push(SeedHint {
-                        filter: *id,
-                        var,
-                        read,
-                        expr,
-                        key,
-                    });
+            if planned && exprs.len() == ids.len() {
+                for (expr, id) in exprs.iter().zip(ids.iter()) {
+                    let mut reads = vec![];
+                    if node_only_reads(expr, elements, &mut reads) {
+                        if let Some(table) = self.graph_node_wheres.last_mut() {
+                            table.push((*id, reads));
+                        }
+                    }
+                }
+            }
+            if let ([expr], [id], true) = (exprs, ids.as_slice(), planned) {
+                if let Some((var, read, read_expr, key)) = seed_conjunct(expr, elements) {
+                    let expr = self.plan_value::<{ STRICT }>(read_expr);
+                    if let Some(seeds) = self.graph_seeds.last_mut() {
+                        seeds.push(SeedHint {
+                            filter: *id,
+                            var,
+                            read,
+                            expr,
+                            key,
+                        });
+                    }
                 }
             }
         }
@@ -1333,6 +1392,88 @@ fn test_cannot_fail(expr: &ValueExpr, elements: usize) -> bool {
     }
 }
 
+/// Whether `expr`, one expression of a node WHERE, reads nothing but element variables and
+/// literals, and does no work: no subquery, no graph match, no function from the catalog and
+/// no read of the enclosing query. Each element variable it reads is pushed to `reads`.
+///
+/// When every read is the node's own variable, the WHERE's result and errors at a node depend
+/// only on the node, so the host can keep its result at each node where it records no error
+/// (see "Counting matches" in `docs/graph-queries.md`). The planner does not prove that it cannot fail: the host
+/// finds that out per node, by evaluating it in a context that notes errors.
+fn node_only_reads(
+    expr: &ValueExpr,
+    elements: usize,
+    reads: &mut Vec<BindingsName<'static>>,
+) -> bool {
+    let mut each = |e: &ValueExpr| node_only_reads(e, elements, reads);
+    match expr {
+        ValueExpr::Lit(_) => true,
+        ValueExpr::VarRef(name, VarRefType::GraphElement) => {
+            reads.push(name.clone());
+            true
+        }
+        ValueExpr::Path(base, steps) => {
+            steps
+                .iter()
+                .all(|s| matches!(s, PathComponent::Key(_) | PathComponent::Index(_)))
+                && matches!(
+                    base.as_ref(),
+                    ValueExpr::VarRef(_, VarRefType::GraphElement)
+                )
+                && each(base)
+        }
+        // Each of these operators reads only its operands. One added later is not kept until it
+        // is checked and listed here.
+        ValueExpr::UnExpr(UnaryOp::Pos | UnaryOp::Neg | UnaryOp::Not, e) => each(e),
+        ValueExpr::BinaryExpr(
+            BinaryOp::And
+            | BinaryOp::Or
+            | BinaryOp::Concat
+            | BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Gt
+            | BinaryOp::Gteq
+            | BinaryOp::Lt
+            | BinaryOp::Lteq
+            | BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::Exp
+            | BinaryOp::BitwiseAnd
+            | BinaryOp::In,
+            l,
+            r,
+        ) => each(l) && each(r),
+        ValueExpr::BetweenExpr(logical::BetweenExpr { value, from, to }) => {
+            each(value) && each(from) && each(to)
+        }
+        ValueExpr::IsTypeExpr(logical::IsTypeExpr { expr, .. }) => each(expr),
+        ValueExpr::GraphElementCall(call) => {
+            // Each of these reads only its element arguments. A variant added later is not
+            // kept until it is checked and listed here.
+            matches!(
+                call.func,
+                logical::GraphElementFn::ElementId
+                    | logical::GraphElementFn::Same
+                    | logical::GraphElementFn::AllDifferent
+                    | logical::GraphElementFn::PropertyExists(_)
+                    | logical::GraphElementFn::IsLabeled(_)
+                    | logical::GraphElementFn::IsDirected
+                    | logical::GraphElementFn::IsSourceOf
+                    | logical::GraphElementFn::IsDestinationOf
+            ) && call.args.iter().all(|arg| {
+                arg.index < elements && {
+                    reads.push(BindingsName::CaseSensitive(arg.name.clone().into()));
+                    true
+                }
+            })
+        }
+        _ => false,
+    }
+}
+
 /// The parts of a node WHERE that can seed a path's head: `v.key = literal`,
 /// `ELEMENT_ID(v) = literal`, or either written the other way round, with an integer or string
 /// literal. Gives the variable, what is read, the read's expression, and the literal.
@@ -1421,8 +1562,8 @@ fn plan_lit(lit: &Lit) -> Result<Value, PlanningError> {
 mod tests {
     use super::*;
     use partiql_catalog::catalog::PartiqlCatalog;
-    use partiql_logical::CallExpr;
     use partiql_logical::ExprQuery;
+    use partiql_logical::{CallExpr, CallName};
 
     #[test]
     fn test_logical_to_eval_plan_bad_num_arguments() {
@@ -1494,5 +1635,80 @@ mod tests {
             PlanningError::IllegalState("a graph pattern cannot hold another graph pattern".into())
                 .to_string()
         );
+    }
+
+    #[test]
+    fn a_node_where_is_kept_only_when_it_reads_element_variables_and_literals() {
+        let var = |name: &str, kind| {
+            ValueExpr::VarRef(BindingsName::CaseSensitive(name.to_string().into()), kind)
+        };
+        let w = |base: ValueExpr| {
+            ValueExpr::Path(
+                Box::new(base),
+                vec![PathComponent::Key(BindingsName::CaseSensitive("w".into()))],
+            )
+        };
+        let lt = |l: ValueExpr, r: ValueExpr| {
+            ValueExpr::BinaryExpr(BinaryOp::Lt, Box::new(l), Box::new(r))
+        };
+        let fifty = ValueExpr::Lit(Box::new(Lit::Int64(50)));
+        let m_w = w(var("m", VarRefType::GraphElement));
+        let mut reads = vec![];
+        assert!(node_only_reads(
+            &lt(m_w.clone(), fifty.clone()),
+            3,
+            &mut reads
+        ));
+        assert_eq!(reads, [BindingsName::CaseSensitive("m".into())]);
+        // A read of the enclosing row, or a computed path step, is not kept.
+        let x_t = w(var("x", VarRefType::Local));
+        assert!(!node_only_reads(&lt(m_w.clone(), x_t), 3, &mut vec![]));
+        let computed = ValueExpr::Path(
+            Box::new(var("m", VarRefType::GraphElement)),
+            vec![PathComponent::KeyExpr(Box::new(var(
+                "x",
+                VarRefType::Local,
+            )))],
+        );
+        assert!(!node_only_reads(
+            &lt(computed, fifty.clone()),
+            3,
+            &mut vec![]
+        ));
+        // Every operator form the integration tests keep is kept: `BETWEEN`, `NOT`,
+        // `IS NOT NULL`, `||` and element functions.
+        let ten = ValueExpr::Lit(Box::new(Lit::Int64(10)));
+        let between = ValueExpr::BetweenExpr(logical::BetweenExpr {
+            value: Box::new(m_w.clone()),
+            from: Box::new(ten.clone()),
+            to: Box::new(fifty.clone()),
+        });
+        let not = ValueExpr::UnExpr(UnaryOp::Not, Box::new(lt(m_w.clone(), fifty.clone())));
+        let is_not_null = ValueExpr::IsTypeExpr(logical::IsTypeExpr {
+            not: true,
+            expr: Box::new(m_w.clone()),
+            is_type: logical::Type::NullType,
+        });
+        let element_id = ValueExpr::GraphElementCall(Box::new(logical::GraphElementCallExpr::new(
+            logical::GraphElementFn::ElementId,
+            vec![logical::GraphElementArg::new("m".to_string(), 1)],
+        )));
+        let concat = lt(
+            ValueExpr::BinaryExpr(
+                BinaryOp::Concat,
+                Box::new(element_id),
+                Box::new(ValueExpr::Lit(Box::new(Lit::String(String::new())))),
+            ),
+            ValueExpr::Lit(Box::new(Lit::String("n3".into()))),
+        );
+        for kept in [between, not, is_not_null, concat] {
+            assert!(node_only_reads(&kept, 3, &mut vec![]), "{kept:?}");
+        }
+        // Nor is a function call, which may do work.
+        let call = ValueExpr::Call(CallExpr {
+            name: CallName::Abs,
+            arguments: vec![m_w],
+        });
+        assert!(!node_only_reads(&lt(call, fifty), 3, &mut vec![]));
     }
 }
