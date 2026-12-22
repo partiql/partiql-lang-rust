@@ -4,13 +4,143 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::graph::binding::MatchBindings;
-use crate::eval::graph::seed::{SeedCache, SeedHint};
+use crate::eval::graph::seed::{QuietContext, SeedCache, SeedHint};
 use crate::eval::{EvalContext, GraphWork};
 use partiql_graph::{FilterId, GraphHost};
 use partiql_value::datum::RefTupleView;
-use partiql_value::{GElemRef, GNodeId, SimpleGraph, Value};
+use partiql_value::{BindingsName, GElemRef, GNodeId, SimpleGraph, Value};
+use rustc_hash::FxHashMap;
+use std::cell::{Cell, RefCell};
 use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
+
+/// The node WHERE clauses of a match whose result at a node can be kept, by [`FilterId`]: each
+/// reads only element variables and does no work, so with only one node bound its result and
+/// its errors depend on nothing but the node. Each holds the variables it reads.
+#[derive(Debug, Default)]
+pub(crate) struct NodeWheres(Box<[Option<Box<[BindingsName<'static>]>>]>);
+
+impl NodeWheres {
+    /// The table of a match with `filters` WHERE expressions, of which `kept` can be kept.
+    pub(crate) fn new(filters: usize, kept: Vec<(FilterId, Vec<BindingsName<'static>>)>) -> Self {
+        let mut table = vec![None; filters];
+        for (id, reads) in kept {
+            if let Some(slot) = table.get_mut(id.0 as usize) {
+                *slot = Some(reads.into_boxed_slice());
+            }
+        }
+        NodeWheres(table.into_boxed_slice())
+    }
+
+    /// Whether `id`'s result can be kept when only `variable` is bound: it reads no other
+    /// variable.
+    fn keeps(&self, id: FilterId, variable: &str) -> bool {
+        self.0
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|reads| reads.iter().all(|r| r.matcher().matches(variable)))
+    }
+}
+
+/// What a node WHERE gave at a node, kept for the rest of one evaluation of a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// Not tested yet.
+    Unknown,
+    True,
+    False,
+    /// It records an error at this node, so it is evaluated at every test.
+    Errors,
+}
+
+/// Two bits per node: `known` and `value`. `Errors` is a value with no `known`.
+#[derive(Debug)]
+struct NodeBits {
+    known: Box<[u64]>,
+    value: Box<[u64]>,
+}
+
+impl NodeBits {
+    fn new(nodes: usize) -> Self {
+        let words = nodes.div_ceil(64);
+        NodeBits {
+            known: vec![0; words].into_boxed_slice(),
+            value: vec![0; words].into_boxed_slice(),
+        }
+    }
+
+    fn get(&self, node: usize) -> Kept {
+        let (word, bit) = (node / 64, 1u64 << (node % 64));
+        let known = self.known.get(word).is_some_and(|w| w & bit != 0);
+        let value = self.value.get(word).is_some_and(|w| w & bit != 0);
+        match (known, value) {
+            (false, false) => Kept::Unknown,
+            (true, true) => Kept::True,
+            (true, false) => Kept::False,
+            (false, true) => Kept::Errors,
+        }
+    }
+
+    fn set(&mut self, node: usize, kept: Kept) {
+        let (word, bit) = (node / 64, 1u64 << (node % 64));
+        let (known, value) = match kept {
+            Kept::Unknown => (false, false),
+            Kept::True => (true, true),
+            Kept::False => (true, false),
+            Kept::Errors => (false, true),
+        };
+        if let (Some(k), Some(v)) = (self.known.get_mut(word), self.value.get_mut(word)) {
+            *k = if known { *k | bit } else { *k & !bit };
+            *v = if value { *v | bit } else { *v & !bit };
+        }
+    }
+}
+
+/// The results of one kept node WHERE at the nodes tested so far. It starts as a map of the
+/// nodes tested, so a match that reaches a few nodes, such as a seeded one run once per row of
+/// the enclosing query, pays for those nodes only. Once it holds one entry per 32 nodes of the
+/// graph it becomes two bits per node, whose size the tests already made have paid for.
+#[derive(Debug)]
+enum KeptTable {
+    Sparse(FxHashMap<u32, Kept>),
+    Dense(NodeBits),
+}
+
+impl KeptTable {
+    fn get(&self, node: usize) -> Kept {
+        match self {
+            KeptTable::Sparse(map) => u32::try_from(node)
+                .ok()
+                .and_then(|n| map.get(&n).copied())
+                .unwrap_or(Kept::Unknown),
+            KeptTable::Dense(bits) => bits.get(node),
+        }
+    }
+
+    fn set(&mut self, node: usize, kept: Kept, nodes: usize) {
+        if let KeptTable::Sparse(map) = self {
+            if map.len() < (nodes / 32).max(64) {
+                if let Ok(n) = u32::try_from(node) {
+                    map.insert(n, kept);
+                }
+                return;
+            }
+            let mut bits = NodeBits::new(nodes);
+            for (n, k) in map.drain() {
+                bits.set(n as usize, k);
+            }
+            *self = KeptTable::Dense(bits);
+        }
+        if let KeptTable::Dense(bits) = self {
+            bits.set(node, kept);
+        }
+    }
+}
+
+/// The results of the kept node WHERE clauses of one evaluation of a match, per node, by
+/// [`FilterId`]. Each table is made the first time its WHERE is tested.
+#[derive(Debug, Default)]
+pub(crate) struct KeptTests(RefCell<Vec<Option<KeptTable>>>);
 
 /// One evaluation of a graph match: its graph, its WHERE clauses by [`FilterId`], and the row
 /// and context it is evaluated in.
@@ -28,6 +158,75 @@ pub(crate) struct EvalHost<'a, 'o> {
     pub(crate) seed_cache: &'a SeedCache,
     /// Whether the match runs in strict mode, where a MISSING read makes a seed index not exact.
     pub(crate) strict: bool,
+    /// The node WHERE clauses whose results can be kept.
+    pub(crate) node_wheres: &'a NodeWheres,
+    /// Their results so far.
+    pub(crate) kept: KeptTests,
+}
+
+impl EvalHost<'_, '_> {
+    /// Evaluates WHERE `id` with `bindings`, recording its errors in `ctx`: whether it is
+    /// `TRUE`.
+    fn test(&self, id: FilterId, bindings: &MatchBindings<'_, '_>, ctx: &dyn EvalContext) -> bool {
+        let Some(expr) = self.filters.get(id.0 as usize) else {
+            ctx.add_error(EvaluationError::IllegalState(format!(
+                "invalid graph pattern plan: WHERE {} is not in the plan",
+                id.0
+            )));
+            return false;
+        };
+        matches!(expr.evaluate(bindings, ctx).as_ref(), Value::Boolean(true))
+    }
+
+    /// What kept WHERE `id` gives at `node`, bound to `variable`, from its table or by testing
+    /// it once in a context that notes errors. `None` when it records an error at `node`, or
+    /// when the context already holds an error; nothing is recorded then, and the caller
+    /// evaluates it as usual.
+    ///
+    /// Results are kept and read only while the context holds no error, because an expression
+    /// can read that: in strict mode, an operator whose context holds an error gives MISSING.
+    /// So a result kept before the first error is not the one the WHERE gives after it.
+    fn kept_test(&self, id: FilterId, variable: &str, node: GNodeId) -> Option<bool> {
+        if self.ctx.has_errors() {
+            return None;
+        }
+        let index = node.index();
+        let known = {
+            let tables = self.kept.0.borrow();
+            tables
+                .get(id.0 as usize)
+                .and_then(Option::as_ref)
+                .map_or(Kept::Unknown, |table| table.get(index))
+        };
+        match known {
+            Kept::True => return Some(true),
+            Kept::False => return Some(false),
+            Kept::Errors => return None,
+            Kept::Unknown => {}
+        }
+        let quiet = QuietContext {
+            inner: self.ctx,
+            noted: Cell::new(false),
+        };
+        let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
+        bindings.bind(variable, GElemRef::Node(node));
+        let result = self.test(id, &bindings, &quiet);
+        let kept = match (quiet.noted.get(), result) {
+            (true, _) => Kept::Errors,
+            (false, true) => Kept::True,
+            (false, false) => Kept::False,
+        };
+        let mut tables = self.kept.0.borrow_mut();
+        let id = id.0 as usize;
+        if tables.len() <= id {
+            tables.resize_with(id + 1, || None);
+        }
+        let nodes = self.graph.topology().node_count();
+        tables[id]
+            .get_or_insert_with(|| KeptTable::Sparse(FxHashMap::default()))
+            .set(index, kept, nodes);
+        (kept != Kept::Errors).then_some(result)
+    }
 }
 
 impl Debug for EvalHost<'_, '_> {
@@ -58,26 +257,50 @@ impl GraphHost for EvalHost<'_, '_> {
         singles: &[(&str, GElemRef)],
         groups: &[(&str, &[GElemRef])],
     ) -> bool {
-        let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
-        for (name, element) in singles {
-            bindings.bind(name, *element);
-        }
-        for (name, list) in groups {
-            bindings.bind_group(name, list);
-        }
+        // A node bound alone: a WHERE that reads only it gives what it gave at the node
+        // before, if it recorded no error there.
+        let node = match (singles, groups) {
+            ([(name, GElemRef::Node(node))], []) => Some((*name, *node)),
+            _ => None,
+        };
+        // The bindings are built only for a WHERE that is evaluated, so a test answered from
+        // the table builds none.
+        let mut bindings = None;
         filters.iter().all(|id| {
-            let Some(expr) = self.filters.get(id.0 as usize) else {
-                self.ctx.add_error(EvaluationError::IllegalState(format!(
-                    "invalid graph pattern plan: WHERE {} is not in the plan",
-                    id.0
-                )));
-                return false;
-            };
-            matches!(
-                expr.evaluate(&bindings, self.ctx).as_ref(),
-                Value::Boolean(true)
-            )
+            if let Some((name, node)) = node {
+                if self.node_wheres.keeps(*id, name) {
+                    if let Some(result) = self.kept_test(*id, name, node) {
+                        return result;
+                    }
+                }
+            }
+            let bindings = bindings.get_or_insert_with(|| {
+                let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
+                for (name, element) in singles {
+                    bindings.bind(name, *element);
+                }
+                for (name, list) in groups {
+                    bindings.bind_group(name, list);
+                }
+                bindings
+            });
+            self.test(*id, bindings, self.ctx)
         })
+    }
+
+    fn node_where(&self, variable: &str, filters: &[FilterId], node: GNodeId) -> Option<bool> {
+        for id in filters {
+            if !self.node_wheres.keeps(*id, variable) {
+                return None;
+            }
+        }
+        // In order, stopping at the first that is not true, as `filter` does.
+        for id in filters {
+            if !self.kept_test(*id, variable, node)? {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
@@ -104,6 +327,7 @@ mod tests {
     use partiql_catalog::context::SystemContext;
     use partiql_value::datum::DatumTupleRef;
     use partiql_value::{DateTime, GNodeId, GraphBuilder, Tuple};
+    use std::borrow::Cow;
 
     #[test]
     fn a_where_the_plan_does_not_have_is_false_with_an_error() {
@@ -131,6 +355,8 @@ mod tests {
             seeds: &[],
             seed_cache: &SeedCache::default(),
             strict: false,
+            node_wheres: &NodeWheres::default(),
+            kept: KeptTests::default(),
         };
         let x = [("x", GElemRef::Node(GNodeId::new(0)))];
         assert!(!host.filter(&[FilterId(0)], &x, &[]));
@@ -141,5 +367,125 @@ mod tests {
         );
         // No filter at all is true.
         assert!(host.filter(&[], &x, &[]));
+    }
+
+    /// A WHERE that counts its evaluations: true at even nodes, and an error at node 3.
+    #[derive(Debug)]
+    struct Counted(Rc<Cell<usize>>);
+
+    impl EvalExpr for Counted {
+        fn evaluate<'a, 'c, 'o>(
+            &'a self,
+            bindings: &'a dyn RefTupleView<'a, Value>,
+            ctx: &'c dyn EvalContext,
+        ) -> Cow<'o, Value>
+        where
+            'c: 'a,
+            'a: 'o,
+        {
+            let _ = bindings;
+            self.0.set(self.0.get() + 1);
+            let index = NODE.with(Cell::get);
+            if index == 3 {
+                ctx.add_error(EvaluationError::IllegalState("node 3".into()));
+                return Cow::Owned(Value::Missing);
+            }
+            Cow::Owned(Value::Boolean(index.is_multiple_of(2)))
+        }
+    }
+
+    thread_local! {
+        /// The node the test is about to ask about; the expression reads it, not its binding.
+        static NODE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn a_kept_node_where_is_evaluated_once_per_node_until_an_error() {
+        let mut g = GraphBuilder::new();
+        for i in 0..5 {
+            g = g.node(format!("n{i}"), Vec::<String>::new(), None);
+        }
+        let graph = Rc::new(g.build().expect("graph"));
+        let outer = Tuple::new();
+        let outer = DatumTupleRef::Tuple(&outer);
+        let ctx = BasicContext::new(
+            MapBindings::default(),
+            SystemContext {
+                now: DateTime::from_system_now_utc(),
+            },
+        );
+        let calls = Rc::new(Cell::new(0));
+        let filters: Vec<Box<dyn EvalExpr>> = vec![Box::new(Counted(calls.clone()))];
+        let declared = vec!["x".to_string()];
+        let kept = vec![(FilterId(0), vec![BindingsName::CaseSensitive("x".into())])];
+        let node_wheres = NodeWheres::new(1, kept);
+        let host = EvalHost {
+            graph: &graph,
+            declared: &declared,
+            filters: &filters,
+            outer: &outer,
+            ctx: &ctx,
+            seeds: &[],
+            seed_cache: &SeedCache::default(),
+            strict: false,
+            node_wheres: &node_wheres,
+            kept: KeptTests::default(),
+        };
+        let ask = |node: u32, name: &str| {
+            NODE.with(|n| n.set(node as usize));
+            host.filter(
+                &[FilterId(0)],
+                &[(name, GElemRef::Node(GNodeId::new(node)))],
+                &[],
+            )
+        };
+        let once = |node: u32, name: &str| {
+            NODE.with(|n| n.set(node as usize));
+            host.node_where(name, &[FilterId(0)], GNodeId::new(node))
+        };
+        // Each node is evaluated once, however often it is tested.
+        for _ in 0..3 {
+            assert!(ask(0, "x"));
+            assert!(!ask(1, "x"));
+        }
+        assert_eq!(calls.get(), 2);
+        assert_eq!(once(2, "x"), Some(true));
+        assert_eq!(calls.get(), 3);
+        // Another variable is not the one the WHERE reads, so nothing is kept for it.
+        assert_eq!(once(0, "y"), None);
+        assert!(ask(0, "y"));
+        assert_eq!(calls.get(), 4);
+        // At node 3 it records an error: `node_where` records nothing, and `filter` evaluates
+        // it at every test, recording the error each time.
+        assert_eq!(once(3, "x"), None);
+        assert!(!ctx.has_errors());
+        assert!(!ask(3, "x"));
+        assert!(ctx.has_errors());
+        // Once the context holds an error, no kept result is read: every test evaluates.
+        let before = calls.get();
+        assert!(ask(0, "x"));
+        assert!(!ask(3, "x"));
+        assert_eq!(calls.get(), before + 2);
+        assert_eq!(once(0, "x"), None);
+        // `errors` takes the errors: node 3 recorded its error at both of its tests.
+        assert_eq!(ctx.errors().len(), 2);
+    }
+
+    #[test]
+    fn a_kept_table_starts_sparse_and_keeps_every_result_when_it_grows() {
+        let nodes = 10_000;
+        let mut table = KeptTable::Sparse(FxHashMap::default());
+        let kinds = [Kept::True, Kept::False, Kept::Errors];
+        for n in 0..400 {
+            table.set(n * 7, kinds[n % 3], nodes);
+            if n < 312 {
+                assert!(matches!(table, KeptTable::Sparse(_)), "dense at {n}");
+            }
+        }
+        assert!(matches!(table, KeptTable::Dense(_)));
+        for n in 0..400 {
+            assert_eq!(table.get(n * 7), kinds[n % 3], "node {}", n * 7);
+        }
+        assert_eq!(table.get(1), Kept::Unknown);
     }
 }

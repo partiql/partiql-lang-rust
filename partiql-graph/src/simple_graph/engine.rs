@@ -238,6 +238,19 @@ impl GraphAccess<SimpleGraphTypes> for SimpleGraph {
     }
 }
 
+/// Whether [`GraphExpand::expand`] evaluates no WHERE for `step` but its right-hand node's:
+/// none on its edge or the triple.
+fn no_where_but_node(step: &TripleStepMatch<SimpleGraphTypes>) -> bool {
+    let TripleStepMatch {
+        spec: TripleStepFilter { triple, .. },
+        filter,
+        ..
+    } = step;
+    [filter, &triple.e.filter]
+        .into_iter()
+        .all(|f| matches!(f, ValueFilter::Always))
+}
+
 /// Whether [`GraphExpand::expand`] evaluates no WHERE for `step`: none on its edge, its
 /// right-hand node or the triple. It leaves out the label tests, which evaluate nothing. Keep it
 /// in step with the tests `expand` runs on each step it reads.
@@ -413,7 +426,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
         // node's tests are all on `first.spec.triple.rhs`.
         if !matches!(head.spec.label, LabelFilter::Always)
             || !matches!(head.spec.filter, ValueFilter::Always)
-            || !no_where(first)
+            || !no_where_but_node(first)
             || !no_where(second)
             || !matches!(second.spec.triple.rhs.label, LabelFilter::Always)
         {
@@ -448,35 +461,54 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
                 _ => self.index().steps(node, adjacent).len(),
             }
         };
-        // One unit per node, and one per step count read: the work done, not the work of the
-        // paths counted. It is made at once, before any node is read, and a budget it does not
-        // fit stops the count with the budget error.
-        let nodes = self.graph.topology().node_count();
-        let units = nodes.checked_mul(TWO_STEP_COUNT_COST)?;
-        MatchStats::add(&self.stats.nodes_tested, nodes);
-        if let Err(stop) = self.charge(units) {
-            return Some(Err(stop));
-        }
         let middle = &first.spec.triple.rhs;
-        let mut total: usize = 0;
+        let resolver = self.binder.borrow();
+        let variable = resolver.resolve(&first.binders.2 .0);
+        let mut total: Option<usize> = Some(0);
+        // The middle nodes whose WHERE is evaluated: those matching would test, the ones its
+        // label admits that some step reaches.
+        let mut tested: usize = 0;
         for m in self.graph.topology().nodes() {
             // A label test evaluates nothing and charges nothing.
-            if !self.node_matches(&first.binders.2, middle, &m) {
+            if !self.node_label_matches(&first.binders.2, &middle.label, &m) {
                 continue;
             }
             let reached = steps(m, into, &first.spec.triple.e.label);
             if reached == 0 {
                 continue;
             }
-            let from = steps(m, onward, &second.spec.triple.e.label);
-            match reached
-                .checked_mul(from)
-                .and_then(|paths| total.checked_add(paths))
-            {
-                Some(sum) => total = sum,
-                None => return Some(Err(self.too_large())),
+            if let ValueFilter::Filter(exprs) = &middle.filter {
+                tested += 1;
+                // A WHERE the host cannot answer once per node is matched path by path, so that
+                // it records its errors where matching records them. Nothing is charged yet. The
+                // answers so far stay in the host's table, and the matching that follows reads
+                // and charges them as it tests each node. The WHERE is answered before any
+                // charge on purpose: a budget error first would drop the errors matching records
+                // before it reaches that point.
+                if !self.host.node_where(variable, exprs, m)? {
+                    continue;
+                }
             }
+            let from = steps(m, onward, &second.spec.triple.e.label);
+            total = total.and_then(|sum| sum.checked_add(reached.checked_mul(from)?));
         }
+        drop(resolver);
+        // One unit per node, one per step count read, and one WHERE per middle node tested:
+        // the work done, not the work of the paths counted. This charge is not matching's, so
+        // there is no unit of matching to stop at. It is made in one go, after the WHERE has
+        // been answered for every node without recording anything, and a budget it does not
+        // fit stops the count with the budget error.
+        let nodes = self.graph.topology().node_count();
+        let units = nodes
+            .checked_mul(TWO_STEP_COUNT_COST)?
+            .checked_add(tested.checked_mul(self.where_units())?)?;
+        MatchStats::add(&self.stats.nodes_tested, nodes);
+        if let Err(stop) = self.charge(units) {
+            return Some(Err(stop));
+        }
+        let Some(total) = total else {
+            return Some(Err(self.too_large()));
+        };
         Some(Ok(total))
     }
 

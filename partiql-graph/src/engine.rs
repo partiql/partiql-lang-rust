@@ -141,18 +141,23 @@ pub trait GraphExpand<GT: GraphTypes> {
     }
 
     /// The number of paths of `first` then `second` from every node, counted per middle node
-    /// as the product of its two step counts, when nothing but the middle node's label is
-    /// tested: `head` has no label and no WHERE, each step has one direction and a label of
-    /// the graph or none on its edge, no WHERE on its edge, its right-hand node or the triple,
-    /// and the last node has no label. No path is built and no step is read.
+    /// as the product of its two step counts, when nothing but the middle node is tested:
+    /// `head` has no label and no WHERE, each step has one direction and a label of the graph
+    /// or none on its edge, no WHERE on its edge or the triple, and the last node has neither
+    /// a label nor a WHERE. No path is built and no step is read. The middle node may have a
+    /// label, and a WHERE that [`GraphHost::node_where`](crate::GraphHost::node_where) answers
+    /// for every middle node that a step reaches and its label admits. Each of those is tested
+    /// once.
     ///
     /// It charges the work it does, not the work of the paths it counts: one unit per node,
-    /// and one for each of the two step counts it reads per node. It records each node as
-    /// tested. A sum that does not fit in a `usize` stops as too large.
+    /// one for each of the two step counts it reads per node, and the units of one WHERE for
+    /// each middle node whose WHERE it tests. It charges in one go, after the WHERE has been
+    /// answered. It records each node as tested. A sum that does not fit in a `usize` stops as
+    /// too large.
     ///
-    /// `None`, with nothing charged, when something else is tested, or when the charge of
-    /// three units per node does not fit in a `usize`. The caller then matches the steps one
-    /// at a time.
+    /// `None`, with nothing charged, when something else is tested, when the host does not
+    /// answer the middle node's WHERE for a node, or when the charge does not fit in a
+    /// `usize`. The caller then matches the steps one at a time.
     fn count_two_steps(
         &self,
         _head: &NodeMatch<GT>,
