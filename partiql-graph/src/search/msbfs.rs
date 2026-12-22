@@ -16,7 +16,7 @@
 
 use super::{Op, PathProgram, HEAD};
 use crate::engine::{GraphEngine, Stop};
-use crate::plan::{PathMode, SearchKind, SearchPrefix, ValueFilter};
+use crate::plan::{DirectionFilter, PathMode, SearchKind, SearchPrefix, ValueFilter};
 use crate::result::{PathPatternNodes, Slot};
 use crate::types::GraphTypes;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -149,26 +149,74 @@ fn min_edges<GT: GraphTypes>(program: &PathProgram<GT>, enter: usize) -> u64 {
     edges
 }
 
-/// Whether the fast path runs this selective path pattern: a count of 1, every scope
-/// WALK with no WHERE, no `DIFFERENT EDGES`, no variable bound twice, and no repetition that
-/// can match no edge. Then a state sequence is one path binding, and a state's future does
-/// not depend on the path that reached it.
+/// How the fast path runs a selective path pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FastPath {
+    /// A WALK pattern whose states are path-independent.
+    Walk,
+    /// The chain rule: `(a) -[e]->{l,u} (b)` with `l` at most 1 under TRAIL, ACYCLIC, SIMPLE
+    /// or `DIFFERENT EDGES`, searched as a walk. A shortest walk between two different
+    /// vertices repeats no vertex, or a cycle could be cut out of it, so it keeps every mode.
+    /// A shortest closed walk over directed steps is a cycle that repeats no other vertex and
+    /// no edge, so it keeps TRAIL, SIMPLE and `DIFFERENT EDGES`; under ACYCLIC a closed path
+    /// of one edge or more is never a match (SQL/PGQ §10.4 NOTE 120), so `drop_cycles` drops it.
+    Chain { drop_cycles: bool },
+}
+
+/// Whether the fast path runs this selective path pattern, and how: a count of 1, no WHERE on
+/// a group, no variable bound twice, and no repetition that can match no edge. Then a state
+/// sequence is one path binding, and under WALK a state's future does not depend on the path
+/// that reached it. Under a restrictive mode or `DIFFERENT EDGES`, only the chain rule
+/// applies.
 pub(super) fn applies<GT: GraphTypes>(
     program: &PathProgram<GT>,
     prefix: &SearchPrefix,
     different_edges: bool,
-) -> bool {
-    matches!(
+) -> Option<FastPath> {
+    let plain = matches!(
         prefix.kind,
         SearchKind::Any | SearchKind::ShortestPaths | SearchKind::ShortestGroups
     ) && prefix.count.get() == 1
-        && !different_edges
         && program.joined.is_empty()
         && program.groups.iter().all(|g| {
-            g.mode == PathMode::Walk
-                && matches!(g.filter, ValueFilter::Always)
+            matches!(g.filter, ValueFilter::Always)
                 && (g.upper == Some(g.lower) || min_edges(program, g.enter) >= 1)
+        });
+    if !plain {
+        return None;
+    }
+    let root = program.groups[0].mode;
+    let inner_walk = program.groups[1..].iter().all(|g| g.mode == PathMode::Walk);
+    if root == PathMode::Walk && !different_edges && inner_walk {
+        return Some(FastPath::Walk);
+    }
+    // The chain rule: one quantified edge, with a lower bound of at most 1.
+    let edges: Vec<(usize, usize)> = program
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, op)| match op {
+            Op::Edge { step, .. } => Some((pc, *step)),
+            _ => None,
         })
+        .collect();
+    let ([(pc, step)], [_, quantified]) = (edges.as_slice(), program.groups.as_slice()) else {
+        return None;
+    };
+    // The one edge is the body of the one inner group: the argument needs it repeated.
+    let inside = quantified.enter < *pc && *pc < quantified.exit;
+    if !inner_walk || !inside || quantified.lower > 1 {
+        return None;
+    }
+    let directed = matches!(
+        program.steps[*step].spec.dir,
+        DirectionFilter::L | DirectionFilter::R
+    );
+    let acyclic = root == PathMode::Acyclic;
+    // Over undirected steps, a shortest closed walk can take one edge there and back.
+    (acyclic || directed).then_some(FastPath::Chain {
+        drop_cycles: acyclic,
+    })
 }
 
 /// One state reached by node-only moves, with the named slots bound on the way.
@@ -540,16 +588,20 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     program: &PathProgram<GT>,
     graph: &G,
     kind: SearchKind,
+    fast: FastPath,
     heads: &[GT::NodeId],
     targets: Option<&FxHashSet<GT::NodeId>>,
 ) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
     let mut rows = vec![];
     if heads.len() <= NARROW_LANES {
         batch::<GT, G, u64>(program, graph, kind, heads, targets, &mut rows)?;
-        return Ok(rows);
+    } else {
+        for sources in heads.chunks(LANES) {
+            batch::<GT, G, Wide>(program, graph, kind, sources, targets, &mut rows)?;
+        }
     }
-    for sources in heads.chunks(LANES) {
-        batch::<GT, G, Wide>(program, graph, kind, sources, targets, &mut rows)?;
+    if fast == (FastPath::Chain { drop_cycles: true }) {
+        rows.retain(|row| row.tail.last().is_none_or(|(_, last)| *last != row.head));
     }
     Ok(rows)
 }
