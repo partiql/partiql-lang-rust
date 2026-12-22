@@ -2,11 +2,10 @@ use crate::arena::{Arena, SlotId};
 use crate::cast;
 use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
+use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::overlaps;
 use crate::value::{value_get_field_ref, variant, ValueOwned, ValueRef};
-use partiql_logical::{
-    CallExpr, CallName, DBRef, Lit, PathComponent, SubQueryExpr, ValueExpr, VarRefType,
-};
+use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
@@ -91,6 +90,12 @@ pub enum Expr {
     Between(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `p1 OVERLAPS p2` (see `overlaps`).
     Overlaps(Box<Expr>, Box<Expr>),
+    /// A graph function or predicate of the current graph match.
+    GraphCall(Box<GraphCallCode>),
+    /// A path step from a graph element's payload, as `partiql-eval` takes it: the name
+    /// matches by its case rule, and in strict mode a step that finds no value in anything but
+    /// NULL is an error.
+    PropertyStep(Box<Expr>, BindingsName<'static>),
 }
 
 impl Expr {
@@ -98,7 +103,7 @@ impl Expr {
     pub(crate) fn for_each_subquery(&self, f: &mut dyn FnMut(u32)) {
         match self {
             Expr::Subquery { id, .. } => f(*id),
-            Expr::Literal(_) | Expr::SlotRef(_) => {}
+            Expr::Literal(_) | Expr::SlotRef(_) | Expr::GraphCall(_) => {}
             Expr::Like { value, .. } => value.for_each_subquery(f),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
@@ -122,6 +127,7 @@ impl Expr {
             | Expr::Neg(e)
             | Expr::Pos(e)
             | Expr::GetField(e, _)
+            | Expr::PropertyStep(e, _)
             | Expr::CollToScalar(e)
             | Expr::IsNull(e)
             | Expr::IsMissing(e)
@@ -475,6 +481,15 @@ pub enum Inst {
     /// MISSING; otherwise a NULL index is NULL and a MISSING one MISSING. A position outside
     /// the list, an index that is no integer, or a base that is no list (a bag has no
     /// positions) is MISSING, or in strict mode an error.
+    /// `dst = base.key`, with `key_idx` matched exactly when `exact`, else ignoring case. In
+    /// strict mode a step that finds no value is an error unless `base` is NULL.
+    PropertyStep {
+        dst: SlotId,
+        base: SlotId,
+        key_idx: u16,
+        exact: bool,
+        strict: bool,
+    },
     GetIndex {
         dst: u16,
         base: u16,
@@ -733,6 +748,25 @@ pub enum Inst {
 
     // === Register Operations ===
     /// Copy the value in `src` to `dst`.
+    /// Match the graph in `src` with graph match `site` of the program, into `dst`: the bag
+    /// of its rows, or MISSING or NULL for a value that is no graph.
+    GraphMatch {
+        site: u16,
+        src: SlotId,
+        dst: SlotId,
+    },
+    /// The list of group aggregate `site`'s argument for each element of its group, into `dst`.
+    GraphGroup {
+        site: u16,
+        dst: SlotId,
+    },
+    /// Graph function `call` of the current match, into `dst`.
+    GraphCall {
+        call: u16,
+        dst: SlotId,
+    },
+    /// End a routine that a graph instruction runs.
+    GraphYield,
     Copy {
         dst: u16,
         src: u16,
@@ -883,6 +917,8 @@ pub struct Program {
     pub reg_count: u16,
     #[allow(dead_code)]
     pub slot_count: u16,
+    /// The graph matches, group aggregates and graph functions the program runs.
+    pub(crate) graph: GraphCode,
 }
 
 // Safety: Program is Sync despite containing an Arena because:
@@ -915,6 +951,7 @@ impl Clone for Program {
             keys: self.keys.clone(),
             reg_count: self.reg_count,
             slot_count: self.slot_count,
+            graph: self.graph.clone(),
         }
     }
 }
@@ -930,6 +967,7 @@ impl Program {
             keys: Vec::new(),
             reg_count: 0,
             slot_count: 0,
+            graph: GraphCode::default(),
         }
     }
 
@@ -947,7 +985,7 @@ impl Program {
         fn_decimal: fn(u16, u16, u16) -> Inst,
         arena: &'a Arena,
         regs: &mut [ValueRef<'a>],
-        udf: Option<&'a dyn UdfRegistry>,
+        udf: Option<&dyn UdfRegistry>,
     ) -> Result<()> {
         let av = regs[lhs as usize];
         let bv = regs[rhs as usize];
@@ -1051,7 +1089,7 @@ impl Program {
         rhs_cast: u16,
         arena: &'a Arena,
         regs: &mut [ValueRef<'a>],
-        udf: Option<&'a dyn UdfRegistry>,
+        udf: Option<&dyn UdfRegistry>,
     ) -> Result<()> {
         let av = regs[lhs as usize];
         let bv = regs[rhs as usize];
@@ -1145,7 +1183,7 @@ impl Program {
         inst: &Inst,
         arena: &'a Arena,
         regs: &mut [ValueRef<'a>],
-        udf: Option<&'a dyn UdfRegistry>,
+        udf: Option<&dyn UdfRegistry>,
     ) -> Result<()> {
         let Some(operands) = ValueOperands::of(inst) else {
             return self.eval_decoded(inst, arena, regs, udf);
@@ -1173,7 +1211,7 @@ impl Program {
         inst: &Inst,
         arena: &'a Arena,
         regs: &mut [ValueRef<'a>],
-        udf: Option<&'a dyn UdfRegistry>,
+        udf: Option<&dyn UdfRegistry>,
     ) -> Result<()> {
         match inst {
             Inst::LoadConst { dst, const_idx } => {
@@ -1706,6 +1744,44 @@ impl Program {
                     .ok_or_else(|| EngineError::IllegalState("invalid key index".to_string()))?;
                 regs[*dst as usize] = value_get_field_ref(regs[*base as usize], key);
             }
+            Inst::PropertyStep {
+                dst,
+                base,
+                key_idx,
+                exact,
+                strict,
+            } => {
+                let key = self
+                    .keys
+                    .get(*key_idx as usize)
+                    .ok_or_else(|| EngineError::IllegalState("invalid key index".to_string()))?;
+                let base = regs[*base as usize];
+                let found = match base {
+                    ValueRef::Tuple(t) => t
+                        .fields
+                        .iter()
+                        .find(|f| match exact {
+                            true => f.name == key,
+                            false => f.name.eq_ignore_ascii_case(key),
+                        })
+                        .map(|f| f.value),
+                    _ => None,
+                };
+                regs[*dst as usize] = match found {
+                    Some(value) => value,
+                    None if *strict && !matches!(base, ValueRef::Null) => {
+                        let step = match exact {
+                            true => format!(".\"{key}\""),
+                            false => format!(".{key}"),
+                        };
+                        return Err(EngineError::IllegalState(format!(
+                            "path step `{step}` found no value in a value of type `{}`",
+                            compare::type_name(&base)
+                        )));
+                    }
+                    None => ValueRef::Missing,
+                };
+            }
             Inst::GetIndex {
                 dst,
                 base,
@@ -1894,7 +1970,11 @@ impl Program {
             | Inst::Return { .. }
             | Inst::Copy { .. }
             | Inst::SorterNewGroup { .. }
-            | Inst::SorterGroupBag { .. } => {
+            | Inst::SorterGroupBag { .. }
+            | Inst::GraphMatch { .. }
+            | Inst::GraphGroup { .. }
+            | Inst::GraphCall { .. }
+            | Inst::GraphYield => {
                 return Err(EngineError::IllegalState(
                     "relational instruction encountered in scalar eval_inst".to_string(),
                 ));
@@ -1919,7 +1999,7 @@ impl Program {
         &self,
         arena: &'a Arena,
         regs: &mut [ValueRef<'a>],
-        udf: Option<&'a dyn UdfRegistry>,
+        udf: Option<&dyn UdfRegistry>,
     ) -> Result<()> {
         for inst in &self.insts {
             self.eval_inst(inst, arena, regs, udf)?
@@ -1944,6 +2024,11 @@ pub trait SlotResolver {
         alias: &BindingsName<'_>,
         field: &BindingsName<'_>,
     ) -> Option<SlotId>;
+    /// Whether `name` resolves to a variable of a graph match, whose payload a path steps
+    /// into as `partiql-eval` does.
+    fn is_graph_var(&self, _name: &BindingsName<'_>) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -1962,6 +2047,8 @@ pub struct ProgramBuilder {
     pub(crate) subqueries_run: bool,
     /// Strict mode: an operator given values it can't take fails, rather than giving MISSING.
     pub(crate) strict: bool,
+    /// The graph matches, group aggregates and graph functions the program runs.
+    pub(crate) graph: GraphCode,
 }
 
 impl ProgramBuilder {
@@ -1976,6 +2063,7 @@ impl ProgramBuilder {
             slot_count,
             subqueries_run: false,
             strict: false,
+            graph: GraphCode::default(),
         }
     }
 
@@ -2028,6 +2116,7 @@ impl ProgramBuilder {
             keys: self.keys,
             reg_count: self.reg_count.max(self.next_reg),
             slot_count: self.slot_count,
+            graph: self.graph,
         }
     }
 
@@ -2283,6 +2372,24 @@ impl ExprCompiler<'_> {
                 });
                 Ok(dst)
             }
+            Expr::PropertyStep(base, name) => {
+                let base = self.compile_expr(base)?;
+                let dst = self.builder.alloc_reg()?;
+                let (key, exact) = match name {
+                    BindingsName::CaseSensitive(s) => (s.to_string(), true),
+                    other => (bindings_name_to_string(other), false),
+                };
+                let key_idx = self.builder.intern_key(key)?;
+                let strict = self.builder.strict;
+                self.builder.insts.push(Inst::PropertyStep {
+                    dst,
+                    base,
+                    key_idx,
+                    exact,
+                    strict,
+                });
+                Ok(dst)
+            }
             Expr::Index(base, index) => {
                 let (base, index) = (self.compile_expr(base)?, self.compile_expr(index)?);
                 let dst = self.builder.alloc_reg()?;
@@ -2504,6 +2611,13 @@ impl ExprCompiler<'_> {
                 });
                 Ok(dst)
             }
+            Expr::GraphCall(code) => {
+                let call = count_u16(self.builder.graph.calls.len(), "graph functions")?;
+                self.builder.graph.calls.push((**code).clone());
+                let dst = self.builder.alloc_reg()?;
+                self.builder.insts.push(Inst::GraphCall { call, dst });
+                Ok(dst)
+            }
         }
     }
 
@@ -2515,7 +2629,7 @@ impl ExprCompiler<'_> {
 }
 
 /// Subqueries already lowered, by the address of their node in the expression being lowered.
-pub(crate) type LoweredSubqueries = FxHashMap<*const SubQueryExpr, Expr>;
+pub(crate) type LoweredSubqueries = FxHashMap<*const (), Expr>;
 
 /// The catalog object `expr` names, if it is a name of one: a `DBRef`, or a global name (as a
 /// planner without the catalog's schema writes one).
@@ -2538,6 +2652,17 @@ pub struct LogicalExprCompiler<'a, R: SlotResolver> {
     resolver: &'a R,
     subqueries: Option<&'a LoweredSubqueries>,
     globals: Option<&'a LoweredGlobals>,
+    graph: Option<GraphCallScope>,
+}
+
+/// The innermost graph match around an expression, whose variables graph functions read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GraphCallScope {
+    /// How many graph matches it is inside.
+    pub(crate) depth: u16,
+    /// How many of its variables are element variables, and how many with its path variables.
+    pub(crate) elements: usize,
+    pub(crate) total: usize,
 }
 
 impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
@@ -2546,7 +2671,65 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             resolver,
             subqueries: None,
             globals: None,
+            graph: None,
         }
+    }
+
+    /// Lower graph functions to read the variables of the graph match `graph`.
+    pub(crate) fn with_graph(mut self, graph: Option<GraphCallScope>) -> Self {
+        self.graph = graph;
+        self
+    }
+
+    /// Whether `expr` reads a graph element variable.
+    fn is_graph_element(&self, expr: &ValueExpr) -> bool {
+        match expr {
+            ValueExpr::VarRef(_, VarRefType::GraphElement) => true,
+            ValueExpr::VarRef(name, VarRefType::Local) => self.resolver.is_graph_var(name),
+            _ => false,
+        }
+    }
+
+    /// A graph function or predicate of the current match.
+    fn lower_graph_call(&self, call: &partiql_logical::GraphElementCallExpr) -> Result<Expr> {
+        use partiql_graph::element::ElementFn;
+        use partiql_logical::GraphElementFn as F;
+        let Some(scope) = self.graph else {
+            return Err(EngineError::InvalidPlan(
+                "a graph function outside a graph match".to_string(),
+            ));
+        };
+        partiql_graph::lower::check_element_args(call, Some((scope.elements, scope.total)))
+            .map_err(crate::lower_ir::lower_error)?;
+        let func = match &call.func {
+            F::PathLength => GraphFunc::PathLength,
+            F::ElementId => GraphFunc::Element(ElementFn::ElementId, None),
+            F::Same => GraphFunc::Element(ElementFn::Same, None),
+            F::AllDifferent => GraphFunc::Element(ElementFn::AllDifferent, None),
+            F::PropertyExists(name) => {
+                GraphFunc::Element(ElementFn::PropertyExists, Some(name.clone()))
+            }
+            F::IsLabeled(label) => GraphFunc::Element(
+                ElementFn::IsLabeled(
+                    partiql_graph::lower::label_filter(label)
+                        .map_err(crate::lower_ir::lower_error)?,
+                ),
+                None,
+            ),
+            F::IsDirected => GraphFunc::Element(ElementFn::IsDirected, None),
+            F::IsSourceOf => GraphFunc::Element(ElementFn::IsSourceOf, None),
+            F::IsDestinationOf => GraphFunc::Element(ElementFn::IsDestinationOf, None),
+            other => return Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
+        };
+        Ok(Expr::GraphCall(Box::new(GraphCallCode {
+            depth: scope.depth,
+            func,
+            args: call
+                .args
+                .iter()
+                .map(|a| (a.name.clone(), a.index))
+                .collect(),
+        })))
     }
 
     /// Lower each subquery of the expression to its entry in `subqueries`.
@@ -2640,6 +2823,18 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 }
                 Err(EngineError::UnsupportedExpr("dynamic lookup".to_string()))
             }
+            // A property of a graph element: each key step as `partiql-eval` takes it
+            ValueExpr::Path(base, components) if self.is_graph_element(base) => components
+                .iter()
+                .try_fold(
+                    self.lower_expr(base)?,
+                    |current, component| match component {
+                        PathComponent::Key(name) => {
+                            Ok(Expr::PropertyStep(current.into(), name.clone()))
+                        }
+                        _ => self.path_tail(current, std::slice::from_ref(component)),
+                    },
+                ),
             ValueExpr::Path(base, components) => {
                 // `alias.field` the scan of `alias` projected into its own slot
                 if let (ValueExpr::VarRef(alias, _), Some(PathComponent::Key(field))) =
@@ -2800,7 +2995,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             }
             ValueExpr::SubQueryExpr(sub_query_expr) => self
                 .subqueries
-                .and_then(|lowered| lowered.get(&std::ptr::from_ref(sub_query_expr)))
+                .and_then(|lowered| lowered.get(&std::ptr::from_ref(sub_query_expr).cast()))
                 .cloned()
                 .ok_or_else(|| EngineError::UnsupportedExpr(format!("{:?}", *expr))),
             ValueExpr::SimpleCase(_simple_case) => {
@@ -2872,9 +3067,20 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Expr::Coalesce(exprs))
             }
-            ValueExpr::GraphMatch(_graph_match_expr) => {
-                Err(EngineError::UnsupportedExpr(format!("{:?}", *expr)))
-            }
+            // Lowered before the expression, as subqueries are
+            ValueExpr::GraphMatch(graph) => self
+                .subqueries
+                .and_then(|lowered| lowered.get(&std::ptr::from_ref(&**graph).cast()))
+                .cloned()
+                .ok_or_else(|| EngineError::UnsupportedExpr("a graph match".to_string())),
+            ValueExpr::GraphGroup(group) => self
+                .subqueries
+                .and_then(|lowered| lowered.get(&std::ptr::from_ref(&**group).cast()))
+                .cloned()
+                .ok_or_else(|| {
+                    EngineError::UnsupportedExpr("an aggregate over a group variable".to_string())
+                }),
+            ValueExpr::GraphElementCall(call) => self.lower_graph_call(call),
             // TODO: when this lowers `ValueExpr::Json`, call `JsonExpr::validate` on a plan that partiql-logical-planner
             // didn't build, as for the legacy engine.
             _ => Err(EngineError::UnsupportedExpr(format!("{:?}", *expr))),
@@ -3086,7 +3292,9 @@ impl ValueOperands {
             | Inst::CastValue { dst, src, .. }
             | Inst::CoerceToTuple { dst, src, .. } => ops(Some(dst), &[src]),
             Inst::Cast { dst, from, .. } => ops(Some(dst), &[from]),
-            Inst::GetField { dst, base, .. } => ops(Some(dst), &[base]),
+            Inst::GetField { dst, base, .. } | Inst::PropertyStep { dst, base, .. } => {
+                ops(Some(dst), &[base])
+            }
             Inst::GetIndex {
                 dst, base, index, ..
             } => ops(Some(dst), &[base, index]),

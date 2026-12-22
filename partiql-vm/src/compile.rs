@@ -23,11 +23,13 @@
 
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
-use crate::error::{EngineError, Result};
+use crate::error::{count_u16, EngineError, Result};
 use crate::expr::{Expr, Inst, Program, ProgramBuilder};
+use crate::graph_match::{GraphSiteCode, GroupSiteCode, Routine, SiteOutput};
 use crate::lower_ir::{
-    self, Aggregate, Collect, Cond, Distinct, Filter, Join, JoinType, Limit, Op, Open, Output,
-    Project, Query, Root, ScanLoop, SetOp, SetOpKind, Sort, Subquery, SubqueryBody,
+    self, Aggregate, Collect, Cond, Distinct, Filter, GraphSite, GroupSite, Join, JoinType, Limit,
+    Op, Open, Output, Project, Query, Root, ScanLoop, SetOp, SetOpKind, Sort, Subquery,
+    SubqueryBody,
 };
 use crate::plan::{CompiledPlan, EvaluationMode};
 use crate::value::ValueOwned;
@@ -95,6 +97,9 @@ struct Asm {
     labels: Vec<Option<(usize, u32)>>,
     /// Jumps to resolve: (routine, offset, target).
     fixups: Vec<(usize, usize, Label)>,
+    /// The labels whose addresses the program keeps, for the routines graph instructions
+    /// run. A graph routine's `entry` is an index into this until the program is finished.
+    exports: Vec<Label>,
 }
 
 impl Asm {
@@ -106,7 +111,16 @@ impl Asm {
             others_len: 0,
             labels: vec![],
             fixups: vec![],
+            exports: vec![],
         }
+    }
+
+    /// Keep `label`'s address in the program: the index to read it at.
+    fn export(&mut self, label: Label) -> Result<u32> {
+        let index = u32::try_from(self.exports.len())
+            .map_err(|_| EngineError::TooLarge("graph routines"))?;
+        self.exports.push(label);
+        Ok(index)
     }
 
     fn label(&mut self) -> Label {
@@ -220,6 +234,18 @@ impl Asm {
                 | Inst::SorterNext { target: t, .. } => *t = addr,
                 other => unreachable!("not a jump: {other:?}"),
             }
+        }
+        // Each graph routine's entry was the index of its exported label
+        let exported: Vec<u32> = self.exports.iter().map(|&label| address(label)).collect();
+        let entry = |routine: &mut Routine| routine.entry = exported[routine.entry as usize];
+        for site in &mut self.b.graph.sites {
+            site.filters.iter_mut().for_each(entry);
+            if let SiteOutput::Columns { routine, .. } = &mut site.output {
+                entry(routine);
+            }
+        }
+        for group in &mut self.b.graph.groups {
+            entry(&mut group.routine);
         }
         self.b.insts = insts;
         self.b.build()
@@ -1002,6 +1028,8 @@ impl<'q> Emitter<'q> {
         self.asm.push(Inst::ScratchEnter);
         match &subquery.body {
             SubqueryBody::Rows(collect) => self.emit_collect(collect, subquery.dst)?,
+            SubqueryBody::Graph(site) => self.emit_graph_site(site, subquery.dst)?,
+            SubqueryBody::Group(group) => self.emit_graph_group(group, subquery.dst)?,
             &SubqueryBody::Value {
                 cursor,
                 sorter: sorter_id,
@@ -1049,6 +1077,103 @@ impl<'q> Emitter<'q> {
         });
         self.asm.resume(caller);
         Ok(entry)
+    }
+
+    /// A routine that a graph instruction runs in a nested run of the dispatch loop: `body`,
+    /// then `GraphYield`. Returns the index of its exported entry.
+    fn emit_graph_routine(
+        &mut self,
+        body: &mut dyn FnMut(&mut Emitter<'q>) -> Result<()>,
+    ) -> Result<u32> {
+        let entry = self.asm.label();
+        let caller = self.asm.begin_routine(entry);
+        body(self)?;
+        self.asm.push(Inst::GraphYield);
+        self.asm.resume(caller);
+        self.asm.export(entry)
+    }
+
+    /// A graph match into `dst`: its graph is evaluated, then `GraphMatch` runs the matcher,
+    /// which runs the routine of each WHERE as it tests a candidate, and the routine of the
+    /// columns once per match:
+    /// ```text
+    ///         <graph> → src; GraphMatch site, src → dst
+    ///  WHERE: <expr> → pred; GraphYield           (one routine per WHERE expression)
+    ///   COLS: <column> → reg, ...; GraphYield
+    /// ```
+    fn emit_graph_site(&mut self, site: &'q GraphSite, dst: SlotId) -> Result<()> {
+        self.emit_expr(&site.graph, site.src)?;
+        let mut filters = Vec::with_capacity(site.filters.len());
+        for (expr, pred) in &site.filters {
+            let entry = self.emit_graph_routine(&mut |e| e.emit_expr(expr, *pred))?;
+            filters.push(Routine {
+                entry,
+                result: *pred,
+            });
+        }
+        let output = match &site.columns {
+            None if site.count => SiteOutput::Count,
+            None => SiteOutput::Payloads,
+            Some(columns) => {
+                let entry = self.emit_graph_routine(&mut |e| {
+                    for (_, expr, reg) in columns {
+                        e.emit_expr(expr, *reg)?;
+                    }
+                    Ok(())
+                })?;
+                SiteOutput::Columns {
+                    routine: Routine {
+                        entry,
+                        result: site.src,
+                    },
+                    columns: columns
+                        .iter()
+                        .map(|(name, _, reg)| (name.clone(), *reg))
+                        .collect(),
+                }
+            }
+        };
+        let var_regs = site
+            .var_regs
+            .iter()
+            .zip(site.read.iter())
+            .map(|(&reg, read)| read.get().then_some(reg))
+            .collect();
+        let index = count_u16(self.asm.b.graph.sites.len(), "graph matches")?;
+        self.asm.b.graph.sites.push(GraphSiteCode {
+            plan: site.plan.clone(),
+            filters,
+            output,
+            declared: site.declared.clone(),
+            var_regs,
+            paths: site.paths.clone(),
+            depth: site.depth,
+        });
+        self.asm.push(Inst::GraphMatch {
+            site: index,
+            src: site.src,
+            dst,
+        });
+        Ok(())
+    }
+
+    /// An aggregate's argument over a group variable, into `dst`: `GraphGroup` runs the
+    /// routine of the argument once per element of the group.
+    fn emit_graph_group(&mut self, group: &'q GroupSite, dst: SlotId) -> Result<()> {
+        let entry = self.emit_graph_routine(&mut |e| e.emit_expr(&group.element, group.value))?;
+        let index = count_u16(self.asm.b.graph.groups.len(), "group aggregates")?;
+        self.asm.b.graph.groups.push(GroupSiteCode {
+            depth: group.depth,
+            var: group.var,
+            name: group.name.clone(),
+            var_reg: group.read[group.var].get().then_some(group.var_reg),
+            routine: Routine {
+                entry,
+                result: group.value,
+            },
+        });
+        self.asm.push(Inst::GraphGroup { site: index, dst });
+        Ok(())
     }
 
     /// The collection of `collect`'s rows, into `dst`.

@@ -32,6 +32,9 @@ partiql-value = { path = "../partiql-value", features = ["test-support"] }
 partiql-logical = { path = "../partiql-logical" }
 partiql-logical-planner = { path = "../partiql-logical-planner" }
 partiql-eval = { path = "../partiql-eval" }
+partiql-vm = { path = "../partiql-vm" }
+partiql-types = { path = "../partiql-types" }
+indexmap = "2"
 partiql-graph = { path = "../partiql-graph", features = ["test-support"] }
 partiql-extension-value-functions = { path = "../extension/partiql-extension-value-functions" }
 partiql-extension-ion = { path = "../extension/partiql-extension-ion" }

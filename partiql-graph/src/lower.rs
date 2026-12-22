@@ -6,7 +6,10 @@ use crate::plan::{self as physical, FilterId, ValueFilter};
 use crate::string_graph::StringGraphTypes;
 use partiql_common::{MAX_GRAPH_GROUP_DEPTH, MAX_GRAPH_QUANTIFIER_BOUND};
 use partiql_logical as logical;
-use partiql_logical::ValueExpr;
+use partiql_logical::{
+    AggFunc, BindingsOp, GraphMatchExpr, GraphMatchOutput, GroupingStrategy, PathComponent,
+    SetQuantifier, ValueExpr, VarRefType,
+};
 use thiserror::Error;
 
 /// Why a graph pattern did not lower. Each text is the one `partiql-eval` reports.
@@ -468,5 +471,118 @@ pub fn function_name(func: &logical::GraphElementFn) -> &'static str {
         logical::GraphElementFn::IsDestinationOf => "IS DESTINATION OF",
         logical::GraphElementFn::PathLength => "PATH_LENGTH",
         _ => "a graph function",
+    }
+}
+
+/// The graph match `scan` scans, and the name of each `COUNT` of `group`, when the rows of
+/// `group` over `scan` are only counted, so an engine may count the matches without building
+/// them: `scan` scans a `GRAPH_TABLE` with no `AT` whose columns cannot fail
+/// ([`column_cannot_fail`]), and `group` has no keys and no `GROUP AS`, and only `COUNT`
+/// aggregates of literals that are not NULL or MISSING. Such columns raise no error and do no
+/// work, so not building them changes nothing but the time.
+pub fn counted_graph_match<'p>(
+    scan: &'p BindingsOp,
+    group: &BindingsOp,
+    strict: bool,
+) -> Option<(&'p GraphMatchExpr, Vec<String>)> {
+    let BindingsOp::Scan(logical::Scan {
+        expr: ValueExpr::GraphMatch(graph_match),
+        at_key: None,
+        ..
+    }) = scan
+    else {
+        return None;
+    };
+    let GraphMatchOutput::Columns(columns) = &graph_match.output else {
+        return None;
+    };
+    let elements = graph_match
+        .variables
+        .len()
+        .saturating_sub(graph_match.paths.len());
+    let singletons = no_groups(&graph_match.pattern);
+    if !columns
+        .iter()
+        .all(|c| column_cannot_fail(&c.expr, strict, elements, singletons))
+    {
+        return None;
+    }
+    let BindingsOp::GroupBy(logical::GroupBy {
+        strategy: GroupingStrategy::GroupFull,
+        exprs,
+        aggregate_exprs,
+        group_as_alias: None,
+    }) = group
+    else {
+        return None;
+    };
+    let counts_rows = |a: &logical::AggregateExpression| {
+        a.func == AggFunc::AggCount
+            && a.setq == SetQuantifier::All
+            && matches!(&a.expr, ValueExpr::Lit(lit)
+                if !matches!(lit.as_ref(), logical::Lit::Null | logical::Lit::Missing))
+    };
+    if !exprs.is_empty() || aggregate_exprs.is_empty() || !aggregate_exprs.iter().all(counts_rows) {
+        return None;
+    }
+    let names = aggregate_exprs.iter().map(|a| a.name.to_string()).collect();
+    Some((graph_match, names))
+}
+
+/// Whether evaluating `expr` as a `GRAPH_TABLE` column records no error and does no work, so a
+/// count that does not evaluate it records and charges what building the rows does.
+/// `elements` is the number of element variables, and `singletons` whether each is bound to
+/// one element in every match.
+///
+/// The columns are literals, and `ELEMENT_ID`, `IS LABELED` and
+/// `PROPERTY_EXISTS` of one element variable when every variable is a singleton. In
+/// permissive mode a property read `v.key`, with keys and indexes only, is one too: a path step
+/// that finds no value gives MISSING with no error. In strict mode it is an error .
+pub fn column_cannot_fail(
+    expr: &ValueExpr,
+    strict: bool,
+    elements: usize,
+    singletons: bool,
+) -> bool {
+    match expr {
+        ValueExpr::Lit(_) => true,
+        ValueExpr::Path(base, steps) => {
+            !strict
+                && matches!(
+                    base.as_ref(),
+                    ValueExpr::VarRef(_, VarRefType::GraphElement)
+                )
+                && steps
+                    .iter()
+                    .all(|s| matches!(s, PathComponent::Key(_) | PathComponent::Index(_)))
+        }
+        ValueExpr::GraphElementCall(call) => {
+            singletons
+                && matches!(
+                    call.func,
+                    logical::GraphElementFn::ElementId
+                        | logical::GraphElementFn::IsLabeled(_)
+                        | logical::GraphElementFn::PropertyExists(_)
+                )
+                && element_args(call, elements)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `call` takes one argument, an element variable, so that it finds its element or an
+/// unbound variable (NULL) and never a group or a path, which are errors.
+pub fn element_args(call: &logical::GraphElementCallExpr, elements: usize) -> bool {
+    matches!(call.args.as_slice(), [arg] if arg.index < elements)
+}
+
+/// Whether `pattern` has no quantified or parenthesized part, so that each of its element
+/// variables binds one element in every match. Planning rejects `?` and path unions.
+pub fn no_groups(pattern: &logical::graph::PathPatternMatch) -> bool {
+    use logical::graph::PathPatternMatch as P;
+    match pattern {
+        P::Node(_) | P::Match(_) | P::Concat(..) => true,
+        P::Graph(g) => g.patterns.iter().all(no_groups),
+        _ => false,
     }
 }

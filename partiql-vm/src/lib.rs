@@ -11,6 +11,7 @@ mod compile;
 mod error;
 mod expr;
 mod field_resolver;
+mod graph_match;
 mod hash_table;
 mod lower_ir;
 mod overlaps;

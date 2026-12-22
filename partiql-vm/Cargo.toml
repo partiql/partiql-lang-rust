@@ -23,6 +23,7 @@ bench = false
 
 [dependencies]
 partiql-common = { path = "../partiql-common" }
+partiql-graph = { path = "../partiql-graph" }
 partiql-logical = { path = "../partiql-logical" }
 partiql-value = { path = "../partiql-value" }
 ordered-float = "5"

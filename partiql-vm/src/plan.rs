@@ -12,6 +12,19 @@ use crate::hash_table::HashTable;
 use crate::source::RegisterWriter;
 use crate::source::{DataSourceImpl, InlineDataSource, ScanLayout};
 use crate::value::{value_ref_to_owned, variant, RegisterReader, Shape, ValueOwned, ValueRef};
+use graph_run::{as_static, GraphFrame};
+use partiql_graph::GraphWork;
+use std::rc::Rc;
+
+mod graph_run;
+
+/// Where a run of the dispatch loop stopped.
+pub(super) enum Exit {
+    /// At `EmitRow`, with a result row in the output registers.
+    Row,
+    /// At the `GraphYield` that ends a graph routine.
+    Yield,
+}
 
 /// Unique identifier for a scan operation within a compiled plan.
 ///
@@ -401,6 +414,14 @@ pub struct PartiQLVM {
     /// The scratch bank's floor in each running subquery, innermost last: `NextRow` rewinds
     /// the bank to the innermost, not past it.
     scratch_floors: Vec<ArenaMark>,
+    /// The variables of each graph match being run, innermost last.
+    graph_frames: Vec<GraphFrame>,
+    /// The work of every graph match of one run, against one limit, as in `partiql-eval`.
+    graph_work: Rc<GraphWork>,
+    max_graph_bindings: usize,
+    /// The first of the banks of graph matches (one each, for its rows), then of group
+    /// aggregates (one each, for its lists).
+    graph_banks: usize,
 }
 
 impl PartiQLVM {
@@ -440,6 +461,12 @@ impl PartiQLVM {
             hash_tables.push(HashTable::new(banks.len()));
             banks.push(Arena::new(16384));
         }
+        let graph_banks = banks.len();
+        let graph = &compiled.program.graph;
+        for _ in 0..graph.sites.len() + graph.groups.len() {
+            banks.push(Arena::new(4096));
+        }
+        let max_graph_bindings = exec_context.max_graph_bindings();
 
         let mut vm = PartiQLVM {
             compiled,
@@ -456,6 +483,10 @@ impl PartiQLVM {
             source_open: Vec::new(),
             positions: Vec::new(),
             scratch_floors: Vec::new(),
+            graph_frames: Vec::new(),
+            graph_work: Rc::new(GraphWork::new(max_graph_bindings)),
+            max_graph_bindings,
+            graph_banks,
         };
         vm.reset_cursor_state();
 
@@ -568,7 +599,15 @@ impl PartiQLVM {
             *reg = ValueRef::Missing;
         }
         self.reset_cursor_state();
+        self.graph_frames.clear();
+        self.graph_work = Rc::new(GraphWork::new(self.max_graph_bindings));
         Ok(ExecutionResult::Query(QueryIterator::new(self)))
+    }
+
+    /// The work the graph matches of the last run have done, as `partiql-eval` counts it
+    /// (`max_graph_bindings`).
+    pub fn graph_work_used(&self) -> usize {
+        self.graph_work.used()
     }
 
     /// Update the ExecutionContext for this VM.
@@ -583,6 +622,7 @@ impl PartiQLVM {
             *cursor = None;
         }
         self.table_functions = exec_context.table_functions().clone();
+        self.max_graph_bindings = exec_context.max_graph_bindings();
         self.bind_cursors(exec_context)?;
         self.reset_cursor_state();
         self.ip = 0;
@@ -626,18 +666,45 @@ impl<'vm> QueryIterator<'vm> {
         if self.vm.halted {
             return None;
         }
+        // The registers are a buffer of their own, which nothing but the dispatch loop reaches
+        // while it runs, so a pointer to them stays valid while it borrows the rest of the VM.
+        let registers: *mut [ValueRef<'static>] = self.vm.registers.as_mut_slice();
+        // SAFETY: as above; the loop and the graph routines it runs reborrow this one slice.
+        match self.dispatch(unsafe { &mut *registers }, false)? {
+            Ok(Exit::Row) => {
+                // SAFETY: as above; the row is read before the next call
+                let regs = unsafe { &*registers };
+                Some(Ok(RegisterReader::new(&regs[0..self.vm.slot_count])))
+            }
+            Ok(Exit::Yield) => Some(Err(EngineError::IllegalState(
+                "GraphYield outside a graph routine".to_string(),
+            ))),
+            Err(e) => Some(Err(e)),
+        }
+    }
 
+    /// Run the bytecode from the current IP until `EmitRow` or `Halt`, or, in a `nested` run
+    /// of a graph routine, until its `GraphYield`. A nested run must not emit a row.
+    pub(super) fn dispatch(
+        &mut self,
+        registers: &mut [ValueRef<'static>],
+        nested: bool,
+    ) -> Option<Result<Exit>> {
         // Transmute register lifetimes to match arena lifetime.
         // Safety: VM owns both arena and registers; arena is reset per-row,
         // and callers don't hold row references across next() calls.
         let regs = unsafe {
-            std::mem::transmute::<&mut [ValueRef<'static>], &mut [ValueRef<'_>]>(
-                self.vm.registers.as_mut_slice(),
-            )
+            std::mem::transmute::<&mut [ValueRef<'static>], &mut [ValueRef<'_>]>(registers)
         };
 
-        let program = &self.vm.compiled.program;
+        // The program outlives this run however graph routines nest
+        let compiled = Arc::clone(&self.vm.compiled);
+        let program = &compiled.program;
         let insts = &program.insts;
+        // The banks are made with the VM and never added to while it runs, so values of
+        // theirs do not borrow the VM, and a graph instruction may borrow all of it.
+        // SAFETY: as above; the banks are reached only by shared references.
+        let banks: &[Arena] = unsafe { &*std::ptr::from_ref(self.vm.banks.as_slice()) };
 
         loop {
             if self.vm.ip >= insts.len() {
@@ -676,8 +743,8 @@ impl<'vm> QueryIterator<'vm> {
                     let c = *cursor_id as usize;
                     let bank_id = CURSOR_BANK_BASE + c;
                     let floor = self.vm.scratch_floors.last().copied().unwrap_or_default();
-                    self.vm.banks[1].rewind(floor);
-                    self.vm.banks[bank_id].reset();
+                    banks[1].rewind(floor);
+                    banks[bank_id].reset();
                     let slot_base = self.vm.compiled.cursors[c].slot_base as usize;
 
                     let cursor = match self.vm.cursors.get_mut(c) {
@@ -693,7 +760,7 @@ impl<'vm> QueryIterator<'vm> {
                     // Write next row into registers via RegisterWriter (row bank)
                     let has_row = {
                         let mut writer =
-                            RegisterWriter::new(&mut regs[slot_base..], &self.vm.banks[bank_id]);
+                            RegisterWriter::new(&mut regs[slot_base..], &banks[bank_id]);
                         match cursor.next_row(&mut writer) {
                             Ok(has) => has,
                             Err(e) => return Some(Err(e)),
@@ -749,7 +816,7 @@ impl<'vm> QueryIterator<'vm> {
                 }
 
                 Inst::JumpIfNotTrue { src, target } => {
-                    let val = match variant::lower(regs[*src as usize], &self.vm.banks[1]) {
+                    let val = match variant::lower(regs[*src as usize], &banks[1]) {
                         Ok(val) => val,
                         Err(e) => return Some(Err(e)),
                     };
@@ -758,16 +825,44 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
 
+                Inst::EmitRow if nested => {
+                    return Some(Err(EngineError::IllegalState(
+                        "a row inside a graph routine".to_string(),
+                    )))
+                }
+
                 Inst::EmitRow => {
                     // Yield the current register state as a result row.
                     // IP is already advanced past EmitRow, so next call resumes correctly.
-                    let slots = &regs[0..self.vm.slot_count];
-                    return Some(Ok(RegisterReader::new(slots)));
+                    return Some(Ok(Exit::Row));
                 }
 
                 Inst::Halt => {
                     self.vm.halted = true;
                     return None;
+                }
+
+                Inst::GraphYield if nested => return Some(Ok(Exit::Yield)),
+
+                Inst::GraphMatch { site, src, dst } => {
+                    if let Err(e) = self.graph_match(as_static(regs), *site, *src, *dst) {
+                        self.vm.halted = true;
+                        return Some(Err(e));
+                    }
+                }
+
+                Inst::GraphGroup { site, dst } => {
+                    if let Err(e) = self.graph_group(as_static(regs), *site, *dst) {
+                        self.vm.halted = true;
+                        return Some(Err(e));
+                    }
+                }
+
+                Inst::GraphCall { call, dst } => {
+                    if let Err(e) = self.graph_call(as_static(regs), *call, *dst) {
+                        self.vm.halted = true;
+                        return Some(Err(e));
+                    }
                 }
 
                 Inst::DecrOrJump {
@@ -788,7 +883,7 @@ impl<'vm> QueryIterator<'vm> {
 
                 Inst::Coalesce { dst, src, skip } => {
                     // An Ion typed null is NULL; a present value is passed on as written
-                    let value = match variant::lower(regs[*src as usize], &self.vm.banks[1]) {
+                    let value = match variant::lower(regs[*src as usize], &banks[1]) {
                         Ok(value) => value,
                         Err(e) => return Some(Err(e)),
                     };
@@ -811,7 +906,7 @@ impl<'vm> QueryIterator<'vm> {
                 }
 
                 Inst::AssertCollection { src, coercion } => {
-                    let value = match variant::lower(regs[*src as usize], &self.vm.banks[1]) {
+                    let value = match variant::lower(regs[*src as usize], &banks[1]) {
                         Ok(value) => value,
                         Err(e) => return Some(Err(e)),
                     };
@@ -832,7 +927,7 @@ impl<'vm> QueryIterator<'vm> {
                     coercion,
                 } => {
                     // An Ion list literal is scanned element by element
-                    let collection = match variant::lower(regs[*src as usize], &self.vm.banks[1]) {
+                    let collection = match variant::lower(regs[*src as usize], &banks[1]) {
                         Ok(collection) => collection,
                         Err(e) => return Some(Err(e)),
                     };
@@ -893,7 +988,7 @@ impl<'vm> QueryIterator<'vm> {
                             ))))
                         }
                     };
-                    let bank = &self.vm.banks[sorter.bank_id];
+                    let bank = &banks[sorter.bank_id];
                     let start = *src_reg as usize;
                     let count = *reg_count as usize;
                     let (group_keys, order_keys, decoded) = (
@@ -915,14 +1010,14 @@ impl<'vm> QueryIterator<'vm> {
                         // copied); an ORDER BY key has its variants decoded however nested,
                         // and another value read as one its own; the VM has no type for some
                         if i < group_keys {
-                            match crate::compare::eqg_key(*reg, &self.vm.banks[1]) {
+                            match crate::compare::eqg_key(*reg, &banks[1]) {
                                 Ok(key) => keys.push(copy(key)),
                                 Err(e) => return Some(Err(e)),
                             }
                         }
                         let value = match (i < order_keys, i < decoded) {
-                            (true, _) => variant::lower_deep(*reg, &self.vm.banks[1]),
-                            (false, true) => variant::lower(*reg, &self.vm.banks[1]),
+                            (true, _) => variant::lower_deep(*reg, &banks[1]),
+                            (false, true) => variant::lower(*reg, &banks[1]),
                             (false, false) => Ok(*reg),
                         };
                         let value = match value {
@@ -941,7 +1036,7 @@ impl<'vm> QueryIterator<'vm> {
                     match self.vm.sorters.get_mut(*sorter_id as usize) {
                         Some(Some(s)) => {
                             s.reset();
-                            self.vm.banks[s.bank_id].reset();
+                            banks[s.bank_id].reset();
                         }
                         _ => {
                             return Some(Err(EngineError::IllegalState(format!(
@@ -1024,7 +1119,7 @@ impl<'vm> QueryIterator<'vm> {
                             ))))
                         }
                     };
-                    let bank = &self.vm.banks[sorter.bank_id];
+                    let bank = &banks[sorter.bank_id];
                     let elements: Vec<ValueRef<'_>> = match fields {
                         None => sorter.records().map(|record| record[0]).collect(),
                         Some(fields) => sorter
@@ -1065,7 +1160,7 @@ impl<'vm> QueryIterator<'vm> {
                 Inst::HashReset { table } => match self.vm.hash_tables.get_mut(*table as usize) {
                     Some(t) => {
                         t.reset();
-                        self.vm.banks[t.bank_id].reset();
+                        banks[t.bank_id].reset();
                     }
                     None => return Some(Err(unbound_table(*table))),
                 },
@@ -1074,11 +1169,11 @@ impl<'vm> QueryIterator<'vm> {
                     let Some(t) = self.vm.hash_tables.get_mut(*table as usize) else {
                         return Some(Err(unbound_table(*table)));
                     };
-                    let key = match lower_key(regs, key, &self.vm.banks[1]) {
+                    let key = match lower_key(regs, key, &banks[1]) {
                         Ok(key) => key,
                         Err(e) => return Some(Err(e)),
                     };
-                    let bank = &self.vm.banks[t.bank_id];
+                    let bank = &banks[t.bank_id];
                     let inserted = t.insert(&key, || copy_key(&key, bank));
                     regs[*new as usize] = ValueRef::Bool(inserted);
                 }
@@ -1087,11 +1182,11 @@ impl<'vm> QueryIterator<'vm> {
                     let Some(t) = self.vm.hash_tables.get_mut(*table as usize) else {
                         return Some(Err(unbound_table(*table)));
                     };
-                    let key = match lower_key(regs, key, &self.vm.banks[1]) {
+                    let key = match lower_key(regs, key, &banks[1]) {
                         Ok(key) => key,
                         Err(e) => return Some(Err(e)),
                     };
-                    let bank = &self.vm.banks[t.bank_id];
+                    let bank = &banks[t.bank_id];
                     t.add(&key, || copy_key(&key, bank));
                 }
 
@@ -1099,7 +1194,7 @@ impl<'vm> QueryIterator<'vm> {
                     let Some(t) = self.vm.hash_tables.get_mut(*table as usize) else {
                         return Some(Err(unbound_table(*table)));
                     };
-                    let key = match lower_key(regs, key, &self.vm.banks[1]) {
+                    let key = match lower_key(regs, key, &banks[1]) {
                         Ok(key) => key,
                         Err(e) => return Some(Err(e)),
                     };
@@ -1107,12 +1202,12 @@ impl<'vm> QueryIterator<'vm> {
                 }
 
                 Inst::ScratchEnter => {
-                    let floor = self.vm.banks[1].mark();
+                    let floor = banks[1].mark();
                     self.vm.scratch_floors.push(floor);
                 }
 
                 Inst::ScratchLeave => match self.vm.scratch_floors.pop() {
-                    Some(floor) => self.vm.banks[1].rewind(floor),
+                    Some(floor) => banks[1].rewind(floor),
                     None => {
                         return Some(Err(EngineError::IllegalState(
                             "ScratchLeave without ScratchEnter".to_string(),
@@ -1196,7 +1291,7 @@ impl<'vm> QueryIterator<'vm> {
                         }
                     };
                     let values = sorter.group_field(*field as usize);
-                    let bank = &self.vm.banks[sorter.bank_id];
+                    let bank = &banks[sorter.bank_id];
                     // Safety: the values and the bag live in the sorter bank until its next
                     // reset, the same contract as `SorterData`.
                     regs[*dst as usize] = unsafe {
@@ -1222,7 +1317,7 @@ impl<'vm> QueryIterator<'vm> {
                 // All scalar instructions delegate to eval_inst
                 other => {
                     if let Err(e) =
-                        program.eval_inst(other, &self.vm.banks[1], regs, Some(&self.vm.builtins))
+                        program.eval_inst(other, &banks[1], regs, Some(&self.vm.builtins))
                     {
                         return Some(Err(e));
                     }

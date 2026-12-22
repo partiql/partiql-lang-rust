@@ -347,6 +347,7 @@ impl Default for CompilationContext {
 pub struct ExecutionContext {
     catalogs: FxHashMap<CatalogId, Box<dyn ExecutionCatalog>>,
     table_functions: HashMap<String, Arc<dyn TableFunction>>,
+    max_graph_bindings: usize,
 }
 
 impl ExecutionContext {
@@ -355,7 +356,21 @@ impl ExecutionContext {
         ExecutionContext {
             catalogs: FxHashMap::default(),
             table_functions: HashMap::new(),
+            max_graph_bindings: partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS,
         }
+    }
+
+    /// The same context, with `limit` as the most work the graph matches of one run may do
+    /// together, as `max_graph_bindings` is in `partiql-eval`. The default is
+    /// [`partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS`].
+    pub fn with_max_graph_bindings(mut self, limit: usize) -> Self {
+        self.max_graph_bindings = limit;
+        self
+    }
+
+    /// The most work the graph matches of one run may do together.
+    pub fn max_graph_bindings(&self) -> usize {
+        self.max_graph_bindings
     }
 
     /// Register a table function by name.

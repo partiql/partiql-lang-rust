@@ -1,0 +1,769 @@
+//! Running graph matches: `GraphMatch`, `GraphGroup` and `GraphCall`.
+//!
+//! `GraphMatch` runs `partiql-graph`'s matcher, the one `partiql-eval` runs, through
+//! [`VmHost`]. The matcher asks the host for each WHERE it tests, and the host runs the
+//! WHERE's routine in a nested run of the dispatch loop, which ends at the routine's
+//! `GraphYield`. Each match then runs the routine of the columns the same way, inside the
+//! matcher's row callback, as `partiql-eval` evaluates them. Both engines so run the same
+//! search with the same charges, and stop at the same point.
+//!
+//! The variables of the current match or candidate are a [`GraphFrame`], one per graph match
+//! being run, innermost last. The graph functions read its elements, and each variable an
+//! expression reads by name has its payload written to a register before a routine runs.
+
+use super::{Exit, QueryIterator};
+use crate::arena::{Arena, SlotId};
+use crate::compare::type_name;
+use crate::error::{EngineError, Result};
+use crate::graph_match::{GraphFunc, GraphSiteCode, Routine, SiteOutput};
+use crate::plan::{copy_value_ref_to_bank, EvaluationMode};
+use crate::value::{variant, ValueRef};
+use crate::value::{GraphHandle, VmGraph};
+use crate::value::{TupleField, TupleRef};
+use partiql_graph::element::{self, ElementError, ElementValue};
+use partiql_graph::evaluator::GraphEvaluator;
+use partiql_graph::plan::FilterId;
+use partiql_graph::result::GraphElement;
+use partiql_graph::simple_graph::engine::SimpleGraphEngine;
+use partiql_graph::simple_graph::types::SimpleGraphTypes;
+use partiql_graph::{GraphError, GraphHost, GraphWork};
+use partiql_value::{GElemRef, GraphPayload};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// The variables of one graph match being run: the graph, and what each declared variable
+/// binds where an expression of the match is evaluated.
+pub(crate) struct GraphFrame {
+    graph: Arc<VmGraph>,
+    vars: Vec<FrameVar>,
+}
+
+/// What a declared variable binds, as `partiql-eval`'s match bindings have it.
+#[derive(Clone, Debug)]
+enum FrameVar {
+    /// Declared, but not bound here (an element WHERE sees only its own element).
+    Unbound,
+    One(GElemRef),
+    /// A variable under a quantifier, seen from outside it: its elements in path order.
+    Group(Vec<GElemRef>),
+    /// A path variable: the number of edges of its path.
+    Path(usize),
+}
+
+/// A register slice seen with the lifetime the VM's registers have.
+pub(super) fn as_static<'r>(regs: &'r mut [ValueRef<'_>]) -> &'r mut [ValueRef<'static>] {
+    // SAFETY: the registers hold values of the VM's banks, which the VM keeps alive as the
+    // dispatch loop's own transmute assumes.
+    unsafe { std::mem::transmute::<&mut [ValueRef<'_>], &mut [ValueRef<'static>]>(regs) }
+}
+
+/// A value of `arena` with the lifetime the VM's registers have.
+fn to_static(value: ValueRef<'_>) -> ValueRef<'static> {
+    // SAFETY: as for `as_static`; each caller writes into an arena that lives as long as the
+    // registers that will read the value.
+    unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(value) }
+}
+
+/// The error of a graph function argument that names no element: only a plan that the graph
+/// analysis pass never builds causes it.
+fn no_binding(name: &str) -> EngineError {
+    EngineError::IllegalState(format!("element variable `{name}` has no element binding"))
+}
+
+impl QueryIterator<'_> {
+    /// Run `routine` in a nested run of the dispatch loop, and give its value.
+    fn call_routine(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        routine: Routine,
+    ) -> Result<ValueRef<'static>> {
+        let ip = self.vm.ip;
+        self.vm.ip = routine.entry as usize;
+        let exit = self.dispatch(regs, true);
+        self.vm.ip = ip;
+        match exit {
+            Some(Ok(Exit::Yield)) => Ok(regs[routine.result as usize]),
+            Some(Err(e)) => Err(e),
+            _ => Err(EngineError::IllegalState(
+                "a graph routine ended without GraphYield".to_string(),
+            )),
+        }
+    }
+
+    /// The bank graph match `site` keeps its rows in, and group aggregate `site` its lists.
+    fn site_bank(&self, site: usize) -> usize {
+        self.vm.graph_banks + site
+    }
+
+    fn group_bank(&self, site: usize) -> usize {
+        self.vm.graph_banks + self.vm.compiled.program.graph.sites.len() + site
+    }
+
+    /// `GraphMatch`: match the graph in `src` into `dst`. A value that is no graph gives what
+    /// `partiql-eval` gives: MISSING stays MISSING, NULL stays NULL, and anything else is
+    /// MISSING, or an error in STRICT mode.
+    pub(super) fn graph_match(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        site: u16,
+        src: SlotId,
+        dst: SlotId,
+    ) -> Result<()> {
+        let compiled = Arc::clone(&self.vm.compiled);
+        let site = site as usize;
+        let code =
+            compiled.program.graph.sites.get(site).ok_or_else(|| {
+                EngineError::IllegalState(format!("graph match {site} not bound"))
+            })?;
+        let strict = compiled.mode == EvaluationMode::Strict;
+        let counted = matches!(code.output, SiteOutput::Count);
+        let graph = match variant::lower(regs[src as usize], &self.vm.banks[1])? {
+            ValueRef::Graph(g) => match g.to_handle() {
+                GraphHandle::Value(g) => g,
+            },
+            // A value that is no graph is one row when counted, as a FROM clause reads it
+            ValueRef::Null | ValueRef::Missing if counted => {
+                regs[dst as usize] = ValueRef::I64(1);
+                return Ok(());
+            }
+            _ if counted && !strict => {
+                regs[dst as usize] = ValueRef::I64(1);
+                return Ok(());
+            }
+            ValueRef::Null => {
+                regs[dst as usize] = ValueRef::Null;
+                return Ok(());
+            }
+            ValueRef::Missing => {
+                regs[dst as usize] = ValueRef::Missing;
+                return Ok(());
+            }
+            other if strict => {
+                return Err(EngineError::IllegalState(format!(
+                    "expected a graph, found `{}`",
+                    type_name(&other)
+                )))
+            }
+            _ => {
+                regs[dst as usize] = ValueRef::Missing;
+                return Ok(());
+            }
+        };
+        if self.vm.graph_frames.len() != code.depth as usize {
+            return Err(EngineError::IllegalState(
+                "a graph match run outside the matches around it".to_string(),
+            ));
+        }
+        let bank = self.site_bank(site);
+        self.vm.banks[bank].reset();
+        self.vm.graph_frames.push(GraphFrame {
+            graph: Arc::clone(&graph),
+            vars: vec![FrameVar::Unbound; code.declared.len()],
+        });
+        let work = Rc::clone(&self.vm.graph_work);
+        let outcome = {
+            let cx = RefCell::new(Cx {
+                it: &mut *self,
+                regs: &mut *regs,
+            });
+            let host = VmHost {
+                cx: &cx,
+                code,
+                work: &work,
+                error: RefCell::new(None),
+                failed: Cell::new(false),
+            };
+            let engine = SimpleGraphEngine::over_topology(Arc::clone(graph.topology()), &host);
+            let evaluator = GraphEvaluator::new(engine);
+            let mut rows: Vec<ValueRef<'static>> = vec![];
+            let mut count = None;
+            let matched = match counted {
+                true => {
+                    count = evaluator.count_rows(&code.plan);
+                    count.is_some()
+                }
+                false => evaluator.visit_rows(&code.plan, |named, groups, lengths| {
+                    if host.failed.get() {
+                        return;
+                    }
+                    let made = cx.borrow_mut().row(code, bank, named, groups, lengths);
+                    match made {
+                        Ok(row) => rows.push(row),
+                        Err(e) => host.fail(e),
+                    }
+                }),
+            };
+            let stopped = evaluator.engine().stop_error();
+            (host.error.into_inner(), stopped, matched, (rows, count))
+        };
+        self.vm.graph_frames.pop();
+        match outcome {
+            (Some(error), ..) => Err(error),
+            (None, Some(stopped), ..) => Err(EngineError::Graph(stopped)),
+            (None, None, false, _) => Err(EngineError::IllegalState(
+                "a graph match stopped with no error".to_string(),
+            )),
+            (None, None, true, (_, Some(count))) => {
+                // At most 2^32 rows (`MAX_COUNTED_ROWS`)
+                regs[dst as usize] = ValueRef::I64(i64::try_from(count).unwrap_or(i64::MAX));
+                Ok(())
+            }
+            (None, None, true, (rows, None)) => {
+                let bank = &self.vm.banks[bank];
+                regs[dst as usize] = to_static(ValueRef::Bag(bank.alloc_slice(&rows)));
+                Ok(())
+            }
+        }
+    }
+
+    /// `GraphGroup`: the list of an aggregate's argument for each element of a group
+    /// variable, into `dst`. Each aggregate pays for the length of its list, as in
+    /// `partiql-eval`.
+    pub(super) fn graph_group(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        site: u16,
+        dst: SlotId,
+    ) -> Result<()> {
+        let compiled = Arc::clone(&self.vm.compiled);
+        let site = site as usize;
+        let code = compiled.program.graph.groups.get(site).ok_or_else(|| {
+            EngineError::IllegalState(format!("group aggregate {site} not bound"))
+        })?;
+        let no_group = || {
+            EngineError::IllegalState(format!(
+                "group variable `{}` has no group binding",
+                code.name
+            ))
+        };
+        let depth = code.depth as usize;
+        let elements = match self
+            .vm
+            .graph_frames
+            .get(depth)
+            .and_then(|frame| frame.vars.get(code.var))
+        {
+            Some(FrameVar::Group(elements)) => elements.clone(),
+            _ => return Err(no_group()),
+        };
+        let bank = self.group_bank(site);
+        self.vm.banks[bank].reset();
+        let work = Rc::clone(&self.vm.graph_work);
+        // Past the limit the query has already stopped; an empty list adds no error
+        if work.exceeded() {
+            regs[dst as usize] = ValueRef::List(&[]);
+            return Ok(());
+        }
+        if !work.charge(elements.len()) {
+            return Err(EngineError::Graph(GraphError::AggregateLimitExceeded {
+                limit: work.limit(),
+            }));
+        }
+        let mut values = Vec::with_capacity(elements.len());
+        let mut result = Ok(());
+        for element in &elements {
+            let mark = self.vm.banks[1].mark();
+            let frame = &mut self.vm.graph_frames[depth];
+            frame.vars[code.var] = FrameVar::One(*element);
+            if let Some(reg) = code.var_reg {
+                regs[reg as usize] = to_static(payload_ref(frame, *element, &self.vm.banks[1]));
+            }
+            match self.call_routine(regs, code.routine) {
+                Ok(value) => values.push(to_static(copy_value_ref_to_bank(
+                    value,
+                    &self.vm.banks[bank],
+                ))),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+            self.vm.banks[1].rewind(mark);
+        }
+        if let Some(frame) = self.vm.graph_frames.get_mut(depth) {
+            frame.vars[code.var] = FrameVar::Group(elements);
+        }
+        result?;
+        regs[dst as usize] = to_static(ValueRef::List(self.vm.banks[bank].alloc_slice(&values)));
+        Ok(())
+    }
+
+    /// `GraphCall`: a graph function or predicate of the current match, into `dst`.
+    pub(super) fn graph_call(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        call: u16,
+        dst: SlotId,
+    ) -> Result<()> {
+        let compiled = Arc::clone(&self.vm.compiled);
+        let code = compiled
+            .program
+            .graph
+            .calls
+            .get(call as usize)
+            .ok_or_else(|| EngineError::IllegalState(format!("graph function {call} not bound")))?;
+        let Some(frame) = self.vm.graph_frames.get(code.depth as usize) else {
+            return Err(EngineError::IllegalState(
+                "a graph function outside a graph match".to_string(),
+            ));
+        };
+        let value = match &code.func {
+            GraphFunc::PathLength => {
+                let (name, var) = code.args.first().ok_or_else(|| no_binding("argument 1"))?;
+                let Some(FrameVar::Path(edges)) = frame.vars.get(*var) else {
+                    return Err(EngineError::IllegalState(format!(
+                        "path variable `{name}` has no path binding"
+                    )));
+                };
+                let edges = i64::try_from(*edges).map_err(|_| {
+                    EngineError::IllegalState(format!(
+                        "path variable `{name}` has more edges than PATH_LENGTH can count"
+                    ))
+                })?;
+                ValueRef::I64(edges)
+            }
+            GraphFunc::Element(func, property) => {
+                let mut elems = Vec::with_capacity(code.args.len());
+                for (name, var) in &code.args {
+                    elems.push(match frame.vars.get(*var) {
+                        Some(FrameVar::One(e)) => Some(*e),
+                        Some(FrameVar::Unbound) => None,
+                        _ => return Err(no_binding(name)),
+                    });
+                }
+                let graph = &frame.graph;
+                let has_property = |elem| match property {
+                    Some(name) => graph.payload(elem).is_some_and(|p| p.has_field(name)),
+                    None => false,
+                };
+                match element::call(func, graph.topology(), &elems, has_property) {
+                    Ok(ElementValue::Bool(b)) => ValueRef::Bool(b),
+                    Ok(ElementValue::Id(id)) => {
+                        let bytes = self.vm.banks[1].alloc_slice(id.as_bytes());
+                        // SAFETY: the bytes are a copy of a `str`
+                        to_static(ValueRef::Str(unsafe {
+                            std::str::from_utf8_unchecked(bytes)
+                        }))
+                    }
+                    Ok(_) => ValueRef::Null,
+                    Err(ElementError::NoArgument(i)) => {
+                        return Err(no_binding(&format!("argument {}", i + 1)))
+                    }
+                    Err(ElementError::Unbound(i)) => {
+                        return Err(no_binding(code.args.get(i).map_or("argument", |a| &a.0)))
+                    }
+                    Err(_) => return Err(no_binding("argument")),
+                }
+            }
+        };
+        regs[dst as usize] = value;
+        Ok(())
+    }
+}
+
+/// The payload of `element`, as a value of `scratch`: MISSING when it has none.
+fn payload_ref<'a>(frame: &'a GraphFrame, element: GElemRef, scratch: &'a Arena) -> ValueRef<'a> {
+    match frame.graph.payload(element) {
+        Some(payload) => ValueRef::from_owned(payload, scratch),
+        None => ValueRef::Missing,
+    }
+}
+
+/// The VM while a graph match runs: the iterator and its registers, which the host and the
+/// row callback take turns to borrow.
+struct Cx<'c, 'vm> {
+    it: &'c mut QueryIterator<'vm>,
+    regs: &'c mut [ValueRef<'static>],
+}
+
+impl Cx<'_, '_> {
+    /// Bind the innermost frame's variables: each of `singles` to its element (the first
+    /// binding of a name wins), each of `groups` to its list, and the path variables of
+    /// `lengths`; the others are unbound.
+    fn bind<'n>(
+        &mut self,
+        code: &GraphSiteCode,
+        singles: impl IntoIterator<Item = (&'n str, GElemRef)>,
+        groups: &[(&str, Vec<GElemRef>)],
+        lengths: &[Option<usize>],
+    ) {
+        let Some(frame) = self.it.vm.graph_frames.last_mut() else {
+            return;
+        };
+        frame.vars.fill(FrameVar::Unbound);
+        let position = |name: &str| code.declared.iter().position(|d| d == name);
+        for (name, element) in singles {
+            if let Some(i) = position(name) {
+                if let FrameVar::Unbound = frame.vars[i] {
+                    frame.vars[i] = FrameVar::One(element);
+                }
+            }
+        }
+        for (name, elements) in groups {
+            if let Some(i) = position(name) {
+                frame.vars[i] = FrameVar::Group(elements.clone());
+            }
+        }
+        for &(var, pattern) in &code.paths {
+            if let (Some(Some(edges)), Some(slot)) = (lengths.get(pattern), frame.vars.get_mut(var))
+            {
+                *slot = FrameVar::Path(*edges);
+            }
+        }
+    }
+
+    /// Write the payload of each variable an expression reads by name into its register:
+    /// an element's payload, MISSING for an unbound variable or an element with none, and
+    /// for a group the list of its payloads, MISSING for an element with none.
+    fn write_vars(&mut self, code: &GraphSiteCode) {
+        let vm = &mut *self.it.vm;
+        let (Some(frame), scratch) = (vm.graph_frames.last(), &vm.banks[1]) else {
+            return;
+        };
+        for (var, reg) in frame.vars.iter().zip(&code.var_regs) {
+            let Some(reg) = reg else {
+                continue;
+            };
+            let value = match var {
+                FrameVar::One(element) => payload_ref(frame, *element, scratch),
+                FrameVar::Group(elements) => {
+                    let payloads: Vec<ValueRef<'_>> = elements
+                        .iter()
+                        .map(|e| payload_ref(frame, *e, scratch))
+                        .collect();
+                    ValueRef::List(scratch.alloc_slice(&payloads))
+                }
+                FrameVar::Unbound | FrameVar::Path(_) => ValueRef::Missing,
+            };
+            self.regs[*reg as usize] = to_static(value);
+        }
+    }
+
+    /// Whether each WHERE of `filters` is true, in order, for a candidate.
+    fn filter(
+        &mut self,
+        code: &GraphSiteCode,
+        filters: &[FilterId],
+        singles: &[(&str, GElemRef)],
+        groups: &[(&str, &[GElemRef])],
+    ) -> Result<bool> {
+        let groups: Vec<(&str, Vec<GElemRef>)> = groups
+            .iter()
+            .map(|(name, elements)| (*name, elements.to_vec()))
+            .collect();
+        self.bind(code, singles.iter().copied(), &groups, &[]);
+        let mark = self.it.vm.banks[1].mark();
+        self.write_vars(code);
+        let mut pass = true;
+        for id in filters {
+            let Some(routine) = code.filters.get(id.0 as usize) else {
+                return Err(EngineError::IllegalState(format!(
+                    "invalid graph pattern plan: WHERE {} is not in the plan",
+                    id.0
+                )));
+            };
+            let value = self.it.call_routine(self.regs, *routine)?;
+            let value = variant::lower(value, &self.it.vm.banks[1])?;
+            // A WHERE that is not TRUE is false
+            if !matches!(value, ValueRef::Bool(true)) {
+                pass = false;
+                break;
+            }
+        }
+        self.it.vm.banks[1].rewind(mark);
+        Ok(pass)
+    }
+
+    /// One match's row, made in `bank`.
+    fn row(
+        &mut self,
+        code: &GraphSiteCode,
+        bank: usize,
+        named: &[(&str, GraphElement<'_, SimpleGraphTypes>)],
+        groups: &[(&str, Vec<GraphElement<'_, SimpleGraphTypes>>)],
+        lengths: &[Option<usize>],
+    ) -> Result<ValueRef<'static>> {
+        let groups: Vec<(&str, Vec<GElemRef>)> = groups
+            .iter()
+            .map(|(name, elements)| (*name, elements.iter().map(GElemRef::from).collect()))
+            .collect();
+        let singles = named.iter().map(|(name, e)| (*name, GElemRef::from(e)));
+        self.bind(code, singles, &groups, lengths);
+        let mark = self.it.vm.banks[1].mark();
+        let mut fields: Vec<(&str, ValueRef<'_>)> = vec![];
+        match &code.output {
+            // A tuple from each named variable to its payload, leaving out one with none or
+            // a MISSING one; a group variable is the list of its payloads, MISSING for none.
+            SiteOutput::Payloads => {
+                let vm = &*self.it.vm;
+                let (Some(frame), scratch) = (vm.graph_frames.last(), &vm.banks[1]) else {
+                    return Err(EngineError::IllegalState("no graph frame".to_string()));
+                };
+                for (name, element) in named {
+                    let value = payload_ref(frame, GElemRef::from(element), scratch);
+                    if !matches!(value, ValueRef::Missing) {
+                        fields.push((name, to_static(value)));
+                    }
+                }
+                for (name, elements) in &groups {
+                    let payloads: Vec<ValueRef<'_>> = elements
+                        .iter()
+                        .map(|e| payload_ref(frame, *e, scratch))
+                        .collect();
+                    fields.push((
+                        name,
+                        to_static(ValueRef::List(scratch.alloc_slice(&payloads))),
+                    ));
+                }
+            }
+            SiteOutput::Count => {}
+            SiteOutput::Columns { routine, columns } => {
+                self.write_vars(code);
+                self.it.call_routine(self.regs, *routine)?;
+                for (name, reg) in columns {
+                    let value = self.regs[*reg as usize];
+                    // A MISSING value leaves its attribute out, as in SELECT
+                    if !matches!(value, ValueRef::Missing) {
+                        fields.push((name.as_str(), value));
+                    }
+                }
+            }
+        }
+        let bank = &self.it.vm.banks[bank];
+        let fields: Vec<TupleField<'_>> = fields
+            .into_iter()
+            .map(|(name, value)| {
+                let name = bank.alloc_slice(name.as_bytes());
+                TupleField {
+                    // SAFETY: the bytes are a copy of a `str`
+                    name: unsafe { std::str::from_utf8_unchecked(name) },
+                    value: copy_value_ref_to_bank(value, bank),
+                }
+            })
+            .collect();
+        let fields = bank.alloc_slice(&fields);
+        let row = to_static(ValueRef::Tuple(bank.alloc_tuple_ref(TupleRef { fields })));
+        self.it.vm.banks[1].rewind(mark);
+        Ok(row)
+    }
+}
+
+/// The [`GraphHost`] of the VM: the budget is the VM's, and each WHERE runs its routine.
+struct VmHost<'h, 'c, 'vm> {
+    cx: &'h RefCell<Cx<'c, 'vm>>,
+    code: &'h GraphSiteCode,
+    work: &'h GraphWork,
+    /// The first error of a routine, which stops the match.
+    error: RefCell<Option<EngineError>>,
+    failed: Cell<bool>,
+}
+
+impl VmHost<'_, '_, '_> {
+    fn fail(&self, error: EngineError) {
+        if !self.failed.replace(true) {
+            *self.error.borrow_mut() = Some(error);
+        }
+    }
+}
+
+impl GraphHost for VmHost<'_, '_, '_> {
+    fn declared_variables(&self) -> usize {
+        self.code.declared.len()
+    }
+
+    fn max_graph_bindings(&self) -> usize {
+        self.work.limit()
+    }
+
+    fn graph_work(&self) -> Option<&GraphWork> {
+        Some(self.work)
+    }
+
+    fn filter(
+        &self,
+        filters: &[FilterId],
+        singles: &[(&str, GElemRef)],
+        groups: &[(&str, &[GElemRef])],
+    ) -> bool {
+        if self.failed.get() {
+            return false;
+        }
+        let answer = self
+            .cx
+            .borrow_mut()
+            .filter(self.code, filters, singles, groups);
+        answer.unwrap_or_else(|e| {
+            self.fail(e);
+            false
+        })
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! A graph match end to end, small enough for Miri: the nested runs of the dispatch loop
+    //! reborrow the registers and banks the outer run holds.
+    use crate::catalog::{CatalogScans, CompilationCatalog, ExecutionCatalog};
+    use crate::source::{
+        BufferStability, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
+        RegisterWriter, ScanId, ScanSource,
+    };
+    use crate::value::{FieldShape, RowShape, ValueType, VmGraph};
+    use crate::{
+        CompilationContext, EvaluationMode, ExecutionContext, ExecutionResult, PartiQLVM,
+        PlanCompiler,
+    };
+    use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
+    use partiql_common::catalog::EntryId;
+    use partiql_logical_planner::{LogicalPlanner, VarRefResolution};
+    use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
+    use partiql_value::{tuple, BindingsName, EdgeDirection, GraphBuilder, Value};
+    use std::sync::Arc;
+
+    struct One;
+
+    impl DataSourceMetadata for One {
+        fn buffer_stability(&self) -> BufferStability {
+            BufferStability::UntilNext
+        }
+
+        fn resolve(&self, field: &str) -> Option<ScanSource> {
+            Some(ScanSource::field(field, PhysicalType::Dynamic))
+        }
+
+        fn is_collection(&self) -> bool {
+            false
+        }
+    }
+
+    /// `g`, a single value.
+    struct Names;
+
+    impl CompilationCatalog for Names {
+        fn get_table(&self, path: &[BindingsName<'_>]) -> Option<DataSourceHandle> {
+            matches!(path, [BindingsName::CaseInsensitive(n)] if n == "g")
+                .then(|| DataSourceHandle::new(EntryId::from(0u64), Arc::new(One)))
+        }
+    }
+
+    struct Source {
+        graph: Arc<VmGraph>,
+        done: bool,
+    }
+
+    impl DataSource for Source {
+        fn open(&mut self) -> crate::Result<()> {
+            self.done = false;
+            Ok(())
+        }
+
+        fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> crate::Result<bool> {
+            if std::mem::replace(&mut self.done, true) {
+                return Ok(false);
+            }
+            writer.write_graph(0, Arc::clone(&self.graph))?;
+            Ok(true)
+        }
+
+        fn close(&mut self) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Sources(Arc<VmGraph>);
+
+    impl ExecutionCatalog for Sources {
+        fn prepare(&mut self, _scans: &CatalogScans) {}
+
+        fn create(&self, _scan: ScanId) -> crate::Result<Box<dyn DataSource>> {
+            Ok(Box::new(Source {
+                graph: Arc::clone(&self.0),
+                done: false,
+            }))
+        }
+    }
+
+    /// The strings of `query`'s rows of one string column `c`, over a three-node path.
+    fn run(query: &str) -> Vec<String> {
+        let w = |n: i64| Some(Value::from(tuple![("w", n)]));
+        let graph = GraphBuilder::new()
+            .node("a", ["P"], Some(Value::from(tuple![("name", "Ann")])))
+            .node("b", ["P"], Some(Value::from(tuple![("name", "Bob")])))
+            .node("c", ["P"], Some(Value::from(tuple![("name", "Cy")])))
+            .edge("e1", "a", "b", ["K"], w(1), EdgeDirection::Directed)
+            .edge("e2", "b", "c", ["K"], w(2), EdgeDirection::Directed)
+            .build()
+            .expect("graph");
+        let graph = VmGraph::try_from_simple(&graph).expect("a VM graph");
+        let mut catalog = PartiqlCatalog::default();
+        let mut shapes = PartiqlShapeBuilder::default();
+        let open = shapes.new_struct(StructType::new(
+            [StructConstraint::Open(true)].into_iter().collect(),
+        ));
+        catalog
+            .add_type_entry(TypeEnvEntry::new("g", &[], open))
+            .expect("g");
+        let catalog = catalog.to_shared_catalog();
+        let parsed = partiql_parser::Parser::default()
+            .parse(query)
+            .expect("parse");
+        let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
+        let logical = planner.lower(&parsed).expect("lower");
+        let mut context = CompilationContext::new();
+        let id = context.add_catalog("default", Arc::new(Names));
+        let compiled = PlanCompiler::new(&context, EvaluationMode::Strict)
+            .compile(&logical)
+            .expect("compile");
+        let mut exec = ExecutionContext::new();
+        exec.add_catalog(id, Box::new(Sources(graph)));
+        let mut vm = PartiQLVM::new(compiled, &exec).expect("VM");
+        let RowShape::Struct(fields) = vm.shape().row_shape().clone() else {
+            panic!("rows of columns");
+        };
+        let [FieldShape {
+            value: RowShape::Register(c, _),
+            ..
+        }] = fields.as_slice()
+        else {
+            panic!("one column");
+        };
+        let c = *c;
+        let ExecutionResult::Query(rows) = vm.execute().expect("execute");
+        let mut out = vec![];
+        for row in rows {
+            let row = row.expect("a row");
+            let view = row.get_value_view(c).expect("column c");
+            out.push(match view.get_type() {
+                ValueType::String => view.get_str().expect("a string").to_string(),
+                other => format!("{other:?}"),
+            });
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_match_runs_its_where_and_columns_in_nested_runs() {
+        // A WHERE with a subquery, a column with a group aggregate, and an element function
+        let rows = run(
+            "SELECT r.c FROM GRAPH_TABLE (g MATCH (x WHERE x.name IN (SELECT VALUE v FROM <<'Ann'>> AS v)) \
+             -[e]->{1,2} (y) COLUMNS (ELEMENT_ID(y) AS c, SUM(e.w) AS s)) AS r WHERE r.s = 3",
+        );
+        assert_eq!(rows, ["c"]);
+    }
+
+    #[test]
+    fn a_match_inside_a_where_nests_two_frames() {
+        let rows = run(
+            "SELECT r.c FROM GRAPH_TABLE (g MATCH (x WHERE EXISTS (SELECT 1 FROM \
+             GRAPH_TABLE (g MATCH (z) -> (x2) COLUMNS (1 AS k)) AS s)) -> (y) \
+             COLUMNS (ELEMENT_ID(x) AS c)) AS r",
+        );
+        assert_eq!(rows, ["a", "b"]);
+    }
+}

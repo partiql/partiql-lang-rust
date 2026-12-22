@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum EngineError {
     #[error("engine not implemented")]
     NotImplemented,
@@ -30,6 +31,10 @@ pub enum EngineError {
     /// the bytecode can address.
     #[error("query too large: too many {0}")]
     TooLarge(&'static str),
+    /// A graph match stopped: past its budget of work, too large to join, or with a plan
+    /// the planner never builds. The text is the one `partiql-eval` reports.
+    #[error("{0}")]
+    Graph(partiql_graph::GraphError),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;

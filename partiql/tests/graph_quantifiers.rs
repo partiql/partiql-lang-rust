@@ -13,6 +13,7 @@ use rand::{Rng, SeedableRng};
 use crate::common::{compile, lower, parse, CountingContext};
 
 mod common;
+mod vm_runner;
 
 /// A random graph: its nodes `n0..`, and its edges `e0..`, each `(from, to, directed)`.
 #[derive(Debug, Clone)]
@@ -171,6 +172,7 @@ fn rows(graph: &Value, query: &str, strict: bool) -> Vec<Value> {
     let result = plan
         .execute(&ctx)
         .unwrap_or_else(|e| panic!("`{query}`: {:?}", e.errors));
+    vm_runner::same_rows::<()>(graph, strict, usize::MAX, query, Ok(&result.result));
     sorted(result.result)
 }
 

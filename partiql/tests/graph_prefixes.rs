@@ -10,6 +10,7 @@ use partiql_value::{tuple, DateTime, EdgeDirection, Graph, GraphBuilder, Value};
 use crate::common::{compile, lower, parse, CountingContext};
 
 mod common;
+mod vm_runner;
 
 /// A graph of nodes with an `id` each, and edges `(id, from, to, directed, w)`, whose payload
 /// has `id` and, when given, `w`.
@@ -68,7 +69,9 @@ fn try_rows(
         BasicContext::new(tuple![("g", g.clone())].into(), sys).with_max_graph_bindings(limit);
     let result = plan
         .execute(&ctx)
-        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+    vm_runner::same_rows(g, strict, limit, query, result.as_ref().map(|r| &r.result));
+    let result = result?;
     let Value::Bag(bag) = result.result else {
         panic!("`{query}` gave {:?}", result.result);
     };

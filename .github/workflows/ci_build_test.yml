@@ -167,7 +167,7 @@ jobs:
           toolchain: nightly-2026-12-17
           components: miri
       - name: Cargo Miri Test
-        run: "cargo miri test -p partiql-vm --lib -- value::graph arena::"
+        run: "cargo miri test -p partiql-vm --lib -- value::graph arena:: plan::graph_run"
 
   coverage:
     name: Code Coverage
