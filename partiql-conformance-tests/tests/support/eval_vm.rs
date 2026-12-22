@@ -167,6 +167,7 @@ fn view_to_value(view: &mut ValueView<'_>) -> Value {
                 partiql_value::Variant::new(bytes.to_vec(), type_tag).expect("variant decode");
             Value::from(variant)
         }
+        ValueType::Json => Value::from(view.get_json().expect("a value of type JSON")),
         ValueType::Graph => {
             let graph = view.get_graph().unwrap();
             let graph = graph.as_value().expect("a graph value").to_simple();
@@ -306,7 +307,8 @@ fn write_value_to_slot(
         },
         Value::Interval(i) => writer.write_interval(slot, **i),
         Value::Graph(g) => writer.write_graph(slot, vm_graph(g)?),
-        _ => writer.write_null(slot),
+        Value::Json(item) => writer.write_json(slot, item),
+        other => Err(unsupported_value(other)),
     }
 }
 
@@ -398,6 +400,13 @@ fn datetime_to_vm(value: &partiql_value::DateTime) -> Option<VmDateTime> {
     })
 }
 
+/// A value of a kind this harness doesn't write into the VM, rather than writing NULL for it.
+fn unsupported_value(value: &Value) -> EngineError {
+    EngineError::TypeError(format!(
+        "a value the harness can't write into the VM: {value:?}"
+    ))
+}
+
 /// A datetime the VM can't hold (an offset with seconds).
 fn unsupported_datetime(dt: &partiql_value::DateTime) -> EngineError {
     EngineError::TypeError(format!("a datetime the VM can't hold: {dt:?}"))
@@ -445,7 +454,8 @@ fn write_nested_value(vw: &mut ValueWriter<'_, '_>, value: &Value) -> partiql_vm
         },
         Value::Interval(i) => vw.put_interval(**i),
         Value::Graph(g) => vw.put_graph(vm_graph(g)?),
-        _ => vw.put_null(),
+        Value::Json(item) => vw.put_json(item),
+        other => Err(unsupported_value(other)),
     }
 }
 
@@ -596,9 +606,14 @@ fn engine_error_to_plan_err(e: EngineError) -> PlanErr {
     }
 }
 
+/// An engine error as the legacy engine reports it. A JSON error keeps its code.
 fn engine_error_to_eval_err(e: EngineError) -> EvalErr {
+    let error = match e {
+        EngineError::Json(e) => EvaluationError::Json(e),
+        e => EvaluationError::IllegalState(e.to_string()),
+    };
     EvalErr {
-        errors: vec![EvaluationError::IllegalState(e.to_string())],
+        errors: vec![error],
     }
 }
 

@@ -23,12 +23,15 @@ bench = false
 
 [dependencies]
 partiql-common = { path = "../partiql-common" }
+partiql-json = { path = "../partiql-json" }
+partiql-json-item = { path = "../partiql-json-item" }
 partiql-logical = { path = "../partiql-logical" }
 partiql-value = { path = "../partiql-value" }
 ordered-float = "5"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 thiserror = "1"
 regex = "1"
+time = "0.3"
 regex-syntax = "0.8"
 rustc-hash = "2"
 delegate = "0.13"
@@ -39,6 +42,7 @@ ion-rs = "=1.0.0-rc.11"
 ion-rs_old = { version = "0.18", package = "ion-rs" }
 indexmap = "2"
 partiql-catalog = { path = "../partiql-catalog" }
+partiql-eval = { path = "../partiql-eval" }
 partiql-extension-ion = { path = "../extension/partiql-extension-ion" }
 partiql-logical-planner = { path = "../partiql-logical-planner" }
 partiql-parser = { path = "../partiql-parser" }
