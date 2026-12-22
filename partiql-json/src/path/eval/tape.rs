@@ -94,6 +94,15 @@ impl<'a> Container<'a> {
         (value < end).then_some((value, end))
     }
 
+    /// Member `i` of an object: the start and end of its key's bytes, and of its value, in the node.
+    pub(crate) fn member(&self, i: usize) -> Option<((usize, usize), (usize, usize))> {
+        let (start, _) = self.span(i)?;
+        let klen = usize_at(self.node, start)?;
+        let k = start.checked_add(4)?;
+        let key = (k, k.checked_add(klen)?);
+        Some((key, self.child(i)?))
+    }
+
     /// The key of member `i`, as bytes.
     fn key(&self, i: usize) -> Option<&'a [u8]> {
         let (start, _) = self.span(i)?;
@@ -201,6 +210,63 @@ mod tests {
             Some(Fast::Int(1))
         ));
         assert!(c.find(b"zz").value.is_none());
+    }
+
+    /// The tags and the header size above copy `partiql-json-item`'s layout. Each scalar the builder writes must
+    /// read back here as the same value, so a change to that layout fails this test.
+    #[test]
+    fn reads_what_the_builder_writes() {
+        let mut b = partiql_json_item::JsonBuilder::new();
+        b.begin_array().unwrap();
+        b.null().unwrap();
+        b.bool(false).unwrap();
+        b.bool(true).unwrap();
+        b.int(-7).unwrap();
+        b.bigint(i64::MIN).unwrap();
+        b.decimal_i128_with_precision(-12345, 2, 9).unwrap();
+        b.double(2.5).unwrap();
+        b.string("héllo").unwrap();
+        b.begin_array().unwrap();
+        b.end().unwrap();
+        b.begin_object().unwrap();
+        b.key("k").unwrap();
+        b.int(1).unwrap();
+        b.end().unwrap();
+        // A DECIMAL of more than 38 digits is read through `JsonView::scalar`.
+        b.decimal_digits(false, &"9".repeat(40), 0).unwrap();
+        b.end().unwrap();
+        let item = b.finish().unwrap();
+        let bytes = item.view().as_bytes();
+        let c = Container::new(item.view()).unwrap();
+        assert!(!c.is_object());
+        let read: Vec<Option<Fast<'_>>> = (0..c.len())
+            .map(|i| {
+                let (s, e) = c.child(i).unwrap();
+                fast(&bytes[s..e])
+            })
+            .collect();
+        assert_eq!(read.len(), 11);
+        assert!(matches!(read[0], Some(Fast::Null)));
+        assert!(matches!(read[1], Some(Fast::Bool(false))));
+        assert!(matches!(read[2], Some(Fast::Bool(true))));
+        assert!(matches!(read[3], Some(Fast::Int(-7))));
+        assert!(matches!(read[4], Some(Fast::BigInt(i64::MIN))));
+        assert!(matches!(read[5], Some(Fast::Dec(-12345, 2, 9))));
+        assert!(matches!(read[6], Some(Fast::Double(d)) if d == 2.5));
+        assert!(matches!(read[7], Some(Fast::Str(s)) if s == "héllo".as_bytes()));
+        assert!(matches!(read[8], Some(Fast::Container)));
+        assert!(matches!(read[9], Some(Fast::Container)));
+        assert!(read[10].is_none());
+        // The inner containers read too: the empty array, and the object's key and value.
+        let (s, e) = c.child(8).unwrap();
+        let inner = Container::new(JsonView::from_trusted(&bytes[s..e])).unwrap();
+        assert_eq!(inner.len(), 0);
+        let (s, e) = c.child(9).unwrap();
+        let obj_bytes = &bytes[s..e];
+        let obj = Container::new(JsonView::from_trusted(obj_bytes)).unwrap();
+        assert!(obj.is_object());
+        let (s, e) = obj.find(b"k").value.unwrap();
+        assert!(matches!(fast(&obj_bytes[s..e]), Some(Fast::Int(1))));
     }
 
     #[test]

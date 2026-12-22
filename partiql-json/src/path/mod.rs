@@ -29,8 +29,8 @@ mod serde_impl;
 
 pub use error::{PathError, PathErrorCode, PathLimit};
 pub use eval::{
-    EvalError, ItemRef, PassingValue, PathLimits, PathResult, PathScratch, PathStatus, SqlState,
-    DEFAULT_MAX_JSON_STEPS, MAX_PATH_ARENA_BYTES, MAX_PATH_SEQUENCE_BYTES,
+    Datetime, EvalError, ItemRef, KeyValue, PassingValue, PathLimits, PathResult, PathScratch,
+    PathStatus, SqlState, DEFAULT_MAX_JSON_STEPS, MAX_PATH_ARENA_BYTES, MAX_PATH_SEQUENCE_BYTES,
     MAX_PATH_SEQUENCE_LENGTH,
 };
 pub use ir::JsonPath;

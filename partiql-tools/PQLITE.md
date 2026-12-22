@@ -212,7 +212,8 @@ them is about 2 GiB. A file from someone you do not trust can hold such a graph,
 Reading a stored graph charges one unit of graph work per node, edge and payload value it
 decodes, nested values and graphs included, before it reads each one. Each stored graph must
 fit the budget on its own: a scan of many rows, or a join that reads a table again for each
-outer row, needs only its largest graph's units. Past the budget, the query fails with `reading
+outer row, needs only its largest graph's units. This is for now: once pqlite keeps decoded
+graphs between scans of a statement, the budget will bound the statement's whole decode. Past the budget, the query fails with `reading
 a stored graph passed the limit of N units of graph work (--max-graph-bindings)`, at the same
 point every time. Writing counts the same units, and refuses a graph that needs more than the
 budget: raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with
