@@ -56,7 +56,11 @@ fn bench_graph(c: &mut Criterion) {
             let compiled = plan(&text);
             let (count, used) = run(&compiled, bindings(&value), budget);
             assert_eq!(count, expected, "{}", query.name());
-            assert!(used <= budget, "{} used {used} of {budget}", query.name());
+            assert!(
+                used.saturating_mul(2) <= budget,
+                "{} used {used} of {budget}",
+                query.name()
+            );
             group.bench_with_input(
                 BenchmarkId::new(query.name(), "auto"),
                 &compiled,
