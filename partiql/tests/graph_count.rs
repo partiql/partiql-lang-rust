@@ -685,8 +685,10 @@ const KEPT: &[(&str, &str)] = &[
 ///
 /// It guards the rule that a kept result is read only while the context holds no error: in
 /// strict mode an operator gives MISSING once its context holds an error, so without the rule
-/// the kept WHERE matches more paths after node 7's error than the reference does. The planner
-/// unit test checks that each WHERE here is one the planner keeps.
+/// the kept WHERE matches more paths after node 7's error than the reference does. That keeping
+/// takes effect end to end is shown by `a_factored_middle_node_tests_its_where_once_per_node`,
+/// whose work counts one WHERE per middle node only when the host answers it from the table.
+/// The planner's unit test checks the operator forms used here.
 #[test]
 fn a_node_where_kept_per_node_gives_what_testing_it_each_time_gives() {
     let g = graph();

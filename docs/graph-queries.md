@@ -1046,18 +1046,20 @@ the paths would not, or, on a graph with few steps per node, fail a budget that 
 pass. A count of more paths than a graph pattern join can hold is the same error
 as for matching them.
 
-The middle node may have a label, and a `WHERE` that reads only its own variable and literals
-through operators, with no function call or subquery, such as `(m:A WHERE m.w < 50)`. The `WHERE` is then tested once at each middle node that a step
-reaches and the label admits, and each test is charged as one `WHERE`. If it raises an error at
-any of those nodes, as `m.w` does in `Strict` mode for a node with no `w`, the paths are matched
-one at a time, so the error is raised as often as building the rows raises it.
+The middle node may have a label, and a `WHERE` that reads only its own variable and literals,
+such as `(m:A WHERE m.w < 50)`, as described for kept `WHERE` clauses below. The `WHERE` is then
+tested once at each middle node that a step reaches and the label admits, and each test is
+charged as one `WHERE`. If it raises an error at any of those nodes, as `m.w` does in `Strict`
+mode for a node with no `w`, the paths are matched one at a time, so the error is raised as often
+as building the rows raises it.
 
 In any match, a node `WHERE` that reads only its own variable and literals is evaluated once
 per node. It may use comparison, arithmetic, logical and string operators, `BETWEEN`,
 `IS [NOT] NULL` and the other `IS` tests, property reads with constant steps, and the graph
-element functions. A `WHERE` with a function call or a subquery is evaluated at every test.
-The kept result serves the node's later tests in the same evaluation. Each test is still charged as a `WHERE`, so this changes no result, error or work. The result is not kept at
-a node where the `WHERE` raises an error, nor once the query has recorded any error.
+element functions. A `WHERE` with any other function call, `LIKE` or a subquery is evaluated
+at every test. The kept result serves the node's later tests in the same evaluation. Each test
+is still charged as a `WHERE`, so this changes no result, error or work. The result is not kept
+at a node where the `WHERE` raises an error, nor once the query has recorded any error.
 
 Because a count's charge differs from matching's, whether a query fits a budget can depend on
 its columns and its mode. `(a) -[:E]-> (b) COLUMNS (a.id AS k)` is counted at one unit per path

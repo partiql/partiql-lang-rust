@@ -1660,8 +1660,30 @@ fn node_only_reads(
                 )
                 && each(base)
         }
-        ValueExpr::UnExpr(_, e) => each(e),
-        ValueExpr::BinaryExpr(_, l, r) => each(l) && each(r),
+        // Each of these operators reads only its operands. One added later is not kept until it
+        // is checked and listed here.
+        ValueExpr::UnExpr(UnaryOp::Pos | UnaryOp::Neg | UnaryOp::Not, e) => each(e),
+        ValueExpr::BinaryExpr(
+            BinaryOp::And
+            | BinaryOp::Or
+            | BinaryOp::Concat
+            | BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Gt
+            | BinaryOp::Gteq
+            | BinaryOp::Lt
+            | BinaryOp::Lteq
+            | BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::Exp
+            | BinaryOp::BitwiseAnd
+            | BinaryOp::In,
+            l,
+            r,
+        ) => each(l) && each(r),
         ValueExpr::BetweenExpr(logical::BetweenExpr { value, from, to }) => {
             each(value) && each(from) && each(to)
         }
