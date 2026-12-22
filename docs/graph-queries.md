@@ -961,6 +961,44 @@ for each length it tries, so it can spend more than the default work budget on
 a large graph. A label or a `WHERE` on the last node pattern lets each source stop as soon as it
 has found its paths. Otherwise, raise `max_graph_bindings`.
 
+### Reachability: write `ANY`, or let the planner do it
+
+To ask which nodes a path reaches, and not how many paths there are, write `ANY` before the
+path pattern. It keeps one path per first and last node, and runs on the breadth-first search
+above, so each node is reached once per source:
+
+```sql
+SELECT r.b FROM GRAPH_TABLE (g MATCH ANY (a WHERE a.name = 'Alice') -[:Knows]->+ (b)
+                             COLUMNS (b.name AS b)) AS r
+```
+
+The planner does the same for a query that reads only the first and last node of a path and
+removes duplicate rows anyway. Its results, errors and MISSING values are those of matching
+every path; only the work spent drops. It applies when all of these hold:
+
+- The query removes duplicates with `SELECT DISTINCT`, with a `GROUP BY` whose aggregates are
+  `DISTINCT`, `MIN` or `MAX`, as in `COUNT(DISTINCT r.b)`, or is the subquery of `EXISTS`.
+  Between the `GRAPH_TABLE` and that point there is only a `WHERE` or a `SELECT` list. The
+  query has no `ORDER BY`, `LIMIT` or `OFFSET`, except that `ORDER BY` is fine under `EXISTS`.
+- The `COLUMNS` read only the first and last node variables: no path variable, no
+  `PATH_LENGTH`, no edge, no group variable and no node in between. In the `(g MATCH ...)`
+  form, only those two nodes are named.
+- No `WHERE` tests an element after the first node, and the graph pattern has no `WHERE`. The
+  first node's `WHERE` reads only that node.
+- It is one path pattern under the default match mode, and the breadth-first search for `ANY`
+  applies to it, as the paragraph above says. Under TRAIL, ACYCLIC or SIMPLE that is a single
+  quantified edge with a lower bound of 0 or 1, directed or under ACYCLIC, where a shortest
+  walk keeps the mode. Other patterns match every path, as written.
+
+```sql
+SELECT COUNT(DISTINCT r.b) AS reached
+FROM GRAPH_TABLE (g MATCH TRAIL (a WHERE a.name = 'Alice') -[:Knows]->+ (b)
+                  COLUMNS (b.name AS b)) AS r
+```
+
+Here the planner runs the search for `ANY`, though the query enumerates every trail as
+written. Writing `ANY` yourself says what you mean and does not depend on these rules.
+
 ## The work budget
 
 A graph pattern can have many more matches than the graph has elements. To keep a query from

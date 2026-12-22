@@ -35,6 +35,8 @@ use partiql_value::{Bag, BindingsName, GraphVarIndex, List, Tuple, Value, Varian
 use petgraph::prelude::StableGraph;
 use rustc_hash::FxHashMap;
 
+mod reach;
+
 #[macro_export]
 macro_rules! correct_num_args_or_err {
     ($self:expr, $args:expr, $exact_num:literal, $name:expr) => {
@@ -79,6 +81,12 @@ pub struct EvaluatorPlanner<'c> {
     /// For each graph match being planned, innermost last, its node WHERE clauses whose result
     /// at a node can be kept ([`node_only_reads`]), with the variables each one reads.
     graph_node_wheres: Vec<Vec<(FilterId, Vec<BindingsName<'static>>)>>,
+    /// Set while the subquery of an `EXISTS` is planned, which reads only whether it has a
+    /// row; [`Self::plan_eval`] takes it.
+    exists_subquery: bool,
+    /// Set while a scan that [`reach::reach_scans`] chose is planned; its graph match takes
+    /// it, and runs its path pattern as [`physical::PathPatternMatch::Reach`].
+    reach_next: bool,
 }
 
 impl From<(&str, BindError)> for PlanningError {
@@ -161,6 +169,8 @@ impl<'c> EvaluatorPlanner<'c> {
             graph_filters: vec![],
             graph_seeds: vec![],
             graph_node_wheres: vec![],
+            exists_subquery: false,
+            reach_next: false,
         }
     }
 
@@ -181,6 +191,9 @@ impl<'c> EvaluatorPlanner<'c> {
     #[inline]
     fn plan_eval<const STRICT: bool>(&mut self, lg: &LogicalPlan<BindingsOp>) -> EvalPlan {
         let flows = lg.flows();
+        // The graph scans read only through their endpoints, under an operator that removes
+        // duplicates, which may run as reachability.
+        let reach = reach::reach_scans(lg, std::mem::take(&mut self.exists_subquery));
 
         let mut plan_graph: StableGraph<_, _> = Default::default();
         let mut seen = FxHashMap::default();
@@ -215,7 +228,10 @@ impl<'c> EvaluatorPlanner<'c> {
             let mut add_node = |op_id: &OpId| {
                 let logical_op = lg.operator(*op_id).unwrap();
                 *seen.entry(*op_id).or_insert_with(|| {
-                    plan_graph.add_node(self.get_eval_node::<{ STRICT }>(logical_op))
+                    self.reach_next = reach.contains(op_id);
+                    let node = self.get_eval_node::<{ STRICT }>(logical_op);
+                    self.reach_next = false;
+                    plan_graph.add_node(node)
                 })
             };
 
@@ -525,6 +541,7 @@ impl<'c> EvaluatorPlanner<'c> {
         &mut self,
         graph_match: &GraphMatchExpr,
     ) -> Result<(EvalGraphMatch, Vec<Box<dyn EvalExpr>>), Box<dyn EvalExpr>> {
+        let reach = std::mem::take(&mut self.reach_next);
         let GraphMatchExpr {
             value,
             pattern,
@@ -547,7 +564,14 @@ impl<'c> EvaluatorPlanner<'c> {
         self.graph_filters.push(vec![]);
         self.graph_seeds.push(vec![]);
         self.graph_node_wheres.push(vec![]);
-        let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
+        let planned = self
+            .plan_graph_plan::<{ STRICT }>(pattern)
+            .map(|planned| match planned {
+                physical::PathPatternMatch::Group(group) if reach => {
+                    physical::PathPatternMatch::Reach(group)
+                }
+                other => other,
+            });
         let filters = self
             .graph_filters
             .pop()
@@ -1045,7 +1069,20 @@ impl<'c> EvaluatorPlanner<'c> {
                 )
             }
             ValueExpr::Call(logical::CallExpr { name, arguments }) => {
-                let args = self.plan_values::<{ STRICT }, _>(arguments.iter());
+                let args = if *name == CallName::Exists {
+                    // The subquery of an `EXISTS` is read only for whether it has a row.
+                    arguments
+                        .iter()
+                        .map(|arg| {
+                            self.exists_subquery = matches!(arg, ValueExpr::SubQueryExpr(_));
+                            let arg = self.plan_value::<{ STRICT }>(arg);
+                            self.exists_subquery = false;
+                            arg
+                        })
+                        .collect()
+                } else {
+                    self.plan_values::<{ STRICT }, _>(arguments.iter())
+                };
                 match name {
                     CallName::Lower => ("lower", EvalStringFn::Lower.bind::<{ STRICT }>(args)),
                     CallName::Upper => ("upper", EvalStringFn::Upper.bind::<{ STRICT }>(args)),
