@@ -19,15 +19,21 @@ pub enum SearchQuery {
     AnyShortestPair,
     /// W2-B4: `ALL SHORTEST` between the pair of W2-B3.
     AllShortestPair,
+    /// W2-B6a: W2-B1 from the median-degree node under TRAIL, with `*`.
+    AnyShortestTrailStar,
+    /// W2-B6b: the same with `+`, which can come back to the source.
+    AnyShortestTrailPlus,
 }
 
 impl SearchQuery {
-    pub const ALL: [SearchQuery; 5] = [
+    pub const ALL: [SearchQuery; 7] = [
         SearchQuery::AnyShortestMedian,
         SearchQuery::AnyShortestMax,
         SearchQuery::AnyShortestPairs,
         SearchQuery::AnyShortestPair,
         SearchQuery::AllShortestPair,
+        SearchQuery::AnyShortestTrailStar,
+        SearchQuery::AnyShortestTrailPlus,
     ];
 
     /// The name used by the criterion suite.
@@ -38,6 +44,8 @@ impl SearchQuery {
             SearchQuery::AnyShortestPairs => "w2_b2_any_shortest_512_pairs",
             SearchQuery::AnyShortestPair => "w2_b3_any_shortest_pair",
             SearchQuery::AllShortestPair => "w2_b4_all_shortest_pair",
+            SearchQuery::AnyShortestTrailStar => "w2_b6a_any_shortest_trail_star",
+            SearchQuery::AnyShortestTrailPlus => "w2_b6b_any_shortest_trail_plus",
         }
     }
 }
@@ -140,6 +148,34 @@ pub fn query(graph: &GenGraph, starts: Starts, query: SearchQuery) -> (String, u
                 expected,
             )
         }
+        SearchQuery::AnyShortestTrailStar | SearchQuery::AnyShortestTrailPlus => {
+            let s = starts.median as usize;
+            let reached = if query == SearchQuery::AnyShortestTrailStar {
+                bfs(graph, &adj, s).0.iter().flatten().count() as u64
+            } else {
+                // The nodes some path of one edge or more reaches: those the out-neighbors
+                // of `s` reach.
+                let mut seen = vec![false; graph.nodes.len()];
+                for &k in &adj[s] {
+                    let (dist, _) = bfs(graph, &adj, graph.edges[k as usize].dst as usize);
+                    for (n, d) in dist.iter().enumerate() {
+                        seen[n] |= d.is_some();
+                    }
+                }
+                seen.iter().filter(|s| **s).count() as u64
+            };
+            let quant = if query == SearchQuery::AnyShortestTrailStar {
+                "*"
+            } else {
+                "+"
+            };
+            (
+                count(&format!(
+                    "ANY SHORTEST TRAIL (a WHERE a.id = {s}) -[:E]->{quant} (b)"
+                )),
+                reached,
+            )
+        }
         SearchQuery::AnyShortestPairs => {
             let pairs = pairs(graph, &adj, starts, 512);
             let bag: Vec<String> = pairs
@@ -155,19 +191,20 @@ pub fn query(graph: &GenGraph, starts: Starts, query: SearchQuery) -> (String, u
     }
 }
 
-/// The search benchmarks that run at `edges` edges. The 512 pairs of W2-B2 are 512 searches
-/// on the general path, so they run at 10k edges only, and W2-B1 up to 100k edges.
+/// The search benchmarks that run at `edges` edges. The 512 pairs of W2-B2 are 512 searches,
+/// each with its own scan for its source and target, so they run at 10k edges only.
 pub fn runs(edges: usize) -> &'static [SearchQuery] {
     use SearchQuery as Q;
     match edges {
         e if e <= 10_000 => &Q::ALL,
-        e if e <= 100_000 => &[
+        _ => &[
             Q::AnyShortestMedian,
             Q::AnyShortestMax,
             Q::AnyShortestPair,
             Q::AllShortestPair,
+            Q::AnyShortestTrailStar,
+            Q::AnyShortestTrailPlus,
         ],
-        _ => &[Q::AnyShortestPair, Q::AllShortestPair],
     }
 }
 
