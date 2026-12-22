@@ -25,8 +25,11 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt::{Debug, Formatter};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
+use unicase::UniCase;
 
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// How many seed indexes this thread built, exact or not.
     static BUILDS: Cell<usize> = const { Cell::new(0) };
@@ -76,12 +79,53 @@ enum KeyKind {
 }
 
 /// What a seed reads from the head's node. Seeds with the same read share one index.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Two reads are equal when they read the same values: a case-insensitive name equals another
+/// that folds to the same case, as name lookup compares them, so `a.NAME` and `a.name` share
+/// one index. A case-sensitive name equals only the same name read case-sensitively.
+#[derive(Debug, Clone)]
 pub(crate) enum SeedRead {
     /// `v.key`.
     Property(BindingsName<'static>),
     /// `ELEMENT_ID(v)`.
     ElementId,
+}
+
+impl PartialEq for SeedRead {
+    fn eq(&self, other: &Self) -> bool {
+        use BindingsName::{CaseInsensitive, CaseSensitive};
+        match (self, other) {
+            (SeedRead::ElementId, SeedRead::ElementId) => true,
+            (SeedRead::Property(CaseSensitive(a)), SeedRead::Property(CaseSensitive(b))) => a == b,
+            (SeedRead::Property(CaseInsensitive(a)), SeedRead::Property(CaseInsensitive(b))) => {
+                UniCase::new(a.as_ref()) == UniCase::new(b.as_ref())
+            }
+            (SeedRead::Property(a), SeedRead::Property(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SeedRead {}
+
+impl Hash for SeedRead {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            SeedRead::ElementId => 0u8.hash(state),
+            SeedRead::Property(BindingsName::CaseSensitive(name)) => {
+                1u8.hash(state);
+                name.hash(state);
+            }
+            SeedRead::Property(BindingsName::CaseInsensitive(name)) => {
+                2u8.hash(state);
+                UniCase::new(name.as_ref()).hash(state);
+            }
+            SeedRead::Property(name) => {
+                3u8.hash(state);
+                name.hash(state);
+            }
+        }
+    }
 }
 
 /// The seed one WHERE allows: `filter` is `var`'s `read` equal to `key`.
@@ -169,6 +213,11 @@ impl SeedIndex {
     }
 }
 
+/// The most reads whose indexes one graph value keeps in one mode. A read past it scans, and
+/// keeps nothing. Each index holds at most one entry per node, so a graph value keeps at most
+/// this many node-sized indexes per mode, freed with the value.
+pub(crate) const MAX_SEED_READS: usize = 16;
+
 /// The seed indexes of one graph value, by mode and read. They are kept with the graph value
 /// ([`SimpleGraph::derived`]), so each index is built at most once per graph value, read and
 /// mode, and every plan over the value shares it. A graph never changes, and a read is
@@ -176,11 +225,28 @@ impl SeedIndex {
 ///
 /// The first head that asks for a read over a graph gets no index and scans, and the second
 /// builds it. Building costs about one scan, so a graph that is matched once pays nothing
-/// extra.
+/// extra. At most [`MAX_SEED_READS`] reads per mode get a slot, asked or built.
 #[derive(Default)]
 pub(crate) struct SeedIndexes {
-    /// The slots of permissive mode, then of strict mode.
-    slots: Mutex<[FxHashMap<SeedRead, SeedSlot>; 2]>,
+    slots: Mutex<ModeSlots>,
+}
+
+/// The slots of each mode. A MISSING read makes an index not exact in strict mode only, so
+/// the two modes do not share indexes.
+#[derive(Default)]
+struct ModeSlots {
+    permissive: FxHashMap<SeedRead, SeedSlot>,
+    strict: FxHashMap<SeedRead, SeedSlot>,
+}
+
+impl ModeSlots {
+    fn of(&mut self, strict: bool) -> &mut FxHashMap<SeedRead, SeedSlot> {
+        if strict {
+            &mut self.strict
+        } else {
+            &mut self.permissive
+        }
+    }
 }
 
 /// The index of one read over one graph.
@@ -203,24 +269,26 @@ impl SeedIndexes {
         read_node: impl Fn(GNodeId, &dyn EvalContext) -> Value,
     ) -> Option<Arc<SeedIndex>> {
         let indexes = graph.derived::<SeedIndexes>();
-        let mode = usize::from(strict);
         {
             let mut slots = indexes.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            match slots[mode].get(&hint.read) {
+            let slots = slots.of(strict);
+            match slots.get(&hint.read) {
+                None if slots.len() >= MAX_SEED_READS => return None,
                 None => {
-                    slots[mode].insert(hint.read.clone(), SeedSlot::Asked);
+                    slots.insert(hint.read.clone(), SeedSlot::Asked);
                     return None;
                 }
                 Some(SeedSlot::Built(index)) => return index.clone(),
                 Some(SeedSlot::Asked) => {}
             }
         }
-        // Built with the lock released, since the read is a PartiQL expression. Two threads
-        // that build at once build the same index, and the later one is kept.
+        // Built with the lock released, since the read is a PartiQL expression.
         let index =
             SeedIndex::build(graph.topology().nodes(), strict, ctx, read_node).map(Arc::new);
         let mut slots = indexes.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        slots[mode].insert(hint.read.clone(), SeedSlot::Built(index.clone()));
+        slots
+            .of(strict)
+            .insert(hint.read.clone(), SeedSlot::Built(index.clone()));
         index
     }
 }
@@ -409,9 +477,68 @@ mod tests {
         );
     }
 
+    fn property_hint(name: BindingsName<'static>) -> SeedHint {
+        SeedHint {
+            read: SeedRead::Property(name),
+            ..element_id_hint(1)
+        }
+    }
+
+    #[test]
+    fn case_variants_of_an_insensitive_name_share_one_index() {
+        let graph = graph_of(2);
+        let builds = Cell::new(0);
+        let ask = |name: BindingsName<'static>| {
+            SeedIndexes::index(&graph, &property_hint(name), false, &ctx(), |node, _| {
+                if node.index() == 0 {
+                    builds.set(builds.get() + 1);
+                }
+                Value::from(node.index() as i64)
+            })
+        };
+        let insensitive = |s: &'static str| BindingsName::CaseInsensitive(s.into());
+        assert!(ask(insensitive("name")).is_none());
+        assert!(ask(insensitive("NAME")).is_some());
+        assert!(ask(insensitive("nAmE")).is_some());
+        assert_eq!(builds.get(), 1);
+        // A case-sensitive name reads only that name, so it has its own index.
+        assert!(ask(BindingsName::CaseSensitive("NAME".into())).is_none());
+        assert!(ask(BindingsName::CaseSensitive("NAME".into())).is_some());
+        assert_eq!(builds.get(), 2);
+    }
+
+    #[test]
+    fn a_graph_keeps_at_most_max_seed_reads_per_mode() {
+        let graph = graph_of(2);
+        let reads = Cell::new(0);
+        let ask = |i: usize, strict: bool| {
+            let name = BindingsName::CaseSensitive(format!("p{i}").into());
+            SeedIndexes::index(&graph, &property_hint(name), strict, &ctx(), |_, _| {
+                reads.set(reads.get() + 1);
+                Value::from(1)
+            })
+        };
+        for i in 0..MAX_SEED_READS + 4 {
+            assert!(ask(i, false).is_none());
+            let built = ask(i, false);
+            assert_eq!(built.is_some(), i < MAX_SEED_READS, "read {i}");
+        }
+        // Only the first MAX_SEED_READS reads built an index, over 2 nodes each.
+        assert_eq!(reads.get(), 2 * MAX_SEED_READS);
+        let indexes = graph.derived::<SeedIndexes>();
+        let mut slots = indexes.slots.lock().expect("lock");
+        assert_eq!(slots.of(false).len(), MAX_SEED_READS);
+        // The bound is per mode: strict mode still has room.
+        assert!(slots.of(true).is_empty());
+        drop(slots);
+        assert!(ask(0, true).is_none());
+        assert!(ask(0, true).is_some());
+    }
+
     #[test]
     fn graphs_that_share_a_topology_do_not_share_indexes() {
-        // The same nodes with other payloads: a property read gives other values.
+        // The same nodes with other payloads, which a property read would read. This read
+        // ignores payloads, so only the slots tell the two graphs apart.
         let a = graph_of(2);
         let b = SimpleGraph::try_from_parts(
             a.topology().clone(),

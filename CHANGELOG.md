@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-value, partiql-eval: `SimpleGraph::derived` keeps what a caller derives from a graph value. Seed indexes live there, so a new plan over the same graph reuses them ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
+- partiql-eval: seed indexes are kept with the graph value, so a new plan over the same graph reuses them ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
 - partiql-eval: a node `WHERE` that reads only its own variable is evaluated once per node. A two-step `COUNT(*)` from every node now also counts per middle node when that node has such a `WHERE`, and charges the work it does, so its `used()` drops ([#929](https://github.com/partiql/partiql-lang-rust/pull/929)).
 - partiql-eval: in `Strict` mode, `FROM` over a value of type JSON that is not an array is TYPE_UNEXPECTED ([#932](https://github.com/partiql/partiql-lang-rust/pull/932)).
 - *BREAKING* partiql-graph (EXPERIMENTAL): `GraphTypes::NodeId` must be `Ord`, and `GraphExpand` has a new `work_done`. Node order breaks ties between shortest paths ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
@@ -101,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-value (EXPERIMENTAL): `SimpleGraph::derived` keeps one value per type that a caller derives from a graph value ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
 - partiql-logical-planner, partiql-logical: plan path search prefixes such as `ANY SHORTEST` as `PathPatternMatch::Selective`. `KEEP` and explicit `ALL` with a path mode run too ([#917](https://github.com/partiql/partiql-lang-rust/pull/917)).
 - pqlite: tables store graph values, as fields and as whole rows ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
 - partiql-extension-ion: PartiQL-encoded Ion writes graphs as `$graph::` values that read back equal. `decode::decode_graph` and `decode::is_graph` read one from any Ion reader, and under its depth limit a value too deep is `IonDecodeError::TooDeep` and an `$ion::` payload `IonDecodeError::BoxedUnderDepthLimit` ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).

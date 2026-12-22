@@ -322,15 +322,21 @@ impl SimpleGraph {
         })
     }
 
-    /// The `T` kept with this graph value. The first call for a `T` makes it with
-    /// `T::default()`, and every later call, from any plan or thread, gets the same one.
+    /// The `T` kept with this graph value. EXPERIMENTAL: this may change or go without notice.
+    /// The first call for a `T` makes it with `T::default()`, and every later call gets the
+    /// same one.
     ///
     /// A caller keeps here what it derives from the graph, such as an index of a property's
     /// values, so that it is built once per graph value and not once per plan. A graph never
     /// changes, so what is derived from it stays right. It depends on the payloads, which
     /// graph values that share a topology need not share, so it is kept with the value, not
-    /// the topology. Each caller should use a private type for `T`. `T` is dropped with the
-    /// graph. Equality, hashing, ordering, `Debug` and serialization ignore it.
+    /// the topology. Each caller should use a private type for `T`. `T` lives as long as the
+    /// graph value and is dropped with it. Equality, hashing, ordering, `Debug` and
+    /// serialization ignore it.
+    ///
+    /// A graph value is shared through an `Rc` today, so one thread reaches it. The slot is a
+    /// `Mutex`, and `T` must be `Send + Sync`, so that it stays sound when graph values can be
+    /// shared across threads.
     pub fn derived<T: Any + Default + Send + Sync>(&self) -> Arc<T> {
         let mut derived = self
             .derived
@@ -342,8 +348,9 @@ impl SimpleGraph {
             .or_insert_with(|| Arc::new(T::default()))
             .clone();
         drop(derived);
-        // The entry for `TypeId::of::<T>()` always holds a `T`.
-        value.downcast::<T>().unwrap_or_default()
+        value
+            .downcast::<T>()
+            .expect("the entry for TypeId::of::<T>() holds a T")
     }
 
     /// The payload slot of `elem`, `&None` for an element the graph does not have.

@@ -389,7 +389,8 @@ such as `a.w > 3`, keeps the scan. So does a `WHERE` that compares with a column
 built the second time any plan starts such a path over the same graph value, and the graph value
 keeps it, so a query that runs more than once, a new plan of it, or a query that runs once per row
 of an earlier `FROM` item gains from it. The results, the errors and the work budget are the same
-either way.
+either way. A graph value keeps the indexes of at most 16 reads per mode, and frees them when the
+value is dropped. A read past that scans.
 
 Here the `GRAPH_TABLE` runs once per row of `t`, and from the second row on, its start comes from
 the index of `name`:
