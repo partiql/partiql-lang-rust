@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-eval: a fused `COUNT(*)` over one quantified edge `{m,n}` with `n <= 4`, in `WALK` or `TRAIL` mode, counts its paths level by level instead of searching them. It charges the work it does, so `used()` drops ([#PR](https://github.com/partiql/partiql-lang-rust/pull/PR)).
+- partiql-eval: a fused `COUNT(*)` over one quantified edge `{m,n}` with `n <= 4`, in `WALK` or `TRAIL` mode, counts its paths level by level instead of searching them. It charges the work it does, so `used()` drops ([#935](https://github.com/partiql/partiql-lang-rust/pull/935)).
 - partiql-ast-passes: the errors for an unbounded quantifier also suggest `ANY SHORTEST` ([#921](https://github.com/partiql/partiql-lang-rust/pull/921)).
 - partiql-ast-passes: new errors for KEEP over a search prefix, DIFFERENT EDGES with a selective path pattern, and joins or references a selective path pattern does not allow ([#917](https://github.com/partiql/partiql-lang-rust/pull/917)).
 - pqlite: the first graph written to a file stamps it with schema version 2, which an older pqlite refuses to open ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
