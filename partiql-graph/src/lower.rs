@@ -25,11 +25,11 @@ pub enum LowerError {
 }
 
 /// Where a WHERE clause sits in a pattern.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
-pub enum WhereSite {
-    /// A node pattern's WHERE.
-    Node,
+pub enum WhereSite<'p> {
+    /// A node pattern's WHERE, with the node pattern's label expression.
+    Node(&'p physical::LabelFilter<StringGraphTypes>),
     /// Any other: an edge's, a path's, a group's or the graph pattern's.
     Other,
 }
@@ -41,7 +41,7 @@ pub trait WhereLowering {
     fn lower_where(
         &mut self,
         exprs: &[ValueExpr],
-        site: WhereSite,
+        site: WhereSite<'_>,
     ) -> Result<Box<[FilterId]>, LowerError>;
 }
 
@@ -170,7 +170,7 @@ impl<W: WhereLowering> Lowering<'_, W> {
     fn value_filter(
         &mut self,
         pattern: &logical::graph::ValueFilter,
-        site: WhereSite,
+        site: WhereSite<'_>,
     ) -> Result<ValueFilter, LowerError> {
         Ok(match pattern {
             logical::graph::ValueFilter::Always => ValueFilter::Always,
@@ -185,10 +185,9 @@ impl<W: WhereLowering> Lowering<'_, W> {
         &mut self,
         pattern: &logical::graph::NodeFilter,
     ) -> Result<physical::NodeFilter<StringGraphTypes>, LowerError> {
-        Ok(physical::NodeFilter {
-            label: label_filter(&pattern.label)?,
-            filter: self.value_filter(&pattern.filter, WhereSite::Node)?,
-        })
+        let label = label_filter(&pattern.label)?;
+        let filter = self.value_filter(&pattern.filter, WhereSite::Node(&label))?;
+        Ok(physical::NodeFilter { label, filter })
     }
 
     fn edge_filter(

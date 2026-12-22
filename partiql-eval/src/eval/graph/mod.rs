@@ -4,6 +4,7 @@
 
 pub(crate) mod binding;
 pub(crate) mod host;
+pub(crate) mod kernel;
 pub(crate) mod seed;
 
 pub(crate) use partiql_graph::{evaluator, plan, simple_graph};
