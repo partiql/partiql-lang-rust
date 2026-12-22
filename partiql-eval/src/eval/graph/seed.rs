@@ -233,10 +233,10 @@ impl SeedCache {
 }
 
 /// A context that notes that an error was raised instead of recording it, for building an
-/// index. Everything else is the context it wraps.
-struct QuietContext<'c> {
-    inner: &'c dyn EvalContext,
-    noted: Cell<bool>,
+/// index or testing a node WHERE once. Everything else is the context it wraps.
+pub(crate) struct QuietContext<'c> {
+    pub(crate) inner: &'c dyn EvalContext,
+    pub(crate) noted: Cell<bool>,
 }
 
 impl Debug for QuietContext<'_> {
@@ -282,6 +282,10 @@ impl EvalContext for QuietContext<'_> {
 
     fn max_graph_bindings(&self) -> usize {
         self.inner.max_graph_bindings()
+    }
+
+    fn max_json_steps(&self) -> u64 {
+        self.inner.max_json_steps()
     }
 
     fn graph_work(&self) -> Option<&GraphWork> {

@@ -234,31 +234,3 @@ fn rows_after_an_error_in_strict_mode_are_skipped() {
         Err(vec!["INVALID_JSON_TEXT".to_string()])
     );
 }
-
-// The legacy engine doesn't run `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` yet: compiling the plan reports it, in
-// both modes.
-#[test]
-fn the_query_operators_are_not_yet_implemented() {
-    let catalog = PartiqlCatalog::default().to_shared_catalog();
-    for q in [
-        "JSON_VALUE('{}', 'lax $.a')",
-        "JSON_QUERY('{}', 'lax $.a' WITH WRAPPER)",
-        "JSON_EXISTS('{}', 'lax $.a')",
-    ] {
-        let parsed = partiql_parser::Parser::default().parse(q).expect("parse");
-        let logical = LogicalPlanner::new(&catalog)
-            .lower(&parsed)
-            .unwrap_or_else(|e| panic!("{q}: {e:?}"));
-        for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
-            let err = EvaluatorPlanner::new(mode, &catalog)
-                .compile(&logical)
-                .err()
-                .unwrap_or_else(|| panic!("{q}: compiled"));
-            let text = format!("{err:?}");
-            assert!(
-                text.contains("JSON_VALUE, JSON_QUERY and JSON_EXISTS"),
-                "{q}: {text}"
-            );
-        }
-    }
-}
