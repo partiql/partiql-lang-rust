@@ -9,6 +9,7 @@
 //! edge. The search finds the same paths once each, so the count is the same.
 
 use crate::engine::{GraphEngine, Stop};
+use crate::evaluator::MAX_COUNTED_ROWS;
 use crate::plan::{
     LabelFilter, NodeFilter, NodeMatch, PathElement, PathGroup, PathMode, PathPatternMatch,
     TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
@@ -21,11 +22,6 @@ pub(crate) const MAX_UNROLLED: u32 = 4;
 
 /// The work of keeping one path of a level below the last: one entry, its parent and its step.
 pub(crate) const LEVEL_PATH_COST: usize = 1;
-
-/// The work of reading the number of steps in one slot of the adjacency index, which
-/// [`GraphExpand::count_steps_except`](crate::engine::GraphExpand::count_steps_except) charges
-/// once per call.
-pub(crate) const RANGE_COUNT_COST: usize = 1;
 
 /// The work of looking one edge up in a range of steps sorted by edge, which
 /// [`GraphExpand::count_steps_except`](crate::engine::GraphExpand::count_steps_except) charges
@@ -228,13 +224,17 @@ impl<'p, GT: GraphTypes> Unrolled<'p, GT> {
     }
 }
 
-/// `total + found`, or too large.
+/// `total + found`, or too large when the sum passes the rows a join can index, as matching
+/// the paths would (see `GraphEvaluator::count_rows`).
 fn add<GT: GraphTypes, G: GraphEngine<GT>>(
     graph: &G,
     total: usize,
     found: usize,
 ) -> Result<usize, Stop> {
-    total.checked_add(found).ok_or_else(|| graph.too_large())
+    match total.checked_add(found) {
+        Some(sum) if (sum as u64) <= MAX_COUNTED_ROWS => Ok(sum),
+        _ => Err(graph.too_large()),
+    }
 }
 
 /// Appends the edges of path `index` of level `level` to `edges`, last first.

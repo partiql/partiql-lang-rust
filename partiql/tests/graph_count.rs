@@ -7,10 +7,12 @@
 //! so its rows are built. At every budget from 0 to one past the work the reference uses, in
 //! both modes, the results, the recorded errors and the work used must be equal.
 //!
-//! A two-step series from every node with nothing tested but the middle node's label is counted
-//! per middle node, and charges the work it does: three units per node. For those the results
-//! and errors are equal at every budget that fits that work, and below it the count stops with
-//! the budget error at the same budget.
+//! Two counts replace matching, and charge the work they do, not the work of the paths they
+//! count. A last step with nothing to test is counted per path it extends, for one unit each: the
+//! step count it reads. A two-step series from every node with nothing tested but the middle
+//! node's label is counted per middle node, for three units per node. For those the results and
+//! errors are the reference's at every budget that fits that work, the work used is that
+//! charge, and below it the count stops with the budget error at that budget.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -72,15 +74,25 @@ impl EvalContext for WorkContext<'_> {
 /// payload, node 11 with a string id, parallel edges and self-loops, edges labeled E, F, or
 /// both, and 10 undirected edges.
 fn graph() -> Value {
+    graph_with(|i| match i {
+        7 => None,
+        11 => Some(Value::from(tuple![("id", "eleven"), ("w", i)])),
+        _ => Some(Value::from(tuple![("id", i), ("w", (i * 37) % 100)])),
+    })
+}
+
+/// [`graph`] with `{id, w}` on every node, so no WHERE of these tests raises an error in
+/// strict mode.
+fn clean_graph() -> Value {
+    graph_with(|i| Some(Value::from(tuple![("id", i), ("w", (i * 37) % 100)])))
+}
+
+/// [`graph`]'s nodes and edges, with `payload(i)` on node `i`.
+fn graph_with(payload: impl Fn(i64) -> Option<Value>) -> Value {
     let mut g = GraphBuilder::new();
     for i in 0..40i64 {
         let label = if i % 2 == 0 { "A" } else { "B" };
-        let payload = match i {
-            7 => None,
-            11 => Some(Value::from(tuple![("id", "eleven"), ("w", i)])),
-            _ => Some(Value::from(tuple![("id", i), ("w", (i * 37) % 100)])),
-        };
-        g = g.node(format!("n{i}"), [label], payload);
+        g = g.node(format!("n{i}"), [label], payload(i));
     }
     let mut x: u64 = 0x5EED;
     for k in 0..130 {
@@ -196,6 +208,115 @@ fn same_in(counted: &str, reference: &str, g: &Value, modes: &[bool]) {
     }
 }
 
+/// The sum of every integer field named `n` in `value`, at any depth: the count of a query.
+fn rows_of(value: &Value) -> usize {
+    match value {
+        Value::Bag(b) => b.iter().map(rows_of).sum(),
+        Value::List(l) => l.iter().map(rows_of).sum(),
+        Value::Tuple(t) => t
+            .pairs()
+            .map(|(name, v)| match v {
+                Value::Integer(i) if name == "n" => usize::try_from(*i).expect("a count"),
+                _ => rows_of(v),
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Checks a count whose last step of `steps` is counted per path. `prefix` is the reference
+/// query without the last step. Building the rows charges one unit for each step the last step
+/// reads and `steps` for each path it keeps, and the count replaces that with one unit for each
+/// path it extends, a row of `prefix`. At every budget the count gives the reference's result
+/// and errors when the budget fits that work, and the budget error at that budget otherwise.
+#[track_caller]
+fn last_counted(
+    counted: &str,
+    reference: &str,
+    prefix: &str,
+    steps: usize,
+    g: &Value,
+    modes: &[bool],
+) {
+    for &strict in modes {
+        assert!(is_counted_in(counted, strict), "{counted} is not counted");
+        assert!(!is_counted_in(reference, strict), "{reference} is counted");
+        let (expected, reference_work) = outcome(reference, strict, g, usize::MAX);
+        let (result, used) = outcome(counted, strict, g, usize::MAX);
+        assert_eq!(result, expected, "strict {strict}: {counted}");
+        let work = match (&expected, outcome(prefix, strict, g, usize::MAX).0) {
+            (Ok(rows), Ok(prefix_rows)) => {
+                let work = reference_work - (steps + 1) * rows_of(rows) + rows_of(&prefix_rows);
+                assert_eq!(used, work, "strict {strict}: {counted}");
+                work
+            }
+            // An error in strict mode leaves no rows to read, so the work is checked only
+            // through the budget below. `clean_graph` checks it in strict mode.
+            _ => used,
+        };
+        for limit in 0..=work + 1 {
+            within_budget(counted, reference, strict, g, limit, work, &expected);
+        }
+    }
+}
+
+/// [`last_counted`] for [`count`] of `pattern` and `prefix` in both modes, with
+/// [`REFERENCE`] added to `columns` for the reference. The prefix has only [`REFERENCE`], since
+/// it may not declare every variable `columns` reads.
+#[track_caller]
+fn last_counted_pattern(pattern: &str, prefix: &str, columns: &str, g: &Value) {
+    let reference = format!("{columns}, {REFERENCE}");
+    last_counted(
+        &count(pattern, columns),
+        &count(pattern, &reference),
+        &count(prefix, REFERENCE),
+        pattern.matches('[').count(),
+        g,
+        &[false, true],
+    );
+}
+
+/// Checks `counted` at `limit`: the reference's `expected` result when the limit fits `work`,
+/// and otherwise the reference's budget error, or the budget error at `limit` where the
+/// reference fits.
+#[track_caller]
+fn within_budget(
+    counted: &str,
+    reference: &str,
+    strict: bool,
+    g: &Value,
+    limit: usize,
+    work: usize,
+    expected: &Result<Value, Vec<String>>,
+) {
+    let (result, used) = outcome(counted, strict, g, limit);
+    if limit >= work {
+        assert_eq!(
+            (&result, used),
+            (expected, work),
+            "strict {strict} at limit {limit}: {counted}"
+        );
+        return;
+    }
+    let errors = result.expect_err("over the budget");
+    let (failed, reference_used) = outcome(reference, strict, g, limit);
+    if reference_used > limit {
+        assert_eq!(
+            Err(errors),
+            failed,
+            "strict {strict} at limit {limit}: {counted}"
+        );
+    } else {
+        // On a sparse graph the count can charge more than matching.
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(&format!("limit of {limit} "))),
+            "strict {strict} at limit {limit}: {counted}: {errors:?}"
+        );
+    }
+}
+
 /// The nodes of [`graph`]: a factored count charges three units for each.
 const NODES: usize = 40;
 
@@ -213,21 +334,8 @@ fn factored(counted: &str, reference: &str, g: &Value) {
             outcome(counted, strict, g, usize::MAX),
             (expected.clone(), work)
         );
-        for limit in 0..=work {
-            let (result, _) = outcome(counted, strict, g, limit);
-            if limit < work {
-                let (failed, _) = outcome(reference, strict, g, limit);
-                assert!(failed.is_err(), "{reference} at {limit}");
-                assert_eq!(
-                    result, failed,
-                    "strict {strict} at limit {limit}: {counted}"
-                );
-            } else {
-                assert_eq!(
-                    result, expected,
-                    "strict {strict} at limit {limit}: {counted}"
-                );
-            }
+        for limit in 0..=work + 1 {
+            within_budget(counted, reference, strict, g, limit, work, &expected);
         }
     }
 }
@@ -250,22 +358,46 @@ fn a_factored_middle_node_charges_its_work() {
     }
 }
 
+/// Patterns whose last step is counted per path, each with the pattern up to that step.
+const LAST_COUNTED: &[(&str, &str)] = &[
+    (
+        "(a) -[:E]-> (m:A WHERE m.w < 50) -[:E]-> (b)",
+        "(a) -[:E]-> (m:A WHERE m.w < 50)",
+    ),
+    ("(a:A) -[:E]-> (m) -[:E]-> (b)", "(a:A) -[:E]-> (m)"),
+    (
+        "(a WHERE a.w < 50) -[:E]-> (m) -[:E]-> (b)",
+        "(a WHERE a.w < 50) -[:E]-> (m)",
+    ),
+    (
+        "(a) -[:E]-> (m) -[:E]-> (b) -[:E]-> (c)",
+        "(a) -[:E]-> (m) -[:E]-> (b)",
+    ),
+    ("(a) -[:E|F]-> (m) -[:E]-> (b)", "(a) -[:E|F]-> (m)"),
+    ("(a) -[:E]-> (b)", "(a)"),
+    ("(a) -[:F]-> (b)", "(a)"),
+    ("(a) <-[:E]- (b)", "(a)"),
+    ("(a) ~[e]~ (b)", "(a)"),
+    ("(a) -[e]-> (b)", "(a)"),
+    ("(a WHERE a.id < 5) -[:E]-> (b)", "(a WHERE a.id < 5)"),
+];
+
+#[test]
+fn a_counted_last_step_charges_one_unit_per_path() {
+    for g in [graph(), clean_graph()] {
+        for (pattern, prefix) in LAST_COUNTED {
+            last_counted_pattern(pattern, prefix, "1 AS k", &g);
+        }
+    }
+}
+
+/// Patterns that match as building rows does, with the same work.
 const PATTERNS: &[&str] = &[
-    "(a) -[:E]-> (m:A WHERE m.w < 50) -[:E]-> (b)",
-    "(a:A) -[:E]-> (m) -[:E]-> (b)",
-    "(a WHERE a.w < 50) -[:E]-> (m) -[:E]-> (b)",
-    "(a) -[:E]-> (m) -[:E]-> (b) -[:E]-> (c)",
-    "(a) -[:E|F]-> (m) -[:E]-> (b)",
     "(a) -[:E]-> (m) -[:E]-> (a)",
     // A label the graph does not have matches nothing, and is not factored.
     "(a) -[:Nope]-> (m) -[:E]-> (b)",
     "(a) -[]-> (m) -[:Nope]-> (b)",
-    "(a) -[:E]-> (b)",
-    "(a) -[:F]-> (b)",
-    "(a) <-[:E]- (b)",
-    "(a) ~[e]~ (b)",
     "(a) -[e]- (b)",
-    "(a) -[e]-> (b)",
     "(a) -[:Nope]-> (b)",
     "(a) -[:E|F]-> (b)",
     "(a) -[:E]-> (a)",
@@ -279,7 +411,6 @@ const PATTERNS: &[&str] = &[
     "((a) -[:E]-> (m) WHERE a.w < m.w) -[:E]-> (b)",
     "(a) -[:E]-> (m), (m) -[:F]-> (b)",
     "(a WHERE a.id < 5)",
-    "(a WHERE a.id < 5) -[:E]-> (b)",
 ];
 
 #[test]
@@ -301,14 +432,21 @@ fn several_counts_and_columns() {
         )
     };
     factored(&query("1 AS k, 'x' AS s"), &query(REFERENCE), &g);
-    let pattern = "(a:A) -[:E]-> (m) -[:E]-> (b)";
-    let query = |columns: &str| {
+    let query = |pattern: &str, columns: &str| {
         format!(
             "SELECT COUNT(*) AS n, COUNT(1) AS c FROM GRAPH_TABLE (g MATCH {pattern} \
              COLUMNS ({columns})) AS r"
         )
     };
-    same(&query("1 AS k, 'x' AS s"), &query(REFERENCE), &g);
+    let (pattern, prefix) = ("(a:A) -[:E]-> (m) -[:E]-> (b)", "(a:A) -[:E]-> (m)");
+    last_counted(
+        &query(pattern, "1 AS k, 'x' AS s"),
+        &query(pattern, REFERENCE),
+        &query(prefix, REFERENCE),
+        2,
+        &g,
+        &[false, true],
+    );
 }
 
 #[test]
@@ -358,15 +496,14 @@ fn columns_that_cannot_fail_are_counted() {
         "ELEMENT_ID(a) AS k",
         "ELEMENT_ID(b) AS k, a IS LABELED A AS l, PROPERTY_EXISTS(b, w) AS p",
     ] {
-        for pattern in [
-            "(a) -[:E]-> (b)",
-            "(a WHERE a.w > 30) -[:F]-> (m) <-[:E]- (b)",
+        for (pattern, prefix) in [
+            ("(a) -[:E]-> (b)", "(a)"),
+            (
+                "(a WHERE a.w > 30) -[:F]-> (m) <-[:E]- (b)",
+                "(a WHERE a.w > 30) -[:F]-> (m)",
+            ),
         ] {
-            same(
-                &count(pattern, columns),
-                &count(pattern, &format!("{columns}, {REFERENCE}")),
-                &g,
-            );
+            last_counted_pattern(pattern, prefix, columns, &g);
         }
         let pattern = "(a) -[:E]-> (m) -[:E]-> (b)";
         factored(
@@ -391,9 +528,12 @@ fn a_property_column_is_counted_in_permissive_mode_only() {
     for columns in ["a.id AS k", "a.w AS w, b.id AS i", "a.nope.deeper[0] AS x"] {
         let counted = count("(a) -[:E]-> (b)", columns);
         assert!(!is_counted_in(&counted, true), "{counted}");
-        same_in(
+        let reference = format!("{columns}, {REFERENCE}");
+        last_counted(
             &counted,
-            &count("(a) -[:E]-> (b)", &format!("{columns}, {REFERENCE}")),
+            &count("(a) -[:E]-> (b)", &reference),
+            &count("(a)", &reference),
+            1,
             &g,
             &[false],
         );
@@ -405,13 +545,20 @@ fn a_property_column_is_counted_in_permissive_mode_only() {
 #[test]
 fn a_count_in_a_correlated_subquery() {
     // A subquery plans the same way, so its count is fused too, and the pattern's WHERE reads
-    // the enclosing row.
+    // the enclosing row. The subquery's one value is the column `n`, which the work reads.
     let g = graph();
-    let query = |columns: &str| {
+    let query = |step: &str, columns: &str| {
         format!(
             "SELECT x.t, (SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a WHERE a.w < x.t) \
-             -[:E]-> (b) COLUMNS ({columns})) AS r) AS c FROM <<{{'t': 30}}, {{'t': 70}}>> AS x"
+             {step} COLUMNS ({columns})) AS r) AS n FROM <<{{'t': 30}}, {{'t': 70}}>> AS x"
         )
     };
-    same(&query("1 AS k"), &query(REFERENCE), &g);
+    last_counted(
+        &query("-[:E]-> (b)", "1 AS k"),
+        &query("-[:E]-> (b)", REFERENCE),
+        &query("", REFERENCE),
+        1,
+        &g,
+        &[false, true],
+    );
 }

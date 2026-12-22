@@ -25,12 +25,16 @@ pub struct Stop;
 pub type Steps<GT> = Vec<(<GT as GraphTypes>::EdgeId, <GT as GraphTypes>::NodeId)>;
 
 /// The work of reading one step of a node's adjacency, which [`GraphExpand::expand`] charges
-/// for each step it reads, and [`GraphExpand::count_steps`] for each step it counts.
+/// for each step it reads.
 pub(crate) const STEP_READ_COST: usize = 1;
+
+/// The work of reading how many steps a node has in one slot of the index, which
+/// [`GraphExpand::count_steps`] charges once per call.
+pub(crate) const STEP_COUNT_COST: usize = 1;
 
 /// The work per node of [`GraphExpand::count_two_steps`]: one unit for the node, and one for
 /// each of the two step counts it reads.
-pub(crate) const TWO_STEP_COUNT_COST: usize = 3;
+pub(crate) const TWO_STEP_COUNT_COST: usize = 1 + 2 * STEP_COUNT_COST;
 
 /// The work of keeping a path of `edges` edges, which a series charges for each path it keeps
 /// or counts, as the path is copied.
@@ -39,6 +43,27 @@ pub(crate) fn kept_path_cost(edges: usize) -> usize {
 }
 
 /// A trait to find path heads and to extend paths one step at a time.
+///
+/// # Work
+///
+/// Matching charges the budget (`max_graph_bindings`) for the work it does, in units. The
+/// engine charges, in the method that does the work:
+///
+/// - one unit per node visited: a node tested as a head or in place, and each node
+///   [`Self::count_two_steps`] visits;
+/// - one unit per head kept as a path of length 0, in [`Self::heads`];
+/// - one unit per adjacency entry read: each step [`Self::expand`] reads, each step count
+///   [`Self::count_steps`], [`Self::count_steps_except`] and [`Self::count_two_steps`] read
+///   from the index, and each edge [`Self::count_steps_except`] looks up;
+/// - the units of each WHERE it evaluates.
+///
+/// The caller charges, through [`Self::charge`], each path a later step keeps and each join row
+/// built.
+///
+/// A count charges the entries it reads, not the paths it counts. So a counted pattern can
+/// charge less than matching the same paths, or, on a graph where most step counts are 0,
+/// more. Each charge depends only on the plan and the graph, so `used()` is the same on every
+/// run.
 pub trait GraphExpand<GT: GraphTypes> {
     /// The nodes that match `spec`, in node order. Each node tested, and each node kept as a
     /// path of length 0, spends one unit of work.
@@ -64,6 +89,11 @@ pub trait GraphExpand<GT: GraphTypes> {
     /// Counts the entries of a path a search stores; the caller has charged them.
     fn count_stored(&self, entries: usize);
 
+    /// The units of work this engine has charged so far. A search that does work once for
+    /// several sources reads it before and after, and charges the difference once more for
+    /// each other source, so that the budget does not depend on how sources share work.
+    fn work_done(&self) -> usize;
+
     /// Notes the depth of a search's stack of choices.
     fn note_depth(&self, depth: usize);
 
@@ -88,19 +118,20 @@ pub trait GraphExpand<GT: GraphTypes> {
 
     /// The number of steps from `from` that match `step`, when `step` has no test to run: no
     /// WHERE on its edge, its right-hand node or the triple, no right-hand node label, one
-    /// direction, and a named label or none on the edge. It charges in one go what
-    /// [`Self::expand`] charges for them, one unit per step read, plus `kept` units per step,
-    /// what the caller charges per kept path. The count is the number of steps
+    /// direction, and a named label or none on the edge. The count is the number of steps
     /// [`Self::expand`] returns, so it follows the same one-step-per-edge rule.
     ///
-    /// `None`, with nothing charged, when `step` has a test to run or the charge does not fit
-    /// in the budget. The caller then expands one step at a time, so that it stops at the same
-    /// unit of work as it always does.
+    /// It charges the work it does, not the work of the paths it counts: one unit for the step
+    /// count it reads from the index, whatever the count. `from` is the end of a path the
+    /// caller has already charged, so it is not charged again. An edge label the graph does not
+    /// have reads nothing and charges nothing, as in [`Self::expand`].
+    ///
+    /// `None`, with nothing charged, when `step` has a test to run. The caller then expands
+    /// one step at a time.
     fn count_steps(
         &self,
         _from: &GT::NodeId,
         _step: &TripleStepMatch<GT>,
-        _kept: usize,
     ) -> Option<Result<usize, Stop>> {
         None
     }

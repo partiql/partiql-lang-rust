@@ -17,7 +17,7 @@ use partiql_value::{tuple, DateTime, EdgeDirection, Graph, GraphBuilder, Value};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use crate::common::{compile, lower, parse};
+use crate::common::{compile, lower, parse, CountingContext};
 use partiql_graph::testing::{set_search_path, SearchPath};
 
 mod common;
@@ -351,8 +351,7 @@ fn rows_on(graph: &Value, query: &str, path: SearchPath) -> Vec<String> {
 fn both_search_paths_agree() {
     // Every query runs on the general path and on the path a query picks. Per partition, the
     // lengths and counts agree, and ALL SHORTEST, which keeps every tied path, gives the same
-    // rows. ANY SHORTEST may break a tie another way, so its rows give only lengths. Until the
-    // multi-source search lands, the general search is the only one, so both settings run it.
+    // rows. ANY SHORTEST may break a tie another way, so its rows give only lengths.
     let mut rng = StdRng::seed_from_u64(0xD1FF);
     let patterns = [
         "ANY SHORTEST (a) -[e]->* (b)",
@@ -365,8 +364,15 @@ fn both_search_paths_agree() {
         "ALL SHORTEST ACYCLIC (a) -[e]-* (b)",
         "ANY SHORTEST SIMPLE (a) -[e]->+ (b)",
         "ANY SHORTEST (a) -[e]->* (b WHERE b.id = 'n0')",
+        "ALL SHORTEST TRAIL (a) <-[e]-+ (b)",
+        "DIFFERENT EDGES ANY SHORTEST (a) -[e]->+ (b)",
+        "ANY SHORTEST ACYCLIC (a) ~[e]~+ (b)",
+        "ALL SHORTEST SIMPLE (a) -[e]->{1,3} (b)",
+        "ANY SHORTEST TRAIL (a) -[e]-+ (b)",
+        "ANY SHORTEST TRAIL (a) <~[e]~+ (b)",
+        "ALL SHORTEST SIMPLE (a) ~[e]~> {1,3} (b)",
     ];
-    for _ in 0..200 {
+    for _ in 0..400 {
         let mut shape = Shape::random(&mut rng);
         shape.edges.truncate(9);
         let graph = shape.value();
@@ -377,8 +383,12 @@ fn both_search_paths_agree() {
         } else {
             "a.id AS a, b.id AS b, PATH_LENGTH(p) AS n"
         };
+        let (mode, pattern) = match pattern.strip_prefix("DIFFERENT EDGES ") {
+            Some(rest) => ("DIFFERENT EDGES ", rest),
+            None => ("", pattern),
+        };
         let query = format!(
-            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = {pattern} COLUMNS ({columns})) AS r"
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH {mode}p = {pattern} COLUMNS ({columns})) AS r"
         );
         assert_eq!(
             rows_on(&graph, &query, SearchPath::General),
@@ -386,6 +396,34 @@ fn both_search_paths_agree() {
             "{shape:?} `{query}`"
         );
     }
+}
+
+/// The work `query` uses over `graph` on `path`.
+fn used_on(graph: &Value, query: &str, path: SearchPath) -> usize {
+    let _guard = set_search_path(path);
+    let parsed = parse(query).expect("parse");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(EvaluationMode::Permissive, &catalog, lowered).expect("compile");
+    let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), usize::MAX);
+    let ok = plan.execute(&ctx).is_ok();
+    assert!(ok, "`{query}`");
+    ctx.used()
+}
+
+#[test]
+fn the_fast_path_spends_less() {
+    // On a chain of 40 nodes, the general search walks the chain again for each depth, and
+    // the multi-source search once, for every source together.
+    let shape = Shape {
+        nodes: 40,
+        edges: (0..39).map(|i| (i, i + 1, true)).collect(),
+    };
+    let graph = shape.value();
+    let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST (a) -[e]->* (b) COLUMNS (a.id AS a)) AS r";
+    let general = used_on(&graph, query, SearchPath::General);
+    let fast = used_on(&graph, query, SearchPath::Auto);
+    assert!(fast < general, "{fast} and {general}");
 }
 
 #[test]
@@ -398,4 +436,90 @@ fn a_where_that_is_never_true_ends() {
     };
     let query = "SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST ((s) -[e]->* (t) WHERE s.id <> t.id) COLUMNS (s.id AS s)) AS r";
     assert!(rows_on(&shape.value(), query, SearchPath::Auto).is_empty());
+}
+
+/// 600 nodes: a chain, and an edge from each node to the one 7 times its index, so that
+/// sources have many shortest paths and more than one batch of 512 runs.
+fn wide_shape() -> Shape {
+    let nodes = 600;
+    let mut edges: Vec<(usize, usize, bool)> = (0..nodes - 1).map(|i| (i, i + 1, true)).collect();
+    edges.extend((0..nodes).map(|i| (i, (i * 7) % nodes, true)));
+    Shape { nodes, edges }
+}
+
+#[test]
+fn more_than_one_batch_agrees_with_the_general_search() {
+    // 600 sources run as a full batch of 512 lanes and a partial one of 88.
+    let graph = wide_shape().value();
+    for query in [
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = ALL SHORTEST (a) -[e]->* (b WHERE b.id = 'n5') COLUMNS (a.id AS a, PATH_LENGTH(p) AS n, MIN(e.id) AS lo, MAX(e.id) AS hi)) AS r",
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH p = ANY SHORTEST (a) -[e]->* (b WHERE b.id = 'n5') COLUMNS (a.id AS a, PATH_LENGTH(p) AS n)) AS r",
+    ] {
+        let fast = rows_on(&graph, query, SearchPath::Auto);
+        assert!(fast.len() >= 500, "{}", fast.len());
+        assert_eq!(fast, rows_on(&graph, query, SearchPath::General), "`{query}`");
+    }
+}
+
+#[test]
+fn a_source_does_not_depend_on_its_batch() {
+    // A source alone and in a batch with 599 others: the same tied path, and work charged per
+    // source, so two runs cost what one run of both costs plus one run of none.
+    let graph = wide_shape().value();
+    let q = |sources: &str| {
+        format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST (a WHERE a.id IN [{sources}]) -[e]->* (b WHERE b.id = 'n5') COLUMNS (a.id AS a, MIN(e.id) AS lo, MAX(e.id) AS hi)) AS r")
+    };
+    let alone = rows_on(&graph, &q("'n100'"), SearchPath::Auto);
+    let all: Vec<String> = (0..600).map(|i| format!("'n{i}'")).collect();
+    let together = rows_on(&graph, &q(&all.join(", ")), SearchPath::Auto);
+    assert_eq!(alone.len(), 1);
+    assert!(together.contains(&alone[0]), "{alone:?}");
+    let used = |s: &str| used_on(&graph, &q(s), SearchPath::Auto);
+    assert_eq!(
+        used("'n100'") + used("'n300'"),
+        used("'n100', 'n300'") + used("'none'")
+    );
+}
+
+#[test]
+fn rebuilding_a_long_path_is_linear() {
+    // One path of N edges costs work in proportion to N, the rebuild included, so doubling
+    // the chain at most a little more than doubles the work.
+    let used = |n: usize| {
+        let shape = Shape {
+            nodes: n,
+            edges: (0..n - 1).map(|i| (i, i + 1, true)).collect(),
+        };
+        let query = format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH ALL SHORTEST (a WHERE a.id = 'n0') -[e]->* (b WHERE b.id = 'n{}') COLUMNS (COUNT(e.id) AS c)) AS r", n - 1);
+        used_on(&shape.value(), &query, SearchPath::Auto)
+    };
+    let (short, long) = (used(200), used(400));
+    assert!(long < short * 5 / 2, "{short} and {long}");
+}
+
+#[test]
+fn the_chain_rule_takes_the_fast_path() {
+    // On a 40-node chain, a shortest trail over directed steps takes the multi-source search,
+    // and over undirected-capable steps it stays on the general search.
+    let shape = Shape {
+        nodes: 40,
+        edges: (0..39).map(|i| (i, i + 1, true)).collect(),
+    };
+    let graph = shape.value();
+    let q = |edge: &str| {
+        format!("SELECT VALUE r FROM GRAPH_TABLE (g MATCH ANY SHORTEST TRAIL (a) {edge}+ (b) COLUMNS (a.id AS a)) AS r")
+    };
+    let directed = q("-[e]->");
+    assert!(
+        used_on(&graph, &directed, SearchPath::Auto)
+            < used_on(&graph, &directed, SearchPath::General)
+    );
+    for edge in ["-[e]-", "<~[e]~"] {
+        let query = q(edge);
+        assert_eq!(
+            used_on(&graph, &query, SearchPath::Auto),
+            used_on(&graph, &query, SearchPath::General),
+            "`{query}`"
+        );
+    }
 }
