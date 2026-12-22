@@ -19,7 +19,6 @@ use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
 use crate::eval::graph::string_graph::StringGraphTypes;
 use partiql_graph::FilterId;
 use partiql_value::{BindingsName, GElemRef, GNodeId, SimpleGraph, Value};
-use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -124,24 +123,28 @@ pub(crate) enum Proven {
 }
 
 impl Proven {
-    fn new(kernel: &Kernel, graph: &SimpleGraph) -> Proven {
-        let new = |k: &Kernel| Box::new(Proven::new(k, graph));
-        match kernel {
+    fn new(kernel: &Kernel, graph: &SimpleGraph) -> Option<Proven> {
+        let new = |k: &Kernel| Proven::new(k, graph).map(Box::new);
+        Some(match kernel {
             Kernel::Bool(b) => Proven::Bool(*b),
             Kernel::Cmp { key, op, lit } => Proven::Cmp {
                 key: key.clone(),
                 op: *op,
                 lit: lit.clone(),
             },
-            Kernel::Labeled(label) => Proven::Labeled(resolve(label, graph)),
-            Kernel::Not(k) => Proven::Not(new(k)),
-            Kernel::And(l, r) => Proven::And(new(l), new(r)),
-            Kernel::Or(l, r) => Proven::Or(new(l), new(r)),
-        }
+            Kernel::Labeled(label) => Proven::Labeled(resolve(label, graph)?),
+            Kernel::Not(k) => Proven::Not(new(k)?),
+            Kernel::And(l, r) => Proven::And(new(l)?, new(r)?),
+            Kernel::Or(l, r) => Proven::Or(new(l)?, new(r)?),
+        })
     }
 
     /// Whether the WHERE is true at `node`. `None` only if the node breaks the proof, which
     /// the proof rules out; the caller then evaluates the WHERE.
+    ///
+    /// A `None` at a leaf is not enough on its own: `AND` and `OR` stop at their first
+    /// operand, so an operand that would raise an error in strict mode may never be read here.
+    /// The per-graph proof is what rules such nodes out, so keep it with any change to this.
     pub(crate) fn test(&self, graph: &SimpleGraph, node: GNodeId) -> Option<bool> {
         Some(match self {
             Proven::Bool(b) => *b,
@@ -165,7 +168,7 @@ impl Proven {
 }
 
 /// The kind of a property's value at every node a label admits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PropertyKind {
     /// Every node has a payload struct whose property is an integer.
     Int,
@@ -204,25 +207,32 @@ fn property_kind(
     kind.unwrap_or(want)
 }
 
+/// `label` with its names resolved in `graph`, as the engine resolves a pattern's labels: a
+/// name the graph lacks is `Never`. `None` for a label expression this does not know, which
+/// then proves nothing.
 fn resolve(
     label: &LabelFilter<StringGraphTypes>,
     graph: &SimpleGraph,
-) -> LabelFilter<SimpleGraphTypes> {
+) -> Option<LabelFilter<SimpleGraphTypes>> {
     let each = |inner: &[LabelFilter<StringGraphTypes>]| {
-        inner.iter().map(|l| resolve(l, graph)).collect::<Vec<_>>()
+        inner
+            .iter()
+            .map(|l| resolve(l, graph))
+            .collect::<Option<Vec<_>>>()
     };
-    match label {
+    Some(match label {
         LabelFilter::Always => LabelFilter::Always,
+        LabelFilter::Never => LabelFilter::Never,
         LabelFilter::AnyLabel => LabelFilter::AnyLabel,
         LabelFilter::Named(name) => match graph.topology().label_id(name) {
             Some(id) => LabelFilter::Named(id),
             None => LabelFilter::Never,
         },
-        LabelFilter::Negated(inner) => LabelFilter::Negated(Box::new(resolve(inner, graph))),
-        LabelFilter::Conjunction(inner) => LabelFilter::Conjunction(each(inner)),
-        LabelFilter::Disjunction(inner) => LabelFilter::Disjunction(each(inner)),
-        _ => LabelFilter::Never,
-    }
+        LabelFilter::Negated(inner) => LabelFilter::Negated(Box::new(resolve(inner, graph)?)),
+        LabelFilter::Conjunction(inner) => LabelFilter::Conjunction(each(inner)?),
+        LabelFilter::Disjunction(inner) => LabelFilter::Disjunction(each(inner)?),
+        _ => return None,
+    })
 }
 
 fn node_has(label: &LabelFilter<SimpleGraphTypes>, graph: &SimpleGraph, node: GNodeId) -> bool {
@@ -234,6 +244,10 @@ fn node_has(label: &LabelFilter<SimpleGraphTypes>, graph: &SimpleGraph, node: GN
 
 /// A node WHERE expression that has a kernel: its kernel, and the label of its node pattern,
 /// which admits every node the engine tests it at.
+///
+/// A kernel reads the payload of the node it is tested at, whatever variable its property
+/// reads name. So it must run only behind [`NodeWheres`](crate::eval::graph::host::NodeWheres)'s
+/// check that every read names the bound variable, as the host does.
 #[derive(Debug, Clone)]
 pub(crate) struct KernelHint {
     pub(crate) filter: FilterId,
@@ -244,9 +258,10 @@ pub(crate) struct KernelHint {
 /// The kernels of a match whose proof holds over its last graph value, by [`FilterId`].
 pub(crate) type ProvenKernels = Box<[Option<Proven>]>;
 
-/// The proven kernels of the last graph value a match ran over, and the graph's shape
-/// statistics behind them. A match keeps one, so each proof is checked once per graph value
-/// and plan. It keeps the graph by a weak reference and compares it by pointer, as the seed
+/// The proven kernels of the last graph value a match ran over. A match keeps one, so each
+/// proof is checked once per graph value and plan. The shape statistics behind a proof are
+/// computed for it and not kept. Like building a seed index, checking a proof is not charged
+/// to the budget: it reads each admitted node's payload once per property its kernel reads. It keeps the graph by a weak reference and compares it by pointer, as the seed
 /// cache does.
 #[derive(Debug, Default)]
 pub(crate) struct KernelCache {
@@ -273,24 +288,20 @@ impl KernelCache {
     }
 }
 
-/// Checks each kernel's proof over `graph`. The shape statistics are computed once per
-/// label and property the kernels read.
+/// Checks each kernel's proof over `graph`: one shape pass per property each kernel reads.
 fn prove(graph: &SimpleGraph, hints: &[KernelHint], filters: usize) -> ProvenKernels {
     let mut table: Vec<Option<Proven>> = (0..filters).map(|_| None).collect();
-    let mut shapes: FxHashMap<(String, String, PropertyKind), PropertyKind> = FxHashMap::default();
     for hint in hints {
-        let label = resolve(&hint.label, graph);
+        let Some(label) = resolve(&hint.label, graph) else {
+            continue;
+        };
         let mut reads = vec![];
         hint.kernel.reads(&mut reads);
-        let holds = reads.into_iter().all(|(key, want)| {
-            let shape_key = (format!("{:?}", hint.label), format!("{key:?}"), want);
-            *shapes
-                .entry(shape_key)
-                .or_insert_with(|| property_kind(graph, &label, key, want))
-                == want
-        });
+        let holds = reads
+            .into_iter()
+            .all(|(key, want)| property_kind(graph, &label, key, want) == want);
         if let (true, Some(slot)) = (holds, table.get_mut(hint.filter.0 as usize)) {
-            *slot = Some(Proven::new(&hint.kernel, graph));
+            *slot = Proven::new(&hint.kernel, graph);
         }
     }
     table.into_boxed_slice()
@@ -323,8 +334,8 @@ mod tests {
             ints(3),
             Some(Value::from(tuple![("w", "x")])),
         ]);
-        let a = resolve(&LabelFilter::Named("A".into()), &g);
-        let b = resolve(&LabelFilter::Named("B".into()), &g);
+        let a = resolve(&LabelFilter::Named("A".into()), &g).expect("label");
+        let b = resolve(&LabelFilter::Named("B".into()), &g).expect("label");
         let int = PropertyKind::Int;
         assert_eq!(property_kind(&g, &a, &w(), int), PropertyKind::Int);
         // Node 1 has no payload.
@@ -334,7 +345,7 @@ mod tests {
             PropertyKind::Other
         );
         // A label the graph lacks admits no node.
-        let none = resolve(&LabelFilter::Named("C".into()), &g);
+        let none = resolve(&LabelFilter::Named("C".into()), &g).expect("label");
         assert_eq!(
             property_kind(&g, &none, &w(), PropertyKind::Str),
             PropertyKind::Str

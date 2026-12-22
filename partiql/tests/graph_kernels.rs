@@ -2,10 +2,12 @@
 //!
 //! A node WHERE that compares its node's properties with integer or string literals, or tests
 //! its labels, runs as a typed kernel over a graph value where the graph's shape proves it
-//! cannot fail. Each case runs such a WHERE and a reference that adds `AND ELEMENT_ID(v) IS NOT
-//! NULL`, which is always true and raises no error but has no kernel, so it is evaluated. On
-//! random graphs, some proven and some not, the results, the recorded errors and the work must be
-//! equal at several budgets in both modes.
+//! cannot fail. Each case runs such a WHERE and a reference that adds `AND x.t = 1`, where `x`
+//! is a row of the enclosing query with `t` equal to 1. The reference is always the WHERE's own
+//! value, raises no error and charges the same, but it reads the enclosing row, so it gets
+//! neither a kernel nor a kept result per node: it is evaluated as written at every test. On
+//! random graphs, some proven and some not, the results, the recorded errors and the work must
+//! be equal at several budgets in both modes.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -171,6 +173,9 @@ const WHERES: &[&str] = &[
     "v.s >= 'm'",
     "TRUE AND v.w > 90",
     "v IS LABELED A AND (v.w <= 10 OR v.s = '')",
+    // A case-sensitive key, and a label the graph does not have.
+    "v.\"w\" < 50",
+    "v IS LABELED Nope OR v.w > 30",
 ];
 
 /// Patterns with a node WHERE `{w}` on the variable it names, factored and not.
@@ -180,6 +185,9 @@ const PATTERNS: &[(&str, &str)] = &[
     ("(a:B) -[:E]-> (m WHERE {w}) -[:E]-> (b)", "m"),
     ("(m:A WHERE {w}) -[:E]-> (b)", "m"),
     ("WALK (a) -[:E]->{1,2} (b:A WHERE {w})", "b"),
+    // The head's WHERE raises an error in strict mode on graphs with odd payloads while the
+    // kernel is proven, so this checks that no kernel runs once the query holds an error.
+    ("(a WHERE a.w < 5) -[:E]-> (m:A WHERE {w}) -[:E]-> (b)", "m"),
 ];
 
 #[test]
@@ -194,12 +202,12 @@ fn a_proven_kernel_gives_what_the_evaluator_gives() {
                     .replace("v.", &format!("{var}."))
                     .replace("v IS", &format!("{var} IS"));
                 let kernel = pattern.replace("{w}", &w);
-                let reference =
-                    pattern.replace("{w}", &format!("({w}) AND ELEMENT_ID({var}) IS NOT NULL"));
+                let reference = pattern.replace("{w}", &format!("({w}) AND x.t = 1"));
                 for columns in ["1 AS k", "ELEMENT_ID(b) || '' AS r"] {
                     let query = |p: &str| {
                         format!(
-                            "SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH {p} COLUMNS ({columns})) AS r"
+                            "SELECT x.t, (SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH {p} \
+                             COLUMNS ({columns})) AS r) AS c FROM <<{{'t': 1}}>> AS x"
                         )
                     };
                     let (kernel, reference) = (query(&kernel), query(&reference));
