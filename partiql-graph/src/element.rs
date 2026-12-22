@@ -148,21 +148,50 @@ mod tests {
         let g = GraphBuilder::new()
             .node("a", ["A"], None)
             .node("b", Vec::<String>::new(), None)
-            .edge("e", "a", "b", Vec::<String>::new(), None, EdgeDirection::Directed)
-            .edge("u", "a", "b", Vec::<String>::new(), None, EdgeDirection::Undirected)
+            .edge(
+                "e",
+                "a",
+                "b",
+                Vec::<String>::new(),
+                None,
+                EdgeDirection::Directed,
+            )
+            .edge(
+                "u",
+                "a",
+                "b",
+                Vec::<String>::new(),
+                None,
+                EdgeDirection::Undirected,
+            )
             .build()
             .expect("graph");
         let t = g.topology();
-        let (a, b) = (GElemRef::Node(GNodeId::new(0)), GElemRef::Node(GNodeId::new(1)));
-        let (e, u) = (GElemRef::Edge(GEdgeId::new(0)), GElemRef::Edge(GEdgeId::new(1)));
+        let (a, b) = (
+            GElemRef::Node(GNodeId::new(0)),
+            GElemRef::Node(GNodeId::new(1)),
+        );
+        let (e, u) = (
+            GElemRef::Edge(GEdgeId::new(0)),
+            GElemRef::Edge(GEdgeId::new(1)),
+        );
         let run = |f: &ElementFn, args: &[Option<GElemRef>]| call(f, t, args, |_| true);
-        assert_eq!(run(&ElementFn::ElementId, &[Some(e)]), Ok(ElementValue::Id("e")));
+        assert_eq!(
+            run(&ElementFn::ElementId, &[Some(e)]),
+            Ok(ElementValue::Id("e"))
+        );
         assert_eq!(run(&ElementFn::ElementId, &[None]), Ok(ElementValue::Null));
         let labeled = ElementFn::IsLabeled(LabelFilter::Named("A".to_string()));
         assert_eq!(run(&labeled, &[Some(a)]), Ok(ElementValue::Bool(true)));
         assert_eq!(run(&labeled, &[Some(b)]), Ok(ElementValue::Bool(false)));
-        assert_eq!(run(&ElementFn::IsDirected, &[Some(u)]), Ok(ElementValue::Bool(false)));
-        assert_eq!(run(&ElementFn::IsDirected, &[Some(a)]), Ok(ElementValue::Null));
+        assert_eq!(
+            run(&ElementFn::IsDirected, &[Some(u)]),
+            Ok(ElementValue::Bool(false))
+        );
+        assert_eq!(
+            run(&ElementFn::IsDirected, &[Some(a)]),
+            Ok(ElementValue::Null)
+        );
         assert_eq!(
             run(&ElementFn::IsSourceOf, &[Some(a), Some(e)]),
             Ok(ElementValue::Bool(true))
@@ -179,8 +208,14 @@ mod tests {
             run(&ElementFn::IsSourceOf, &[Some(a)]),
             Err(ElementError::NoArgument(1))
         );
-        assert_eq!(run(&ElementFn::PropertyExists, &[None]), Ok(ElementValue::Null));
-        assert_eq!(run(&ElementFn::Same, &[Some(a), Some(a)]), Ok(ElementValue::Bool(true)));
+        assert_eq!(
+            run(&ElementFn::PropertyExists, &[None]),
+            Ok(ElementValue::Null)
+        );
+        assert_eq!(
+            run(&ElementFn::Same, &[Some(a), Some(a)]),
+            Ok(ElementValue::Bool(true))
+        );
         assert_eq!(
             run(&ElementFn::AllDifferent, &[Some(a), Some(b), Some(a)]),
             Ok(ElementValue::Bool(false))

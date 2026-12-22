@@ -267,7 +267,10 @@ impl<W: WhereLowering> Lowering<'_, W> {
                     let triples: Result<Vec<_>, _> = series
                         .triples
                         .iter()
-                        .map(|triple| self.path_match(triple).map(physical::PathPatternMatch::Match))
+                        .map(|triple| {
+                            self.path_match(triple)
+                                .map(physical::PathPatternMatch::Match)
+                        })
                         .collect();
                     let filter = self.value_filter(&series.filter, WhereSite::Other);
                     matches.push(physical::PathPatternMatch::Concat(
@@ -296,7 +299,9 @@ impl<W: WhereLowering> Lowering<'_, W> {
                     logical::graph::MatchMode::RepeatableElements => {
                         physical::MatchMode::RepeatableElements
                     }
-                    logical::graph::MatchMode::DifferentEdges => physical::MatchMode::DifferentEdges,
+                    logical::graph::MatchMode::DifferentEdges => {
+                        physical::MatchMode::DifferentEdges
+                    }
                     _ => return Err(nyi("graph match mode")),
                 };
                 physical::PathPatternMatch::Graph(physical::GraphPatternMatch {

@@ -20,11 +20,11 @@ use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalPlan;
 use itertools::Itertools;
 use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
+use partiql_extension_ion::boxed_ion::BoxedIonType;
 use partiql_graph::lower::{
     check_element_args, check_paths, label_filter, lower_pattern, LowerError, WhereLowering,
     WhereSite,
 };
-use partiql_extension_ion::boxed_ion::BoxedIonType;
 use partiql_logical as logical;
 use partiql_logical::{
     AggFunc, BagOperator, BinaryOp, BindingsOp, CallName, GraphMatchExpr, GraphMatchOutput,
@@ -741,7 +741,9 @@ impl<'c> EvaluatorPlanner<'c> {
                 ("graphmatch expr", expr)
             }
             ValueExpr::GraphElementCall(call) => {
-                if let Err(e) = check_element_args(call, self.graph_scopes.last().copied()).map_err(planning_error) {
+                if let Err(e) = check_element_args(call, self.graph_scopes.last().copied())
+                    .map_err(planning_error)
+                {
                     return self.err(e);
                 }
                 if call.func == logical::GraphElementFn::PathLength {
@@ -1200,7 +1202,6 @@ impl<'c> EvaluatorPlanner<'c> {
     }
 }
 
-
 /// The WHERE clauses of a graph pattern, as [`EvaluatorPlanner`] plans them.
 struct EvalWheres<'p, 'c, const STRICT: bool> {
     planner: &'p mut EvaluatorPlanner<'c>,
@@ -1398,7 +1399,6 @@ fn seed_parts(expr: &ValueExpr) -> Option<(BindingsName<'static>, SeedRead, &Val
     }
     None
 }
-
 
 fn plan_lit(lit: &Lit) -> Result<Value, PlanningError> {
     let lit_to_val = |lit| plan_lit(lit);

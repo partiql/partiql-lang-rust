@@ -5,8 +5,8 @@ use crate::plan::FilterId;
 use crate::work::GraphWork;
 use partiql_value::{GElemRef, GNodeId};
 use std::cell::Cell;
-use std::rc::Rc;
 use std::fmt::{Debug, Formatter};
+use std::rc::Rc;
 
 /// One WHERE clause: whether it is true for the singles and groups it is given.
 pub(crate) type TestFilter = Box<dyn Fn(&[(&str, GElemRef)], &[(&str, &[GElemRef])]) -> bool>;
