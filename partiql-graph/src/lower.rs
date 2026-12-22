@@ -1,6 +1,9 @@
-//! Lowering a logical graph pattern to the plan the matcher runs, with the checks every engine
-//! makes before it runs one. An engine lowers each WHERE clause itself, through
-//! [`WhereLowering`], and the plan names them by [`FilterId`].
+//! Lowering a logical graph pattern to the plan the matcher runs, and the checks every engine
+//! makes on a graph match before it runs one: [`lower_pattern`] checks the pattern's groups,
+//! [`check_paths`] its path variables and [`check_element_args`] each graph function call.
+//! The last two read the match's variables and the calls in its expressions, which an engine
+//! plans on its own, so each engine calls them where it plans those. An engine lowers each
+//! WHERE clause itself, through [`WhereLowering`], and the plan names them by [`FilterId`].
 
 use crate::plan::{self as physical, FilterId, ValueFilter};
 use crate::string_graph::StringGraphTypes;
@@ -456,7 +459,7 @@ pub fn check_element_args(
 }
 
 /// The name of a graph function, as an error message writes it.
-pub fn function_name(func: &logical::GraphElementFn) -> &'static str {
+fn function_name(func: &logical::GraphElementFn) -> &'static str {
     match func {
         logical::GraphElementFn::ElementId => "ELEMENT_ID",
         logical::GraphElementFn::Same => "SAME",
