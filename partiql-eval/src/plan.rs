@@ -1511,11 +1511,11 @@ impl<'c> EvaluatorPlanner<'c> {
             logical::graph::PathPatternMatch::Group(g) => {
                 physical::PathPatternMatch::Group(self.plan_path_group::<{ STRICT }>(g)?)
             }
-            logical::graph::PathPatternMatch::Selective(..) => {
-                return Err(PlanningError::NotYetImplemented(
-                    "path search prefixes such as ANY SHORTEST (SQL/PGQ features G016 to G020)"
-                        .into(),
-                ))
+            logical::graph::PathPatternMatch::Selective(prefix, g) => {
+                physical::PathPatternMatch::Selective(
+                    *prefix,
+                    self.plan_path_group::<{ STRICT }>(g)?,
+                )
             }
             _ => {
                 return Err(PlanningError::NotYetImplemented(
