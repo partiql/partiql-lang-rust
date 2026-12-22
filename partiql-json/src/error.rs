@@ -6,7 +6,7 @@ use std::fmt;
 
 use partiql_json_item::BuildError;
 
-/// EXPERIMENTAL: an error from JSON text, or from `JSON(...)` at runtime.
+/// EXPERIMENTAL: an error from JSON text, or from `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` at runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JsonError {
@@ -45,6 +45,15 @@ pub enum JsonError {
     /// [`JsonError::function_type_mismatch`].
     #[non_exhaustive]
     FunctionTypeMismatch { actual: String },
+    /// At runtime, a value has a type its operator doesn't take, as the context item of `JSON_VALUE`, `JSON_QUERY`
+    /// or `JSON_EXISTS` that is neither a string nor a value of type JSON (`JsonQueryOperators.kt:82-86`). `actual`
+    /// names its type, and `expected` the types the operator takes. It has no SQLSTATE, and it gives MISSING in
+    /// permissive mode, as PLK's TYPE_UNEXPECTED does. Build it with [`JsonError::type_unexpected`].
+    #[non_exhaustive]
+    TypeUnexpected {
+        actual: String,
+        expected: &'static [&'static str],
+    },
 }
 
 /// EXPERIMENTAL: the code of a [`JsonError`], with PLK's name.
@@ -244,6 +253,7 @@ impl JsonError {
             JsonError::FeatureNotSupported { .. } => JsonErrorCode::FeatureNotSupported,
             JsonError::Internal { .. } => JsonErrorCode::InternalError,
             JsonError::FunctionTypeMismatch { .. } => JsonErrorCode::FunctionTypeMismatch,
+            JsonError::TypeUnexpected { .. } => JsonErrorCode::TypeUnexpected,
         }
     }
 
@@ -256,7 +266,8 @@ impl JsonError {
             JsonError::JsonLimitExceeded { .. }
             | JsonError::FeatureNotSupported { .. }
             | JsonError::Internal { .. }
-            | JsonError::FunctionTypeMismatch { .. } => None,
+            | JsonError::FunctionTypeMismatch { .. }
+            | JsonError::TypeUnexpected { .. } => None,
         }
     }
 
@@ -275,6 +286,21 @@ impl JsonError {
     pub fn function_type_mismatch(actual: impl Into<String>) -> Self {
         JsonError::FunctionTypeMismatch {
             actual: actual.into(),
+        }
+    }
+
+    /// [`JsonError::TypeUnexpected`]: a value of type `actual`, where the operator takes the types `expected`.
+    pub fn type_unexpected(actual: impl Into<String>, expected: &'static [&'static str]) -> Self {
+        JsonError::TypeUnexpected {
+            actual: actual.into(),
+            expected,
+        }
+    }
+
+    /// [`JsonError::Internal`]: a broken invariant in a caller of this crate, such as an engine's conversion.
+    pub fn internal(detail: impl Into<String>) -> Self {
+        JsonError::Internal {
+            detail: detail.into(),
         }
     }
 
@@ -343,6 +369,11 @@ impl fmt::Display for JsonError {
             JsonError::FunctionTypeMismatch { actual } => write!(
                 f,
                 "Function reference JSON({actual}) cannot resolve to one of: JSON(CHAR), JSON(VARCHAR), JSON(CLOB), JSON(STRING)."
+            ),
+            JsonError::TypeUnexpected { actual, expected } => write!(
+                f,
+                "Unexpected type {actual}. Expected types: [{}].",
+                expected.join(", ")
             ),
         }
     }

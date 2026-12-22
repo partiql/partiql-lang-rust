@@ -2,6 +2,35 @@
 //!
 //! These are the clauses the query operators keep in a plan, after lowering has refused what PLK 1.9.0 refuses:
 //! `ERROR ON EMPTY` and `ERROR ON ERROR` are not here, because no plan can hold them.
+//!
+//! [`json_value`], [`json_query`] and [`json_exists`] run the operators. They port PLK 1.9.0's
+//! `JsonQueryOperators` and take engine values as [`SqlIn`], so both engines share one implementation and only
+//! convert values at their edges. Each call gets its own work budget, [`OpCx::limits`].
+//!
+//! # Errors
+//!
+//! An exception condition inside an operator, such as invalid JSON text (22032), a path error, or a failed
+//! `RETURNING` cast, goes to the operator's `ON EMPTY` or `ON ERROR` behavior, in both typing modes. The functions
+//! return an error only for what PLK raises as it is:
+//!
+//! - TYPE_UNEXPECTED for a context item that is neither a string nor a value of type JSON. An engine gives MISSING
+//!   for it in permissive mode, and an error in strict mode.
+//! - JSON_LIMIT_EXCEEDED, FEATURE_NOT_SUPPORTED and INTERNAL_ERROR, which are fatal in both modes:
+//!   [`JsonError::is_fatal`](crate::JsonError::is_fatal).
+//!
+//! # Differences from PLK
+//!
+//! - PLR has no CLOB, so a CLOB input or argument has no case here.
+//! - An item PLK can hold and an SQL/JSON item of `partiql-json-item` can't is refused, fatal: a wrapper array
+//!   nested deeper than 255 levels is JSON_LIMIT_EXCEEDED, and a computed DECIMAL past 1,000 digits or scale is
+//!   FEATURE_NOT_SUPPORTED.
+
+mod run;
+
+pub use run::{
+    json_exists, json_query, json_value, ExistsOutcome, JsonOpSite, JsonOut, JsonQueryOptions,
+    JsonValueOptions, OpCx, OpScratch, PassingSpec, QueryOutcome, SqlIn, ValueOutcome,
+};
 
 /// The wrapper clause of `JSON_QUERY`. With no clause, it is [`JsonWrapper::Without`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
