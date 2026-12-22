@@ -572,3 +572,4 @@ impl EvalContext for WorkContext<'_> {
 }
 
 pub mod search;
+pub mod vm;
