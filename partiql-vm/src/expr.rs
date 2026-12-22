@@ -933,19 +933,21 @@ impl Clone for Program {
         // Create a new arena for the cloned program
         let arena = Arena::default();
 
-        // Re-convert all constants to ValueRef using the new arena
-        let const_refs: Vec<ValueRef<'_>> = self
-            .consts
+        // Re-convert all constants to ValueRef using the new arena. The refs borrow the strings
+        // of the clone's own constants, not this program's, which may be dropped first.
+        let consts = self.consts.clone();
+        let const_refs: Vec<ValueRef<'_>> = consts
             .iter()
             .map(|c| ValueRef::from_owned(c, &arena))
             .collect();
 
-        // Safety: Same as in build() - Program owns both consts and arena
+        // Safety: Same as in build() - Program owns both consts and arena. Moving `consts`
+        // into the program moves the vector, not the strings its values hold.
         let const_refs: Vec<ValueRef<'static>> = unsafe { std::mem::transmute(const_refs) };
 
         Program {
             insts: self.insts.clone(),
-            consts: self.consts.clone(),
+            consts,
             arena,
             const_refs,
             keys: self.keys.clone(),

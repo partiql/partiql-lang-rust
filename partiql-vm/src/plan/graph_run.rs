@@ -690,6 +690,12 @@ mod tests {
 
     /// The strings of `query`'s rows of one string column `c`, over a three-node path.
     fn run(query: &str) -> Vec<String> {
+        run_on(query, false)
+    }
+
+    /// As [`run`], on a clone of the compiled plan when `cloned`, with the original dropped
+    /// before the clone runs.
+    fn run_on(query: &str, cloned: bool) -> Vec<String> {
         let w = |n: i64| Some(Value::from(tuple![("w", n)]));
         let graph = GraphBuilder::new()
             .node("a", ["P"], Some(Value::from(tuple![("name", "Ann")])))
@@ -716,9 +722,14 @@ mod tests {
         let logical = planner.lower(&parsed).expect("lower");
         let mut context = CompilationContext::new();
         let id = context.add_catalog("default", Arc::new(Names));
-        let compiled = PlanCompiler::new(&context, EvaluationMode::Strict)
+        let mut compiled = PlanCompiler::new(&context, EvaluationMode::Strict)
             .compile(&logical)
             .expect("compile");
+        if cloned {
+            let original = compiled;
+            compiled = original.clone();
+            drop(original);
+        }
         let mut exec = ExecutionContext::new();
         exec.add_catalog(id, Box::new(Sources(graph)));
         let mut vm = PartiQLVM::new(compiled, &exec).expect("VM");
@@ -765,5 +776,14 @@ mod tests {
              COLUMNS (ELEMENT_ID(x) AS c)) AS r",
         );
         assert_eq!(rows, ["a", "b"]);
+    }
+
+    /// A clone of a plan keeps its own string constants: the WHERE's `'a'` still reads after
+    /// the original plan is dropped.
+    #[test]
+    fn a_cloned_plan_owns_its_constants() {
+        let query = "SELECT r.c FROM GRAPH_TABLE (g MATCH (x WHERE ELEMENT_ID(x) = 'a') -> (y) \
+                     COLUMNS (ELEMENT_ID(y) AS c)) AS r";
+        assert_eq!(run_on(query, true), ["b"]);
     }
 }
