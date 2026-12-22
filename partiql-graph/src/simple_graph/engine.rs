@@ -341,6 +341,10 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
         Ok(result)
     }
 
+    fn work_done(&self) -> usize {
+        self.stats.work.get()
+    }
+
     fn charge(&self, units: usize) -> Result<(), Stop> {
         if self.stopped.get().is_some() {
             return Err(Stop);

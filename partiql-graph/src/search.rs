@@ -28,6 +28,21 @@ use std::hash::{Hash, Hasher};
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
+mod msbfs;
+
+/// Whether a selective path pattern may take the multi-source search: always, unless a test
+/// has set the switch of [`crate::testing`] to the general search.
+fn fast_path_allowed() -> bool {
+    #[cfg(feature = "test-support")]
+    {
+        crate::testing::search_path() == crate::testing::SearchPath::Auto
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        true
+    }
+}
+
 pub(crate) use crate::result::Slot;
 
 /// The position of the first node test of a program, the path's head, just after the root's
@@ -1184,6 +1199,18 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 select.targets = Some(targets.into_iter().collect());
             }
         }
+        if fast_path_allowed() && msbfs::applies(self.program, &prefix, self.different_edges) {
+            for row in msbfs::run(
+                self.program,
+                self.graph,
+                prefix.kind,
+                &heads,
+                select.targets.as_ref(),
+            )? {
+                self.rows.insert(row);
+            }
+            return Ok(self.binding());
+        }
         self.select = Some(select);
         for head in heads {
             if let Some(select) = &mut self.select {
@@ -1223,14 +1250,19 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 }
             }
         }
+        Ok(self.binding())
+    }
+
+    /// The paths found, as the binding of the path pattern.
+    fn binding(self) -> PathPatternBinding<GT> {
         let group = (0..self.program.binders.len())
             .map(|s| self.program.named[s] && self.program.slot_scope[s] != 0)
             .collect();
-        Ok(PathPatternBinding {
+        PathPatternBinding {
             binders: self.program.binders.clone(),
             bindings: self.rows,
             slots: Some(PathSlots { group }),
-        })
+        }
     }
 
     /// At the edge step `pc`, at `vertex`: whether the partial path may take an edge. A
@@ -1245,8 +1277,10 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         if length > limit {
             return Ok(false);
         }
+        // Building the key reads each open scope's log once, charged first; hashing and keeping
+        // it reads each of its elements.
+        self.graph.charge(self.key_reads())?;
         let key = self.key(pc, vertex);
-        // Building and hashing the key reads each of its elements.
         self.graph.charge(key.size())?;
         let hash = self.hashes.last().copied().unwrap_or(0);
         let Some(select) = &mut self.select else {
@@ -1263,6 +1297,31 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             return Ok(false);
         }
         Ok(admitted)
+    }
+
+    /// Which passes over an open scope's log [`Self::key`] makes: one for what a WHERE reads,
+    /// and one for what a restrictive mode has used. [`Self::key_reads`] charges the same.
+    fn key_passes(info: &GroupInfo) -> (bool, bool) {
+        (
+            !matches!(info.filter, ValueFilter::Always),
+            info.mode != PathMode::Walk,
+        )
+    }
+
+    /// The log entries [`Self::key`] reads: each pass over each open scope, and under
+    /// `DIFFERENT EDGES` one over the whole path.
+    fn key_reads(&self) -> usize {
+        let mut reads = 0usize;
+        for instance in &self.instances {
+            let (read, mode) = Self::key_passes(&self.program.groups[instance.group]);
+            let span = self.log.len().saturating_sub(instance.log_start);
+            let passes = usize::from(read) + usize::from(mode);
+            reads = reads.saturating_add(span.saturating_mul(passes));
+        }
+        if self.different_edges {
+            reads = reads.saturating_add(self.log.len());
+        }
+        reads
     }
 
     /// The key of the partial path at `pc`, at `vertex` (see [`Selection`]).
@@ -1290,24 +1349,23 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         for instance in &self.instances {
             let info = &self.program.groups[instance.group];
             let span = &self.log[instance.log_start..];
-            if !matches!(info.filter, ValueFilter::Always) {
+            let (read_pass, mode_pass) = Self::key_passes(info);
+            if read_pass {
                 // What the WHERE at the group's end can read: each keyed slot's elements in
                 // the repetition so far, the first one for a single.
-                let read = info
-                    .keyed
-                    .iter()
-                    .map(|slot| {
-                        let items = span.iter().filter(|(s, _)| s == slot).map(|(_, i)| i);
-                        if info.singles.contains(slot) {
-                            items.take(1).cloned().collect()
-                        } else {
-                            items.cloned().collect()
+                // One pass over the span sorts its entries into the keyed slots.
+                let mut read: Vec<Vec<Item<GT>>> = vec![vec![]; info.keyed.len()];
+                for (slot, item) in span {
+                    if let Some(at) = info.keyed.iter().position(|k| k == slot) {
+                        if read[at].is_empty() || !info.singles.contains(slot) {
+                            read[at].push(item.clone());
                         }
-                    })
-                    .collect();
+                    }
+                }
                 scopes.push(ScopeKey::Read(read));
             }
             match info.mode {
+                _ if !mode_pass => {}
                 PathMode::Walk => {}
                 PathMode::Trail => scopes.push(ScopeKey::Edges(by_hash(positions(span).2))),
                 PathMode::Acyclic => {
