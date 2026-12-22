@@ -213,7 +213,8 @@ pub fn runs(edges: usize) -> &'static [SearchQuery] {
 /// (`used * 2 <= budget`) fails when the work grows by much.
 ///
 /// The work, with the multi-source search: W2-B1 about 0.19M, 2.2M and 22M units at 10k, 100k
-/// and 1M edges; W2-B3 and W2-B4 about 0.1M, 1.2M and 12M. W2-B2 is 54M at 10k edges: 512
+/// and 1M edges, and W2-B6a and W2-B6b about the same; W2-B3 and W2-B4 about 0.1M, 1.2M and
+/// 12M. W2-B2 is 54M at 10k edges: 512
 /// separate `GRAPH_TABLE` runs, each scanning all 1,000 nodes for its source and again for its
 /// target, with a WHERE per node, about 106k units each.
 pub fn budget(edges: usize, query: SearchQuery) -> usize {
@@ -222,8 +223,10 @@ pub fn budget(edges: usize, query: SearchQuery) -> usize {
         (10_000, Q::AnyShortestPairs) => 150_000_000,
         (10_000, _) => 1_000_000,
         (100_000, Q::AnyShortestMedian | Q::AnyShortestMax) => 5_000_000,
+        (100_000, Q::AnyShortestTrailStar | Q::AnyShortestTrailPlus) => 5_000_000,
         (100_000, _) => 3_000_000,
         (_, Q::AnyShortestMedian | Q::AnyShortestMax) => 50_000_000,
+        (_, Q::AnyShortestTrailStar | Q::AnyShortestTrailPlus) => 50_000_000,
         _ => 30_000_000,
     }
 }
