@@ -74,7 +74,8 @@ impl EvalContext for WorkContext<'_> {
 /// A graph of `nodes` nodes and `edges` directed `E` edges from the seed `seed`. `shape` picks
 /// the payloads: 0, every node `{w: int, s: string}`; 1, the same but some nodes lack `w`; 2,
 /// clean `A` nodes and odd `B` nodes (no payload, a NULL `w`, a string `w` or a decimal `w`);
-/// 3, values of every kind anywhere.
+/// 3, values of every kind anywhere; 4, keys that differ only by case: an integer `W` before the
+/// integer `w`, and on some nodes only a string `W`.
 fn graph(seed: u64, nodes: usize, edges: usize, shape: u64) -> Value {
     let mut x = seed;
     let mut next = move || {
@@ -107,8 +108,10 @@ fn graph(seed: u64, nodes: usize, edges: usize, shape: u64) -> Value {
             1 => clean,
             2 if a => clean,
             2 => odd,
-            _ if next() % 3 == 0 => odd,
-            _ => clean,
+            3 if next() % 3 == 0 => odd,
+            3 => clean,
+            _ if next() % 4 == 0 => Some(Value::from(tuple![("W", s), ("s", s)])),
+            _ => Some(Value::from(tuple![("W", w / 2), ("w", w), ("s", s)])),
         };
         let labels: &[&str] = if a { &["A"] } else { &["B"] };
         g = g.node(format!("n{i}"), labels.iter().copied(), payload);
@@ -181,6 +184,7 @@ const WHERES: &[&str] = &[
     "v IS LABELED A AND (v.w <= 10 OR v.s = '')",
     // A case-sensitive key, and a label the graph does not have.
     "v.\"w\" < 50",
+    "v.\"W\" < 25",
     "v IS LABELED Nope OR v.w > 30",
 ];
 
@@ -198,8 +202,8 @@ const PATTERNS: &[(&str, &str)] = &[
 
 #[test]
 fn a_proven_kernel_gives_what_the_evaluator_gives() {
-    let graphs: Vec<Value> = (0..8u64)
-        .map(|i| graph(0x5EED + i, 24 + 3 * i as usize, 70, i % 4))
+    let graphs: Vec<Value> = (0..10u64)
+        .map(|i| graph(0x5EED + i, 24 + 3 * i as usize, 70, i % 5))
         .collect();
     for g in &graphs {
         for (pattern, var) in PATTERNS {

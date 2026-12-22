@@ -167,48 +167,34 @@ impl Proven {
     }
 }
 
-/// The kind of a property's value at every node a label admits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The kind of a property's value at a node, and so at every node a label admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PropertyKind {
-    /// Every node has a payload struct whose property is an integer.
+    /// A payload struct whose property is an integer.
     Int,
-    /// Every node has a payload struct whose property is a string.
+    /// A payload struct whose property is a string.
     Str,
-    /// Some node has no such property, or a value of another kind, NULL or MISSING.
+    /// No such property, or a value of another kind, NULL or MISSING.
     Other,
 }
 
-/// The kind of property `key` at every node of `graph` that `label` admits: one pass over the
-/// payloads. A label that admits no node gives `Int` and `Str` alike, so it is reported as the
-/// kind asked for, `want`.
-fn property_kind(
-    graph: &SimpleGraph,
-    label: &LabelFilter<SimpleGraphTypes>,
-    key: &BindingsName<'_>,
-    want: PropertyKind,
-) -> PropertyKind {
-    let mut kind = None;
-    for node in graph.topology().nodes() {
-        if !node_has(label, graph, node) {
-            continue;
-        }
-        let here = match graph.payload(GElemRef::Node(node)) {
-            Some(Value::Tuple(tuple)) => match tuple.get(key) {
-                Some(Value::Integer(_)) => PropertyKind::Int,
-                Some(Value::String(_)) => PropertyKind::Str,
-                _ => return PropertyKind::Other,
-            },
-            _ => return PropertyKind::Other,
-        };
-        if *kind.get_or_insert(here) != here {
-            return PropertyKind::Other;
-        }
+/// The kind of property `key` at `node`: `Other` when the node has no struct payload, or the
+/// property is absent, NULL, MISSING or of another kind.
+fn kind_at(graph: &SimpleGraph, node: GNodeId, key: &BindingsName<'_>) -> PropertyKind {
+    match graph.payload(GElemRef::Node(node)) {
+        Some(Value::Tuple(tuple)) => match tuple.get(key) {
+            Some(Value::Integer(_)) => PropertyKind::Int,
+            Some(Value::String(_)) => PropertyKind::Str,
+            _ => PropertyKind::Other,
+        },
+        _ => PropertyKind::Other,
     }
-    kind.unwrap_or(want)
 }
 
 /// `label` with its names resolved in `graph`, as the engine resolves a pattern's labels: a
-/// name the graph lacks is `Never`. `None` for a label expression this does not know, which
+/// name the graph lacks is `Never`. Keep this and [`node_has`] in step with
+/// `SimpleGraphEngine::convert_label_filter` and `node_label_matches` in `partiql-graph`:
+/// a proof holds only for the nodes the engine tests the WHERE at. `None` for a label expression this does not know, which
 /// then proves nothing.
 fn resolve(
     label: &LabelFilter<StringGraphTypes>,
@@ -255,27 +241,55 @@ pub(crate) struct KernelHint {
     pub(crate) label: LabelFilter<StringGraphTypes>,
 }
 
+/// A kernel proven over one graph value, with its node pattern's label resolved there.
+#[derive(Debug)]
+pub(crate) struct ProvenWhere {
+    label: LabelFilter<SimpleGraphTypes>,
+    kernel: Proven,
+}
+
+impl ProvenWhere {
+    /// Whether the WHERE is true at `node`, or `None` when `node` is outside the proof: one
+    /// that the pattern's label does not admit, or that breaks it. The caller then evaluates
+    /// the WHERE. Checking the label here keeps the kernel sound for any caller, not only
+    /// those that test the label first, as matching does.
+    pub(crate) fn test(&self, graph: &SimpleGraph, node: GNodeId) -> Option<bool> {
+        if !node_has(&self.label, graph, node) {
+            return None;
+        }
+        self.kernel.test(graph, node)
+    }
+}
+
 /// The kernels of a match whose proof holds over its last graph value, by [`FilterId`].
-pub(crate) type ProvenKernels = Box<[Option<Proven>]>;
+pub(crate) type ProvenKernels = Box<[Option<ProvenWhere>]>;
 
 /// The proven kernels of the last graph value a match ran over. A match keeps one, so each
-/// proof is checked once per graph value and plan. The shape statistics behind a proof are
-/// computed for it and not kept. Like building a seed index, checking a proof is not charged
-/// to the budget: it reads each admitted node's payload once per property its kernel reads. It keeps the graph by a weak reference and compares it by pointer, as the seed
-/// cache does.
+/// proof is checked once per graph value and plan. It keeps the graph by a weak reference and
+/// compares it by pointer, as the seed cache does.
+///
+/// The shape statistics behind the proofs are computed for them and not kept: one pass over
+/// the nodes per distinct node pattern label, reading each distinct property once per
+/// admitted node. Like building a seed index, this is not charged to the budget.
 #[derive(Debug, Default)]
 pub(crate) struct KernelCache {
     last: RefCell<Option<(Weak<SimpleGraph>, Rc<ProvenKernels>)>>,
 }
 
 impl KernelCache {
-    /// The kernels of `hints` proven over `graph`, among `filters` WHERE expressions.
+    /// The kernels of `hints` proven over `graph`, among `filters` WHERE expressions. With no
+    /// hints, or when `errors` says the query already holds an error, so that no kernel can
+    /// run, nothing is checked or kept.
     pub(crate) fn proven(
         &self,
         graph: &Rc<SimpleGraph>,
         hints: &[KernelHint],
         filters: usize,
+        errors: bool,
     ) -> Rc<ProvenKernels> {
+        if hints.is_empty() || errors {
+            return Rc::default();
+        }
         let mut last = self.last.borrow_mut();
         if let Some((weak, proven)) = last.as_ref() {
             if weak.upgrade().is_some_and(|g| Rc::ptr_eq(&g, graph)) {
@@ -288,103 +302,274 @@ impl KernelCache {
     }
 }
 
-/// Checks each kernel's proof over `graph`: one shape pass per property each kernel reads.
+/// Checks each kernel's proof over `graph`. The hints are grouped by their node pattern's
+/// label, and each group makes one pass over the nodes, reading each distinct property it needs
+/// once per admitted node, until every property has failed.
 fn prove(graph: &SimpleGraph, hints: &[KernelHint], filters: usize) -> ProvenKernels {
-    let mut table: Vec<Option<Proven>> = (0..filters).map(|_| None).collect();
+    let mut table: Vec<Option<ProvenWhere>> = (0..filters).map(|_| None).collect();
+    let mut grouped: Vec<Vec<&KernelHint>> = vec![];
     for hint in hints {
-        let Some(label) = resolve(&hint.label, graph) else {
+        match grouped
+            .iter_mut()
+            .find(|g| same_label(&g[0].label, &hint.label))
+        {
+            Some(group) => group.push(hint),
+            None => grouped.push(vec![hint]),
+        }
+    }
+    for group in grouped {
+        let Some(label) = resolve(&group[0].label, graph) else {
             continue;
         };
-        let mut reads = vec![];
-        hint.kernel.reads(&mut reads);
-        let holds = reads
-            .into_iter()
-            .all(|(key, want)| property_kind(graph, &label, key, want) == want);
-        if let (true, Some(slot)) = (holds, table.get_mut(hint.filter.0 as usize)) {
-            *slot = Proven::new(&hint.kernel, graph);
+        let mut needed: Vec<(&BindingsName<'static>, PropertyKind)> = vec![];
+        for hint in &group {
+            let mut reads = vec![];
+            hint.kernel.reads(&mut reads);
+            for read in reads {
+                if !needed.contains(&read) {
+                    needed.push(read);
+                }
+            }
+        }
+        let mut holds = vec![true; needed.len()];
+        for node in graph.topology().nodes() {
+            if !holds.contains(&true) {
+                break;
+            }
+            if !node_has(&label, graph, node) {
+                continue;
+            }
+            for ((key, want), ok) in needed.iter().zip(holds.iter_mut()) {
+                if *ok && kind_at(graph, node, key) != *want {
+                    *ok = false;
+                }
+            }
+        }
+        for hint in group {
+            let mut reads = vec![];
+            hint.kernel.reads(&mut reads);
+            let proven = reads.iter().all(|read| {
+                needed
+                    .iter()
+                    .position(|n| n == read)
+                    .is_some_and(|i| holds[i])
+            });
+            let slot = table.get_mut(hint.filter.0 as usize);
+            if let (true, Some(slot), Some(kernel)) =
+                (proven, slot, Proven::new(&hint.kernel, graph))
+            {
+                *slot = Some(ProvenWhere {
+                    label: label.clone(),
+                    kernel,
+                });
+            }
         }
     }
     table.into_boxed_slice()
+}
+
+/// Whether two label expressions are the same as written, so that they admit the same nodes.
+fn same_label(a: &LabelFilter<StringGraphTypes>, b: &LabelFilter<StringGraphTypes>) -> bool {
+    let all = |a: &[LabelFilter<StringGraphTypes>], b: &[LabelFilter<StringGraphTypes>]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_label(a, b))
+    };
+    match (a, b) {
+        (LabelFilter::Always, LabelFilter::Always)
+        | (LabelFilter::Never, LabelFilter::Never)
+        | (LabelFilter::AnyLabel, LabelFilter::AnyLabel) => true,
+        (LabelFilter::Named(a), LabelFilter::Named(b)) => a == b,
+        (LabelFilter::Negated(a), LabelFilter::Negated(b)) => same_label(a, b),
+        (LabelFilter::Conjunction(a), LabelFilter::Conjunction(b))
+        | (LabelFilter::Disjunction(a), LabelFilter::Disjunction(b)) => all(a, b),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use partiql_value::{tuple, GraphBuilder};
+    use std::cmp::Ordering::{Equal, Greater, Less};
 
-    fn graph(payloads: Vec<Option<Value>>) -> SimpleGraph {
+    /// Nodes `n0`, `n1`, ... labeled `A` at even positions and `B` at odd ones.
+    fn graph(payloads: Vec<Option<Value>>) -> Rc<SimpleGraph> {
         let mut g = GraphBuilder::new();
         for (i, p) in payloads.into_iter().enumerate() {
             let label = if i.is_multiple_of(2) { "A" } else { "B" };
             g = g.node(format!("n{i}"), [label], p);
         }
-        g.build().expect("graph")
+        Rc::new(g.build().expect("graph"))
     }
 
-    fn w() -> BindingsName<'static> {
-        BindingsName::CaseInsensitive("w".into())
+    fn key(name: &str) -> BindingsName<'static> {
+        BindingsName::CaseInsensitive(name.to_string().into())
+    }
+
+    fn cmp(name: &str, op: CmpOp, lit: Scalar) -> Kernel {
+        Kernel::Cmp {
+            key: key(name),
+            op,
+            lit,
+        }
+    }
+
+    fn hint(kernel: Kernel, label: &str) -> KernelHint {
+        KernelHint {
+            filter: FilterId(0),
+            kernel,
+            label: if label.is_empty() {
+                LabelFilter::Always
+            } else {
+                LabelFilter::Named(label.into())
+            },
+        }
+    }
+
+    fn proven(g: &Rc<SimpleGraph>, hint: KernelHint) -> Option<bool> {
+        let table = KernelCache::default().proven(g, &[hint], 1, false);
+        table[0].as_ref().map(|_| true)
+    }
+
+    fn ints(w: i64) -> Option<Value> {
+        Some(Value::from(tuple![("w", w), ("s", "k")]))
     }
 
     #[test]
-    fn a_kind_holds_only_when_every_admitted_node_has_it() {
-        let ints = |n: i64| Some(Value::from(tuple![("w", n)]));
-        let g = graph(vec![
-            ints(1),
-            None,
-            ints(3),
-            Some(Value::from(tuple![("w", "x")])),
-        ]);
-        let a = resolve(&LabelFilter::Named("A".into()), &g).expect("label");
-        let b = resolve(&LabelFilter::Named("B".into()), &g).expect("label");
-        let int = PropertyKind::Int;
-        assert_eq!(property_kind(&g, &a, &w(), int), PropertyKind::Int);
-        // Node 1 has no payload.
-        assert_eq!(property_kind(&g, &b, &w(), int), PropertyKind::Other);
-        assert_eq!(
-            property_kind(&g, &LabelFilter::Always, &w(), int),
-            PropertyKind::Other
-        );
-        // A label the graph lacks admits no node.
-        let none = resolve(&LabelFilter::Named("C".into()), &g).expect("label");
-        assert_eq!(
-            property_kind(&g, &none, &w(), PropertyKind::Str),
-            PropertyKind::Str
-        );
-        let g = graph(vec![ints(1), Some(Value::from(tuple![("w", Value::Null)]))]);
-        assert_eq!(
-            property_kind(&g, &LabelFilter::Always, &w(), int),
-            PropertyKind::Other
-        );
+    fn flip_and_holds_cover_every_operator() {
+        use CmpOp::{Eq, Gt, Gteq, Lt, Lteq, Neq};
+        for (op, flipped, less, equal, greater) in [
+            (Eq, Eq, false, true, false),
+            (Neq, Neq, true, false, true),
+            (Lt, Gt, true, false, false),
+            (Lteq, Gteq, true, true, false),
+            (Gt, Lt, false, false, true),
+            (Gteq, Lteq, false, true, true),
+        ] {
+            assert_eq!(op.flip(), flipped, "{op:?}");
+            assert_eq!(op.flip().flip(), op, "{op:?}");
+            assert_eq!(
+                [op.holds(Less), op.holds(Equal), op.holds(Greater)],
+                [less, equal, greater],
+                "{op:?}"
+            );
+            // `a op b` is `b flip(op) a`.
+            for order in [Less, Equal, Greater] {
+                assert_eq!(op.holds(order), op.flip().holds(order.reverse()), "{op:?}");
+            }
+        }
     }
 
     #[test]
     fn a_kernel_is_proven_per_graph_and_label() {
-        let ints = |n: i64| Some(Value::from(tuple![("w", n)]));
-        let g = Rc::new(graph(vec![ints(10), ints(60), ints(40), None]));
-        let lt = Kernel::Cmp {
-            key: w(),
-            op: CmpOp::Lt,
-            lit: Scalar::Int(50),
-        };
-        let hint = |label: &str| KernelHint {
-            filter: FilterId(0),
-            kernel: lt.clone(),
-            label: LabelFilter::Named(label.into()),
-        };
-        let cache = KernelCache::default();
-        let proven = cache.proven(&g, &[hint("A")], 1);
-        let k = proven[0].as_ref().expect("proven over A");
+        let g = graph(vec![ints(10), ints(60), ints(40), None]);
+        let lt = || cmp("w", CmpOp::Lt, Scalar::Int(50));
+        assert_eq!(proven(&g, hint(lt(), "A")), Some(true));
+        // Node 3, a B with no payload, is outside the proof, and so is every node with no label.
+        assert_eq!(proven(&g, hint(lt(), "B")), None);
+        assert_eq!(proven(&g, hint(lt(), "")), None);
+        // A label the graph lacks admits no node, so it proves anything.
+        assert_eq!(proven(&g, hint(lt(), "C")), Some(true));
+        // A string literal needs string values.
+        assert_eq!(
+            proven(&g, hint(cmp("w", CmpOp::Eq, Scalar::Str("x".into())), "A")),
+            None
+        );
+        // A property read as an integer in one place and a string in another is never proven
+        // over a graph with an admitted node.
+        let mixed = Kernel::Or(
+            Box::new(cmp("w", CmpOp::Eq, Scalar::Int(7))),
+            Box::new(cmp("w", CmpOp::Eq, Scalar::Str("x".into()))),
+        );
+        assert_eq!(proven(&g, hint(mixed, "A")), None);
+        // A NULL is not an integer.
+        let g = graph(vec![
+            ints(1),
+            None,
+            Some(Value::from(tuple![("w", Value::Null)])),
+        ]);
+        assert_eq!(proven(&g, hint(lt(), "A")), None);
+    }
+
+    #[test]
+    fn a_proven_kernel_answers_at_admitted_nodes_only() {
+        let g = graph(vec![ints(10), ints(60), ints(40)]);
+        let table = KernelCache::default().proven(
+            &g,
+            &[hint(cmp("w", CmpOp::Lt, Scalar::Int(50)), "A")],
+            1,
+            false,
+        );
+        let k = table[0].as_ref().expect("proven");
         assert_eq!(k.test(&g, GNodeId::new(0)), Some(true));
         assert_eq!(k.test(&g, GNodeId::new(2)), Some(true));
-        // Node 3, a B with no payload, is outside the proof.
-        assert!(KernelCache::default().proven(&g, &[hint("B")], 1)[0].is_none());
-        // A string literal needs string values.
-        let mut text = hint("A");
-        text.kernel = Kernel::Cmp {
-            key: w(),
-            op: CmpOp::Eq,
-            lit: Scalar::Str("x".into()),
+        // Node 1 is a B, which the pattern's label does not admit.
+        assert_eq!(k.test(&g, GNodeId::new(1)), None);
+        // Nothing is checked or kept when the query holds an error, or with no hints.
+        let none = KernelCache::default().proven(
+            &g,
+            &[hint(cmp("w", CmpOp::Lt, Scalar::Int(50)), "A")],
+            1,
+            true,
+        );
+        assert!(none.is_empty());
+        assert!(KernelCache::default().proven(&g, &[], 1, false).is_empty());
+    }
+
+    #[test]
+    fn the_combinators_give_boolean_logic() {
+        let g = graph(vec![Some(Value::from(tuple![("w", 5), ("s", "m")]))]);
+        let node = GNodeId::new(0);
+        let t = || Box::new(cmp("w", CmpOp::Eq, Scalar::Int(5)));
+        let f = || Box::new(cmp("s", CmpOp::Lt, Scalar::Str("a".into())));
+        for (kernel, expected) in [
+            (Kernel::Not(t()), false),
+            (Kernel::And(t(), f()), false),
+            (Kernel::And(t(), t()), true),
+            (Kernel::Or(f(), t()), true),
+            (Kernel::Or(f(), f()), false),
+            (Kernel::Bool(true), true),
+            (Kernel::Labeled(LabelFilter::Named("A".into())), true),
+            (Kernel::Labeled(LabelFilter::Named("B".into())), false),
+            (Kernel::Labeled(LabelFilter::Named("Nope".into())), false),
+        ] {
+            let p = Proven::new(&kernel, &g).expect("resolves");
+            assert_eq!(p.test(&g, node), Some(expected), "{kernel:?}");
+        }
+        // A leaf the node breaks gives `None`, and so does an `AND` that reads it.
+        let missing = Box::new(cmp("nope", CmpOp::Eq, Scalar::Int(1)));
+        let p = Proven::new(&Kernel::And(t(), missing), &g).expect("resolves");
+        assert_eq!(p.test(&g, node), None);
+    }
+
+    #[test]
+    fn hints_with_one_label_share_one_pass() {
+        assert!(same_label(
+            &LabelFilter::Named("A".into()),
+            &LabelFilter::Named("A".into())
+        ));
+        assert!(!same_label(
+            &LabelFilter::Named("A".into()),
+            &LabelFilter::Named("B".into())
+        ));
+        let ab = || {
+            LabelFilter::Disjunction(vec![
+                LabelFilter::Named("A".into()),
+                LabelFilter::Named("B".into()),
+            ])
         };
-        assert!(KernelCache::default().proven(&g, &[text], 1)[0].is_none());
+        assert!(same_label(&ab(), &ab()));
+        assert!(!same_label(&ab(), &LabelFilter::Always));
+        // Two kernels on one label, one of which fails, are proven one by one.
+        let g = graph(vec![ints(10), None, ints(40)]);
+        let mut second = hint(cmp("s", CmpOp::Eq, Scalar::Int(1)), "A");
+        second.filter = FilterId(1);
+        let table = KernelCache::default().proven(
+            &g,
+            &[hint(cmp("w", CmpOp::Lt, Scalar::Int(50)), "A"), second],
+            2,
+            false,
+        );
+        assert!(table[0].is_some());
+        assert!(table[1].is_none());
     }
 }

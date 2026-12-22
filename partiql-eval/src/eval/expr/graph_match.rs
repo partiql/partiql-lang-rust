@@ -264,9 +264,12 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
             strict: STRICT,
             node_wheres: &self.node_wheres,
             kept: KeptTests::default(),
-            proven: self
-                .kernel_cache
-                .proven(g, &self.kernels, self.filters.len()),
+            proven: self.kernel_cache.proven(
+                g,
+                &self.kernels,
+                self.filters.len(),
+                ctx.has_errors(),
+            ),
         };
         let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(g.clone(), &host));
         let result = run(g, &evaluator);
