@@ -494,6 +494,10 @@ mod tests {
             "  {\n\t\"a\" : [ 1 , 2 ] ,\r\n \"b\" : { } }  ",
             "\"caf\u{e9}\"",
             "12",
+            // The i128 arm: 20 to 38 digits.
+            "[12345678901234567890,-1234567890123456789012345678901234.5678]",
+            // Escapes past the first 8-byte word, and a string of several words.
+            r#"["abcdefghijklmnop\tqrstuvwxyz\u0041\"","0123456789abcdefghijklmnopqrstuvwxyz"]"#,
         ];
         for unique_keys in [false, true] {
             for text in takes {
@@ -504,6 +508,9 @@ mod tests {
                 );
             }
         }
+        // An escaped key is taken with unique keys off, and left to the exact path with them on.
+        let mut p = JsonTextParser::new();
+        assert!(parse(&mut p, r#"{"long key \u0041 past a word":1}"#, false).is_some());
         let gives_up = [
             (r#""\uD800""#, false),
             ("123456789012345678901234567890123456789", false),
