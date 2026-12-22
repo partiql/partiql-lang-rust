@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-value, partiql-eval: `SimpleGraph::derived` keeps what a caller derives from a graph value. Seed indexes live there, so a new plan over the same graph reuses them.
+- partiql-value, partiql-eval: `SimpleGraph::derived` keeps what a caller derives from a graph value. Seed indexes live there, so a new plan over the same graph reuses them ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
 - partiql-eval: a node `WHERE` that reads only its own variable is evaluated once per node. A two-step `COUNT(*)` from every node now also counts per middle node when that node has such a `WHERE`, and charges the work it does, so its `used()` drops ([#929](https://github.com/partiql/partiql-lang-rust/pull/929)).
 - partiql-eval: in `Strict` mode, `FROM` over a value of type JSON that is not an array is TYPE_UNEXPECTED ([#932](https://github.com/partiql/partiql-lang-rust/pull/932)).
 - *BREAKING* partiql-graph (EXPERIMENTAL): `GraphTypes::NodeId` must be `Ord`, and `GraphExpand` has a new `work_done`. Node order breaks ties between shortest paths ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
