@@ -14,20 +14,22 @@ use crate::plan::{
 use crate::simple_graph::types::SimpleGraphTypes;
 use crate::string_graph::StringGraphTypes;
 use crate::work::GraphWork;
-use delegate::delegate;
 use indexmap::IndexSet;
 use lasso::Rodeo;
-use partiql_value::{Adjacent, GEdgeId, GElemRef, GNodeId, GraphIndex, SimpleGraph, Value};
+use partiql_value::{
+    Adjacent, GEdgeId, GElemRef, GNodeId, GraphIndex, GraphTopology, SimpleGraph, Value,
+};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// [`GraphEngine`] for [`SimpleGraph`], run by the engine `H`.
 pub struct SimpleGraphEngine<'o, H: GraphHost> {
     /// The graph.
-    pub(crate) graph: Rc<SimpleGraph>,
+    pub(crate) graph: EngineGraph,
     /// The work done so far.
     pub(crate) stats: MatchStats,
     /// The most work allowed.
@@ -47,6 +49,31 @@ pub struct SimpleGraphEngine<'o, H: GraphHost> {
     host: &'o H,
 }
 
+/// The graph an engine matches: a graph value, or only the topology of one, for an engine whose
+/// host keeps the payloads in its own values.
+#[derive(Debug)]
+pub(crate) enum EngineGraph {
+    Value(Rc<SimpleGraph>),
+    Topology(Arc<GraphTopology>),
+}
+
+impl EngineGraph {
+    pub(crate) fn topology(&self) -> &GraphTopology {
+        match self {
+            EngineGraph::Value(g) => g.topology(),
+            EngineGraph::Topology(t) => t,
+        }
+    }
+
+    /// The payload of `elem`; none when the engine has only the topology.
+    fn payload(&self, elem: GElemRef) -> Option<&Value> {
+        match self {
+            EngineGraph::Value(g) => g.payload(elem),
+            EngineGraph::Topology(_) => None,
+        }
+    }
+}
+
 impl<H: GraphHost> Debug for SimpleGraphEngine<'_, H> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SimpleGraphEngine")
@@ -64,9 +91,21 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
     /// [`GraphHost::max_graph_bindings`]. It reads the adjacency index the graph was built
     /// with, so it builds nothing.
     pub fn new(g: Rc<SimpleGraph>, host: &'o H) -> Self {
+        Self::over(EngineGraph::Value(g), host)
+    }
+
+    /// An engine over the graph with `topology`, as [`Self::new`] makes one, for a host that
+    /// keeps the payloads: the engine reads no payload, so [`GraphAccess`] gives none, and
+    /// [`GraphEvaluator::eval`](crate::evaluator::GraphEvaluator::eval) gives rows with no
+    /// variable. Use [`GraphEvaluator::eval_rows`](crate::evaluator::GraphEvaluator::eval_rows).
+    pub fn over_topology(topology: Arc<GraphTopology>, host: &'o H) -> Self {
+        Self::over(EngineGraph::Topology(topology), host)
+    }
+
+    fn over(graph: EngineGraph, host: &'o H) -> Self {
         let shared = host.graph_work();
         Self {
-            graph: g,
+            graph,
             stats: MatchStats::default(),
             limit: shared.map_or_else(|| host.max_graph_bindings(), GraphWork::limit),
             shared,
@@ -108,6 +147,7 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
                 patterns,
             },
             StopReason::InvalidPlan(what) => GraphError::InvalidPlan(what),
+            StopReason::HostFailed => return None,
         })
     }
 
@@ -146,11 +186,12 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
 impl<H: GraphHost> GraphEngine<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {}
 
 impl<H: GraphHost> GraphAccess<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
-    delegate! {
-        to self.graph {
-            fn node(&self, id: &GNodeId) -> Option<&Value>;
-            fn edge(&self, id: &GEdgeId) -> Option<&Value>;
-        }
+    fn node(&self, id: &GNodeId) -> Option<&Value> {
+        self.graph.payload(GElemRef::Node(*id))
+    }
+
+    fn edge(&self, id: &GEdgeId) -> Option<&Value> {
+        self.graph.payload(GElemRef::Edge(*id))
     }
 }
 
@@ -336,6 +377,9 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
     fn charge(&self, units: usize) -> Result<(), Stop> {
         if self.stopped.get().is_some() {
             return Err(Stop);
+        }
+        if self.host.failed() {
+            return Err(self.stop(StopReason::HostFailed));
         }
         MatchStats::add(&self.stats.work, units);
         let over = match self.shared {
@@ -855,6 +899,25 @@ mod tests {
             let (heads, _) = heads_of(&host, LabelFilter::Always);
             assert_eq!(heads, Some(vec![GNodeId::new(3), GNodeId::new(7)]));
         }
+    }
+
+    #[test]
+    fn a_failed_host_stops_the_match_with_no_error_of_its_own() {
+        // The WHERE fails the host on node 3, as a STRICT error in a host would.
+        let mut host = TestHost::new(usize::MAX);
+        host.declared = 1;
+        let failed = Rc::clone(&host.failed);
+        host.add(Box::new(move |singles, _| {
+            if matches!(singles, [(_, GElemRef::Node(n))] if n.index() == 3) {
+                failed.set(true);
+            }
+            true
+        }));
+        let (heads, stats) = heads_of(&host, LabelFilter::Always);
+        assert_eq!(heads, None);
+        // Nodes 0 to 3 were tested, with their WHERE; node 3's head was not kept.
+        assert_eq!(stats.nodes_tested.get(), 4);
+        assert_eq!(stats.work.get(), 4 + 4 + 3);
     }
 
     #[test]

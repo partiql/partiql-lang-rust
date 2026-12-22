@@ -4,49 +4,56 @@
 
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
-use crate::eval::graph::plan::{label_filter_matches, LabelFilter};
+use crate::eval::graph::plan::LabelFilter;
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{
-    BindingsName, EdgeDirection, GElemBinding, GElemRef, GraphPayload, GraphVarIndex, Value,
-};
+use partiql_graph::element::{self, ElementError, ElementValue};
+use partiql_value::{BindingsName, GElemBinding, GElemRef, GraphPayload, GraphVarIndex, Value};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
 /// Which element function or predicate an [`EvalGraphElementCall`] computes.
 #[derive(Debug)]
 pub(crate) enum ElementFn {
-    /// The id the caller gave the element.
-    ///
-    /// SQL/PGQ leaves the type of `ELEMENT_ID` to the implementation (IV120), as long as it
-    /// can be compared for equality and grouped (§6.6 SR 2). PartiQL uses STRING: the id
-    /// from the graph's builder or its Ion literal. Ids are unique within one graph, so they
-    /// identify an element only among the elements of the same graph.
     ElementId,
     Same,
     AllDifferent,
     PropertyExists(BindingsName<'static>),
     IsLabeled(LabelFilter<StringGraphTypes>),
-    /// Whether the edge is directed (§8.2).
     IsDirected,
-    /// Whether the node is the edge's source (§8.4).
     IsSourceOf,
-    /// Whether the node is the edge's destination (§8.4).
     IsDestinationOf,
 }
 
-/// An element function or predicate applied to element variables of the current match.
+/// An element function or predicate applied to element variables of the current match. The
+/// function itself is `partiql-graph`'s, which the VM computes too.
 #[derive(Debug)]
 pub(crate) struct EvalGraphElementCall {
-    func: ElementFn,
+    func: element::ElementFn,
+    /// The property `PROPERTY_EXISTS` names.
+    property: Option<BindingsName<'static>>,
     /// Each argument's name, for errors, and its index among the pattern's variables.
     args: Vec<(String, GraphVarIndex)>,
 }
 
 impl EvalGraphElementCall {
     pub(crate) fn new(func: ElementFn, args: Vec<(String, GraphVarIndex)>) -> Self {
-        EvalGraphElementCall { func, args }
+        let (func, property) = match func {
+            ElementFn::ElementId => (element::ElementFn::ElementId, None),
+            ElementFn::Same => (element::ElementFn::Same, None),
+            ElementFn::AllDifferent => (element::ElementFn::AllDifferent, None),
+            ElementFn::PropertyExists(name) => (element::ElementFn::PropertyExists, Some(name)),
+            ElementFn::IsLabeled(label) => (element::ElementFn::IsLabeled(label), None),
+            ElementFn::IsDirected => (element::ElementFn::IsDirected, None),
+            ElementFn::IsSourceOf => (element::ElementFn::IsSourceOf, None),
+            ElementFn::IsDestinationOf => (element::ElementFn::IsDestinationOf, None),
+        };
+        EvalGraphElementCall {
+            func,
+            property,
+            args,
+        }
     }
 }
 
@@ -58,22 +65,8 @@ fn no_binding<'o>(ctx: &dyn EvalContext, name: &str) -> Cow<'o, Value> {
     Cow::Owned(Value::Missing)
 }
 
-/// The number of arguments kept inline, without allocating. Up to this many, comparing every
-/// pair is cheaper than sorting.
+/// The number of arguments kept inline, without allocating.
 const INLINE_ARGS: usize = 8;
-
-/// Whether no two of `elems` are the same element.
-fn all_different(elems: &mut [GElemRef]) -> bool {
-    if elems.len() <= INLINE_ARGS {
-        elems
-            .iter()
-            .enumerate()
-            .all(|(i, a)| elems[i + 1..].iter().all(|b| a != b))
-    } else {
-        elems.sort_unstable();
-        elems.windows(2).all(|w| w[0] != w[1])
-    }
-}
 
 impl EvalExpr for EvalGraphElementCall {
     fn evaluate<'a, 'c, 'o>(
@@ -92,72 +85,29 @@ impl EvalExpr for EvalGraphElementCall {
                 None => return no_binding(ctx, name),
             }
         }
-        let first = match found.first() {
-            Some(first) => *first,
-            None => return no_binding(ctx, "argument 1"),
+        let Some(first) = found.first() else {
+            return no_binding(ctx, "argument 1");
         };
-        let value = match &self.func {
-            // An unbound variable gives the null value (§6.6 GR 2)a), §8.3 GR 2)a),
-            // §8.8 GR 2)a)).
-            ElementFn::ElementId => match (first.elem(), first.id()) {
-                (Some(_), Some(id)) => Value::from(id),
-                (Some(_), None) => return no_binding(ctx, &self.args[0].0),
-                (None, _) => Value::Null,
-            },
-            ElementFn::IsLabeled(label) => match first.elem() {
-                Some(_) => Value::Boolean(label_filter_matches(
-                    label,
-                    first.has_any_label(),
-                    &|name: &String| first.has_label(name),
-                )),
-                None => Value::Null,
-            },
-            // An unbound argument gives the null value (§8.2 GR 2)a), §8.4 GR 2)a)). Every
-            // edge of a built graph has ends.
-            ElementFn::IsDirected => match first.edge_ends() {
-                Some(ends) => Value::Boolean(ends.direction == EdgeDirection::Directed),
-                None => Value::Null,
-            },
-            func @ (ElementFn::IsSourceOf | ElementFn::IsDestinationOf) => {
-                let source = matches!(func, ElementFn::IsSourceOf);
-                let edge = match found.get(1) {
-                    Some(edge) => *edge,
-                    None => return no_binding(ctx, "argument 2"),
-                };
-                match (first.elem(), edge.edge_ends()) {
-                    (Some(GElemRef::Node(node)), Some(ends)) => Value::Boolean(
-                        // An undirected edge has no source or destination (§8.4 GR 2)b)i)).
-                        ends.direction == EdgeDirection::Directed
-                            && node == if source { ends.from } else { ends.to },
-                    ),
-                    _ => Value::Null,
-                }
-            }
-            // The element has the property, whatever its value (§8.8 GR 2)b)): an attribute
-            // whose value is MISSING is present. A payload built by PartiQL never holds one, as
-            // tuple construction drops it; one built by a caller may.
-            ElementFn::PropertyExists(name) => match first.elem() {
-                Some(_) => Value::Boolean(first.payload().is_some_and(|p| p.has_field(name))),
-                None => Value::Null,
-            },
-            // The arguments are unconditional singletons (§8.5, §8.6 SR 1), so each is bound.
-            // Planning rejects `?` and path unions, the only sources of conditional singletons;
-            // when they are planned, the graph pass must reject SAME and ALL_DIFFERENT on them.
-            ElementFn::Same | ElementFn::AllDifferent => {
-                let mut elems: SmallVec<[GElemRef; INLINE_ARGS]> = SmallVec::new();
-                for ((name, _), binding) in self.args.iter().zip(&found) {
-                    match binding.elem() {
-                        Some(elem) => elems.push(elem),
-                        None => return no_binding(ctx, name),
-                    }
-                }
-                Value::Boolean(match self.func {
-                    ElementFn::Same => elems.iter().all(|e| *e == elems[0]),
-                    _ => all_different(&mut elems),
-                })
-            }
+        let elems: SmallVec<[Option<GElemRef>; INLINE_ARGS]> =
+            found.iter().map(GElemBinding::elem).collect();
+        // The element has the property, whatever its value (§8.8 GR 2)b)): an attribute whose
+        // value is MISSING is present. A payload built by PartiQL never holds one, as tuple
+        // construction drops it; one built by a caller may.
+        let has_property = |_| match &self.property {
+            Some(name) => first.payload().is_some_and(|p| p.has_field(name)),
+            None => false,
         };
-        Cow::Owned(value)
+        match element::call(&self.func, first.topology(), &elems, has_property) {
+            Ok(ElementValue::Null) => Cow::Owned(Value::Null),
+            Ok(ElementValue::Bool(b)) => Cow::Owned(Value::Boolean(b)),
+            Ok(ElementValue::Id(id)) => Cow::Owned(Value::from(id)),
+            Ok(_) => Cow::Owned(Value::Missing),
+            Err(ElementError::NoArgument(i)) => no_binding(ctx, &format!("argument {}", i + 1)),
+            Err(ElementError::Unbound(i)) => {
+                no_binding(ctx, self.args.get(i).map_or("argument", |(n, _)| n))
+            }
+            Err(_) => no_binding(ctx, "argument"),
+        }
     }
 }
 
@@ -396,25 +346,5 @@ mod tests {
         assert_eq!(run(source, &[a, u]), null);
         assert_eq!(run(destination, &[u, e]), null);
         assert_eq!(run(destination, &[a, u]), null);
-    }
-
-    #[test]
-    fn all_different_small_and_large() {
-        let nodes = |ids: &[u32]| {
-            ids.iter()
-                .map(|i| GElemRef::Node(GNodeId::new(*i)))
-                .collect::<Vec<_>>()
-        };
-        assert!(all_different(&mut nodes(&[0, 1])));
-        assert!(!all_different(&mut nodes(&[0, 0])));
-        assert!(all_different(&mut nodes(&[0, 1, 2, 3, 4, 5, 6, 7])));
-        assert!(!all_different(&mut nodes(&[0, 1, 2, 3, 4, 5, 6, 0])));
-        assert!(all_different(&mut nodes(&[0, 1, 2, 3, 4, 5, 6, 7, 8])));
-        assert!(!all_different(&mut nodes(&[8, 1, 2, 3, 4, 5, 6, 7, 8])));
-        let mut mixed = nodes(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        mixed.push(GElemRef::Edge(GEdgeId::new(0)));
-        assert!(all_different(&mut mixed));
-        mixed.push(GElemRef::Node(GNodeId::new(5)));
-        assert!(!all_different(&mut mixed));
     }
 }
