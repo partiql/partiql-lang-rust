@@ -162,8 +162,10 @@ pub(crate) enum RowCount {
 
 /// A graph match whose rows nothing reads, which counts them instead of building them.
 pub(crate) trait CountRows: Debug {
-    /// What [`EvalExpr::evaluate`] gives, as a number of rows when it is a bag of rows. It does
-    /// the same work, records the same errors and stops at the same point.
+    /// What [`EvalExpr::evaluate`] gives, as a number of rows when it is a bag of rows. It
+    /// records the same errors. It does the same work, except where the engine counts steps
+    /// instead of matching them, which charges the work done
+    /// ([`GraphExpand`](partiql_graph::engine::GraphExpand)).
     fn count_rows<'a, 'c>(
         &'a self,
         bindings: &'a dyn RefTupleView<'a, Value>,
