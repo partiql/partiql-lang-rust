@@ -177,6 +177,18 @@ impl SqlJsonType {
     }
 }
 
+/// EXPERIMENTAL: a `DEFAULT` of `JSON_VALUE`, which lowering casts to the `RETURNING` type, as the engine keeps it.
+/// Lowering keeps a `CHAR(n)` default unpadded, so this pads it with spaces to `n` code points, as the cast does.
+/// Any other type keeps `text`. The type is checked first, so `n` is at most [`MAX_RETURNING_LENGTH`] and the
+/// padding is bounded: a plan that didn't come from lowering can't make an engine allocate more.
+pub fn padded_default(text: String, ty: &SqlJsonType) -> Result<String, SqlJsonTypeError> {
+    ty.check()?;
+    Ok(match *ty {
+        SqlJsonType::Char(n) => text::padded(Cow::Owned(text), n).into_owned(),
+        _ => text,
+    })
+}
+
 /// EXPERIMENTAL: why a [`SqlJsonType`] is refused. [`code`](Self::code) gives the error code. INTERNAL_ERROR is kept
 /// for parity with PLK, as the module docs explain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

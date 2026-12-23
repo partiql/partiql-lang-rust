@@ -20,7 +20,9 @@ use super::value_view::ValueView;
 use crate::arena::Arena;
 use crate::error::{EngineError, Result};
 use ordered_float::OrderedFloat;
-use partiql_value::{BindingsName, Graph, GraphPayload, GraphTopology, SimpleGraph, Tuple, Value};
+use partiql_value::{
+    BindingsName, GElemRef, Graph, GraphPayload, GraphTopology, SimpleGraph, Tuple, Value,
+};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -51,7 +53,7 @@ impl VmGraph {
     /// # Errors
     /// [`EngineError::TypeError`] for a payload that holds a value the VM cannot hold exactly:
     /// a time or timestamp with more than 6 fractional digits, a time zone offset with
-    /// seconds, an Ion variant or a value of type JSON. The message names the element's
+    /// seconds, or an Ion variant. The message names the element's
     /// position, never its id or payload.
     pub fn try_from_simple(graph: &SimpleGraph) -> Result<Arc<VmGraph>> {
         let topology = graph.topology();
@@ -91,6 +93,16 @@ impl VmGraph {
             .collect::<Result<Box<[_]>>>()?;
         SimpleGraph::try_from_parts(Arc::clone(&self.topology), payloads)
             .map_err(|e| EngineError::IllegalState(e.to_string()))
+    }
+
+    /// The payload of `elem`, if it has one.
+    pub(crate) fn payload(&self, elem: GElemRef) -> Option<&ValueOwned> {
+        let i = match elem {
+            GElemRef::Node(n) => n.index(),
+            GElemRef::Edge(e) => self.topology.node_count().checked_add(e.index())?,
+            _ => return None,
+        };
+        self.payloads.get(i)?.as_ref()
     }
 
     /// The graph's ids, labels, edge ends, adjacency index and order.
@@ -207,7 +219,9 @@ impl GraphPayload for ValueOwned {
         match self {
             ValueOwned::Tuple(t) => t.fields.iter().any(|f| match name {
                 BindingsName::CaseSensitive(n) => f.name == n.as_ref(),
-                BindingsName::CaseInsensitive(n) => f.name.eq_ignore_ascii_case(n),
+                BindingsName::CaseInsensitive(n) => {
+                    unicase::UniCase::new(f.name.as_str()) == unicase::UniCase::new(n.as_ref())
+                }
                 // A kind of name this code does not know: match as `partiql_value` does
                 _ => to_value(self).is_ok_and(|v| v.has_field(name)),
             }),
@@ -262,7 +276,8 @@ fn from_value(value: &Value) -> std::result::Result<ValueOwned, String> {
         Value::Variant(_) => {
             return Err("has an Ion value, which a graph payload in the VM cannot hold".into())
         }
-        Value::Json(_) => return Err("has a value of type JSON, which the VM cannot hold".into()),
+        // The item's node, as `ValueRef::Json` holds it. `to_value` turns it back into the item.
+        Value::Json(item) => ValueOwned::Json(item.view().as_bytes().into()),
         _ => return Err("has a kind of value the VM cannot hold".into()),
     })
 }
@@ -707,17 +722,14 @@ mod tests {
         }
     }
 
-    /// Values the VM has no type for in a payload are errors too.
+    /// A payload of type JSON converts into the VM and back to an equal item.
     #[test]
-    fn json_payloads_are_errors() {
-        let mut builder = partiql_value::json::JsonBuilder::new();
-        builder.null().expect("a JSON null");
-        let json = Value::Json(Box::new(builder.finish().expect("one JSON item")));
-        let err = VmGraph::try_from_simple(&one_node(Some(json))).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "type error: node 0's payload has a value of type JSON, which the VM cannot hold"
-        );
+    fn json_payloads_convert_both_ways() {
+        let item = partiql_json::parse(r#"{"a": [1, "x", null]}"#, false).expect("JSON text");
+        let json = Value::Json(Box::new(item));
+        let g = one_node(Some(json));
+        let back = vm(&g).to_simple().expect("converts back");
+        assert_eq!(Graph::Simple(Rc::new(g)), Graph::Simple(Rc::new(back)));
     }
 
     /// A date past the years `partiql_value` holds converts into the VM but not back.

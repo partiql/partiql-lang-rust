@@ -16,7 +16,7 @@ use partiql_vm::source::{
 use partiql_vm::{CompilationCatalog, EngineError, ExecutionCatalog};
 use smallvec::SmallVec;
 
-use crate::row_codec::{deserialize_row_into, DeserializeError, GraphRead};
+use crate::row_codec::{deserialize_row_into, DeserializeError, GraphRead, RowOrigin};
 use crate::storage::{is_system_table, HeedDB, StorageError};
 
 type EvalResult<T> = std::result::Result<T, EngineError>;
@@ -74,7 +74,8 @@ impl DataSourceMetadata for HeedTableMetadata {
 
 pub struct HeedExecutionCatalog {
     db: Arc<HeedDB>,
-    /// The statement's stored-graph budget and work, which every scan shares.
+    /// The statement's stored-graph budget, the graphs it has charged and the session's cache of
+    /// decoded graphs, which every scan shares.
     graphs: Arc<GraphRead>,
     scans: HashMap<ScanId, EntryId>,
     entry_to_name: HashMap<EntryId, String>,
@@ -148,6 +149,9 @@ impl ExecutionCatalog for HeedExecutionCatalog {
             db: Arc::clone(&self.db),
             graphs: Arc::clone(&self.graphs),
             table: name.clone(),
+            table_key: Arc::from(name.as_str()),
+            row_ids: Vec::new(),
+            chunk_txn: None,
             bytes: Vec::new(),
             offsets: Vec::new(),
             pos: 0,
@@ -253,12 +257,18 @@ pub(crate) struct HeedTableSource {
     db: Arc<HeedDB>,
     graphs: Arc<GraphRead>,
     table: String,
-    bytes: Vec<u8>,                          // current chunk's packed rows
-    offsets: Vec<std::ops::Range<u32>>,      // per-row slices into `bytes`
-    pos: usize,                              // next row within the chunk
+    /// The table's name as the key of its stored graphs.
+    table_key: Arc<str>,
+    bytes: Vec<u8>, // current chunk's packed rows
+    /// Per-row ids of the current chunk, for user tables; empty for system tables.
+    row_ids: Vec<u64>,
+    /// The commit whose snapshot the current chunk was read from, if known.
+    chunk_txn: Option<u64>,
+    offsets: Vec<std::ops::Range<u32>>, // per-row slices into `bytes`
+    pos: usize,                         // next row within the chunk
     resume_after: Option<SmallVec<[u8; 8]>>, // opaque keyset cursor; heap-free for u64 keys
-    exhausted: bool,                         // last chunk was short: no more rows
-    rows_emitted: u64,                       // total so far, for decode-error messages
+    exhausted: bool,                    // last chunk was short: no more rows
+    rows_emitted: u64,                  // total so far, for decode-error messages
 }
 
 impl DataSource for HeedTableSource {
@@ -266,6 +276,7 @@ impl DataSource for HeedTableSource {
         // Reset for a fresh scan (VM lifecycle: open once, next_row until false, close once).
         self.bytes.clear();
         self.offsets.clear();
+        self.row_ids.clear();
         self.pos = 0;
         self.resume_after = None;
         self.exhausted = false;
@@ -293,7 +304,13 @@ impl DataSource for HeedTableSource {
         // refilled in load_next_chunk on a subsequent `next_row` — so no live
         // borrow aliases the buffer at refill. See deserialize_row_into's
         // # Safety block.
-        unsafe { deserialize_row_into(row, writer, 0, &self.graphs) }.map_err(
+        let origin = self.row_ids.get(self.pos).map(|&row| RowOrigin {
+            db: self.db.id(),
+            table: &self.table_key,
+            row,
+            txn: self.chunk_txn,
+        });
+        unsafe { deserialize_row_into(row, writer, 0, &self.graphs, origin) }.map_err(
             |e: DeserializeError| {
                 EngineError::ReaderError(format!("row {} decode failed: {e}", self.rows_emitted))
             },
@@ -314,13 +331,15 @@ impl HeedTableSource {
     /// Resumes strictly after the last key read (keyset pagination) so gaps from
     /// future DELETEs never cause skipped or double-read rows.
     fn load_next_chunk(&mut self) -> Result<(), StorageError> {
-        let rtxn = self.db.read_txn()?;
+        let (rtxn, txn) = self.db.read_txn_at()?;
+        self.chunk_txn = txn;
         // Per-chunk _tables membership re-open is interim cost; a cached catalog
         // handle is deferred to the streaming/handle work.
         let tbl = self.db.open_table(&rtxn, &self.table)?;
 
         self.bytes.clear();
         self.offsets.clear();
+        self.row_ids.clear();
         self.pos = 0;
 
         // Range lower bound: strictly after the last key of the previous chunk,
@@ -355,6 +374,11 @@ impl HeedTableSource {
                 observed_bytes: self.bytes.len(),
             })?;
             self.offsets.push(prev_end..end);
+            if let Ok(id) = <[u8; 8]>::try_from(k) {
+                if key_len_checked {
+                    self.row_ids.push(u64::from_be_bytes(id));
+                }
+            }
             prev_end = end;
             last_key.clear();
             last_key.extend_from_slice(k);
@@ -425,6 +449,9 @@ mod tests {
             db: Arc::clone(db),
             graphs: Arc::default(),
             table: table.to_string(),
+            table_key: Arc::from(table),
+            row_ids: Vec::new(),
+            chunk_txn: None,
             bytes: Vec::new(),
             offsets: Vec::new(),
             pos: 0,

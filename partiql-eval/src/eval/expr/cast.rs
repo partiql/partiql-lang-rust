@@ -53,6 +53,7 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::EvalContext;
+use partiql_json::JsonError;
 
 use partiql_logical::Type;
 use partiql_value::datum::{DatumLower, RefTupleView};
@@ -69,6 +70,9 @@ pub(crate) struct EvalCastExpr {
     pub(crate) expr: Box<dyn EvalExpr>,
     pub(crate) as_type: Type,
     pub(crate) strict: bool,
+    /// Lowering knows `expr` has type JSON (`CastExpr::json_input`): the cast is UNDEFINED_CAST on every row,
+    /// and `expr` isn't evaluated.
+    pub(crate) json_input: bool,
 }
 
 impl EvalExpr for EvalCastExpr {
@@ -81,7 +85,25 @@ impl EvalExpr for EvalCastExpr {
         'c: 'a,
         'a: 'o,
     {
-        let value = self.expr.evaluate(bindings, ctx);
+        // PLK 1.9.0 has no cast from JSON to any type. A value of type JSON is UNDEFINED_CAST: MISSING in
+        // permissive mode and an error in strict mode. SQL NULL and MISSING keep their rules, unless lowering knew
+        // the operand has type JSON.
+        let value = if self.json_input {
+            None
+        } else {
+            Some(self.expr.evaluate(bindings, ctx))
+        };
+        let value = match value {
+            Some(value) if !matches!(value.as_ref(), Value::Json(_)) => value,
+            _ => {
+                if self.strict {
+                    ctx.add_error(EvaluationError::Json(JsonError::undefined_cast(type_name(
+                        &self.as_type,
+                    ))));
+                }
+                return Cow::Owned(Value::Missing);
+            }
+        };
         match cast(&value, &self.as_type) {
             Ok(v) => Cow::Owned(v),
             Err(why) => {

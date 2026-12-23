@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::io::Write;
 
+use partiql_tools::graph_cache::DEFAULT_GRAPH_CACHE_BYTES;
 use partiql_tools::highlight::{color_enabled, PqliteHighlighter};
 use partiql_tools::row_codec::{
     GraphLimits, DEFAULT_MAX_GRAPH_BYTES, DEFAULT_MAX_GRAPH_EDGES, DEFAULT_MAX_GRAPH_NODES,
@@ -49,20 +50,27 @@ struct Cli {
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_GRAPH_EDGES)]
     max_graph_edges: u32,
 
-    /// The most bytes a graph may take in its row when it is stored (at most 4294967295).
+    /// The most bytes a graph may take in its row when it is stored (at most 4294967295). Reading
+    /// takes any stored graph.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_GRAPH_BYTES)]
     max_graph_bytes: u32,
 
     /// The graph work budget, at most --max-query-budget. Reading a stored graph charges one unit
-    /// per node, edge and payload value, and each stored graph must fit it; a graph that needs
-    /// more is not stored. Raise it when a query fails reading a stored graph. In the REPL,
-    /// `.budget N` changes it. It will also bound GRAPH_TABLE matching when that runs in pqlite.
+    /// per node, edge and payload value, and a statement's reads must fit it together, each stored
+    /// graph charged once. Writing refuses a graph that needs more than the budget. Raise it when
+    /// a query fails reading stored graphs. In the REPL, `.budget N` changes it.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_STORED_GRAPH_BINDINGS)]
     max_graph_bindings: usize,
 
-    /// The most the graph work budget, per stored graph, may be raised to.
+    /// The most the graph work budget may be raised to, by `--max-graph-bindings` or by `.budget N`
+    /// in the REPL.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_QUERY_BUDGET)]
     max_query_budget: usize,
+
+    /// The most memory, in bytes, that decoded stored graphs may keep between statements, so a
+    /// graph read again is not decoded again. 0 keeps none. A commit drops them.
+    #[arg(long, global = true, value_name = "BYTES", default_value_t = DEFAULT_GRAPH_CACHE_BYTES)]
+    graph_cache_bytes: usize,
 
     #[command(subcommand)]
     command: CliCommand,
@@ -76,6 +84,7 @@ impl Cli {
             bytes: self.max_graph_bytes,
         };
         GraphSettings::new(limits, self.max_graph_bindings, self.max_query_budget)
+            .map(|g| g.with_graph_cache_bytes(self.graph_cache_bytes))
             .map_err(|e| format!("Error: --max-graph-bindings: {e}"))
     }
 }
@@ -350,7 +359,7 @@ fn home_dir() -> Option<std::path::PathBuf> {
 fn print_help() {
     println!("PartiQL REPL — available commands:");
     println!("  .help     Show this help message");
-    println!("  .budget   Show the graph work budget per stored graph; `.budget N` sets it,");
+    println!("  .budget   Show the graph work budget per statement; `.budget N` sets it,");
     println!("            up to the cap (--max-query-budget)");
     println!("  .quit     Exit the REPL (alias: .exit)");
     println!("  .exit     Exit the REPL (alias: .quit)");
@@ -380,9 +389,12 @@ fn handle_meta_command(
     stderr: &mut dyn Write,
 ) -> MetaOutcome {
     let mut words = input.split_whitespace();
-    match words.next().unwrap_or_default() {
-        ".quit" | ".exit" => MetaOutcome::Quit,
-        ".help" => {
+    let first = words.next().unwrap_or_default();
+    // Only `.budget` takes an argument; the others with one are unrecognized, as before
+    let bare = words.clone().next().is_none();
+    match first {
+        ".quit" | ".exit" if bare => MetaOutcome::Quit,
+        ".help" if bare => {
             print_help();
             MetaOutcome::Handled
         }
@@ -404,7 +416,7 @@ fn handle_meta_command(
                     let g = session.graph_settings();
                     let _ = writeln!(
                         stdout,
-                        "graph work budget: {} units per stored graph (cap {})",
+                        "graph work budget: {} units per statement (cap {})",
                         g.max_graph_bindings(),
                         g.max_query_budget()
                     );
@@ -539,13 +551,27 @@ mod tests {
         )
     }
 
+    /// `.quit`, `.exit` and `.help` take no argument: with one, they are unrecognized.
+    #[test]
+    fn meta_commands_with_an_argument_are_unrecognized() {
+        let mut session = PqliteSession::open_without_db(DebugFlags::default());
+        for entry in [".quit now", ".exit 1", ".help foo"] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let outcome = handle_entry(&mut session, entry, &mut out, &mut err);
+            assert!(matches!(outcome, EntryOutcome::Continue), "{entry}");
+        }
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let outcome = handle_entry(&mut session, ".quit", &mut out, &mut err);
+        assert!(matches!(outcome, EntryOutcome::Quit));
+    }
+
     /// `.budget` shows the budget; `.budget N` lowers it, or raises it up to the cap, and
     /// refuses a number above the cap or no number, leaving it as it was.
     #[test]
     fn budget_meta_command_lowers_and_raises_up_to_the_cap() {
         let mut session = PqliteSession::open_without_db(DebugFlags::default());
         let shown =
-            |n: usize| format!("graph work budget: {n} units per stored graph (cap 536870912)\n");
+            |n: usize| format!("graph work budget: {n} units per statement (cap 536870912)\n");
         assert_eq!(entry_in(&mut session, ".budget").0, shown(134_217_728));
         assert_eq!(entry_in(&mut session, ".budget 10").0, shown(10));
         assert_eq!(

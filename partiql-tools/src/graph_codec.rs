@@ -11,18 +11,22 @@
 //! Label counts and the fixed caps (labels per element, id and name lengths) are checked when
 //! writing and when reading, and every position against its count. The node, edge and byte caps
 //! are the writer's settings ([`GraphLimits`]). A reader takes any node and edge count the bytes
-//! can hold, so a file never depends on the reader's caps. Labels and endpoints are positions,
-//! so nothing derived (index, order) is read from disk: decoding builds the graph with
-//! `GraphBuilder`, which rejects duplicate ids and builds the index again. Errors name positions and limits, never ids or payloads.
+//! can hold, so a file never depends on the reader's caps, and reserves room for no more
+//! elements than the budget can still admit. Labels and endpoints are positions, so nothing
+//! derived (index, order) is read from disk: decoding builds the graph with `GraphBuilder`,
+//! which rejects duplicate ids and builds the index again. Errors name positions and limits,
+//! never ids or payloads.
 //!
 //! Reading charges one unit per node, edge and payload value, before it reads each one, against
-//! a budget per stored graph ([`GraphRead`]). Every unit reads at least one byte, so a graph's
-//! units are fewer than its bytes. The writer counts the same units and refuses a graph that
-//! needs more than its budget, so a graph it stores reads back with the same settings.
+//! the statement's budget, and a statement charges each stored graph once ([`GraphRead`]). Every
+//! unit reads at least one byte, so a graph's units are fewer than its bytes. The writer counts
+//! the same units and refuses a graph that needs more than its budget, so a graph it stores
+//! reads back with the same settings.
 
+use crate::graph_cache::{CachedGraph, GraphKey};
 use crate::row_codec::{
     check_encode_depth, decode_scalar_payload, location, needs_schema, take_array, take_byte,
-    take_str, write_value_from_view, DeserializeError, GraphRead, GraphWrite, Scalar,
+    take_str, write_value_from_view, DeserializeError, GraphRead, GraphWrite, RowOrigin, Scalar,
     SerializeError, MAX_CONTAINER_ELEMENTS, MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES,
     MAX_RECURSION_DEPTH, MAX_STRING_LEN, TAG_BAG, TAG_GRAPH, TAG_LIST, TAG_TUPLE,
     V2_MAX_GRAPH_ELEMENTS,
@@ -47,7 +51,7 @@ pub(crate) const LARGE_GRAPHS_SCHEMA_VERSION: u32 = 3;
 thread_local! {
     /// The decode units this thread has encoded: one per value through `write_value_from_view`
     /// and one per graph element. Its change while a graph is written is what decoding that
-    /// graph charges. A counter, not an argument, for the same reason as `GRAPH_SCHEMA`.
+    /// graph charges. A counter, not an argument, for the same reason as `row_codec`'s `SCHEMA`.
     static UNITS_WRITTEN: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -67,6 +71,9 @@ fn units_so_far() -> usize {
 
 const DIRECTED: u8 = 0;
 const UNDIRECTED: u8 = 1;
+
+/// The bytes of a graph's header: its node, edge and label counts.
+pub(crate) const GRAPH_HEADER_BYTES: usize = 12;
 
 /// The fewest bytes a node takes: an empty id, no labels, no payload.
 const MIN_NODE_BYTES: u64 = 4 + 4 + 1;
@@ -270,22 +277,61 @@ fn charge(work: &GraphWork) -> Result<(), DeserializeError> {
     }
 }
 
-/// Read the graph whose tag was just read, at `depth`, as a VM graph, charging its decode to a
-/// budget of its own and adding it to the statement's work.
+/// Read the graph whose tag was just read, at `depth`, as a VM graph, charging its decode to the
+/// statement's budget (see [`GraphRead`]). With `origin`, the row's place, a graph the statement
+/// has charged is not charged again, and the decoded graph is found in and kept in the cache.
 pub(crate) fn read_graph(
     bytes: &[u8],
     cursor: &mut usize,
     depth: u32,
     graphs: &GraphRead,
+    origin: Option<RowOrigin<'_>>,
 ) -> Result<Arc<VmGraph>, DeserializeError> {
-    let work = graphs.work();
+    let start = *cursor;
+    let place = origin.map(|o| o.place(start));
+    // Whether the statement already charged this place; claiming it here makes the check and
+    // the claim one step
+    let charged = place.as_ref().is_some_and(|p| graphs.claim(p));
+    // Only a known snapshot can be cached
+    let key = place
+        .zip(origin.and_then(|o| o.txn))
+        .map(|(p, t)| GraphKey::new(p, t));
+    if let (Some(key), Some(cache)) = (&key, graphs.cache()) {
+        let stored = bytes.get(start..).unwrap_or_default();
+        if let Some(hit) = cache.get(key, stored) {
+            // A hit that does not fit the budget left is a miss, so the decode stops where it
+            // would without the cache
+            if charged || graphs.charge_hit(hit.units) {
+                *cursor = start + hit.stored_bytes;
+                return Ok(hit.graph);
+            }
+        }
+    }
+    let work = graphs.work(charged);
     let graph = read_simple_graph(bytes, cursor, depth, &work);
-    graphs.spent(&work);
-    let graph = graph?;
+    if !charged {
+        graphs.spent(&work);
+    }
+    let graph = graph.map_err(|e| match e {
+        // The statement's budget, not what was left of it
+        DeserializeError::GraphWorkExceeded(_) => {
+            DeserializeError::GraphWorkExceeded(graphs.budget())
+        }
+        e => e,
+    })?;
     // One conversion per stored graph, nested graphs included: they stay `partiql_value`
     // graphs until here. Decoding payloads straight into VM values would skip it, if the
     // stored-graph benchmark shows the need.
-    VmGraph::try_from_simple(&graph).map_err(|e| corrupt(e.to_string()))
+    let graph = VmGraph::try_from_simple(&graph).map_err(|e| corrupt(e.to_string()))?;
+    if let (Some(key), Some(cache)) = (key, graphs.cache()) {
+        let cached = CachedGraph {
+            graph: Arc::clone(&graph),
+            units: work.used(),
+            stored_bytes: *cursor - start,
+        };
+        cache.insert(key, &bytes[start..*cursor], cached);
+    }
+    Ok(graph)
 }
 
 /// How many ids and node ids to reserve room for: no more elements than the budget can still
@@ -295,6 +341,13 @@ fn reservation(nodes: usize, edges: usize, work: &GraphWork) -> (usize, usize) {
     let admit = work.limit().saturating_sub(work.used());
     let ids = nodes.saturating_add(edges).min(admit);
     (ids, ids.min(nodes))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The capacity the last decode on this thread reserved for its id map and node ids, so a
+    /// test can check what a header made it allocate.
+    static RESERVED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 /// Read the graph whose tag was just read, at `depth`.
@@ -354,6 +407,8 @@ fn read_simple_graph(
         false => format!("node {i}"),
     };
     let mut node_ids: Vec<&str> = Vec::with_capacity(reserve_nodes);
+    #[cfg(test)]
+    RESERVED.with(|r| r.set((ids.capacity(), node_ids.capacity())));
     for i in 0..nodes + edges {
         let at = if i < nodes {
             (false, i)
@@ -493,6 +548,7 @@ fn read_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph_cache::GraphCache;
     use crate::row_codec::{take_schema, GraphLimits, DEFAULT_STORED_GRAPH_BINDINGS};
     use partiql_value::{bag, list, tuple, DateTime};
 
@@ -535,7 +591,7 @@ mod tests {
     fn read(buf: &[u8], graphs: &GraphRead) -> Result<Arc<VmGraph>, DeserializeError> {
         assert_eq!(buf.first(), Some(&TAG_GRAPH));
         let mut cursor = 1;
-        let g = read_graph(buf, &mut cursor, 0, graphs)?;
+        let g = read_graph(buf, &mut cursor, 0, graphs, None)?;
         assert_eq!(cursor, buf.len(), "the whole graph is read");
         Ok(g)
     }
@@ -778,8 +834,8 @@ mod tests {
     }
 
     /// Decoding charges one unit per node, edge and payload value, before it reads each one,
-    /// and stops at the first unit past the budget. Each stored graph has the whole budget, and
-    /// `used()` sums what every decode charged.
+    /// and stops at the first unit past the budget. `used()` sums what every decode charged, and
+    /// the sum must fit the budget.
     #[test]
     fn decoding_charges_the_work_budget() {
         let buf = encode(&vm(&sample()));
@@ -805,15 +861,22 @@ mod tests {
         let err = read(&buf, &GraphRead::new(10)).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "reading a stored graph passed the limit of 10 units of graph work \
+            "the statement's stored-graph reads passed the limit of 10 units of graph work \
              (--max-graph-bindings)"
         );
-        // Each graph has the whole budget, and the work sums
-        let graphs = GraphRead::new(SAMPLE_UNITS);
+        // The statement's decodes share the budget: a graph whose place is not known is charged
+        // on each read
+        let graphs = GraphRead::new(3 * SAMPLE_UNITS);
         for _ in 0..3 {
-            read(&buf, &graphs).expect("each fits");
+            read(&buf, &graphs).expect("fits what is left");
         }
         assert_eq!(graphs.used(), 3 * SAMPLE_UNITS);
+        let err = read(&buf, &graphs).expect_err("nothing left");
+        assert!(
+            matches!(err, DeserializeError::GraphWorkExceeded(l) if l == 3 * SAMPLE_UNITS),
+            "the statement's budget, not what was left: {err}"
+        );
+        assert_eq!(graphs.used(), 3 * SAMPLE_UNITS + 1);
         // The default budget fits the default byte cap, since every unit reads a byte
         assert!(SAMPLE_UNITS < buf.len());
         assert_eq!(
@@ -833,12 +896,30 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes());
         // Filler, so the header passes the bytes-left check
-        buf.resize(1 + 12 + nodes as usize * MIN_NODE_BYTES as usize, 0);
+        buf.resize(
+            1 + GRAPH_HEADER_BYTES + nodes as usize * MIN_NODE_BYTES as usize,
+            0,
+        );
+        // What the decode itself reserved: nothing at budget 0, and at most what a budget of 10
+        // admits, never room for the header's 2^20 nodes
+        RESERVED.with(|r| r.set((usize::MAX, usize::MAX)));
         let mut cursor = 1;
-        let err = read_graph(&buf, &mut cursor, 0, &GraphRead::new(0)).unwrap_err();
+        let err = read_graph(&buf, &mut cursor, 0, &GraphRead::new(0), None).unwrap_err();
         assert!(
             matches!(err, DeserializeError::GraphWorkExceeded(0)),
             "{err}"
+        );
+        assert_eq!(
+            RESERVED.with(Cell::get),
+            (0, 0),
+            "budget 0 reserves nothing"
+        );
+        let mut cursor = 1;
+        read_graph(&buf, &mut cursor, 0, &GraphRead::new(10), None).unwrap_err();
+        let (ids, node_ids) = RESERVED.with(Cell::get);
+        assert!(
+            ids < 64 && node_ids == 10,
+            "reserved {ids} ids and {node_ids} node ids"
         );
         // The reservation itself, at the largest count a header can pass
         let most = (u32::MAX as u64 / MIN_NODE_BYTES) as usize;
@@ -851,6 +932,156 @@ mod tests {
             reservation(most, 0, &GraphWork::new(usize::MAX)),
             (most, most)
         );
+    }
+
+    /// Reads `buf`'s graph as stored at row `row` of table `t` in snapshot `txn`.
+    fn read_at(
+        buf: &[u8],
+        graphs: &GraphRead,
+        row: u64,
+        txn: Option<u64>,
+    ) -> Result<Arc<VmGraph>, DeserializeError> {
+        let table: Arc<str> = Arc::from("t");
+        let origin = RowOrigin {
+            db: 1,
+            table: &table,
+            row,
+            txn,
+        };
+        let mut cursor = 1;
+        let g = read_graph(buf, &mut cursor, 0, graphs, Some(origin))?;
+        assert_eq!(
+            cursor,
+            buf.len(),
+            "the whole graph is read, or skipped on a hit"
+        );
+        Ok(g)
+    }
+
+    /// Reads in one statement, each a row and a snapshot. A statement charges each stored graph
+    /// once, and `used()` and the stop point are the same with and without the cache.
+    fn statement(
+        buf: &[u8],
+        budget: usize,
+        cache: Option<&Arc<GraphCache>>,
+        reads: &[(u64, Option<u64>)],
+    ) -> (usize, Option<usize>) {
+        let mut graphs = GraphRead::new(budget);
+        if let Some(cache) = cache {
+            graphs = graphs.with_cache(Arc::clone(cache));
+        }
+        let failed = reads.iter().position(|&(row, txn)| {
+            read_at(buf, &graphs, row, txn)
+                .map(|g| assert_eq!(*g, *vm(&sample())))
+                .is_err()
+        });
+        (graphs.used(), failed)
+    }
+
+    /// A rescan charges nothing new, and a cache hit charges what the decode did.
+    #[test]
+    fn statements_charge_each_stored_graph_once() {
+        let buf = encode(&vm(&sample()));
+        let cache = Arc::new(GraphCache::new(1 << 20));
+        // A join's inner side: rows 0 and 1, read again for each of 3 outer rows
+        let join: Vec<(u64, Option<u64>)> =
+            (0..3).flat_map(|_| [(0, Some(7)), (1, Some(7))]).collect();
+        for budget in [
+            usize::MAX,
+            2 * SAMPLE_UNITS,
+            2 * SAMPLE_UNITS - 1,
+            SAMPLE_UNITS,
+            3,
+        ] {
+            let without = statement(&buf, budget, None, &join);
+            let cold = statement(&buf, budget, Some(&cache), &join);
+            let warm = statement(&buf, budget, Some(&cache), &join);
+            assert_eq!(cold, without, "budget {budget}");
+            assert_eq!(warm, without, "budget {budget}, from the cache");
+        }
+        let fits = statement(&buf, 2 * SAMPLE_UNITS, None, &join);
+        assert_eq!(
+            fits,
+            (2 * SAMPLE_UNITS, None),
+            "two graphs, each charged once"
+        );
+        let short = statement(&buf, 2 * SAMPLE_UNITS - 1, None, &join);
+        assert_eq!(
+            short,
+            (2 * SAMPLE_UNITS, Some(1)),
+            "stops at the second graph"
+        );
+        // A hit whose units are more than what is left is a miss, with the decode's stop point
+        let (hits, _) = cache.hits_and_misses();
+        assert_eq!(
+            statement(&buf, SAMPLE_UNITS - 1, Some(&cache), &[(0, Some(7))]),
+            (SAMPLE_UNITS, Some(0))
+        );
+        assert_eq!(cache.hits_and_misses().0, hits + 1, "found, but too large");
+        // A newer snapshot of the same place is charged once, as a commit from another process
+        // between a join's rescans must not charge again, and is cached apart
+        assert_eq!(
+            statement(
+                &buf,
+                usize::MAX,
+                Some(&cache),
+                &[(0, Some(7)), (0, Some(8))]
+            ),
+            (SAMPLE_UNITS, None)
+        );
+        // With no known snapshot, nothing is cached, and each place is still charged once
+        let none: Vec<(u64, Option<u64>)> = (0..3).flat_map(|_| [(0, None), (1, None)]).collect();
+        let fresh = Arc::new(GraphCache::new(1 << 20));
+        assert_eq!(
+            statement(&buf, 2 * SAMPLE_UNITS, Some(&fresh), &none),
+            (2 * SAMPLE_UNITS, None)
+        );
+        assert!(fresh.is_empty());
+        let (hits, _) = cache.hits_and_misses();
+        assert_eq!(
+            statement(&buf, usize::MAX, Some(&cache), &[(0, Some(7))]),
+            (SAMPLE_UNITS, None)
+        );
+        assert_eq!(
+            cache.hits_and_misses().0,
+            hits,
+            "an older snapshot is not found"
+        );
+        assert_eq!(cache.len(), 1, "and not kept: only snapshot 8's graph");
+    }
+
+    /// A hit returns the cached graph and skips its bytes, and a cache of 0 bytes keeps none.
+    #[test]
+    fn hits_skip_the_decode() {
+        let buf = encode(&vm(&sample()));
+        let cache = Arc::new(GraphCache::new(1 << 20));
+        let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
+        let first = read_at(&buf, &graphs, 0, Some(1)).expect("decodes");
+        let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
+        let again = read_at(&buf, &graphs, 0, Some(1)).expect("hit");
+        assert!(Arc::ptr_eq(&first, &again), "the cached graph");
+        assert_eq!(graphs.used(), SAMPLE_UNITS);
+        assert_eq!(cache.hits_and_misses(), (1, 1));
+        // A graph in a tuple field is known by where it starts in the row
+        let field = 3;
+        let mut row = vec![0u8; field];
+        row.extend_from_slice(&buf);
+        let table: Arc<str> = Arc::from("t");
+        let origin = RowOrigin {
+            db: 1,
+            table: &table,
+            row: 0,
+            txn: Some(1),
+        };
+        let mut cursor = field + 1;
+        read_graph(&row, &mut cursor, 0, &graphs, Some(origin)).expect("decodes");
+        assert_eq!(cursor, row.len());
+        assert_eq!(cache.len(), 2, "another place in the row");
+
+        let off = Arc::new(GraphCache::new(0));
+        let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&off));
+        read_at(&buf, &graphs, 0, Some(1)).expect("decodes");
+        assert!(off.is_empty());
     }
 
     /// Writing past a fixed cap names the field, the count and the limit, never an id.
@@ -941,7 +1172,7 @@ mod tests {
             .unwrap();
         let bytes = encode(&vm(&two));
         // TAG, 3 counts, the label "L", node a: id, 1 label at position 0, no payload
-        let label_table = 1 + 12 + 4 + 1;
+        let label_table = 1 + GRAPH_HEADER_BYTES + 4 + 1;
         let node_a = label_table + 4 + 1 + 4 + 4;
         let node_b = node_a + 1 + 4 + 1 + 4;
         let edge_e = node_b + 1;
@@ -1012,7 +1243,7 @@ mod tests {
         let deep = encode(&vm(&deep));
         let mut cursor = 1;
         assert!(matches!(
-            read_graph(&deep, &mut cursor, 1, &GraphRead::default()),
+            read_graph(&deep, &mut cursor, 1, &GraphRead::default(), None),
             Err(DeserializeError::DepthExceeded(129))
         ));
         // A count that the bytes left cannot hold fails before any allocation
@@ -1061,7 +1292,7 @@ mod tests {
         for len in 1..bytes.len() {
             let mut cursor = 1;
             assert!(
-                read_graph(&bytes[..len], &mut cursor, 0, &GraphRead::default()).is_err(),
+                read_graph(&bytes[..len], &mut cursor, 0, &GraphRead::default(), None).is_err(),
                 "length {len}"
             );
         }
@@ -1070,7 +1301,7 @@ mod tests {
                 let mut b = bytes.clone();
                 b[at] ^= flip;
                 let mut cursor = 1;
-                let _ = read_graph(&b, &mut cursor, 0, &GraphRead::default());
+                let _ = read_graph(&b, &mut cursor, 0, &GraphRead::default(), None);
             }
         }
     }

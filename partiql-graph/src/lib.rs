@@ -15,6 +15,7 @@ pub mod evaluator;
 pub mod host;
 pub mod lower;
 pub mod plan;
+pub mod reach;
 pub mod result;
 pub(crate) mod search;
 pub mod simple_graph;

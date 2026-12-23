@@ -6,7 +6,8 @@ use std::fmt;
 
 use partiql_json_item::BuildError;
 
-/// EXPERIMENTAL: an error from JSON text, or from `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` at runtime.
+/// EXPERIMENTAL: an error from JSON text, from `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` at runtime, or
+/// from another operator on a value of type JSON that PLK 1.9.0 refuses, such as a path step or a `CAST`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JsonError {
@@ -54,6 +55,30 @@ pub enum JsonError {
         actual: String,
         expected: &'static [&'static str],
     },
+    /// At runtime, a `CAST` of a value of type JSON, which has no cast to any type in PLK 1.9.0. SQLSTATE 2203G.
+    /// `target` names the type of the cast. It gives MISSING in permissive mode, as PLK's UNDEFINED_CAST does.
+    /// Build it with [`JsonError::undefined_cast`].
+    #[non_exhaustive]
+    UndefinedCast { target: String },
+    /// At runtime, an operator with an operand of type JSON that it has no overload for, such as `||`, or `IN` with
+    /// a value of type JSON on the right. `function` is PLK's name for the operator, such as `concat`. It has PLK's
+    /// code, FUNCTION_TYPE_MISMATCH, and gives MISSING in permissive mode. Build it with
+    /// [`JsonError::undefined_function`].
+    #[non_exhaustive]
+    UndefinedFunction { function: &'static str },
+}
+
+/// EXPERIMENTAL: the feature names of PLK 1.9.0's refusals of a value of type JSON, which
+/// [`JsonError::FeatureNotSupported`] carries (`JsonValues.kt:48-49`, `PlanTyper.kt:136-142`). Lowering reports the
+/// same names at compile time.
+pub mod feature {
+    /// A path step, such as `j.a`, `j['a']`, `j[0]`, `j[*]` or `j.*`, on a value of type JSON. SQL:2023 calls it the
+    /// simplified accessor (§6.36). PLK 1.9.0 doesn't implement it, so PLR refuses it in both modes.
+    pub const PATH_STEP: &str = "a path step on a value of type JSON (the simplified accessor)";
+    /// `UNPIVOT` of a value of type JSON, an SQL NULL of type JSON included. The RFC doesn't specify it.
+    pub const UNPIVOT: &str = "UNPIVOT of a value of type JSON";
+    /// `x.*` in a SELECT list, where `x` has type JSON. The RFC doesn't specify it.
+    pub const SELECT_STAR: &str = "x.* in a SELECT list on a value of type JSON";
 }
 
 /// EXPERIMENTAL: the code of a [`JsonError`], with PLK's name.
@@ -254,6 +279,8 @@ impl JsonError {
             JsonError::Internal { .. } => JsonErrorCode::InternalError,
             JsonError::FunctionTypeMismatch { .. } => JsonErrorCode::FunctionTypeMismatch,
             JsonError::TypeUnexpected { .. } => JsonErrorCode::TypeUnexpected,
+            JsonError::UndefinedCast { .. } => JsonErrorCode::UndefinedCast,
+            JsonError::UndefinedFunction { .. } => JsonErrorCode::FunctionTypeMismatch,
         }
     }
 
@@ -263,11 +290,13 @@ impl JsonError {
             JsonError::InvalidJsonText { .. } => Some("22032"),
             JsonError::JsonDuplicateKey { .. } => Some("22037"),
             JsonError::NumericValueOutOfRange { .. } => Some("22003"),
+            JsonError::UndefinedCast { .. } => Some("2203G"),
             JsonError::JsonLimitExceeded { .. }
             | JsonError::FeatureNotSupported { .. }
             | JsonError::Internal { .. }
             | JsonError::FunctionTypeMismatch { .. }
-            | JsonError::TypeUnexpected { .. } => None,
+            | JsonError::TypeUnexpected { .. }
+            | JsonError::UndefinedFunction { .. } => None,
         }
     }
 
@@ -295,6 +324,23 @@ impl JsonError {
             actual: actual.into(),
             expected,
         }
+    }
+
+    /// [`JsonError::FeatureNotSupported`] for `feature`, one of the names in [`feature`], which is fatal.
+    pub fn not_supported(feature: &'static str) -> Self {
+        JsonError::FeatureNotSupported { feature }
+    }
+
+    /// [`JsonError::UndefinedCast`]: a `CAST` of a value of type JSON to the type named `target`.
+    pub fn undefined_cast(target: impl Into<String>) -> Self {
+        JsonError::UndefinedCast {
+            target: target.into(),
+        }
+    }
+
+    /// [`JsonError::UndefinedFunction`]: the operator PLK names `function`, on an operand of type JSON.
+    pub fn undefined_function(function: &'static str) -> Self {
+        JsonError::UndefinedFunction { function }
     }
 
     /// [`JsonError::Internal`]: a broken invariant in a caller of this crate, such as an engine's conversion.
@@ -375,6 +421,12 @@ impl fmt::Display for JsonError {
                 "Unexpected type {actual}. Expected types: [{}].",
                 expected.join(", ")
             ),
+            JsonError::UndefinedCast { target } => {
+                write!(f, "Cannot cast input (JSON) to type: {target}")
+            }
+            JsonError::UndefinedFunction { function } => {
+                write!(f, "Undefined function {function} on a value of type JSON.")
+            }
         }
     }
 }

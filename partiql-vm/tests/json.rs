@@ -3,8 +3,8 @@
 //! those of `partiql-eval/tests/json_parse.rs` and `json_query_operators.rs` that need no table.
 //!
 //! Left out on purpose:
-//! - `JSON_VALUE(NULL, 'lax $x' PASSING 'a' + 1 AS x)`. The VM's `+` on a string fails in both modes, where the
-//!   legacy engine gives MISSING in permissive mode. That is not about JSON.
+//! - `JSON_VALUE(NULL, 'lax $x' PASSING 'a' + 1 AS x)`. In permissive mode, the VM's `+` on a value that is not a
+//!   number fails, where the legacy engine gives MISSING. That is not about JSON.
 //! - A `RETURNING TIME` or `TIMESTAMP` result with more than 6 fractional digits. The VM rounds it to
 //!   microseconds, as it rounds every datetime it takes in.
 
@@ -14,6 +14,7 @@ use partiql_eval::env::basic::MapBindings;
 use partiql_eval::error::EvaluationError;
 use partiql_eval::eval::BasicContext;
 use partiql_eval::plan::EvaluatorPlanner;
+use partiql_json::{feature, JsonError};
 use partiql_logical::{BindingsOp, ExprQuery, JsonExpr, LogicalPlan, ValueExpr};
 use partiql_logical_planner::{LogicalPlanner, VarRefResolution};
 use partiql_value::{Bag, DateTime, List, Tuple, Value};
@@ -51,11 +52,19 @@ fn lower(query: &str, resolution: VarRefResolution) -> Result<LogicalPlan<Bindin
         .map_err(|e| format!("parse {e:?}"))?;
     LogicalPlanner::with_var_resolution(&catalog, resolution)
         .lower(&parsed)
-        .map_err(|e| format!("compile {:?}", e.errors))
+        .map_err(|e| {
+            let errors: Vec<String> = e.errors.iter().map(ToString::to_string).collect();
+            format!("compile {}", errors.join("; "))
+        })
 }
 
 /// The legacy engine's outcome.
 fn legacy(query: &str, strict: bool, steps: Option<u64>) -> String {
+    legacy_at(query, strict, steps, clock())
+}
+
+/// The legacy engine's outcome, with the query clock `now`.
+fn legacy_at(query: &str, strict: bool, steps: Option<u64>, now: DateTime) -> String {
     use partiql_eval::plan::EvaluationMode as Mode;
     let logical = match lower(query, VarRefResolution::Dynamic) {
         Ok(logical) => logical,
@@ -71,7 +80,7 @@ fn legacy(query: &str, strict: bool, steps: Option<u64>) -> String {
         Ok(plan) => plan,
         Err(e) => return format!("plan {e:?}"),
     };
-    let sys = SystemContext { now: clock() };
+    let sys = SystemContext { now };
     let mut ctx = BasicContext::new(MapBindings::default(), sys);
     if let Some(steps) = steps {
         ctx = ctx.with_max_json_steps(steps);
@@ -79,7 +88,7 @@ fn legacy(query: &str, strict: bool, steps: Option<u64>) -> String {
     match plan.execute(&ctx) {
         Ok(evaluated) => show(&evaluated.result),
         Err(e) => match e.errors.first() {
-            Some(EvaluationError::Json(e)) => format!("error {}", e.code().name()),
+            Some(EvaluationError::Json(e)) => json_error(e),
             other => format!("error {other:?}"),
         },
     }
@@ -106,14 +115,17 @@ fn vm_with(
         Ok(compiled) => compiled,
         Err(e) => return format!("plan {e}"),
     };
-    let mut vm = PartiQLVM::new(compiled, &context).expect("a VM");
+    let mut vm = match PartiQLVM::new(compiled, &context) {
+        Ok(vm) => vm,
+        Err(e) => return format!("bind {e}"),
+    };
     let shape = vm.shape().clone();
     let ExecutionResult::Query(rows) = vm.execute().expect("an execution");
     let mut values = vec![];
     for row in rows {
         match row {
             Ok(row) => values.push(row_to_value(&row, &shape)),
-            Err(EngineError::Json(e)) => return format!("error {}", e.code().name()),
+            Err(EngineError::Json(e)) => return json_error(&e),
             Err(e) => return format!("error {e}"),
         }
     }
@@ -122,6 +134,18 @@ fn vm_with(
         Shape::List(_) => Value::from(List::from(values)),
         Shape::Single(_) => values.into_iter().next().unwrap_or(Value::Missing),
     })
+}
+
+/// A JSON error as its code, with the feature name of a refusal of a value of type JSON.
+fn json_error(e: &JsonError) -> String {
+    let message = e.to_string();
+    match [feature::PATH_STEP, feature::UNPIVOT, feature::SELECT_STAR]
+        .into_iter()
+        .find(|f| message.ends_with(f))
+    {
+        Some(f) => format!("error {} ({f})", e.code().name()),
+        None => format!("error {}", e.code().name()),
+    }
 }
 
 fn vm(query: &str, strict: bool, steps: Option<u64>) -> String {
@@ -554,26 +578,89 @@ fn defaults_and_returning_types() {
 fn values_of_type_json_survive_the_row() {
     // GROUP BY, DISTINCT, ORDER BY and a nested call keep a value past its row, so the VM copies it into the
     // sorter's or the hash table's bank.
-    let rows = r#"<<{'v': '{"a": [1, 2]}'}, {'v': '{"a": [3]}'}, {'v': '{"a": [1, 2]}'}>>"#;
-    for query in [
-        format!("SELECT DISTINCT VALUE JSON_QUERY(JSON(x.v), 'lax $.a') FROM {rows} AS x"),
-        format!(
-            "SELECT VALUE j FROM {rows} AS x GROUP BY JSON_QUERY(JSON(x.v), 'lax $.a') AS j"
+    let rows = r#"<<{'v': '{"a": [1, 2]}', 'k': 2}, {'v': '{"a": [3]}', 'k': 1}, {'v': '{"a": [1, 2]}', 'k': 3}>>"#;
+    for (query, expected) in [
+        (
+            format!("SELECT DISTINCT VALUE JSON_QUERY(JSON(x.v), 'lax $.a') FROM {rows} AS x"),
+            "<<JSON:[1,2], JSON:[3]>>",
         ),
-        format!(
-            "SELECT JSON_QUERY(JSON(x.v), 'lax $.a') AS j FROM {rows} AS x ORDER BY JSON_VALUE(x.v, 'lax $.a[0]')"
+        (
+            format!(
+                "SELECT VALUE j FROM {rows} AS x GROUP BY JSON_QUERY(JSON(x.v), 'lax $.a') AS j"
+            ),
+            "<<JSON:[1,2], JSON:[3]>>",
         ),
-        format!("SELECT VALUE JSON_VALUE(JSON_QUERY(JSON(x.v), 'lax $.a'), 'lax $[0]') FROM {rows} AS x"),
-        format!("SELECT VALUE COUNT(JSON(x.v)) FROM {rows} AS x"),
-        format!(
-            "SELECT VALUE JSON_QUERY(x.v, 'lax $.a') = JSON_QUERY(JSON('{{\"a\": [1, 2]}}'), 'lax $.a') FROM {rows} AS x"
+        (
+            format!(
+                "SELECT VALUE JSON_QUERY(JSON(x.v), 'lax $.a') FROM {rows} AS x ORDER BY x.k"
+            ),
+            "[JSON:[3], JSON:[1,2], JSON:[1,2]]",
+        ),
+        (
+            format!("SELECT VALUE JSON_VALUE(JSON_QUERY(JSON(x.v), 'lax $.a'), 'lax $[0]') FROM {rows} AS x"),
+            "<<STRING:1, STRING:1, STRING:3>>",
+        ),
+        (
+            format!("SELECT VALUE COUNT(JSON(x.v)) FROM {rows} AS x"),
+            "<<INTEGER:3>>",
+        ),
+        (
+            format!(
+                "SELECT VALUE JSON_QUERY(x.v, 'lax $.a') = JSON_QUERY(JSON('{{\"a\": [1, 2]}}'), 'lax $.a') FROM {rows} AS x"
+            ),
+            "<<BOOL:false, BOOL:false, BOOL:false>>",
         ),
     ] {
-        agree(&query);
+        both(&query, expected);
     }
     both("[JSON('1'), 2]", "[JSON:1, INTEGER:2]");
     both("{'a': JSON('[1]')}", "{a: JSON:[1]}");
     both("COALESCE(NULL, JSON('1'))", "JSON:1");
+}
+
+// Two objects with the same members in another order are the same item, though their bytes differ, so DISTINCT
+// and GROUP BY keep one of them. That checks the hash against `==`.
+#[test]
+fn equal_items_encoded_differently_are_one_key() {
+    let rows = r#"<<'{"a": 1, "b": 2}', '{"b": 2, "a": 1}', '{"a": 1}'>>"#;
+    let distinct = agree(&format!("SELECT DISTINCT VALUE JSON(x) FROM {rows} AS x"));
+    let grouped = agree(&format!(
+        "SELECT j AS j, COUNT(*) AS n FROM {rows} AS x GROUP BY JSON(x) AS j"
+    ));
+    for strict in [0, 1] {
+        assert!(
+            [
+                r#"<<JSON:{"a":1,"b":2}, JSON:{"a":1}>>"#,
+                r#"<<JSON:{"a":1}, JSON:{"b":2,"a":1}>>"#,
+            ]
+            .contains(&distinct[strict].as_str()),
+            "{}",
+            distinct[strict]
+        );
+        assert!(
+            [
+                r#"<<{j: JSON:{"a":1,"b":2}, n: INTEGER:2}, {j: JSON:{"a":1}, n: INTEGER:1}>>"#,
+                r#"<<{j: JSON:{"a":1}, n: INTEGER:1}, {j: JSON:{"b":2,"a":1}, n: INTEGER:2}>>"#,
+            ]
+            .contains(&grouped[strict].as_str()),
+            "{}",
+            grouped[strict]
+        );
+    }
+}
+
+// ORDER BY on values of type JSON, alone and mixed with other types. JSON sorts after every other type but NULL,
+// which ASC puts last, and items sort in the canonical order of `partiql-json-item`.
+#[test]
+fn order_by_values_of_type_json() {
+    both(
+        "SELECT VALUE v FROM <<JSON('[2]'), JSON('[1]'), 1, 'a', NULL>> AS v ORDER BY v",
+        "[INTEGER:1, STRING:a, JSON:[1], JSON:[2], NULL]",
+    );
+    both(
+        "SELECT VALUE v FROM <<JSON('{}'), JSON('[1]'), JSON('null'), JSON('1')>> AS v ORDER BY v DESC",
+        "[JSON:{}, JSON:[1], JSON:1, JSON:null]",
+    );
 }
 
 #[test]
@@ -610,6 +697,48 @@ fn returning_timestamp_of_a_time_reads_the_query_clock() {
     );
 }
 
+// A clock whose date in UTC is past the supported range is an internal error in both engines, not a panic.
+#[test]
+fn a_clock_at_the_edge_of_the_range_is_an_internal_error() {
+    let query = "JSON_VALUE('{}', 'lax $t' PASSING TIME '01:02:03' AS t RETURNING TIMESTAMP)";
+    // 9999-12-31T23:30-01:00 is in the year 10000 in UTC.
+    let edge = DateTime::from_ymdhms_nano_offset_minutes(
+        9999,
+        std::num::NonZeroU8::new(12).expect("a month"),
+        31,
+        23,
+        30,
+        0,
+        0,
+        Some(-60),
+    );
+    for strict in [false, true] {
+        assert_eq!(
+            legacy_at(query, strict, None, edge.clone()),
+            "error INTERNAL_ERROR"
+        );
+        assert_eq!(
+            vm_with(
+                query,
+                strict,
+                ExecutionContext::new().with_now(edge.clone()),
+                |_| {}
+            ),
+            "error INTERNAL_ERROR"
+        );
+    }
+}
+
+// A query clock with no date is refused when the VM binds the context, before any query reads it.
+#[test]
+fn a_clock_with_no_date_is_refused() {
+    let time = DateTime::from_hms_nano_tz(1, 2, 3, 0, None, None);
+    assert_eq!(
+        vm_with("1", false, ExecutionContext::new().with_now(time), |_| {}),
+        "bind type error: the query clock must be a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE"
+    );
+}
+
 // A plan that doesn't come from the logical planner, such as a deserialized one, is checked again when it
 // compiles: here the PASSING name no longer matches the path's variable.
 #[test]
@@ -631,9 +760,357 @@ fn an_invalid_plan_node_is_refused_when_it_compiles() {
             }
         });
         assert!(changed, "the plan has a JSON_VALUE node");
+        // The prefix that `JsonExpr::validate`'s refusal gives, not the one `JsonOpSite::new` would.
         assert!(
-            outcome.starts_with("plan ") && outcome.contains("INVALID_JSON_PATH"),
+            outcome.starts_with("plan invalid plan: INVALID_JSON_PATH: "),
             "{outcome}"
+        );
+    }
+}
+
+/// The compile error that refuses `feature` on a value lowering knows has type JSON, in both modes.
+fn compile_refusal(feature: &str) -> String {
+    format!("compile FEATURE_NOT_SUPPORTED: {feature}")
+}
+
+/// The fatal runtime error that refuses `feature` on a value of type JSON, in both modes.
+fn runtime_refusal(feature: &str) -> String {
+    format!("error FEATURE_NOT_SUPPORTED ({feature})")
+}
+
+// The cases of PLK 1.9.0's `JsonFromTest.kt`, with PLK's expected values. A case where PLR differs names why.
+mod json_from {
+    use super::*;
+
+    #[test]
+    fn from_iterates_an_sql_json_array_one_row_per_element_of_type_json() {
+        both(
+            r#"SELECT VALUE i FROM JSON('[10, "a", [1], {"k": 1}, null]') AS i"#,
+            r#"<<JSON:"a", JSON:10, JSON:[1], JSON:null, JSON:{"k":1}>>"#,
+        );
+    }
+
+    #[test]
+    fn at_counts_from_0_as_for_a_partiql_array() {
+        both(
+            "SELECT VALUE n FROM JSON('[10, 20, 30]') AS i AT n",
+            "<<INTEGER:0, INTEGER:1, INTEGER:2>>",
+        );
+    }
+
+    #[test]
+    fn an_empty_sql_json_array_gives_no_rows() {
+        both("SELECT VALUE i FROM JSON('[]') AS i", "<<>>");
+        both("SELECT VALUE n FROM JSON('[]') AS i AT n", "<<>>");
+    }
+
+    #[test]
+    fn from_iterates_each_rows_array_in_a_lateral_join() {
+        both(
+            "SELECT VALUE i FROM << {'v': '[1, 2]'}, {'v': '[3]'} >> AS o, JSON(o.v) AS i",
+            "<<JSON:1, JSON:2, JSON:3>>",
+        );
+    }
+
+    // PLK runs these in permissive mode only.
+    #[test]
+    fn at_of_a_later_rows_array_is_not_turned_off_by_an_earlier_row() {
+        for query in [
+            "SELECT VALUE n FROM << {'v': 5}, {'v': [1, 2]} >> AS o, o.v AS i AT n",
+            "SELECT VALUE n FROM << {'v': '{}'}, {'v': '[1, 2]'} >> AS o, JSON(o.v) AS i AT n",
+        ] {
+            for outcome in [legacy(query, false, None), vm(query, false, None)] {
+                assert_eq!(outcome, "<<INTEGER:0, INTEGER:1, MISSING>>", "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_element_that_is_an_sql_json_array_is_iterated_again() {
+        both(
+            "SELECT VALUE e FROM JSON('[[1, 2], [3]]') AS i, i AS e",
+            "<<JSON:1, JSON:2, JSON:3>>",
+        );
+    }
+
+    #[test]
+    fn a_source_known_only_at_runtime_iterates_both_kinds_of_array() {
+        both(
+            "SELECT VALUE n FROM << JSON('[1, 2]'), [3] >> AS x, x AS i AT n",
+            "<<INTEGER:0, INTEGER:0, INTEGER:1>>",
+        );
+    }
+
+    #[test]
+    fn a_value_of_type_json_that_is_not_an_array_is_one_row_or_an_error() {
+        for (json, row) in [
+            (r#"JSON('{"a": 1}')"#, r#"<<JSON:{"a":1}>>"#),
+            ("JSON('5')", "<<JSON:5>>"),
+            ("JSON('null')", "<<JSON:null>>"),
+        ] {
+            for query in [
+                format!("SELECT VALUE i FROM {json} AS i"),
+                format!("SELECT VALUE n FROM {json} AS i AT n"),
+            ] {
+                let [permissive, strict] = agree(&query);
+                let expected = if query.contains("AT n") {
+                    "<<MISSING>>"
+                } else {
+                    row
+                };
+                assert_eq!(permissive, expected, "{query}");
+                assert_eq!(strict, "error TYPE_UNEXPECTED", "{query}");
+            }
+        }
+    }
+
+    // In strict mode PLK fails both with TYPE_UNEXPECTED. The legacy engine's scan has no strict check for a value
+    // that is not a collection, so it gives one row (partiql/partiql-lang-rust#887), and the VM fails with its own
+    // strict mode violation. Only the permissive results are compared.
+    #[test]
+    fn sql_null_and_missing_keep_the_existing_from_rules() {
+        for (query, expected) in [
+            ("SELECT VALUE i FROM JSON(NULL) AS i", "<<NULL>>"),
+            ("SELECT VALUE i FROM MISSING AS i", "<<MISSING>>"),
+            ("SELECT VALUE n FROM JSON(NULL) AS i AT n", "<<MISSING>>"),
+            ("SELECT VALUE n FROM MISSING AS i AT n", "<<MISSING>>"),
+        ] {
+            assert_eq!(legacy(query, false, None), expected, "{query}");
+            assert_eq!(vm(query, false, None), expected, "{query}");
+        }
+    }
+
+    // On a root lowering knows has type JSON, the refusal is a compile error. `i.a` where `i` comes from `FROM
+    // JSON(...)` is one in PLK too, which types `i` from its source. PLR has no typer, so it refuses `i.a` when the
+    // query runs, with the same code and feature.
+    #[test]
+    fn a_path_step_on_a_value_of_type_json_is_not_implemented_yet() {
+        for query in [
+            r#"JSON('{"a": 1}').a"#,
+            r#"JSON('{"a": 1}')['a']"#,
+            "JSON('[1]')[0]",
+            r#"(JSON('{"a": [1]}')).a"#,
+            r#"SELECT VALUE i FROM JSON('{"a": [1]}').a AS i"#,
+            "JSON('[1, 2]')[*]",
+            r#"JSON('{"a": 1}').*"#,
+            r#"JSON('{"a": 1}')[CAST('a' AS STRING)]"#,
+            "JSON('[1]')[1 + 0]",
+            "JSON(NULL).a",
+        ] {
+            both(query, &compile_refusal(feature::PATH_STEP));
+        }
+        both(
+            "SELECT VALUE n FROM JSON('[1]') AS i, i.a AS n",
+            &runtime_refusal(feature::PATH_STEP),
+        );
+    }
+
+    // `x.*` in an expression has no lowering in PLR yet, for any `x`, so it is a compile error, not PLK's runtime
+    // refusal.
+    #[test]
+    fn a_path_step_on_a_value_known_only_at_runtime_is_not_implemented_either() {
+        for query in [
+            r#"SELECT VALUE x.a FROM << JSON('{"a": 1}'), 5 >> AS x"#,
+            "SELECT VALUE x[0] FROM << JSON('[1]'), 5 >> AS x",
+            r#"SELECT VALUE x['a'] FROM << JSON('{"a": 1}'), 5 >> AS x"#,
+            r#"SELECT VALUE x[CAST('a' AS STRING)] FROM << JSON('{"a": 1}'), 5 >> AS x"#,
+            "SELECT VALUE x[1 + 0] FROM << JSON('[1, 2]'), 5 >> AS x",
+        ] {
+            both(query, &runtime_refusal(feature::PATH_STEP));
+        }
+        let [permissive, strict] = agree(r#"SELECT VALUE x.* FROM << JSON('{"a": 1}'), 5 >> AS x"#);
+        assert!(permissive.starts_with("compile "), "{permissive}");
+        assert_eq!(permissive, strict);
+    }
+
+    // PLR has no lowering for `[*]` or `.*` on a value whose type isn't known, so these four PLK cases are compile
+    // errors in PLR for any value, not runtime refusals.
+    #[test]
+    fn a_wildcard_step_on_a_value_known_only_at_runtime_has_no_lowering() {
+        for query in [
+            "SELECT VALUE x[*] FROM << JSON('[1, 2]'), [3] >> AS x",
+            r#"SELECT VALUE x.* FROM << JSON('{"a": 1}'), {'b': 2} >> AS x"#,
+            "SELECT VALUE x[*] FROM << JSON(NULL), [3] >> AS x",
+            "SELECT VALUE x[*] FROM << [1, 2], <<3>>, 5, NULL, MISSING >> AS x",
+        ] {
+            let [permissive, strict] = agree(query);
+            assert!(permissive.starts_with("compile "), "{query}: {permissive}");
+            assert_eq!(permissive, strict, "{query}");
+        }
+    }
+
+    // PLK's planner reports these, and the plan fails again at runtime when the listener doesn't throw. PLR has no
+    // such listener, so the compile error is the outcome.
+    #[test]
+    fn an_error_the_planner_reports_is_a_compile_error() {
+        both(
+            "SELECT VALUE i FROM JSON('[1]')[*] AS i",
+            &compile_refusal(feature::PATH_STEP),
+        );
+        both(
+            r#"SELECT VALUE i FROM JSON('{"a": 1}').* AS i"#,
+            &compile_refusal(feature::PATH_STEP),
+        );
+        both(
+            "SELECT k FROM UNPIVOT JSON('{}') AS v AT k",
+            &compile_refusal(feature::UNPIVOT),
+        );
+    }
+
+    // The compile error and the runtime error name the same feature. Of PLK's four pairs, PLR runs only the path
+    // step one at runtime: it has no lowering for `[*]` or `.*` on an unknown type, and a lateral `UNPIVOT` gives no
+    // rows on the legacy engine and has no plan on the VM, for any value. An `UNPIVOT` whose root has a type known
+    // only at runtime runs on the legacy engine only, as the VM has no `UNPIVOT` yet.
+    #[test]
+    fn the_compile_and_runtime_refusals_name_the_same_feature() {
+        both(
+            r#"JSON('{"a": 1}').a"#,
+            &compile_refusal(feature::PATH_STEP),
+        );
+        both(
+            r#"SELECT VALUE x.a FROM << JSON('{"a": 1}'), 5 >> AS x"#,
+            &runtime_refusal(feature::PATH_STEP),
+        );
+        let query = "SELECT k FROM UNPIVOT COALESCE(JSON('{}'), 5) AS v AT k";
+        for strict in [false, true] {
+            assert_eq!(
+                legacy(query, strict, None),
+                runtime_refusal(feature::UNPIVOT)
+            );
+        }
+    }
+
+    // PLK refuses both at compile time, as it types `i` and `j` from their sources. PLR has no lowering for
+    // `SELECT x.*` yet, so both are compile errors of another kind.
+    #[test]
+    fn select_x_star_on_a_value_of_type_json() {
+        for query in [
+            r#"SELECT i.* FROM JSON('[{"a": 1}]') AS i"#,
+            "SELECT j.* FROM << {'v': 1} >> AS t, JSON('{}') AS j",
+        ] {
+            let [permissive, strict] = agree(query);
+            assert!(permissive.starts_with("compile "), "{query}: {permissive}");
+            assert_eq!(permissive, strict, "{query}");
+        }
+        both(
+            "SELECT JSON('{}').* FROM <<1>> AS t",
+            &compile_refusal(feature::SELECT_STAR),
+        );
+    }
+
+    // The lateral case gives no rows on the legacy engine and has no plan on the VM, for any value, so only the
+    // two with a root of known type JSON run.
+    #[test]
+    fn unpivot_of_a_value_of_type_json_is_not_specified_yet() {
+        for query in [
+            r#"SELECT k, v FROM UNPIVOT JSON('{"a": 1}') AS v AT k"#,
+            "SELECT k, v FROM UNPIVOT JSON(NULL) AS v AT k",
+        ] {
+            both(query, &compile_refusal(feature::UNPIVOT));
+        }
+    }
+}
+
+// Set operations, `IN`, `||`, `CAST` and the clauses that take a value of type JSON as it is.
+mod json_clauses {
+    use super::*;
+
+    #[test]
+    fn a_set_operation_operand_iterates_an_sql_json_array() {
+        both(
+            "JSON('[1,2]') OUTER UNION ALL <<3>>",
+            "<<INTEGER:3, JSON:1, JSON:2>>",
+        );
+        both("JSON('[1,2]') OUTER EXCEPT ALL <<JSON('1')>>", "<<JSON:2>>");
+        both(
+            "JSON('[1,2,2]') OUTER INTERSECT ALL <<JSON('2')>>",
+            "<<JSON:2>>",
+        );
+        let [permissive, strict] = agree("JSON('5') OUTER UNION ALL <<3>>");
+        assert_eq!(permissive, "<<INTEGER:3, JSON:5>>");
+        assert_eq!(strict, "error TYPE_UNEXPECTED");
+    }
+
+    // PLK has no overload of `in_collection` or `concat` for a value of type JSON: FUNCTION_TYPE_MISMATCH, before
+    // the NULL rules. `IN` doesn't iterate an SQL/JSON array.
+    #[test]
+    fn in_and_concat_have_no_overload_for_json() {
+        for (query, permissive) in [
+            ("1 IN JSON('[1]')", "MISSING"),
+            (
+                "SELECT VALUE 1 IN x FROM <<JSON('[1]'), [1]>> AS x",
+                "<<BOOL:true, MISSING>>",
+            ),
+            (
+                "SELECT VALUE NULL IN x FROM <<JSON('[1]')>> AS x",
+                "<<MISSING>>",
+            ),
+            (
+                "SELECT VALUE x || 'a' FROM <<JSON('1')>> AS x",
+                "<<MISSING>>",
+            ),
+            (
+                "SELECT VALUE NULL || x FROM <<JSON('1'), 'b'>> AS x",
+                "<<MISSING, NULL>>",
+            ),
+        ] {
+            assert_eq!(
+                agree(query),
+                [permissive, "error FUNCTION_TYPE_MISMATCH"],
+                "{query}"
+            );
+        }
+    }
+
+    // PLK has no cast from JSON. When the operand's type is known at compile time, every row is UNDEFINED_CAST, an
+    // SQL NULL of type JSON included. Otherwise NULL and MISSING keep their rules.
+    #[test]
+    fn a_cast_from_json_is_undefined() {
+        for query in [
+            "CAST(JSON('1') AS INT)",
+            "CAST(JSON(NULL) AS INT)",
+            "CAST(JSON(MISSING) AS STRING)",
+            "CAST(JSON_QUERY(JSON('[1]'), 'lax $[0]') AS INT)",
+        ] {
+            assert_eq!(agree(query), ["MISSING", "error UNDEFINED_CAST"], "{query}");
+        }
+        assert_eq!(
+            agree("SELECT VALUE CAST(x AS INT) FROM <<JSON('1'), 5, JSON(NULL)>> AS x"),
+            ["<<INTEGER:5, MISSING, NULL>>", "error UNDEFINED_CAST"]
+        );
+    }
+
+    // PLK 1.9.0 fails `CAST(x AS JSON)` at compile time with INTERNAL_ERROR, for any `x`.
+    #[test]
+    fn a_cast_to_json_is_an_internal_error_as_in_plk() {
+        for query in [
+            "CAST('{}' AS JSON)",
+            "CAST(NULL AS JSON)",
+            "CAST(JSON('1') AS json)",
+        ] {
+            both(
+                query,
+                "compile INTERNAL_ERROR: CAST to JSON is not supported",
+            );
+        }
+    }
+
+    // `WHERE`, `HAVING` and `ON` take a value of type JSON as not true, and `COUNT` counts an SQL/JSON null.
+    // `IS STRUCT`, `IS LIST` and `IS STRING` have no lowering yet, for any value.
+    #[test]
+    fn other_clauses_take_json_as_it_is() {
+        both("SELECT VALUE 1 FROM <<1>> AS x WHERE JSON('true')", "<<>>");
+        both(
+            "SELECT VALUE COUNT(*) FROM <<1>> AS x GROUP BY x HAVING JSON('true')",
+            "<<>>",
+        );
+        both(
+            "SELECT VALUE 1 FROM <<1>> AS x JOIN <<2>> AS y ON JSON('true')",
+            "<<>>",
+        );
+        both(
+            "SELECT VALUE COUNT(j) FROM <<JSON('null'), JSON('1')>> AS j",
+            "<<INTEGER:2>>",
         );
     }
 }

@@ -4,6 +4,7 @@ use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
 use partiql_common::catalog::EntryId;
 use partiql_extension_ion::decode::{IonDecoderBuilder, IonDecoderConfig};
 use partiql_extension_ion::Encoding;
+use partiql_json::{feature, JsonError};
 use partiql_logical_planner::{LogicalPlanner, VarRefResolution};
 use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
 use partiql_value::{Bag, BindingsName, List, Tuple, Value};
@@ -234,6 +235,13 @@ impl DataSource for InMemorySource {
                     write_value_to_slot(writer, *slot, row)?;
                 }
                 SlotMapping::Field { name, slot } => {
+                    // The VM pushes a key step on a row into the scan, so this reader takes the step. On a value
+                    // of type JSON it refuses it, as the VM's own key step does.
+                    if matches!(row, Value::Json(_)) {
+                        return Err(EngineError::Json(JsonError::not_supported(
+                            feature::PATH_STEP,
+                        )));
+                    }
                     let field_value = match row {
                         Value::Tuple(t) => t
                             .pairs()

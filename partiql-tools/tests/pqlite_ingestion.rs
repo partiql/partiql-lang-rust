@@ -6,6 +6,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use partiql_tools::session::{Commands, DebugFlags, PqliteSession, RunOutcome};
+
 const PQLITE: &str = env!("CARGO_BIN_EXE_pqlite");
 
 fn run_exec(query: &str) -> (bool, String, String) {
@@ -711,10 +713,10 @@ fn tables_store_graphs_past_65536_elements() {
     assert_eq!(low, stored);
 }
 
-/// Reading a stored graph charges one unit per node, edge and payload value, and each stored
-/// graph must fit the budget: GRAPH_ROWS' graph has 3 nodes, 1 edge and 5 payload values. Each
-/// graph has the whole budget, so a scan of many rows, or a join that reads a table again for
-/// each outer row, needs only the largest graph's units.
+/// Reading a stored graph charges one unit per node, edge and payload value, and a statement's
+/// reads must fit the budget together: GRAPH_ROWS' graph has 3 nodes, 1 edge and 5 payload values.
+/// A statement charges each stored graph once, so a join that reads a table again for each outer
+/// row charges each graph once, not once per outer row. The cache does not change the charge.
 #[test]
 fn reading_stored_graphs_charges_the_work_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -725,25 +727,51 @@ fn reading_stored_graphs_charges_the_work_budget() {
         all.extend_from_slice(args);
         run_ion_with_stdin(&all, query, input)
     };
-    let three = [GRAPH_ROWS, GRAPH_ROWS, GRAPH_ROWS].concat();
-    let (ok, _, err) = run(
-        &[],
-        "CREATE TABLE t; INSERT INTO t SELECT t.g FROM stdin() t",
-        &three,
-    );
+    let (ok, _, err) = run(&[], "CREATE TABLE t", b"");
     assert!(ok, "{err}");
-    for (query, rows) in [("SELECT t.g FROM t", 3), ("SELECT a.g FROM t a, t b", 9)] {
-        let (ok, out, err) = run(&["--max-graph-bindings", "9"], query, b"");
-        assert!(ok, "exactly enough for each graph: {query}: {err}");
-        assert_eq!(out.matches("$graph::").count(), rows, "{query}");
-        let (ok, _, err) = run(&["--max-graph-bindings", "8"], query, b"");
-        assert!(
-            !ok && err.contains(
-                "reading a stored graph passed the limit of 8 units of graph work \
-                 (--max-graph-bindings)"
-            ),
-            "{query}: {err}"
-        );
+    let mut rows = 0;
+    for added in [1, 2, 3] {
+        // Each row has one 9-unit graph
+        let input = GRAPH_ROWS.repeat(added);
+        let (ok, _, err) = run(&[], "INSERT INTO t SELECT t.g FROM stdin() t", &input);
+        assert!(ok, "{err}");
+        rows += added;
+        let need = 9 * rows;
+        for (query, out_rows) in [
+            ("SELECT t.g FROM t", rows),
+            ("SELECT a.g FROM t a, t b", rows * rows),
+            ("SELECT a.g FROM t a, t b, t c", rows * rows * rows),
+        ] {
+            for cache in ["1073741824", "0"] {
+                let budget = need.to_string();
+                let args = [
+                    "--graph-cache-bytes",
+                    cache,
+                    "--max-graph-bindings",
+                    &budget,
+                ];
+                let (ok, out, err) = run(&args, query, b"");
+                assert!(ok, "exactly enough, cache {cache}: {query}: {err}");
+                assert_eq!(out.matches("$graph::").count(), out_rows, "{query}");
+                let budget = (need - 1).to_string();
+                let args = [
+                    "--graph-cache-bytes",
+                    cache,
+                    "--max-graph-bindings",
+                    &budget,
+                ];
+                let (ok, _, err) = run(&args, query, b"");
+                let message = format!(
+                    "the statement's stored-graph reads passed the limit of {} units of graph work \
+                     (--max-graph-bindings)",
+                    need - 1
+                );
+                assert!(
+                    !ok && err.contains(&message),
+                    "cache {cache}: {query}: {err}"
+                );
+            }
+        }
     }
 }
 
@@ -797,4 +825,66 @@ fn graph_budget_is_raised_up_to_its_cap() {
         b"",
     );
     assert!(!ok && err.contains("above the cap of 536870912"), "{err}");
+}
+
+/// Runs `query` in `session` and returns how many rows it gave.
+fn rows_in(session: &PqliteSession, query: &str) -> usize {
+    let cmd = Commands::Exec {
+        query: query.to_string(),
+    };
+    match session.run(&cmd).0.expect(query) {
+        RunOutcome::Query(handle) => {
+            let (n, _) = handle
+                .drain(|rows, _shape| {
+                    let mut n = 0;
+                    for row in rows {
+                        row.map_err(|e| format!("{e:?}"))?;
+                        n += 1;
+                    }
+                    Ok(n)
+                })
+                .expect(query);
+            n
+        }
+        RunOutcome::Statement(_) => 0,
+    }
+}
+
+/// A commit by another process, with no call into this session, makes its cached graphs
+/// unreachable: the next read sees a newer snapshot, drops the old entries and reads the new rows.
+#[test]
+fn a_commit_by_another_process_drops_cached_graphs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.pqlite");
+    let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+    let cache = std::sync::Arc::clone(session.graph_settings().graph_cache());
+    rows_in(&session, "CREATE TABLE t");
+    let (ok, _, err) = run_ion_with_stdin(
+        &["--db", path.to_str().unwrap()],
+        "INSERT INTO t SELECT t.g FROM stdin() t",
+        GRAPH_ROWS,
+    );
+    assert!(ok, "{err}");
+
+    assert_eq!(rows_in(&session, "SELECT t.g FROM t"), 1);
+    assert_eq!(rows_in(&session, "SELECT t.g FROM t"), 1);
+    assert_eq!(cache.hits_and_misses(), (1, 1), "the second read hits");
+
+    let (ok, _, err) = run_ion_with_stdin(
+        &["--db", path.to_str().unwrap()],
+        "INSERT INTO t SELECT t.g FROM stdin() t",
+        GRAPH_ROWS,
+    );
+    assert!(ok, "{err}");
+    assert_eq!(
+        rows_in(&session, "SELECT t.g FROM t"),
+        2,
+        "the new row is read"
+    );
+    assert_eq!(
+        cache.hits_and_misses(),
+        (1, 3),
+        "both rows missed at the newer snapshot"
+    );
+    assert_eq!(cache.len(), 2, "only the newer snapshot's graphs are kept");
 }
