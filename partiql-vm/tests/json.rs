@@ -1012,15 +1012,19 @@ mod json_clauses {
     // rules.
     #[test]
     fn a_cast_from_json_is_undefined() {
-        let compile = "compile UNDEFINED_CAST: Cannot cast input (JSON) to type: a type other than JSON. Use \
-                       JSON_VALUE with RETURNING to read a value of type JSON as an SQL value.";
-        for query in [
-            "CAST(JSON('1') AS INT)",
-            "CAST(JSON(NULL) AS INT)",
-            "CAST(JSON(MISSING) AS STRING)",
-            "CAST(JSON_QUERY(JSON('[1]'), 'lax $[0]') AS INT)",
+        let compile = |target: &str| {
+            format!(
+                "compile UNDEFINED_CAST: Cannot cast input (JSON) to type: {target}. Use JSON_VALUE with \
+                 RETURNING to read a value of type JSON as an SQL value."
+            )
+        };
+        for (query, target) in [
+            ("CAST(JSON('1') AS INT)", "INT"),
+            ("CAST(JSON(NULL) AS INT)", "INT"),
+            ("CAST(JSON(MISSING) AS STRING)", "STRING"),
+            ("CAST(JSON_QUERY(JSON('[1]'), 'lax $[0]') AS INT)", "INT"),
         ] {
-            both(query, compile);
+            both(query, &compile(target));
         }
         assert_eq!(
             agree("SELECT VALUE CAST(x AS INT) FROM <<JSON('1'), 5, JSON(NULL)>> AS x"),
@@ -1254,6 +1258,21 @@ mod comparisons {
                 }
             }
         }
+    }
+
+    // A refused sort stops the VM: after the error, reading on gives no rows, not the rows unsorted.
+    #[test]
+    fn a_refused_sort_halts_the_vm() {
+        let query = "SELECT VALUE x FROM <<JSON('1'), JSON('2'), 3>> AS x ORDER BY x";
+        let logical = lower(query, VarRefResolution::Static).expect("a plan");
+        let compiled = PlanCompiler::new(&CompilationContext::new(), EvaluationMode::Permissive)
+            .compile(&logical)
+            .expect("a program");
+        let context = ExecutionContext::new();
+        let mut vm = PartiQLVM::new(compiled, &context).expect("a VM");
+        let ExecutionResult::Query(mut rows) = vm.execute().expect("an execution");
+        assert!(matches!(rows.next(), Some(Err(EngineError::Json(e))) if e.is_fatal()));
+        assert!(rows.next().is_none());
     }
 
     // A refusal on every row of a large input records one error on the legacy engine, which then stops.

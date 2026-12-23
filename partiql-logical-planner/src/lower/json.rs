@@ -556,6 +556,8 @@ fn cast_type(ty: &Type) -> Option<Known> {
         Type::StructType | Type::TupleType => Known::Other("STRUCT"),
         Type::ListType => Known::Other("LIST"),
         Type::BagType => Known::Other("BAG"),
+        // A runtime cast to JSON gives a value of type JSON, or NULL or MISSING, as `JSON(...)` does
+        Type::JsonType => Known::Json,
         _ => return None,
     })
 }
@@ -974,6 +976,19 @@ mod tests {
                 "{text}: {errs:?}"
             );
         }
+        // A runtime cast to JSON has type JSON, so what follows it is decided here too
+        for text in [
+            "SELECT VALUE CAST(CAST(x AS JSON) AS INT) FROM <<1>> AS x",
+            "SELECT VALUE (CAST(x AS JSON)).a FROM <<1>> AS x",
+        ] {
+            assert!(!errors(text).is_empty(), "{text}");
+        }
+        assert!(
+            errors("CAST(JSON('1') AS INT)")[0]
+                .to_string()
+                .contains("to type: INT."),
+            "the message names the target type"
+        );
         assert!(
             errors("CAST('{}' AS JSON)")[0]
                 .to_string()

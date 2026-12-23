@@ -1136,7 +1136,11 @@ impl<'vm> QueryIterator<'vm> {
                     match sorter.sort() {
                         Ok(true) => {}
                         Ok(false) => self.vm.ip = *eof_target as usize,
-                        Err(e) => return Some(Err(e)),
+                        // A refused sort is fatal: halt, so that a caller that reads on gets no rows
+                        Err(e) => {
+                            self.vm.halted = true;
+                            return Some(Err(e));
+                        }
                     }
                 }
 

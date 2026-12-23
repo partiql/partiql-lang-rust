@@ -44,6 +44,34 @@ fn is_valid_length(n: u32) -> bool {
     (1..=MAX_CHAR_LENGTH).contains(&n)
 }
 
+/// The name of a cast target, for messages, as the engines name it.
+pub(super) fn type_name(t: &Type) -> String {
+    match t {
+        Type::BooleanType => "BOOL".into(),
+        Type::Integer2Type => "SMALLINT".into(),
+        Type::Integer4Type => "INT".into(),
+        Type::Integer8Type => "BIGINT".into(),
+        Type::DecimalType => "DECIMAL".into(),
+        Type::NumericType => "NUMERIC".into(),
+        Type::RealType => "REAL".into(),
+        Type::DoublePrecisionType => "DOUBLE PRECISION".into(),
+        Type::StringType => "STRING".into(),
+        Type::CharacterType(n) => format!("CHAR({})", n.unwrap_or(1)),
+        Type::CharacterVaryingType(n) => format!("VARCHAR({})", n.unwrap_or(1)),
+        Type::DateType => "DATE".into(),
+        Type::TimeType => "TIME".into(),
+        Type::TimestampType => "TIMESTAMP".into(),
+        Type::ZonedTimestampType => "TIMESTAMP WITH TIME ZONE".into(),
+        Type::ListType => "LIST".into(),
+        Type::BagType => "BAG".into(),
+        Type::StructType => "STRUCT".into(),
+        Type::TupleType => "TUPLE".into(),
+        Type::AnyType => "ANY".into(),
+        Type::JsonType => "JSON".into(),
+        other => format!("{other:?}"),
+    }
+}
+
 /// Whether the target `arg` is `JSON`, as one unquoted name.
 pub(super) fn is_json(arg: &CallArg) -> bool {
     let named =
