@@ -31,7 +31,7 @@ partiql-catalog = { path = "../partiql-catalog" }
 partiql-value = { path = "../partiql-value", features = ["test-support"] }
 partiql-logical = { path = "../partiql-logical" }
 partiql-logical-planner = { path = "../partiql-logical-planner" }
-partiql-eval = { path = "../partiql-eval" }
+partiql-eval = { path = "../partiql-eval", features = ["test-support"] }
 partiql-vm = { path = "../partiql-vm" }
 partiql-types = { path = "../partiql-types" }
 indexmap = "2"
