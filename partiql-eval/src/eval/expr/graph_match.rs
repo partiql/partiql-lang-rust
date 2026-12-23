@@ -3,6 +3,7 @@ use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::graph::binding::MatchBindings;
 use crate::eval::graph::evaluator::GraphEvaluator;
 use crate::eval::graph::host::{EvalHost, KeptTests, NodeWheres};
+use crate::eval::graph::kernel::{KernelCache, KernelHint};
 use crate::eval::graph::seed::SeedHint;
 use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
 
@@ -33,6 +34,8 @@ pub(crate) struct EvalGraphMatch {
     seeds: Vec<SeedHint>,
     /// The node WHERE clauses whose result at a node can be kept, by [`FilterId`].
     node_wheres: NodeWheres,
+    /// The node WHERE expressions that have a kernel.
+    kernels: Vec<KernelHint>,
 }
 
 /// How each match becomes a row.
@@ -87,6 +90,7 @@ impl EvalGraphMatch {
             output,
             seeds: vec![],
             node_wheres: NodeWheres::default(),
+            kernels: vec![],
         }
     }
 
@@ -103,6 +107,12 @@ impl EvalGraphMatch {
         node_wheres: Vec<(FilterId, Vec<BindingsName<'static>>)>,
     ) -> Self {
         self.node_wheres = NodeWheres::new(self.filters.len(), node_wheres);
+        self
+    }
+
+    /// This match with `kernels`, its node WHERE expressions that have a proven kernel.
+    pub(crate) fn with_kernels(mut self, kernels: Vec<KernelHint>) -> Self {
+        self.kernels = kernels;
         self
     }
 }
@@ -126,6 +136,8 @@ impl EvalGraphMatch {
             output: self.output,
             seeds: self.seeds,
             node_wheres: self.node_wheres,
+            kernels: self.kernels,
+            kernel_cache: KernelCache::default(),
         })
     }
 
@@ -188,6 +200,9 @@ struct BoundGraphMatch<const STRICT: bool> {
     /// value, so every plan over it shares them.
     seeds: Vec<SeedHint>,
     node_wheres: NodeWheres,
+    kernels: Vec<KernelHint>,
+    /// The kernels proven over the last graph, checked once per graph value.
+    kernel_cache: KernelCache,
 }
 
 /// The evaluator [`BoundGraphMatch::with_graph`] runs a match with.
@@ -249,6 +264,12 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
             strict: STRICT,
             node_wheres: &self.node_wheres,
             kept: KeptTests::default(),
+            proven: self.kernel_cache.proven(
+                g,
+                &self.kernels,
+                self.filters.len(),
+                ctx.has_errors(),
+            ),
         };
         let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(g.clone(), &host));
         let result = run(g, &evaluator);

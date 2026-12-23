@@ -1,9 +1,13 @@
 //! The JSON text parser.
 //!
-//! It works in two stages, as PLK does with Jackson. The lexer (`next_token` and the methods it calls) follows
-//! Jackson 2.17.3's `ReaderBasedJsonParser.nextToken`, including what it reads ahead and where it reports each
-//! error. The reader (`run`) follows PLK's `JsonTextParser.Reader`: it checks each token Jackson would return and
-//! writes it to the builder. Nothing recurses: open containers are on an explicit stack.
+//! A text first goes to the fast path in `fast.rs`, which builds the item of a valid text in one pass, or gives up.
+//! A text it gives up on, which includes every text with an error, goes to the exact path in this file, which
+//! reads it again from the start.
+//!
+//! The exact path works in two stages, as PLK does with Jackson. The lexer (`next_token` and the methods it calls)
+//! follows Jackson 2.17.3's `ReaderBasedJsonParser.nextToken`, including what it reads ahead and where it reports
+//! each error. The reader (`run`) follows PLK's `JsonTextParser.Reader`: it checks each token Jackson would return
+//! and writes it to the builder. Nothing recurses: open containers are on an explicit stack.
 //!
 //! # Indexing and arithmetic
 //!
@@ -16,8 +20,9 @@
 //! - Every slice is between two positions the scanner reached, so it is in bounds and on character boundaries.
 //! - Positions and counts are at most the text's length, 60,000,000 bytes, so no addition can overflow.
 //!
-//! The golden file, JSONTestSuite and the random texts in `tests/data/plk-golden/README.md` run these paths with no
-//! panic. `unwrap`, `expect` and truncating casts stay denied here.
+//! The fast path in `fast.rs` keeps the same invariants. The golden file, JSONTestSuite and the random texts in
+//! `tests/data/plk-golden/README.md` run these paths with no panic. `unwrap`, `expect` and truncating casts stay
+//! denied here.
 #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::str::from_utf8;
@@ -32,6 +37,8 @@ use crate::{
     MAX_DEPTH, MAX_KEY_LENGTH, MAX_NUMBER_LENGTH, MAX_NUMBER_PREVIEW_LENGTH, MAX_STRING_LENGTH,
     MAX_TEXT_LENGTH,
 };
+
+mod fast;
 
 /// A text longer than this, in UTF-16 units, is read by Jackson from a `Reader`, in chunks
 /// (`JsonFactory.createParser(String)`).
@@ -188,10 +195,48 @@ impl JsonTextParser {
 
     /// As [`parse`](crate::parse()).
     pub fn parse(&mut self, text: &str, unique_keys: bool) -> Result<JsonItem, JsonError> {
+        self.parse_with(text, unique_keys, true)
+    }
+
+    /// As [`parse`](Self::parse), but always on the exact path, which the fast path must agree with. For tests and
+    /// fuzz targets: it is slower, and not part of the API.
+    #[doc(hidden)]
+    pub fn parse_without_fast_path(
+        &mut self,
+        text: &str,
+        unique_keys: bool,
+    ) -> Result<JsonItem, JsonError> {
+        self.parse_with(text, unique_keys, false)
+    }
+
+    fn parse_with(
+        &mut self,
+        text: &str,
+        unique_keys: bool,
+        try_fast: bool,
+    ) -> Result<JsonItem, JsonError> {
         let bytes = text.as_bytes();
         if utf16::longer_than(bytes, MAX_TEXT_LENGTH) {
             return Err(JsonError::limit(JsonLimit::TextLength));
         }
+        // The fast path builds the item of a valid text, or gives up. Then the exact path reads it again.
+        let result = if try_fast && fast::parse(self, text, unique_keys).is_some() {
+            self.builder.finish().map_err(JsonError::from_build)
+        } else {
+            self.clean_up();
+            self.parse_exact(text, unique_keys)
+        };
+        self.clean_up();
+        if bytes.len() > KEPT_SCRATCH {
+            // The builder keeps its buffer, which can be 6.5 times the text. Don't keep a large one.
+            self.builder = JsonBuilder::new();
+        }
+        result
+    }
+
+    /// The exact path. The text must be within the text limit, and the parser clean.
+    fn parse_exact(&mut self, text: &str, unique_keys: bool) -> Result<JsonItem, JsonError> {
+        let bytes = text.as_bytes();
         let mut run = Run {
             text,
             s: bytes,
@@ -201,15 +246,8 @@ impl JsonTextParser {
             cursor: (0, 0),
             p: self,
         };
-        let result = run
-            .run()
-            .and_then(|()| run.p.builder.finish().map_err(JsonError::from_build));
-        self.clean_up();
-        if bytes.len() > KEPT_SCRATCH {
-            // The builder keeps its buffer, which can be 6.5 times the text. Don't keep a large one.
-            self.builder = JsonBuilder::new();
-        }
-        result
+        run.run()
+            .and_then(|()| run.p.builder.finish().map_err(JsonError::from_build))
     }
 
     /// As [`parse_utf8`](crate::parse_utf8()).

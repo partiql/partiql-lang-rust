@@ -9,6 +9,7 @@ use crate::plan::{
 use crate::search::{PathProgram, Search};
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
+use crate::unroll::Unrolled;
 use indexmap::IndexSet;
 use partiql_value::{Bag, List, Tuple, Value};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -101,11 +102,19 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// [`Self::eval_rows`], except where a count replaces matching: a last step that
     /// [`count_steps`](crate::engine::GraphExpand::count_steps) counts per path, and a
     /// two-step series that [`count_two_steps`](crate::engine::GraphExpand::count_two_steps)
-    /// counts per middle node. Those charge only the work they do (see
+    /// counts per middle node, and one quantified edge that [`Unrolled`] counts level by level.
+    /// Those charge only the work they do (see
     /// [`GraphExpand`](crate::engine::GraphExpand)), which can be less or, on a sparse graph,
     /// more than matching charges. The results and errors are the same.
     pub fn count_rows(&self, matcher: &PathPatternMatch<StringGraphTypes>) -> Option<usize> {
         let matcher = self.graph.convert_pathpattern_match(matcher);
+        // A small bounded quantifier is counted level by level, not searched. Like the counts
+        // above, it charges the work it does (see `Unrolled::count`).
+        if let Some(unrolled) = Unrolled::of(&matcher) {
+            self.graph.set_pattern(0, 1);
+            let rows = unrolled.count(&self.graph).ok()?;
+            return Some(rows);
+        }
         if !counts_last_level(&matcher) {
             let matches = self.eval_matches(matcher).ok()?;
             self.emit_rows(&matches, false, |_, _, _| {}).ok()?;
@@ -123,13 +132,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// Adds `found` paths to `count`, or stops as too large when the sum passes the rows a
     /// join can index, [`MAX_COUNTED_ROWS`], or a `usize`, as matching the paths would.
     fn add_count(&self, count: &mut usize, found: usize) -> Result<(), Stop> {
-        match count.checked_add(found) {
-            Some(sum) if (sum as u64) <= MAX_COUNTED_ROWS => {
-                *count = sum;
-                Ok(())
-            }
-            _ => Err(self.graph.too_large()),
-        }
+        *count = add_counted_rows(&self.graph, *count, found)?;
+        Ok(())
     }
 
     /// Calls `row` once per match, in order, with what [`Self::eval_rows`] passes its `row`.
@@ -740,6 +744,20 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             bindings,
             slots: None,
         })
+    }
+}
+
+/// `count + found`, or too large when the sum passes the rows a join can index,
+/// [`MAX_COUNTED_ROWS`], or a `usize`, as matching the paths would. Every count that replaces
+/// matching adds through it.
+pub(crate) fn add_counted_rows<GT: GraphTypes, G: GraphEngine<GT>>(
+    graph: &G,
+    count: usize,
+    found: usize,
+) -> Result<usize, Stop> {
+    match count.checked_add(found) {
+        Some(sum) if (sum as u64) <= MAX_COUNTED_ROWS => Ok(sum),
+        _ => Err(graph.too_large()),
     }
 }
 

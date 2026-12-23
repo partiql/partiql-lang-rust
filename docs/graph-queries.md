@@ -1101,6 +1101,29 @@ at every test. The kept result serves the node's later tests in the same evaluat
 is still charged as a `WHERE`, so this changes no result, error or work. The result is not kept
 at a node where the `WHERE` raises an error, nor once the query has recorded any error.
 
+Such a `WHERE` that only compares properties of its node with integer or string literals, tests
+its labels with `IS LABELED`, and combines these with `NOT`, `AND` and `OR`, runs as a direct
+comparison when the graph value allows it. That holds when every node the pattern's label admits
+has a struct payload whose property is an integer, for an integer literal, or a string, for a
+string literal. A node pattern with no label admits every node, and a label the graph does not
+have admits none. Then the comparison cannot raise an error or give `NULL` or `MISSING`, in either
+mode. The check is made once per graph value and query plan. Otherwise the `WHERE` is evaluated
+as written. Either way the results, errors and work are the same.
+
+A counted `COUNT(*)` over a path pattern with one quantified edge, such as
+`TRAIL (a WHERE a.id = 3) -[:E]->{1,3} (b)`, counts its paths level by level instead of
+searching them. That holds when the quantifier is `{m,n}` with `1 <= m <= n <= 4`, the path mode
+is `WALK` or `TRAIL`, nothing has a `WHERE` but the first node, no node but the first has a
+label, and no variable repeats. Each level keeps its paths. When the edge has one direction and
+at most one edge label, as in `-[:E]->`, `<-[]-` or `~[:E]~`, the last level is counted from the
+number of steps at each path's end, and under `TRAIL` the path's own edges are looked up in
+those steps and taken off. Other edges, such as `-[:E]-` or `-[:E|F]->`, read every step at the
+last level too. Such a count charges the work it does: the first node's work as matching charges
+it, one unit for each step read and each path kept below the last level, and at the last level
+one unit for each step count read plus one for each edge looked up, or one for each step read.
+So it can pass a budget that searching the paths would not, or, when most paths have no step to
+extend them, fail a budget that searching would pass.
+
 Because a count's charge differs from matching's, whether a query fits a budget can depend on
 its columns and its mode. `(a) -[:E]-> (b) COLUMNS (a.id AS k)` is counted at one unit per path
 of `(a)` in `Permissive` mode, and over the two-step shape the same column is counted at three

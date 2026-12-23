@@ -8,10 +8,12 @@
 //! EXPERIMENTAL: the API of this crate may change in any release, as `partiql-vm` comes to
 //! share it.
 
+pub mod element;
 pub mod engine;
 pub mod error;
 pub mod evaluator;
 pub mod host;
+pub mod lower;
 pub mod plan;
 pub mod result;
 pub(crate) mod search;
@@ -22,6 +24,7 @@ pub mod string_graph;
 #[doc(hidden)]
 pub mod testing;
 pub mod types;
+pub(crate) mod unroll;
 pub mod work;
 
 pub use error::GraphError;
