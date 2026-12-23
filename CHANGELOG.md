@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - partiql-eval: a node `WHERE` that reads only its own variable is evaluated once per node. A two-step `COUNT(*)` from every node now also counts per middle node when that node has such a `WHERE`, and charges the work it does, so its `used()` drops ([#929](https://github.com/partiql/partiql-lang-rust/pull/929)).
+- partiql-eval: a node `WHERE` that compares properties with integer or string literals runs as a direct comparison when every node its pattern's label admits has a property of that type ([#931](https://github.com/partiql/partiql-lang-rust/pull/931)).
 - partiql-eval: in `Strict` mode, `FROM` over a value of type JSON that is not an array is TYPE_UNEXPECTED ([#932](https://github.com/partiql/partiql-lang-rust/pull/932)).
 - *BREAKING* partiql-graph (EXPERIMENTAL): `GraphTypes::NodeId` must be `Ord`, and `GraphExpand` has a new `work_done`. Node order breaks ties between shortest paths ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
 - partiql-graph: `ANY`, `ANY SHORTEST` and `ALL SHORTEST` run as one breadth-first search, in batches of up to 512 sources, when no WHERE or path mode needs the path so far ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).

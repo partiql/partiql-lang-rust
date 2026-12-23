@@ -1099,6 +1099,15 @@ at every test. The kept result serves the node's later tests in the same evaluat
 is still charged as a `WHERE`, so this changes no result, error or work. The result is not kept
 at a node where the `WHERE` raises an error, nor once the query has recorded any error.
 
+Such a `WHERE` that only compares properties of its node with integer or string literals, tests
+its labels with `IS LABELED`, and combines these with `NOT`, `AND` and `OR`, runs as a direct
+comparison when the graph value allows it. That holds when every node the pattern's label admits
+has a struct payload whose property is an integer, for an integer literal, or a string, for a
+string literal. A node pattern with no label admits every node, and a label the graph does not
+have admits none. Then the comparison cannot raise an error or give `NULL` or `MISSING`, in either
+mode. The check is made once per graph value and query plan. Otherwise the `WHERE` is evaluated
+as written. Either way the results, errors and work are the same.
+
 A counted `COUNT(*)` over a path pattern with one quantified edge, such as
 `TRAIL (a WHERE a.id = 3) -[:E]->{1,3} (b)`, counts its paths level by level instead of
 searching them. That holds when the quantifier is `{m,n}` with `1 <= m <= n <= 4`, the path mode
