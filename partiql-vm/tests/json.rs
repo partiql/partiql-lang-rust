@@ -139,9 +139,15 @@ fn vm_with(
 /// A JSON error as its code, with the feature name of a refusal of a value of type JSON.
 fn json_error(e: &JsonError) -> String {
     let message = e.to_string();
-    match [feature::PATH_STEP, feature::UNPIVOT, feature::SELECT_STAR]
-        .into_iter()
-        .find(|f| message.ends_with(f))
+    match [
+        feature::PATH_STEP,
+        feature::UNPIVOT,
+        feature::SELECT_STAR,
+        feature::CAST_ION_TO_JSON,
+        feature::COMPARISON,
+    ]
+    .into_iter()
+    .find(|f| message.ends_with(f))
     {
         Some(f) => format!("error {} ({f})", e.code().name()),
         None => format!("error {}", e.code().name()),
@@ -621,20 +627,10 @@ fn defaults_and_returning_types() {
 
 #[test]
 fn values_of_type_json_survive_the_row() {
-    // GROUP BY, DISTINCT, ORDER BY and a nested call keep a value past its row, so the VM copies it into the
-    // sorter's or the hash table's bank.
+    // ORDER BY, a nested call and COUNT keep a value past its row, so the VM copies it into the sorter's bank or
+    // the scratch bank. DISTINCT, GROUP BY and `=` would compare it, which `comparisons` covers.
     let rows = r#"<<{'v': '{"a": [1, 2]}', 'k': 2}, {'v': '{"a": [3]}', 'k': 1}, {'v': '{"a": [1, 2]}', 'k': 3}>>"#;
     for (query, expected) in [
-        (
-            format!("SELECT DISTINCT VALUE JSON_QUERY(JSON(x.v), 'lax $.a') FROM {rows} AS x"),
-            "<<JSON:[1,2], JSON:[3]>>",
-        ),
-        (
-            format!(
-                "SELECT VALUE j FROM {rows} AS x GROUP BY JSON_QUERY(JSON(x.v), 'lax $.a') AS j"
-            ),
-            "<<JSON:[1,2], JSON:[3]>>",
-        ),
         (
             format!(
                 "SELECT VALUE JSON_QUERY(JSON(x.v), 'lax $.a') FROM {rows} AS x ORDER BY x.k"
@@ -649,63 +645,12 @@ fn values_of_type_json_survive_the_row() {
             format!("SELECT VALUE COUNT(JSON(x.v)) FROM {rows} AS x"),
             "<<INTEGER:3>>",
         ),
-        (
-            format!(
-                "SELECT VALUE JSON_QUERY(x.v, 'lax $.a') = JSON_QUERY(JSON('{{\"a\": [1, 2]}}'), 'lax $.a') FROM {rows} AS x"
-            ),
-            "<<BOOL:false, BOOL:false, BOOL:false>>",
-        ),
     ] {
         both(&query, expected);
     }
     both("[JSON('1'), 2]", "[JSON:1, INTEGER:2]");
     both("{'a': JSON('[1]')}", "{a: JSON:[1]}");
     both("COALESCE(NULL, JSON('1'))", "JSON:1");
-}
-
-// Two objects with the same members in another order are the same item, though their bytes differ, so DISTINCT
-// and GROUP BY keep one of them. That checks the hash against `==`.
-#[test]
-fn equal_items_encoded_differently_are_one_key() {
-    let rows = r#"<<'{"a": 1, "b": 2}', '{"b": 2, "a": 1}', '{"a": 1}'>>"#;
-    let distinct = agree(&format!("SELECT DISTINCT VALUE JSON(x) FROM {rows} AS x"));
-    let grouped = agree(&format!(
-        "SELECT j AS j, COUNT(*) AS n FROM {rows} AS x GROUP BY JSON(x) AS j"
-    ));
-    for strict in [0, 1] {
-        assert!(
-            [
-                r#"<<JSON:{"a":1,"b":2}, JSON:{"a":1}>>"#,
-                r#"<<JSON:{"a":1}, JSON:{"b":2,"a":1}>>"#,
-            ]
-            .contains(&distinct[strict].as_str()),
-            "{}",
-            distinct[strict]
-        );
-        assert!(
-            [
-                r#"<<{j: JSON:{"a":1,"b":2}, n: INTEGER:2}, {j: JSON:{"a":1}, n: INTEGER:1}>>"#,
-                r#"<<{j: JSON:{"a":1}, n: INTEGER:1}, {j: JSON:{"b":2,"a":1}, n: INTEGER:2}>>"#,
-            ]
-            .contains(&grouped[strict].as_str()),
-            "{}",
-            grouped[strict]
-        );
-    }
-}
-
-// ORDER BY on values of type JSON, alone and mixed with other types. JSON sorts after every other type but NULL,
-// which ASC puts last, and items sort in the canonical order of `partiql-json-item`.
-#[test]
-fn order_by_values_of_type_json() {
-    both(
-        "SELECT VALUE v FROM <<JSON('[2]'), JSON('[1]'), 1, 'a', NULL>> AS v ORDER BY v",
-        "[INTEGER:1, STRING:a, JSON:[1], JSON:[2], NULL]",
-    );
-    both(
-        "SELECT VALUE v FROM <<JSON('{}'), JSON('[1]'), JSON('null'), JSON('1')>> AS v ORDER BY v DESC",
-        "[JSON:{}, JSON:[1], JSON:1, JSON:null]",
-    );
 }
 
 #[test]
@@ -1066,10 +1011,10 @@ mod json_clauses {
             "JSON('[1,2]') OUTER UNION ALL <<3>>",
             "<<INTEGER:3, JSON:1, JSON:2>>",
         );
-        both("JSON('[1,2]') OUTER EXCEPT ALL <<JSON('1')>>", "<<JSON:2>>");
+        // OUTER EXCEPT and OUTER INTERSECT match the elements, which compares them
         both(
-            "JSON('[1,2,2]') OUTER INTERSECT ALL <<JSON('2')>>",
-            "<<JSON:2>>",
+            "JSON('[1,2]') OUTER EXCEPT ALL <<3>>",
+            &runtime_refusal(feature::COMPARISON),
         );
         let [permissive, strict] = agree("JSON('5') OUTER UNION ALL <<3>>");
         assert_eq!(permissive, "<<INTEGER:3, JSON:5>>");
@@ -1107,17 +1052,24 @@ mod json_clauses {
         }
     }
 
-    // PLK has no cast from JSON. When the operand's type is known at compile time, every row is UNDEFINED_CAST, an
-    // SQL NULL of type JSON included. Otherwise NULL and MISSING keep their rules.
+    // RFC 0107's CAST table: a value of type JSON casts to nothing else. When lowering knows the operand's type,
+    // that is a compile error. Otherwise a value of type JSON is UNDEFINED_CAST, and NULL and MISSING keep their
+    // rules.
     #[test]
     fn a_cast_from_json_is_undefined() {
-        for query in [
-            "CAST(JSON('1') AS INT)",
-            "CAST(JSON(NULL) AS INT)",
-            "CAST(JSON(MISSING) AS STRING)",
-            "CAST(JSON_QUERY(JSON('[1]'), 'lax $[0]') AS INT)",
+        let compile = |target: &str| {
+            format!(
+                "compile UNDEFINED_CAST: Cannot cast input (JSON) to type: {target}. Use JSON_VALUE with \
+                 RETURNING to read a value of type JSON as an SQL value."
+            )
+        };
+        for (query, target) in [
+            ("CAST(JSON('1') AS INT)", "INT"),
+            ("CAST(JSON(NULL) AS INT)", "INT"),
+            ("CAST(JSON(MISSING) AS STRING)", "STRING"),
+            ("CAST(JSON_QUERY(JSON('[1]'), 'lax $[0]') AS INT)", "INT"),
         ] {
-            assert_eq!(agree(query), ["MISSING", "error UNDEFINED_CAST"], "{query}");
+            both(query, &compile(target));
         }
         assert_eq!(
             agree("SELECT VALUE CAST(x AS INT) FROM <<JSON('1'), 5, JSON(NULL)>> AS x"),
@@ -1125,19 +1077,48 @@ mod json_clauses {
         );
     }
 
-    // PLK 1.9.0 fails `CAST(x AS JSON)` at compile time with INTERNAL_ERROR, for any `x`.
+    // RFC 0107's CAST table: a value of type JSON casts to JSON unchanged, and NULL gives SQL NULL of type JSON. A
+    // value of another type known to lowering is a compile error, and one known only at runtime is UNDEFINED_CAST.
+    // An Ion value has no mapping yet.
     #[test]
-    fn a_cast_to_json_is_an_internal_error_as_in_plk() {
-        for query in [
-            "CAST('{}' AS JSON)",
-            "CAST(NULL AS JSON)",
-            "CAST(JSON('1') AS json)",
-        ] {
-            both(
-                query,
-                "compile INTERNAL_ERROR: CAST to JSON is not supported",
+    fn a_cast_to_json_follows_the_rfc() {
+        both("CAST(JSON('[1]') AS JSON)", "JSON:[1]");
+        both("CAST(NULL AS JSON)", "NULL");
+        both("CAST(NULL AS JSON) IS NULL", "BOOL:true");
+        for query in ["CAST('{}' AS JSON)", "CAST(1 AS json)"] {
+            let [permissive, strict] = agree(query);
+            assert!(
+                permissive.starts_with("compile UNDEFINED_CAST: Cannot cast input (")
+                    && permissive.ends_with("to type: JSON. Use JSON(text) to parse JSON text."),
+                "{query}: {permissive}"
+            );
+            assert_eq!(permissive, strict, "{query}");
+        }
+        assert_eq!(
+            agree("SELECT VALUE CAST(x AS JSON) FROM <<JSON('[1]'), NULL, MISSING, 'a'>> AS x"),
+            [
+                "<<JSON:[1], MISSING, MISSING, NULL>>",
+                "error UNDEFINED_CAST",
+            ]
+        );
+        both(
+            "CAST(`5` AS JSON)",
+            &runtime_refusal(feature::CAST_ION_TO_JSON),
+        );
+    }
+
+    // `IN` refuses a value of type JSON on the right only, and the left operand stays the value being looked for.
+    #[test]
+    fn in_refuses_json_on_the_right_only() {
+        for query in ["1 IN JSON('[1]')", "JSON('[1]') IN JSON('[1]')"] {
+            assert_eq!(
+                agree(query),
+                ["MISSING", "error FUNCTION_TYPE_MISMATCH"],
+                "{query}"
             );
         }
+        // On the left, the value is compared with each element, which RFC 0107 doesn't specify
+        both("JSON('1') IN [1]", &runtime_refusal(feature::COMPARISON));
     }
 
     // `WHERE`, `HAVING` and `ON` take a value of type JSON as not true, and `COUNT` counts an SQL/JSON null.
@@ -1157,5 +1138,292 @@ mod json_clauses {
             "SELECT VALUE COUNT(j) FROM <<JSON('null'), JSON('1')>> AS j",
             "<<INTEGER:2>>",
         );
+    }
+}
+
+// Every site that compares values, over values that hold JSON at the top and nested in a list, a bag and a tuple,
+// on both engines in both modes. RFC 0107 doesn't specify how a value of type JSON compares, with JSON or with any
+// other type, so each compared pair that holds one is refused at any depth, a fatal FEATURE_NOT_SUPPORTED. A pair
+// with NULL or MISSING at the top is not compared, and an order site with one value compares nothing. Where
+// partiql-lang-kotlin 1.9.0 stops its walk before the JSON element, it answers instead (D-6 and D-7 in the design);
+// this is the deterministic rule.
+mod comparisons {
+    use super::*;
+
+    /// A value of type JSON as written, and as `show` gives it, at the top and nested.
+    const SHAPES: [(&str, &str); 4] = [
+        ("JSON('1')", "JSON:1"),
+        ("[JSON('1')]", "[JSON:1]"),
+        ("<<JSON('1')>>", "<<JSON:1>>"),
+        ("{'a': JSON('1')}", "{a: JSON:1}"),
+    ];
+
+    fn refused() -> String {
+        runtime_refusal(feature::COMPARISON)
+    }
+
+    #[test]
+    fn equality_and_ordering_operators_refuse_a_compared_pair() {
+        for (j, _) in SHAPES {
+            for query in [
+                format!("{j} = 1"),
+                format!("1 = {j}"),
+                format!("{j} = {j}"),
+                format!("{j} <> 1"),
+                format!("{j} < 1"),
+                format!("{j} <= 1"),
+                format!("{j} > 1"),
+                format!("{j} >= {j}"),
+                format!("{j} BETWEEN 0 AND 2"),
+                format!("0 BETWEEN {j} AND 2"),
+                format!("1 IN [{j}]"),
+                format!("{j} IN [1]"),
+                format!("NULLIF({j}, 1)"),
+                format!("SELECT VALUE 1 FROM <<{j}>> AS a JOIN <<1>> AS b ON a = b"),
+                // partiql-lang-kotlin stops at the first element here and answers false (D-6)
+                format!("[1, {j}] = [2, {j}]"),
+                format!("[NULL] = [{j}]"),
+            ] {
+                both(&query, &refused());
+            }
+            // Simple CASE compares with `=`. The VM has no CASE yet.
+            let case = format!("CASE {j} WHEN 1 THEN 'a' END");
+            for strict in [false, true] {
+                assert_eq!(legacy(&case, strict, None), refused(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn null_and_missing_at_the_top_are_not_compared() {
+        for (j, _) in SHAPES {
+            for (query, expected) in [
+                (format!("{j} = NULL"), "NULL"),
+                (format!("MISSING = {j}"), "MISSING"),
+                (format!("NULL < {j}"), "NULL"),
+                (format!("{j} IN [NULL]"), "NULL"),
+                (format!("NULL IN [{j}]"), "NULL"),
+                (format!("{j} IN <<>>"), "BOOL:false"),
+            ] {
+                both(&query, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn hash_sites_refuse_every_key_even_in_one_row() {
+        for (j, _) in SHAPES {
+            for query in [
+                format!("SELECT DISTINCT VALUE x FROM <<{j}>> AS x"),
+                format!("SELECT VALUE g FROM <<{j}>> AS x GROUP BY x AS g"),
+                format!("SELECT VALUE COUNT(DISTINCT x) FROM <<{j}>> AS x"),
+                format!("SELECT VALUE SUM(DISTINCT x) FROM <<{j}>> AS x"),
+                format!("SELECT VALUE MIN(DISTINCT x) FROM <<{j}>> AS x"),
+                format!("SELECT VALUE MAX(DISTINCT x) FROM <<{j}>> AS x"),
+                format!("<<{j}>> OUTER UNION <<1>>"),
+                format!("<<{j}>> OUTER INTERSECT <<1>>"),
+                format!("<<{j}>> OUTER INTERSECT ALL <<1>>"),
+                format!("<<{j}>> OUTER EXCEPT <<1>>"),
+                format!("<<{j}>> OUTER EXCEPT ALL <<1>>"),
+                format!("COLL_COUNT(DISTINCT [{j}])"),
+                format!("COLL_MAX(DISTINCT [{j}])"),
+                // partiql-lang-kotlin passes these rows in this order, and fails them in the other (D-7)
+                format!("SELECT DISTINCT VALUE x FROM <<[1], [2, {j}]>> AS x"),
+            ] {
+                both(&query, &refused());
+            }
+        }
+    }
+
+    #[test]
+    fn order_sites_refuse_only_two_compared_values() {
+        for (j, shown) in SHAPES {
+            // One value, or a value beside NULL, is never compared
+            for (query, expected) in [
+                (
+                    format!("SELECT VALUE x FROM <<{j}>> AS x ORDER BY x"),
+                    format!("[{shown}]"),
+                ),
+                (
+                    format!("SELECT VALUE x FROM <<{j}, NULL>> AS x ORDER BY x"),
+                    format!("[{shown}, NULL]"),
+                ),
+                (
+                    format!("SELECT VALUE MIN(x) FROM <<{j}, NULL>> AS x"),
+                    format!("<<{shown}>>"),
+                ),
+                (
+                    format!("SELECT VALUE MAX(x) FROM <<{j}>> AS x"),
+                    format!("<<{shown}>>"),
+                ),
+                (format!("COLL_MIN([{j}, NULL])"), shown.to_string()),
+                (format!("COLL_MAX([MISSING, {j}])"), shown.to_string()),
+            ] {
+                both(&query, &expected);
+            }
+            for query in [
+                format!("SELECT VALUE x FROM <<{j}, 1>> AS x ORDER BY x"),
+                format!("SELECT VALUE x FROM <<{j}, {j}>> AS x ORDER BY x DESC"),
+                format!("SELECT VALUE MIN(x) FROM <<{j}, 1>> AS x"),
+                format!("SELECT VALUE MAX(x) FROM <<1, {j}>> AS x"),
+                format!("COLL_MIN([{j}, 1])"),
+                format!("COLL_MAX([1, {j}])"),
+                // partiql-lang-kotlin's sort stops at the first element here (D-6)
+                format!("SELECT VALUE x FROM <<[1, {j}], [2, {j}]>> AS x ORDER BY x"),
+            ] {
+                both(&query, &refused());
+            }
+            // A later key is compared only between rows tied on the earlier keys
+            both(
+                &format!("SELECT VALUE t.k FROM <<{{'k': 1, 'j': {j}}}, {{'k': 2, 'j': 1}}>> AS t ORDER BY t.k, t.j"),
+                "[INTEGER:1, INTEGER:2]",
+            );
+        }
+    }
+
+    // OUTER UNION ALL keeps every row, so it compares nothing.
+    #[test]
+    fn outer_union_all_compares_nothing() {
+        both(
+            "<<JSON('1')>> OUTER UNION ALL <<JSON('1')>>",
+            "<<JSON:1, JSON:1>>",
+        );
+    }
+
+    // UNION, INTERSECT and EXCEPT have no plan yet on either engine, for any value. They will be hash sites.
+    #[test]
+    fn sql_set_operations_have_no_plan_yet() {
+        for query in [
+            "SELECT VALUE x FROM <<JSON('1')>> AS x UNION SELECT VALUE y FROM <<1>> AS y",
+            "SELECT VALUE x FROM <<JSON('1')>> AS x INTERSECT SELECT VALUE y FROM <<1>> AS y",
+        ] {
+            for strict in [false, true] {
+                for outcome in [legacy(query, strict, None), vm(query, strict, None)] {
+                    assert!(outcome.starts_with("plan "), "{query}: {outcome}");
+                }
+            }
+        }
+    }
+
+    // A refused comparison stops the VM: after the error, reading on gives no rows, not the rows the refusal blocked.
+    #[test]
+    fn a_refused_comparison_halts_the_vm() {
+        for (query, rows_before) in [
+            (
+                "SELECT VALUE x FROM <<JSON('1'), JSON('2'), 3>> AS x ORDER BY x",
+                0,
+            ),
+            ("SELECT VALUE x FROM <<1, JSON('1')>> AS x WHERE x = 1", 1),
+            ("SELECT VALUE x FROM <<1, JSON('1')>> AS x WHERE x < 2", 1),
+            (
+                "SELECT VALUE x FROM <<1, JSON('1')>> AS x WHERE x IN [1]",
+                1,
+            ),
+            (
+                "SELECT VALUE x FROM <<1, JSON('1')>> AS x WHERE x BETWEEN 0 AND 2",
+                1,
+            ),
+            (
+                "SELECT DISTINCT VALUE x FROM <<1, JSON('1'), JSON('1')>> AS x",
+                1,
+            ),
+            ("<<1, JSON('1')>> OUTER EXCEPT <<2>>", 1),
+        ] {
+            let error =
+                reads_nothing_after_the_error(query, EvaluationMode::Permissive, rows_before);
+            assert!(
+                matches!(error, EngineError::Json(e) if e.is_fatal()),
+                "{query}"
+            );
+        }
+    }
+
+    // An error that isn't about JSON stops the VM in the same way.
+    #[test]
+    fn any_error_halts_the_vm() {
+        let query = "SELECT VALUE 1 / x FROM <<1, 0, 2>> AS x";
+        let error = reads_nothing_after_the_error(query, EvaluationMode::Strict, 1);
+        assert!(matches!(error, EngineError::Arithmetic(_)), "{error:?}");
+        let query = "SELECT VALUE CAST(x AS INT) FROM <<'1', 'a', '2'>> AS x";
+        let error = reads_nothing_after_the_error(query, EvaluationMode::Strict, 1);
+        assert!(matches!(error, EngineError::TypeError(_)), "{error:?}");
+    }
+
+    // The error `query` gives after `rows_before` rows. Reading on after it must give no rows.
+    fn reads_nothing_after_the_error(
+        query: &str,
+        mode: EvaluationMode,
+        rows_before: usize,
+    ) -> EngineError {
+        let logical = lower(query, VarRefResolution::Static).expect("a plan");
+        let compiled = PlanCompiler::new(&CompilationContext::new(), mode)
+            .compile(&logical)
+            .expect("a program");
+        let context = ExecutionContext::new();
+        let mut vm = PartiQLVM::new(compiled, &context).expect("a VM");
+        let ExecutionResult::Query(mut rows) = vm.execute().expect("an execution");
+        for _ in 0..rows_before {
+            assert!(matches!(rows.next(), Some(Ok(_))), "{query}");
+        }
+        let error = match rows.next() {
+            Some(Err(e)) => e,
+            Some(Ok(_)) => panic!("a row, not an error: {query}"),
+            None => panic!("no error: {query}"),
+        };
+        assert!(rows.next().is_none(), "{query}");
+        error
+    }
+
+    // A refusal on every row of a large input records one error on the legacy engine, which then stops.
+    #[test]
+    fn the_legacy_engine_records_one_refusal() {
+        use partiql_eval::plan::EvaluationMode as Mode;
+        let query =
+            "SELECT VALUE x FROM <<JSON('1'), JSON('2'), JSON('3'), JSON('4')>> AS x WHERE x = 1";
+        let logical = lower(query, VarRefResolution::Dynamic).expect("a plan");
+        for mode in [Mode::Permissive, Mode::Strict] {
+            let catalog = PartiqlCatalog::default().to_shared_catalog();
+            let plan = EvaluatorPlanner::new(mode, &catalog)
+                .compile(&logical)
+                .expect("a plan");
+            let ctx = BasicContext::new(MapBindings::default(), SystemContext { now: clock() });
+            let errors = plan.execute(&ctx).expect_err("a refusal").errors;
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(matches!(&errors[0], EvaluationError::Json(e) if e.is_fatal()));
+        }
+    }
+
+    // Any mix of values of type JSON, NULL and other values sorts without a panic on both engines. The sort may
+    // refuse, but it never breaks the total order `sort_by` needs.
+    #[test]
+    fn sorting_mixes_never_panics() {
+        let pool = [
+            "JSON('1')",
+            "JSON('[2]')",
+            "[JSON('3')]",
+            "NULL",
+            "MISSING",
+            "1",
+            "'a'",
+            "[1]",
+            "{'a': 1}",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..64 {
+            let n = 2 + (seed % 7) as usize;
+            let rows: Vec<&str> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    pool[(seed >> 33) as usize % pool.len()]
+                })
+                .collect();
+            for desc in ["", " DESC"] {
+                let query = format!(
+                    "SELECT VALUE x FROM <<{}>> AS x ORDER BY x{desc}",
+                    rows.join(", ")
+                );
+                agree(&query);
+            }
+        }
     }
 }

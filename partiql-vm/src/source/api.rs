@@ -49,7 +49,12 @@ pub enum PhysicalType {
 pub enum ScanSourceType {
     /// Access by column index (zero-based)
     ColumnIndex(usize),
-    /// Access by field path (string key)
+    /// Access by field path (string key). The VM pushes a key step on a scanned row, such as `t.a` in
+    /// `SELECT t.a FROM tbl AS t`, into the reader, so the reader takes the step. On a row that is not a tuple it
+    /// gives MISSING, as the VM's own key step does. On a row of type JSON it must refuse the step, with
+    /// `EngineError::Json(JsonError::not_supported(partiql_json::feature::PATH_STEP))`, fatal in both modes, as
+    /// the VM's key step and partiql-lang-kotlin 1.9.0 do (EXPERIMENTAL). The VM doesn't check the row itself,
+    /// so that a pushed-down field read costs nothing extra.
     FieldPath(String),
     /// Return the entire row/value as-is
     WholeValue,

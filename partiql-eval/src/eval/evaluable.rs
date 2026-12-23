@@ -10,7 +10,7 @@ use partiql_value::{
 use rustc_hash::FxHashMap;
 use std::borrow::Borrow;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::HashSet;
@@ -136,7 +136,11 @@ impl Evaluable for EvalScan {
             // strict mode, as in PLK, and one row in permissive mode. PLK's strict scan rejects every value that
             // is not a collection; this checks only values of type JSON, and other values keep this engine's rule.
             let v = match json_array_elements(&v) {
-                Some(elements) => Value::from(List::from(elements)),
+                Some(Ok(elements)) => Value::from(List::from(elements)),
+                Some(Err(e)) => {
+                    ctx.add_error(EvaluationError::Json(e));
+                    return;
+                }
                 None if self.strict && matches!(v, Value::Json(_)) => {
                     ctx.add_error(EvaluationError::Json(JsonError::type_unexpected(
                         "JSON",
@@ -460,6 +464,8 @@ pub(crate) struct AggregateExpression {
     pub(crate) name: String,
     pub(crate) expr: Box<dyn EvalExpr>,
     pub(crate) func: Box<dyn AggregateFunction>,
+    /// MIN or MAX, which compare each input with the result so far.
+    pub(crate) compares: bool,
 }
 
 impl AggregateFunction for AggregateExpression {
@@ -781,12 +787,27 @@ impl Evaluable for EvalGroupBy {
                 for v in input_value {
                     let v_as_tuple = v.as_datum_tuple_ref();
                     let group_key = self.group_key(&v_as_tuple, ctx);
+                    // A key that holds a value of type JSON would be compared with the others
+                    if refuse_json_rows(group_key.iter(), ctx) {
+                        return Missing;
+                    }
                     let CombinedState(state, distinct_state, group_as) =
                         grouped.entry(group_key).or_insert_with(|| combined.clone());
 
                     // Compute next aggregation result for each of the aggregation expressions
                     for (agg_expr, state) in self.aggs.iter().zip(state.iter_mut()) {
                         let evaluated = agg_expr.expr.evaluate(&v_as_tuple, ctx);
+                        // MIN and MAX compare each input with the result so far
+                        if agg_expr.compares
+                            && evaluated.is_present()
+                            && state.as_ref().is_some_and(|s| s.is_present())
+                            && refuse_json_rows(
+                                [evaluated.as_ref()].into_iter().chain(state.as_ref()),
+                                ctx,
+                            )
+                        {
+                            return Missing;
+                        }
                         agg_expr.next_value(evaluated.as_ref(), state);
                     }
 
@@ -795,6 +816,10 @@ impl Evaluable for EvalGroupBy {
                         self.distinct_aggs.iter().zip(distinct_state.iter_mut())
                     {
                         let evaluated = distinct_expr.expr.evaluate(&v_as_tuple, ctx);
+                        // DISTINCT tells inputs apart by comparing them, even in a one-row input
+                        if evaluated.is_present() && refuse_json_rows([evaluated.as_ref()], ctx) {
+                            return Missing;
+                        }
                         distinct_expr.next_distinct(evaluated.as_ref(), state, seen);
                     }
 
@@ -1064,42 +1089,47 @@ pub(crate) struct EvalOrderBy {
     pub(crate) cmp: Vec<EvalOrderBySortCondition>,
 }
 
-impl EvalOrderBy {
-    #[inline]
-    fn compare(&self, l: &Value, r: &Value, ctx: &dyn EvalContext) -> Ordering {
-        let l = l.as_datum_tuple_ref();
-        let r = r.as_datum_tuple_ref();
-        self.cmp
-            .iter()
-            .map(|spec| {
-                let l = spec.expr.evaluate(&l, ctx);
-                let r = spec.expr.evaluate(&r, ctx);
+impl EvalOrderBySortSpec {
+    /// The order of two keys, as this sort condition orders them.
+    fn compare(&self, l: &Value, r: &Value) -> Ordering {
+        match self {
+            EvalOrderBySortSpec::AscNullsFirst => {
+                let wrap = NullSortedValue::<true, Value>;
+                wrap(l).cmp(&wrap(r))
+            }
+            EvalOrderBySortSpec::AscNullsLast => {
+                let wrap = NullSortedValue::<false, Value>;
+                wrap(l).cmp(&wrap(r))
+            }
+            EvalOrderBySortSpec::DescNullsFirst => {
+                let wrap = NullSortedValue::<false, Value>;
+                wrap(r).cmp(&wrap(l))
+            }
+            EvalOrderBySortSpec::DescNullsLast => {
+                let wrap = NullSortedValue::<true, Value>;
+                wrap(r).cmp(&wrap(l))
+            }
+        }
+    }
+}
 
-                match spec.spec {
-                    EvalOrderBySortSpec::AscNullsFirst => {
-                        let wrap = NullSortedValue::<true, Value>;
-                        let (l, r) = (wrap(l.as_ref()), wrap(r.as_ref()));
-                        l.cmp(&r)
-                    }
-                    EvalOrderBySortSpec::AscNullsLast => {
-                        let wrap = NullSortedValue::<false, Value>;
-                        let (l, r) = (wrap(l.as_ref()), wrap(r.as_ref()));
-                        l.cmp(&r)
-                    }
-                    EvalOrderBySortSpec::DescNullsFirst => {
-                        let wrap = NullSortedValue::<false, Value>;
-                        let (l, r) = (wrap(l.as_ref()), wrap(r.as_ref()));
-                        r.cmp(&l)
-                    }
-                    EvalOrderBySortSpec::DescNullsLast => {
-                        let wrap = NullSortedValue::<true, Value>;
-                        let (l, r) = (wrap(l.as_ref()), wrap(r.as_ref()));
-                        r.cmp(&l)
-                    }
-                }
-            })
-            .find_or_last(|o| o != &Ordering::Equal)
-            .unwrap_or(Ordering::Equal)
+/// One row to sort. Each key is evaluated the first time the sort compares it, and then kept with whether it holds
+/// a value of type JSON. So a key runs at most once per row, and only when the sort needs it, as it did when the
+/// comparator evaluated it: a row the sort never compares, such as the only row, evaluates no key.
+struct SortRow {
+    value: Value,
+    keys: Vec<OnceCell<(Value, bool)>>,
+}
+
+impl EvalOrderBy {
+    /// Key `i` of `row`, evaluated the first time it is read, with whether it holds a value of type JSON.
+    fn sort_key<'r>(&self, row: &'r SortRow, i: usize, ctx: &dyn EvalContext) -> &'r (Value, bool) {
+        row.keys[i].get_or_init(|| {
+            let tuple = row.value.as_datum_tuple_ref();
+            let key = self.cmp[i].expr.evaluate(&tuple, ctx).into_owned();
+            let json = key.contains_json();
+            (key, json)
+        })
     }
 }
 
@@ -1109,7 +1139,7 @@ impl Evaluable for EvalOrderBy {
 
         let values: DatumLowerResult<Vec<_>> =
             input_value.into_iter().map(|v| v.into_lower()).collect();
-        let mut values = match values {
+        let values = match values {
             Ok(values) => values,
             Err(e) => {
                 ctx.add_error(EvaluationError::IllegalState(format!(
@@ -1118,8 +1148,36 @@ impl Evaluable for EvalOrderBy {
                 return Missing;
             }
         };
-        values.sort_by(|l, r| self.compare(l, r, ctx));
-        Value::from(List::from(values))
+        let mut rows: Vec<SortRow> = values
+            .into_iter()
+            .map(|value| SortRow {
+                value,
+                keys: self.cmp.iter().map(|_| OnceCell::new()).collect(),
+            })
+            .collect();
+        // RFC 0107 doesn't specify how a value of type JSON compares. Two keys that are not NULL or MISSING, one
+        // holding JSON, are refused when the sort compares them. The comparator still returns the existing total
+        // order, because `sort_by` may panic on one that isn't total, and the refusal is recorded afterwards. A
+        // later key is compared only between rows tied on the earlier ones.
+        let refused = Cell::new(false);
+        rows.sort_by(|l, r| {
+            for (i, spec) in self.cmp.iter().enumerate() {
+                let ((lk, lj), (rk, rj)) = (self.sort_key(l, i, ctx), self.sort_key(r, i, ctx));
+                if (*lj || *rj) && lk.is_present() && rk.is_present() {
+                    refused.set(true);
+                }
+                let order = spec.spec.compare(lk, rk);
+                if order.is_ne() {
+                    return order;
+                }
+            }
+            Ordering::Equal
+        });
+        if refused.get() {
+            refuse_json(ctx, feature::COMPARISON);
+            return Missing;
+        }
+        Value::from(List::from_iter(rows.into_iter().map(|row| row.value)))
     }
 }
 
@@ -1323,6 +1381,21 @@ impl Evaluable for EvalExprQuery {
     }
 }
 
+/// Records the refusal of a comparison if any of `values` holds a value of type JSON at any depth, and says so. RFC
+/// 0107 doesn't specify how a value of type JSON compares, so every site that compares rows or keys refuses it,
+/// fatal in both modes, and the operator stops.
+fn refuse_json_rows<'v>(
+    values: impl IntoIterator<Item = &'v Value>,
+    ctx: &dyn EvalContext,
+) -> bool {
+    if values.into_iter().any(Value::contains_json) {
+        refuse_json(ctx, feature::COMPARISON);
+        true
+    } else {
+        false
+    }
+}
+
 /// Represents an SQL `DISTINCT` operator, e.g. in `SELECT DISTINCT a FROM t`.
 #[derive(Debug, Default)]
 pub(crate) struct EvalDistinct {}
@@ -1338,6 +1411,10 @@ impl Evaluable for EvalDistinct {
         let input_value = take_input!(inputs[0].take(), ctx);
         let ordered = input_value.is_ordered();
 
+        // DISTINCT tells rows apart by comparing them, which RFC 0107 doesn't specify for JSON
+        if refuse_json_rows(input_value.iter(), ctx) {
+            return Missing;
+        }
         let values = input_value.into_iter().unique();
         match ordered {
             true => Value::from(values.collect::<List>()),
@@ -1420,8 +1497,13 @@ impl EvalExpr for EvalSubQueryExpr {
 fn bagop_iter(v: Value, strict: bool, ctx: &dyn EvalContext) -> ValueIntoIterator {
     // An SQL/JSON array is iterated, as `FROM` iterates it, and any other value of type JSON is TYPE_UNEXPECTED
     // in strict mode, as in PLK.
-    if let Some(elements) = json_array_elements(&v) {
-        return Value::from(List::from(elements)).into_iter();
+    match json_array_elements(&v) {
+        Some(Ok(elements)) => return Value::from(List::from(elements)).into_iter(),
+        Some(Err(e)) => {
+            ctx.add_error(EvaluationError::Json(e));
+            return ValueIntoIterator::Single(None);
+        }
+        None => {}
     }
     match v {
         Value::Null | Value::Missing => ValueIntoIterator::Single(None),
@@ -1465,7 +1547,14 @@ impl Evaluable for EvalOuterUnion {
         let chained = lhs.chain(rhs);
         let vals = match self.setq {
             SetQuantifier::All => chained.collect_vec(),
-            SetQuantifier::Distinct => chained.unique().collect_vec(),
+            SetQuantifier::Distinct => {
+                // Removing duplicates compares rows, which RFC 0107 doesn't specify for JSON
+                let rows = chained.collect_vec();
+                if refuse_json_rows(rows.iter(), ctx) {
+                    return Missing;
+                }
+                rows.into_iter().unique().collect_vec()
+            }
         };
         Value::from(Bag::from(vals))
     }
@@ -1495,8 +1584,13 @@ impl EvalOuterIntersect {
 
 impl Evaluable for EvalOuterIntersect {
     fn evaluate(&self, mut inputs: [Option<Value>; 2], ctx: &dyn EvalContext) -> Value {
-        let lhs = bagop_iter(inputs[0].take().unwrap_or(Missing), self.strict, ctx);
-        let rhs = bagop_iter(inputs[1].take().unwrap_or(Missing), self.strict, ctx);
+        let lhs = bagop_iter(inputs[0].take().unwrap_or(Missing), self.strict, ctx).collect_vec();
+        let rhs = bagop_iter(inputs[1].take().unwrap_or(Missing), self.strict, ctx).collect_vec();
+        // Matching rows compares them, which RFC 0107 doesn't specify for JSON
+        if refuse_json_rows(lhs.iter().chain(&rhs), ctx) {
+            return Missing;
+        }
+        let (lhs, rhs) = (lhs.into_iter(), rhs.into_iter());
 
         let bag: Bag = match self.setq {
             SetQuantifier::All => {
@@ -1545,8 +1639,13 @@ impl EvalOuterExcept {
 
 impl Evaluable for EvalOuterExcept {
     fn evaluate(&self, mut inputs: [Option<Value>; 2], ctx: &dyn EvalContext) -> Value {
-        let lhs = bagop_iter(inputs[0].take().unwrap_or(Missing), self.strict, ctx);
-        let rhs = bagop_iter(inputs[1].take().unwrap_or(Missing), self.strict, ctx);
+        let lhs = bagop_iter(inputs[0].take().unwrap_or(Missing), self.strict, ctx).collect_vec();
+        let rhs = bagop_iter(inputs[1].take().unwrap_or(Missing), self.strict, ctx).collect_vec();
+        // Matching rows compares them, which RFC 0107 doesn't specify for JSON
+        if refuse_json_rows(lhs.iter().chain(&rhs), ctx) {
+            return Missing;
+        }
+        let (lhs, rhs) = (lhs.into_iter(), rhs.into_iter());
 
         let mut exclude = rhs.counts();
         let excepted = lhs.filter(|elem| match exclude.get_mut(elem) {
