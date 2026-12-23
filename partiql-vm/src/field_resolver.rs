@@ -184,6 +184,7 @@ impl<'a> ExprFieldExtractor<'a> {
             ValueExpr::NullIfExpr(n) => self.walk_all([&*n.lhs, &*n.rhs]),
             ValueExpr::CoalesceExpr(c) => self.walk_all(&c.elements),
             ValueExpr::Call(c) => self.walk_all(&c.arguments),
+            ValueExpr::Json(json) => self.walk_all(crate::json::operands(json)),
             // A subquery or graph match may reference outer bindings in ways not visible
             // here, and future expression kinds are unknown: load whole values.
             _ => self.ctx.request_all_whole_values(),
