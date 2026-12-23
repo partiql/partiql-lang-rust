@@ -189,10 +189,22 @@ pub(crate) fn decode_json<R>(reader: &mut R, item: StreamItem) -> IonDecodeResul
 where
     R: IonReader<Item = StreamItem, Symbol = Symbol>,
 {
+    Ok(Value::from(decode_json_item(reader, item)?))
+}
+
+/// Reads the value under the reader, whose first annotation is `$json`, as an SQL/JSON item. `item` is the
+/// reader's current item.
+pub(crate) fn decode_json_item<R>(
+    reader: &mut R,
+    item: StreamItem,
+) -> Result<JsonItem, IonDecodeError>
+where
+    R: IonReader<Item = StreamItem, Symbol = Symbol>,
+{
     let annotations = Annotations::read(reader, 1)?;
     let mut builder = JsonBuilder::new();
     read_item(reader, item, &annotations, &mut builder)?;
-    Ok(Value::from(builder.finish().map_err(build_error)?))
+    builder.finish().map_err(build_error)
 }
 
 fn ion_type_name(t: IonType) -> &'static str {

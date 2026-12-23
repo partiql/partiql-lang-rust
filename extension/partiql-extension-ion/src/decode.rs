@@ -1,6 +1,7 @@
 use delegate::delegate;
 use ion_rs_old::{Decimal, Int, IonError, IonReader, IonType, StreamItem, Symbol};
 use once_cell::sync::Lazy;
+use partiql_value::json::JsonItem;
 use partiql_value::{
     Bag, DateTime, EdgeDirection, Graph, GraphBuildError, GraphBuilder, Interval, IntervalKind,
     List, SimpleGraph, Tuple, Value, Variant,
@@ -561,6 +562,31 @@ where
         max_depth: max_depth.map(|max| (reader.depth(), max)),
     }
     .decode_graph_value(reader)
+}
+
+/// Whether the value the reader is on is annotated `$json`: a value of type JSON in PartiQL-encoded Ion.
+/// EXPERIMENTAL.
+///
+/// `$json` must be the first annotation, so a value with `$json` after another annotation, such as
+/// `$date::$json::1`, is [`IonDecodeError::InvalidJson`]. Read the value with [`decode_json`].
+pub fn is_json<R>(reader: &R) -> Result<bool, IonDecodeError>
+where
+    R: IonReader<Item = StreamItem, Symbol = Symbol>,
+{
+    json::has_json_annotation(reader)
+}
+
+/// Reads the `$json` value the reader is on as an SQL/JSON item, by the rules of PartiQL-encoded Ion,
+/// whatever the encoding of the values around it. EXPERIMENTAL.
+///
+/// The rules and limits are those of [`IonDecoderBuilder`] in PartiQL-encoded mode: the builder's depth
+/// and size caps apply, and an invalid value is [`IonDecodeError::InvalidJson`].
+pub fn decode_json<R>(reader: &mut R) -> Result<JsonItem, IonDecodeError>
+where
+    R: IonReader<Item = StreamItem, Symbol = Symbol>,
+{
+    let item = reader.current();
+    json::decode_json_item(reader, item)
 }
 
 #[inline]

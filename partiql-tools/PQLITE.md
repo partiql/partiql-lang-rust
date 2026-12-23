@@ -250,6 +250,30 @@ graph is corrupt: it has 70000 nodes; the limit is 65536`).
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to
 read one.
 
+A value annotated `$json`, in a field or a list, is a value of type JSON (EXPERIMENTAL), in the
+shape of PartiQL-encoded Ion: a struct is an object, with its members in order and repeated
+keys kept, a list is an array, `null` is SQL/JSON null, and `$date::`, `$time::` and
+`$timestamp::` structs are datetimes. `$json` must be the first annotation, and a value that
+breaks a rule, such as `$json::nan`, is an error that starts `Invalid $json value`. An item's
+own arrays and objects nest at most 255 levels, wherever it is in the row. A value of type
+JSON cannot be a top-level value of `read()` and friends.
+
+Text output prints a value of type JSON as PartiQL that reads back as it:
+
+| The item | Prints as |
+|---|---|
+| Holds no datetime | `JSON('{"a": [1, 2.50, 1.5e0]}')`: a DOUBLE always has an exponent, a DECIMAL keeps its scale, and a `'` is doubled |
+| A datetime | `JSON_QUERY(JSON('{}'), 'lax $d' PASSING DATE '2024-01-01' AS d)` |
+| An array or object that holds a datetime | its `$json` Ion form between backticks, `` `$json::{d: $date::{year: 2024, month: 1, day: 1}}` ``, which `read()` and friends read back |
+
+The VM keeps times to the microsecond, so a datetime item with nanoseconds reads back rounded.
+`--format ion` writes `$json::` values.
+
+Tables store values of type JSON, as fields, in containers and as whole rows. A stored item
+nests at most 128 levels and takes at most 1 MiB (1,048,576 bytes) in its row; an item past
+either is refused when it is written. The first value of type JSON written stamps the file
+with schema version 4, so an older pqlite refuses to open it.
+
 `stdin()` reads piped input only (`cat rows.json | pqlite exec "SELECT * FROM stdin()"`); it
 is an error when stdin is a terminal, as in the REPL.
 

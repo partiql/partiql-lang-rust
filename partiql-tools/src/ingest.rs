@@ -9,7 +9,10 @@
 use crate::row_codec::MAX_RECURSION_DEPTH;
 use ion_rs::types::IntAccess;
 use ion_rs::{IonData, IonReader, IonType, ReaderBuilder, StreamItem};
-use partiql_extension_ion::decode::{decode_graph, ion_decimal_exponent, is_graph, IonDecodeError};
+use partiql_extension_ion::decode::{
+    decode_graph, decode_json, ion_decimal_exponent, is_graph, is_json, IonDecodeError,
+};
+use partiql_json_item::JsonItem;
 use partiql_vm::source::{
     DataSource, RegisterWriter, ScanLayout, ScanSourceType, TableFunction, ValueWriter,
 };
@@ -566,7 +569,14 @@ impl DataSource for IonDataSource {
         };
         self.scratch.clear();
         loop {
-            match reader.next().map_err(decode_error)? {
+            let item = reader.next().map_err(decode_error)?;
+            if item != StreamItem::Nothing && json_annotated(reader)? {
+                return Err(reader_error(
+                    "a top-level value of type JSON is not a row; put it in a field, as \
+                     {j: $json::{...}}",
+                ));
+            }
+            match item {
                 StreamItem::Value(IonType::Struct) if is_graph(reader) => {
                     return Err(reader_error(
                         "a top-level graph is not a row; put it in a field, as {g: $graph::{...}}",
@@ -647,6 +657,10 @@ fn read_row(
         let Some(&slot) = field.text().and_then(|name| row.field_to_slot.get(name)) else {
             continue;
         };
+        if json_annotated(reader)? {
+            writer.write_json(slot, &read_json(reader)?)?;
+            continue;
+        }
         if ion_type == IonType::Struct && is_graph(reader) {
             writer.write_graph(slot, read_graph(reader, 1)?)?;
             continue;
@@ -686,6 +700,20 @@ fn read_graph(reader: &mut ion_rs::Reader<'static>, depth: u32) -> Result<Arc<Vm
     VmGraph::try_from_simple(&graph)
 }
 
+/// Whether the value the reader is on is annotated `$json`, a value of type JSON (EXPERIMENTAL).
+/// `$json` after another annotation, as in `$date::$json::1`, is an error.
+fn json_annotated(reader: &ion_rs::Reader<'static>) -> Result<bool> {
+    is_json(reader).map_err(|e| reader_error(e.to_string()))
+}
+
+/// The `$json` value the reader is on, as an SQL/JSON item (EXPERIMENTAL). It is read by the
+/// rules of PartiQL-encoded Ion, as `partiql-extension-ion` reads it. Its own arrays and objects
+/// nest at most 255 levels, the item's cap, wherever it is in the row; they don't count toward
+/// the row's `MAX_RECURSION_DEPTH`. A table stores an item of at most 128 levels.
+fn read_json(reader: &mut ion_rs::Reader<'static>) -> Result<JsonItem> {
+    decode_json(reader).map_err(|e| reader_error(e.to_string()))
+}
+
 /// The type of the reader's next value in its container, `IonType::Null` for any null,
 /// or `None` at the container's end.
 fn next_value(reader: &mut ion_rs::Reader<'static>) -> Result<Option<IonType>> {
@@ -722,6 +750,10 @@ fn read_container(
                 continue;
             };
             vw.put_field_name(scratch.str(name))?;
+        }
+        if json_annotated(reader)? {
+            vw.put_json(&read_json(reader)?)?;
+            continue;
         }
         if child_type == IonType::Struct && is_graph(reader) {
             vw.put_graph(read_graph(reader, depth + 1)?)?;

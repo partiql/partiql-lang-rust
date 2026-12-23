@@ -141,8 +141,8 @@ pub(super) fn build_exec_context(
     exec_context
 }
 
-/// The encoded rows, compile time, execution start, and the schema version the rows' graphs
-/// need (0 for no graph).
+/// The encoded rows, compile time, execution start, and the schema version the rows' graphs and
+/// values of type JSON need (0 for none).
 pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant, u32);
 
 /// Compile the source plan, run it, and buffer every result row into owned
@@ -178,7 +178,7 @@ pub(super) fn drain_source_rows(
         limits: graphs.limits,
         budget: graphs.max_graph_bindings(),
     };
-    crate::graph_codec::take_graph_schema();
+    crate::row_codec::take_schema();
     match vm.execute() {
         Ok(partiql_vm::ExecutionResult::Query(iter)) => {
             // SAFETY: QueryIterator::next lifetime-extends its RegisterReader;
@@ -194,6 +194,6 @@ pub(super) fn drain_source_rows(
         }
         Err(e) => return Err(format!("Execution setup error: {:?}", e).into()),
     }
-    let graph_schema = crate::graph_codec::take_graph_schema();
-    Ok((rows, compile_time, exec_start, graph_schema))
+    let schema = crate::row_codec::take_schema();
+    Ok((rows, compile_time, exec_start, schema))
 }

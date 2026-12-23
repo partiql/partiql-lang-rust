@@ -1,0 +1,24 @@
+// Values of type JSON (EXPERIMENTAL) go through disk unchanged: objects keep member order and
+// repeated keys, a DECIMAL keeps its scale, and SQL/JSON null is not SQL NULL.
+{
+  sql: '''
+    CREATE TABLE t AS (
+      SELECT * FROM <<
+        {'i': 1, 'j': JSON('{"a": [1, 2.50, 1e3, "s"], "a": null}')},
+        {'i': 2, 'j': JSON('null'), 'js': [JSON('true'), {'k': JSON('"v"')}]}
+      >>
+    )
+  ''',
+  expect: { created_table: { name: ["t"], rows: 2 } }
+}
+
+{
+  sql: '''
+    SELECT t.i, t.j, t.js, t.j IS NULL AS n
+    FROM t
+  ''',
+  expect: $bag::[
+    { i: 1, j: $json::{ a: [1, 2.50, 1e3, "s"], a: null }, n: false },
+    { i: 2, j: $json::null, js: [$json::true, { k: $json::"v" }], n: false }
+  ]
+}

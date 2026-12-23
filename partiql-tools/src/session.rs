@@ -8,6 +8,7 @@ mod bootstrap;
 mod debug;
 mod exec;
 mod ion_output;
+mod json_text;
 mod naming;
 mod outcome;
 mod planner;
