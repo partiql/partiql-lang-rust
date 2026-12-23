@@ -92,6 +92,25 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         }
     }
 
+    /// Matches `matcher` and calls `row` once per match, in order, with what
+    /// [`Self::eval_rows`] passes its `row`, for a caller that keeps its rows in its own
+    /// values. It does the same work and stops at the same point. `false` when matching
+    /// stopped; the engine has recorded why.
+    pub fn visit_rows<F>(&self, matcher: &PathPatternMatch<StringGraphTypes>, row: F) -> bool
+    where
+        F: FnMut(
+            &[(&str, GraphElement<'_, GT>)],
+            &[(&str, Vec<GraphElement<'_, GT>>)],
+            &[Option<usize>],
+        ),
+    {
+        let matcher = self.graph.convert_pathpattern_match(matcher);
+        match self.eval_matches(matcher) {
+            Ok(matches) => self.emit_rows(&matches, true, row).is_ok(),
+            Err(Stop) => false,
+        }
+    }
+
     /// The number of rows [`Self::eval_rows`] returns for `matcher`, for a caller that reads no
     /// column of a row. `None` when matching stopped; the engine has recorded why.
     ///
