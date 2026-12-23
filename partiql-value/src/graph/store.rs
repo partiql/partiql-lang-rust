@@ -1,12 +1,16 @@
 //! [`GraphStore`] for PartiQL's in-memory graphs.
 
 use super::{Adjacent, EdgeEnds, GEdgeId, GElemRef, GLabelId, GNodeId, GraphTopology, SimpleGraph};
-use crate::Value;
-use partiql_graph_store::{ElemKind, GraphStore, NoNative, PropRead, StoreError, StoreKey};
+use crate::{Bag, DateTime, Value};
+use partiql_graph_store::{
+    ElemKind, GraphStore, NoNative, PropRead, ScalarRef, StoreError, StoreKey,
+};
+use rust_decimal::Decimal;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
+use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset};
 
 macro_rules! store_key {
     ($($id:ident),*) => {$(
@@ -274,4 +278,57 @@ impl GraphStore for SimpleGraph {
     fn element_id(&self, elem: GElemRef) -> Result<Cow<'_, str>, StoreError> {
         GraphStore::element_id(&**self.topology(), elem)
     }
+}
+
+/// The value a query reads for a property that a store returned, `None` when the element does not
+/// have it, or what it has that a [`Value`] cannot hold.
+pub fn property_value(read: PropRead<'_, NoNative>) -> Result<Option<Value>, String> {
+    Ok(match read {
+        PropRead::Missing => None,
+        PropRead::Null => Some(Value::Null),
+        PropRead::Scalar(scalar) => Some(scalar_value(scalar)?),
+        PropRead::Bag(items) => {
+            let items: Result<Vec<Value>, String> = items.into_iter().map(scalar_value).collect();
+            Some(Value::from(Bag::from(items?)))
+        }
+        PropRead::Native(never) => match *never {},
+        _ => return Err("has a kind of value that PartiQL does not know".to_string()),
+    })
+}
+
+fn scalar_value(scalar: ScalarRef<'_>) -> Result<Value, String> {
+    let past = |what: &str| format!("has a {what} that PartiQL cannot hold");
+    Ok(match scalar {
+        ScalarRef::Bool(b) => Value::Boolean(b),
+        ScalarRef::Int(i) => Value::Integer(i),
+        ScalarRef::UInt(u) => match i64::try_from(u) {
+            Ok(i) => Value::Integer(i),
+            Err(_) => Value::from(Decimal::from(u)),
+        },
+        ScalarRef::Float(f) => Value::from(f),
+        ScalarRef::Decimal { mantissa, scale } => Value::from(
+            Decimal::try_from_i128_with_scale(mantissa, scale).map_err(|_| past("decimal"))?,
+        ),
+        ScalarRef::Timestamp {
+            nanos,
+            offset_minutes,
+        } => {
+            let past = |_| past("timestamp");
+            let utc = OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(past)?;
+            Value::from(match offset_minutes {
+                None => DateTime::Timestamp(PrimitiveDateTime::new(utc.date(), utc.time())),
+                Some(minutes) => {
+                    let offset =
+                        UtcOffset::from_whole_seconds(i32::from(minutes) * 60).map_err(past)?;
+                    DateTime::TimestampWithTz(
+                        utc.checked_to_offset(offset).ok_or_else(|| {
+                            "has a timestamp that PartiQL cannot hold".to_string()
+                        })?,
+                    )
+                }
+            })
+        }
+        ScalarRef::Str(s) => Value::from(s.into_owned()),
+        _ => return Err("has a kind of value that PartiQL does not know".to_string()),
+    })
 }

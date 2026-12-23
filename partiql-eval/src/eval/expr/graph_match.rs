@@ -1,19 +1,21 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
-use crate::eval::graph::binding::MatchBindings;
+use crate::eval::graph::binding::{MatchBindings, MatchGraph, StoreMatch};
 use crate::eval::graph::evaluator::GraphEvaluator;
-use crate::eval::graph::host::{EvalHost, KeptTests, NodeWheres};
+use crate::eval::graph::host::{EvalHost, HostGraph, KeptTests, NodeWheres};
 use crate::eval::graph::kernel::{KernelCache, KernelHint};
-use crate::eval::graph::seed::{SeedHint, SeedMemo};
-use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
-
 use crate::eval::graph::plan::PathPatternMatch;
-use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
+use crate::eval::graph::seed::{SeedHint, SeedMemo};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
-use partiql_graph::FilterId;
+use partiql_graph::result::GraphElement;
+use partiql_graph::store_engine::StoreEngine;
+use partiql_graph::store_read::{StoreReader, StoreReads};
+use partiql_graph::store_types::StoreTypes;
+use partiql_graph::{FilterId, GraphError};
+use partiql_graph_store::GraphStore;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{BindingsName, GElemRef, Graph, SimpleGraph, Tuple, Value};
+use partiql_value::{BindingsName, ElemKey, Graph, Tuple, Value};
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::rc::Rc;
@@ -36,6 +38,8 @@ pub(crate) struct EvalGraphMatch {
     node_wheres: NodeWheres,
     /// The node WHERE expressions that have a kernel.
     kernels: Vec<KernelHint>,
+    /// What the expressions read of each variable, for a graph in a store.
+    reads: StoreReads,
 }
 
 /// How each match becomes a row.
@@ -91,6 +95,7 @@ impl EvalGraphMatch {
             seeds: vec![],
             node_wheres: NodeWheres::default(),
             kernels: vec![],
+            reads: StoreReads::default(),
         }
     }
 
@@ -113,6 +118,12 @@ impl EvalGraphMatch {
     /// This match with `kernels`, its node WHERE expressions that have a proven kernel.
     pub(crate) fn with_kernels(mut self, kernels: Vec<KernelHint>) -> Self {
         self.kernels = kernels;
+        self
+    }
+
+    /// This match with `reads`, what its expressions read of each variable.
+    pub(crate) fn with_reads(mut self, reads: StoreReads) -> Self {
+        self.reads = reads;
         self
     }
 }
@@ -139,6 +150,7 @@ impl EvalGraphMatch {
             node_wheres: self.node_wheres,
             kernels: self.kernels,
             kernel_cache: KernelCache::default(),
+            reads: self.reads,
         })
     }
 
@@ -207,14 +219,26 @@ struct BoundGraphMatch<const STRICT: bool> {
     kernels: Vec<KernelHint>,
     /// The kernels proven over the last graph, checked once per graph value.
     kernel_cache: KernelCache,
+    reads: StoreReads,
 }
 
-/// The evaluator [`BoundGraphMatch::with_graph`] runs a match with.
-type MatchEvaluator<'e, 'h, 'o> =
-    GraphEvaluator<SimpleGraphTypes, SimpleGraphEngine<'e, EvalHost<'h, 'o>>>;
+/// The evaluator [`BoundGraphMatch::with_graph`] runs a match over a store `S` with.
+type MatchEvaluator<'e, 'h, 'o, S> =
+    GraphEvaluator<StoreTypes<S>, StoreEngine<'e, S, EvalHost<'h, 'o>>>;
+
+/// What a match is run for: its rows, or their number.
+trait MatchRun {
+    type Output;
+
+    fn run<S: GraphStore>(
+        self,
+        graph: MatchGraph<'_>,
+        evaluator: &MatchEvaluator<'_, '_, '_, S>,
+    ) -> Self::Output;
+}
 
 impl<const STRICT: bool> BoundGraphMatch<STRICT> {
-    /// Evaluates the graph expression and, when it is a graph, runs `run` with the graph and an
+    /// Evaluates the graph expression and, when it is a graph, does `run` with the graph and an
     /// evaluator over it. `Err` holds what the match gives instead: MISSING or NULL for those
     /// values, and MISSING after an error, which this records. The errors are a fatal error
     /// already recorded, a graph representation that is not supported, a value that is not a
@@ -222,12 +246,12 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
     ///
     /// [`EvalExpr::evaluate`] and [`CountRows::count_rows`] both run through it, so they record
     /// the same errors in the same order.
-    fn with_graph<'a, 'c, R>(
+    fn with_graph<'a, 'c, R: MatchRun>(
         &'a self,
         bindings: &'a dyn RefTupleView<'a, Value>,
         ctx: &'c dyn EvalContext,
-        run: impl FnOnce(&Rc<SimpleGraph>, &MatchEvaluator<'_, '_, 'a>) -> R,
-    ) -> Result<R, Value>
+        run: R,
+    ) -> Result<R::Output, Value>
     where
         'c: 'a,
     {
@@ -235,18 +259,10 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
             return Err(Value::Missing);
         }
         let value = self.graph.evaluate(bindings, ctx);
-        let g = match value.as_ref() {
+        let graph = match value.as_ref() {
             Value::Missing => return Err(Value::Missing),
             Value::Null => return Err(Value::Null),
-            Value::Graph(graph) => match graph.as_ref() {
-                Graph::Simple(g) => g,
-                _ => {
-                    ctx.add_error(EvaluationError::NotYetImplemented(
-                        "graph representation".into(),
-                    ));
-                    return Err(Value::Missing);
-                }
-            },
+            Value::Graph(graph) => graph.as_ref(),
             other => {
                 if STRICT {
                     ctx.add_error(EvaluationError::IllegalState(format!(
@@ -257,9 +273,47 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
                 return Err(Value::Missing);
             }
         };
-        // The graph's index was built with the graph, so no match builds one.
+        let stopped = |error: GraphError| {
+            ctx.add_error(error.into());
+            Value::Missing
+        };
+        match graph {
+            // The graph's index was built with the graph, so no match builds one.
+            Graph::Simple(g) => self
+                .match_over(&**g.topology(), HostGraph::Value(g), bindings, ctx, run)
+                .map_err(stopped),
+            Graph::Store(store) => {
+                let store = StoreReader::new(store.clone(), &self.reads).map_err(stopped)?;
+                let store = StoreMatch::new(store);
+                let graph = HostGraph::Store(&store);
+                let result = self.match_over(store.reader.store(), graph, bindings, ctx, run);
+                // A read that failed stopped the match, or it was of the last row.
+                match store.take_fault() {
+                    Some(error) => Err(stopped(error)),
+                    None => result.map_err(stopped),
+                }
+            }
+            _ => {
+                ctx.add_error(EvaluationError::NotYetImplemented(
+                    "graph representation".into(),
+                ));
+                Err(Value::Missing)
+            }
+        }
+    }
+
+    /// Does `run` over `store`, whose elements' payloads `graph` reads. `Err` holds the error
+    /// that stopped matching.
+    fn match_over<'a, R: MatchRun, S: GraphStore>(
+        &'a self,
+        store: &S,
+        graph: HostGraph<'_>,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &dyn EvalContext,
+        run: R,
+    ) -> Result<R::Output, GraphError> {
         let host = EvalHost {
-            graph: g,
+            graph,
             declared: &self.declared,
             filters: &self.filters,
             outer: bindings,
@@ -269,22 +323,93 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
             strict: STRICT,
             node_wheres: &self.node_wheres,
             kept: KeptTests::default(),
-            proven: self.kernel_cache.proven(
-                g,
-                &self.kernels,
-                self.filters.len(),
-                ctx.has_errors(),
-            ),
+            proven: match graph {
+                HostGraph::Value(g) => {
+                    self.kernel_cache
+                        .proven(g, &self.kernels, self.filters.len(), ctx.has_errors())
+                }
+                HostGraph::Store(_) => Rc::default(),
+            },
         };
-        let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(g.clone(), &host));
-        let result = run(g, &evaluator);
+        let evaluator = GraphEvaluator::new(StoreEngine::new(store, &host));
+        let result = run.run(graph.bindings(), &evaluator);
         match evaluator.engine().stop_error() {
-            Some(error) => {
-                ctx.add_error(error.into());
-                Err(Value::Missing)
-            }
+            Some(error) => Err(error),
             None => Ok(result),
         }
+    }
+}
+
+/// The rows of a match.
+struct Rows<'a, 'c, const STRICT: bool> {
+    of: &'a BoundGraphMatch<STRICT>,
+    bindings: &'a dyn RefTupleView<'a, Value>,
+    ctx: &'c dyn EvalContext,
+}
+
+impl<const STRICT: bool> MatchRun for Rows<'_, '_, STRICT> {
+    type Output = Value;
+
+    fn run<S: GraphStore>(
+        self,
+        graph: MatchGraph<'_>,
+        evaluator: &MatchEvaluator<'_, '_, '_, S>,
+    ) -> Value {
+        let of = self.of;
+        let columns = match &of.output {
+            GraphOutput::Payloads => {
+                // Every element is read whole, so its variable's name does not matter.
+                let payload = |element: &GraphElement<'_, StoreTypes<S>>| {
+                    graph.payload("", ElemKey::from(element))
+                };
+                return evaluator.eval(&of.pattern, payload);
+            }
+            GraphOutput::Columns(columns) => columns,
+        };
+        evaluator.eval_rows(&of.pattern, |named, groups, lengths| {
+            let lists: Vec<Vec<ElemKey>> = groups
+                .iter()
+                .map(|(_, elements)| elements.iter().map(ElemKey::from).collect())
+                .collect();
+            let mut match_bindings = MatchBindings::new(graph, &of.declared, self.bindings);
+            for (name, element) in named {
+                match_bindings.bind(name, ElemKey::from(element));
+            }
+            for ((name, _), list) in groups.iter().zip(&lists) {
+                match_bindings.bind_group(name, list);
+            }
+            // A path pattern with no path in the row leaves its path variable unbound,
+            // so PATH_LENGTH reports it.
+            for (variable, pattern) in &of.paths {
+                if let Some(Some(edges)) = lengths.get(*pattern) {
+                    match_bindings.bind_path(*variable, *edges);
+                }
+            }
+            let mut row = Tuple::new();
+            for (name, expr) in columns {
+                let value = expr.evaluate(&match_bindings, self.ctx);
+                // A MISSING value leaves its attribute out, as in SELECT.
+                if !matches!(value.as_ref(), Value::Missing) {
+                    row.insert(name, value.into_owned());
+                }
+            }
+            Value::from(row)
+        })
+    }
+}
+
+/// The number of rows of a match with this pattern.
+struct Count<'a>(&'a PathPatternMatch<StringGraphTypes>);
+
+impl MatchRun for Count<'_> {
+    type Output = Option<usize>;
+
+    fn run<S: GraphStore>(
+        self,
+        _: MatchGraph<'_>,
+        evaluator: &MatchEvaluator<'_, '_, '_, S>,
+    ) -> Option<usize> {
+        evaluator.count_rows(self.0)
     }
 }
 
@@ -298,40 +423,12 @@ impl<const STRICT: bool> EvalExpr for BoundGraphMatch<STRICT> {
         'c: 'a,
         'a: 'o,
     {
-        let rows = self.with_graph(bindings, ctx, |g, evaluator| match &self.output {
-            GraphOutput::Payloads => evaluator.eval(&self.pattern),
-            GraphOutput::Columns(columns) => {
-                evaluator.eval_rows(&self.pattern, |named, groups, lengths| {
-                    let lists: Vec<Vec<GElemRef>> = groups
-                        .iter()
-                        .map(|(_, elements)| elements.iter().map(GElemRef::from).collect())
-                        .collect();
-                    let mut match_bindings = MatchBindings::new(g, &self.declared, bindings);
-                    for (name, element) in named {
-                        match_bindings.bind(name, GElemRef::from(element));
-                    }
-                    for ((name, _), list) in groups.iter().zip(&lists) {
-                        match_bindings.bind_group(name, list);
-                    }
-                    // A path pattern with no path in the row leaves its path variable unbound,
-                    // so PATH_LENGTH reports it.
-                    for (variable, pattern) in &self.paths {
-                        if let Some(Some(edges)) = lengths.get(*pattern) {
-                            match_bindings.bind_path(*variable, *edges);
-                        }
-                    }
-                    let mut row = Tuple::new();
-                    for (name, expr) in columns {
-                        let value = expr.evaluate(&match_bindings, ctx);
-                        // A MISSING value leaves its attribute out, as in SELECT.
-                        if !matches!(value.as_ref(), Value::Missing) {
-                            row.insert(name, value.into_owned());
-                        }
-                    }
-                    Value::from(row)
-                })
-            }
-        });
+        let rows = Rows {
+            of: self,
+            bindings,
+            ctx,
+        };
+        let rows = self.with_graph(bindings, ctx, rows);
         Cow::Owned(rows.unwrap_or_else(|value| value))
     }
 }
@@ -349,9 +446,7 @@ impl<const STRICT: bool> CountRows for BoundGraphMatch<STRICT> {
             // Payload rows are not counted: `bind_count` is only for `GRAPH_TABLE`.
             return RowCount::Value(self.evaluate(bindings, ctx).into_owned());
         };
-        match self.with_graph(bindings, ctx, |_, evaluator| {
-            evaluator.count_rows(&self.pattern)
-        }) {
+        match self.with_graph(bindings, ctx, Count(&self.pattern)) {
             Ok(Some(rows)) => RowCount::Rows(rows),
             // Matching stopped, and recorded why.
             Ok(None) => RowCount::Value(Value::Missing),

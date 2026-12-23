@@ -14,6 +14,7 @@ use indexmap::IndexSet;
 use partiql_value::{Bag, List, Tuple, Value};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::{smallvec, SmallVec};
+use std::borrow::Cow;
 use std::marker::PhantomData;
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
@@ -36,18 +37,20 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     }
 
     /// Matches `matcher` and returns one tuple per match, from each named variable to its
-    /// payload. A variable whose element has no payload, or a `MISSING` one, is left out.
-    pub fn eval(&self, matcher: &PathPatternMatch<StringGraphTypes>) -> Value {
-        let payload = |elt: &GraphElement<'_, GT>| match elt {
-            GraphElement::Node(n) => self.graph.node(n),
-            GraphElement::Edge(e) => self.graph.edge(e),
-        };
+    /// payload, which `payload` reads. A variable whose element has no payload, or a `MISSING`
+    /// one, is left out.
+    pub fn eval<'v>(
+        &self,
+        matcher: &PathPatternMatch<StringGraphTypes>,
+        payload: impl Fn(&GraphElement<'_, GT>) -> Option<Cow<'v, Value>>,
+    ) -> Value {
         self.eval_rows(matcher, |named, groups, _| {
             let mut kvs: Tuple = named
                 .iter()
                 .filter_map(|(name, elt)| match payload(elt) {
-                    None | Some(Value::Missing) => None,
-                    Some(v) => Some((*name, v.clone())),
+                    None => None,
+                    Some(v) if matches!(*v, Value::Missing) => None,
+                    Some(v) => Some((*name, v.into_owned())),
                 })
                 .collect();
             // A group variable is the list of its elements' payloads, in path order (RFC-0033),
@@ -55,7 +58,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             for (name, elements) in groups {
                 let list: List = elements
                     .iter()
-                    .map(|elt| payload(elt).cloned().unwrap_or(Value::Missing))
+                    .map(|elt| payload(elt).map_or(Value::Missing, Cow::into_owned))
                     .collect();
                 kvs.insert(name, Value::from(list));
             }
@@ -169,13 +172,13 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         ),
     {
         // decode binders to tuple keys for result tuples, path pattern by path pattern
-        let keys: Vec<Vec<BindSpec<StringGraphTypes>>> = matches
+        let keys: Vec<Vec<String>> = matches
             .paths
             .iter()
             .map(|p| {
                 p.binders
                     .iter()
-                    .map(|b| self.graph.convert_binder(b))
+                    .map(|b| self.graph.binder_name(b))
                     .collect()
             })
             .collect();
@@ -185,8 +188,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let mut firsts: Vec<(usize, usize, &str)> = vec![];
         for (p, keys) in keys.iter().enumerate() {
             for (pos, key) in keys.iter().enumerate() {
-                if !key.0.is_anon() && firsts.iter().all(|(_, _, name)| *name != key.0) {
-                    firsts.push((p, pos, key.0.as_str()));
+                if !key.is_anon() && firsts.iter().all(|(_, _, name)| name != key) {
+                    firsts.push((p, pos, key.as_str()));
                 }
             }
         }
@@ -223,7 +226,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         return Err(Stop);
                     }
                     for (index, element) in singles.drain(..) {
-                        let name = keys[p][index].0.as_str();
+                        let name = keys[p][index].as_str();
                         if !name.is_anon() && named.iter().all(|(n, _)| *n != name) {
                             named.push((name, element));
                         }
@@ -240,7 +243,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         }
                     }
                     for (index, elements) in groups.drain(..) {
-                        grouped.push((keys[p][index].0.as_str(), elements));
+                        grouped.push((keys[p][index].as_str(), elements));
                     }
                 }
                 row(&named, &grouped, &lengths);
@@ -587,8 +590,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let Some(PathElement::Node(first)) = group.elements.first() else {
             return Ok(None);
         };
-        let name = self.graph.convert_binder(&first.binder);
-        if name.0.is_anon() {
+        let name = self.graph.binder_name(&first.binder);
+        if name.is_anon() {
             return Ok(None);
         }
         for binding in matched.iter().flatten() {
@@ -958,10 +961,9 @@ pub(crate) mod count_tests {
         matcher: PathPatternMatch<StringGraphTypes>,
         host: &TestHost,
     ) -> (Option<usize>, crate::stats::MatchStats, Option<String>) {
-        let graph = Rc::new(graph);
-        let engine = SimpleGraphEngine::new(graph, host);
+        let engine = SimpleGraphEngine::new(graph.topology(), host);
         let evaluator = GraphEvaluator::new(engine);
-        let rows = match evaluator.eval(&matcher) {
+        let rows = match evaluator.eval(&matcher, |_| None) {
             Value::Bag(b) => Some(b.len()),
             _ => None,
         };
@@ -977,7 +979,7 @@ pub(crate) mod count_tests {
         limit: usize,
     ) -> (Option<usize>, crate::stats::MatchStats, Option<String>) {
         let host = TestHost::new(limit);
-        let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(Rc::new(graph), &host));
+        let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(graph.topology(), &host));
         let rows = evaluator.count_rows(matcher);
         let error = evaluator.engine().stop_error().map(|e| e.to_string());
         (rows, evaluator.engine().stats.clone(), error)
@@ -1328,7 +1330,7 @@ pub(crate) mod count_tests {
         let last = series(vec![labeled, step(("m", "f", "b"), None, None)]);
         for matcher in [matcher, last] {
             let host = TestHost::new(usize::MAX);
-            let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(g.clone(), &host));
+            let evaluator = GraphEvaluator::new(SimpleGraphEngine::new(g.topology(), &host));
             let counted = evaluator.count_rows(&matcher);
             let error = evaluator.engine().stop_error().map(|e| e.to_string());
             assert_eq!(counted, None, "{matcher:?}");

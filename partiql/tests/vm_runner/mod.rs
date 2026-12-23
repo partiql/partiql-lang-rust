@@ -16,7 +16,9 @@ use partiql_vm::source::{
     BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
     RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType, ValueWriter,
 };
-use partiql_vm::value::{RegisterReader, RowShape, Shape, ValueType, ValueView, VmGraph};
+use partiql_vm::value::{
+    GraphHandle, RegisterReader, RowShape, Shape, ValueType, ValueView, VmGraph,
+};
 use partiql_vm::{
     CompilationCatalog, CompilationContext, EngineError, EvaluationMode, ExecutionCatalog,
     ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
@@ -598,9 +600,11 @@ thread_local! {
 /// A `partiql_value` graph as the VM holds it, sharing its topology. One graph value gives the
 /// same VM graph on every run, so what the VM keeps with it, such as its seed indexes, lasts
 /// as long as the value, as `partiql-eval`'s does with the value itself.
-fn vm_graph(graph: &partiql_value::Graph) -> partiql_vm::Result<Arc<VmGraph>> {
-    let partiql_value::Graph::Simple(g) = graph else {
-        return Err(EngineError::NotImplemented);
+fn vm_graph(graph: &partiql_value::Graph) -> partiql_vm::Result<GraphHandle> {
+    let g = match graph {
+        partiql_value::Graph::Simple(g) => g,
+        partiql_value::Graph::Store(store) => return Ok(GraphHandle::from(store.clone())),
+        _ => return Err(EngineError::NotImplemented),
     };
     VM_GRAPHS.with(|graphs| {
         let mut graphs = graphs.borrow_mut();
@@ -610,11 +614,11 @@ fn vm_graph(graph: &partiql_value::Graph) -> partiql_vm::Result<Arc<VmGraph>> {
             .iter()
             .find(|(value, _)| value.as_ptr() == Rc::as_ptr(g))
         {
-            return Ok(Arc::clone(vm));
+            return Ok(GraphHandle::from(Arc::clone(vm)));
         }
         let vm = VmGraph::try_from_simple(g)?;
         graphs.push((Rc::downgrade(g), Arc::clone(&vm)));
-        Ok(vm)
+        Ok(GraphHandle::from(vm))
     })
 }
 

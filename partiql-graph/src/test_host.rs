@@ -3,13 +3,13 @@
 use crate::host::GraphHost;
 use crate::plan::FilterId;
 use crate::work::GraphWork;
-use partiql_value::{GElemRef, GNodeId};
+use partiql_graph_store::ElemKey;
 use std::cell::Cell;
 use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
 
 /// One WHERE clause: whether it is true for the singles and groups it is given.
-pub(crate) type TestFilter = Box<dyn Fn(&[(&str, GElemRef)], &[(&str, &[GElemRef])]) -> bool>;
+pub(crate) type TestFilter = Box<dyn Fn(&[(&str, ElemKey)], &[(&str, &[ElemKey])]) -> bool>;
 
 /// A host with a limit of work, an optional query counter, and its filters by [`FilterId`].
 pub(crate) struct TestHost {
@@ -18,7 +18,7 @@ pub(crate) struct TestHost {
     pub(crate) filters: Vec<TestFilter>,
     pub(crate) declared: usize,
     /// The answers of [`GraphHost::seed`]: a variable, a filter, and the nodes it is true for.
-    pub(crate) seeds: Vec<(String, FilterId, Vec<GNodeId>)>,
+    pub(crate) seeds: Vec<(String, FilterId, Vec<u64>)>,
     /// What [`GraphHost::failed`] answers.
     pub(crate) failed: Rc<Cell<bool>>,
 }
@@ -64,8 +64,8 @@ impl GraphHost for TestHost {
     fn filter(
         &self,
         filters: &[FilterId],
-        singles: &[(&str, GElemRef)],
-        groups: &[(&str, &[GElemRef])],
+        singles: &[(&str, ElemKey)],
+        groups: &[(&str, &[ElemKey])],
     ) -> bool {
         filters
             .iter()
@@ -76,7 +76,7 @@ impl GraphHost for TestHost {
         self.failed.get()
     }
 
-    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
+    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<u64>> {
         self.seeds
             .iter()
             .find(|(v, f, _)| v == variable && *f == filter)

@@ -265,15 +265,6 @@ fn accessors_read_the_topology_and_payloads() {
     assert!(t.labels(edge(9)).is_empty());
     assert_eq!(t.ends(GEdgeId::new(2)), None);
     assert_eq!(g.payload(node(99)), None);
-    let b = GElemBinding::of(&g, Some(node(0)));
-    assert_eq!(b.id(), Some("a"));
-    assert!(b.has_label("Admin") && !b.has_label("Knows") && b.has_any_label());
-    assert!(!GElemBinding::of(&g, Some(node(2))).has_any_label());
-    assert_eq!(b.edge_ends(), None);
-    let e = GElemBinding::of(&g, Some(edge(1)));
-    assert_eq!(e.edge_ends().map(|e| e.direction), Some(U));
-    let unbound = GElemBinding::of(&g, None);
-    assert_eq!((unbound.id(), unbound.payload()), (None, None));
 }
 
 #[test]
@@ -789,7 +780,9 @@ mod serde {
     }
 
     fn payloads(g: &Graph) -> Vec<Option<Value>> {
-        let Graph::Simple(g) = g;
+        let Graph::Simple(g) = g else {
+            panic!("a graph in memory")
+        };
         let t = g.topology();
         t.nodes()
             .map(|n| g.payload(GElemRef::Node(n)).cloned())
@@ -805,7 +798,9 @@ mod serde {
         assert_eq!(payloads(&back)[1], Some(Value::Null));
         assert_eq!(payloads(&back)[2], Some(Value::Missing));
         assert_eq!(payloads(&back)[3], None);
-        let Graph::Simple(b) = &back;
+        let Graph::Simple(b) = &back else {
+            panic!("a graph in memory")
+        };
         assert_eq!(ids(b).1, ["d1", "u1", "self"]);
         assert_eq!(ends(b)[1], (2, 3, U));
     }

@@ -25,6 +25,7 @@ bench = false
 [dependencies]
 partiql-common = { path = "../partiql-common" }
 partiql-graph = { path = "../partiql-graph" }
+partiql-graph-store = { path = "../partiql-graph-store", version = "0.15.*" }
 partiql-json = { path = "../partiql-json" }
 partiql-json-item = { path = "../partiql-json-item" }
 partiql-logical = { path = "../partiql-logical" }

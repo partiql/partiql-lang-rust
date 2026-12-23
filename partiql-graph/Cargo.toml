@@ -27,6 +27,7 @@ test-support = []
 
 [dependencies]
 partiql-common = { path = "../partiql-common", version = "0.15.*" }
+partiql-graph-store = { path = "../partiql-graph-store", version = "0.15.*" }
 partiql-logical = { path = "../partiql-logical", version = "0.15.*" }
 partiql-value = { path = "../partiql-value", version = "0.15.*" }
 lasso = "0.7"

@@ -3,17 +3,14 @@ use crate::result::{GraphElement, PathPatternNodes};
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
 use indexmap::IndexSet;
-use partiql_value::Value;
 use rustc_hash::FxBuildHasher;
 
-/// A graph 'engine'; Exposes expansion, node access, and plan conversion to a target graph.
+/// A graph 'engine'; exposes expansion and plan conversion to a target graph.
 pub trait GraphEngine<GT: GraphTypes>:
-    GraphExpand<GT>
-    + GraphPlanConvert<StringGraphTypes, GT>
-    + GraphPlanConvert<GT, StringGraphTypes>
-    + GraphAccess<GT>
-    + GraphFilter<GT>
+    GraphExpand<GT> + GraphPlanConvert<StringGraphTypes, GT> + GraphFilter<GT>
 {
+    /// The name of a variable of the converted plan.
+    fn binder_name(&self, binder: &BindSpec<GT>) -> String;
 }
 
 /// Matching stopped because the graph pattern spent its budget of work (`max_graph_bindings`).
@@ -210,12 +207,4 @@ pub trait GraphFilter<GT: GraphTypes> {
     ) -> bool
     where
         GT: 'e;
-}
-
-/// A trait to retrieve named nodes and edges for a graph.
-pub trait GraphAccess<GT: GraphTypes> {
-    /// The payload of node `id`, if it has one.
-    fn node(&self, id: &GT::NodeId) -> Option<&Value>;
-    /// The payload of edge `id`, if it has one.
-    fn edge(&self, id: &GT::EdgeId) -> Option<&Value>;
 }

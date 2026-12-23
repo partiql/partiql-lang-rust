@@ -3,16 +3,20 @@
 
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
-use crate::eval::graph::binding::MatchBindings;
+use crate::eval::graph::binding::{MatchBindings, MatchGraph, StoreMatch};
 use crate::eval::graph::kernel::ProvenKernels;
-use crate::eval::graph::seed::{QuietContext, SeedHint, SeedIndexes, SeedMemo, SeedValue};
+use crate::eval::graph::seed::{
+    QuietContext, SeedHint, SeedIndexes, SeedMemo, SeedRead, SeedValue,
+};
 use crate::eval::{EvalContext, GraphWork};
 use partiql_graph::{FilterId, GraphHost};
+use partiql_graph_store::{StoreError, StoreKey};
 use partiql_value::datum::RefTupleView;
-use partiql_value::{BindingsName, GElemRef, GNodeId, SimpleGraph, Value};
+use partiql_value::{BindingsName, ElemKey, GNodeId, SimpleGraph, Value};
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::fmt::{Debug, Formatter};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 /// The node WHERE clauses of a match whose result at a node can be kept, by [`FilterId`]: each
@@ -103,29 +107,26 @@ impl NodeBits {
 /// graph it becomes two bits per node, whose size the tests already made have paid for.
 #[derive(Debug)]
 enum KeptTable {
-    Sparse(FxHashMap<u32, Kept>),
+    Sparse(FxHashMap<u64, Kept>),
     Dense(NodeBits),
 }
 
 impl KeptTable {
-    fn get(&self, node: usize) -> Kept {
+    fn get(&self, node: u64) -> Kept {
         match self {
-            KeptTable::Sparse(map) => u32::try_from(node)
-                .ok()
-                .and_then(|n| map.get(&n).copied())
-                .unwrap_or(Kept::Unknown),
-            KeptTable::Dense(bits) => bits.get(node),
+            KeptTable::Sparse(map) => map.get(&node).copied().unwrap_or(Kept::Unknown),
+            KeptTable::Dense(bits) => bits.get(node as usize),
         }
     }
 
-    fn set(&mut self, node: usize, kept: Kept, nodes: usize) {
+    /// Keeps `kept` for `node` of a graph whose nodes are 0 up to `nodes`. The keys of a store
+    /// have no such range: `nodes` is then `None`, and the table stays a map.
+    fn set(&mut self, node: u64, kept: Kept, nodes: Option<usize>) {
         if let KeptTable::Sparse(map) = self {
-            if map.len() < (nodes / 32).max(64) {
-                if let Ok(n) = u32::try_from(node) {
-                    map.insert(n, kept);
-                }
+            let Some(nodes) = nodes.filter(|nodes| map.len() >= (nodes / 32).max(64)) else {
+                map.insert(node, kept);
                 return;
-            }
+            };
             let mut bits = NodeBits::new(nodes);
             for (n, k) in map.drain() {
                 bits.set(n as usize, k);
@@ -133,7 +134,7 @@ impl KeptTable {
             *self = KeptTable::Dense(bits);
         }
         if let KeptTable::Dense(bits) = self {
-            bits.set(node, kept);
+            bits.set(node as usize, kept);
         }
     }
 }
@@ -143,10 +144,26 @@ impl KeptTable {
 #[derive(Debug, Default)]
 pub(crate) struct KeptTests(RefCell<Vec<Option<KeptTable>>>);
 
+/// The graph of a match, as its host holds it.
+#[derive(Clone, Copy)]
+pub(crate) enum HostGraph<'a> {
+    Value(&'a Rc<SimpleGraph>),
+    Store(&'a StoreMatch),
+}
+
+impl<'a> HostGraph<'a> {
+    pub(crate) fn bindings(self) -> MatchGraph<'a> {
+        match self {
+            HostGraph::Value(graph) => MatchGraph::Value(graph),
+            HostGraph::Store(store) => MatchGraph::Store(store),
+        }
+    }
+}
+
 /// One evaluation of a graph match: its graph, its WHERE clauses by [`FilterId`], and the row
 /// and context it is evaluated in.
 pub(crate) struct EvalHost<'a, 'o> {
-    pub(crate) graph: &'a Rc<SimpleGraph>,
+    pub(crate) graph: HostGraph<'a>,
     /// The variables the pattern declares.
     pub(crate) declared: &'a [String],
     /// The expressions of the pattern's WHERE clauses; a [`FilterId`] is an index into it.
@@ -191,24 +208,27 @@ impl EvalHost<'_, '_> {
     /// Results are kept and read only while the context holds no error, because an expression
     /// can read that: in strict mode, an operator whose context holds an error gives MISSING.
     /// So a result kept before the first error is not the one the WHERE gives after it.
-    fn kept_test(&self, id: FilterId, variable: &str, node: GNodeId) -> Option<bool> {
+    fn kept_test(&self, id: FilterId, variable: &str, node: u64) -> Option<bool> {
         if self.ctx.has_errors() {
             return None;
         }
         // A proven kernel gives what the WHERE gives, with no error, while the context holds
         // none.
-        if let Some(Some(kernel)) = self.proven.get(id.0 as usize) {
-            if let Some(result) = kernel.test(&**self.graph, node) {
+        if let (Some(Some(kernel)), HostGraph::Value(graph), Some(node)) = (
+            self.proven.get(id.0 as usize),
+            self.graph,
+            GNodeId::from_u64(node),
+        ) {
+            if let Some(result) = kernel.test(&**graph, node) {
                 return Some(result);
             }
         }
-        let index = node.index();
         let known = {
             let tables = self.kept.0.borrow();
             tables
                 .get(id.0 as usize)
                 .and_then(Option::as_ref)
-                .map_or(Kept::Unknown, |table| table.get(index))
+                .map_or(Kept::Unknown, |table| table.get(node))
         };
         match known {
             Kept::True => return Some(true),
@@ -220,8 +240,8 @@ impl EvalHost<'_, '_> {
             inner: self.ctx,
             noted: Cell::new(false),
         };
-        let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
-        bindings.bind(variable, GElemRef::Node(node));
+        let mut bindings = MatchBindings::new(self.graph.bindings(), self.declared, self.outer);
+        bindings.bind(variable, ElemKey::Node(node));
         let result = self.test(id, &bindings, &quiet);
         let kept = match (quiet.noted.get(), result) {
             (true, _) => Kept::Errors,
@@ -233,10 +253,13 @@ impl EvalHost<'_, '_> {
         if tables.len() <= id {
             tables.resize_with(id + 1, || None);
         }
-        let nodes = self.graph.topology().node_count();
+        let nodes = match self.graph {
+            HostGraph::Value(graph) => Some(graph.topology().node_count()),
+            HostGraph::Store(_) => None,
+        };
         tables[id]
             .get_or_insert_with(|| KeptTable::Sparse(FxHashMap::default()))
-            .set(index, kept, nodes);
+            .set(node, kept, nodes);
         (kept != Kept::Errors).then_some(result)
     }
 }
@@ -266,13 +289,13 @@ impl GraphHost for EvalHost<'_, '_> {
     fn filter(
         &self,
         filters: &[FilterId],
-        singles: &[(&str, GElemRef)],
-        groups: &[(&str, &[GElemRef])],
+        singles: &[(&str, ElemKey)],
+        groups: &[(&str, &[ElemKey])],
     ) -> bool {
         // A node bound alone: a WHERE that reads only it gives what it gave at the node
         // before, if it recorded no error there.
         let node = match (singles, groups) {
-            ([(name, GElemRef::Node(node))], []) => Some((*name, *node)),
+            ([(name, ElemKey::Node(node))], []) => Some((*name, *node)),
             _ => None,
         };
         // The bindings are built only for a WHERE that is evaluated, so a test answered from
@@ -287,7 +310,8 @@ impl GraphHost for EvalHost<'_, '_> {
                 }
             }
             let bindings = bindings.get_or_insert_with(|| {
-                let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
+                let mut bindings =
+                    MatchBindings::new(self.graph.bindings(), self.declared, self.outer);
                 for (name, element) in singles {
                     bindings.bind(name, *element);
                 }
@@ -300,7 +324,11 @@ impl GraphHost for EvalHost<'_, '_> {
         })
     }
 
-    fn node_where(&self, variable: &str, filters: &[FilterId], node: GNodeId) -> Option<bool> {
+    fn failed(&self) -> bool {
+        matches!(self.graph, HostGraph::Store(store) if store.failed())
+    }
+
+    fn node_where(&self, variable: &str, filters: &[FilterId], node: u64) -> Option<bool> {
         for id in filters {
             if !self.node_wheres.keeps(*id, variable) {
                 return None;
@@ -315,7 +343,10 @@ impl GraphHost for EvalHost<'_, '_> {
         Some(true)
     }
 
-    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
+    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<u64>> {
+        let HostGraph::Value(graph) = self.graph else {
+            return None;
+        };
         let at = self.seeds.iter().position(|hint| hint.filter == filter)?;
         let hint = &self.seeds[at];
         if !hint.reads(variable) {
@@ -323,18 +354,19 @@ impl GraphHost for EvalHost<'_, '_> {
         }
         let memo = self.seed_memos.get(at);
         // The plan's handle gives a final answer over this graph value with no lock.
-        let index = match memo.and_then(|m| m.get(self.graph)) {
+        let index = match memo.and_then(|m| m.get(graph)) {
             Some(index) => index?,
             None => {
                 // The read is evaluated as the scan evaluates the WHERE: with only the head
                 // bound.
-                let answer = SeedIndexes::answer(&**self.graph, &hint.read, self.strict, |node| {
+                let answer = SeedIndexes::answer(&**graph, &hint.read, self.strict, |node| {
                     let quiet = QuietContext {
                         inner: self.ctx,
                         noted: Cell::new(false),
                     };
-                    let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
-                    bindings.bind(variable, GElemRef::Node(node));
+                    let mut bindings =
+                        MatchBindings::new(self.graph.bindings(), self.declared, self.outer);
+                    bindings.bind(variable, ElemKey::Node(node.to_u64()));
                     let value = hint.expr.evaluate(&bindings, &quiet);
                     match quiet.noted.get() {
                         true => SeedValue::Inexact,
@@ -342,12 +374,34 @@ impl GraphHost for EvalHost<'_, '_> {
                     }
                 });
                 if let Some(memo) = memo {
-                    memo.set(self.graph, &answer);
+                    memo.set(graph, &answer);
                 }
                 answer.index()?
             }
         };
-        index.lookup(&hint.key).map(<[GNodeId]>::to_vec)
+        index
+            .lookup(&hint.key)
+            .map(|nodes| nodes.iter().map(|n| n.to_u64()).collect())
+    }
+
+    /// Only in permissive mode: a strict read of a property that a node does not have is an
+    /// error, which the scan reports.
+    fn store_seed(
+        &self,
+        variable: &str,
+        filter: FilterId,
+        each: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Option<Result<(), StoreError>> {
+        let HostGraph::Store(store) = self.graph else {
+            return None;
+        };
+        let hint = self.seeds.iter().find(|hint| hint.filter == filter)?;
+        match &hint.read {
+            SeedRead::Property(name) if !self.strict && hint.reads(variable) => {
+                store.reader.seed(name, &hint.key, each)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -357,7 +411,7 @@ mod tests {
     use crate::eval::{BasicContext, MapBindings};
     use partiql_catalog::context::SystemContext;
     use partiql_value::datum::DatumTupleRef;
-    use partiql_value::{DateTime, GNodeId, GraphBuilder, Tuple};
+    use partiql_value::{DateTime, GraphBuilder, Tuple};
     use std::borrow::Cow;
 
     #[test]
@@ -378,7 +432,7 @@ mod tests {
         );
         let declared = vec!["x".to_string()];
         let host = EvalHost {
-            graph: &graph,
+            graph: HostGraph::Value(&graph),
             declared: &declared,
             filters: &[],
             outer: &outer,
@@ -390,7 +444,7 @@ mod tests {
             kept: KeptTests::default(),
             proven: Rc::default(),
         };
-        let x = [("x", GElemRef::Node(GNodeId::new(0)))];
+        let x = [("x", ElemKey::Node(0))];
         assert!(!host.filter(&[FilterId(0)], &x, &[]));
         let errors: Vec<String> = ctx.errors().iter().map(|e| e.to_string()).collect();
         assert_eq!(
@@ -452,7 +506,7 @@ mod tests {
         let kept = vec![(FilterId(0), vec![BindingsName::CaseSensitive("x".into())])];
         let node_wheres = NodeWheres::new(1, kept);
         let host = EvalHost {
-            graph: &graph,
+            graph: HostGraph::Value(&graph),
             declared: &declared,
             filters: &filters,
             outer: &outer,
@@ -468,13 +522,13 @@ mod tests {
             NODE.with(|n| n.set(node as usize));
             host.filter(
                 &[FilterId(0)],
-                &[(name, GElemRef::Node(GNodeId::new(node)))],
+                &[(name, ElemKey::Node(u64::from(node)))],
                 &[],
             )
         };
         let once = |node: u32, name: &str| {
             NODE.with(|n| n.set(node as usize));
-            host.node_where(name, &[FilterId(0)], GNodeId::new(node))
+            host.node_where(name, &[FilterId(0)], u64::from(node))
         };
         // Each node is evaluated once, however often it is tested.
         for _ in 0..3 {
@@ -510,14 +564,14 @@ mod tests {
         let mut table = KeptTable::Sparse(FxHashMap::default());
         let kinds = [Kept::True, Kept::False, Kept::Errors];
         for n in 0..400 {
-            table.set(n * 7, kinds[n % 3], nodes);
+            table.set(n * 7, kinds[(n % 3) as usize], Some(nodes));
             if n < 312 {
                 assert!(matches!(table, KeptTable::Sparse(_)), "dense at {n}");
             }
         }
         assert!(matches!(table, KeptTable::Dense(_)));
         for n in 0..400 {
-            assert_eq!(table.get(n * 7), kinds[n % 3], "node {}", n * 7);
+            assert_eq!(table.get(n * 7), kinds[(n % 3) as usize], "node {}", n * 7);
         }
         assert_eq!(table.get(1), Kept::Unknown);
     }

@@ -8,9 +8,8 @@ use partiql_graph::plan::{
 use partiql_graph::simple_graph::engine::SimpleGraphEngine;
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_graph::{FilterId, GraphError, GraphHost, GraphWork};
-use partiql_value::{EdgeDirection, GElemRef, GNodeId, GraphBuilder, SimpleGraph, Value};
+use partiql_value::{EdgeDirection, ElemKey, GraphBuilder, SimpleGraph, Value};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 
 /// A host with one WHERE clause, `FilterId(0)`: true when the group `e` binds `edges` edges.
 /// It records the head and tail of every candidate it is asked about.
@@ -18,7 +17,7 @@ struct EdgeCountHost {
     edges: usize,
     work: GraphWork,
     calls: Cell<usize>,
-    seen: RefCell<Vec<(GElemRef, GElemRef)>>,
+    seen: RefCell<Vec<(ElemKey, ElemKey)>>,
 }
 
 impl GraphHost for EdgeCountHost {
@@ -38,8 +37,8 @@ impl GraphHost for EdgeCountHost {
     fn filter(
         &self,
         filters: &[FilterId],
-        singles: &[(&str, GElemRef)],
-        groups: &[(&str, &[GElemRef])],
+        singles: &[(&str, ElemKey)],
+        groups: &[(&str, &[ElemKey])],
     ) -> bool {
         assert_eq!(filters, [FilterId(0)]);
         self.calls.set(self.calls.get() + 1);
@@ -118,10 +117,10 @@ fn pattern() -> PathPatternMatch<StringGraphTypes> {
 
 /// Runs the pattern with `host` and returns the rows, or the error that stopped them.
 fn run(host: &EdgeCountHost) -> Result<Value, GraphError> {
-    let graph = Rc::new(chain());
-    let engine = SimpleGraphEngine::new(graph, host);
+    let graph = chain();
+    let engine = SimpleGraphEngine::new(graph.topology(), host);
     let evaluator = GraphEvaluator::new(engine);
-    let rows = evaluator.eval(&pattern());
+    let rows = evaluator.eval(&pattern(), |_| None);
     match evaluator.engine().stop_error() {
         Some(error) => Err(error),
         None => Ok(rows),
@@ -144,7 +143,7 @@ fn the_search_asks_the_host_for_each_where() {
     assert_eq!(rows.len(), 2);
     // The WHERE is asked once per path the search finds: 3 of 1 edge, 2 of 2, 1 of 3.
     assert_eq!(host.calls.get(), 6);
-    let node = |i| GElemRef::Node(GNodeId::new(i));
+    let node = |i| ElemKey::Node(i);
     let mut seen = host.seen.borrow().clone();
     seen.sort();
     assert_eq!(

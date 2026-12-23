@@ -22,6 +22,9 @@ pub(crate) mod search;
 pub mod seed;
 pub mod simple_graph;
 pub(crate) mod stats;
+pub mod store_engine;
+pub mod store_read;
+pub mod store_types;
 pub mod string_graph;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
