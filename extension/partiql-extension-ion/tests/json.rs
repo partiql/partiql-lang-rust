@@ -396,8 +396,14 @@ fn a_timestamp_with_a_bad_field_is_invalid() {
         ),
         ("minute: 30, second: 59.", "$timestamp has no field offset"),
         ("second: 59., offset: 0", "$timestamp has no field minute"),
-        ("minute: 60, second: 59., offset: 0", "$timestamp is not a valid"),
-        ("minute: 30, second: 59, offset: 0", "must be an Ion decimal"),
+        (
+            "minute: 60, second: 59., offset: 0",
+            "$timestamp is not a valid",
+        ),
+        (
+            "minute: 30, second: 59, offset: 0",
+            "must be an Ion decimal",
+        ),
         ("minute: 30, second: 59., $0: 0", "must have text"),
     ] {
         let message = timestamp(fields);

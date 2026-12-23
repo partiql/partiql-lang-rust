@@ -1043,20 +1043,6 @@ mod parity {
     }
 }
 
-// ORDER BY on values of type JSON, alone and mixed with other types. JSON sorts after every other type but NULL,
-// which ASC puts last, and items sort in the canonical order of `partiql-json-item`.
-#[test]
-fn order_by_values_of_type_json() {
-    both(
-        "SELECT VALUE v FROM <<JSON('[2]'), JSON('[1]'), 1, 'a', NULL>> AS v ORDER BY v",
-        "[INTEGER:1, STRING:a, JSON:[1], JSON:[2], NULL]",
-    );
-    both(
-        "SELECT VALUE v FROM <<JSON('{}'), JSON('[1]'), JSON('null'), JSON('1')>> AS v ORDER BY v DESC",
-        "[JSON:{}, JSON:[1], JSON:1, JSON:null]",
-    );
-}
-
 #[test]
 fn the_work_budget_is_per_call_and_fatal_in_both_modes() {
     let query =

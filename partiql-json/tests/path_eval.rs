@@ -400,7 +400,7 @@ fn named_variables_are_bound_from_the_passing_clause() {
             None,
             "(\"ab\")",
         ),
-        ("lax $p + 1", None, "22038"),
+        ("lax $p + 1", None, "error 22038"),
     ] {
         assert_eq!(
             run_vars(path, &just_ab, &[("p", passing)]),

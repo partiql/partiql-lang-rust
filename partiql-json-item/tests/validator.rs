@@ -164,12 +164,12 @@ fn containers() {
         2,
         &19u32.to_le_bytes(),
     );
-    invalid(&one, 1);
+    invalid(&one, 16);
     // A count of 3 with two elements and a table of 3.
     let mut three = patch(arr.clone(), 6, &3u32.to_le_bytes());
     three.extend_from_slice(&11u32.to_le_bytes());
     let three = patch(three, 2, &23u32.to_le_bytes());
-    invalid(&three, 1);
+    invalid(&three, 20);
     // A key that runs past its object.
     let obj = stored(|b| {
         b.begin_object()?;

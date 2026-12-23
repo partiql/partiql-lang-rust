@@ -48,7 +48,7 @@ a string type always gives a string.
 
 ## Paths
 
-A path is a string literal. It starts with `lax` or `strict`, and `lax` is the default. In `lax` mode a missing member is
+A path is a string literal. It must start with `lax` or `strict`. In `lax` mode a missing member is
 an empty result, and a step on an array applies to its elements. In `strict` mode both are errors, which go to `ON ERROR`.
 
 - Members and elements: `$.a`, `$."a b"`, `$.*`, `$[0]`, `$[last]`, `$[1 to 3]`, `$[*]`.
@@ -101,7 +101,7 @@ These forms are errors. Most of them fail when the query is planned.
 
 ## Limits
 
-A path call may use 10,000,000 steps, roughly one per item it visits. Change it with `BasicContext::with_max_json_steps`
+A path call may use 100,000,000 steps, roughly one per item it visits. Change it with `BasicContext::with_max_json_steps`
 in `partiql-eval` and `ExecutionContext::with_max_json_steps` in `partiql-vm`. JSON text has a limit on its length, its
 nesting depth, and the length of a string, a key and a number: see the [`partiql-json`](../partiql-json/src/lib.rs)
 constants `MAX_TEXT_LENGTH`, `MAX_DEPTH`, `MAX_STRING_LENGTH`, `MAX_KEY_LENGTH` and `MAX_NUMBER_LENGTH`.
