@@ -1,6 +1,5 @@
-//! A source that leaves out the fields its row doesn't have, small enough for Miri. A register that
-//! kept the last row's value would point into memory the source or the VM has let go of, which Miri
-//! reports.
+//! A field the source doesn't write reads as MISSING on every row, whatever the row before had. The
+//! source is small enough to run under Miri.
 use crate::catalog::{CatalogScans, CompilationCatalog, ExecutionCatalog};
 use crate::source::{
     BufferStability, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
