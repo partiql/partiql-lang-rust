@@ -181,6 +181,13 @@ fn run(query: &str, graph: Value) -> Value {
 `run` uses `Strict` mode. A few examples below read a property that some element does not
 have. They say so, and give their rows in `Permissive` mode only.
 
+The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, so it gives
+the same rows and spends the same graph work. Register the graph as a catalog object that is
+a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
+runs graph queries this way. The VM's general path step still reads an absent field as
+MISSING in `Strict` mode, so a query that reads a missing field of a `FROM` row can differ
+there.
+
 A first query lists the people:
 
 ```sql
