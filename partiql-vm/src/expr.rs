@@ -410,6 +410,15 @@ pub enum Inst {
         src: u16,
         skip: u32,
     },
+    /// The left operand of AND (`on` false) or OR (`on` true) in strict mode: if `src` is the
+    /// boolean `on`, it decides the result, so set `dst` to it and skip the next `skip`
+    /// instructions (the right operand and the operator). Handled in the VM loop.
+    ShortCircuit {
+        dst: u16,
+        src: u16,
+        on: bool,
+        skip: u32,
+    },
     /// COLL_TO_SCALAR (spec 9.1): a collection of one tuple with one attribute becomes that
     /// attribute's value; anything else becomes MISSING.
     CollToScalar {
@@ -2024,6 +2033,7 @@ impl Program {
             | Inst::DecrOrJump { .. }
             | Inst::SkipRow { .. }
             | Inst::Coalesce { .. }
+            | Inst::ShortCircuit { .. }
             | Inst::MaterializeCursor { .. }
             | Inst::CreateTableFnCursor { .. }
             | Inst::AssertCollection { .. }
@@ -2250,6 +2260,37 @@ struct ExprCompiler<'b> {
 }
 
 impl ExprCompiler<'_> {
+    /// Compiles `left AND right` (`dominant` false) or `left OR right` (`dominant` true).
+    ///
+    /// In strict mode, `right` is not evaluated when `left` decides the result, as in
+    /// partiql-eval, so an error in it is not raised: `FALSE AND CAST('a' AS INT) = 1` is FALSE.
+    /// SQL leaves that choice to the implementation (SQL:2023 part 1, 6.3.3.3, UA005). A subquery
+    /// in `right` has already run. In permissive mode both operands are evaluated, because `right`
+    /// may be no boolean, which makes the result MISSING.
+    fn compile_logical(&mut self, left: &Expr, right: &Expr, dominant: bool) -> Result<u16> {
+        let a = self.compile_expr(left)?;
+        let dst = self.builder.alloc_reg()?;
+        let check = self.builder.insts.len();
+        if self.builder.strict {
+            self.builder.insts.push(Inst::ShortCircuit {
+                dst,
+                src: a,
+                on: dominant,
+                skip: 0,
+            });
+        }
+        let b = self.compile_expr(right)?;
+        self.builder.insts.push(match dominant {
+            false => Inst::AndBool { dst, a, b },
+            true => Inst::OrBool { dst, a, b },
+        });
+        let after = self.builder.insts.len() - check - 1;
+        if let Some(Inst::ShortCircuit { skip, .. }) = self.builder.insts.get_mut(check) {
+            *skip = u32::try_from(after).map_err(|_| EngineError::TooLarge("instructions"))?;
+        }
+        Ok(dst)
+    }
+
     fn compile_expr(&mut self, expr: &Expr) -> Result<u16> {
         match expr {
             Expr::Literal(value) => {
@@ -2335,20 +2376,8 @@ impl ExprCompiler<'_> {
                 });
                 Ok(dst)
             }
-            Expr::And(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::AndBool { dst, a: l, b: r });
-                Ok(dst)
-            }
-            Expr::Or(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::OrBool { dst, a: l, b: r });
-                Ok(dst)
-            }
+            Expr::And(left, right) => self.compile_logical(left, right, false),
+            Expr::Or(left, right) => self.compile_logical(left, right, true),
             Expr::Not(expr) => {
                 let src = self.compile_expr(expr)?;
                 let dst = self.builder.alloc_reg()?;
@@ -2674,9 +2703,13 @@ impl ExprCompiler<'_> {
                     self.compile_expr(hi)?,
                 );
                 let reg = |r| Box::new(Expr::SlotRef(r));
-                let at_least = Expr::Compare(Comparison::GtEq, reg(value), reg(lo));
-                let at_most = Expr::Compare(Comparison::LtEq, reg(value), reg(hi));
-                self.compile_expr(&Expr::And(at_least.into(), at_most.into()))
+                // Both comparisons run, whatever the first gives: in strict mode a bound of
+                // another type is an error
+                let a = self.compile_expr(&Expr::Compare(Comparison::GtEq, reg(value), reg(lo)))?;
+                let b = self.compile_expr(&Expr::Compare(Comparison::LtEq, reg(value), reg(hi)))?;
+                let dst = self.builder.alloc_reg()?;
+                self.builder.insts.push(Inst::AndBool { dst, a, b });
+                Ok(dst)
             }
             Expr::CollToScalar(expr) => {
                 let src = self.compile_expr(expr)?;
