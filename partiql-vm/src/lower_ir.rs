@@ -303,6 +303,9 @@ pub(crate) struct GraphSite {
     pub(crate) plan: PathPatternMatch<StringGraphTypes>,
     /// One expression per `FilterId`, each with the register it is evaluated into.
     pub(crate) filters: Vec<(Expr, SlotId)>,
+    /// For each `FilterId` of a node WHERE that reads only element variables and literals,
+    /// the variables it reads.
+    pub(crate) node_only: Vec<Option<Vec<BindingsName<'static>>>>,
     /// `GRAPH_TABLE`'s columns, each with its register; none for the `(g MATCH ...)` form.
     pub(crate) columns: Option<Vec<(String, Expr, SlotId)>>,
     /// The match's value is the number of its rows, which are not built.
@@ -1223,7 +1226,10 @@ impl<'a> Lowerer<'a> {
         let graph = self.lower_expr(&gm.value, resolver)?;
         let src = self.alloc_reg()?;
         // The WHERE clauses are lowered once the pattern's variables are known
-        let mut wheres = CollectWheres::default();
+        let mut wheres = CollectWheres {
+            elements: gm.variables.len().saturating_sub(gm.paths.len()),
+            ..CollectWheres::default()
+        };
         let plan = graph_lower::lower_pattern(&gm.pattern, &mut wheres).map_err(lower_error)?;
         // A path pattern read only through its endpoints, under an operator that removes
         // duplicates, keeps one path per pair of endpoints, as in `partiql-eval`
@@ -1260,6 +1266,7 @@ impl<'a> Lowerer<'a> {
             src,
             plan,
             filters,
+            node_only: wheres.node_only,
             columns,
             count,
             declared,
@@ -2590,16 +2597,25 @@ impl SlotResolver for PipelineSlotResolver {
 #[derive(Default)]
 struct CollectWheres {
     exprs: Vec<ValueExpr>,
+    /// The number of element variables of the match.
+    elements: usize,
+    /// For each expression of a node WHERE that reads only element variables and literals
+    /// ([`graph_lower::node_only_reads`]), the variables it reads.
+    node_only: Vec<Option<Vec<BindingsName<'static>>>>,
 }
 
 impl WhereLowering for CollectWheres {
     fn lower_where(
         &mut self,
         exprs: &[ValueExpr],
-        _site: WhereSite,
+        site: WhereSite<'_>,
     ) -> std::result::Result<Box<[FilterId]>, LowerError> {
         let mut ids = Vec::with_capacity(exprs.len());
         for expr in exprs {
+            let mut reads = vec![];
+            let node_only = matches!(site, WhereSite::Node(_))
+                && graph_lower::node_only_reads(expr, self.elements, &mut reads);
+            self.node_only.push(node_only.then_some(reads));
             let id = u32::try_from(self.exprs.len()).map_err(|_| {
                 LowerError::IllegalState("a graph match with too many WHERE clauses".into())
             })?;

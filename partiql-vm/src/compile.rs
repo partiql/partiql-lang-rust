@@ -1143,6 +1143,11 @@ impl<'q> Emitter<'q> {
         self.asm.b.graph.sites.push(GraphSiteCode {
             plan: site.plan.clone(),
             filters,
+            node_only: site
+                .node_only
+                .iter()
+                .map(|reads| reads.clone().map(Vec::into_boxed_slice))
+                .collect(),
             output,
             declared: site.declared.clone(),
             var_regs,

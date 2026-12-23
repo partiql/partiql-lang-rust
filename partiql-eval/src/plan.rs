@@ -26,7 +26,7 @@ use partiql_extension_ion::boxed_ion::BoxedIonType;
 use partiql_graph::element::ElementFn;
 use partiql_graph::lower::{
     check_element_args, check_paths, counted_graph_match, element_args, label_filter,
-    lower_pattern, path_patterns, LowerError, WhereLowering, WhereSite,
+    lower_pattern, node_only_reads, path_patterns, LowerError, WhereLowering, WhereSite,
 };
 use partiql_logical as logical;
 use partiql_logical::{
@@ -1486,88 +1486,6 @@ fn test_cannot_fail(expr: &ValueExpr, elements: usize) -> bool {
                 call.func,
                 logical::GraphElementFn::IsLabeled(_) | logical::GraphElementFn::PropertyExists(_)
             ) && element_args(call, elements)
-        }
-        _ => false,
-    }
-}
-
-/// Whether `expr`, one expression of a node WHERE, reads nothing but element variables and
-/// literals, and does no work: no subquery, no graph match, no function from the catalog and
-/// no read of the enclosing query. Each element variable it reads is pushed to `reads`.
-///
-/// When every read is the node's own variable, the WHERE's result and errors at a node depend
-/// only on the node, so the host can keep its result at each node where it records no error
-/// (see "Counting matches" in `docs/graph-queries.md`). The planner does not prove that it cannot fail: the host
-/// finds that out per node, by evaluating it in a context that notes errors.
-fn node_only_reads(
-    expr: &ValueExpr,
-    elements: usize,
-    reads: &mut Vec<BindingsName<'static>>,
-) -> bool {
-    let mut each = |e: &ValueExpr| node_only_reads(e, elements, reads);
-    match expr {
-        ValueExpr::Lit(_) => true,
-        ValueExpr::VarRef(name, VarRefType::GraphElement) => {
-            reads.push(name.clone());
-            true
-        }
-        ValueExpr::Path(base, steps) => {
-            steps
-                .iter()
-                .all(|s| matches!(s, PathComponent::Key(_) | PathComponent::Index(_)))
-                && matches!(
-                    base.as_ref(),
-                    ValueExpr::VarRef(_, VarRefType::GraphElement)
-                )
-                && each(base)
-        }
-        // Each of these operators reads only its operands. One added later is not kept until it
-        // is checked and listed here.
-        ValueExpr::UnExpr(UnaryOp::Pos | UnaryOp::Neg | UnaryOp::Not, e) => each(e),
-        ValueExpr::BinaryExpr(
-            BinaryOp::And
-            | BinaryOp::Or
-            | BinaryOp::Concat
-            | BinaryOp::Eq
-            | BinaryOp::Neq
-            | BinaryOp::Gt
-            | BinaryOp::Gteq
-            | BinaryOp::Lt
-            | BinaryOp::Lteq
-            | BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Mod
-            | BinaryOp::Exp
-            | BinaryOp::BitwiseAnd
-            | BinaryOp::In,
-            l,
-            r,
-        ) => each(l) && each(r),
-        ValueExpr::BetweenExpr(logical::BetweenExpr { value, from, to }) => {
-            each(value) && each(from) && each(to)
-        }
-        ValueExpr::IsTypeExpr(logical::IsTypeExpr { expr, .. }) => each(expr),
-        ValueExpr::GraphElementCall(call) => {
-            // Each of these reads only its element arguments. A variant added later is not
-            // kept until it is checked and listed here.
-            matches!(
-                call.func,
-                logical::GraphElementFn::ElementId
-                    | logical::GraphElementFn::Same
-                    | logical::GraphElementFn::AllDifferent
-                    | logical::GraphElementFn::PropertyExists(_)
-                    | logical::GraphElementFn::IsLabeled(_)
-                    | logical::GraphElementFn::IsDirected
-                    | logical::GraphElementFn::IsSourceOf
-                    | logical::GraphElementFn::IsDestinationOf
-            ) && call.args.iter().all(|arg| {
-                arg.index < elements && {
-                    reads.push(BindingsName::CaseSensitive(arg.name.clone().into()));
-                    true
-                }
-            })
         }
         _ => false,
     }

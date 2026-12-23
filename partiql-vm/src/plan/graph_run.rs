@@ -27,7 +27,7 @@ use partiql_graph::result::GraphElement;
 use partiql_graph::simple_graph::engine::SimpleGraphEngine;
 use partiql_graph::simple_graph::types::SimpleGraphTypes;
 use partiql_graph::{GraphError, GraphHost, GraphWork};
-use partiql_value::{GElemRef, GraphPayload};
+use partiql_value::{GElemRef, GNodeId, GraphPayload};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -173,6 +173,8 @@ impl QueryIterator<'_> {
                 work: &work,
                 error: RefCell::new(None),
                 failed: Cell::new(false),
+                kept: RefCell::new(vec![None; code.filters.len()]),
+                nodes: graph.topology().node_count(),
             };
             let engine = SimpleGraphEngine::over_topology(Arc::clone(graph.topology()), &host);
             let evaluator = GraphEvaluator::new(engine);
@@ -475,6 +477,29 @@ impl Cx<'_, '_> {
         Ok(pass)
     }
 
+    /// What WHERE `id` gives with only `variable` bound to `node`, or `None` when it raises an
+    /// error there, which is not reported: a test of the node in place reports it.
+    fn node_test(
+        &mut self,
+        code: &GraphSiteCode,
+        id: FilterId,
+        variable: &str,
+        node: GNodeId,
+    ) -> Option<bool> {
+        let routine = *code.filters.get(id.0 as usize)?;
+        self.bind(code, [(variable, GElemRef::Node(node))], &[], &[]);
+        let mark = self.it.vm.banks[1].mark();
+        self.write_vars(code);
+        let answer = self
+            .it
+            .call_routine(self.regs, routine)
+            .and_then(|value| variant::lower(value, &self.it.vm.banks[1]))
+            .ok()
+            .map(|value| matches!(value, ValueRef::Bool(true)));
+        self.it.vm.banks[1].rewind(mark);
+        answer
+    }
+
     /// One match's row, made in `bank`.
     fn row(
         &mut self,
@@ -557,6 +582,20 @@ struct VmHost<'h, 'c, 'vm> {
     /// The first error of a routine, which stops the match.
     error: RefCell<Option<EngineError>>,
     failed: Cell<bool>,
+    /// For each node WHERE whose result can be kept, what it gave at each node so far.
+    kept: RefCell<Vec<Option<Box<[Kept]>>>>,
+    nodes: usize,
+}
+
+/// What a node WHERE gave at a node, kept for the rest of one run of a match, as
+/// `partiql-eval` keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Unknown,
+    True,
+    False,
+    /// It raises an error at this node, so it is evaluated at every test.
+    Errors,
 }
 
 impl VmHost<'_, '_, '_> {
@@ -601,6 +640,54 @@ impl GraphHost for VmHost<'_, '_, '_> {
 
     fn failed(&self) -> bool {
         self.failed.get()
+    }
+
+    fn node_where(&self, variable: &str, filters: &[FilterId], node: GNodeId) -> Option<bool> {
+        if self.failed.get() {
+            return None;
+        }
+        let keeps = |id: &FilterId| {
+            self.code
+                .node_only
+                .get(id.0 as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|reads| reads.iter().all(|r| r.matcher().matches(variable)))
+        };
+        if !filters.iter().all(keeps) {
+            return None;
+        }
+        // In order, stopping at the first that is not true, as `filter` does
+        for id in filters {
+            let index = id.0 as usize;
+            let known = self.kept.borrow()[index]
+                .as_ref()
+                .map_or(Kept::Unknown, |table| table[node.index()]);
+            let kept = match known {
+                Kept::Unknown => {
+                    let answer = self
+                        .cx
+                        .borrow_mut()
+                        .node_test(self.code, *id, variable, node);
+                    let kept = match answer {
+                        Some(true) => Kept::True,
+                        Some(false) => Kept::False,
+                        None => Kept::Errors,
+                    };
+                    let mut tables = self.kept.borrow_mut();
+                    let table = tables[index]
+                        .get_or_insert_with(|| vec![Kept::Unknown; self.nodes].into_boxed_slice());
+                    table[node.index()] = kept;
+                    kept
+                }
+                known => known,
+            };
+            match kept {
+                Kept::True => {}
+                Kept::False => return Some(false),
+                Kept::Errors | Kept::Unknown => return None,
+            }
+        }
+        Some(true)
     }
 }
 

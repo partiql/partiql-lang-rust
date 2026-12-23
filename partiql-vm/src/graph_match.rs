@@ -24,6 +24,9 @@ pub(crate) struct GraphSiteCode {
     pub(crate) plan: PathPatternMatch<StringGraphTypes>,
     /// One routine per WHERE expression, by `FilterId`.
     pub(crate) filters: Vec<Routine>,
+    /// For each `FilterId` of a node WHERE that reads only element variables and literals, the
+    /// variables it reads: its result at a node can be kept, where it records no error.
+    pub(crate) node_only: Vec<Option<Box<[BindingsName<'static>]>>>,
     pub(crate) output: SiteOutput,
     /// The variables the pattern declares, in order: the element variables, then the path
     /// variables, then the others it names. Element functions name them by position.

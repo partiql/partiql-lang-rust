@@ -15,6 +15,8 @@
 //!
 //! The graphs are random, some proven and some not, and every case runs in both modes.
 
+mod vm_runner;
+
 use std::any::Any;
 use std::borrow::Cow;
 
@@ -168,6 +170,29 @@ fn outcome(
         .execute(&ctx)
         .map(|e| e.result)
         .map_err(|e| e.errors.iter().map(|e| format!("{e:?}")).collect());
+    // The VM has no kernels, and must give the same rows and work as partiql-eval with them
+    let vm = vm_runner::run_vm(g, strict, limit, query);
+    match (&result, &vm.result) {
+        // partiql-eval gives NULL for `MISSING OR TRUE`, which is TRUE (PartiQL and SQL's
+        // three-valued logic), and the VM gives TRUE: a gap of partiql-eval that is not about
+        // graphs, so a WHERE with OR may keep other rows, and spend other work
+        _ if query.contains(" OR ") => {}
+        (Ok(rows), Ok(vm_rows)) => {
+            assert_eq!(
+                rows, vm_rows,
+                "the VM's rows for `{query}` at limit {limit}"
+            );
+            assert_eq!(
+                ctx.work.used(),
+                vm.used,
+                "the VM's work for `{query}` at limit {limit}"
+            );
+        }
+        (Err(_), Err(_)) => {}
+        (eval, vm) => {
+            panic!("`{query}` (strict: {strict}, limit {limit}): eval {eval:?}, VM {vm:?}")
+        }
+    }
     (result, ctx.work.used())
 }
 
