@@ -28,7 +28,8 @@ impl PathErrorCode {
     }
 }
 
-/// A limit of the path reader. EXPERIMENTAL.
+/// A limit of the path reader, which compiles a path. The limits on running one are
+/// [`PathLimits`](super::PathLimits). EXPERIMENTAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PathLimit {

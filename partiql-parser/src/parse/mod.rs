@@ -4904,7 +4904,23 @@ mod tests {
                 "JSON_EXISTS(x IS MAP<INT, MAP<INT, INT>>, 'lax $')",
                 "JSON_QUERY(x IS NOT MAP<INT, INT>, 'lax $' WITH WRAPPER)",
             ] {
-                json_op(q);
+                let common = match json_op(q) {
+                    ast::JsonExpr::Value(v) => v.common,
+                    ast::JsonExpr::Query(v) => v.common,
+                    ast::JsonExpr::Exists(v) => v.common,
+                    other => panic!("{q}: {other:?}"),
+                };
+                assert!(common.path.starts_with("lax $"), "{q}: {}", common.path);
+                // The input is the whole first argument, not a part cut at its comma
+                let input = &q[q.find('(').unwrap() + 1..q.find(", 'lax $").unwrap()];
+                assert_eq!(*common.input, parse_expr(input), "{q}");
+            }
+            // The `>` that closes a map type closes it: a later comma counts, so this is a call.
+            for q in [
+                "JSON_VALUE(x IS MAP<INT, INT>, b, 'x')",
+                "JSON_VALUE(x IS MAP<INT, MAP<INT, INT>>, b, 'x')",
+            ] {
+                assert!(matches!(parse_expr(q), ast::Expr::Call(_)), "{q}");
             }
             // `CASE ... END` ends an operand, so `FORMAT JSON` may follow it.
             let q = json_query("JSON_QUERY(CASE WHEN b THEN x ELSE y END FORMAT JSON, 'lax $')");

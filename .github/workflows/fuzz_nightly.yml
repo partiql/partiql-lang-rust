@@ -1,7 +1,8 @@
 name: Nightly Fuzz
 
-# Runs each partiql-json fuzz target, and pqlite's stored-graph decoder, for 5 minutes. Read-only: it uses no secrets and pushes nothing. A crash fails
-# the run and keeps the crashing input as an artifact.
+# Runs each SQL/JSON fuzz target, and pqlite's stored-graph decoder, for 5 minutes. Read-only: it uses no secrets and
+# pushes nothing. A crash fails the run and keeps the crashing input as an artifact. When a run fails, open an issue
+# with that input.
 on:
   schedule:
     - cron: '41 8 * * *'   # nightly, off the hour, after the nightly build
@@ -15,13 +16,19 @@ env:
 
 jobs:
   fuzz:
-    name: Fuzz partiql-json (${{ matrix.target }})
+    name: Fuzz SQL/JSON (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        target: [ fuzz_json_text, fuzz_json_text_oracle, fuzz_json_write, fuzz_path_compile, fuzz_num_ops, fuzz_path_eval, fuzz_cast ]
+        target: [ fuzz_json_text, fuzz_json_text_oracle, fuzz_json_write, fuzz_path_compile, fuzz_num_ops, fuzz_path_eval, fuzz_cast, fuzz_ops ]
+        dir: [ partiql-json ]
+        include:
+          - { dir: partiql-json-item, target: fuzz_build }
+          - { dir: partiql-json-item, target: fuzz_trusted }
+          - { dir: partiql-json-item, target: fuzz_validate }
+          - { dir: extension/partiql-extension-ion, target: fuzz_ion_json }
     steps:
       - name: Git Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -33,8 +40,15 @@ jobs:
           toolchain: nightly
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
+      # Each night starts from the inputs earlier nights found. A cache can't be changed, so each run saves its own
+      - name: Restore the corpus
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ matrix.dir }}/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
       - name: Seed the corpus
-        working-directory: partiql-json
+        working-directory: ${{ matrix.dir }}
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -42,22 +56,25 @@ jobs:
           case "$TARGET" in
             fuzz_json_text|fuzz_json_text_oracle) python3 fuzz/seed_corpus.py "fuzz/corpus/$TARGET" ;;
             fuzz_path_compile) cp fuzz/inputs/seed/* "fuzz/corpus/$TARGET/" ;;
-            fuzz_path_eval) cp fuzz/inputs/eval_seed/* "fuzz/corpus/$TARGET/" ;;
+            fuzz_path_eval|fuzz_ops) cp fuzz/inputs/eval_seed/* "fuzz/corpus/$TARGET/" ;;
+            fuzz_ion_json|fuzz_validate) cp fuzz/inputs/seed/* "fuzz/corpus/$TARGET/" ;;
           esac
       - name: Fuzz for 5 minutes
-        working-directory: partiql-json
+        working-directory: ${{ matrix.dir }}
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          dict=()
-          case "$TARGET" in fuzz_json_*) dict=(-dict=fuzz/json.dict) ;; esac
-          cargo fuzz run -O "$TARGET" -- "${dict[@]}" -max_total_time=300 -timeout=10
+          args=()
+          case "$TARGET" in fuzz_json_*) args+=(-dict=fuzz/json.dict) ;; esac
+          # Long enough to pass the parser's key limit, and its chunk size of 32,768 characters
+          case "$TARGET" in fuzz_json_text) args+=(-max_len=131072) ;; esac
+          cargo fuzz run -O "$TARGET" -- "${args[@]}" -max_total_time=300 -timeout=10
       - name: Keep the crashing input
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-artifacts-${{ matrix.target }}
-          path: partiql-json/fuzz/artifacts
+          path: ${{ matrix.dir }}/fuzz/artifacts
           if-no-files-found: ignore
 
   # pqlite's decoder for stored graphs: bytes on disk are untrusted

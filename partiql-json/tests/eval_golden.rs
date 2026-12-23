@@ -30,12 +30,12 @@ fn unescape(s: &str) -> String {
 }
 
 fn answer(path: &str, doc: &str, scratch: &mut PathScratch) -> String {
-    let names = variables_of(path);
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let Ok(p) = compile(path, &refs) else {
+    // The oracle passes no arguments, so no golden path may name a variable
+    assert_eq!(variables_of(path), Vec::<String>::new(), "{path:?}");
+    let Ok(p) = compile(path, &[]) else {
         return "COMPILE".to_string();
     };
-    let bound = p.bind(&refs).unwrap();
+    let bound = p.bind(&[]).unwrap();
     let doc = json(doc);
     match p.evaluate(&bound, scratch, doc.view(), &[], &PathLimits::default()) {
         Ok(r) => {

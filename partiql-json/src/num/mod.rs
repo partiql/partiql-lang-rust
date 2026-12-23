@@ -19,7 +19,6 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use num_bigint::{BigInt, Sign};
 use partiql_json_item::{JsonDecimal, JsonScalar};
 
 use crate::path::ir::BinaryOp;
@@ -360,10 +359,8 @@ fn from_json_decimal(d: &JsonDecimal<'_>, meter: &mut Meter) -> Result<Dec, Unsu
             // About 19 digits per limb, and parsing costs about the square of the limb count.
             let n = u64::try_from(digits.len().div_ceil(19)).unwrap_or(u64::MAX);
             meter.charge(n.saturating_mul(n));
-            let magnitude = BigInt::parse_bytes(digits.as_bytes(), 10).ok_or(UnsupportedNumber)?;
-            let sign = if *negative { Sign::Minus } else { Sign::Plus };
-            let v = BigInt::from_biguint(sign, magnitude.into_parts().1);
-            Dec::from_bigint(v, i64::from(*scale), i64::from(*precision)).ok_or(UnsupportedNumber)
+            Dec::from_digits(*negative, digits, i64::from(*scale), i64::from(*precision))
+                .ok_or(UnsupportedNumber)
         }
         _ => Err(UnsupportedNumber),
     }

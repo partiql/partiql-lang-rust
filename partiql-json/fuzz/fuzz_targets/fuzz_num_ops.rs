@@ -32,7 +32,7 @@ fn num(data: &mut &[u8]) -> Option<Num> {
             let magnitude = take(len)?;
             let meta = take(3)?;
             let unscaled = BigUint::from_bytes_le(&magnitude).to_string();
-            let scale = i64::from(i16::from_le_bytes([meta[1], meta[0] >> 1])) % 1200;
+            let scale = i64::from(i16::from_le_bytes([meta[1], meta[0]])) % 1200;
             let precision = unscaled.len() as i64 + i64::from(meta[2] % 8);
             Dec::from_digits(meta[0] & 1 == 1, &unscaled, scale, precision).map(Num::Dec)
         }

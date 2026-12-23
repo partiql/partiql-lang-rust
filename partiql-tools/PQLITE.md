@@ -383,9 +383,9 @@ Tables store values of type JSON, as fields, in containers and as whole rows. A 
 nests at most 128 levels, counted from its own root, and takes at most 1 MiB (1,048,576 bytes,
 its version byte included) in its row; an item past either is refused when it is written. These
 are the caps pqlite's other stored values have. Only writing checks them, and reading takes
-items up to their own caps (255 levels and 256 MiB), so a later pqlite can raise them and an
-older one still reads every file. The first value of type JSON written stamps the file with
-schema version 4, so an older pqlite refuses to open it.
+items up to their own caps (255 levels and 256 MiB), so a later pqlite can raise the caps for
+writing, and this version still reads its files. The first value of type JSON written stamps
+the file with schema version 4. A pqlite from before values of type JSON refuses to open it.
 
 `stdin()` reads piped input only (`cat rows.json | pqlite exec "SELECT * FROM stdin()"`); it
 is an error when stdin is a terminal, as in the REPL.

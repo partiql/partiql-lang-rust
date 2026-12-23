@@ -194,6 +194,10 @@ fn nested_json_compares_and_hashes_by_item() {
         assert_eq!(hash_of(a), hash_of(b));
     }
     let bags = [
+        (
+            bag![bag![bag![object(false)]]],
+            bag![bag![bag![object(true)]]],
+        ),
         (bag![object(false), 1], bag![1, object(true)]),
         (
             bag![bag![object(false), one()]],

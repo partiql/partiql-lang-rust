@@ -339,11 +339,11 @@ fn build_error(e: BuildError) -> Fail {
     Fail::Raise(match e {
         BuildError::TapeSize { max } => JsonError::JsonLimitExceeded {
             limit: JsonLimit::TapeSize,
-            max: Some(max as u64),
+            max: max as u64,
         },
         BuildError::Depth { max } => JsonError::JsonLimitExceeded {
             limit: JsonLimit::NestingDepth,
-            max: Some(max as u64),
+            max: max as u64,
         },
         BuildError::DecimalSize { .. } => JsonError::FeatureNotSupported {
             feature: "a DECIMAL of more than 1,000 digits or scale in an SQL/JSON item",
