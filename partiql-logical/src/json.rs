@@ -351,16 +351,21 @@ fn datetime(b: &mut JsonBuilder, dt: &DateTime) -> Result<(), JsonPlanError> {
             nanosecond,
         }
     };
-    let minutes = |o: &time::UtcOffset| o.whole_minutes();
+    let unsupported =
+        || not_supported("a DEFAULT datetime or time zone offset that an SQL/JSON item can't hold");
+    let minutes = |o: &time::UtcOffset| match o.seconds_past_minute() {
+        0 => Ok(o.whole_minutes()),
+        _ => Err(unsupported()),
+    };
     match dt {
         DateTime::Date(d) => b.date(date(d)?),
         DateTime::Time(t) => b.time(time(t), None),
-        DateTime::TimeWithTz(t, o) => b.time(time(t), Some(minutes(o))),
+        DateTime::TimeWithTz(t, o) => b.time(time(t), Some(minutes(o)?)),
         DateTime::Timestamp(ts) => b.timestamp(json_date(&ts.date())?, time(&ts.time()), None),
         DateTime::TimestampWithTz(ts) => b.timestamp(
             json_date(&ts.date())?,
             time(&ts.time()),
-            Some(minutes(&ts.offset())),
+            Some(minutes(&ts.offset())?),
         ),
         _ => {
             return Err(JsonPlanError::Invalid(
@@ -368,7 +373,7 @@ fn datetime(b: &mut JsonBuilder, dt: &DateTime) -> Result<(), JsonPlanError> {
             ))
         }
     }
-    .map_err(|_| JsonPlanError::Invalid("a DEFAULT literal can't be held in an SQL/JSON item"))
+    .map_err(|_| unsupported())
 }
 
 /// The literal of a cast's result.
@@ -539,4 +544,28 @@ fn json_date(d: &time::Date) -> Result<JsonDate, JsonPlanError> {
 /// TIMESTAMP. PLK reads its clock when the query compiles too (`json_value_default`), so a plan keeps that date.
 pub fn today_utc() -> Result<JsonDate, JsonPlanError> {
     json_date(&time::OffsetDateTime::now_utc().date())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // An SQL/JSON item keeps an offset in minutes, up to 18 hours. A literal in SQL text can't pass either bound, so
+    // only a plan built by a host can.
+    #[test]
+    fn a_default_with_an_offset_no_item_holds_is_not_supported() {
+        let time = time::Time::from_hms(1, 2, 3).expect("a time");
+        let cast = |seconds: i32| {
+            let offset = time::UtcOffset::from_whole_seconds(seconds).expect("an offset");
+            let lit = Lit::DateTime(DateTime::TimeWithTz(time, offset));
+            cast_default(&lit, &SqlJsonType::String, EPOCH)
+        };
+        assert!(matches!(cast(64_800), Ok(JsonValueOn::Default(_))));
+        for seconds in [3_601, 64_860, -64_860] {
+            assert!(
+                matches!(cast(seconds), Err(JsonPlanError::NotSupported(_))),
+                "{seconds}"
+            );
+        }
+    }
 }

@@ -299,18 +299,24 @@ fn json_time(t: &time::Time) -> JsonTime {
     }
 }
 
+/// The offset in minutes, or `None` for one with seconds, which an SQL/JSON item can't hold.
+fn offset_minutes(o: time::UtcOffset) -> Option<i16> {
+    (o.seconds_past_minute() == 0).then(|| o.whole_minutes())
+}
+
+/// A datetime as an operator argument, or `None` for one that an SQL/JSON item can't hold.
 fn datetime_in(dt: &DateTime) -> Option<SqlIn<'static>> {
     Some(match dt {
         DateTime::Date(d) => SqlIn::Date(json_date(d)?),
         DateTime::Time(t) => SqlIn::Time(json_time(t), None),
-        DateTime::TimeWithTz(t, o) => SqlIn::Time(json_time(t), Some(o.whole_minutes())),
+        DateTime::TimeWithTz(t, o) => SqlIn::Time(json_time(t), Some(offset_minutes(*o)?)),
         DateTime::Timestamp(ts) => {
             SqlIn::Timestamp(json_date(&ts.date())?, json_time(&ts.time()), None)
         }
         DateTime::TimestampWithTz(ts) => SqlIn::Timestamp(
             json_date(&ts.date())?,
             json_time(&ts.time()),
-            Some(ts.offset().whole_minutes()),
+            Some(offset_minutes(ts.offset())?),
         ),
         _ => return None,
     })

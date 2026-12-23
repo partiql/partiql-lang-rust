@@ -260,6 +260,22 @@ const CASES: &[(&str, &str, &str)] = &[
         "(\"ab\")",
     ),
     ("strict $ ? (@[*] starts with \"a\")", "[\"ab\",1]", "()"),
+    // starts with a string the path computes: a `.keyvalue()` key, a `.type()` name and a `.string()` result
+    (
+        "lax $.keyvalue() ? (@.key starts with \"ab\").value",
+        "{\"abc\":1,\"x\":2}",
+        "(1)",
+    ),
+    (
+        "lax $[*] ? (@.type() starts with \"s\")",
+        "[\"a\",1]",
+        "(\"a\")",
+    ),
+    (
+        "lax $[*] ? (@.string() starts with \"1\")",
+        "[12,3]",
+        "(12)",
+    ),
     (
         "lax $ ? (@.a[*] starts with \"a\")",
         "{\"a\":[1,\"ab\"]}",

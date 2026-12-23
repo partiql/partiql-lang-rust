@@ -1361,19 +1361,26 @@ impl<'a, 'm> Run<'a, 'm> {
         let mut found = false;
         for &x in a {
             self.tick(1)?;
-            let s = match self.view(x).and_then(|v| tape::fast(v.as_bytes())) {
-                Some(Fast::Str(s)) => Some(s),
-                _ => None,
+            // The string is an item of a tape, or one the path computed: a `.keyvalue()` key, a `.type()` name or a
+            // `.string()` result. Only the length and the test leave the match, so that the steps can be charged.
+            let tested = if x.tag() == Tag::View {
+                match self.view(x).and_then(|v| tape::fast(v.as_bytes())) {
+                    Some(Fast::Str(s)) => Some((s.len(), s.starts_with(prefix))),
+                    _ => None,
+                }
+            } else {
+                match self.val(x, &mut Meter::new())? {
+                    Val::Str(s) => Some((s.len(), s.starts_with(prefix))),
+                    _ => None,
+                }
             };
-            match s {
+            match tested {
                 None => err = true,
-                Some(s) => {
-                    if s.len() >= prefix.len() {
+                Some((len, starts)) => {
+                    if len >= prefix.len() {
                         self.tick_bytes(prefix.len())?;
                     }
-                    if s.starts_with(prefix) {
-                        found = true;
-                    }
+                    found |= starts;
                 }
             }
             if self.strict && err {
