@@ -529,7 +529,12 @@ impl<const STRICT: bool, const N: usize, E: ExecuteEvalExpr<N>, ArgC: ArgChecker
         if STRICT && (ctx.has_errors()) {
             return Cow::Owned(Missing);
         }
-        match self.evaluate_args(bindings, ctx) {
+        let args = self.evaluate_args(bindings, ctx);
+        // An operand that failed is not an unknown: `<error> OR TRUE` must not keep a row
+        if STRICT && ctx.has_errors() {
+            return Cow::Owned(Missing);
+        }
+        match args {
             ControlFlow::Continue(args) => self.expr.evaluate(args, ctx),
             ControlFlow::Break(short_circuit) => Cow::Owned(short_circuit),
         }
