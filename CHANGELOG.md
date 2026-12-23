@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- Every crate now declares its minimum supported Rust version, 1.88.0. CI checks the workspace builds with it.
 - partiql-json (EXPERIMENTAL): `parse` reads valid JSON text in one fast pass, and reads it again in PLK's exact order only to report an error. Rows of about 300 bytes parse about 2.7 times faster ([#910](https://github.com/partiql/partiql-lang-rust/pull/910)).
 - partiql-eval: a node `WHERE` that reads only its own variable is evaluated once per node. A two-step `COUNT(*)` from every node now also counts per middle node when that node has such a `WHERE`, and charges the work it does, so its `used()` drops ([#929](https://github.com/partiql/partiql-lang-rust/pull/929)).
 - partiql-eval: a node `WHERE` that compares properties with integer or string literals runs as a direct comparison when every node its pattern's label admits has a property of that type ([#931](https://github.com/partiql/partiql-lang-rust/pull/931)).

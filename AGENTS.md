@@ -143,7 +143,7 @@ The VM lives in `partiql-vm/src/`:
 
 ## Conventions
 
-- MSRV: Rust 1.86.0
+- MSRV: Rust 1.88.0
 - All crates use `#![deny(rust_2018_idioms)]` and `#![deny(clippy::all)]`.
 - The logical plan is a DAG: nodes are `OpId`, edges are flows `(src, dst, branch)`.
 - `EvaluationMode::Permissive` vs `Strict` controls runtime error handling (coerce-to-MISSING vs error).

@@ -105,6 +105,33 @@ jobs:
       - name: Cargo Test of experimental features (partiql-catalog typed module)
         run: cargo test --verbose -p partiql-catalog --features experimental
 
+  # The workspace builds with its minimum supported Rust version, `rust-version` in the root Cargo.toml. Cargo.lock is
+  # not committed, so the job resolves dependency versions that support that Rust before it builds.
+  msrv:
+    name: MSRV build check
+    runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      contents: read
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Read the MSRV
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - name: Rust Toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - name: Resolve dependencies for the MSRV
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: cargo generate-lockfile
+      - name: Cargo Check
+        run: cargo check --workspace --all-features --all-targets
+
   # On wasm32 `usize` has 32 bits, so this checks the graph code's checked arithmetic and the
   # playground target. wasm32-unknown-unknown builds the graph crates; wasm32-wasip1 runs the
   # graph tests under a pinned wasmtime, with the workspace mapped in for insta snapshots.

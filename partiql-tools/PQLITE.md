@@ -333,7 +333,7 @@ pqlite starts with a `CREATE TABLE _tables` bootstrap command in v1.pql. This is
 
 Prerequisites:
 
-- Rust toolchain (MSRV 1.86.0 per AGENTS.md)
+- Rust toolchain (MSRV 1.88.0 per AGENTS.md)
 - git submodules initialized: `git submodule update --init --recursive` (for conformance tests)
 
 ```bash
