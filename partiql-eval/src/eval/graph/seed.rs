@@ -2,9 +2,10 @@
 //!
 //! A head whose only WHERE is one equality between a read of the head's own variable and an
 //! integer or string literal, as in `(a WHERE a.id = 5)` or `(a WHERE ELEMENT_ID(a) = 'n5')`,
-//! need not test every node. The second such head over a graph in one plan evaluates the read
-//! once per node, in a context that notes errors instead of recording them, and keeps the
-//! nodes by the value read. Later heads look the literal up.
+//! need not test every node. The second such head over a graph value, in any plan, evaluates
+//! the read once per node, in a context that notes errors instead of recording them, and keeps
+//! the nodes by the value read. Later heads look the literal up. The indexes are kept with the
+//! graph value ([`SimpleGraph::derived`]), so a new plan over the same graph uses them.
 //!
 //! The index is used only when it is exact: every read gave NULL, MISSING (in permissive mode
 //! only) or a value of the literal's kind, and none raised an error. Then the WHERE is true
@@ -22,9 +23,28 @@ use partiql_value::{BindingsName, GNodeId, SimpleGraph, Value};
 use rustc_hash::FxHashMap;
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::fmt::{Debug, Formatter};
-use std::rc::{Rc, Weak};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, PoisonError};
+use unicase::UniCase;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// How many seed indexes this thread built, exact or not.
+    static BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many seed indexes this thread built, exact or not.
+#[cfg(feature = "test-support")]
+pub(crate) fn builds() -> usize {
+    BUILDS.with(Cell::get)
+}
+
+fn count_build() {
+    #[cfg(any(test, feature = "test-support"))]
+    BUILDS.with(|b| b.set(b.get() + 1));
+}
 
 /// A literal a seed looks up: an integer or a string. Only these are kept, because equal
 /// decimals, floats and integers would need PartiQL's numeric equality in the key.
@@ -59,12 +79,53 @@ enum KeyKind {
 }
 
 /// What a seed reads from the head's node. Seeds with the same read share one index.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Two reads are equal when they read the same values: a case-insensitive name equals another
+/// that folds to the same case, as name lookup compares them, so `a.NAME` and `a.name` share
+/// one index. A case-sensitive name equals only the same name read case-sensitively.
+#[derive(Debug, Clone)]
 pub(crate) enum SeedRead {
     /// `v.key`.
     Property(BindingsName<'static>),
     /// `ELEMENT_ID(v)`.
     ElementId,
+}
+
+impl PartialEq for SeedRead {
+    fn eq(&self, other: &Self) -> bool {
+        use BindingsName::{CaseInsensitive, CaseSensitive};
+        match (self, other) {
+            (SeedRead::ElementId, SeedRead::ElementId) => true,
+            (SeedRead::Property(CaseSensitive(a)), SeedRead::Property(CaseSensitive(b))) => a == b,
+            (SeedRead::Property(CaseInsensitive(a)), SeedRead::Property(CaseInsensitive(b))) => {
+                UniCase::new(a.as_ref()) == UniCase::new(b.as_ref())
+            }
+            (SeedRead::Property(a), SeedRead::Property(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SeedRead {}
+
+impl Hash for SeedRead {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            SeedRead::ElementId => 0u8.hash(state),
+            SeedRead::Property(BindingsName::CaseSensitive(name)) => {
+                1u8.hash(state);
+                name.hash(state);
+            }
+            SeedRead::Property(BindingsName::CaseInsensitive(name)) => {
+                2u8.hash(state);
+                UniCase::new(name.as_ref()).hash(state);
+            }
+            SeedRead::Property(name) => {
+                3u8.hash(state);
+                name.hash(state);
+            }
+        }
+    }
 }
 
 /// The seed one WHERE allows: `filter` is `var`'s `read` equal to `key`.
@@ -122,6 +183,7 @@ impl SeedIndex {
         ctx: &dyn EvalContext,
         read_node: impl Fn(GNodeId, &dyn EvalContext) -> Value,
     ) -> Option<SeedIndex> {
+        count_build();
         let quiet = QuietContext {
             inner: ctx,
             noted: Cell::new(false),
@@ -151,42 +213,41 @@ impl SeedIndex {
     }
 }
 
-/// The seed indexes of the last graph a match ran over, by read. A match keeps one, so each
-/// index is built at most once per graph value and plan.
+/// The most reads whose indexes one graph value keeps in one mode. A read past it scans, and
+/// keeps nothing. Each index holds at most one entry per node, so a graph value keeps at most
+/// this many node-sized indexes per mode, freed with the value.
+pub(crate) const MAX_SEED_READS: usize = 16;
+
+/// The seed indexes of one graph value, by mode and read. They are kept with the graph value
+/// ([`SimpleGraph::derived`]), so each index is built at most once per graph value, read and
+/// mode, and every plan over the value shares it. A graph never changes, and a read is
+/// evaluated with only the head bound, so an index does not depend on the plan that built it.
 ///
 /// The first head that asks for a read over a graph gets no index and scans, and the second
-/// builds it. Building costs about one scan, so a plan that runs once, or a graph that one
-/// plan sees once, pays nothing extra.
-///
-/// It keeps the graph by a weak reference and compares it by pointer, so it never keeps a graph
-/// alive, and a graph dropped and another allocated at its address does not reuse its indexes.
-/// The indexes of a dropped graph stay until the match asks about another graph, or the plan is
-/// dropped: at most one graph's indexes per match.
+/// builds it. Building costs about one scan, so a graph that is matched once pays nothing
+/// extra. At most [`MAX_SEED_READS`] reads per mode get a slot, asked or built.
 #[derive(Default)]
-pub(crate) struct SeedCache {
-    last: RefCell<Option<SeedEntry>>,
+pub(crate) struct SeedIndexes {
+    slots: Mutex<ModeSlots>,
 }
 
-/// Prints the state of each read's slot, not the indexes, so a plan's `Debug` output and
-/// `to_dot_graph()` stay small after a run that builds one.
-impl Debug for SeedCache {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let mut slots = f.debug_map();
-        if let Ok(last) = self.last.try_borrow() {
-            for (read, slot) in last.iter().flat_map(|(_, slots)| slots) {
-                let state = match slot {
-                    SeedSlot::Asked => "asked",
-                    SeedSlot::Built(Some(_)) => "built",
-                    SeedSlot::Built(None) => "not exact",
-                };
-                slots.entry(read, &state);
-            }
+/// The slots of each mode. A MISSING read makes an index not exact in strict mode only, so
+/// the two modes do not share indexes.
+#[derive(Default)]
+struct ModeSlots {
+    permissive: FxHashMap<SeedRead, SeedSlot>,
+    strict: FxHashMap<SeedRead, SeedSlot>,
+}
+
+impl ModeSlots {
+    fn of(&mut self, strict: bool) -> &mut FxHashMap<SeedRead, SeedSlot> {
+        if strict {
+            &mut self.strict
+        } else {
+            &mut self.permissive
         }
-        slots.finish()
     }
 }
-
-type SeedEntry = (Weak<SimpleGraph>, FxHashMap<SeedRead, SeedSlot>);
 
 /// The index of one read over one graph.
 #[derive(Debug)]
@@ -194,41 +255,41 @@ enum SeedSlot {
     /// Asked for once; the next ask builds it.
     Asked,
     /// Built: `None` when the index is not exact.
-    Built(Option<Rc<SeedIndex>>),
+    Built(Option<Arc<SeedIndex>>),
 }
 
-impl SeedCache {
+impl SeedIndexes {
     /// The index of `hint`'s read over `graph`, built the second time it is asked for, or
     /// `None` to scan. `read_node` evaluates the read for one node.
     pub(crate) fn index(
-        &self,
-        graph: &Rc<SimpleGraph>,
+        graph: &SimpleGraph,
         hint: &SeedHint,
         strict: bool,
         ctx: &dyn EvalContext,
         read_node: impl Fn(GNodeId, &dyn EvalContext) -> Value,
-    ) -> Option<Rc<SeedIndex>> {
-        let mut last = self.last.borrow_mut();
-        let same = last
-            .as_ref()
-            .is_some_and(|(weak, _)| weak.upgrade().is_some_and(|g| Rc::ptr_eq(&g, graph)));
-        if !same {
-            *last = Some((Rc::downgrade(graph), FxHashMap::default()));
-        }
-        let (_, slots) = last.as_mut()?;
-        match slots.get_mut(&hint.read) {
-            None => {
-                slots.insert(hint.read.clone(), SeedSlot::Asked);
-                None
-            }
-            Some(SeedSlot::Built(index)) => index.clone(),
-            Some(slot @ SeedSlot::Asked) => {
-                let index =
-                    SeedIndex::build(graph.topology().nodes(), strict, ctx, read_node).map(Rc::new);
-                *slot = SeedSlot::Built(index.clone());
-                index
+    ) -> Option<Arc<SeedIndex>> {
+        let indexes = graph.derived::<SeedIndexes>();
+        {
+            let mut slots = indexes.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            let slots = slots.of(strict);
+            match slots.get(&hint.read) {
+                None if slots.len() >= MAX_SEED_READS => return None,
+                None => {
+                    slots.insert(hint.read.clone(), SeedSlot::Asked);
+                    return None;
+                }
+                Some(SeedSlot::Built(index)) => return index.clone(),
+                Some(SeedSlot::Asked) => {}
             }
         }
+        // Built with the lock released, since the read is a PartiQL expression.
+        let index =
+            SeedIndex::build(graph.topology().nodes(), strict, ctx, read_node).map(Arc::new);
+        let mut slots = indexes.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots
+            .of(strict)
+            .insert(hint.read.clone(), SeedSlot::Built(index.clone()));
+        index
     }
 }
 
@@ -348,79 +409,151 @@ mod tests {
         assert_eq!(none.lookup(&SeedKey::Int(1)), Some(&[][..]));
     }
 
-    #[test]
-    fn a_cache_builds_an_index_on_the_second_ask_and_keeps_it() {
-        let graph = Rc::new(
-            GraphBuilder::new()
-                .node("a", Vec::<String>::new(), None)
-                .node("b", Vec::<String>::new(), None)
-                .build()
-                .expect("graph"),
-        );
-        let hint = SeedHint {
+    fn element_id_hint(key: i64) -> SeedHint {
+        SeedHint {
             filter: FilterId(0),
             var: BindingsName::CaseSensitive("x".into()),
             read: SeedRead::ElementId,
             expr: Box::new(EvalLitExpr {
                 val: Value::Missing,
             }),
-            key: SeedKey::Int(1),
-        };
-        let cache = SeedCache::default();
+            key: SeedKey::Int(key),
+        }
+    }
+
+    fn graph_of(n: u32) -> SimpleGraph {
+        let mut g = GraphBuilder::new();
+        for i in 0..n {
+            g = g.node(format!("n{i}"), Vec::<String>::new(), None);
+        }
+        g.build().expect("graph")
+    }
+
+    #[test]
+    fn an_index_is_built_on_the_second_ask_and_kept_with_the_graph() {
+        let graph = graph_of(2);
+        let hint = element_id_hint(1);
         let reads = Cell::new(0);
-        let ask = || {
-            cache.index(&graph, &hint, false, &ctx(), |node, _| {
+        let ask = |strict| {
+            SeedIndexes::index(&graph, &hint, strict, &ctx(), |node, _| {
                 reads.set(reads.get() + 1);
                 Value::from(node.index() as i64)
             })
         };
-        assert!(ask().is_none());
+        assert!(ask(false).is_none());
         assert_eq!(reads.get(), 0);
-        let index = ask().expect("built");
+        let index = ask(false).expect("built");
         assert_eq!(index.lookup(&SeedKey::Int(1)), Some(&[GNodeId::new(1)][..]));
         assert_eq!(reads.get(), 2);
-        assert!(ask().is_some());
+        // Any later ask, from this plan or another, gets the same index.
+        assert!(Arc::ptr_eq(&ask(false).expect("kept"), &index));
         assert_eq!(reads.get(), 2);
+        // Strict mode has its own index, since MISSING makes one not exact there.
+        assert!(ask(true).is_none());
+        assert!(ask(true).is_some());
+        assert_eq!(reads.get(), 4);
     }
 
     #[test]
-    fn a_cache_starts_over_for_another_graph() {
-        let graph = |n: u32| {
-            let mut g = GraphBuilder::new();
-            for i in 0..n {
-                g = g.node(format!("n{i}"), Vec::<String>::new(), None);
-            }
-            Rc::new(g.build().expect("graph"))
-        };
-        let (a, b) = (graph(2), graph(3));
-        let hint = SeedHint {
-            filter: FilterId(0),
-            var: BindingsName::CaseSensitive("x".into()),
-            read: SeedRead::ElementId,
-            expr: Box::new(EvalLitExpr {
-                val: Value::Missing,
-            }),
-            key: SeedKey::Int(2),
-        };
-        let cache = SeedCache::default();
-        let ask = |g: &Rc<SimpleGraph>| {
-            cache.index(g, &hint, false, &ctx(), |node, _| {
+    fn each_graph_value_has_its_own_indexes() {
+        let (a, b) = (graph_of(2), graph_of(3));
+        let hint = element_id_hint(2);
+        let ask = |g: &SimpleGraph| {
+            SeedIndexes::index(g, &hint, false, &ctx(), |node, _| {
                 Value::from(node.index() as i64)
             })
         };
         assert!(ask(&a).is_none());
         let index = ask(&a).expect("built over a");
         assert_eq!(index.lookup(&SeedKey::Int(2)), Some(&[][..]));
-        // Another graph starts at the first ask again, and gets its own index.
+        // Another graph starts at the first ask, and gets its own index.
         assert!(ask(&b).is_none());
         let index = ask(&b).expect("built over b");
         assert_eq!(index.lookup(&SeedKey::Int(2)), Some(&[GNodeId::new(2)][..]));
-        // Back to the first graph: its index was dropped, so it starts over too.
-        assert!(ask(&a).is_none());
+        // The first graph keeps its index.
         assert_eq!(
-            ask(&a).expect("built over a").lookup(&SeedKey::Int(2)),
+            ask(&a).expect("kept over a").lookup(&SeedKey::Int(2)),
             Some(&[][..])
         );
+    }
+
+    fn property_hint(name: BindingsName<'static>) -> SeedHint {
+        SeedHint {
+            read: SeedRead::Property(name),
+            ..element_id_hint(1)
+        }
+    }
+
+    #[test]
+    fn case_variants_of_an_insensitive_name_share_one_index() {
+        let graph = graph_of(2);
+        let builds = Cell::new(0);
+        let ask = |name: BindingsName<'static>| {
+            SeedIndexes::index(&graph, &property_hint(name), false, &ctx(), |node, _| {
+                if node.index() == 0 {
+                    builds.set(builds.get() + 1);
+                }
+                Value::from(node.index() as i64)
+            })
+        };
+        let insensitive = |s: &'static str| BindingsName::CaseInsensitive(s.into());
+        assert!(ask(insensitive("name")).is_none());
+        assert!(ask(insensitive("NAME")).is_some());
+        assert!(ask(insensitive("nAmE")).is_some());
+        assert_eq!(builds.get(), 1);
+        // A case-sensitive name reads only that name, so it has its own index.
+        assert!(ask(BindingsName::CaseSensitive("NAME".into())).is_none());
+        assert!(ask(BindingsName::CaseSensitive("NAME".into())).is_some());
+        assert_eq!(builds.get(), 2);
+    }
+
+    #[test]
+    fn a_graph_keeps_at_most_max_seed_reads_per_mode() {
+        let graph = graph_of(2);
+        let reads = Cell::new(0);
+        let ask = |i: usize, strict: bool| {
+            let name = BindingsName::CaseSensitive(format!("p{i}").into());
+            SeedIndexes::index(&graph, &property_hint(name), strict, &ctx(), |_, _| {
+                reads.set(reads.get() + 1);
+                Value::from(1)
+            })
+        };
+        for i in 0..MAX_SEED_READS + 4 {
+            assert!(ask(i, false).is_none());
+            let built = ask(i, false);
+            assert_eq!(built.is_some(), i < MAX_SEED_READS, "read {i}");
+        }
+        // Only the first MAX_SEED_READS reads built an index, over 2 nodes each.
+        assert_eq!(reads.get(), 2 * MAX_SEED_READS);
+        let indexes = graph.derived::<SeedIndexes>();
+        let mut slots = indexes.slots.lock().expect("lock");
+        assert_eq!(slots.of(false).len(), MAX_SEED_READS);
+        // The bound is per mode: strict mode still has room.
+        assert!(slots.of(true).is_empty());
+        drop(slots);
+        assert!(ask(0, true).is_none());
+        assert!(ask(0, true).is_some());
+    }
+
+    #[test]
+    fn graphs_that_share_a_topology_do_not_share_indexes() {
+        // The same nodes with other payloads, which a property read would read. This read
+        // ignores payloads, so only the slots tell the two graphs apart.
+        let a = graph_of(2);
+        let b = SimpleGraph::try_from_parts(
+            a.topology().clone(),
+            vec![Some(Value::from(1)), None].into_boxed_slice(),
+        )
+        .expect("graph");
+        let hint = element_id_hint(1);
+        let ask = |g: &SimpleGraph| {
+            SeedIndexes::index(g, &hint, false, &ctx(), |node, _| {
+                Value::from(node.index() as i64)
+            })
+        };
+        assert!(ask(&a).is_none());
+        assert!(ask(&a).is_some());
+        assert!(ask(&b).is_none(), "b asks for the first time");
     }
 
     #[test]

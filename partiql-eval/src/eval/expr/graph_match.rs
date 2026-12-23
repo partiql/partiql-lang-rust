@@ -4,7 +4,7 @@ use crate::eval::graph::binding::MatchBindings;
 use crate::eval::graph::evaluator::GraphEvaluator;
 use crate::eval::graph::host::{EvalHost, KeptTests, NodeWheres};
 use crate::eval::graph::kernel::{KernelCache, KernelHint};
-use crate::eval::graph::seed::{SeedCache, SeedHint};
+use crate::eval::graph::seed::SeedHint;
 use crate::eval::graph::simple_graph::engine::SimpleGraphEngine;
 
 use crate::eval::graph::plan::PathPatternMatch;
@@ -135,7 +135,6 @@ impl EvalGraphMatch {
             paths: self.paths,
             output: self.output,
             seeds: self.seeds,
-            seed_cache: SeedCache::default(),
             node_wheres: self.node_wheres,
             kernels: self.kernels,
             kernel_cache: KernelCache::default(),
@@ -197,9 +196,9 @@ struct BoundGraphMatch<const STRICT: bool> {
     declared: Vec<String>,
     paths: Vec<(usize, usize)>,
     output: GraphOutput,
+    /// The WHERE clauses that can seed a path's head. Their indexes are kept with each graph
+    /// value, so every plan over it shares them.
     seeds: Vec<SeedHint>,
-    /// The seed indexes of the last graph, built once per graph value.
-    seed_cache: SeedCache,
     node_wheres: NodeWheres,
     kernels: Vec<KernelHint>,
     /// The kernels proven over the last graph, checked once per graph value.
@@ -262,7 +261,6 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
             outer: bindings,
             ctx,
             seeds: &self.seeds,
-            seed_cache: &self.seed_cache,
             strict: STRICT,
             node_wheres: &self.node_wheres,
             kept: KeptTests::default(),

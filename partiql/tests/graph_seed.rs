@@ -3,6 +3,7 @@
 
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::eval::EvalPlan;
+use partiql_eval::graph_test_support::seed_index_builds;
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Value};
 
@@ -187,6 +188,7 @@ fn a_seeded_head_in_strict_mode_raises_the_scans_errors() {
     });
     let query = count("(a WHERE a.id = 3) -[:E]-> (b)", "1 AS k");
     let (strict_plan, _) = plan(&query, true);
+    let before = seed_index_builds();
     for _ in 0..3 {
         let (strict, _) = run(&strict_plan, &g, usize::MAX);
         let errors = strict.expect_err("strict mode raises an error");
@@ -197,12 +199,9 @@ fn a_seeded_head_in_strict_mode_raises_the_scans_errors() {
             "{errors:?}"
         );
     }
-    // In strict mode node 7's missing `id` makes the index not exact, so the head scans.
-    assert!(
-        strict_plan.to_dot_graph().contains("not exact"),
-        "{}",
-        strict_plan.to_dot_graph()
-    );
+    // In strict mode node 7's missing `id` makes the index not exact, so the head scans. The
+    // second run built it, and the third did not build it again.
+    assert_eq!(seed_index_builds() - before, 1);
     let (permissive_plan, _) = plan(&query, false);
     let (first, _) = run(&permissive_plan, &g, usize::MAX);
     assert!(first.is_ok(), "{first:?}");
@@ -210,12 +209,36 @@ fn a_seeded_head_in_strict_mode_raises_the_scans_errors() {
         assert_eq!(run(&permissive_plan, &g, usize::MAX).0, first);
     }
     // In permissive mode the missing `id` is left out of an exact index, and the later runs
-    // give the first run's count.
-    assert!(
-        permissive_plan.to_dot_graph().contains("built"),
-        "{}",
-        permissive_plan.to_dot_graph()
-    );
+    // give the first run's count. Permissive mode has its own index.
+    assert_eq!(seed_index_builds() - before, 2);
+}
+
+#[test]
+fn a_new_plan_uses_the_index_an_earlier_plan_built() {
+    let g = clean_graph();
+    let other = clean_graph();
+    let query = count("(a WHERE a.id = 3) -[:E]-> (m) -[:E]-> (b)", "1 AS k");
+    let before = seed_index_builds();
+    let (first, _) = plan(&query, false);
+    let (expected, used) = run(&first, &g, usize::MAX);
+    assert!(expected.is_ok(), "{expected:?}");
+    // The second ask over `g` builds the index.
+    assert_eq!(run(&first, &g, usize::MAX), (expected.clone(), used));
+    assert_eq!(seed_index_builds() - before, 1);
+    // Every new plan over `g` uses it, with the same result and work, and builds nothing.
+    for _ in 0..3 {
+        let (fresh, _) = plan(&query, false);
+        assert_eq!(run(&fresh, &g, usize::MAX), (expected.clone(), used));
+        // Another query with the same read shares the index too.
+        let (fresh, _) = plan(&count("(a WHERE a.id = 3)", "1 AS k"), false);
+        assert!(run(&fresh, &g, usize::MAX).0.is_ok());
+    }
+    assert_eq!(seed_index_builds() - before, 1);
+    // An equal graph value of its own has its own index.
+    let (fresh, _) = plan(&query, false);
+    assert_eq!(run(&fresh, &other, usize::MAX), (expected.clone(), used));
+    assert_eq!(run(&fresh, &other, usize::MAX), (expected, used));
+    assert_eq!(seed_index_builds() - before, 2);
 }
 
 #[test]
