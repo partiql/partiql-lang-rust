@@ -1,4 +1,5 @@
 use crate::error::EvaluationError;
+use partiql_json::JsonError;
 
 use crate::eval::expr::{BindError, EvalExpr};
 use crate::eval::EvalContext;
@@ -115,7 +116,7 @@ pub(crate) trait ExecuteEvalExpr<const N: usize>: Debug {
 ///
 /// Analogous to [`ControlFlow`], but with additional states to handle strict error reporting and
 /// `NULL`/`MISSING` propagation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ArgCheckControlFlow<B, C, R = B> {
     /// Continue checking args; This arg is a `C`
     Continue(C),
@@ -125,6 +126,9 @@ pub(crate) enum ArgCheckControlFlow<B, C, R = B> {
     ErrorOrShortCircuit(B),
     /// Continue checking args, but propagate a `R` rather than executing the function
     Propagate(R),
+    /// Immediately give MISSING, and record the error in strict mode, or in both modes when it is fatal. For an
+    /// operator PLK 1.9.0 has no overload for on a value of type JSON.
+    Refuse(JsonError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -227,6 +231,39 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
                 }
             }
         }
+    }
+}
+
+/// Which operands of an operator PLK 1.9.0 has no overload for on a value of type JSON, for
+/// [`JsonRefusingArgChecker`].
+pub(crate) trait JsonOperands: Debug {
+    /// PLK's name for the operator, such as `concat`.
+    const FUNCTION: &'static str;
+    /// Whether an operand of the expected type `typ` may not be a value of type JSON.
+    fn refuses(typ: &PartiqlShape) -> bool;
+}
+
+/// An [`ArgChecker`] that gives FUNCTION_TYPE_MISMATCH for a value of type JSON where `J` says so, before any NULL
+/// or MISSING rule, as PLK 1.9.0's dispatch does: `NULL || JSON('1')` is MISSING. Any other argument goes to
+/// `Inner`.
+#[derive(Debug)]
+pub(crate) struct JsonRefusingArgChecker<Inner: ArgChecker, J: JsonOperands> {
+    marker: PhantomData<(Inner, J)>,
+}
+
+impl<Inner: ArgChecker, J: JsonOperands> ArgChecker for JsonRefusingArgChecker<Inner, J> {
+    fn arg_check<'a>(
+        typ: &PartiqlShape,
+        arg: Cow<'a, Value>,
+    ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
+        if matches!(arg.as_ref(), Value::Json(_)) && J::refuses(typ) {
+            return ArgCheckControlFlow::Refuse(JsonError::undefined_function(J::FUNCTION));
+        }
+        Inner::arg_check(typ, arg)
+    }
+
+    fn validate_args(args: Vec<Cow<'_, Value>>) -> Result<Vec<Cow<'_, Value>>, ArgValidateError> {
+        Inner::validate_args(args)
     }
 }
 
@@ -388,6 +425,12 @@ where
                 };
             }
             ArgCheckControlFlow::ShortCircuit(v) => return ControlFlow::Break(v),
+            ArgCheckControlFlow::Refuse(e) => {
+                if STRICT || e.is_fatal() {
+                    ctx.add_error(EvaluationError::Json(e));
+                }
+                return ControlFlow::Break(Missing);
+            }
             ArgCheckControlFlow::ErrorOrShortCircuit(v) => {
                 if STRICT {
                     let arg_end = args.len();

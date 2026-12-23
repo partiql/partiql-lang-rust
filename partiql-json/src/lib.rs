@@ -79,7 +79,7 @@ mod utf16;
 mod write;
 
 pub use cast::SqlJsonType;
-pub use error::{InvalidTextReason, JsonError, JsonErrorCode, JsonLimit};
+pub use error::{feature, InvalidTextReason, JsonError, JsonErrorCode, JsonLimit};
 pub use parse::{parse, parse_utf8, JsonTextParser};
 pub use write::write;
 

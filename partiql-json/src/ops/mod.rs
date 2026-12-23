@@ -28,8 +28,9 @@
 mod run;
 
 pub use run::{
-    json_exists, json_query, json_value, ExistsOutcome, JsonOpSite, JsonOut, JsonQueryOptions,
-    JsonValueOptions, OpCx, OpScratch, PassingSpec, QueryOutcome, SqlIn, ValueOutcome,
+    json_exists, json_query, json_value, today_utc, ClockDate, ExistsOutcome, JsonOpSite, JsonOut,
+    JsonQueryOptions, JsonValueOptions, OpCx, OpScratch, PassingSpec, QueryOutcome, SqlIn,
+    ValueOutcome, UNUSED_DATE,
 };
 
 /// The wrapper clause of `JSON_QUERY`. With no clause, it is [`JsonWrapper::Without`].

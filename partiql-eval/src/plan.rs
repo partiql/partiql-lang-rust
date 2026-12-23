@@ -464,9 +464,15 @@ impl<'c> EvaluatorPlanner<'c> {
                     BagOperator::Union => self.err_nyi("BagOperator::Union"),
                     BagOperator::Intersect => self.err_nyi("BagOperator::Intersect"),
                     BagOperator::Except => self.err_nyi("BagOperator::Except"),
-                    BagOperator::OuterUnion => Box::new(EvalOuterUnion::new(setq)),
-                    BagOperator::OuterIntersect => Box::new(EvalOuterIntersect::new(setq)),
-                    BagOperator::OuterExcept => Box::new(EvalOuterExcept::new(setq)),
+                    BagOperator::OuterUnion => {
+                        Box::new(EvalOuterUnion::new(setq).with_strict(STRICT))
+                    }
+                    BagOperator::OuterIntersect => {
+                        Box::new(EvalOuterIntersect::new(setq).with_strict(STRICT))
+                    }
+                    BagOperator::OuterExcept => {
+                        Box::new(EvalOuterExcept::new(setq).with_strict(STRICT))
+                    }
                     _ => self.err_nyi("bag operator"),
                 }
             }
@@ -610,17 +616,14 @@ impl<'c> EvaluatorPlanner<'c> {
             JsonExpr::Value(v) => {
                 let default = |on: &logical::JsonValueOn| match on {
                     logical::JsonValueOn::Default(lit) => match plan_lit(lit) {
-                        // A CHAR(n) default is kept unpadded in the plan: pad it once here.
-                        Ok(Value::String(s)) => match v.returning {
-                            logical::SqlJsonType::Char(n) => {
-                                let n = usize::try_from(n).unwrap_or(usize::MAX);
-                                let count = s.chars().count();
-                                let mut s = *s;
-                                s.extend(std::iter::repeat_n(' ', n.saturating_sub(count)));
-                                Ok(Value::from(s))
+                        // A CHAR(n) default is kept unpadded in the plan: pad it once here, with the bound
+                        // `padded_default` checks.
+                        Ok(Value::String(s)) => {
+                            match partiql_json::cast::padded_default(*s, &v.returning) {
+                                Ok(s) => Ok(Value::from(s)),
+                                Err(e) => Err(PlanningError::IllegalState(e.to_string())),
                             }
-                            _ => Ok(Value::String(s)),
-                        },
+                        }
                         other => other,
                     },
                     _ => Ok(Value::Null),
@@ -969,6 +972,7 @@ impl<'c> EvaluatorPlanner<'c> {
                         expr: self.plan_value::<{ STRICT }>(c.expr.as_ref()),
                         as_type: c.as_type.clone(),
                         strict: STRICT,
+                        json_input: c.json_input,
                     }) as Box<dyn EvalExpr>),
                 )
             }

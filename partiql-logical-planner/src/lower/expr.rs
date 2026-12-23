@@ -8,6 +8,7 @@ use partiql_ast::ast::{
 use partiql_ast_passes::error::AstTransformError;
 use partiql_ast_passes::graph::{analyze_graph_match, element_call_outside_graph_table, GraphForm};
 use partiql_catalog::call_defs::{CallArgument, CallDef};
+use partiql_json::{feature, JsonErrorCode};
 use partiql_logical as logical;
 use partiql_logical::AggFunc::{AggAny, AggAvg, AggCount, AggEvery, AggMax, AggMin, AggSum};
 use partiql_logical::{
@@ -269,6 +270,24 @@ impl Lowerer<'_> {
 
     fn lower_path(&mut self, path: &Path, cx: Cx<'_>) -> Result<ValueExpr> {
         let root = self.lower_expr(&path.root, cx)?;
+        self.lower_path_steps(root, path, cx)
+    }
+
+    /// The steps of `path` after its root, already lowered to `root`. A step on a root lowering knows has type
+    /// JSON is a compile error, whatever the step (`j.a`, `j['a']`, `j[0]`, `j[*]` or `j.*`), as in PLK 1.9.0
+    /// (`PlanTyper.kt:1385`, `:1431`, `:1486`, `:694`). SQL:2023's simplified accessor (§6.36) would give these a
+    /// meaning, and PLK doesn't implement it yet, so PLR refuses them too, an SQL NULL of type JSON included.
+    pub(super) fn lower_path_steps(
+        &mut self,
+        root: ValueExpr,
+        path: &Path,
+        cx: Cx<'_>,
+    ) -> Result<ValueExpr> {
+        if json::is_known_json(&root) {
+            self.errors
+                .push(json::refuse_known_json("path step", feature::PATH_STEP));
+            return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
+        }
         let mut steps = Vec::with_capacity(path.steps.len());
         for step in &path.steps {
             let step = match step {
@@ -395,7 +414,23 @@ impl Lowerer<'_> {
             self.errors.push(AstTransformError::Unknown(why));
             return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
         }
+        // `CAST(x AS JSON)` fails at compile time with INTERNAL_ERROR in PLK 1.9.0, for every `x`
+        // (`RexConverter.kt:1498`). The RFC allows `CAST(j AS JSON)` and `CAST(NULL AS JSON)`, but PLR follows PLK
+        // until PLK implements them, and keeps PLK's error code.
+        if cast::is_json(target) {
+            self.errors.push(AstTransformError::Json {
+                operator: "CAST",
+                code: JsonErrorCode::InternalError,
+                message: "CAST to JSON is not supported".to_string(),
+            });
+            return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
+        }
         Ok(match cast::target(target) {
+            // PLK 1.9.0 has no cast from JSON, so a cast whose operand has type JSON at compile time is
+            // UNDEFINED_CAST on every row (`CastExpr::json_input`).
+            Ok(as_type) if json::is_known_json(&expr) => {
+                ValueExpr::CastExpr(CastExpr::of_json(Box::new(expr), as_type))
+            }
             Ok(as_type) => ValueExpr::CastExpr(CastExpr::new(Box::new(expr), as_type)),
             Err(what) => {
                 self.errors.push(AstTransformError::NotYetImplemented(what));

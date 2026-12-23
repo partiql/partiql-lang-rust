@@ -44,6 +44,20 @@ fn is_valid_length(n: u32) -> bool {
     (1..=MAX_CHAR_LENGTH).contains(&n)
 }
 
+/// Whether the target `arg` is `JSON`, as one unquoted name.
+pub(super) fn is_json(arg: &CallArg) -> bool {
+    let named =
+        |name: &ast::SymbolPrimitive| is_regular(name) && name.value.eq_ignore_ascii_case("json");
+    match arg {
+        CallArg::Named(n) => matches!(&*n.value, Expr::VarRef(v) if named(&v.node.name)),
+        CallArg::NamedType(n) => matches!(
+            &n.ty,
+            ast::Type::CustomType(c) if matches!(c.parts.as_slice(), [CustomTypePart::Name(name)] if named(name))
+        ),
+        _ => false,
+    }
+}
+
 /// Whether `arg` is the `AS <target>` argument of a `CAST`.
 pub(super) fn is_target(arg: &CallArg) -> bool {
     match arg {

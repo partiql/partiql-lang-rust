@@ -722,8 +722,8 @@ pub enum JsonExpr {
 /// give MISSING in permissive mode and an error in strict mode. A limit of the JSON text parser and a feature it
 /// doesn't support are errors in both modes.
 ///
-/// A path step on the result, as in `JSON('{"a": 1}').a`, gives MISSING with no error for now, in both modes.
-/// PLK 1.9.0 refuses it with FEATURE_NOT_SUPPORTED, and PLR will too.
+/// A path step on the result, as in `JSON('{"a": 1}').a`, is FEATURE_NOT_SUPPORTED, as in PLK 1.9.0: a compile
+/// error, since lowering knows the type.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
@@ -1013,12 +1013,32 @@ pub struct IsTypeExpr {
 pub struct CastExpr {
     pub expr: Box<ValueExpr>,
     pub as_type: Type,
+    /// Whether lowering knows that `expr` has type JSON (EXPERIMENTAL). PLK 1.9.0 has no cast from JSON, and when the
+    /// type is known at compile time it replaces the whole cast (`CastTable`). So an engine doesn't evaluate `expr`,
+    /// and the cast is UNDEFINED_CAST on every row, an SQL NULL of type JSON included: MISSING in permissive mode and
+    /// an error in strict mode. Build such a cast with [`CastExpr::of_json`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub json_input: bool,
 }
 
 impl CastExpr {
     /// The cast of `expr` to `as_type`.
     pub fn new(expr: Box<ValueExpr>, as_type: Type) -> Self {
-        CastExpr { expr, as_type }
+        CastExpr {
+            expr,
+            as_type,
+            json_input: false,
+        }
+    }
+
+    /// The cast of `expr`, which has type JSON at compile time, to `as_type` (EXPERIMENTAL): see
+    /// [`CastExpr::json_input`].
+    pub fn of_json(expr: Box<ValueExpr>, as_type: Type) -> Self {
+        CastExpr {
+            expr,
+            as_type,
+            json_input: true,
+        }
     }
 }
 

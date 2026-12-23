@@ -394,6 +394,26 @@ impl Known {
     }
 }
 
+/// Whether lowering knows that `expr` has type JSON, as [`known_type`] does.
+pub(super) fn is_known_json(expr: &ValueExpr) -> bool {
+    known_type(expr) == Some(Known::Json)
+}
+
+/// The compile error for `feature` on a value lowering knows has type JSON: FEATURE_NOT_SUPPORTED, with PLK
+/// 1.9.0's feature name from [`partiql_json::feature`] (`PlanTyper.kt:136-142`). `operator` names the form, such as
+/// `path step`. A value whose type is known only at runtime gets the same refusal from the engine, fatal in both
+/// modes, except `SELECT x.*`.
+pub(super) fn refuse_known_json(
+    operator: &'static str,
+    feature: &'static str,
+) -> AstTransformError {
+    AstTransformError::Json {
+        operator,
+        code: JsonErrorCode::FeatureNotSupported,
+        message: feature.to_string(),
+    }
+}
+
 /// The type of `expr`, where lowering knows it.
 ///
 /// It is known for a literal that isn't a string, NULL or MISSING (an embedded Ion literal is checked at runtime),
@@ -756,6 +776,7 @@ mod tests {
     use assert_matches::assert_matches;
     use partiql_ast_passes::error::AstTransformError;
     use partiql_catalog::catalog::{PartiqlCatalog, SharedCatalog};
+    use partiql_json::{feature, JsonErrorCode};
     use partiql_logical::{BindingsOp, JsonExpr, LogicalPlan, ValueExpr};
 
     fn lower(text: &str) -> Result<LogicalPlan<BindingsOp>, Vec<AstTransformError>> {
@@ -865,26 +886,80 @@ mod tests {
         }
     }
 
-    // A path step after `JSON(...)` lowers. Its refusal at plan time is a later change.
+    // A path step, `UNPIVOT` and `SELECT x.*` on a value lowering knows has type JSON are compile errors with
+    // PLK's feature names. A step on a value whose type isn't known lowers, and the engine refuses it.
     #[test]
-    fn a_path_step_after_json_lowers() {
-        let plan = lower("JSON('{}').a").unwrap_or_else(|e| panic!("{e:?}"));
-        let path = plan.operators().iter().find_map(|op| match op {
-            BindingsOp::ExprQuery(q) => Some(&q.expr),
-            _ => None,
-        });
-        assert_matches!(path, Some(ValueExpr::Path(root, _)) if matches!(**root, ValueExpr::Json(_)));
+    fn steps_unpivot_and_select_star_on_known_json_are_refused() {
+        let feature_of = |text: &str| -> Vec<(&'static str, String)> {
+            errors(text)
+                .into_iter()
+                .map(|e| match e {
+                    AstTransformError::Json {
+                        operator,
+                        code: JsonErrorCode::FeatureNotSupported,
+                        message,
+                    } => (operator, message),
+                    other => panic!("{text}: {other:?}"),
+                })
+                .collect()
+        };
+        let step = ("path step", feature::PATH_STEP.to_string());
+        for text in [
+            "JSON('{}').a",
+            "JSON('[1]')[0]",
+            "JSON('[1]')[*]",
+            "JSON('{}').*",
+            "JSON(NULL).a",
+            "JSON_QUERY(JSON('[1]'), 'lax $').a",
+            "SELECT VALUE i FROM JSON('{}').a AS i",
+        ] {
+            assert_eq!(feature_of(text), [step.clone()], "{text}");
+        }
+        assert_eq!(
+            feature_of("SELECT k FROM UNPIVOT JSON('{}') AS v AT k"),
+            [("UNPIVOT", feature::UNPIVOT.to_string())]
+        );
+        assert_eq!(
+            feature_of("SELECT JSON('{}').* FROM <<1>> AS t"),
+            [("SELECT x.*", feature::SELECT_STAR.to_string())]
+        );
+        lower("SELECT VALUE x.a FROM <<JSON('{}')>> AS x").unwrap_or_else(|e| panic!("{e:?}"));
+        lower("JSON_QUERY('[1]', 'lax $').a").unwrap_or_else(|e| panic!("{e:?}"));
     }
 
-    // `CAST(x AS JSON)` is still not implemented.
+    // `CAST(x AS JSON)` is INTERNAL_ERROR for every `x`, as PLK 1.9.0's bug gives it.
     #[test]
-    fn cast_to_json_is_not_implemented() {
-        let errs = errors("CAST('{}' AS JSON)");
-        assert_matches!(
-            errs.as_slice(),
-            [AstTransformError::NotYetImplemented(m)] if m.contains("CAST to JSON"),
-            "{errs:?}"
-        );
+    fn cast_to_json_is_an_internal_error() {
+        for text in ["CAST('{}' AS JSON)", "CAST(NULL AS json)"] {
+            let errs = errors(text);
+            assert_matches!(
+                errs.as_slice(),
+                [AstTransformError::Json {
+                    operator: "CAST",
+                    code: JsonErrorCode::InternalError,
+                    ..
+                }],
+                "{text}: {errs:?}"
+            );
+        }
+    }
+
+    // A cast whose operand lowering knows has type JSON is marked, so the engines refuse it on every row.
+    #[test]
+    fn a_cast_from_known_json_is_marked() {
+        let cast_of = |text: &str| {
+            let plan = lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            plan.operators().iter().find_map(|op| match op {
+                BindingsOp::ExprQuery(q) => match &q.expr {
+                    ValueExpr::CastExpr(c) => Some(c.json_input),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+        assert_eq!(cast_of("CAST(JSON('1') AS INT)"), Some(true));
+        assert_eq!(cast_of("CAST(JSON(NULL) AS STRING)"), Some(true));
+        assert_eq!(cast_of("CAST('1' AS INT)"), Some(false));
     }
 
     // PLK 1.9.0 compiles these, so PLR does too. The partiql-tests cases in fail/static-analysis/primitives/json.ion
@@ -1021,9 +1096,7 @@ mod tests {
         let errs = errors(text);
         match errs.as_slice() {
             [AstTransformError::Json { code, .. }] => *code,
-            [AstTransformError::JsonTypeUnexpected { .. }] => {
-                partiql_json::JsonErrorCode::TypeUnexpected
-            }
+            [AstTransformError::JsonTypeUnexpected { .. }] => JsonErrorCode::TypeUnexpected,
             other => panic!("{text}: {other:?}"),
         }
     }
@@ -1226,7 +1299,7 @@ mod tests {
     // PLK's aBadPathIsACompileError and aPathThatIsNotALiteralIsReportedAsSuch.
     #[test]
     fn a_bad_path_is_invalid_json_path() {
-        use partiql_json::JsonErrorCode::InvalidJsonPath;
+        use JsonErrorCode::InvalidJsonPath;
         for text in [
             "JSON_VALUE('{}', 'lax $.')",
             "JSON_VALUE('{}', 'lax $x')",
@@ -1274,7 +1347,7 @@ mod tests {
             errors("JSON_VALUE('{}', 'lax $' PASSING 1 AS a, 2 AS a)")[0].to_string(),
             "FEATURE_NOT_SUPPORTED: two PASSING arguments named a"
         );
-        use partiql_json::JsonErrorCode::FeatureNotSupported;
+        use JsonErrorCode::FeatureNotSupported;
         for text in [
             "JSON_VALUE('{}', 'lax $' ERROR ON ERROR)",
             "JSON_VALUE('{}', 'lax $' ERROR ON EMPTY)",
@@ -1301,7 +1374,7 @@ mod tests {
     // PLK's aReturningTypeThatIsNotAllowedIsACompileError.
     #[test]
     fn a_returning_type_that_is_not_allowed_is_type_unexpected() {
-        use partiql_json::JsonErrorCode::TypeUnexpected;
+        use JsonErrorCode::TypeUnexpected;
         for text in [
             "JSON_VALUE('{}', 'lax $' RETURNING BAG)",
             "JSON_QUERY('{}', 'lax $' RETURNING INT)",
@@ -1328,7 +1401,7 @@ mod tests {
     // limit is JSON_LIMIT_EXCEEDED.
     #[test]
     fn returning_parameters_are_checked() {
-        use partiql_json::JsonErrorCode::{InternalError, JsonLimitExceeded};
+        use JsonErrorCode::{InternalError, JsonLimitExceeded};
         for (text, code) in [
             (
                 "JSON_VALUE('{}', 'lax $' RETURNING DECIMAL(0))",
@@ -1355,9 +1428,7 @@ mod tests {
     // PLK's aDefaultThatIsNotAValueOfTheTypeIsACompileError and aDefaultCastFailsAtCompileTime.
     #[test]
     fn a_default_that_fails_its_cast_is_a_compile_error() {
-        use partiql_json::JsonErrorCode::{
-            InvalidCharValueForCast, NumericValueOutOfRange, UndefinedCast,
-        };
+        use JsonErrorCode::{InvalidCharValueForCast, NumericValueOutOfRange, UndefinedCast};
         for (text, code) in [
             (
                 "JSON_VALUE('{}', 'lax $' RETURNING INT DEFAULT 'x' ON EMPTY)",
@@ -1588,7 +1659,7 @@ mod tests {
         assert_matches!(
             errs.as_slice(),
             [AstTransformError::Json {
-                code: partiql_json::JsonErrorCode::InternalError,
+                code: JsonErrorCode::InternalError,
                 ..
             }]
         );
@@ -1597,7 +1668,7 @@ mod tests {
     // A query operator reports one error, the first in PLK's order.
     #[test]
     fn one_error_per_operator_in_plks_order() {
-        use partiql_json::JsonErrorCode::{FeatureNotSupported, InvalidJsonPath, TypeUnexpected};
+        use JsonErrorCode::{FeatureNotSupported, InvalidJsonPath, TypeUnexpected};
         for (text, code) in [
             // RETURNING before the path
             (
