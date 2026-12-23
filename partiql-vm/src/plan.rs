@@ -441,11 +441,9 @@ pub struct PartiQLVM {
 /// reader, `JSON_VALUE ... RETURNING TIMESTAMP` of a TIME, needs today's date.
 fn query_clock(exec_context: &ExecutionContext) -> Result<Option<partiql_value::DateTime>> {
     match exec_context.now() {
-        Some(now) if crate::json::clock_date(now) == ClockDate::NoDate => {
-            Err(EngineError::TypeError(
-                "the query clock must be a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE".to_string(),
-            ))
-        }
+        Some(now) if ClockDate::from(now) == ClockDate::NoDate => Err(EngineError::TypeError(
+            "the query clock must be a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE".to_string(),
+        )),
         now => Ok(now.cloned()),
     }
 }

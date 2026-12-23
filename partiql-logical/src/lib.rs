@@ -1013,32 +1013,12 @@ pub struct IsTypeExpr {
 pub struct CastExpr {
     pub expr: Box<ValueExpr>,
     pub as_type: Type,
-    /// Whether lowering knows that `expr` has type JSON (EXPERIMENTAL). PLK 1.9.0 has no cast from JSON, and when the
-    /// type is known at compile time it replaces the whole cast (`CastTable`). So an engine doesn't evaluate `expr`,
-    /// and the cast is UNDEFINED_CAST on every row, an SQL NULL of type JSON included: MISSING in permissive mode and
-    /// an error in strict mode. Build such a cast with [`CastExpr::of_json`].
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub json_input: bool,
 }
 
 impl CastExpr {
     /// The cast of `expr` to `as_type`.
     pub fn new(expr: Box<ValueExpr>, as_type: Type) -> Self {
-        CastExpr {
-            expr,
-            as_type,
-            json_input: false,
-        }
-    }
-
-    /// The cast of `expr`, which has type JSON at compile time, to `as_type` (EXPERIMENTAL): see
-    /// [`CastExpr::json_input`].
-    pub fn of_json(expr: Box<ValueExpr>, as_type: Type) -> Self {
-        CastExpr {
-            expr,
-            as_type,
-            json_input: true,
-        }
+        CastExpr { expr, as_type }
     }
 }
 
@@ -1075,6 +1055,10 @@ pub enum Type {
     SexpType,
     BagType,
     AnyType,
+    /// `JSON` (EXPERIMENTAL), only as the target of a `CAST` whose operand has a type lowering doesn't know. RFC 0107
+    /// lets only a value of type JSON, or NULL, cast to JSON: an engine gives the value unchanged, refuses an Ion
+    /// value with FEATURE_NOT_SUPPORTED, and gives UNDEFINED_CAST for any other value.
+    JsonType,
     // TODO CustomType
 }
 

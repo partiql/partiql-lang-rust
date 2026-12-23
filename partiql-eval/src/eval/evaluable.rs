@@ -136,7 +136,11 @@ impl Evaluable for EvalScan {
             // strict mode, as in PLK, and one row in permissive mode. PLK's strict scan rejects every value that
             // is not a collection; this checks only values of type JSON, and other values keep this engine's rule.
             let v = match json_array_elements(&v) {
-                Some(elements) => Value::from(List::from(elements)),
+                Some(Ok(elements)) => Value::from(List::from(elements)),
+                Some(Err(e)) => {
+                    ctx.add_error(EvaluationError::Json(e));
+                    return;
+                }
                 None if self.strict && matches!(v, Value::Json(_)) => {
                     ctx.add_error(EvaluationError::Json(JsonError::type_unexpected(
                         "JSON",
@@ -1420,8 +1424,13 @@ impl EvalExpr for EvalSubQueryExpr {
 fn bagop_iter(v: Value, strict: bool, ctx: &dyn EvalContext) -> ValueIntoIterator {
     // An SQL/JSON array is iterated, as `FROM` iterates it, and any other value of type JSON is TYPE_UNEXPECTED
     // in strict mode, as in PLK.
-    if let Some(elements) = json_array_elements(&v) {
-        return Value::from(List::from(elements)).into_iter();
+    match json_array_elements(&v) {
+        Some(Ok(elements)) => return Value::from(List::from(elements)).into_iter(),
+        Some(Err(e)) => {
+            ctx.add_error(EvaluationError::Json(e));
+            return ValueIntoIterator::Single(None);
+        }
+        None => {}
     }
     match v {
         Value::Null | Value::Missing => ValueIntoIterator::Single(None),

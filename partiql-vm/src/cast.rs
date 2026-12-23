@@ -51,6 +51,7 @@ pub(crate) fn type_name(t: &Type) -> String {
         Type::StructType => "STRUCT".into(),
         Type::TupleType => "TUPLE".into(),
         Type::AnyType => "ANY".into(),
+        Type::JsonType => "JSON".into(),
         other => format!("{other:?}"),
     }
 }

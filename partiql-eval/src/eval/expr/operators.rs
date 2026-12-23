@@ -360,7 +360,7 @@ impl BindEvalExpr for EvalOpBinary {
 pub(crate) struct InJson;
 
 impl JsonOperands for InJson {
-    const FUNCTION: &'static str = "in_collection";
+    const OPERATOR: &'static str = "IN";
     fn refuses(typ: &PartiqlShape) -> bool {
         // The collection operand is the one with an expected type.
         !matches!(typ, PartiqlShape::Dynamic)
@@ -372,7 +372,7 @@ impl JsonOperands for InJson {
 pub(crate) struct ConcatJson;
 
 impl JsonOperands for ConcatJson {
-    const FUNCTION: &'static str = "concat";
+    const OPERATOR: &'static str = "||";
     fn refuses(_: &PartiqlShape) -> bool {
         true
     }

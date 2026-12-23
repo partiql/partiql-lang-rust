@@ -237,8 +237,8 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
 /// Which operands of an operator PLK 1.9.0 has no overload for on a value of type JSON, for
 /// [`JsonRefusingArgChecker`].
 pub(crate) trait JsonOperands: Debug {
-    /// PLK's name for the operator, such as `concat`.
-    const FUNCTION: &'static str;
+    /// The operator as written, such as `||`.
+    const OPERATOR: &'static str;
     /// Whether an operand of the expected type `typ` may not be a value of type JSON.
     fn refuses(typ: &PartiqlShape) -> bool;
 }
@@ -257,7 +257,7 @@ impl<Inner: ArgChecker, J: JsonOperands> ArgChecker for JsonRefusingArgChecker<I
         arg: Cow<'a, Value>,
     ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
         if matches!(arg.as_ref(), Value::Json(_)) && J::refuses(typ) {
-            return ArgCheckControlFlow::Refuse(JsonError::undefined_function(J::FUNCTION));
+            return ArgCheckControlFlow::Refuse(JsonError::operator_type_mismatch(J::OPERATOR));
         }
         Inner::arg_check(typ, arg)
     }

@@ -972,7 +972,6 @@ impl<'c> EvaluatorPlanner<'c> {
                         expr: self.plan_value::<{ STRICT }>(c.expr.as_ref()),
                         as_type: c.as_type.clone(),
                         strict: STRICT,
-                        json_input: c.json_input,
                     }) as Box<dyn EvalExpr>),
                 )
             }

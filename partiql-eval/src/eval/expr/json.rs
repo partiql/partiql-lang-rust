@@ -391,23 +391,9 @@ fn json_out(
 }
 
 /// Today's date in UTC, from the query's clock, for a TIME that `RETURNING TIMESTAMP` casts. A clock that holds
-/// no date, or whose date in UTC is out of range, is an internal error ([`today_utc`]). A TIMESTAMP WITH TIME ZONE
-/// is converted with `checked_to_offset`, so a clock at the edge of the supported range is an error, not a panic.
+/// no date, or whose date in UTC is out of range, is an internal error ([`today_utc`]).
 fn today(ctx: &dyn EvalContext) -> Result<JsonDate, JsonError> {
-    let date = match &ctx.system_context().now {
-        DateTime::TimestampWithTz(ts) => match ts.checked_to_offset(time::UtcOffset::UTC) {
-            Some(utc) => utc.date(),
-            None => return today_utc(ClockDate::OutOfRange),
-        },
-        DateTime::Timestamp(ts) => ts.date(),
-        DateTime::Date(d) => *d,
-        _ => return today_utc(ClockDate::NoDate),
-    };
-    today_utc(ClockDate::Date {
-        year: date.year(),
-        month: u8::from(date.month()),
-        day: date.day(),
-    })
+    today_utc(ClockDate::from(&ctx.system_context().now))
 }
 
 impl Debug for EvalJsonOp {
@@ -483,8 +469,9 @@ pub(crate) fn refuse_json(ctx: &dyn EvalContext, feature: &'static str) {
 
 /// The elements of `value` if it is an SQL/JSON array, each a value of type JSON that shares the array's tape, or
 /// `None` for any other value. `FROM` and a set operation's operand iterate an SQL/JSON array, one row per element
-/// (the RFC's "`FROM`: iterating an SQL/JSON array", PLK's `JsonValues.isArray`).
-pub(crate) fn json_array_elements(value: &Value) -> Option<Vec<Value>> {
+/// (the RFC's "`FROM`: iterating an SQL/JSON array"). An element that is not a node of the array's own tape breaks
+/// an invariant of `partiql-json-item`, so it is INTERNAL_ERROR, never a row.
+pub(crate) fn json_array_elements(value: &Value) -> Option<Result<Vec<Value>, JsonError>> {
     let Value::Json(item) = value else {
         return None;
     };
@@ -494,16 +481,10 @@ pub(crate) fn json_array_elements(value: &Value) -> Option<Vec<Value>> {
     Some(
         item.view()
             .elements()
-            .map(|element| match item.sub_item(element) {
-                Some(sub) => Value::from(sub),
-                // Not reached: an element is a node of the array's own tape. Copy it rather than fail.
-                None => {
-                    let mut b = JsonBuilder::new();
-                    match b.item(element).and_then(|()| b.finish()) {
-                        Ok(copy) => Value::from(copy),
-                        Err(_) => Value::Missing,
-                    }
-                }
+            .map(|element| {
+                item.sub_item(element).map(Value::from).ok_or_else(|| {
+                    JsonError::internal("an SQL/JSON array element outside the array's tape")
+                })
             })
             .collect(),
     )

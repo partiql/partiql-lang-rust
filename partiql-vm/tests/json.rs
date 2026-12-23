@@ -139,9 +139,14 @@ fn vm_with(
 /// A JSON error as its code, with the feature name of a refusal of a value of type JSON.
 fn json_error(e: &JsonError) -> String {
     let message = e.to_string();
-    match [feature::PATH_STEP, feature::UNPIVOT, feature::SELECT_STAR]
-        .into_iter()
-        .find(|f| message.ends_with(f))
+    match [
+        feature::PATH_STEP,
+        feature::UNPIVOT,
+        feature::SELECT_STAR,
+        feature::CAST_ION_TO_JSON,
+    ]
+    .into_iter()
+    .find(|f| message.ends_with(f))
     {
         Some(f) => format!("error {} ({f})", e.code().name()),
         None => format!("error {}", e.code().name()),
@@ -1062,17 +1067,20 @@ mod json_clauses {
         }
     }
 
-    // PLK has no cast from JSON. When the operand's type is known at compile time, every row is UNDEFINED_CAST, an
-    // SQL NULL of type JSON included. Otherwise NULL and MISSING keep their rules.
+    // RFC 0107's CAST table: a value of type JSON casts to nothing else. When lowering knows the operand's type,
+    // that is a compile error. Otherwise a value of type JSON is UNDEFINED_CAST, and NULL and MISSING keep their
+    // rules.
     #[test]
     fn a_cast_from_json_is_undefined() {
+        let compile = "compile UNDEFINED_CAST: Cannot cast input (JSON) to type: a type other than JSON. Use \
+                       JSON_VALUE with RETURNING to read a value of type JSON as an SQL value.";
         for query in [
             "CAST(JSON('1') AS INT)",
             "CAST(JSON(NULL) AS INT)",
             "CAST(JSON(MISSING) AS STRING)",
             "CAST(JSON_QUERY(JSON('[1]'), 'lax $[0]') AS INT)",
         ] {
-            assert_eq!(agree(query), ["MISSING", "error UNDEFINED_CAST"], "{query}");
+            both(query, compile);
         }
         assert_eq!(
             agree("SELECT VALUE CAST(x AS INT) FROM <<JSON('1'), 5, JSON(NULL)>> AS x"),
@@ -1080,19 +1088,47 @@ mod json_clauses {
         );
     }
 
-    // PLK 1.9.0 fails `CAST(x AS JSON)` at compile time with INTERNAL_ERROR, for any `x`.
+    // RFC 0107's CAST table: a value of type JSON casts to JSON unchanged, and NULL gives SQL NULL of type JSON. A
+    // value of another type known to lowering is a compile error, and one known only at runtime is UNDEFINED_CAST.
+    // An Ion value has no mapping yet.
     #[test]
-    fn a_cast_to_json_is_an_internal_error_as_in_plk() {
-        for query in [
-            "CAST('{}' AS JSON)",
-            "CAST(NULL AS JSON)",
-            "CAST(JSON('1') AS json)",
-        ] {
-            both(
-                query,
-                "compile INTERNAL_ERROR: CAST to JSON is not supported",
+    fn a_cast_to_json_follows_the_rfc() {
+        both("CAST(JSON('[1]') AS JSON)", "JSON:[1]");
+        both("CAST(NULL AS JSON)", "NULL");
+        both("CAST(NULL AS JSON) IS NULL", "BOOL:true");
+        for query in ["CAST('{}' AS JSON)", "CAST(1 AS json)"] {
+            let [permissive, strict] = agree(query);
+            assert!(
+                permissive.starts_with("compile UNDEFINED_CAST: Cannot cast input (")
+                    && permissive.ends_with("to type: JSON. Use JSON(text) to parse JSON text."),
+                "{query}: {permissive}"
+            );
+            assert_eq!(permissive, strict, "{query}");
+        }
+        assert_eq!(
+            agree("SELECT VALUE CAST(x AS JSON) FROM <<JSON('[1]'), NULL, MISSING, 'a'>> AS x"),
+            [
+                "<<JSON:[1], MISSING, MISSING, NULL>>",
+                "error UNDEFINED_CAST",
+            ]
+        );
+        both(
+            "CAST(`5` AS JSON)",
+            &runtime_refusal(feature::CAST_ION_TO_JSON),
+        );
+    }
+
+    // `IN` refuses a value of type JSON on the right only, and the left operand stays the value being looked for.
+    #[test]
+    fn in_refuses_json_on_the_right_only() {
+        for query in ["1 IN JSON('[1]')", "JSON('[1]') IN JSON('[1]')"] {
+            assert_eq!(
+                agree(query),
+                ["MISSING", "error FUNCTION_TYPE_MISMATCH"],
+                "{query}"
             );
         }
+        both("JSON('1') IN [1]", "BOOL:false");
     }
 
     // `WHERE`, `HAVING` and `ON` take a value of type JSON as not true, and `COUNT` counts an SQL/JSON null.
