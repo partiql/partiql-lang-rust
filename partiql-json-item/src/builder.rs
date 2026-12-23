@@ -38,9 +38,10 @@ struct Frame {
 /// No method panics. Each checks the size and depth caps before it writes, so the buffer never passes the size cap.
 /// A method that returns an error leaves the builder as it was. [`reset`](Self::reset) drops a partial item.
 ///
-/// The methods a parser calls per node are inlined in optimized builds, so the builder's length stays in a register
-/// across nodes. Builds with debug assertions only hint at inlining, since a caller that recurses, such as the Ion
-/// decoder, would otherwise get frames large enough to overflow its stack at the depth cap.
+/// The methods a parser calls per node, and their private helpers, are inlined in optimized builds, so the builder's
+/// length stays in a register across nodes. Builds with debug assertions only hint at inlining, since a caller that
+/// recurses, such as the Ion decoder or the SQL/JSON path evaluator, would otherwise get frames large enough to
+/// overflow its stack at the depth cap.
 pub struct JsonBuilder {
     /// The tape is `buf[..len]`: the version byte, then the nodes written so far. The bytes after it are room to
     /// write into, and are never read.
@@ -109,7 +110,8 @@ impl JsonBuilder {
 
     /// Checks that a value of `size` bytes may come next and fits under the cap, then records it in its parent.
     /// Nothing is written until every check passes.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn start_value(&mut self, size: usize) -> Result<(), BuildError> {
         let in_array = self.value_allowed()?;
         // A value in an array also adds its offset to the array's table.
@@ -124,7 +126,8 @@ impl JsonBuilder {
     }
 
     /// Checks that a value may come next, and says whether it goes in an array.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn value_allowed(&self) -> Result<bool, BuildError> {
         match self.frames.last() {
             None if self.root_done => Err(BuildError::Misuse("the item already has a value")),
@@ -137,7 +140,8 @@ impl JsonBuilder {
     }
 
     /// Checks that `size` more bytes, and `table` more reserved bytes, fit under the cap, and grows the buffer.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn make_room(&mut self, size: usize, table: usize) -> Result<(), BuildError> {
         // The cap is far below usize::MAX, so a saturated sum is over it.
         let total = self
@@ -181,7 +185,8 @@ impl JsonBuilder {
     }
 
     /// Appends `bytes`, after `make_room` made room for them.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn put(&mut self, bytes: &[u8]) {
         let end = self.len + bytes.len();
         self.buf[self.len..end].copy_from_slice(bytes);
@@ -189,7 +194,8 @@ impl JsonBuilder {
     }
 
     /// Marks the value just written as complete.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn end_value(&mut self) {
         match self.frames.last_mut() {
             None => self.root_done = true,
@@ -197,7 +203,8 @@ impl JsonBuilder {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn scalar(&mut self, parts: &[&[u8]]) -> Result<(), BuildError> {
         let size = parts.iter().map(|p| p.len()).sum();
         self.start_value(size)?;
@@ -310,7 +317,8 @@ impl JsonBuilder {
         self.exact(negative, digits, scale, precision)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn decimal_u128(
         &mut self,
         negative: bool,
@@ -392,7 +400,8 @@ impl JsonBuilder {
     }
 
     /// The length of `&text[range]` as a `u32`, after checking the range.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn str_len(&self, text: &str, range: &Range<usize>) -> Result<u32, BuildError> {
         if text.get(range.clone()).is_none() {
             return Err(BuildError::Misuse(
@@ -408,7 +417,8 @@ impl JsonBuilder {
     /// take one copy of that fixed size, into the buffer's spare bytes, when `bytes` has that many from the start.
     /// A copy of a variable length costs a call and a branch on the length, which is most of what a short string
     /// costs.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn push_from(&mut self, bytes: &[u8], range: Range<usize>) {
         if range.len() <= SPARE {
             if let Some(chunk) = bytes
@@ -478,7 +488,8 @@ impl JsonBuilder {
         self.begin(TAG_OBJECT)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn begin(&mut self, tag: u8) -> Result<(), BuildError> {
         if self.frames.len() >= self.max_depth {
             return Err(BuildError::Depth {
