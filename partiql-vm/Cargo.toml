@@ -58,3 +58,7 @@ criterion = "0.5"
 [[bench]]
 name = "bench_json"
 harness = false
+
+[[bench]]
+name = "bench_scan"
+harness = false
