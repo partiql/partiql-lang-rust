@@ -23,10 +23,11 @@ use partiql_value::{BindingsName, GNodeId, SimpleGraph, Value};
 use rustc_hash::FxHashMap;
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak as ArcWeak};
 use unicase::UniCase;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -293,6 +294,32 @@ impl SeedIndexes {
     }
 }
 
+/// A plan's handle on the seed index of one of its hints: the graph value and the exact index
+/// it last got there, both weak. A seed ask over the same graph value then reads the index with
+/// no lock. It is plan-local, as the plan itself is, and keeps nothing alive: when the graph or
+/// its index goes, the next ask goes back to [`SeedIndexes::index`].
+#[derive(Debug, Default)]
+pub(crate) struct SeedMemo {
+    last: RefCell<Option<(Weak<SimpleGraph>, ArcWeak<SeedIndex>)>>,
+}
+
+impl SeedMemo {
+    /// The exact index this memo holds for `graph`, if any.
+    pub(crate) fn get(&self, graph: &Rc<SimpleGraph>) -> Option<Arc<SeedIndex>> {
+        let last = self.last.borrow();
+        let (weak_graph, weak_index) = last.as_ref()?;
+        if !std::ptr::eq(weak_graph.as_ptr(), Rc::as_ptr(graph)) {
+            return None;
+        }
+        weak_index.upgrade()
+    }
+
+    /// Notes `index`, the exact index of this memo's hint over `graph`.
+    pub(crate) fn set(&self, graph: &Rc<SimpleGraph>, index: &Arc<SeedIndex>) {
+        *self.last.borrow_mut() = Some((Rc::downgrade(graph), Arc::downgrade(index)));
+    }
+}
+
 /// A context that notes that an error was raised instead of recording it, for building an
 /// index or testing a node WHERE once. Everything else is the context it wraps.
 pub(crate) struct QuietContext<'c> {
@@ -533,6 +560,30 @@ mod tests {
         drop(slots);
         assert!(ask(0, true).is_none());
         assert!(ask(0, true).is_some());
+    }
+
+    #[test]
+    fn a_memo_answers_only_for_its_graph_and_keeps_nothing_alive() {
+        let a = Rc::new(graph_of(2));
+        let b = Rc::new(graph_of(2));
+        let hint = element_id_hint(1);
+        let ask = |g: &SimpleGraph| {
+            SeedIndexes::index(g, &hint, false, &ctx(), |node, _| {
+                Value::from(node.index() as i64)
+            })
+        };
+        assert!(ask(&a).is_none());
+        let index = ask(&a).expect("built");
+        let memo = SeedMemo::default();
+        assert!(memo.get(&a).is_none());
+        memo.set(&a, &index);
+        assert!(Arc::ptr_eq(&memo.get(&a).expect("held"), &index));
+        assert!(memo.get(&b).is_none(), "another graph value");
+        // The memo holds the index weakly: with the graph and its index gone, it gives nothing.
+        let weak = Arc::downgrade(&index);
+        drop(index);
+        drop(a);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

@@ -10,6 +10,7 @@ use partiql_value::{tuple, Bag, DateTime, EdgeDirection, Graph, GraphBuilder, Va
 use crate::common::{compile, lower, parse};
 
 mod common;
+mod vm_runner;
 
 /// The graph of docs/graph-queries.md, as its `GraphBuilder` example builds it. Keep the two in
 /// sync: a change to the example on the page does not change this copy.
@@ -61,6 +62,7 @@ fn people_graph() -> Value {
 /// Runs `query` over the people graph, bound to `g`, with a graph budget of `limit`. On failure
 /// returns the message of every error, from whichever stage failed first.
 fn run(mode: EvaluationMode, query: &str, limit: usize) -> Result<Value, Vec<String>> {
+    let strict = mode == EvaluationMode::Strict;
     let parsed = parse(query).map_err(|e| messages(&e.errors))?;
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let lowered = lower(&catalog, &parsed).map_err(|e| messages(&e.errors))?;
@@ -70,9 +72,18 @@ fn run(mode: EvaluationMode, query: &str, limit: usize) -> Result<Value, Vec<Str
     };
     let ctx =
         BasicContext::new(tuple![("g", people_graph())].into(), sys).with_max_graph_bindings(limit);
-    plan.execute(&ctx)
-        .map(|r| sorted(r.result))
-        .map_err(|e| messages(&e.errors))
+    vm_runner::checked(
+        &people_graph(),
+        strict,
+        limit,
+        query,
+        || {
+            plan.execute(&ctx)
+                .map(|r| sorted(r.result))
+                .map_err(|e| messages(&e.errors))
+        },
+        |v| v,
+    )
 }
 
 /// The message of each error.

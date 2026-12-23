@@ -25,8 +25,8 @@ use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
 use partiql_extension_ion::boxed_ion::BoxedIonType;
 use partiql_graph::element::ElementFn;
 use partiql_graph::lower::{
-    check_element_args, check_paths, label_filter, lower_pattern, path_patterns, LowerError,
-    WhereLowering, WhereSite,
+    check_element_args, check_paths, counted_graph_match, element_args, label_filter,
+    lower_pattern, node_only_reads, path_patterns, LowerError, WhereLowering, WhereSite,
 };
 use partiql_logical as logical;
 use partiql_logical::{
@@ -39,8 +39,6 @@ use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
 use partiql_value::{Bag, BindingsName, GraphVarIndex, List, Tuple, Value, Variant};
 use petgraph::prelude::StableGraph;
 use rustc_hash::FxHashMap;
-
-mod reach;
 
 #[macro_export]
 macro_rules! correct_num_args_or_err {
@@ -92,7 +90,7 @@ pub struct EvaluatorPlanner<'c> {
     /// Set while the subquery of an `EXISTS` is planned, which reads only whether it has a
     /// row; [`Self::plan_eval`] takes it.
     exists_subquery: bool,
-    /// Set while a scan that [`reach::reach_scans`] chose is planned; its graph match takes
+    /// Set while a scan that [`partiql_graph::reach::reach_scans`] chose is planned; its graph match takes
     /// it, and runs its path pattern as [`physical::PathPatternMatch::Reach`].
     reach_next: bool,
 }
@@ -202,7 +200,8 @@ impl<'c> EvaluatorPlanner<'c> {
         let flows = lg.flows();
         // The graph scans read only through their endpoints, under an operator that removes
         // duplicates, which may run as reachability.
-        let reach = reach::reach_scans(lg, std::mem::take(&mut self.exists_subquery));
+        let reach =
+            partiql_graph::reach::reach_scans(lg, std::mem::take(&mut self.exists_subquery));
 
         let mut plan_graph: StableGraph<_, _> = Default::default();
         let mut seen = FxHashMap::default();
@@ -265,49 +264,7 @@ impl<'c> EvaluatorPlanner<'c> {
         scan: &BindingsOp,
         group: &BindingsOp,
     ) -> Option<Box<dyn Evaluable>> {
-        let BindingsOp::Scan(logical::Scan {
-            expr: ValueExpr::GraphMatch(graph_match),
-            at_key: None,
-            ..
-        }) = scan
-        else {
-            return None;
-        };
-        let GraphMatchOutput::Columns(columns) = &graph_match.output else {
-            return None;
-        };
-        let elements = graph_match
-            .variables
-            .len()
-            .saturating_sub(graph_match.paths.len());
-        let singletons = no_groups(&graph_match.pattern);
-        if !columns
-            .iter()
-            .all(|c| column_cannot_fail(&c.expr, STRICT, elements, singletons))
-        {
-            return None;
-        }
-        let BindingsOp::GroupBy(logical::GroupBy {
-            strategy: GroupingStrategy::GroupFull,
-            exprs,
-            aggregate_exprs,
-            group_as_alias: None,
-        }) = group
-        else {
-            return None;
-        };
-        let counts_rows = |a: &logical::AggregateExpression| {
-            a.func == AggFunc::AggCount
-                && a.setq == SetQuantifier::All
-                && matches!(&a.expr, ValueExpr::Lit(lit)
-                    if !matches!(lit.as_ref(), logical::Lit::Null | logical::Lit::Missing))
-        };
-        if !exprs.is_empty()
-            || aggregate_exprs.is_empty()
-            || !aggregate_exprs.iter().all(counts_rows)
-        {
-            return None;
-        }
+        let (graph_match, names) = counted_graph_match(scan, group, STRICT)?;
         let source = match self.plan_graph_match::<{ STRICT }>(graph_match) {
             Ok((graph_match, args)) => match graph_match.bind_count::<{ STRICT }>(args) {
                 Ok(count) => GraphCountSource::Count(count),
@@ -315,10 +272,7 @@ impl<'c> EvaluatorPlanner<'c> {
             },
             Err(error) => GraphCountSource::Expr(error),
         };
-        Some(Box::new(eval::evaluable::EvalGraphCount {
-            source,
-            names: aggregate_exprs.iter().map(|a| a.name.to_string()).collect(),
-        }))
+        Some(Box::new(eval::evaluable::EvalGraphCount { source, names }))
     }
 
     fn get_eval_node<const STRICT: bool>(&mut self, be: &BindingsOp) -> Box<dyn Evaluable> {
@@ -1537,141 +1491,6 @@ fn test_cannot_fail(expr: &ValueExpr, elements: usize) -> bool {
                 logical::GraphElementFn::IsLabeled(_) | logical::GraphElementFn::PropertyExists(_)
             ) && element_args(call, elements)
         }
-        _ => false,
-    }
-}
-
-/// Whether `expr`, one expression of a node WHERE, reads nothing but element variables and
-/// literals, and does no work: no subquery, no graph match, no function from the catalog and
-/// no read of the enclosing query. Each element variable it reads is pushed to `reads`.
-///
-/// When every read is the node's own variable, the WHERE's result and errors at a node depend
-/// only on the node, so the host can keep its result at each node where it records no error
-/// (see "Counting matches" in `docs/graph-queries.md`). The planner does not prove that it cannot fail: the host
-/// finds that out per node, by evaluating it in a context that notes errors.
-fn node_only_reads(
-    expr: &ValueExpr,
-    elements: usize,
-    reads: &mut Vec<BindingsName<'static>>,
-) -> bool {
-    let mut each = |e: &ValueExpr| node_only_reads(e, elements, reads);
-    match expr {
-        ValueExpr::Lit(_) => true,
-        ValueExpr::VarRef(name, VarRefType::GraphElement) => {
-            reads.push(name.clone());
-            true
-        }
-        ValueExpr::Path(base, steps) => {
-            steps
-                .iter()
-                .all(|s| matches!(s, PathComponent::Key(_) | PathComponent::Index(_)))
-                && matches!(
-                    base.as_ref(),
-                    ValueExpr::VarRef(_, VarRefType::GraphElement)
-                )
-                && each(base)
-        }
-        // Each of these operators reads only its operands. One added later is not kept until it
-        // is checked and listed here.
-        ValueExpr::UnExpr(UnaryOp::Pos | UnaryOp::Neg | UnaryOp::Not, e) => each(e),
-        ValueExpr::BinaryExpr(
-            BinaryOp::And
-            | BinaryOp::Or
-            | BinaryOp::Concat
-            | BinaryOp::Eq
-            | BinaryOp::Neq
-            | BinaryOp::Gt
-            | BinaryOp::Gteq
-            | BinaryOp::Lt
-            | BinaryOp::Lteq
-            | BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Mod
-            | BinaryOp::Exp
-            | BinaryOp::BitwiseAnd
-            | BinaryOp::In,
-            l,
-            r,
-        ) => each(l) && each(r),
-        ValueExpr::BetweenExpr(logical::BetweenExpr { value, from, to }) => {
-            each(value) && each(from) && each(to)
-        }
-        ValueExpr::IsTypeExpr(logical::IsTypeExpr { expr, .. }) => each(expr),
-        ValueExpr::GraphElementCall(call) => {
-            // Each of these reads only its element arguments. A variant added later is not
-            // kept until it is checked and listed here.
-            matches!(
-                call.func,
-                logical::GraphElementFn::ElementId
-                    | logical::GraphElementFn::Same
-                    | logical::GraphElementFn::AllDifferent
-                    | logical::GraphElementFn::PropertyExists(_)
-                    | logical::GraphElementFn::IsLabeled(_)
-                    | logical::GraphElementFn::IsDirected
-                    | logical::GraphElementFn::IsSourceOf
-                    | logical::GraphElementFn::IsDestinationOf
-            ) && call.args.iter().all(|arg| {
-                arg.index < elements && {
-                    reads.push(BindingsName::CaseSensitive(arg.name.clone().into()));
-                    true
-                }
-            })
-        }
-        _ => false,
-    }
-}
-
-/// Whether evaluating `expr` as a `GRAPH_TABLE` column records no error and does no work, so a
-/// count that does not evaluate it records and charges what building the rows does.
-/// `elements` is the number of element variables, and `singletons` whether each is bound to
-/// one element in every match.
-///
-/// The columns are literals, and `ELEMENT_ID`, `IS LABELED` and
-/// `PROPERTY_EXISTS` of one element variable when every variable is a singleton. In
-/// permissive mode a property read `v.key`, with keys and indexes only, is one too: a path step
-/// that finds no value gives MISSING with no error. In strict mode it is an error (PR #878).
-fn column_cannot_fail(expr: &ValueExpr, strict: bool, elements: usize, singletons: bool) -> bool {
-    match expr {
-        ValueExpr::Lit(_) => true,
-        ValueExpr::Path(base, steps) => {
-            !strict
-                && matches!(
-                    base.as_ref(),
-                    ValueExpr::VarRef(_, VarRefType::GraphElement)
-                )
-                && steps
-                    .iter()
-                    .all(|s| matches!(s, PathComponent::Key(_) | PathComponent::Index(_)))
-        }
-        ValueExpr::GraphElementCall(call) => {
-            singletons
-                && matches!(
-                    call.func,
-                    logical::GraphElementFn::ElementId
-                        | logical::GraphElementFn::IsLabeled(_)
-                        | logical::GraphElementFn::PropertyExists(_)
-                )
-                && element_args(call, elements)
-        }
-        _ => false,
-    }
-}
-
-/// Whether `call` takes one argument, an element variable, so that it finds its element or an
-/// unbound variable (NULL) and never a group or a path, which are errors.
-fn element_args(call: &logical::GraphElementCallExpr, elements: usize) -> bool {
-    matches!(call.args.as_slice(), [arg] if arg.index < elements)
-}
-
-/// Whether `pattern` has no quantified or parenthesized part, so that each of its element
-/// variables binds one element in every match. Planning rejects `?` and path unions.
-fn no_groups(pattern: &logical::graph::PathPatternMatch) -> bool {
-    use logical::graph::PathPatternMatch as P;
-    match pattern {
-        P::Node(_) | P::Match(_) | P::Concat(..) => true,
-        P::Graph(g) => g.patterns.iter().all(no_groups),
         _ => false,
     }
 }

@@ -20,7 +20,9 @@ use super::value_view::ValueView;
 use crate::arena::Arena;
 use crate::error::{EngineError, Result};
 use ordered_float::OrderedFloat;
-use partiql_value::{BindingsName, Graph, GraphPayload, GraphTopology, SimpleGraph, Tuple, Value};
+use partiql_value::{
+    BindingsName, GElemRef, Graph, GraphPayload, GraphTopology, SimpleGraph, Tuple, Value,
+};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -91,6 +93,16 @@ impl VmGraph {
             .collect::<Result<Box<[_]>>>()?;
         SimpleGraph::try_from_parts(Arc::clone(&self.topology), payloads)
             .map_err(|e| EngineError::IllegalState(e.to_string()))
+    }
+
+    /// The payload of `elem`, if it has one.
+    pub(crate) fn payload(&self, elem: GElemRef) -> Option<&ValueOwned> {
+        let i = match elem {
+            GElemRef::Node(n) => n.index(),
+            GElemRef::Edge(e) => self.topology.node_count().checked_add(e.index())?,
+            _ => return None,
+        };
+        self.payloads.get(i)?.as_ref()
     }
 
     /// The graph's ids, labels, edge ends, adjacency index and order.
@@ -207,7 +219,9 @@ impl GraphPayload for ValueOwned {
         match self {
             ValueOwned::Tuple(t) => t.fields.iter().any(|f| match name {
                 BindingsName::CaseSensitive(n) => f.name == n.as_ref(),
-                BindingsName::CaseInsensitive(n) => f.name.eq_ignore_ascii_case(n),
+                BindingsName::CaseInsensitive(n) => {
+                    unicase::UniCase::new(f.name.as_str()) == unicase::UniCase::new(n.as_ref())
+                }
                 // A kind of name this code does not know: match as `partiql_value` does
                 _ => to_value(self).is_ok_and(|v| v.has_field(name)),
             }),

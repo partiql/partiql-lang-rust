@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-eval: a graph value keeps its node `WHERE` kernel proofs, and a plan reads its seed index with no lock after its first ask, so a new plan over the same graph skips the pass over its nodes ([#945](https://github.com/partiql/partiql-lang-rust/pull/945)).
 - The minimum supported Rust version is raised from 1.86.0 to 1.88.0, and every crate now declares it ([#943](https://github.com/partiql/partiql-lang-rust/pull/943)).
 - partiql-vm (EXPERIMENTAL): a graph payload may hold a value of type JSON, and `PartiQLVM::new` refuses a query clock that is a TIME.
 - partiql-json (EXPERIMENTAL): `ops::today_utc` and `cast::padded_default` give both engines the same clock date and the same bounded `CHAR(n)` padding.
@@ -107,6 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-vm: `EngineError::Graph` for a graph match that stops ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
+- partiql-vm, pqlite: run `GRAPH_TABLE` and `(g MATCH ...)` with partiql-eval's matcher, so results, errors and graph work match. `ExecutionContext::with_max_graph_bindings` sets the budget and `PartiQLVM::graph_work_used` reads the work ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
+- partiql-graph (EXPERIMENTAL): `reach`, `GraphEvaluator::visit_rows`, and `lower::counted_graph_match`, `node_only_reads` and their helpers, so the VM plans graph matches as partiql-eval does ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `FROM` and set-operation operands iterate an SQL/JSON array, one row of type JSON per element, with `AT` from 0.
 - partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a path step, `UNPIVOT` and `SELECT x.*` on a value of type JSON are FEATURE_NOT_SUPPORTED, as in partiql-lang-kotlin 1.9.0. `CAST` from JSON is UNDEFINED_CAST, and `||` and `IN` on JSON are FUNCTION_TYPE_MISMATCH.
 - partiql-json, partiql-logical (EXPERIMENTAL): `feature` names those refusals, `JsonError` has `UndefinedCast` and `UndefinedFunction`, and `CastExpr::json_input` marks a cast of known type JSON.
@@ -212,6 +216,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-vm: a clone of a compiled plan reads its own string constants, not those of the plan it was cloned from, which could be freed first ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-json (EXPERIMENTAL): an SQL/JSON path at the nesting limit compiles and runs in about 40% less stack, so a debug build no longer overflows a 512 KB thread stack ([#942](https://github.com/partiql/partiql-lang-rust/pull/942)).
 - partiql-graph: a selective path pattern with a group WHERE or a restrictive path mode now charges the work of building its search keys ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
 - partiql-tools: pqlite ingest reads a decimal out of range, such as `1d9223372036854775807`, as an error, and a zero with any positive exponent as 0. It used to panic ([#904](https://github.com/partiql/partiql-lang-rust/pull/904)).
