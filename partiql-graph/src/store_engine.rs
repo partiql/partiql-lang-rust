@@ -899,7 +899,6 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         // does not have, is not used: the scan runs instead.
         let ordered = found.windows(2).all(|w| w[0] < w[1])
             && found.last().is_none_or(|n| *n < self.store.node_count());
-        let found: Vec<S::Node> = found.into_iter().map_while(S::Node::from_u64).collect();
         if !ordered || !self.fits(tested.checked_add(found.len())?) {
             return None;
         }
@@ -911,7 +910,7 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
             return Some(Err(stop));
         }
         let mut heads = Vec::with_capacity(found.len());
-        for node in found {
+        for node in found.into_iter().filter_map(S::Node::from_u64) {
             if self.node_matches(binder, spec, &node) {
                 MatchStats::add(&self.stats.paths, 1);
                 if let Err(stop) = self.charge(1) {
