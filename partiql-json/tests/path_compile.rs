@@ -1,6 +1,6 @@
 //! A port of PLK 1.9.0's `JsonPathsTest` (`partiql-spi/src/test/kotlin/org/partiql/spi/internal/value/json/path/JsonPathsTest.kt`),
-//! and tests of `bind` and serialization. PLK's fourth test, of the hidden `json_path_check` function, belongs to
-//! the query operators, which come later.
+//! and tests of `bind` and serialization. PLK's fourth test, `json_path_check returns true or raises the compile
+//! error`, is not ported: PLK's planner calls that hidden function to check a path, and lowering here calls `compile`.
 
 use partiql_json::path::{compile, PathError, PathErrorCode};
 

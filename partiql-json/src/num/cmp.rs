@@ -9,7 +9,7 @@ use num_bigint::BigInt;
 
 use super::dec::Dec;
 use super::int::{limbs, pow10_big, Int};
-use super::Meter;
+use super::{Meter, Rounding, BIGINT_PRECISION};
 
 /// 2^53: every integer of smaller magnitude is a double exactly.
 const EXACT_DOUBLE_INT: u64 = 1 << 53;
@@ -151,11 +151,7 @@ pub(crate) fn cmp_double_int(x: f64, i: i64, meter: &mut Meter) -> Ordering {
         // `i` is a double exactly, so the double comparison is exact.
         return x.partial_cmp(&(i as f64)).unwrap_or(Ordering::Equal);
     }
-    let d = Dec {
-        unscaled: Int::from_i128(i128::from(i)),
-        scale: 0,
-        precision: 19,
-    };
+    let d = Dec::integer(i, BIGINT_PRECISION);
     cmp_double_dec(x, &d, meter)
 }
 
@@ -257,7 +253,8 @@ pub(crate) fn dec_to_index(d: &Dec, meter: &mut Meter) -> i64 {
     }
     let clamp = |sign: i32| if sign < 0 { i64::MIN } else { i64::MAX };
     let whole = if d.scale >= 0 {
-        d.unscaled.div_pow10_down(d.scale.unsigned_abs(), meter)
+        d.unscaled
+            .div_pow10_round(d.scale.unsigned_abs(), Rounding::Down, meter)
     } else {
         // A value of 20 or more integer digits is beyond i64 whatever they are.
         if d.adjusted(meter) > 19 {

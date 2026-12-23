@@ -48,8 +48,28 @@ pub(crate) const NAMES: [&str; 16] = [
     "FALSE",
 ];
 
-/// The index in [`NAMES`] of each member name of a `.keyvalue()` object, in member order.
-pub(crate) const KEY_VALUE_NAMES: [u32; 3] = [11, 12, 13];
+/// The index in [`NAMES`] of each string.
+pub(crate) mod names {
+    pub(crate) const NULL: u32 = 0;
+    pub(crate) const BOOLEAN: u32 = 1;
+    pub(crate) const NUMBER: u32 = 2;
+    pub(crate) const STRING: u32 = 3;
+    pub(crate) const ARRAY: u32 = 4;
+    pub(crate) const OBJECT: u32 = 5;
+    pub(crate) const DATE: u32 = 6;
+    pub(crate) const TIME: u32 = 7;
+    pub(crate) const TIME_TZ: u32 = 8;
+    pub(crate) const TIMESTAMP: u32 = 9;
+    pub(crate) const TIMESTAMP_TZ: u32 = 10;
+    pub(crate) const KEY: u32 = 11;
+    pub(crate) const VALUE: u32 = 12;
+    pub(crate) const ID: u32 = 13;
+    pub(crate) const TRUE: u32 = 14;
+    pub(crate) const FALSE: u32 = 15;
+}
+
+/// The member names of a `.keyvalue()` object, in member order.
+pub(crate) const KEY_VALUE_NAMES: [u32; 3] = [names::KEY, names::VALUE, names::ID];
 
 /// A datetime an item method computed, with its fractional-seconds precision. EXPERIMENTAL.
 ///
@@ -258,6 +278,30 @@ impl Item {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_index_names_its_string() {
+        for (index, name) in [
+            (names::NULL, "null"),
+            (names::BOOLEAN, "boolean"),
+            (names::NUMBER, "number"),
+            (names::STRING, "string"),
+            (names::ARRAY, "array"),
+            (names::OBJECT, "object"),
+            (names::DATE, "date"),
+            (names::TIME, "time without time zone"),
+            (names::TIME_TZ, "time with time zone"),
+            (names::TIMESTAMP, "timestamp without time zone"),
+            (names::TIMESTAMP_TZ, "timestamp with time zone"),
+            (names::KEY, "key"),
+            (names::VALUE, "value"),
+            (names::ID, "id"),
+            (names::TRUE, "TRUE"),
+            (names::FALSE, "FALSE"),
+        ] {
+            assert_eq!(Item::name(index).as_name(), Some(name));
+        }
+    }
 
     #[test]
     fn inline_scalars_round_trip() {

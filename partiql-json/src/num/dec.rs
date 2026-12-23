@@ -118,7 +118,8 @@ impl Dec {
         self.unscaled.to_i128()
     }
 
-    /// The unscaled value in decimal digits, with a `-` when it is negative.
+    /// The unscaled value in decimal digits, with a `-` when it is negative. Like `Display`, it charges no
+    /// [`Meter`]: a value past `i128` takes time quadratic in its digits.
     pub fn unscaled_string(&self) -> String {
         self.unscaled.to_big(&mut Meter::new()).to_string()
     }
@@ -380,10 +381,10 @@ pub(crate) fn fit(
     let d = digits(&u, meter);
     if d > p {
         let drop = d.saturating_sub(p);
-        u = u.div_pow10_half_up(drop.unsigned_abs(), meter);
+        u = u.div_pow10_round(drop.unsigned_abs(), Rounding::HalfUp, meter);
         e = e.saturating_sub(drop);
         if digits(&u, meter) > p {
-            u = u.div_pow10_down(1, meter);
+            u = u.div_pow10_round(1, Rounding::Down, meter);
             e = e.saturating_sub(1);
         }
     }
@@ -396,7 +397,7 @@ pub(crate) fn fit(
         }
         u = u.mul_pow10(k.unsigned_abs(), meter);
     } else {
-        u = u.div_pow10_half_up(e.saturating_sub(s).unsigned_abs(), meter);
+        u = u.div_pow10_round(e.saturating_sub(s).unsigned_abs(), Rounding::HalfUp, meter);
     }
     // 3. Rounding up in step 2 can add a digit: 9.96 at precision 2 and scale 1 is 10.0.
     if digits(&u, meter) > p {
@@ -410,6 +411,7 @@ pub(crate) fn fit(
 }
 
 /// The value in plain digits with its scale, as `BigDecimal.toPlainString()`: `1.50`, `-0.05`, `100` for `1E+2`.
+/// It charges no [`Meter`]. The path evaluator prints a number through a metered function instead.
 impl fmt::Display for Dec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // An `i128` prints without building a `BigInt`.

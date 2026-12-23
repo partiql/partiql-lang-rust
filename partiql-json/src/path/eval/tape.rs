@@ -155,8 +155,9 @@ pub(crate) enum Fast<'a> {
     Container,
 }
 
-/// The scalar at the start of `node`, or `None` for the other scalar types, which the caller reads through
-/// `JsonView::scalar`.
+/// The scalar at the start of `node`. It is `None` for the other scalar types, and for a DOUBLE or DECIMAL out of
+/// its range, which only a tape nobody validated holds. The caller reads those through `JsonView::scalar`, which
+/// checks them.
 pub(crate) fn fast(node: &[u8]) -> Option<Fast<'_>> {
     let at8 = |b: &[u8]| -> Option<[u8; 8]> { b.get(1..9)?.try_into().ok() };
     Some(match *node.first()? {
@@ -165,12 +166,24 @@ pub(crate) fn fast(node: &[u8]) -> Option<Fast<'_>> {
         TAG_TRUE => Fast::Bool(true),
         TAG_INT => Fast::Int(i32::from_le_bytes(node.get(1..5)?.try_into().ok()?)),
         TAG_BIGINT => Fast::BigInt(i64::from_le_bytes(at8(node)?)),
-        TAG_DOUBLE => Fast::Double(f64::from_bits(u64::from_le_bytes(at8(node)?))),
-        TAG_DECIMAL => Fast::Dec(
-            i128::from_le_bytes(node.get(1..17)?.try_into().ok()?),
-            u16::from_le_bytes(node.get(17..19)?.try_into().ok()?),
-            u16::from_le_bytes(node.get(19..21)?.try_into().ok()?),
-        ),
+        TAG_DOUBLE => {
+            let d = f64::from_bits(u64::from_le_bytes(at8(node)?));
+            if !d.is_finite() || (d == 0.0 && d.is_sign_negative()) {
+                return None;
+            }
+            Fast::Double(d)
+        }
+        TAG_DECIMAL => {
+            let mantissa = i128::from_le_bytes(node.get(1..17)?.try_into().ok()?);
+            let scale = u16::from_le_bytes(node.get(17..19)?.try_into().ok()?);
+            let precision = u16::from_le_bytes(node.get(19..21)?.try_into().ok()?);
+            // 10^precision is beyond an i128 past 38, and the mantissa has at most 38 digits.
+            let bound = 10u128.pow(u32::from(precision.min(38)));
+            if mantissa.unsigned_abs() >= bound || scale > precision {
+                return None;
+            }
+            Fast::Dec(mantissa, scale, precision)
+        }
         TAG_STRING => {
             let len = usize_at(node, 1)?;
             Fast::Str(node.get(5..5usize.checked_add(len)?)?)
@@ -246,17 +259,24 @@ mod tests {
             })
             .collect();
         assert_eq!(read.len(), 11);
-        assert!(matches!(read[0], Some(Fast::Null)));
-        assert!(matches!(read[1], Some(Fast::Bool(false))));
-        assert!(matches!(read[2], Some(Fast::Bool(true))));
-        assert!(matches!(read[3], Some(Fast::Int(-7))));
-        assert!(matches!(read[4], Some(Fast::BigInt(i64::MIN))));
-        assert!(matches!(read[5], Some(Fast::Dec(-12345, 2, 9))));
-        assert!(matches!(read[6], Some(Fast::Double(d)) if d == 2.5));
-        assert!(matches!(read[7], Some(Fast::Str(s)) if s == "héllo".as_bytes()));
-        assert!(matches!(read[8], Some(Fast::Container)));
-        assert!(matches!(read[9], Some(Fast::Container)));
-        assert!(read[10].is_none());
+        let shown: Vec<String> = read.iter().map(|r| format!("{r:?}")).collect();
+        let text = format!("Some(Str({:?}))", "héllo".as_bytes());
+        assert_eq!(
+            shown,
+            [
+                "Some(Null)",
+                "Some(Bool(false))",
+                "Some(Bool(true))",
+                "Some(Int(-7))",
+                "Some(BigInt(-9223372036854775808))",
+                "Some(Dec(-12345, 2, 9))",
+                "Some(Double(2.5))",
+                text.as_str(),
+                "Some(Container)",
+                "Some(Container)",
+                "None",
+            ]
+        );
         // The inner containers read too: the empty array, and the object's key and value.
         let (s, e) = c.child(8).unwrap();
         let inner = Container::new(JsonView::from_trusted(&bytes[s..e])).unwrap();
@@ -280,5 +300,28 @@ mod tests {
             assert!(Container::new(v).is_none());
         }
         assert!(fast(&[TAG_STRING, 9, 0, 0, 0, b'a']).is_none());
+    }
+
+    #[test]
+    fn a_number_out_of_range_is_left_to_the_checked_read() {
+        for d in [f64::NAN, f64::INFINITY, -0.0] {
+            let mut node = vec![TAG_DOUBLE];
+            node.extend(d.to_bits().to_le_bytes());
+            assert!(fast(&node).is_none(), "{d}");
+        }
+        let ten38 = 10i128.pow(38);
+        for (mantissa, scale, precision) in [
+            (ten38, 0u16, 39u16),
+            (i128::MIN, 0, 1000),
+            (5, 0, 0),
+            (100, 0, 2),
+            (1, 3, 2),
+        ] {
+            let mut node = vec![TAG_DECIMAL];
+            node.extend(mantissa.to_le_bytes());
+            node.extend(scale.to_le_bytes());
+            node.extend(precision.to_le_bytes());
+            assert!(fast(&node).is_none(), "{mantissa} {scale} {precision}");
+        }
     }
 }

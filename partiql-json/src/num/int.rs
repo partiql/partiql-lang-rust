@@ -78,8 +78,6 @@ pub(crate) fn limbs(v: &BigInt) -> u64 {
 }
 
 impl Int {
-    pub(crate) const ZERO: Int = Int::Small(0);
-
     pub(crate) fn from_i128(v: i128) -> Int {
         if force_big() {
             Int::Big(Arc::new(BigInt::from(v)))
@@ -216,52 +214,6 @@ impl Int {
         Int::from_big(v * p)
     }
 
-    /// The value divided by 10^k, rounded half up: to the nearer integer, and away from zero at a tie.
-    pub(crate) fn div_pow10_half_up(&self, k: u64, meter: &mut Meter) -> Int {
-        if k == 0 || self.is_zero() {
-            return self.clone();
-        }
-        match self {
-            Int::Small(a) if !force_big() => {
-                // |a| < 2^127 < 5 * 10^38, so dividing by 10^39 or more rounds to zero.
-                match pow10_small(k) {
-                    Some(p) => Int::Small(div_half_up_i128(*a, p)),
-                    None => Int::ZERO,
-                }
-            }
-            _ => {
-                // A value with d digits is below 10^d, so dividing by 10^(d+1) or more rounds to zero.
-                if k > self.digits(meter) {
-                    return Int::from_i128(0);
-                }
-                let p = pow10_big(k, meter);
-                div_half_up_big(&self.to_big(meter), &p, meter)
-            }
-        }
-    }
-
-    /// The value divided by 10^k, rounded toward zero.
-    pub(crate) fn div_pow10_down(&self, k: u64, meter: &mut Meter) -> Int {
-        if k == 0 || self.is_zero() {
-            return self.clone();
-        }
-        match self {
-            Int::Small(a) if !force_big() => match pow10_small(k) {
-                Some(p) => Int::Small(a / p),
-                None => Int::ZERO,
-            },
-            _ => {
-                if k > self.digits(meter) {
-                    return Int::from_i128(0);
-                }
-                let p = pow10_big(k, meter);
-                let v = self.to_big(meter);
-                meter.charge(limbs(&v).saturating_mul(limbs(&p)));
-                Int::from_big(v / p)
-            }
-        }
-    }
-
     /// The value divided by 10^k, rounded with `mode`, as `BigDecimal.setScale` rounds.
     pub(crate) fn div_pow10_round(&self, k: u64, mode: Rounding, meter: &mut Meter) -> Int {
         if k == 0 || self.is_zero() {
@@ -386,17 +338,6 @@ fn round_step(mode: Rounding, r_sign: i32, half: Ordering, odd: bool) -> i128 {
         Rounding::HalfUp if half != Ordering::Less => away,
         Rounding::HalfEven if half == Ordering::Greater || (half == Ordering::Equal && odd) => away,
         Rounding::HalfUp | Rounding::HalfEven => 0,
-    }
-}
-
-/// `a / p` rounded half up, for `p > 0`.
-fn div_half_up_i128(a: i128, p: i128) -> i128 {
-    let (q, r) = (a / p, a % p);
-    // |r| < p, so 2|r| can't overflow. Here |q| < 2^127 / 10, so q ± 1 can't either.
-    if r.unsigned_abs() >= p.unsigned_abs() - r.unsigned_abs() {
-        q + a.signum()
-    } else {
-        q
     }
 }
 

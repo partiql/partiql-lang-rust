@@ -7,7 +7,8 @@ use partiql_json::path::{compile, JsonPath, PathError};
 /// Compiles `path` with every variable it uses bound, as PLK's `JsonPathReader.read` doesn't check SR 4.
 fn read(path: &str) -> Result<JsonPath, PathError> {
     let mut names: Vec<String> = Vec::new();
-    loop {
+    // Each round binds one more variable, and a path has fewer variables than characters
+    for _ in 0..=path.len() {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         match compile(path, &refs) {
             Err(PathError::InvalidJsonPath {
@@ -15,15 +16,15 @@ fn read(path: &str) -> Result<JsonPath, PathError> {
                 offset: None,
                 ..
             }) => {
-                names.push(
-                    reason
-                        .trim_start_matches("no PASSING argument is named ")
-                        .to_string(),
-                );
+                let name = reason
+                    .strip_prefix("no PASSING argument is named ")
+                    .unwrap_or_else(|| panic!("{path:?}: {reason}"));
+                names.push(name.to_string());
             }
             other => return other,
         }
     }
+    panic!("{path:?} names no new variable");
 }
 
 fn unescape(s: &str) -> String {

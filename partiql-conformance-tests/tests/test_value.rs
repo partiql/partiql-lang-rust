@@ -97,7 +97,10 @@ fn canonical_eq(a: &Value, e: &Value) -> bool {
 fn elements_match(a: &Bag, e: &Bag) -> bool {
     let (a_json, a_rest): (Vec<&Value>, Vec<&Value>) = a.iter().partition(|v| holds_json(v));
     let (e_json, e_rest): (Vec<&Value>, Vec<&Value>) = e.iter().partition(|v| holds_json(v));
-    let rest = |vs: Vec<&Value>| Bag::from(vs.into_iter().cloned().collect::<Vec<_>>());
+    let rest = |vs: Vec<&Value>| {
+        let lowered = vs.into_iter().map(|v| lower_variant(v).into_owned());
+        Bag::from(lowered.collect::<Vec<_>>())
+    };
     rest(a_rest) == rest(e_rest) && unordered_matches(&a_json, &e_json, |x, y| deep_matches(x, y))
 }
 
@@ -111,7 +114,7 @@ fn fields_match(a: &Tuple, e: &Tuple) -> bool {
         e.pairs().partition(|(_, v)| holds_json(v));
     let rest = |fs: Vec<Field<'_>>| {
         fs.into_iter()
-            .map(|(k, v)| (k.as_str(), v.clone()))
+            .map(|(k, v)| (k.as_str(), lower_variant(v).into_owned()))
             .collect::<Tuple>()
     };
     rest(a_rest) == rest(e_rest)
@@ -494,7 +497,7 @@ mod result_match_tests {
     /// PLK's comparator finds a DOUBLE equal to two BIGINTs near 2^53. Canonical equality is exact,
     /// so only 9007199254740992 matches `9007199254740992e0`, and both orders of the result match.
     #[test]
-    fn a_multiset_match_is_found_even_when_the_first_candidate_is_wrong() {
+    fn bigints_near_2_pow_53_match_only_their_exact_double() {
         let row = |n: Value| Value::from(tuple![("j", int(1)), ("n", n)]);
         let expected = || {
             Value::from(bag![
@@ -534,6 +537,15 @@ mod result_match_tests {
     /// one augmenting path through all n elements.
     #[test]
     fn kuhn_follows_a_long_augmenting_path() {
+        // The search keeps its own stack, so a small thread stack is enough. A recursive one overflows it
+        let run = std::thread::Builder::new().stack_size(128 * 1024);
+        run.spawn(long_augmenting_path)
+            .expect("a thread")
+            .join()
+            .expect("a match");
+    }
+
+    fn long_augmenting_path() {
         let n = 2_000;
         let a: Vec<usize> = (0..n).rev().collect();
         let e: Vec<usize> = (0..n).collect();

@@ -1,4 +1,6 @@
-# The reader's PLK oracle
+# The path reader's oracle
+
+PLK is PartiQL Kotlin (partiql-lang-kotlin), and PLR is PartiQL Rust (this repository).
 
 `../data/reader_golden.tsv` holds 50,000 paths and PLK 1.9.0's answer for each. `../path_reader_golden.rs` checks
 that PLR gives the same answer. Each line is `path <tab> answer`, with `\\`, `\t`, `\n`, `\r` and every character

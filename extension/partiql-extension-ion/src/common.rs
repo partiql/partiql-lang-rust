@@ -1,4 +1,7 @@
 /// The encoding to use when decoding/encoding Ion to/from `PartiQL` [`partiql_value::Value`]
+///
+/// The text reader of ion-rs 0.18, which this crate decodes with, panics on some text, such as a decimal exponent past
+/// `i64`. A caller that reads untrusted Ion text must be ready for a panic. Binary Ion is not known to panic.
 #[derive(Copy, Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Encoding {

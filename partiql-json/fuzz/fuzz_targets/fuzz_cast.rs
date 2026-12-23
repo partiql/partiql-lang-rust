@@ -1,10 +1,10 @@
 #![no_main]
-//! Casts arbitrary strings and numbers to every `RETURNING` type. A cast must never panic, and its result must fit
+//! Casts arbitrary strings, numbers and datetimes to every `RETURNING` type. A cast must never panic, and its result must fit
 //! the type.
 
 use libfuzzer_sys::fuzz_target;
 use partiql_json::cast::{json_value_cast, CastValue, SqlJsonType};
-use partiql_json_item::{JsonBuilder, JsonDate};
+use partiql_json_item::{JsonBuilder, JsonDate, JsonTime};
 
 const TODAY: JsonDate = JsonDate {
     year: 2026,
@@ -67,6 +67,20 @@ fuzz_target!(|data: &[u8]| {
     let mut builder = JsonBuilder::new();
     if builder.string(&text).is_ok() {
         items.push(builder.finish().expect("an item"));
+    }
+    // The first bytes as a datetime, of each type. The builder refuses one that doesn't exist.
+    let date = JsonDate { year: (a % 10_000) as i16, month: h[4] % 13, day: h[5] % 32 };
+    let time = JsonTime { hour: h[6] % 24, minute: h[7] % 60, second: h[4] % 60, nanosecond: a % 1_000_000_000 };
+    let offset = (h[0] & 1 == 1).then_some((b % 1_681) as i16 - 840);
+    for add in [
+        |b: &mut JsonBuilder, d, _, _| b.date(d),
+        |b: &mut JsonBuilder, _, t, o| b.time(t, o),
+        |b: &mut JsonBuilder, d, t, o| b.timestamp(d, t, o),
+    ] {
+        let mut builder = JsonBuilder::new();
+        if add(&mut builder, date, time, offset).is_ok() {
+            items.push(builder.finish().expect("an item"));
+        }
     }
     // The same bytes as JSON text, for numbers and other scalars.
     if let Ok(item) = partiql_json::parse_utf8(rest, false) {

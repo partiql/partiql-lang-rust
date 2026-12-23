@@ -716,20 +716,22 @@ impl<'vm> QueryIterator<'vm> {
         // a register may still refer to memory that the panic left freed.
         self.vm.halted = true;
         // SAFETY: as above; the loop and the graph routines it runs reborrow this one slice.
-        match self.dispatch(unsafe { &mut *registers }, false)? {
+        let exit = self.dispatch(unsafe { &mut *registers }, false)?;
+        let error = match exit {
             Ok(Exit::Row) => {
                 self.vm.halted = false;
                 // SAFETY: as above; the row is read before the next call
                 let regs = unsafe { &*registers };
-                Some(Ok(RegisterReader::new(&regs[0..self.vm.slot_count])))
+                return Some(Ok(RegisterReader::new(&regs[0..self.vm.slot_count])));
             }
-            Ok(Exit::Yield) => Some(Err(EngineError::IllegalState(
-                "GraphYield outside a graph routine".to_string(),
-            ))),
-            // An error stops the query: the instruction that failed wrote no result, so reading on would use the
-            // previous row's, and could give a row that a refused comparison should have blocked
-            Err(e) => Some(Err(e)),
-        }
+            Ok(Exit::Yield) => {
+                EngineError::IllegalState("GraphYield outside a graph routine".to_string())
+            }
+            Err(e) => e,
+        };
+        // An error stops the query, which is still halted: the instruction that failed wrote no result, so reading on
+        // would use the previous row's, and could give a row that a refused comparison should have blocked
+        Some(Err(error))
     }
 
     /// Run the bytecode from the current IP until `EmitRow` or `Halt`, or, in a `nested` run

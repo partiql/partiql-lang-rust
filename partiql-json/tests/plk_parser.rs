@@ -60,7 +60,7 @@ fn assert_limit(limit: JsonLimit, e: &JsonError) {
         JsonError::JsonLimitExceeded {
             limit: l, max: m, ..
         } => {
-            assert_eq!((*l, *m), (limit, Some(max as u64)), "{e}");
+            assert_eq!((*l, *m), (limit, max as u64), "{e}");
         }
         other => panic!("not JSON_LIMIT_EXCEEDED: {other}"),
     }

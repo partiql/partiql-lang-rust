@@ -2,6 +2,8 @@
 //! 1.9.0's `partiql-spi/src/test/kotlin/org/partiql/spi/internal/value/json/JsonQueryOperatorsTest.kt`, on the
 //! RFC's sample document. PLR has no CLOB, so the CLOB cases are not ported. The cases of `json_value_default`
 //! and of the planner's instance lookup are compile-time checks, ported in `partiql-eval/tests/json_query_operators.rs`.
+//! `constant arguments are checked` is not ported: PLK passes the path and the options to a function as values, and
+//! here they are a compiled path and enums, so a wrong one doesn't build.
 
 use std::time::{Duration, Instant};
 
