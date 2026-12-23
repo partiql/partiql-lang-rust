@@ -235,6 +235,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-eval: `CASE WHEN` takes an Ion `true` as true.
 - partiql-vm: a quoted name of a scanned row's field, as in `t."Id"`, matches only its own case. pqlite: an unquoted name reads a field of any case from a JSON or Ion file, where it read only the exact name.
 - partiql-vm: in strict mode, a path step that finds no value is an error, as in partiql-eval, a field of a scanned row included. A quoted name in a nested step matches only its own case.
+- partiql-vm, pqlite: a field a row doesn't have reads as MISSING, not as the previous row's value ([#957](https://github.com/partiql/partiql-lang-rust/pull/957)).
 - partiql-vm: a clone of a compiled plan reads its own string constants, not those of the plan it was cloned from, which could be freed first ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-json (EXPERIMENTAL): an SQL/JSON path at the nesting limit compiles and runs in about 40% less stack, so a debug build no longer overflows a 512 KB thread stack ([#942](https://github.com/partiql/partiql-lang-rust/pull/942)).
 - partiql-graph: a selective path pattern with a group WHERE or a restrictive path mode now charges the work of building its search keys ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
