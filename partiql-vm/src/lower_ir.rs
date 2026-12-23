@@ -1672,17 +1672,15 @@ impl<'a> Lowerer<'a> {
         let mut aggs = Vec::with_capacity(group_by.aggregate_exprs.len());
         for (i, agg) in group_by.aggregate_exprs.iter().enumerate() {
             let input = record + key_count + i as u16;
-            // DISTINCT changes nothing for MIN, MAX, ANY and EVERY, which a duplicate can't move
-            use partiql_logical::AggFunc as F;
-            let duplicates_count = matches!(agg.func, F::AggCount | F::AggSum | F::AggAvg);
-            let distinct =
-                match agg.setq == partiql_logical::SetQuantifier::Distinct && duplicates_count {
-                    true => Some(GroupDistinct {
-                        table: self.add_hash_table()?,
-                        new: self.alloc_reg()?,
-                    }),
-                    false => None,
-                };
+            // DISTINCT changes no result of MIN, MAX, ANY and EVERY, which a duplicate can't move, but it
+            // still tells the inputs apart, so a value of type JSON is refused there too, as in partiql-eval
+            let distinct = match agg.setq == partiql_logical::SetQuantifier::Distinct {
+                true => Some(GroupDistinct {
+                    table: self.add_hash_table()?,
+                    new: self.alloc_reg()?,
+                }),
+                false => None,
+            };
             let accum = self.alloc_reg()?;
             let (steps, finalize) = match &agg.func {
                 // AVG keeps a sum and a count

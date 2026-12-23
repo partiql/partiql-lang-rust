@@ -1,7 +1,10 @@
-use crate::compare::{eqg_cmp, eqg_rows};
+use crate::compare::{comparison_refused, contains_json, eqg_cmp, eqg_rows};
+use crate::error::Result;
 use crate::plan::SortKeys;
 use crate::value::ValueRef;
+use std::cell::Cell;
 use std::cmp::Ordering;
+use std::mem;
 
 /// A record stored in the sorter. Fields are ValueRefs pointing into the sorter's bank.
 pub(crate) struct SorterRecord {
@@ -79,9 +82,16 @@ impl Sorter {
 
     /// Sort all records by their key fields. The sort is stable: records with equal keys
     /// keep their insertion order. Returns false if the sorter is empty.
-    pub fn sort(&mut self) -> bool {
+    ///
+    /// ORDER BY refuses to compare two keys that are not NULL or MISSING when either holds a value of type JSON,
+    /// which RFC 0107 doesn't specify. The comparator still returns the existing total order, since `sort_by` may
+    /// panic on one that isn't total, and the refusal is returned after the sort. A later key is compared only
+    /// between records tied on the earlier ones, and any comparison sort compares each pair that ends up adjacent,
+    /// so whether a JSON key is compared doesn't depend on the algorithm. GROUP BY's keys are `eqg` keys, which
+    /// already refuse JSON.
+    pub fn sort(&mut self) -> Result<bool> {
         if self.records.is_empty() {
-            return false;
+            return Ok(false);
         }
         match &self.keys {
             SortKeys::Group(_) => {
@@ -105,18 +115,42 @@ impl Sorter {
                     .collect();
             }
             SortKeys::Order(orders) => {
-                self.records.sort_by(|a, b| {
-                    orders
-                        .iter()
-                        .enumerate()
-                        .map(|(i, order)| order.compare(&a.fields[i], &b.fields[i]))
-                        .find(|cmp| cmp.is_ne())
-                        .unwrap_or(Ordering::Equal)
+                // Each record's keys are checked once, as a bit per key
+                let keys = orders.len();
+                let json: Vec<bool> = self
+                    .records
+                    .iter()
+                    .flat_map(|r| r.fields[..keys].iter().map(contains_json))
+                    .collect();
+                let mut order: Vec<usize> = (0..self.records.len()).collect();
+                let refused = Cell::new(false);
+                order.sort_by(|&a, &b| {
+                    let (ra, rb) = (&self.records[a], &self.records[b]);
+                    for (i, key) in orders.iter().enumerate() {
+                        let (x, y) = (&ra.fields[i], &rb.fields[i]);
+                        if (json[a * keys + i] || json[b * keys + i]) && present(x) && present(y) {
+                            refused.set(true);
+                        }
+                        let cmp = key.compare(x, y);
+                        if cmp.is_ne() {
+                            return cmp;
+                        }
+                    }
+                    Ordering::Equal
                 });
+                if refused.get() {
+                    return Err(comparison_refused());
+                }
+                let mut records: Vec<Option<SorterRecord>> =
+                    mem::take(&mut self.records).into_iter().map(Some).collect();
+                self.records = order
+                    .into_iter()
+                    .filter_map(|i| records[i].take())
+                    .collect();
             }
         }
         self.position = 0;
-        true
+        Ok(true)
     }
 
     /// Every record's fields, in insertion order unless sorted since.
@@ -159,4 +193,9 @@ impl Sorter {
         self.position += 1;
         self.position < self.records.len()
     }
+}
+
+/// Whether a sort key is a value, not NULL or MISSING, which ORDER BY compares.
+fn present(value: &ValueRef<'_>) -> bool {
+    !matches!(value, ValueRef::Missing | ValueRef::Null)
 }

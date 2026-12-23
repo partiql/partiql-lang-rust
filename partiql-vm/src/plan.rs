@@ -1133,8 +1133,10 @@ impl<'vm> QueryIterator<'vm> {
                             ))))
                         }
                     };
-                    if !sorter.sort() {
-                        self.vm.ip = *eof_target as usize;
+                    match sorter.sort() {
+                        Ok(true) => {}
+                        Ok(false) => self.vm.ip = *eof_target as usize,
+                        Err(e) => return Some(Err(e)),
                     }
                 }
 

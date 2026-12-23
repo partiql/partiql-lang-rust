@@ -53,6 +53,30 @@ pub enum Value {
 }
 
 impl Value {
+    /// Whether this value is of type JSON, or a list, bag or tuple that holds one at any depth (EXPERIMENTAL).
+    /// RFC 0107 doesn't specify how a value of type JSON compares, so the engines refuse every comparison that
+    /// reaches one. The walk keeps its own stack, so a value nested deeper than a safe recursion is no problem.
+    #[must_use]
+    pub fn contains_json(&self) -> bool {
+        // A scalar costs one tag check, and allocates nothing
+        match self {
+            Value::Json(_) => return true,
+            Value::List(_) | Value::Bag(_) | Value::Tuple(_) => {}
+            _ => return false,
+        }
+        let mut stack: Vec<&Value> = vec![self];
+        while let Some(value) = stack.pop() {
+            match value {
+                Value::Json(_) => return true,
+                Value::List(l) => stack.extend(l.iter()),
+                Value::Bag(b) => stack.extend(b.iter()),
+                Value::Tuple(t) => stack.extend(t.values()),
+                _ => {}
+            }
+        }
+        false
+    }
+
     #[inline]
     #[must_use]
     pub fn is_tuple(&self) -> bool {

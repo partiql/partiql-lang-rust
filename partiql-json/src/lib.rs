@@ -36,6 +36,11 @@
 //!   otherwise MISSING in permissive mode and an error in strict mode. Use `JSON(text)` to parse JSON text, and
 //!   `JSON_VALUE ... RETURNING` to read an SQL value. An Ion value to JSON is FEATURE_NOT_SUPPORTED, because the
 //!   RFC hasn't decided how each Ion value maps.
+//! - **Comparison.** Comparing a value of type JSON, with JSON or with any other type, is FEATURE_NOT_SUPPORTED
+//!   in both modes: `=`, `<>`, `<`, `BETWEEN`, `IN`, a join on it, `DISTINCT`, `GROUP BY`, `ORDER BY`, `MIN`,
+//!   `MAX` and the set operations that remove duplicates, with JSON at any depth. A pair with NULL or MISSING at
+//!   the top is not compared, and neither is one value alone in `ORDER BY` or `MIN`. Compare an SQL value read
+//!   with `JSON_VALUE` instead.
 //! - **`||` and `IN`** don't take a value of type JSON (`||` on either side, `IN` on the right):
 //!   FUNCTION_TYPE_MISMATCH. Read a scalar with `JSON_VALUE` first. `FROM` iterates an SQL/JSON array.
 //!

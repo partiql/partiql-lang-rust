@@ -399,6 +399,7 @@ impl<'c> EvaluatorPlanner<'c> {
                         name: a_e.name.to_string(),
                         expr: self.plan_value::<{ STRICT }>(&a_e.expr),
                         func,
+                        compares: matches!(a_e.func, AggFunc::AggMin | AggFunc::AggMax),
                     };
                     match a_e.setq {
                         SetQuantifier::All => aggs.push(agg),

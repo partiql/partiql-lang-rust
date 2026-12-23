@@ -1,5 +1,5 @@
 use crate::error::EvaluationError;
-use partiql_json::JsonError;
+use partiql_json::{feature, JsonError};
 
 use crate::eval::expr::{BindError, EvalExpr};
 use crate::eval::EvalContext;
@@ -11,7 +11,6 @@ use partiql_value::Value::{Missing, Null};
 
 use std::borrow::{Borrow, Cow};
 use std::fmt::{Debug, Formatter};
-use std::hash::Hash;
 
 use std::marker::PhantomData;
 
@@ -131,10 +130,12 @@ pub(crate) enum ArgCheckControlFlow<B, C, R = B> {
     Refuse(JsonError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ArgValidateError {
     pub(crate) message: String,
     pub(crate) propagate: Value,
+    /// A refusal that is recorded in both modes when fatal, in place of `message`.
+    pub(crate) refusal: Option<JsonError>,
 }
 
 /// A type which performs argument checking during evaluation.
@@ -264,6 +265,40 @@ impl<Inner: ArgChecker, J: JsonOperands> ArgChecker for JsonRefusingArgChecker<I
 
     fn validate_args(args: Vec<Cow<'_, Value>>) -> Result<Vec<Cow<'_, Value>>, ArgValidateError> {
         Inner::validate_args(args)
+    }
+}
+
+/// An [`ArgChecker`] for a comparison: after the NULL and MISSING rules of `Inner`, an argument that holds a value
+/// of type JSON at any depth refuses the comparison, a fatal FEATURE_NOT_SUPPORTED. RFC 0107 doesn't specify how
+/// JSON compares, with JSON or with any other type. The check comes before `Inner`'s own validation, so `<` on JSON
+/// is refused, not a type mismatch.
+#[derive(Debug)]
+pub(crate) struct JsonComparisonArgChecker<Inner: ArgChecker> {
+    marker: PhantomData<Inner>,
+}
+
+impl<Inner: ArgChecker> ArgChecker for JsonComparisonArgChecker<Inner> {
+    fn arg_check<'a>(
+        typ: &PartiqlShape,
+        arg: Cow<'a, Value>,
+    ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
+        Inner::arg_check(typ, arg)
+    }
+
+    fn validate_args(args: Vec<Cow<'_, Value>>) -> Result<Vec<Cow<'_, Value>>, ArgValidateError> {
+        if args.iter().any(|arg| arg.contains_json()) {
+            return Err(comparison_refusal());
+        }
+        Inner::validate_args(args)
+    }
+}
+
+/// The refusal of a comparison that reaches a value of type JSON.
+pub(crate) fn comparison_refusal() -> ArgValidateError {
+    ArgValidateError {
+        message: String::new(),
+        propagate: Value::Missing,
+        refusal: Some(JsonError::not_supported(feature::COMPARISON)),
     }
 }
 
@@ -457,11 +492,21 @@ where
         match ArgC::validate_args(result) {
             Ok(result) => ControlFlow::Continue(result),
             Err(err) => {
-                if STRICT {
-                    ctx.add_error(EvaluationError::IllegalState(format!(
+                match err.refusal {
+                    // One fatal error stops the query after the operator, so a refusal on every row of a large
+                    // input records only the first
+                    Some(e) if e.is_fatal() => {
+                        if !ctx.has_fatal_error() {
+                            ctx.add_error(EvaluationError::Json(e));
+                        }
+                    }
+                    Some(e) if STRICT => ctx.add_error(EvaluationError::Json(e)),
+                    Some(_) => {}
+                    None if STRICT => ctx.add_error(EvaluationError::IllegalState(format!(
                         "Arguments failed validation: {}",
                         err.message
-                    )))
+                    ))),
+                    None => {}
                 }
                 ControlFlow::Break(err.propagate)
             }
