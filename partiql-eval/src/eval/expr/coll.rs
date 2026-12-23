@@ -1,6 +1,7 @@
 use crate::eval::evaluable::SetQuantifier;
 
-use crate::eval::expr::{BindError, BindEvalExpr, EvalExpr};
+use crate::eval::expr::{refuse_json, BindError, BindEvalExpr, EvalExpr};
+use partiql_json::feature;
 
 use itertools::{Itertools, Unique};
 
@@ -43,14 +44,26 @@ impl BindEvalExpr for EvalCollFn {
         fn create<const STRICT: bool, F>(
             types: [PartiqlShape; 1],
             args: Vec<Box<dyn EvalExpr>>,
+            compares: Compares,
             f: F,
         ) -> Result<Box<dyn EvalExpr>, BindError>
         where
             F: Fn(ValueIter<'_>) -> Value + 'static,
         {
-            UnaryValueExpr::create_typed::<{ STRICT }, _>(types, args, move |value| {
-                value.sequence_iter().map_or(Missing, &f)
-            })
+            UnaryValueExpr::create_typed_with_ctx::<{ STRICT }, _>(
+                types,
+                args,
+                move |value, ctx| {
+                    if value
+                        .sequence_iter()
+                        .is_some_and(|items| compares.refuses(items))
+                    {
+                        refuse_json(ctx, feature::COMPARISON);
+                        return Missing;
+                    }
+                    value.sequence_iter().map_or(Missing, &f)
+                },
+            )
         }
 
         // use DummyShapeBuilder, as we don't care about shape Ids for evaluation dispatch
@@ -72,25 +85,82 @@ impl BindEvalExpr for EvalCollFn {
 
         match self {
             EvalCollFn::Count(setq) => {
-                create::<{ STRICT }, _>([any_elems], args, move |it| it.coll_count(setq))
+                create::<{ STRICT }, _>([any_elems], args, Compares::of(setq, false), move |it| {
+                    it.coll_count(setq)
+                })
             }
-            EvalCollFn::Avg(setq) => {
-                create::<{ STRICT }, _>([numeric_elems], args, move |it| it.coll_avg(setq))
-            }
+            EvalCollFn::Avg(setq) => create::<{ STRICT }, _>(
+                [numeric_elems],
+                args,
+                Compares::of(setq, false),
+                move |it| it.coll_avg(setq),
+            ),
             EvalCollFn::Max(setq) => {
-                create::<{ STRICT }, _>([any_elems], args, move |it| it.coll_max(setq))
+                create::<{ STRICT }, _>([any_elems], args, Compares::of(setq, true), move |it| {
+                    it.coll_max(setq)
+                })
             }
             EvalCollFn::Min(setq) => {
-                create::<{ STRICT }, _>([any_elems], args, move |it| it.coll_min(setq))
+                create::<{ STRICT }, _>([any_elems], args, Compares::of(setq, true), move |it| {
+                    it.coll_min(setq)
+                })
             }
-            EvalCollFn::Sum(setq) => {
-                create::<{ STRICT }, _>([numeric_elems], args, move |it| it.coll_sum(setq))
-            }
-            EvalCollFn::Any(setq) => {
-                create::<{ STRICT }, _>([boolean_elems], args, move |it| it.coll_any(setq))
-            }
-            EvalCollFn::Every(setq) => {
-                create::<{ STRICT }, _>([boolean_elems], args, move |it| it.coll_every(setq))
+            EvalCollFn::Sum(setq) => create::<{ STRICT }, _>(
+                [numeric_elems],
+                args,
+                Compares::of(setq, false),
+                move |it| it.coll_sum(setq),
+            ),
+            EvalCollFn::Any(setq) => create::<{ STRICT }, _>(
+                [boolean_elems],
+                args,
+                Compares::of(setq, false),
+                move |it| it.coll_any(setq),
+            ),
+            EvalCollFn::Every(setq) => create::<{ STRICT }, _>(
+                [boolean_elems],
+                args,
+                Compares::of(setq, false),
+                move |it| it.coll_every(setq),
+            ),
+        }
+    }
+}
+
+/// Which of a `COLL_*` function's elements it compares, for the refusal of a value of type JSON: RFC 0107 doesn't
+/// specify how JSON compares. NULL and MISSING elements are skipped, so they are never compared.
+#[derive(Debug, Clone, Copy)]
+enum Compares {
+    /// None: `COLL_COUNT`, `COLL_SUM` and the like without DISTINCT.
+    Nothing,
+    /// Every element with every other, to remove duplicates: DISTINCT, even over one element.
+    Distinct,
+    /// Each element with the result so far: `COLL_MIN` and `COLL_MAX`, so one element alone is not compared.
+    Order,
+}
+
+impl Compares {
+    fn of(setq: SetQuantifier, orders: bool) -> Self {
+        match (setq, orders) {
+            (SetQuantifier::Distinct, _) => Compares::Distinct,
+            (SetQuantifier::All, true) => Compares::Order,
+            (SetQuantifier::All, false) => Compares::Nothing,
+        }
+    }
+
+    /// Whether comparing `items` reaches a value of type JSON.
+    fn refuses(self, items: ValueIter<'_>) -> bool {
+        let mut present = items.filter(|e| e.is_present());
+        match self {
+            Compares::Nothing => false,
+            Compares::Distinct => present.any(Value::contains_json),
+            Compares::Order => {
+                let (mut count, mut json) = (0usize, false);
+                for item in present {
+                    count += 1;
+                    json |= item.contains_json();
+                }
+                json && count > 1
             }
         }
     }

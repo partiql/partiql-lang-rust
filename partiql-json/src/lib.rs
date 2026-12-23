@@ -9,13 +9,41 @@
 //! - [`path`]: the SQL/JSON path language of SQL:2023 §9.45 and §9.46, compiled to an IR and run over SQL/JSON
 //!   items in lax and strict mode, with a work budget and memory caps per call.
 //!
-//! PLK (partiql-lang-kotlin) 1.9.0 is the reference for every behavior here. Untrusted input never panics: the crate
-//! forbids `unsafe`, and the hand-written modules deny `unwrap`, `expect`, slice indexing, unchecked arithmetic and
-//! truncating casts. The JSON text parser's byte scanners are the one exception for indexing, as `parse.rs` explains.
+//! PLK (partiql-lang-kotlin) 1.9.0 and RFC 0107 are the reference for every behavior here. Untrusted input never
+//! panics: the crate forbids `unsafe`, and the hand-written modules deny `unwrap`, `expect`, slice indexing,
+//! unchecked arithmetic and truncating casts. The JSON text parser's byte scanners are the one exception for
+//! indexing, as `parse.rs` explains.
 //! Unchecked arithmetic is allowed in the byte scanners, in parts of `num`, and in the comparison and text code of
 //! the path evaluator, and each place explains its bounds. A truncating cast is allowed only where a saturating
 //! `as` is the rule, as in `cast`, which converts a double to an integer or a float as Kotlin's `toLong` and
 //! `toFloat` do.
+//!
+//! # Not supported yet
+//!
+//! Values of type JSON follow RFC 0107 (partiql/partiql-lang#107). What the RFC leaves for later, or
+//! partiql-lang-kotlin 1.9.0 doesn't build yet, is refused, never given a guessed result. The refusals, and what
+//! to write instead:
+//!
+//! - **A path step on a value of type JSON**, such as `j.a`, `j['a']`, `j[0]`, `j[*]` or `j.*` (SQL:2023's
+//!   simplified accessor, §6.36), is FEATURE_NOT_SUPPORTED in both modes. Read a member with
+//!   `JSON_QUERY(j, 'lax $.a')` for a value of type JSON, or `JSON_VALUE(j, 'lax $.a')` for an SQL scalar. When
+//!   lowering knows the type, as for `JSON('{}').a`, it is a compile error. Otherwise, as for `i.a` where `i` comes
+//!   from `FROM JSON(...) AS i`, the query fails when it runs.
+//! - **`UNPIVOT` and `SELECT x.*`** on a value of type JSON are FEATURE_NOT_SUPPORTED. Read the members with an
+//!   SQL/JSON path instead, such as `JSON_QUERY(j, 'lax $.keyvalue()' WITH ARRAY WRAPPER)`.
+//! - **`CAST`.** Only a value of type JSON, or NULL, casts to JSON, and a value of type JSON casts to nothing
+//!   else (SQL:2023 §6.13). Any other cast is UNDEFINED_CAST: a compile error when lowering knows both types, and
+//!   otherwise MISSING in permissive mode and an error in strict mode. Use `JSON(text)` to parse JSON text, and
+//!   `JSON_VALUE ... RETURNING` to read an SQL value. An Ion value to JSON is FEATURE_NOT_SUPPORTED, because the
+//!   RFC hasn't decided how each Ion value maps.
+//! - **Comparison.** Comparing a value of type JSON, with JSON or with any other type, is FEATURE_NOT_SUPPORTED
+//!   in both modes: `=`, `<>`, `<`, `BETWEEN`, `IN`, `NULLIF`, simple `CASE`, a join on it, `DISTINCT`,
+//!   in an aggregate or a `COLL_*` function too, `GROUP BY`, `ORDER BY`, `MIN`, `MAX` and the set operations that
+//!   match rows, with JSON at any depth. A pair with NULL or MISSING at
+//!   the top is not compared, and neither is one value alone in `ORDER BY` or `MIN`. Compare an SQL value read
+//!   with `JSON_VALUE` instead.
+//! - **`||` and `IN`** don't take a value of type JSON (`||` on either side, `IN` on the right):
+//!   FUNCTION_TYPE_MISMATCH. Read a scalar with `JSON_VALUE` first. `FROM` iterates an SQL/JSON array.
 //!
 //! # JSON text
 //!
