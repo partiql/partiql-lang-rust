@@ -31,7 +31,7 @@ use partiql_vm::{
 
 use crate::catalog::{
     canonical_name, hash_to_entry_id, table_type, PropertyGraphs, RowBlock, SnapshotCatalog,
-    OVER_BUDGET, TABLE_BYTES_PER_UNIT,
+    OVER_BUDGET,
 };
 use crate::common;
 use crate::lexer::{PartiqlLexer, Token};
@@ -246,7 +246,7 @@ fn tables_of(def: &PropertyGraphDef) -> Result<Vec<String>> {
     tables.sort();
     tables.dedup();
     match tables.iter().find(|t| is_system_table(t)) {
-        Some(table) => Err(format!("it reads the system table {table}").into()),
+        Some(table) => Err(format!("it reads the system table {}", quoted_name(table)).into()),
         None => Ok(tables),
     }
 }
@@ -332,27 +332,38 @@ fn nested_tokens(text: &str) -> usize {
 }
 
 /// A rough estimate of the bytes that the expressions of the definition `text` build for one row
-/// with `||`, function calls and `CHAR(n)`, when no row of its tables has more than `row` bytes. Each bracket can be a call that copies its
-/// input. A chain of `||` copies what it has so far once for each operator, and a cast to
-/// `CHAR(n)` pads.
+/// with `||`, function calls and `CHAR(n)`, when no row of its tables has more than `row` bytes.
+/// Each bracket can be a call that copies its input. A chain of `||` copies what it has so far
+/// once for each operator, and a cast to `CHAR(n)` pads to `n`.
 fn built_bytes(text: &str, row: usize) -> usize {
     let mut tracker = LineOffsetTracker::default();
-    let (mut calls, mut concats, mut pads) = (0usize, 0usize, 0usize);
-    for (_, token, _) in PartiqlLexer::new(text, &mut tracker).map_while(std::result::Result::ok) {
+    let mut tokens = PartiqlLexer::new(text, &mut tracker)
+        .map_while(std::result::Result::ok)
+        .map(|(_, token, _)| token)
+        .peekable();
+    let (mut calls, mut concats, mut padded) = (0usize, 0usize, 0usize);
+    while let Some(token) = tokens.next() {
         match token {
             Token::OpenParen => calls += 1,
             Token::DblPipe => concats += 1,
+            // `CHAR(n)`. Without a length it is CHAR(1), or a column of that name.
             Token::UnquotedIdent(name)
-                if name.eq_ignore_ascii_case("char") || name.eq_ignore_ascii_case("character") =>
+                if (name.eq_ignore_ascii_case("char")
+                    || name.eq_ignore_ascii_case("character"))
+                    && tokens.next_if(|t| matches!(t, Token::OpenParen)).is_some() =>
             {
-                pads += 1;
+                calls += 1;
+                let length = match tokens.peek() {
+                    Some(Token::Int(n)) => n.parse().unwrap_or(MAX_CHAR_BYTES),
+                    _ => 0,
+                };
+                padded = padded.saturating_add(length.min(MAX_CHAR_BYTES));
             }
             _ => {}
         }
     }
     let input = row.saturating_add(text.len());
     let copies = concats.saturating_mul(concats + 1).saturating_add(calls);
-    let padded = pads.saturating_mul(MAX_CHAR_BYTES);
     // A chain can also hold the padded values
     let padded = padded.saturating_mul(concats + 1);
     copies.saturating_mul(input).saturating_add(padded)
@@ -445,7 +456,7 @@ fn compile(
 /// other entry is a table, and is left to the statement's own scans.
 ///
 /// Reading and building charge `graphs`, the statement's budget for stored graphs: one unit for
-/// each started 4 KiB of table rows and for each read of a row, besides what [`Materializer`] charges.
+/// each started 64 bytes of table rows and for each read of a row, besides what [`Materializer`] charges.
 pub(super) fn build(
     db: &Arc<HeedDB>,
     entries: &HashSet<EntryId>,
@@ -491,9 +502,9 @@ pub(super) fn build(
             }
             let mut bytes = 0;
             let block = RowBlock::copy_table(db, &rtxn, txn, &table, |row| {
-                let before = usize::div_ceil(bytes, TABLE_BYTES_PER_UNIT);
+                let before = usize::div_ceil(bytes, ROW_BYTES_PER_UNIT);
                 bytes += row;
-                let units = usize::div_ceil(bytes, TABLE_BYTES_PER_UNIT) - before;
+                let units = usize::div_ceil(bytes, ROW_BYTES_PER_UNIT) - before;
                 match graphs.charge_hit(units) {
                     true => Ok(()),
                     false => Err(over_budget(&name, graphs)),
@@ -571,6 +582,13 @@ fn build_one(
         e => in_graph(name, &e.to_string()),
     };
     while let Some(table) = materializer.current() {
+        let cannot_read = |why: &str| {
+            let table = quoted_name(&table.alias);
+            in_graph(
+                name,
+                &format!("element table {table} cannot be read: {why}"),
+            )
+        };
         // The engine's texts can quote a row's values, so only the scan's own texts, which name
         // positions and limits, are kept
         let unreadable = |e: EngineError| {
@@ -581,11 +599,7 @@ fn build_one(
                 EngineError::ReaderError(why) => why,
                 _ => "its query failed".to_string(),
             };
-            let table = quoted_name(&table.alias);
-            in_graph(
-                name,
-                &format!("element table {table} cannot be read: {why}"),
-            )
+            cannot_read(&why)
         };
         let (compiled, context) = compile(table, catalog).map_err(unreadable)?;
         let mut vm = PartiQLVM::new(compiled, &context).map_err(unreadable)?;
@@ -597,7 +611,8 @@ fn build_one(
             let row = row_to_columns(&row.map_err(unreadable)?, &shape, columns, room);
             let row = row.map_err(|why| match why.0 == TOO_LARGE {
                 true => over_budget(name, graphs),
-                false => unreadable(EngineError::NotImplemented),
+                // The conversion's own text can quote the value
+                false => cannot_read("one of its values has no PartiQL value"),
             })?;
             materializer.row(row).map_err(failed)?;
         }
@@ -728,6 +743,42 @@ mod tests {
         assert_eq!(run(&session, "SELECT * FROM _property_graphs").unwrap(), 0);
         let version = db(&session).read_schema_version().unwrap();
         assert!(version < PROPERTY_GRAPH_SCHEMA_VERSION);
+    }
+
+    /// A file that got a later version without property graphs keeps its user table.
+    #[test]
+    fn a_later_version_does_not_make_a_user_table_the_system_table() {
+        let (_dir, session) = open();
+        run(&session, "CREATE TABLE t").unwrap();
+        db(&session).inject_table_for_tests(PROPERTY_GRAPHS_DB);
+        let later = PROPERTY_GRAPH_SCHEMA_VERSION + 1;
+        db(&session).set_schema_version(later).unwrap();
+        let names = db(&session)
+            .list_property_graph_names(&db(&session).read_txn().unwrap())
+            .unwrap();
+        assert!(names.is_empty());
+        let error = run(&session, CREATE_G).unwrap_err();
+        assert!(
+            error.contains("has a table named _property_graphs"),
+            "{error}"
+        );
+    }
+
+    /// The first property graph keeps a later version.
+    #[test]
+    fn the_first_property_graph_keeps_a_later_version() {
+        let (_dir, session) = open();
+        run(&session, "CREATE TABLE t").unwrap();
+        let later = PROPERTY_GRAPH_SCHEMA_VERSION + 1;
+        db(&session).set_schema_version(later).unwrap();
+        db(&session)
+            .create_property_graph("g", b"row", &[], b"name")
+            .unwrap();
+        assert_eq!(db(&session).read_schema_version().unwrap(), later);
+        let names = db(&session)
+            .list_property_graph_names(&db(&session).read_txn().unwrap())
+            .unwrap();
+        assert_eq!(names, ["g"]);
     }
 
     /// A row that a file's author crafted fails its own graph, and no other.
@@ -930,12 +981,46 @@ mod tests {
             let query = format!("SELECT * FROM ({graph} MATCH (a)) AS m");
             run(&with_budget(&session, budget), &query)
         };
-        for (graph, budget, rows) in [("joins", 5_000, 0), ("wide", 4_000, 1), ("built", 4_000, 1)]
+        for (graph, budget, rows) in [("joins", 5_000, 0), ("wide", 6_000, 1), ("built", 6_000, 1)]
         {
             let error = with(graph, budget).unwrap_err();
             assert!(error.contains("units of graph work"), "{graph}: {error}");
             assert_eq!(with(graph, 2_000_000), Ok(rows), "{graph}");
         }
+    }
+
+    /// The copy of a table charges by its bytes: about 2,000 units for 200 rows of 600 bytes, and
+    /// the rest of the build takes less than 1,000.
+    #[test]
+    fn copying_a_table_charges_its_bytes() {
+        let (_dir, session) = open();
+        let text = "x".repeat(600);
+        let rows: Vec<String> = (0..200)
+            .map(|i| format!("{{'id': {i}, 'x': '{text}'}}"))
+            .collect();
+        for create in [
+            &format!(
+                "CREATE TABLE t AS (SELECT * FROM << {} >>)",
+                rows.join(", ")
+            ),
+            "CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id) NO PROPERTIES)",
+        ] {
+            run(&session, create).unwrap();
+        }
+        assert!(run(&with_budget(&session, 1_500), MATCH_G).is_err());
+        assert_eq!(run(&with_budget(&session, 3_500), MATCH_G), Ok(1));
+    }
+
+    #[test]
+    fn the_built_bytes_estimate_reads_lengths() {
+        // a column named char pads nothing
+        assert_eq!(built_bytes("char", 0), 0);
+        assert_eq!(built_bytes("CHAR(7)", 0), 7 + 7);
+        assert_eq!(
+            built_bytes("CHARACTER(9999999999999999999999)", 0),
+            33 + MAX_CHAR_BYTES
+        );
+        assert_eq!(built_bytes("a||b||c", 3), 6 * (3 + 7));
     }
 
     /// A table or graph made later, the graph itself included, does not change what a bare name

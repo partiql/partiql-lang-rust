@@ -393,8 +393,9 @@ impl RowBlock {
     }
 }
 
-/// The table bytes that cost one unit of graph work to read into a property graph.
-pub(crate) const TABLE_BYTES_PER_UNIT: usize = 4096;
+/// The bytes of a table snapshot's row that cost one more unit of graph work each time an element
+/// table's query reads it.
+const READ_BYTES_PER_UNIT: usize = 4096;
 
 /// The text of the error for a snapshot row past the statement's graph work budget.
 pub(crate) const OVER_BUDGET: &str = "the graph work limit was reached";
@@ -466,7 +467,7 @@ impl DataSource for HeedTableSource {
         // Each read of a snapshot's row charges the statement, a join's repeated reads included,
         // so a stored definition's queries cannot run for long on a small budget
         if matches!(self.rows, Rows::Snapshot(_))
-            && !self.graphs.charge_hit(1 + row.len() / TABLE_BYTES_PER_UNIT)
+            && !self.graphs.charge_hit(1 + row.len() / READ_BYTES_PER_UNIT)
         {
             return Err(EngineError::ReaderError(OVER_BUDGET.to_string()));
         }

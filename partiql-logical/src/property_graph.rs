@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 /// EXPERIMENTAL: this may change in any release.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct PropertyGraphDef {
     pub name: BindingsName<'static>,
     /// In declaration order.
@@ -21,6 +22,19 @@ pub struct PropertyGraphDef {
     pub tables: Vec<BindingsName<'static>>,
 }
 
+impl PropertyGraphDef {
+    /// A graph with this name and nothing in it.
+    #[must_use]
+    pub fn new(name: BindingsName<'static>) -> Self {
+        PropertyGraphDef {
+            name,
+            vertex_tables: vec![],
+            edge_tables: vec![],
+            tables: vec![],
+        }
+    }
+}
+
 /// One element table of a [`PropertyGraphDef`]: each row of `rows` is one vertex or one edge.
 ///
 /// `rows` projects these columns, in this order: the element table's whole row, the `KEY`
@@ -28,6 +42,7 @@ pub struct PropertyGraphDef {
 /// and one column for each of `properties`.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct ElementTableDef {
     /// The element table's alias. Element ids start with it.
     pub alias: String,
@@ -45,9 +60,26 @@ pub struct ElementTableDef {
     pub properties: Vec<String>,
 }
 
+impl ElementTableDef {
+    /// A vertex table without a key, labels or properties.
+    #[must_use]
+    pub fn new(alias: String, rows: LogicalPlan<BindingsOp>) -> Self {
+        ElementTableDef {
+            alias,
+            rows,
+            key: vec![],
+            ends: None,
+            labels: vec![],
+            all_columns: vec![],
+            properties: vec![],
+        }
+    }
+}
+
 /// One end of an edge table: `KEY (...) REFERENCES <vertex table> (...)`.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct EdgeEndDef {
     /// The names of the edge table's columns.
     pub key: Vec<String>,
@@ -55,4 +87,15 @@ pub struct EdgeEndDef {
     pub vertex_table: usize,
     /// For each `KEY` column of the vertex table, the position in `key` that references it.
     pub key_order: Vec<usize>,
+}
+
+impl EdgeEndDef {
+    #[must_use]
+    pub fn new(key: Vec<String>, vertex_table: usize, key_order: Vec<usize>) -> Self {
+        EdgeEndDef {
+            key,
+            vertex_table,
+            key_order,
+        }
+    }
 }
