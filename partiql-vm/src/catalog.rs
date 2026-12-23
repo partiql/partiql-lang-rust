@@ -347,6 +347,10 @@ impl Default for CompilationContext {
 pub struct ExecutionContext {
     catalogs: FxHashMap<CatalogId, Box<dyn ExecutionCatalog>>,
     table_functions: HashMap<String, Arc<dyn TableFunction>>,
+    /// The query clock, or `None` for the system clock when the query starts.
+    now: Option<partiql_value::DateTime>,
+    /// [`ExecutionContext::max_json_steps`].
+    max_json_steps: u64,
 }
 
 impl ExecutionContext {
@@ -355,7 +359,37 @@ impl ExecutionContext {
         ExecutionContext {
             catalogs: FxHashMap::default(),
             table_functions: HashMap::new(),
+            now: None,
+            max_json_steps: partiql_json::path::DEFAULT_MAX_JSON_STEPS,
         }
+    }
+
+    /// This context with its query clock set to `now` (EXPERIMENTAL). `JSON_VALUE ... RETURNING TIMESTAMP` of a
+    /// TIME takes today's date in UTC from it. Without it, the VM reads the system clock when a query starts.
+    #[must_use]
+    pub fn with_now(mut self, now: partiql_value::DateTime) -> Self {
+        self.now = Some(now);
+        self
+    }
+
+    /// The query clock, if one is set.
+    pub fn now(&self) -> Option<&partiql_value::DateTime> {
+        self.now.as_ref()
+    }
+
+    /// This context with [`ExecutionContext::max_json_steps`] set to `steps` (EXPERIMENTAL).
+    #[must_use]
+    pub fn with_max_json_steps(mut self, steps: u64) -> Self {
+        self.max_json_steps = steps;
+        self
+    }
+
+    /// The most steps one SQL/JSON path call of `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` may take
+    /// (EXPERIMENTAL). Each call on each row has its own budget, as in `partiql-eval`. Past it, the query stops
+    /// with JSON_LIMIT_EXCEEDED in both modes. The default is
+    /// [`DEFAULT_MAX_JSON_STEPS`](partiql_json::path::DEFAULT_MAX_JSON_STEPS).
+    pub fn max_json_steps(&self) -> u64 {
+        self.max_json_steps
     }
 
     /// Register a table function by name.
