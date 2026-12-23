@@ -15,6 +15,11 @@ pub mod graph_test_support {
     pub fn seed_index_builds() -> usize {
         crate::eval::graph::seed::builds()
     }
+
+    /// How many passes over a graph's nodes this thread has made to prove node WHERE kernels.
+    pub fn kernel_proof_passes() -> usize {
+        crate::eval::graph::kernel::passes()
+    }
 }
 
 #[cfg(test)]
