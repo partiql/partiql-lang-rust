@@ -968,6 +968,67 @@ fn strict_key_steps() {
     }
 }
 
+/// Arithmetic on a value that is not a number is MISSING, or an error in strict mode. On a datetime
+/// or an INTERVAL it is an error in both modes, as the VM has no such arithmetic.
+#[test]
+fn arithmetic_on_a_value_that_is_not_a_number() {
+    let run = |expr: &str, mode| {
+        let query = format!("SELECT VALUE {expr} FROM <<0>> AS z");
+        try_eval_vm_mode(&query, &[], &[None], mode)
+            .pop()
+            .expect("one run")
+            .map_err(|e| e.to_string())
+    };
+    let modes = [EvaluationMode::Permissive, EvaluationMode::Strict];
+    for operand in ["'a'", "true", "[1]", "{'a': 1}", "JSON('1')", "`\"a\"`"] {
+        for expr in [
+            format!("{operand} + 1"),
+            format!("1 - {operand}"),
+            format!("{operand} * 2.5"),
+            format!("{operand} / 2e0"),
+            format!("{operand} % 2"),
+            format!("{operand} ^ 2"),
+            format!("2 ^ {operand}"),
+            format!("+({operand})"),
+            format!("-({operand})"),
+        ] {
+            let [permissive, strict] = modes.map(|mode| run(&expr, mode));
+            assert_eq!(
+                permissive,
+                Ok(parse_ion("$bag::[$missing::null]")),
+                "{expr}"
+            );
+            let error = strict.expect_err(&expr);
+            assert!(
+                error.contains("arithmetic takes numbers"),
+                "{expr}: {error}"
+            );
+        }
+    }
+    for mode in modes {
+        for (expr, want) in [
+            ("NULL + 'a'", "null"),
+            ("'a' + MISSING", "$missing::null"),
+            ("NULL ^ 2", "null"),
+            ("+NULL", "null"),
+            ("+1.50", "1.50"),
+            ("+`5`", "5"),
+        ] {
+            let want = parse_ion(&format!("$bag::[{want}]"));
+            assert_eq!(run(expr, mode), Ok(want), "{expr} ({mode:?})");
+        }
+        for expr in [
+            "DATE '2024-01-02' + INTERVAL '1' DAY",
+            "INTERVAL '2' DAY / 0",
+            "INTERVAL '2' DAY * 2",
+            "-(INTERVAL '2' DAY)",
+            "DATE '2024-01-02' - DATE '2024-01-01'",
+        ] {
+            assert!(run(expr, mode).is_err(), "{expr} ({mode:?})");
+        }
+    }
+}
+
 /// In strict mode, a LIMIT or OFFSET count that is not a non-negative integer is an error
 /// (permissive mode ignores it).
 #[test]

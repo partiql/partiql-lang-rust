@@ -447,6 +447,11 @@ pub enum Inst {
         b: u16,
         strict: bool,
     },
+    /// `+src`: a number unchanged.
+    PosNum {
+        dst: u16,
+        src: u16,
+    },
     NegNum {
         dst: u16,
         src: u16,
@@ -959,6 +964,8 @@ pub struct Program {
     pub(crate) graph: GraphCode,
     /// The JSON operator calls, by the `site` of `Inst::Json`.
     pub(crate) json_sites: Vec<crate::json::JsonOp>,
+    /// Strict mode, in which arithmetic on a value that is not a number fails.
+    strict: bool,
 }
 
 // Safety: Program is Sync despite containing an Arena because:
@@ -995,6 +1002,7 @@ impl Clone for Program {
             slot_count: self.slot_count,
             graph: self.graph.clone(),
             json_sites: self.json_sites.clone(),
+            strict: self.strict,
         }
     }
 }
@@ -1012,6 +1020,7 @@ impl Program {
             slot_count: 0,
             graph: GraphCode::default(),
             json_sites: Vec::new(),
+            strict: false,
         }
     }
 
@@ -1113,11 +1122,8 @@ impl Program {
                     _ => self.eval_inst(&fn_decimal(dst, lhs, rhs_cast), arena, regs, udf)?,
                 }
             }
-            (_, _) => {
-                return Err(EngineError::IllegalState(
-                    "Type mismatch for add!".to_string(),
-                ));
-            }
+            // As in the tree-walking evaluator: a type mismatch, which is MISSING, or an error in strict mode
+            (_, _) => regs[dst as usize] = arithmetic_mismatch(&[av, bv], self.strict)?,
         }
         Ok(())
     }
@@ -1137,6 +1143,13 @@ impl Program {
     ) -> Result<()> {
         let av = regs[lhs as usize];
         let bv = regs[rhs as usize];
+        if is_null_or_missing(av) || is_null_or_missing(bv) {
+            regs[dst as usize] = match is_missing(av) || is_missing(bv) {
+                true => ValueRef::Missing,
+                false => ValueRef::Null,
+            };
+            return Ok(());
+        }
         // Cast both operands to f64 if needed, then use ExpF64
         let a_reg = match av {
             ValueRef::F64(_) => lhs,
@@ -1150,9 +1163,8 @@ impl Program {
                 lhs_cast
             }
             _ => {
-                return Err(EngineError::IllegalState(
-                    "Type mismatch for exp!".to_string(),
-                ));
+                regs[dst as usize] = arithmetic_mismatch(&[av, bv], self.strict)?;
+                return Ok(());
             }
         };
         let b_reg = match bv {
@@ -1167,9 +1179,8 @@ impl Program {
                 rhs_cast
             }
             _ => {
-                return Err(EngineError::IllegalState(
-                    "Type mismatch for exp!".to_string(),
-                ));
+                regs[dst as usize] = arithmetic_mismatch(&[av, bv], self.strict)?;
+                return Ok(());
             }
         };
         self.eval_inst(&Inst::new_exp_f64(dst, a_reg, b_reg), arena, regs, udf)?;
@@ -1749,6 +1760,16 @@ impl Program {
                         Err(_) => ValueRef::Missing,
                     };
             }
+            Inst::PosNum { dst, src } => {
+                regs[*dst as usize] = match regs[*src as usize] {
+                    value @ (ValueRef::I64(_)
+                    | ValueRef::F64(_)
+                    | ValueRef::Decimal(_)
+                    | ValueRef::Null
+                    | ValueRef::Missing) => value,
+                    other => arithmetic_mismatch(&[other], self.strict)?,
+                };
+            }
             Inst::NegNum { dst, src } => {
                 regs[*dst as usize] = match regs[*src as usize] {
                     ValueRef::I64(n) => ValueRef::I64(arithmetic(n.checked_neg())?),
@@ -1756,7 +1777,7 @@ impl Program {
                     ValueRef::Decimal(d) => ValueRef::Decimal(-d),
                     ValueRef::Null => ValueRef::Null,
                     ValueRef::Missing => ValueRef::Missing,
-                    _ => ValueRef::Missing,
+                    other => arithmetic_mismatch(&[other], self.strict)?,
                 };
             }
             Inst::LikeMatch {
@@ -2214,6 +2235,7 @@ impl ProgramBuilder {
             slot_count: self.slot_count,
             graph: self.graph,
             json_sites: self.json_sites,
+            strict: self.strict,
         }
     }
 
@@ -2422,8 +2444,10 @@ impl ExprCompiler<'_> {
                 Ok(dst)
             }
             Expr::Pos(expr) => {
-                // Unary + is a no-op on numeric values
-                self.compile_expr(expr)
+                let src = self.compile_expr(expr)?;
+                let dst = self.builder.alloc_reg()?;
+                self.builder.insts.push(Inst::PosNum { dst, src });
+                Ok(dst)
             }
             Expr::Like {
                 value,
@@ -3402,6 +3426,26 @@ fn arithmetic<T>(result: Option<T>) -> Result<T> {
     result.ok_or_else(|| EngineError::Arithmetic("overflow or division by zero".to_string()))
 }
 
+/// The result of arithmetic on `operands`, one of which is not a number: MISSING, or an error in
+/// strict mode, as in the tree-walking evaluator. A datetime or an INTERVAL is an error in both
+/// modes: PartiQL defines arithmetic on them, which the VM doesn't have, so MISSING would be wrong.
+fn arithmetic_mismatch<'a>(operands: &[ValueRef<'_>], strict: bool) -> Result<ValueRef<'a>> {
+    let unsupported = |v: &ValueRef<'_>| {
+        matches!(
+            v,
+            ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::Timestamp(_) | ValueRef::Interval(_)
+        )
+    };
+    if !strict && !operands.iter().any(unsupported) {
+        return Ok(ValueRef::Missing);
+    }
+    let types: Vec<&str> = operands.iter().map(compare::type_name).collect();
+    Err(EngineError::TypeError(format!(
+        "arithmetic takes numbers, not {}",
+        types.join(" and ")
+    )))
+}
+
 fn is_null_or_missing(v: ValueRef<'_>) -> bool {
     matches!(v, ValueRef::Null | ValueRef::Missing)
 }
@@ -3451,6 +3495,7 @@ impl ValueOperands {
             Inst::RowCount { reg, .. } => ops(Some(reg), &[reg]),
             Inst::NotBool { dst, src }
             | Inst::NegNum { dst, src }
+            | Inst::PosNum { dst, src }
             | Inst::MissingToNull { dst, src }
             | Inst::CollToScalar { dst, src }
             | Inst::IsNull { dst, src }
