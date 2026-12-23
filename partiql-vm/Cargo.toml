@@ -50,6 +50,9 @@ partiql-extension-ion = { path = "../extension/partiql-extension-ion" }
 partiql-logical-planner = { path = "../partiql-logical-planner" }
 partiql-parser = { path = "../partiql-parser" }
 partiql-types = { path = "../partiql-types" }
+
+# Benches only. Its default `rayon` does not build for wasm32, where the graph tests also run.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = "0.5"
 
 [[bench]]
