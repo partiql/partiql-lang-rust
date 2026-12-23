@@ -217,13 +217,16 @@ the budget does not bound the bytes a graph's ids copy.
 
 Reading a stored graph charges one unit of graph work per node, edge and payload value it
 decodes, nested values and graphs included, before it reads each one. A statement's reads must
-fit the budget together, and a statement charges each stored graph once: a join that reads a
-table again for each outer row charges each of its graphs once, not once per outer row. Past the
-budget, the query fails with `reading a stored graph passed the limit of N units of graph work
-(--max-graph-bindings)`, at the same point every time. Writing counts the same units, and
-refuses a graph that needs more than the
-budget: raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with
-some settings reads back with the same ones.
+fit the budget together, and a statement charges each stored graph, by its table, row and place
+in the row, once: a join that reads a table again for each outer row charges each of its graphs
+once, not once per outer row, even if another process commits in between. Past the budget, the
+query fails with `the statement's stored-graph reads passed the limit of N units of graph work
+(--max-graph-bindings)`, at the same point every time.
+
+Writing counts the same units, and refuses a graph that needs more than the budget on its own:
+raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with some
+settings reads back with the same ones when a statement reads it alone. A statement that reads
+several graphs needs their sum, and may need a raised `--max-graph-bindings`.
 
 pqlite declares a default budget and a cap, as a graph store does. The cap bounds what
 `--max-graph-bindings` and the REPL's `.budget N` may set, so a REPL session started with a cap
@@ -235,7 +238,7 @@ cannot raise its budget past it:
 | `--max-query-budget` | 536,870,912 (4 times the default) | the most the budget may be raised to |
 
 The default budget equals the byte cap: every unit reads at least one byte, so a graph within
-the default caps always fits. A 1M-edge graph with 100,000 nodes and small tuple payloads
+the default caps always fits when a statement reads it alone. A 1M-edge graph with 100,000 nodes and small tuple payloads
 charges 3,400,000 units. A graph a pqlite before these settings wrote has at most 65,536 nodes
 and 65,536 edges, but no byte cap, so one over 128 MiB of small values needs a raised budget.
 A budget may be lowered, or raised up to the cap. pqlite refuses to start with
@@ -256,9 +259,12 @@ pqlite keeps decoded stored graphs between statements, so a graph read again is 
 again. `--graph-cache-bytes` caps the memory they keep (default 1,073,741,824, 1 GiB; 0 keeps
 none), and the least recently used go first. A graph counts as whichever is larger of 9 bytes per
 byte in its row and 48 bytes per unit, an estimate from the measured decode: a 1M-edge graph
-of small tuple payloads counts about 490 MB. A graph larger than the cap is not kept. Any commit,
-by this pqlite or another process, drops every kept graph. A kept graph charges the units its
-decode charged, so the budget and the point a query fails at are the same with or without it.
+of small tuple payloads counts about 490 MB. A graph larger than the cap is not kept. A kept
+graph is known by its database, table, row, place in the row and the commit its read saw, so any
+commit, by this pqlite or another process, makes every kept graph unreachable; this pqlite also
+drops them when it commits. If commits keep landing while a scan opens, its rows are read
+without a known commit and are not kept. A kept graph charges the units its decode charged, so
+the budget and the point a query fails at are the same with or without it.
 
 `--format ion` writes a graph back in the `$graph::` shape, which reads back equal. Text output
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to

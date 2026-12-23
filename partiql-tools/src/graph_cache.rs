@@ -1,9 +1,9 @@
 //! A cache of decoded stored graphs, kept across the statements of one session.
 //!
 //! Decoding a stored graph parses its whole row and builds its index again, which takes most of a
-//! second at a million edges. The cache keeps each decoded graph by where it is stored: its table,
-//! its row, where it starts in the row, and the LMDB transaction whose snapshot the row was read
-//! from. Any commit gives a new transaction id, so a commit drops every entry, in this process or
+//! second at a million edges. The cache keeps each decoded graph by where it is stored: its open
+//! database, table and row, where it starts in the row, and the LMDB transaction whose snapshot
+//! the row was read from. Any commit gives a new transaction id, so a commit drops every entry, in this process or
 //! another one. A session also drops them itself when it commits a write.
 //!
 //! Entries count against a memory cap (`--graph-cache-bytes`), and the least recently used go
@@ -34,30 +34,44 @@ pub fn estimated_bytes(stored_bytes: usize, units: usize) -> usize {
         .max(units.saturating_mul(KEPT_BYTES_PER_UNIT))
 }
 
-/// How many leading bytes of a stored graph an entry keeps, to check a hit: the node, edge and
-/// label counts.
-const HEAD_BYTES: usize = 12;
+/// How many leading bytes of a stored graph an entry keeps, to check a hit: the graph's header.
+const HEAD_BYTES: usize = crate::graph_codec::GRAPH_HEADER_BYTES;
 
-/// Where a stored graph is: a row of a table, where the graph starts in the row's bytes, and the
-/// transaction whose snapshot the row was read from.
+/// Where a stored graph is: an open database (by [`crate::storage::HeedDB::id`]), a row of one
+/// of its tables, and where the graph starts in the row's bytes. A statement charges each place
+/// once.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct GraphKey {
+pub struct GraphPlace {
+    db: u64,
     table: Arc<str>,
     row: u64,
     offset: usize,
+}
+
+impl GraphPlace {
+    /// The graph that starts at byte `offset` of row `row` of `table` in database `db`.
+    pub fn new(db: u64, table: Arc<str>, row: u64, offset: usize) -> Self {
+        GraphPlace {
+            db,
+            table,
+            row,
+            offset,
+        }
+    }
+}
+
+/// A stored graph as read in one snapshot: its place and the commit id the snapshot holds. A
+/// commit gives a new id, so it makes every key of the older snapshot unreachable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GraphKey {
+    place: GraphPlace,
     txn: u64,
 }
 
 impl GraphKey {
-    /// The graph that starts at byte `offset` of row `row` of `table`, as read in transaction
-    /// `txn`.
-    pub fn new(table: Arc<str>, row: u64, offset: usize, txn: u64) -> Self {
-        GraphKey {
-            table,
-            row,
-            offset,
-            txn,
-        }
+    /// The graph at `place`, as read in the snapshot of commit `txn`.
+    pub fn new(place: GraphPlace, txn: u64) -> Self {
+        GraphKey { place, txn }
     }
 }
 
@@ -256,7 +270,7 @@ mod tests {
     }
 
     fn key(row: u64, txn: u64) -> GraphKey {
-        GraphKey::new(Arc::from("t"), row, 1, txn)
+        GraphKey::new(GraphPlace::new(1, Arc::from("t"), row, 1), txn)
     }
 
     fn cached(units: usize, stored_bytes: usize) -> CachedGraph {
@@ -278,19 +292,19 @@ mod tests {
         let hit = cache.get(&key(0, 5), STORED).expect("hit");
         assert_eq!((hit.units, hit.stored_bytes), (3, STORED.len()));
         assert!(cache.get(&key(1, 5), STORED).is_none(), "another row");
+        let at = |db: u64, table: &str, offset: usize| {
+            GraphKey::new(GraphPlace::new(db, Arc::from(table), 0, offset), 5)
+        };
+        assert!(cache.get(&at(1, "u", 1), STORED).is_none(), "another table");
         assert!(
-            cache
-                .get(&GraphKey::new(Arc::from("u"), 0, 1, 5), STORED)
-                .is_none(),
-            "another table"
-        );
-        assert!(
-            cache
-                .get(&GraphKey::new(Arc::from("t"), 0, 2, 5), STORED)
-                .is_none(),
+            cache.get(&at(1, "t", 2), STORED).is_none(),
             "another offset"
         );
-        assert_eq!(cache.hits_and_misses(), (1, 4));
+        assert!(
+            cache.get(&at(2, "t", 1), STORED).is_none(),
+            "another database, with the same table, row and commit id"
+        );
+        assert_eq!(cache.hits_and_misses(), (1, 5));
         assert_eq!(cache.bytes(), estimated_bytes(STORED.len(), 3));
     }
 

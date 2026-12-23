@@ -23,7 +23,7 @@
 //! the same units and refuses a graph that needs more than its budget, so a graph it stores
 //! reads back with the same settings.
 
-use crate::graph_cache::CachedGraph;
+use crate::graph_cache::{CachedGraph, GraphKey};
 use crate::row_codec::{
     check_encode_depth, decode_scalar_payload, location, take_array, take_byte, take_str,
     write_value_from_view, DeserializeError, GraphRead, GraphWrite, RowOrigin, Scalar,
@@ -86,6 +86,9 @@ fn needs_schema(version: u32) {
 
 const DIRECTED: u8 = 0;
 const UNDIRECTED: u8 = 1;
+
+/// The bytes of a graph's header: its node, edge and label counts.
+pub(crate) const GRAPH_HEADER_BYTES: usize = 12;
 
 /// The fewest bytes a node takes: an empty id, no labels, no payload.
 const MIN_NODE_BYTES: u64 = 4 + 4 + 1;
@@ -300,14 +303,20 @@ pub(crate) fn read_graph(
     origin: Option<RowOrigin<'_>>,
 ) -> Result<Arc<VmGraph>, DeserializeError> {
     let start = *cursor;
-    let key = origin.map(|o| o.key(start));
-    let charged = key.as_ref().is_some_and(|k| graphs.charged(k));
+    let place = origin.map(|o| o.place(start));
+    // Whether the statement already charged this place; claiming it here makes the check and
+    // the claim one step
+    let charged = place.as_ref().is_some_and(|p| graphs.claim(p));
+    // Only a known snapshot can be cached
+    let key = place
+        .zip(origin.and_then(|o| o.txn))
+        .map(|(p, t)| GraphKey::new(p, t));
     if let (Some(key), Some(cache)) = (&key, graphs.cache()) {
         let stored = bytes.get(start..).unwrap_or_default();
         if let Some(hit) = cache.get(key, stored) {
             // A hit that does not fit the budget left is a miss, so the decode stops where it
             // would without the cache
-            if charged || graphs.charge_hit(key, hit.units) {
+            if charged || graphs.charge_hit(hit.units) {
                 *cursor = start + hit.stored_bytes;
                 return Ok(hit.graph);
             }
@@ -329,18 +338,13 @@ pub(crate) fn read_graph(
     // graphs until here. Decoding payloads straight into VM values would skip it, if the
     // stored-graph benchmark shows the need.
     let graph = VmGraph::try_from_simple(&graph).map_err(|e| corrupt(e.to_string()))?;
-    if let Some(key) = key {
-        if let Some(cache) = graphs.cache() {
-            let cached = CachedGraph {
-                graph: Arc::clone(&graph),
-                units: work.used(),
-                stored_bytes: *cursor - start,
-            };
-            cache.insert(key.clone(), &bytes[start..*cursor], cached);
-        }
-        if !charged {
-            graphs.mark_charged(key);
-        }
+    if let (Some(key), Some(cache)) = (key, graphs.cache()) {
+        let cached = CachedGraph {
+            graph: Arc::clone(&graph),
+            units: work.used(),
+            stored_bytes: *cursor - start,
+        };
+        cache.insert(key, &bytes[start..*cursor], cached);
     }
     Ok(graph)
 }
@@ -871,7 +875,7 @@ mod tests {
         let err = read(&buf, &GraphRead::new(10)).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "reading a stored graph passed the limit of 10 units of graph work \
+            "the statement's stored-graph reads passed the limit of 10 units of graph work \
              (--max-graph-bindings)"
         );
         // The statement's decodes share the budget: a graph whose place is not known is charged
@@ -906,7 +910,10 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes());
         // Filler, so the header passes the bytes-left check
-        buf.resize(1 + 12 + nodes as usize * MIN_NODE_BYTES as usize, 0);
+        buf.resize(
+            1 + GRAPH_HEADER_BYTES + nodes as usize * MIN_NODE_BYTES as usize,
+            0,
+        );
         // What the decode itself reserved: nothing at budget 0, and at most what a budget of 10
         // admits, never room for the header's 2^20 nodes
         RESERVED.with(|r| r.set((usize::MAX, usize::MAX)));
@@ -946,10 +953,11 @@ mod tests {
         buf: &[u8],
         graphs: &GraphRead,
         row: u64,
-        txn: u64,
+        txn: Option<u64>,
     ) -> Result<Arc<VmGraph>, DeserializeError> {
         let table: Arc<str> = Arc::from("t");
         let origin = RowOrigin {
+            db: 1,
             table: &table,
             row,
             txn,
@@ -970,7 +978,7 @@ mod tests {
         buf: &[u8],
         budget: usize,
         cache: Option<&Arc<GraphCache>>,
-        reads: &[(u64, u64)],
+        reads: &[(u64, Option<u64>)],
     ) -> (usize, Option<usize>) {
         let mut graphs = GraphRead::new(budget);
         if let Some(cache) = cache {
@@ -990,7 +998,8 @@ mod tests {
         let buf = encode(&vm(&sample()));
         let cache = Arc::new(GraphCache::new(1 << 20));
         // A join's inner side: rows 0 and 1, read again for each of 3 outer rows
-        let join: Vec<(u64, u64)> = (0..3).flat_map(|_| [(0, 7), (1, 7)]).collect();
+        let join: Vec<(u64, Option<u64>)> =
+            (0..3).flat_map(|_| [(0, Some(7)), (1, Some(7))]).collect();
         for budget in [
             usize::MAX,
             2 * SAMPLE_UNITS,
@@ -1019,18 +1028,32 @@ mod tests {
         // A hit whose units are more than what is left is a miss, with the decode's stop point
         let (hits, _) = cache.hits_and_misses();
         assert_eq!(
-            statement(&buf, SAMPLE_UNITS - 1, Some(&cache), &[(0, 7)]),
+            statement(&buf, SAMPLE_UNITS - 1, Some(&cache), &[(0, Some(7))]),
             (SAMPLE_UNITS, Some(0))
         );
         assert_eq!(cache.hits_and_misses().0, hits + 1, "found, but too large");
-        // Another snapshot is another graph
+        // A newer snapshot of the same place is charged once, as a commit from another process
+        // between a join's rescans must not charge again, and is cached apart
         assert_eq!(
-            statement(&buf, usize::MAX, Some(&cache), &[(0, 7), (0, 8)]),
+            statement(
+                &buf,
+                usize::MAX,
+                Some(&cache),
+                &[(0, Some(7)), (0, Some(8))]
+            ),
+            (SAMPLE_UNITS, None)
+        );
+        // With no known snapshot, nothing is cached, and each place is still charged once
+        let none: Vec<(u64, Option<u64>)> = (0..3).flat_map(|_| [(0, None), (1, None)]).collect();
+        let fresh = Arc::new(GraphCache::new(1 << 20));
+        assert_eq!(
+            statement(&buf, 2 * SAMPLE_UNITS, Some(&fresh), &none),
             (2 * SAMPLE_UNITS, None)
         );
+        assert!(fresh.is_empty());
         let (hits, _) = cache.hits_and_misses();
         assert_eq!(
-            statement(&buf, usize::MAX, Some(&cache), &[(0, 7)]),
+            statement(&buf, usize::MAX, Some(&cache), &[(0, Some(7))]),
             (SAMPLE_UNITS, None)
         );
         assert_eq!(
@@ -1047,9 +1070,9 @@ mod tests {
         let buf = encode(&vm(&sample()));
         let cache = Arc::new(GraphCache::new(1 << 20));
         let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
-        let first = read_at(&buf, &graphs, 0, 1).expect("decodes");
+        let first = read_at(&buf, &graphs, 0, Some(1)).expect("decodes");
         let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
-        let again = read_at(&buf, &graphs, 0, 1).expect("hit");
+        let again = read_at(&buf, &graphs, 0, Some(1)).expect("hit");
         assert!(Arc::ptr_eq(&first, &again), "the cached graph");
         assert_eq!(graphs.used(), SAMPLE_UNITS);
         assert_eq!(cache.hits_and_misses(), (1, 1));
@@ -1059,9 +1082,10 @@ mod tests {
         row.extend_from_slice(&buf);
         let table: Arc<str> = Arc::from("t");
         let origin = RowOrigin {
+            db: 1,
             table: &table,
             row: 0,
-            txn: 1,
+            txn: Some(1),
         };
         let mut cursor = field + 1;
         read_graph(&row, &mut cursor, 0, &graphs, Some(origin)).expect("decodes");
@@ -1070,7 +1094,7 @@ mod tests {
 
         let off = Arc::new(GraphCache::new(0));
         let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&off));
-        read_at(&buf, &graphs, 0, 1).expect("decodes");
+        read_at(&buf, &graphs, 0, Some(1)).expect("decodes");
         assert!(off.is_empty());
     }
 
@@ -1162,7 +1186,7 @@ mod tests {
             .unwrap();
         let bytes = encode(&vm(&two));
         // TAG, 3 counts, the label "L", node a: id, 1 label at position 0, no payload
-        let label_table = 1 + 12 + 4 + 1;
+        let label_table = 1 + GRAPH_HEADER_BYTES + 4 + 1;
         let node_a = label_table + 4 + 1 + 4 + 4;
         let node_b = node_a + 1 + 4 + 1 + 4;
         let edge_e = node_b + 1;

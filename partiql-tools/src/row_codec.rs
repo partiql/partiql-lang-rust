@@ -125,8 +125,8 @@ pub struct GraphRead {
 #[derive(Debug, Default)]
 struct ReadState {
     used: usize,
-    /// The stored graphs this statement has charged.
-    charged: std::collections::HashSet<crate::graph_cache::GraphKey>,
+    /// The stored graphs this statement has claimed, by place.
+    charged: std::collections::HashSet<crate::graph_cache::GraphPlace>,
 }
 
 impl GraphRead {
@@ -163,9 +163,11 @@ impl GraphRead {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether the statement has charged the graph at `key`.
-    pub(crate) fn charged(&self, key: &crate::graph_cache::GraphKey) -> bool {
-        self.lock().charged.contains(key)
+    /// Claims the graph at `place` for the statement, and returns whether it had already
+    /// claimed it. A claimed graph is charged once: the check and the claim are one step, so two
+    /// scans that read the same graph at once cannot both charge it.
+    pub(crate) fn claim(&self, place: &crate::graph_cache::GraphPlace) -> bool {
+        !self.lock().charged.insert(place.clone())
     }
 
     /// A budget for one decode: what the statement has left, or no limit for a graph it has
@@ -177,14 +179,13 @@ impl GraphRead {
         }
     }
 
-    /// Charges a hit of `units` for the graph at `key`, if they fit what is left, and returns
-    /// whether they did. If not, nothing is charged.
-    pub(crate) fn charge_hit(&self, key: &crate::graph_cache::GraphKey, units: usize) -> bool {
+    /// Charges a hit of `units`, if they fit what is left, and returns whether they did. If not,
+    /// nothing is charged.
+    pub(crate) fn charge_hit(&self, units: usize) -> bool {
         let mut state = self.lock();
         let fits = units <= self.budget.saturating_sub(state.used);
         if fits {
             state.used += units;
-            state.charged.insert(key.clone());
         }
         fits
     }
@@ -194,31 +195,28 @@ impl GraphRead {
         let mut state = self.lock();
         state.used = state.used.saturating_add(work.used());
     }
-
-    /// Records that the statement charged the graph at `key`.
-    pub(crate) fn mark_charged(&self, key: crate::graph_cache::GraphKey) {
-        self.lock().charged.insert(key);
-    }
 }
 
-/// Where a row being decoded is stored: its table, its row id, and the transaction whose snapshot
-/// it was read from. With it, a stored graph in the row is charged once per statement and can be
-/// cached.
+/// Where a row being decoded is stored: its database, table and row id, and the commit whose
+/// snapshot it was read from if known. With it, a stored graph in the row is charged once per
+/// statement, and, with the commit id, can be cached.
 #[derive(Debug, Clone, Copy)]
 pub struct RowOrigin<'a> {
+    /// The open database's number ([`crate::storage::HeedDB::id`]).
+    pub db: u64,
     pub table: &'a std::sync::Arc<str>,
     pub row: u64,
-    pub txn: u64,
+    pub txn: Option<u64>,
 }
 
 impl RowOrigin<'_> {
-    /// The key of the graph that starts at byte `offset` of this row.
-    pub(crate) fn key(&self, offset: usize) -> crate::graph_cache::GraphKey {
-        crate::graph_cache::GraphKey::new(
+    /// The place of the graph that starts at byte `offset` of this row.
+    pub(crate) fn place(&self, offset: usize) -> crate::graph_cache::GraphPlace {
+        crate::graph_cache::GraphPlace::new(
+            self.db,
             std::sync::Arc::clone(self.table),
             self.row,
             offset,
-            self.txn,
         )
     }
 }
@@ -756,7 +754,7 @@ impl std::fmt::Display for DeserializeError {
             // The text of the budget error of graph matching, `max_graph_bindings`
             DeserializeError::GraphWorkExceeded(limit) => write!(
                 f,
-                "reading a stored graph passed the limit of {limit} units of graph work \
+                "the statement's stored-graph reads passed the limit of {limit} units of graph work \
                  (--max-graph-bindings)"
             ),
         }

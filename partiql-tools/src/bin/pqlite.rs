@@ -57,9 +57,8 @@ struct Cli {
 
     /// The graph work budget, at most --max-query-budget. Reading a stored graph charges one unit
     /// per node, edge and payload value, and a statement's reads must fit it together, each stored
-    /// graph charged once; a graph that needs
-    /// more is not stored. Raise it when a query fails reading a stored graph. In the REPL,
-    /// `.budget N` changes it. It will also bound GRAPH_TABLE matching when that runs in pqlite.
+    /// graph charged once. Writing refuses a graph that needs more than the budget. Raise it when
+    /// a query fails reading stored graphs. In the REPL, `.budget N` changes it.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_STORED_GRAPH_BINDINGS)]
     max_graph_bindings: usize,
 

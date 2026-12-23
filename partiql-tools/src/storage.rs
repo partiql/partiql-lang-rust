@@ -171,7 +171,13 @@ pub struct HeedDB {
     /// Unnamed LMDB db holding raw schema-version bytes (NUL-prefixed key).
     default_db: heed::Database<heed::types::Str, heed::types::Bytes>,
     path: PathBuf,
+    /// This open database's number in the process, unique among every `HeedDB` opened, so
+    /// that what is cached from one file is never taken for another's.
+    id: u64,
 }
+
+/// The number the next `HeedDB` opened takes.
+static NEXT_DB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl HeedDB {
     /// Open (or create) the LMDB environment at `path` as a single file. The
@@ -201,6 +207,7 @@ impl HeedDB {
             env,
             default_db,
             path: path.to_path_buf(),
+            id: NEXT_DB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -308,9 +315,22 @@ impl HeedDB {
         Ok(self.env.read_txn()?)
     }
 
+    /// This open database's number in the process, unique among every `HeedDB` opened.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// A read txn and the id of the commit its snapshot holds, or `None` for the id if commits
     /// kept landing while it opened. The id is the last committed transaction's both before and
-    /// after the txn opens, so the snapshot is that commit's: ids only grow.
+    /// after the txn opens; ids only grow. Cached decoded graphs are keyed by it, so any commit
+    /// makes them unreachable.
+    ///
+    /// Known window: LMDB writes a commit's meta page before it publishes the commit to new
+    /// readers, so for a moment the id read here can be one past the snapshot's. A row read in
+    /// that moment is cached under the newer id. Rows are append-only today (no UPDATE, DELETE or
+    /// DROP TABLE), so the bytes under a row key never change and this cannot give a wrong
+    /// graph. Before rows can change, the key must take the snapshot's own id (`mdb_txn_id`),
+    /// which heed 0.20 does not expose.
     pub fn read_txn_at(&self) -> Result<(heed::RoTxn<'_>, Option<u64>), StorageError> {
         for _ in 0..READ_TXN_ID_TRIES {
             let before = self.env.info().last_txn_id;
@@ -517,6 +537,22 @@ mod tests {
         let rtxn = db.env().read_txn().unwrap();
         let tables = tables_of(&db, &rtxn);
         assert_eq!(tables.get(&rtxn, "widgets").unwrap().unwrap(), &value[..]);
+    }
+
+    /// The snapshot id grows with each commit, and two open databases have different numbers.
+    #[test]
+    fn read_txn_at_id_grows_with_each_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_bootstrapped(&dir.path().join("ids.pqlite"));
+        let (txn, first) = db.read_txn_at().unwrap();
+        drop(txn);
+        let first = first.expect("no commit races here");
+        db.set_schema_version(2).unwrap();
+        let (txn, second) = db.read_txn_at().unwrap();
+        drop(txn);
+        assert!(second.expect("no race") > first);
+        let other = open_bootstrapped(&dir.path().join("other.pqlite"));
+        assert_ne!(db.id(), other.id());
     }
 
     #[test]

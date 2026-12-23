@@ -304,14 +304,12 @@ impl DataSource for HeedTableSource {
         // refilled in load_next_chunk on a subsequent `next_row` — so no live
         // borrow aliases the buffer at refill. See deserialize_row_into's
         // # Safety block.
-        let origin = match (self.chunk_txn, self.row_ids.get(self.pos)) {
-            (Some(txn), Some(&row)) => Some(RowOrigin {
-                table: &self.table_key,
-                row,
-                txn,
-            }),
-            _ => None,
-        };
+        let origin = self.row_ids.get(self.pos).map(|&row| RowOrigin {
+            db: self.db.id(),
+            table: &self.table_key,
+            row,
+            txn: self.chunk_txn,
+        });
         unsafe { deserialize_row_into(row, writer, 0, &self.graphs, origin) }.map_err(
             |e: DeserializeError| {
                 EngineError::ReaderError(format!("row {} decode failed: {e}", self.rows_emitted))
