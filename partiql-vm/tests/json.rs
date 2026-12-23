@@ -1260,19 +1260,47 @@ mod comparisons {
         }
     }
 
-    // A refused sort stops the VM: after the error, reading on gives no rows, not the rows unsorted.
+    // A refused comparison stops the VM: after the error, reading on gives no rows, not the rows the refusal blocked.
     #[test]
-    fn a_refused_sort_halts_the_vm() {
-        let query = "SELECT VALUE x FROM <<JSON('1'), JSON('2'), 3>> AS x ORDER BY x";
-        let logical = lower(query, VarRefResolution::Static).expect("a plan");
-        let compiled = PlanCompiler::new(&CompilationContext::new(), EvaluationMode::Permissive)
-            .compile(&logical)
-            .expect("a program");
-        let context = ExecutionContext::new();
-        let mut vm = PartiQLVM::new(compiled, &context).expect("a VM");
-        let ExecutionResult::Query(mut rows) = vm.execute().expect("an execution");
-        assert!(matches!(rows.next(), Some(Err(EngineError::Json(e))) if e.is_fatal()));
-        assert!(rows.next().is_none());
+    fn a_refused_comparison_halts_the_vm() {
+        for (query, rows_before) in [
+            (
+                "SELECT VALUE x FROM <<JSON('1'), JSON('2'), 3>> AS x ORDER BY x",
+                0,
+            ),
+            ("SELECT VALUE x FROM <<1, JSON('1')>> AS x WHERE x = 1", 1),
+            ("SELECT VALUE x FROM <<1, JSON('1')>> AS x WHERE x < 2", 1),
+            (
+                "SELECT VALUE x FROM <<1, JSON('1')>> AS x WHERE x IN [1]",
+                1,
+            ),
+            (
+                "SELECT VALUE x FROM <<1, JSON('1')>> AS x WHERE x BETWEEN 0 AND 2",
+                1,
+            ),
+            (
+                "SELECT DISTINCT VALUE x FROM <<1, JSON('1'), JSON('1')>> AS x",
+                1,
+            ),
+            ("<<1, JSON('1')>> OUTER EXCEPT <<2>>", 1),
+        ] {
+            let logical = lower(query, VarRefResolution::Static).expect("a plan");
+            let compiled =
+                PlanCompiler::new(&CompilationContext::new(), EvaluationMode::Permissive)
+                    .compile(&logical)
+                    .expect("a program");
+            let context = ExecutionContext::new();
+            let mut vm = PartiQLVM::new(compiled, &context).expect("a VM");
+            let ExecutionResult::Query(mut rows) = vm.execute().expect("an execution");
+            for _ in 0..rows_before {
+                assert!(matches!(rows.next(), Some(Ok(_))), "{query}");
+            }
+            assert!(
+                matches!(rows.next(), Some(Err(EngineError::Json(e))) if e.is_fatal()),
+                "{query}"
+            );
+            assert!(rows.next().is_none(), "{query}");
+        }
     }
 
     // A refusal on every row of a large input records one error on the legacy engine, which then stops.

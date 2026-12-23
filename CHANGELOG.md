@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - partiql-eval: ORDER BY evaluates each row's sort keys at most once, the first time the sort compares them, where it evaluated them in every comparison ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
+- partiql-vm: a query stops at its first error, so reading on after it gives no more rows ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-eval (EXPERIMENTAL): an SQL/JSON array element outside its array's tape is INTERNAL_ERROR, not a MISSING row ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-vm: a graph head seeds from an index of its WHERE equality, and a node WHERE runs as a proven kernel, as in partiql-eval, with the same rows and work.
 - partiql-eval: a graph value keeps the facts behind node `WHERE` kernel proofs, so a new plan over the same graph does not prove them again ([#945](https://github.com/partiql/partiql-lang-rust/pull/945)).

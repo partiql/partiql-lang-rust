@@ -56,6 +56,25 @@ fn the_10k_targets_match_the_oracle_and_partiql() {
     }
 }
 
+/// A plan compiled on one thread runs while others compile and run theirs: `vm_plan` and `vm` share one catalog id,
+/// which the VM reuses for another context once the context that holds it is dropped.
+#[test]
+fn vm_plans_run_beside_others() {
+    let generated = GenGraph::generate(SCALES[0]);
+    let graph = vm_graph(&generated.to_value());
+    let query = Query::ALL[0];
+    let text = query.partiql(query.starts()[0].node(generated.starts()));
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| {
+                for _ in 0..50 {
+                    vm(&vm_plan(&text), &graph, 1);
+                }
+            });
+        }
+    });
+}
+
 /// The generator is pinned: the sizes, start nodes and their degrees do not move.
 #[test]
 fn the_generator_is_pinned() {

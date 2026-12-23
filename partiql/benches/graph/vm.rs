@@ -16,7 +16,7 @@ use partiql_vm::{
     CompilationCatalog, CompilationContext, CompiledPlan, EvaluationMode, ExecutionCatalog,
     ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
 };
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// The VM graph of a generated graph value.
 pub fn vm_graph(value: &Value) -> Arc<VmGraph> {
@@ -54,16 +54,18 @@ pub fn vm_logical(query: &str) -> LogicalPlan<BindingsOp> {
 
 /// Lowers and compiles `query` for the VM in permissive mode, with `g` a single value.
 pub fn vm_plan(query: &str) -> CompiledPlan {
-    PlanCompiler::new(&context(), EvaluationMode::Permissive)
+    PlanCompiler::new(&CONTEXT, EvaluationMode::Permissive)
         .compile(&vm_logical(query))
         .expect("the query compiles")
 }
 
-fn context() -> CompilationContext {
+/// The one context every plan is compiled in and every VM runs with. A plan names its catalog by an id, which the VM
+/// gives to another context once the context that holds it is dropped, so this one is never dropped.
+static CONTEXT: LazyLock<CompilationContext> = LazyLock::new(|| {
     let mut context = CompilationContext::new();
     context.add_catalog("default", Arc::new(Names));
     context
-}
+});
 
 /// A VM over a `SELECT COUNT(*) AS n` plan, with the register of `n` found once, so a timed
 /// run does no more than run the plan.
@@ -74,8 +76,7 @@ pub struct CountVm {
 
 /// A VM over `plan`, reading `graph` as `g`, with a budget of `budget`.
 pub fn vm(plan: &CompiledPlan, graph: &Arc<VmGraph>, budget: usize) -> CountVm {
-    let context = context();
-    let (id, _) = context.get_catalog("default").expect("the catalog");
+    let (id, _) = CONTEXT.get_catalog("default").expect("the catalog");
     let mut exec = ExecutionContext::new().with_max_graph_bindings(budget);
     exec.add_catalog(id, Box::new(Sources(Arc::clone(graph))));
     let vm = PartiQLVM::new(plan.clone(), &exec).expect("a VM");

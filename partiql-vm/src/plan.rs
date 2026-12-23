@@ -717,7 +717,12 @@ impl<'vm> QueryIterator<'vm> {
             Ok(Exit::Yield) => Some(Err(EngineError::IllegalState(
                 "GraphYield outside a graph routine".to_string(),
             ))),
-            Err(e) => Some(Err(e)),
+            // An error stops the query: the instruction that failed wrote no result, so reading on would use the
+            // previous row's, and could give a row that a refused comparison should have blocked
+            Err(e) => {
+                self.vm.halted = true;
+                Some(Err(e))
+            }
         }
     }
 
@@ -1136,11 +1141,7 @@ impl<'vm> QueryIterator<'vm> {
                     match sorter.sort() {
                         Ok(true) => {}
                         Ok(false) => self.vm.ip = *eof_target as usize,
-                        // A refused sort is fatal: halt, so that a caller that reads on gets no rows
-                        Err(e) => {
-                            self.vm.halted = true;
-                            return Some(Err(e));
-                        }
+                        Err(e) => return Some(Err(e)),
                     }
                 }
 
