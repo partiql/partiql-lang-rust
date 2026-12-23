@@ -12,8 +12,12 @@ use super::{IntWidth, JsonExistsOn, JsonQueryOn, JsonQuotes, JsonWrapper};
 use crate::cast::{json_value_cast, CastError, CastValue, SqlJsonType};
 use crate::error::{JsonError, JsonLimit};
 use crate::num::Dec;
+use crate::parse::{Member, Want};
 use crate::path::eval::{Datetime, EvalError, ItemRef, KeyValue, PassingValue, PathScratch};
-use crate::path::{Bound, JsonPath, PathError, PathLimits, PathResult};
+use crate::path::ir::{PathExpr, PathMode};
+use crate::path::{
+    Bound, JsonPath, PathError, PathLimits, PathResult, SqlState, MAX_PATH_SEQUENCE_BYTES,
+};
 use crate::{JsonTextParser, MAX_TEXT_LENGTH};
 
 /// What lowering knows of one `PASSING` argument. EXPERIMENTAL.
@@ -46,6 +50,20 @@ pub struct JsonOpSite {
     path: JsonPath,
     bound: Bound,
     passing: Box<[PassingSpec]>,
+    /// The keys of a path of member steps only, such as `$.a.b`, when [`text_member`] can read it.
+    members: Option<Box<[Box<str>]>>,
+}
+
+/// The keys of a path of one or more member steps from `$`, or `None` for any other path.
+fn members_of(path: &JsonPath) -> Option<Box<[Box<str>]>> {
+    let mut keys = Vec::new();
+    let mut e = path.root();
+    while let PathExpr::Member { base, key } = e {
+        keys.push(key.clone());
+        e = base;
+    }
+    keys.reverse();
+    (matches!(e, PathExpr::Context) && !keys.is_empty()).then(|| keys.into_boxed_slice())
 }
 
 impl JsonOpSite {
@@ -69,6 +87,11 @@ impl JsonOpSite {
         Ok(JsonOpSite {
             path: path.clone(),
             bound,
+            members: if passing.is_empty() {
+                members_of(path)
+            } else {
+                None
+            },
             passing: passing.into_boxed_slice(),
         })
     }
@@ -143,7 +166,23 @@ impl SqlIn<'_> {
 pub struct OpScratch {
     path: PathScratch,
     parser: JsonTextParser,
+    members: MemberReads,
 }
+
+/// Whether the next call tries [`text_member`].
+#[derive(Default)]
+enum MemberReads {
+    #[default]
+    Try,
+    /// Not for this many calls, because it gave up on an earlier row.
+    Skip(u32),
+    Always,
+    Never,
+}
+
+/// The calls that skip [`text_member`] after it gives up. A column whose rows it can't read, such as one where
+/// `$.a.b` steps on an array, then wastes one partial read in 16 rows.
+const SKIP_AFTER_GIVING_UP: u32 = 15;
 
 impl std::fmt::Debug for OpScratch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -155,6 +194,26 @@ impl OpScratch {
     /// Empty buffers.
     pub fn new() -> Self {
         OpScratch::default()
+    }
+
+    /// Empty buffers that never read a member without building the text's item. The two ways must agree. For tests
+    /// and fuzz targets: it is slower, and not part of the API.
+    #[doc(hidden)]
+    pub fn without_member_reads() -> Self {
+        OpScratch {
+            members: MemberReads::Never,
+            ..OpScratch::default()
+        }
+    }
+
+    /// Empty buffers that try to read a member that way on every call, even after a row it can't read. For tests and
+    /// fuzz targets, and not part of the API.
+    #[doc(hidden)]
+    pub fn always_reading_members() -> Self {
+        OpScratch {
+            members: MemberReads::Always,
+            ..OpScratch::default()
+        }
     }
 }
 
@@ -401,24 +460,41 @@ enum Arg<'a> {
     Scalar(usize),
 }
 
+/// The items of a sequence.
+enum Items<'r> {
+    Path(&'r PathResult<'r>),
+    /// What [`text_member`] read.
+    Member(Option<ItemRef<'r>>),
+}
+
 /// The SQL/JSON sequence of a call, and the buffers its items point into.
 struct Seq<'r, 'a> {
-    result: &'r PathResult<'r>,
+    result: Items<'r>,
     input: Option<JsonView<'a>>,
     args: &'r [Arg<'a>],
 }
 
 impl<'a> Seq<'_, 'a> {
     fn len(&self) -> usize {
-        self.result.len()
+        match &self.result {
+            Items::Path(r) => r.len(),
+            Items::Member(m) => usize::from(m.is_some()),
+        }
+    }
+
+    fn get(&self, i: usize) -> Option<ItemRef<'_>> {
+        match &self.result {
+            Items::Path(r) => r.get(i),
+            Items::Member(m) => m.filter(|_| i == 0),
+        }
     }
 
     fn items(&self) -> impl Iterator<Item = ItemRef<'_>> + '_ {
-        self.result.iter()
+        (0..self.len()).filter_map(|i| self.get(i))
     }
 
     fn first(&self) -> R<ItemRef<'_>> {
-        self.result.get(0).ok_or_else(|| {
+        self.get(0).ok_or_else(|| {
             Fail::Raise(JsonError::internal("a path result shorter than its length"))
         })
     }
@@ -576,6 +652,56 @@ fn push_scalar(b: &mut JsonBuilder, v: &SqlIn<'_>, width: Option<IntWidth>) -> R
     Ok(true)
 }
 
+/// Reads the result of a path of member steps over a JSON text in one pass over the text, with no tape for the rest
+/// of it. `None` when [`run`] must do the call: for any other path or input, a text the reader gives up on, and a
+/// path limit that the call could reach. So a `Some` is always what [`run`] would give.
+fn text_member<'a>(
+    site: &JsonOpSite,
+    input: &SqlIn<'a>,
+    passing: &[SqlIn<'a>],
+    scratch: &mut OpScratch,
+    cx: &OpCx,
+    want: Want,
+) -> Option<R<Member<'a>>> {
+    let (Some(keys), SqlIn::String(text), []) = (&site.members, *input, passing) else {
+        return None;
+    };
+    match scratch.members {
+        MemberReads::Try | MemberReads::Always => {}
+        MemberReads::Never => return None,
+        MemberReads::Skip(n) => {
+            scratch.members = match n.saturating_sub(1) {
+                0 => MemberReads::Try,
+                n => MemberReads::Skip(n),
+            };
+            return None;
+        }
+    }
+    // More than the evaluator can charge: two steps for each key, one for each member it examines, which takes at
+    // least 5 bytes of text, and one for each 64 bytes of a key it compares. Its sequences hold one item each, so
+    // they can't reach the default byte limit. Whether they reach a lower one depends on the buffers earlier rows
+    // left in the scratch, so a call with a lower limit runs the evaluator.
+    let steps = (text.len() / 4).saturating_add(keys.len().saturating_mul(2));
+    if u64::try_from(steps).unwrap_or(u64::MAX) > cx.limits.max_steps()
+        || cx.limits.max_sequence_length() == 0
+        || cx.limits.max_sequence_bytes() < MAX_PATH_SEQUENCE_BYTES
+    {
+        return None;
+    }
+    let strict = matches!(site.path.mode(), PathMode::Strict);
+    match scratch.parser.member(text, keys, strict, want) {
+        // A strict member step fails on an object with no such member, and on any other item.
+        Some(Member::Absent) if strict => Some(Err(Fail::Status(SqlState::MemberNotFound.code()))),
+        Some(m) => Some(Ok(m)),
+        None => {
+            if let MemberReads::Try = scratch.members {
+                scratch.members = MemberReads::Skip(SKIP_AFTER_GIVING_UP);
+            }
+            None
+        }
+    }
+}
+
 /// §9.47: makes the context item and the `PASSING` arguments SQL/JSON items, runs the path, and hands the sequence
 /// to `then`. The context item comes first, then each argument in order, used by the path or not, as in PLK
 /// (`JsonQueryOperators.kt:64-74`). `input` is neither MISSING nor NULL.
@@ -682,7 +808,7 @@ fn run<'a, T>(
             EvalError::Fatal(e) => Fail::Raise(e),
         })?;
     then(&Seq {
-        result: &result,
+        result: Items::Path(&result),
         input: input_json,
         args: &args,
     })
@@ -712,9 +838,12 @@ pub fn json_value<'a>(
         SqlIn::Null => return Ok(ValueOutcome::Null),
         _ => {}
     }
-    let outcome = run(site, &input, passing, scratch, cx, |seq| {
-        value_of(seq, options, cx.today)
-    });
+    let outcome = match text_member(site, &input, passing, scratch, cx, Want::Scalar) {
+        Some(member) => member.and_then(|m| value_of_member(&m, options, cx.today)),
+        None => run(site, &input, passing, scratch, cx, |seq| {
+            value_of(seq, options, cx.today)
+        }),
+    };
     match outcome {
         Ok(v) => Ok(v),
         Err(Fail::Status(_)) if options.default_on_error => Ok(ValueOutcome::ErrorDefault),
@@ -726,11 +855,33 @@ pub fn json_value<'a>(
 /// `JSON_VALUE`'s result from the sequence (`JsonQueryOperators.kt:169-180`), or a status for `ON ERROR`.
 fn value_of(seq: &Seq<'_, '_>, options: &JsonValueOptions, today: JsonDate) -> R<ValueOutcome> {
     match seq.len() {
-        0 if options.default_on_empty => Ok(ValueOutcome::EmptyDefault),
-        0 => Ok(ValueOutcome::Null),
+        0 => Ok(value_on_empty(options)),
         1 => cast(seq.first()?, &options.returning, today),
         _ => Err(Fail::Status(MORE_THAN_ONE_ITEM)),
     }
+}
+
+fn value_on_empty(options: &JsonValueOptions) -> ValueOutcome {
+    if options.default_on_empty {
+        ValueOutcome::EmptyDefault
+    } else {
+        ValueOutcome::Null
+    }
+}
+
+/// [`value_of`] for what [`text_member`] read.
+fn value_of_member(m: &Member<'_>, options: &JsonValueOptions, today: JsonDate) -> R<ValueOutcome> {
+    match m {
+        Member::Absent => Ok(value_on_empty(options)),
+        Member::Container => Err(Fail::Status(SCALAR_REQUIRED)),
+        Member::Str(s) => cast(ItemRef::String(s), &options.returning, today),
+        Member::Item(i) => cast(ItemRef::View(i.view()), &options.returning, today),
+        Member::Present => Err(member_without_value()),
+    }
+}
+
+fn member_without_value() -> Fail {
+    Fail::Raise(JsonError::internal("a member read without its value"))
 }
 
 /// §9.48 GR 4b: one item cast to `ty` (`JsonQueryOperators.kt:188-205`).
@@ -815,9 +966,14 @@ pub fn json_query<'a>(
             feature: "OMIT QUOTES in JSON_QUERY of a value of type JSON without RETURNING",
         });
     }
-    let outcome = run(site, &input, passing, scratch, cx, |seq| {
-        query_of(seq, options, text_type, cx.today)
-    });
+    let outcome = match text_member(site, &input, passing, scratch, cx, Want::Item) {
+        Some(member) => {
+            member.and_then(|m| query_of(&member_seq(&m)?, options, text_type, cx.today))
+        }
+        None => run(site, &input, passing, scratch, cx, |seq| {
+            query_of(seq, options, text_type, cx.today)
+        }),
+    };
     match outcome {
         Ok(v) => Ok(v),
         Err(Fail::Raise(e)) => Err(e),
@@ -850,6 +1006,21 @@ pub fn json_query<'a>(
             }
         }
     }
+}
+
+/// The sequence of what [`text_member`] read.
+fn member_seq<'r, 'a>(m: &'r Member<'_>) -> R<Seq<'r, 'a>> {
+    let item = match m {
+        Member::Absent => None,
+        Member::Str(s) => Some(ItemRef::String(s)),
+        Member::Item(i) => Some(ItemRef::View(i.view())),
+        Member::Present | Member::Container => return Err(member_without_value()),
+    };
+    Ok(Seq {
+        result: Items::Member(item),
+        input: None,
+        args: &[],
+    })
 }
 
 /// `JSON_QUERY`'s result from the sequence (`JsonQueryOperators.kt:235-251`), or a status for `ON ERROR`.
@@ -1017,7 +1188,11 @@ pub fn json_exists<'a>(
         SqlIn::Null => return Ok(ExistsOutcome::Null),
         _ => {}
     }
-    match run(site, &input, passing, scratch, cx, |seq| Ok(seq.len() > 0)) {
+    let found = match text_member(site, &input, passing, scratch, cx, Want::Existence) {
+        Some(member) => member.map(|m| !matches!(m, Member::Absent)),
+        None => run(site, &input, passing, scratch, cx, |seq| Ok(seq.len() > 0)),
+    };
+    match found {
         Ok(found) => Ok(ExistsOutcome::Bool(found)),
         Err(Fail::Raise(e)) => Err(e),
         Err(Fail::Status(_)) => Ok(match on_error {

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-json (EXPERIMENTAL): `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` read a path of member steps, such as `lax $.a.b`, from JSON text in one pass that still checks the whole text. Results and errors are unchanged.
 - partiql-vm: a graph head seeds from an index of its WHERE equality, and a node WHERE runs as a proven kernel, as in partiql-eval, with the same rows and work.
 - partiql-eval: a graph value keeps the facts behind node `WHERE` kernel proofs, so a new plan over the same graph does not prove them again ([#945](https://github.com/partiql/partiql-lang-rust/pull/945)).
 - The minimum supported Rust version is raised from 1.86.0 to 1.88.0, and every crate now declares it ([#943](https://github.com/partiql/partiql-lang-rust/pull/943)).

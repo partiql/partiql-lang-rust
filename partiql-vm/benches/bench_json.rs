@@ -28,12 +28,13 @@
 //! VM), and most by under 3%. That is far inside the Benchmark workflow's 150% alert.
 //!
 //! Set `PARTIQL_JSON_BENCH_ROWS` for another row count in B0 to B5. A table larger than the L3 cache measures
-//! memory latency as well, and its numbers are not comparable with the default's.
+//! memory latency as well, and its numbers are not comparable with the default's. 1,000,000 rows need about 14 GB of
+//! memory.
 //!
 //! The targets. On the VM, B1 and B2, each minus B0, aim for at most about 2,100 ns and 1,150 ns per row at
-//! 1,000,000 rows on a 2.5 GHz Xeon (Platinum 8259CL), single-threaded. B1 meets its target, at about 1,540 ns.
-//! B2 misses it, at about 1,870 ns, because it builds the whole document before it reads the member. A member-only
-//! path over text, which checks the text and reads the member in one pass, is the planned fix.
+//! 1,000,000 rows on a 2.5 GHz Xeon (Platinum 8259CL), single-threaded. Both
+//! meet their targets. B2 does because a path of member steps over text is read in one pass, which checks the text and
+//! builds only the member's value.
 
 use std::borrow::Cow;
 use std::hint::black_box;
@@ -62,6 +63,8 @@ use partiql_vm::{
     ExecutionResult, PartiQLVM, PlanCompiler,
 };
 
+/// The variable that sets the rows of B0 to B5.
+const ROWS_VARIABLE: &str = "PARTIQL_JSON_BENCH_ROWS";
 /// The rows of B0 to B5 by default: about 330 KB of text, inside a 1 MB L2 cache.
 const DEFAULT_ROWS: usize = 1_000;
 /// The rows of B6, and the size of each text.
@@ -140,11 +143,16 @@ impl Table {
     }
 }
 
+/// The rows of B0 to B5. A value that isn't a count of rows is an error, so a typo never times the default.
 fn rows() -> usize {
-    std::env::var("PARTIQL_JSON_BENCH_ROWS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(DEFAULT_ROWS)
+    match std::env::var(ROWS_VARIABLE) {
+        Err(std::env::VarError::NotPresent) => DEFAULT_ROWS,
+        Err(e) => panic!("{ROWS_VARIABLE}: {e}"),
+        Ok(n) => match n.parse() {
+            Ok(rows) if rows > 0 => rows,
+            _ => panic!("{ROWS_VARIABLE} must be a whole number of rows from 1, not {n:?}"),
+        },
+    }
 }
 
 /// The type environment both planners see: `t` is a table of open structs.
