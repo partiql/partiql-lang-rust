@@ -48,8 +48,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const DEFINITION_WIDTH: usize = 80;
 
 /// A stored definition may nest at most this many levels, counted as [`nested_tokens`] does.
-/// A debug build plans and runs about 530 levels of `NOT` on a stack of 8 MiB.
-const MAX_NESTED_TOKENS: usize = 400;
+/// A debug build runs about 370 levels of the deepest forms on a stack of 8 MiB.
+const MAX_NESTED_TOKENS: usize = 128;
+
+/// The longest value a `CHAR(n)` cast gives, in bytes: the engine's limit on `n` for ASCII text.
+const MAX_CHAR_BYTES: usize = 1 << 20;
 
 /// The bytes a row may take for each unit the statement has left, before it is copied out of the
 /// engine. A unit covers one value and up to this much text.
@@ -248,10 +251,11 @@ fn tables_of(def: &PropertyGraphDef) -> Result<Vec<String>> {
     }
 }
 
-/// The most tokens of `text` that can be on one path from the root of its syntax tree to a leaf:
-/// for each open bracket, the tokens since the last comma that separates siblings. In a query's
-/// FROM and set operations a comma does not, since `FROM a, b, c` nests one join in the next.
-/// Each token counts as one level, so this is an upper bound that needs no tree.
+/// The most levels that `text` can nest: for each open bracket, the tokens since the last comma
+/// that separates siblings. In a query's FROM and set operations a comma does not, since
+/// `FROM a, b, c` nests one join in the next. A name, a literal and a path step nest nothing, so
+/// they do not count, but each bracket in an Ion literal does. The result is an upper bound that
+/// needs no tree.
 fn nested_tokens(text: &str) -> usize {
     /// The tokens of one open bracket.
     #[derive(Default)]
@@ -266,10 +270,24 @@ fn nested_tokens(text: &str) -> usize {
     // A text that does not lex does not parse
     for (_, token, _) in PartiqlLexer::new(text, &mut tracker).map_while(std::result::Result::ok) {
         match token {
-            Token::OpenParen | Token::OpenSquare | Token::OpenCurly | Token::OpenDblAngle => {
+            Token::OpenParen
+            | Token::OpenSquare
+            | Token::OpenCurly
+            | Token::OpenDblAngle
+            | Token::MinusLeftBracket
+            | Token::TildeLeftBracket
+            | Token::LeftArrowBracket
+            | Token::LeftArrowTildeBracket => {
                 levels.push(Level::default());
             }
-            Token::CloseParen | Token::CloseSquare | Token::CloseCurly | Token::CloseDblAngle => {
+            Token::CloseParen
+            | Token::CloseSquare
+            | Token::CloseCurly
+            | Token::CloseDblAngle
+            | Token::RightBracketMinus
+            | Token::RightBracketTilde
+            | Token::BracketRightArrow
+            | Token::BracketTildeRightArrow => {
                 // The last level stays: a text with more closing brackets does not parse
                 if levels.len() > 1 {
                     nested -= levels.pop().map_or(0, |level| level.tokens);
@@ -282,7 +300,7 @@ fn nested_tokens(text: &str) -> usize {
             break;
         };
         match token {
-            Token::Select => level.selects = true,
+            Token::Select | Token::Values => level.selects = true,
             Token::From => level.chains = true,
             Token::Union | Token::Intersect | Token::Except => level.chains |= level.selects,
             Token::Comma if !level.chains => {
@@ -294,11 +312,51 @@ fn nested_tokens(text: &str) -> usize {
             }
             _ => {}
         }
-        level.tokens += 1;
-        nested += 1;
+        let levels = match token {
+            Token::UnquotedIdent(_)
+            | Token::QuotedIdent(_)
+            | Token::UnquotedAtIdentifier(_)
+            | Token::QuotedAtIdentifier(_)
+            | Token::Int(_)
+            | Token::Real(_)
+            | Token::ExpReal(_)
+            | Token::String(_)
+            | Token::Period => 0,
+            Token::EmbeddedDoc(ion) => ion.matches(['[', '(', '{']).count(),
+            _ => 1,
+        };
+        level.tokens += levels;
+        nested += levels;
         most = most.max(nested);
     }
     most
+}
+
+/// About the most bytes that the expressions of the definition `text` can build for one row, when
+/// no row of its tables has more than `row` bytes. Each bracket can be a call that copies its
+/// input. A chain of `||` copies what it has so far once for each operator, and a cast to
+/// `CHAR(n)` pads.
+fn built_bytes(text: &str, row: usize) -> usize {
+    let mut tracker = LineOffsetTracker::default();
+    let (mut calls, mut concats, mut pads) = (0usize, 0usize, 0usize);
+    for (_, token, _) in PartiqlLexer::new(text, &mut tracker).map_while(std::result::Result::ok) {
+        match token {
+            Token::OpenParen => calls += 1,
+            Token::DblPipe => concats += 1,
+            Token::UnquotedIdent(name)
+                if name.eq_ignore_ascii_case("char") || name.eq_ignore_ascii_case("character") =>
+            {
+                pads += 1;
+            }
+            _ => {}
+        }
+    }
+    let input = row.saturating_add(text.len());
+    let copies = concats.saturating_mul(concats + 1).saturating_add(calls);
+    let padded = pads.saturating_mul(MAX_CHAR_BYTES);
+    // A chain can also hold the padded values
+    let padded = padded.saturating_mul(concats + 1);
+    copies.saturating_mul(input).saturating_add(padded)
 }
 
 /// Plans the `CREATE PROPERTY GRAPH` that `text` is.
@@ -422,7 +480,7 @@ pub(super) fn build(
         let row = db
             .property_graph_row(&rtxn, &name)?
             .ok_or_else(|| StorageError::PropertyGraphMissing(name.clone()))?;
-        let def = load(row, &name, &names)
+        let (def, text) = load(row, &name, &names)
             .map_err(|e| in_graph(&name, &format!("its stored definition is not valid: {e}")))?;
         for table in tables_of(&def)? {
             if blocks.contains_key(&table) {
@@ -439,6 +497,12 @@ pub(super) fn build(
                 }
             })?;
             blocks.insert(table, Arc::new(block));
+        }
+        let largest = tables_of(&def)?;
+        let largest = largest.iter().filter_map(|t| blocks.get(t)?.largest_row());
+        let room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
+        if built_bytes(&text, largest.max().unwrap_or(0)) > room {
+            return Err(over_budget(&name, graphs));
         }
         defs.push((id, name, def));
     }
@@ -465,8 +529,8 @@ fn over_budget(name: &str, graphs: &GraphRead) -> Box<dyn std::error::Error> {
     )
 }
 
-/// The definition in `row`, stored under `name`.
-fn load(row: &[u8], name: &str, names: &Names) -> Result<PropertyGraphDef> {
+/// The definition in `row`, stored under `name`, and its text.
+fn load(row: &[u8], name: &str, names: &Names) -> Result<(PropertyGraphDef, String)> {
     let stored = StoredGraph::decode(row)?;
     let def = plan_definition(&stored.definition, &names.only(&stored.tables))?;
     if stored.name != name || canonical_name(&def.name).as_deref() != Some(name) {
@@ -478,7 +542,7 @@ fn load(row: &[u8], name: &str, names: &Names) -> Result<PropertyGraphDef> {
     if tables_of(&def)? != stored.tables {
         return Err("its list of tables is not the list of tables it reads".into());
     }
-    Ok(def)
+    Ok((def, stored.definition))
 }
 
 fn build_one(
@@ -676,6 +740,7 @@ mod tests {
                 "CREATE PROPERTY GRAPH bad VERTEX TABLES (t KEY (id) PROPERTIES ({value} AS p))"
             )
         };
+        let deep_ion = format!("{}1{}", "[".repeat(5_000), "]".repeat(5_000));
         let vertices = |table: &str| format!("CREATE PROPERTY GRAPH bad VERTEX TABLES ({table})");
         let encoded = |name: &str, text: &str, tables: &[&str]| {
             let mut row = Vec::new();
@@ -720,6 +785,14 @@ mod tests {
                 "nests more than",
             ),
             (
+                encoded(
+                    "bad",
+                    &nested("`[", 1, "]`").replace('1', &deep_ion),
+                    &["t"],
+                ),
+                "nests more than",
+            ),
+            (
                 encoded("bad", &nested("NOT ", 5_000, ""), &["t"]),
                 "nests more than",
             ),
@@ -744,19 +817,75 @@ mod tests {
 
     #[test]
     fn nesting_is_bounded_by_tokens() {
-        assert_eq!(nested_tokens("a, b, c"), 1);
-        assert_eq!(nested_tokens("f(a, [b, c], d)"), 4);
-        assert_eq!(nested_tokens("(((a)))"), 4);
-        assert_eq!(nested_tokens("[1, [1, [1, [1]]]]"), 5);
+        assert_eq!(nested_tokens("a.b.c, 'x', 1.5"), 0);
+        assert_eq!(nested_tokens("f(a, [b, c], d)"), 2);
+        assert_eq!(nested_tokens("(((a)))"), 3);
+        assert_eq!(nested_tokens("[1, [1, [1, [1]]]]"), 4);
+        assert_eq!(nested_tokens("[-[1, -[1, -[1]]]]"), 4);
+        assert_eq!(nested_tokens("`[[{a: (1)}]]`"), 4);
         // a join nests in the next one, and so does a set operation
-        assert_eq!(nested_tokens("SELECT a, b FROM t, t, t"), 7);
+        assert_eq!(nested_tokens("SELECT a, b FROM t, t, t"), 3);
         assert_eq!(
             nested_tokens("SELECT 1, 2 UNION SELECT 1, 2 UNION SELECT 1, 2"),
-            11
+            6
         );
+        assert_eq!(nested_tokens("VALUES (1), (2) UNION VALUES (1), (2)"), 6);
         // siblings do not add up
         let tables = vec!["t KEY (id) PROPERTIES (x, y)"; 1024].join(", ");
         assert!(nested_tokens(&format!("VERTEX TABLES ({tables})")) < 20);
+    }
+
+    /// Every form of nesting runs at the limit, in the stack that a main thread has.
+    #[test]
+    fn definitions_at_the_nesting_limit_run() {
+        let check = || {
+            let (_dir, session) = open();
+            run(
+                &session,
+                "CREATE TABLE t AS (SELECT * FROM << {'id': 1} >>)",
+            )
+            .unwrap();
+            run(&session, "CREATE PROPERTY GRAPH g").unwrap();
+            let property = |value: &str| {
+                format!(
+                    "CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id) PROPERTIES ({value} AS p))"
+                )
+            };
+            let query = |query: &str| {
+                format!("CREATE PROPERTY GRAPH g VERTEX TABLES (({query}) AS v KEY (id))")
+            };
+            let forms: [(&str, &str, &str, bool); 10] = [
+                ("[", "1", "]", false),
+                ("`", "1", "`", false),
+                ("NOT ", "true", "", false),
+                ("- ", "1", "", false),
+                ("1 + ", "1", "", false),
+                ("'a' || ", "'a'", "", false),
+                ("(", "1", " IS NULL)", false),
+                ("CAST(", "1", " AS INT)", false),
+                ("COALESCE(", "1", ", 2)", false),
+                ("t AS a, ", "t AS b", "", true),
+            ];
+            for (open, middle, close, is_from) in forms {
+                let text = |levels: usize| {
+                    let value = match open {
+                        "`" => format!("`{}1{}` IS NULL", "[".repeat(levels), "]".repeat(levels)),
+                        _ => format!("{}{middle}{}", open.repeat(levels), close.repeat(levels)),
+                    };
+                    match is_from {
+                        true => query(&format!("SELECT b.id AS id FROM {value}")),
+                        false => property(&value),
+                    }
+                };
+                let fits = |levels: &usize| nested_tokens(&text(*levels)) <= MAX_NESTED_TOKENS;
+                let levels = (1..=MAX_NESTED_TOKENS).take_while(fits).last().unwrap();
+                let row = stored("g", &text(levels), &["t"]).encode().unwrap();
+                db(&session).inject_property_graph_for_tests("g", &row);
+                assert_eq!(run(&session, MATCH_G), Ok(1), "{levels} levels of {open}");
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(8 << 20);
+        thread.spawn(check).unwrap().join().unwrap();
     }
 
     /// The work of a definition's queries, and the size of the rows they give, fit the budget.
@@ -777,6 +906,11 @@ mod tests {
             "CREATE PROPERTY GRAPH wide VERTEX TABLES \
              (big KEY (id) PROPERTIES (x AS a, x AS b, x AS c))"
                 .to_string(),
+            format!(
+                "CREATE PROPERTY GRAPH built VERTEX TABLES \
+                 (big KEY (id) PROPERTIES (CHAR_LENGTH({}x) AS a))",
+                "x || ".repeat(20)
+            ),
         ] {
             run(&session, &create).unwrap();
         }
@@ -784,7 +918,8 @@ mod tests {
             let query = format!("SELECT * FROM ({graph} MATCH (a)) AS m");
             run(&with_budget(&session, budget), &query)
         };
-        for (graph, budget, rows) in [("joins", 5_000, 0), ("wide", 4_000, 1)] {
+        for (graph, budget, rows) in [("joins", 5_000, 0), ("wide", 4_000, 1), ("built", 4_000, 1)]
+        {
             let error = with(graph, budget).unwrap_err();
             assert!(error.contains("units of graph work"), "{graph}: {error}");
             assert_eq!(with(graph, 2_000_000), Ok(rows), "{graph}");

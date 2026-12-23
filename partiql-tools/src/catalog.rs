@@ -364,6 +364,11 @@ impl RowBlock {
         Ok(())
     }
 
+    /// The bytes of its largest row.
+    pub(crate) fn largest_row(&self) -> Option<usize> {
+        self.offsets.iter().map(ExactSizeIterator::len).max()
+    }
+
     /// Every row of the user table `table`, as `rtxn`, whose snapshot commit `txn` made, sees it.
     /// `admit` gets the bytes of each row before it is copied, and stops the copy with an error.
     pub(crate) fn copy_table<E: From<StorageError>>(
