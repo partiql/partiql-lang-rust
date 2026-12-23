@@ -260,8 +260,8 @@ enum SeedSlot {
 }
 
 impl SeedIndexes {
-    /// The index of `hint`'s read over `graph`, built the second time it is asked for, or
-    /// `None` to scan. `read_node` evaluates the read for one node.
+    /// The index [`Self::answer`] gives, for tests.
+    #[cfg(test)]
     pub(crate) fn index(
         graph: &SimpleGraph,
         hint: &SeedHint,
@@ -269,17 +269,31 @@ impl SeedIndexes {
         ctx: &dyn EvalContext,
         read_node: impl Fn(GNodeId, &dyn EvalContext) -> Value,
     ) -> Option<Arc<SeedIndex>> {
+        Self::answer(graph, hint, strict, ctx, read_node).index()
+    }
+
+    /// The index of `hint`'s read over `graph`, built the second time it is asked for, or
+    /// `None` to scan, and whether that answer is final for this graph value: a built index,
+    /// exact or not, or a read past [`MAX_SEED_READS`]. A first ask is not final, since the
+    /// next one builds the index. `read_node` evaluates the read for one node.
+    pub(crate) fn answer(
+        graph: &SimpleGraph,
+        hint: &SeedHint,
+        strict: bool,
+        ctx: &dyn EvalContext,
+        read_node: impl Fn(GNodeId, &dyn EvalContext) -> Value,
+    ) -> SeedAnswer {
         let indexes = graph.derived::<SeedIndexes>();
         {
             let mut slots = indexes.slots.lock().unwrap_or_else(PoisonError::into_inner);
             let slots = slots.of(strict);
             match slots.get(&hint.read) {
-                None if slots.len() >= MAX_SEED_READS => return None,
+                None if slots.len() >= MAX_SEED_READS => return SeedAnswer::Final(None),
                 None => {
                     slots.insert(hint.read.clone(), SeedSlot::Asked);
-                    return None;
+                    return SeedAnswer::Scan;
                 }
-                Some(SeedSlot::Built(index)) => return index.clone(),
+                Some(SeedSlot::Built(index)) => return SeedAnswer::Final(index.clone()),
                 Some(SeedSlot::Asked) => {}
             }
         }
@@ -290,33 +304,73 @@ impl SeedIndexes {
         slots
             .of(strict)
             .insert(hint.read.clone(), SeedSlot::Built(index.clone()));
-        index
+        SeedAnswer::Final(index)
     }
 }
 
-/// A plan's handle on the seed index of one of its hints: the graph value and the exact index
-/// it last got there, both weak. A seed ask over the same graph value then reads the index with
-/// no lock. It is plan-local, as the plan itself is, and keeps nothing alive: when the graph or
-/// its index goes, the next ask goes back to [`SeedIndexes::index`].
+/// What [`SeedIndexes::answer`] gives.
+#[derive(Debug)]
+pub(crate) enum SeedAnswer {
+    /// Scan this time; a later ask may get an index.
+    Scan,
+    /// The index for good, or `None` to scan for good: an index that is not exact, or a read
+    /// past [`MAX_SEED_READS`].
+    Final(Option<Arc<SeedIndex>>),
+}
+
+impl SeedAnswer {
+    /// The index to use, or `None` to scan.
+    pub(crate) fn index(self) -> Option<Arc<SeedIndex>> {
+        match self {
+            SeedAnswer::Scan => None,
+            SeedAnswer::Final(index) => index,
+        }
+    }
+}
+
+/// A plan's handle on the final seed answer of one of its hints over the graph value it last
+/// saw: the exact index, held weakly, or "scan", for an index that is not exact or a read past
+/// [`MAX_SEED_READS`]. A seed ask over the same graph value then takes no lock. It is
+/// plan-local, as the plan itself is, and keeps neither the graph value nor the index alive.
+///
+/// The `Weak<SimpleGraph>` keeps the `Rc` allocation, though not the graph value, so no other
+/// graph value can take its address while the memo holds it. That is what makes the pointer
+/// comparison in [`Self::get`] sound; do not replace the handle with a raw pointer or an
+/// address.
 #[derive(Debug, Default)]
 pub(crate) struct SeedMemo {
-    last: RefCell<Option<(Weak<SimpleGraph>, ArcWeak<SeedIndex>)>>,
+    last: RefCell<Option<(Weak<SimpleGraph>, Memo)>>,
+}
+
+#[derive(Debug)]
+enum Memo {
+    Index(ArcWeak<SeedIndex>),
+    Scan,
 }
 
 impl SeedMemo {
-    /// The exact index this memo holds for `graph`, if any.
-    pub(crate) fn get(&self, graph: &Rc<SimpleGraph>) -> Option<Arc<SeedIndex>> {
+    /// The final answer this memo holds for `graph`: `Some(Some(index))`, `Some(None)` to scan,
+    /// or `None` when it holds nothing for `graph` and the caller must ask.
+    pub(crate) fn get(&self, graph: &Rc<SimpleGraph>) -> Option<Option<Arc<SeedIndex>>> {
         let last = self.last.borrow();
-        let (weak_graph, weak_index) = last.as_ref()?;
+        let (weak_graph, memo) = last.as_ref()?;
         if !std::ptr::eq(weak_graph.as_ptr(), Rc::as_ptr(graph)) {
             return None;
         }
-        weak_index.upgrade()
+        match memo {
+            Memo::Index(index) => index.upgrade().map(Some),
+            Memo::Scan => Some(None),
+        }
     }
 
-    /// Notes `index`, the exact index of this memo's hint over `graph`.
-    pub(crate) fn set(&self, graph: &Rc<SimpleGraph>, index: &Arc<SeedIndex>) {
-        *self.last.borrow_mut() = Some((Rc::downgrade(graph), Arc::downgrade(index)));
+    /// Notes `answer` for `graph`, when it is final.
+    pub(crate) fn set(&self, graph: &Rc<SimpleGraph>, answer: &SeedAnswer) {
+        let memo = match answer {
+            SeedAnswer::Scan => return,
+            SeedAnswer::Final(Some(index)) => Memo::Index(Arc::downgrade(index)),
+            SeedAnswer::Final(None) => Memo::Scan,
+        };
+        *self.last.borrow_mut() = Some((Rc::downgrade(graph), memo));
     }
 }
 
@@ -576,9 +630,16 @@ mod tests {
         let index = ask(&a).expect("built");
         let memo = SeedMemo::default();
         assert!(memo.get(&a).is_none());
-        memo.set(&a, &index);
-        assert!(Arc::ptr_eq(&memo.get(&a).expect("held"), &index));
+        memo.set(&a, &SeedAnswer::Scan);
+        assert!(memo.get(&a).is_none(), "a first ask is not final");
+        memo.set(&a, &SeedAnswer::Final(Some(index.clone())));
+        let held = memo.get(&a).expect("held").expect("an index");
+        assert!(Arc::ptr_eq(&held, &index));
+        drop(held);
         assert!(memo.get(&b).is_none(), "another graph value");
+        memo.set(&b, &SeedAnswer::Final(None));
+        assert!(matches!(memo.get(&b), Some(None)), "scan for good over b");
+        assert!(memo.get(&a).is_none(), "the memo now holds b");
         // The memo holds the index weakly: with the graph and its index gone, it gives nothing.
         let weak = Arc::downgrade(&index);
         drop(index);

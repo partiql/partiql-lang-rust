@@ -1107,9 +1107,12 @@ comparison when the graph value allows it. That holds when every node the patter
 has a struct payload whose property is an integer, for an integer literal, or a string, for a
 string literal. A node pattern with no label admits every node, and a label the graph does not
 have admits none. Then the comparison cannot raise an error or give `NULL` or `MISSING`, in either
-mode. The graph value keeps the result of the check for each label, property and type, up to 64
-of them, so a new plan over the same graph value does not check again. Otherwise the `WHERE` is
-evaluated as written. Either way the results, errors and work are the same.
+mode. The graph value keeps the result of the check for each label, property and type, so a new
+plan over the same graph value does not check again. It keeps the first 64 results and never
+drops one, so past that a new plan checks again. A label expression with a form the check does
+not know, or a very long label expression or property name, is checked for each plan and not
+kept. Otherwise the `WHERE` is evaluated as written. Either way the results, errors and work are
+the same.
 
 A counted `COUNT(*)` over a path pattern with one quantified edge, such as
 `TRAIL (a WHERE a.id = 3) -[:E]->{1,3} (b)`, counts its paths level by level instead of

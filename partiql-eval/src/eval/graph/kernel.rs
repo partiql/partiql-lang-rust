@@ -324,10 +324,19 @@ fn count_pass() {
     PASSES.with(|p| p.set(p.get() + 1));
 }
 
-/// The most shape facts one graph value keeps. A fact past it is computed for the plan that
-/// needs it and not kept. A fact is one boolean, so this bounds what a long-lived graph value
-/// holds, not only its size: each fact not kept costs a pass over the nodes per new plan.
+/// The most shape facts one graph value keeps. Each kept fact holds its key, a copy of the
+/// label expression and property name, so this and [`MAX_FACT_KEY_SIZE`] bound what a
+/// long-lived graph value holds: about 64 times 1 KiB at most.
+///
+/// Facts are kept first come, first kept, and never evicted. Once a graph value holds 64,
+/// every other fact is computed for the plan that needs it and not kept, so it costs a pass
+/// over the nodes for each new plan. Results do not change either way.
 pub(crate) const MAX_SHAPE_FACTS: usize = 64;
+
+/// The largest key a kept fact may have: the bytes of its label names and property name, plus
+/// one per label operator. A fact with a larger key is computed and not kept, so a query with
+/// a very large label expression or name cannot make a graph value hold a copy of it.
+pub(crate) const MAX_FACT_KEY_SIZE: usize = 1024;
 
 /// The shape facts of one graph value: whether every node a label admits has a given kind of
 /// value for a given property. They are kept with the graph value
@@ -348,8 +357,21 @@ struct FactKey {
     kind: PropertyKind,
 }
 
+impl FactKey {
+    /// The bytes of its label key and property name.
+    fn size(&self) -> usize {
+        let name = match &self.read {
+            SeedRead::Property(BindingsName::CaseSensitive(name))
+            | SeedRead::Property(BindingsName::CaseInsensitive(name)) => name.len(),
+            _ => 0,
+        };
+        self.label.size() + name
+    }
+}
+
 /// A node pattern's label expression as written, as a key: two equal keys admit the same
-/// nodes of every graph, as [`same_label`] says.
+/// nodes of every graph. It is also what groups a plan's hints into one pass, so one
+/// definition decides both which hints share a pass and which facts they read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LabelKey {
     Always,
@@ -362,8 +384,20 @@ enum LabelKey {
 }
 
 impl LabelKey {
-    /// The key of `label`, or `None` for a label expression this does not know, whose facts
-    /// are then not kept.
+    /// The bytes of its names, plus one per operator.
+    fn size(&self) -> usize {
+        match self {
+            LabelKey::Always | LabelKey::Never | LabelKey::AnyLabel => 1,
+            LabelKey::Named(name) => name.len(),
+            LabelKey::Negated(inner) => 1 + inner.size(),
+            LabelKey::Conjunction(inner) | LabelKey::Disjunction(inner) => {
+                1 + inner.iter().map(LabelKey::size).sum::<usize>()
+            }
+        }
+    }
+
+    /// The key of `label`, or `None` for a label expression this does not know. Its facts
+    /// are then not kept, and its hints share a pass with no other.
     fn of(label: &LabelFilter<StringGraphTypes>) -> Option<LabelKey> {
         let each = |inner: &[LabelFilter<StringGraphTypes>]| {
             inner.iter().map(LabelKey::of).collect::<Option<Vec<_>>>()
@@ -430,7 +464,7 @@ impl ShapeFacts {
                 if fact.is_none() {
                     *fact = Some(pass[i]);
                     if let Some(keys) = &keys {
-                        if kept.len() < MAX_SHAPE_FACTS {
+                        if kept.len() < MAX_SHAPE_FACTS && keys[i].size() <= MAX_FACT_KEY_SIZE {
                             kept.insert(keys[i].clone(), pass[i]);
                         }
                     }
@@ -446,17 +480,16 @@ impl ShapeFacts {
 /// for the facts not yet kept, reading each such property once per admitted node.
 fn prove(graph: &SimpleGraph, hints: &[KernelHint], filters: usize) -> ProvenKernels {
     let mut table: Vec<Option<ProvenWhere>> = (0..filters).map(|_| None).collect();
-    let mut grouped: Vec<Vec<&KernelHint>> = vec![];
+    // Hints with equal label keys share a pass. A label with no key shares with no other.
+    let mut grouped: Vec<(Option<LabelKey>, Vec<&KernelHint>)> = vec![];
     for hint in hints {
-        match grouped
-            .iter_mut()
-            .find(|g| same_label(&g[0].label, &hint.label))
-        {
-            Some(group) => group.push(hint),
-            None => grouped.push(vec![hint]),
+        let key = LabelKey::of(&hint.label);
+        match grouped.iter_mut().find(|(k, _)| key.is_some() && *k == key) {
+            Some((_, group)) => group.push(hint),
+            None => grouped.push((key, vec![hint])),
         }
     }
-    for group in grouped {
+    for (_, group) in grouped {
         let Some(label) = resolve(&group[0].label, graph) else {
             continue;
         };
@@ -492,23 +525,6 @@ fn prove(graph: &SimpleGraph, hints: &[KernelHint], filters: usize) -> ProvenKer
         }
     }
     table.into_boxed_slice()
-}
-
-/// Whether two label expressions are the same as written, so that they admit the same nodes.
-fn same_label(a: &LabelFilter<StringGraphTypes>, b: &LabelFilter<StringGraphTypes>) -> bool {
-    let all = |a: &[LabelFilter<StringGraphTypes>], b: &[LabelFilter<StringGraphTypes>]| {
-        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_label(a, b))
-    };
-    match (a, b) {
-        (LabelFilter::Always, LabelFilter::Always)
-        | (LabelFilter::Never, LabelFilter::Never)
-        | (LabelFilter::AnyLabel, LabelFilter::AnyLabel) => true,
-        (LabelFilter::Named(a), LabelFilter::Named(b)) => a == b,
-        (LabelFilter::Negated(a), LabelFilter::Negated(b)) => same_label(a, b),
-        (LabelFilter::Conjunction(a), LabelFilter::Conjunction(b))
-        | (LabelFilter::Disjunction(a), LabelFilter::Disjunction(b)) => all(a, b),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -611,6 +627,24 @@ mod tests {
         };
         assert_eq!(proven(&g, hint(sensitive, "A")), Some(true));
         assert_eq!(passes() - before, 4);
+    }
+
+    #[test]
+    fn a_fact_with_a_large_key_is_not_kept() {
+        let g = graph(vec![ints(10), ints(60)]);
+        let long = "w".repeat(MAX_FACT_KEY_SIZE);
+        let big = || hint(cmp(&long, CmpOp::Lt, Scalar::Int(1)), "A");
+        let before = passes();
+        assert_eq!(proven(&g, big()), None);
+        assert_eq!(proven(&g, big()), None);
+        // Not kept, so each new plan makes its pass again.
+        assert_eq!(passes() - before, 2);
+        assert!(g
+            .derived::<ShapeFacts>()
+            .facts
+            .lock()
+            .expect("lock")
+            .is_empty());
     }
 
     #[test]
@@ -735,22 +769,13 @@ mod tests {
 
     #[test]
     fn hints_with_one_label_share_one_pass() {
-        assert!(same_label(
-            &LabelFilter::Named("A".into()),
-            &LabelFilter::Named("A".into())
-        ));
-        assert!(!same_label(
-            &LabelFilter::Named("A".into()),
-            &LabelFilter::Named("B".into())
-        ));
-        let ab = || {
-            LabelFilter::Disjunction(vec![
-                LabelFilter::Named("A".into()),
-                LabelFilter::Named("B".into()),
-            ])
-        };
-        assert!(same_label(&ab(), &ab()));
-        assert!(!same_label(&ab(), &LabelFilter::Always));
+        let key = |l: &LabelFilter<StringGraphTypes>| LabelKey::of(l).expect("a key");
+        let a = || LabelFilter::Named("A".into());
+        assert_eq!(key(&a()), key(&a()));
+        assert_ne!(key(&a()), key(&LabelFilter::Named("B".into())));
+        let ab = || LabelFilter::Disjunction(vec![a(), LabelFilter::Named("B".into())]);
+        assert_eq!(key(&ab()), key(&ab()));
+        assert_ne!(key(&ab()), key(&LabelFilter::Always));
         // Two kernels on one label, one of which fails, are proven one by one.
         let g = graph(vec![ints(10), None, ints(40)]);
         let mut second = hint(cmp("s", CmpOp::Eq, Scalar::Int(1)), "A");

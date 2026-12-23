@@ -322,23 +322,23 @@ impl GraphHost for EvalHost<'_, '_> {
             return None;
         }
         let memo = self.seed_memos.get(at);
-        // The plan's handle reads an index it already got over this graph with no lock.
+        // The plan's handle gives a final answer over this graph value with no lock.
         let index = match memo.and_then(|m| m.get(self.graph)) {
-            Some(index) => index,
+            Some(index) => index?,
             None => {
                 // The read is evaluated as the scan evaluates the WHERE: with only the head
                 // bound.
-                let index =
-                    SeedIndexes::index(self.graph, hint, self.strict, self.ctx, |node, quiet| {
+                let answer =
+                    SeedIndexes::answer(self.graph, hint, self.strict, self.ctx, |node, quiet| {
                         let mut bindings =
                             MatchBindings::new(self.graph, self.declared, self.outer);
                         bindings.bind(variable, GElemRef::Node(node));
                         hint.expr.evaluate(&bindings, quiet).into_owned()
-                    })?;
+                    });
                 if let Some(memo) = memo {
-                    memo.set(self.graph, &index);
+                    memo.set(self.graph, &answer);
                 }
-                index
+                answer.index()?
             }
         };
         index.lookup(&hint.key).map(<[GNodeId]>::to_vec)
