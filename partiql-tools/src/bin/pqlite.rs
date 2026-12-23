@@ -60,7 +60,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_STORED_GRAPH_BINDINGS)]
     max_graph_bindings: usize,
 
-    /// The most a statement's graph work budget may be raised to.
+    /// The most the graph work budget, per stored graph, may be raised to.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_QUERY_BUDGET)]
     max_query_budget: usize,
 
@@ -350,7 +350,7 @@ fn home_dir() -> Option<std::path::PathBuf> {
 fn print_help() {
     println!("PartiQL REPL — available commands:");
     println!("  .help     Show this help message");
-    println!("  .budget   Show the graph work budget of each statement; `.budget N` sets it,");
+    println!("  .budget   Show the graph work budget per stored graph; `.budget N` sets it,");
     println!("            up to the cap (--max-query-budget)");
     println!("  .quit     Exit the REPL (alias: .exit)");
     println!("  .exit     Exit the REPL (alias: .quit)");
@@ -404,7 +404,7 @@ fn handle_meta_command(
                     let g = session.graph_settings();
                     let _ = writeln!(
                         stdout,
-                        "graph work budget: {} units per statement (cap {})",
+                        "graph work budget: {} units per stored graph (cap {})",
                         g.max_graph_bindings(),
                         g.max_query_budget()
                     );
@@ -545,7 +545,7 @@ mod tests {
     fn budget_meta_command_lowers_and_raises_up_to_the_cap() {
         let mut session = PqliteSession::open_without_db(DebugFlags::default());
         let shown =
-            |n: usize| format!("graph work budget: {n} units per statement (cap 536870912)\n");
+            |n: usize| format!("graph work budget: {n} units per stored graph (cap 536870912)\n");
         assert_eq!(entry_in(&mut session, ".budget").0, shown(134_217_728));
         assert_eq!(entry_in(&mut session, ".budget 10").0, shown(10));
         assert_eq!(

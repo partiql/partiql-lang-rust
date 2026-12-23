@@ -207,15 +207,17 @@ million elements: about 1.8 GiB at the peak and 1.1 GiB kept. 128 MiB is also an
 database's 1 GiB map. Other shapes cost more memory per byte: a NULL in a payload list takes 1
 byte in its row and a 16-byte value once decoded, before the second copy, so a 128 MiB graph of
 them is about 2 GiB. A file from someone you do not trust can hold such a graph, so lower
-`--max-graph-bindings` before you read one.
+`--max-graph-bindings` before you read one. The budget bounds each stored graph on its own. It
+does not bound a row that holds many graphs, and an id costs one unit at any length up to 1 MiB,
+so it does not bound the bytes a graph's ids copy either.
 
 Reading a stored graph charges one unit of graph work per node, edge and payload value it
 decodes, nested values and graphs included, before it reads each one. Each stored graph must
 fit the budget on its own: a scan of many rows, or a join that reads a table again for each
 outer row, needs only its largest graph's units. This is for now: once pqlite keeps decoded
-graphs between scans of a statement, the budget will bound the statement's whole decode. Past the budget, the query fails with `reading
-a stored graph passed the limit of N units of graph work (--max-graph-bindings)`, at the same
-point every time. Writing counts the same units, and refuses a graph that needs more than the
+graphs between scans of a statement, the budget will bound the statement's whole decode. Past
+the budget, the query fails with `reading a stored graph passed the limit of N units of graph
+work (--max-graph-bindings)`, at the same point every time. Writing counts the same units, and refuses a graph that needs more than the
 budget: raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with
 some settings reads back with the same ones.
 

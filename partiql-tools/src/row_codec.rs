@@ -85,6 +85,8 @@ impl Default for GraphLimits {
 /// when it is read back, so that a graph stored with some settings reads with the same ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphWrite {
+    /// The caps each graph must fit (`--max-graph-nodes`, `--max-graph-edges`,
+    /// `--max-graph-bytes`).
     pub limits: GraphLimits,
     /// The most units decoding the graph may charge (`--max-graph-bindings`).
     pub budget: usize,
@@ -136,8 +138,11 @@ impl GraphRead {
 
     /// Adds what one decode charged to the statement's work.
     pub(crate) fn spent(&self, work: &GraphWork) {
-        let used = self.used().saturating_add(work.used());
-        self.used.store(used, std::sync::atomic::Ordering::Relaxed);
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        // One atomic step, so concurrent scans lose no addition
+        let _ = self.used.fetch_update(ordering, ordering, |used| {
+            Some(used.saturating_add(work.used()))
+        });
     }
 }
 

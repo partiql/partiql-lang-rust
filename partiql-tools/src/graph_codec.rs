@@ -8,11 +8,12 @@
 //! edge  = node direction(u8: 0 directed, 1 undirected) from(u32) to(u32)
 //! ```
 //!
-//! Every count is checked against its cap when writing and when reading, and every position
-//! against its count. The writer's node, edge and byte caps are settings ([`GraphLimits`]); a
-//! reader takes any count the bytes can hold, so a file never depends on the reader's caps. Labels and endpoints are positions, so nothing derived (index, order) is read from
-//! disk: decoding builds the graph with `GraphBuilder`, which rejects duplicate ids and builds
-//! the index again. Errors name positions and limits, never ids or payloads.
+//! Label counts and the fixed caps (labels per element, id and name lengths) are checked when
+//! writing and when reading, and every position against its count. The node, edge and byte caps
+//! are the writer's settings ([`GraphLimits`]). A reader takes any node and edge count the bytes
+//! can hold, so a file never depends on the reader's caps. Labels and endpoints are positions,
+//! so nothing derived (index, order) is read from disk: decoding builds the graph with
+//! `GraphBuilder`, which rejects duplicate ids and builds the index again. Errors name positions and limits, never ids or payloads.
 //!
 //! Reading charges one unit per node, edge and payload value, before it reads each one, against
 //! a budget per stored graph ([`GraphRead`]). Every unit reads at least one byte, so a graph's
@@ -301,6 +302,15 @@ pub(crate) fn read_graph(
     VmGraph::try_from_simple(&graph).map_err(|e| corrupt(e.to_string()))
 }
 
+/// How many ids and node ids to reserve room for: no more elements than the budget can still
+/// admit. A graph with more fails on its first unit past the budget, so a header cannot make a
+/// low budget allocate much. Both grow as elements are read.
+fn reservation(nodes: usize, edges: usize, work: &GraphWork) -> (usize, usize) {
+    let admit = work.limit().saturating_sub(work.used());
+    let ids = nodes.saturating_add(edges).min(admit);
+    (ids, ids.min(nodes))
+}
+
 /// Read the graph whose tag was just read, at `depth`.
 fn read_simple_graph(
     bytes: &[u8],
@@ -350,13 +360,14 @@ fn read_simple_graph(
     }
     drop(seen);
 
-    let mut ids: HashMap<&str, (bool, usize)> = HashMap::with_capacity(nodes + edges);
+    let (reserve_ids, reserve_nodes) = reservation(nodes, edges, work);
+    let mut ids: HashMap<&str, (bool, usize)> = HashMap::with_capacity(reserve_ids);
     let mut builder = GraphBuilder::new();
     let name = |(is_edge, i): (bool, usize)| match is_edge {
         true => format!("edge {i}"),
         false => format!("node {i}"),
     };
-    let mut node_ids: Vec<&str> = Vec::with_capacity(nodes);
+    let mut node_ids: Vec<&str> = Vec::with_capacity(reserve_nodes);
     for i in 0..nodes + edges {
         let at = if i < nodes {
             (false, i)
@@ -821,6 +832,37 @@ mod tests {
         assert_eq!(
             DEFAULT_STORED_GRAPH_BINDINGS,
             GraphLimits::default().bytes as usize
+        );
+    }
+
+    /// A header that claims as many nodes as its bytes allow reserves nothing for them past the
+    /// budget: at budget 0 it fails on the first unit. 2^20 nodes keep the buffer at 9 MiB; a
+    /// count near `u32::MAX / MIN_NODE_BYTES` takes the same path.
+    #[test]
+    fn a_large_header_reserves_only_what_the_budget_admits() {
+        let nodes: u32 = 1 << 20;
+        let mut buf = vec![TAG_GRAPH];
+        buf.extend_from_slice(&nodes.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Filler, so the header passes the bytes-left check
+        buf.resize(1 + 12 + nodes as usize * MIN_NODE_BYTES as usize, 0);
+        let mut cursor = 1;
+        let err = read_graph(&buf, &mut cursor, 0, &GraphRead::new(0)).unwrap_err();
+        assert!(
+            matches!(err, DeserializeError::GraphWorkExceeded(0)),
+            "{err}"
+        );
+        // The reservation itself, at the largest count a header can pass
+        let most = (u32::MAX as u64 / MIN_NODE_BYTES) as usize;
+        assert_eq!(reservation(most, most, &GraphWork::new(0)), (0, 0));
+        let work = GraphWork::new(100);
+        assert!(work.charge(40));
+        assert_eq!(reservation(most, most, &work), (60, 60));
+        assert_eq!(reservation(10, 5, &work), (15, 10));
+        assert_eq!(
+            reservation(most, 0, &GraphWork::new(usize::MAX)),
+            (most, most)
         );
     }
 
