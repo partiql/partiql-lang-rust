@@ -32,6 +32,15 @@ pub trait GraphHost {
         groups: &[(&str, &[GElemRef])],
     ) -> bool;
 
+    /// Whether the host has failed, such as on a STRICT error in a WHERE that it must report
+    /// rather than read as false. The match then stops at its next charge, as at the budget,
+    /// and [`SimpleGraphEngine::stop_error`](crate::simple_graph::engine::SimpleGraphEngine::stop_error)
+    /// gives no error: the host has its own. The default never fails, so a host that records
+    /// its errors and answers false lets the match go on.
+    fn failed(&self) -> bool {
+        false
+    }
+
     /// The nodes a path's head can match, from an index, when its only WHERE is `filter` and
     /// the host has an index that answers it exactly: `filter` is true for `variable` bound to
     /// a node only if the node is in the list, and false for the others with no error recorded.
