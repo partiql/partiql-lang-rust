@@ -17,6 +17,7 @@ use crate::session::debug::DebugFlags;
 use crate::session::naming::{canonical_table_key, normalize_query};
 use crate::session::outcome::{DebugCapture, StatementOutcome, StatementTiming};
 use crate::session::planner;
+use crate::session::GraphSettings;
 use crate::storage::{self, HeedDB};
 
 /// Result of dispatching a statement. Queries hand back a `QueryHandle` so the
@@ -121,6 +122,7 @@ impl<'vm> Iterator for CountingRows<'vm> {
 
 struct StatementCtx<'a> {
     debug: &'a DebugFlags,
+    graphs: &'a GraphSettings,
     db: Option<&'a Arc<HeedDB>>,
     parse_time: Duration,
     lower_time: Duration,
@@ -143,6 +145,7 @@ impl StatementCtx<'_> {
 pub(super) fn run(
     db: Option<&Arc<HeedDB>>,
     debug: &DebugFlags,
+    graphs: &GraphSettings,
     sql: &str,
 ) -> (Result<RunOutcome, Box<dyn std::error::Error>>, DebugCapture) {
     let sql = normalize_query(sql);
@@ -172,7 +175,7 @@ pub(super) fn run(
         None => return (Err("no statements after parse".into()), capture),
     };
 
-    match dispatch(stmt, debug, db, parse_time, &mut capture) {
+    match dispatch(stmt, debug, graphs, db, parse_time, &mut capture) {
         Ok(out) => (Ok(out), DebugCapture::default()),
         Err(e) => (Err(e), capture),
     }
@@ -183,17 +186,18 @@ pub(super) fn run(
 pub(super) fn run_parsed(
     db: Option<&Arc<HeedDB>>,
     debug: &DebugFlags,
+    graphs: &GraphSettings,
     stmt: &ast::AstNode<ast::Statement>,
 ) -> (Result<RunOutcome, Box<dyn std::error::Error>>, DebugCapture) {
     let mut capture = DebugCapture::default();
-    match dispatch(stmt, debug, db, Duration::ZERO, &mut capture) {
+    match dispatch(stmt, debug, graphs, db, Duration::ZERO, &mut capture) {
         Ok(out) => (Ok(out), DebugCapture::default()),
         Err(e) => (Err(e), capture),
     }
 }
 
-/// Bootstrap entry: no debug capture, no rendering. Query statements drain
-/// their rows internally so their side effects run without needing a renderer.
+/// Bootstrap entry: no debug capture, no rendering, default graph settings. Query statements
+/// drain their rows internally so their side effects run without needing a renderer.
 pub(super) fn execute_statement_silent(
     stmt: &ast::AstNode<ast::Statement>,
     debug: &DebugFlags,
@@ -204,8 +208,10 @@ pub(super) fn execute_statement_silent(
     let statement =
         common::lower_statement(&*catalog, stmt).map_err(|e| format!("Lower error: {:?}", e))?;
 
+    let graphs = GraphSettings::default();
     let mut ctx = StatementCtx {
         debug,
+        graphs: &graphs,
         db: Some(&db),
         parse_time: Duration::ZERO,
         lower_time: Duration::ZERO,
@@ -230,6 +236,7 @@ pub(super) fn execute_statement_silent(
 fn dispatch(
     stmt: &ast::AstNode<ast::Statement>,
     debug: &DebugFlags,
+    graphs: &GraphSettings,
     db: Option<&Arc<HeedDB>>,
     parse_time: Duration,
     capture: &mut DebugCapture,
@@ -243,6 +250,7 @@ fn dispatch(
 
     let mut ctx = StatementCtx {
         debug,
+        graphs,
         db,
         parse_time,
         lower_time,
@@ -282,7 +290,8 @@ fn compile_query(
     let compile_start = Instant::now();
     let (compiled, catalog_id) =
         planner::build_compiled(&plan, ctx.debug, ctx.db.cloned(), ctx.capture)?;
-    let exec_context = planner::build_exec_context(ctx.db.cloned(), catalog_id, &compiled);
+    let exec_context =
+        planner::build_exec_context(ctx.db.cloned(), catalog_id, &compiled, ctx.graphs);
     let vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
         .map_err(|e| format!("Execution setup error: {:?}", e))?;
     let compile_time = compile_start.elapsed();
@@ -318,10 +327,10 @@ fn exec_ctas(
     crate::row_codec::serialize_name_row(&[&key], &mut tables_value)
         .map_err(|e| format!("Error: {}", e))?;
 
-    let (rows, compile_time, exec_start, has_graph) =
-        planner::drain_source_rows(&query, ctx.debug, db, ctx.capture)?;
-    if has_graph {
-        crate::session::bootstrap::require_graphs(db)?;
+    let (rows, compile_time, exec_start, graph_schema) =
+        planner::drain_source_rows(&query, ctx.debug, ctx.graphs, db, ctx.capture)?;
+    if graph_schema > 0 {
+        crate::session::bootstrap::require_schema(db, graph_schema)?;
     }
 
     let n = {
@@ -363,10 +372,10 @@ fn exec_insert(
         .db
         .ok_or("Error: The `--db <PATH>` option is required for INSERT.")?;
 
-    let (rows, compile_time, exec_start, has_graph) =
-        planner::drain_source_rows(&query, ctx.debug, db, ctx.capture)?;
-    if has_graph {
-        crate::session::bootstrap::require_graphs(db)?;
+    let (rows, compile_time, exec_start, graph_schema) =
+        planner::drain_source_rows(&query, ctx.debug, ctx.graphs, db, ctx.capture)?;
+    if graph_schema > 0 {
+        crate::session::bootstrap::require_schema(db, graph_schema)?;
     }
 
     // Row count is tallied here, not from commit(): open_table_for_append seeds

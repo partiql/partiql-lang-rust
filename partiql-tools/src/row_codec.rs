@@ -10,6 +10,7 @@
 //! big-endian (encoded as `row_id.to_be_bytes()` under `heed::types::Bytes`)
 //! so the B+tree's lexicographic order matches numeric order.
 
+use partiql_graph::GraphWork;
 use partiql_vm::value::{FieldName, RegisterReader, RowShape, ValueType, ValueView};
 
 /// Cap on `field_count` to bound `Vec::with_capacity` against a flipped byte.
@@ -35,8 +36,127 @@ pub const MAX_STRING_LEN: u32 = 1024 * 1024;
 pub const MAX_RECURSION_DEPTH: u32 = 128;
 
 /// Cap on List/Bag element count to bound work when decoding a
-/// (possibly adversarial) on-disk container payload.
+/// (possibly adversarial) on-disk container payload. Graphs have their own limits, in
+/// [`GraphLimits`].
 pub const MAX_CONTAINER_ELEMENTS: u32 = 65_536;
+
+/// The most nodes and the most edges a stored graph could have in schema version 2. A file
+/// that stores a larger graph is stamped version 3, which an older pqlite refuses at open.
+pub const V2_MAX_GRAPH_ELEMENTS: u32 = 65_536;
+
+/// The default of `--max-graph-nodes`. PQLITE.md has the memory math behind the defaults.
+pub const DEFAULT_MAX_GRAPH_NODES: u32 = 1 << 22;
+/// The default of `--max-graph-edges`.
+pub const DEFAULT_MAX_GRAPH_EDGES: u32 = 1 << 22;
+/// The default of `--max-graph-bytes`, 128 MiB: an eighth of the database's 1 GiB map.
+pub const DEFAULT_MAX_GRAPH_BYTES: u32 = 1 << 27;
+/// The default of `--max-graph-bindings`, pqlite's own default budget for reading one stored
+/// graph, as a store declares its default budget. The default for literal graphs in
+/// `partiql-eval` stays 1,000,000. Decoding charges one unit per node, edge and payload value,
+/// and each of those takes at least one byte, so a graph within the default byte cap always fits.
+pub const DEFAULT_STORED_GRAPH_BINDINGS: usize = DEFAULT_MAX_GRAPH_BYTES as usize;
+/// The default of `--max-query-budget`, the most the budget may be raised to: 4 times the
+/// default budget.
+pub const DEFAULT_MAX_QUERY_BUDGET: usize = 4 * DEFAULT_STORED_GRAPH_BINDINGS;
+
+/// The most a graph may hold when pqlite stores it. Only the writer checks these: a reader takes
+/// any graph the format holds, so a file never depends on the reader's caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphLimits {
+    /// The most nodes (`--max-graph-nodes`).
+    pub nodes: u32,
+    /// The most edges (`--max-graph-edges`).
+    pub edges: u32,
+    /// The most bytes the graph takes in a row, its tag included (`--max-graph-bytes`).
+    pub bytes: u32,
+}
+
+impl Default for GraphLimits {
+    fn default() -> Self {
+        GraphLimits {
+            nodes: DEFAULT_MAX_GRAPH_NODES,
+            edges: DEFAULT_MAX_GRAPH_EDGES,
+            bytes: DEFAULT_MAX_GRAPH_BYTES,
+        }
+    }
+}
+
+/// How one statement writes graphs: the caps each graph must fit, and the budget each must fit
+/// when it is read back, so that a graph stored with some settings reads with the same ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphWrite {
+    /// The caps each graph must fit (`--max-graph-nodes`, `--max-graph-edges`,
+    /// `--max-graph-bytes`).
+    pub limits: GraphLimits,
+    /// The most units decoding the graph may charge (`--max-graph-bindings`).
+    pub budget: usize,
+}
+
+impl Default for GraphWrite {
+    fn default() -> Self {
+        GraphWrite {
+            limits: GraphLimits::default(),
+            budget: DEFAULT_STORED_GRAPH_BINDINGS,
+        }
+    }
+}
+
+/// How one statement reads stored graphs. Decoding a stored graph charges one unit per node,
+/// edge and payload value, before it reads each one, and must fit the budget. Each stored graph
+/// has the whole budget, so a scan that reads many rows, or a join that reads a table again for
+/// each outer row, fails only on a graph that alone is too large.
+#[derive(Debug)]
+pub struct GraphRead {
+    budget: usize,
+    // The catalog that hands this to every scan is `Sync`
+    used: std::sync::atomic::AtomicUsize,
+}
+
+impl GraphRead {
+    /// Reads graphs whose decode charges at most `budget` units each.
+    pub fn new(budget: usize) -> Self {
+        GraphRead {
+            budget,
+            used: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// The most units one graph's decode may charge.
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// The units every decode so far charged, summed: the statement's graph work.
+    pub fn used(&self) -> usize {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A budget for one stored graph's decode.
+    pub(crate) fn work(&self) -> GraphWork {
+        GraphWork::new(self.budget)
+    }
+
+    /// Adds what one decode charged to the statement's work.
+    pub(crate) fn spent(&self, work: &GraphWork) {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        // Compare and swap, so concurrent scans lose no addition
+        let mut used = self.used.load(ordering);
+        while let Err(now) = self.used.compare_exchange_weak(
+            used,
+            used.saturating_add(work.used()),
+            ordering,
+            ordering,
+        ) {
+            used = now;
+        }
+    }
+}
+
+impl Default for GraphRead {
+    fn default() -> Self {
+        GraphRead::new(DEFAULT_STORED_GRAPH_BINDINGS)
+    }
+}
 
 // Tag taxonomy: scalars 0x00-0x07 and 0x0B-0x0D, containers 0x08-0x0A, graphs 0x0E.
 // deserialize_row_into tells a container-rooted row from a scalar-rooted one
@@ -92,17 +212,19 @@ impl std::error::Error for SerializeError {}
 /// decoder reads `from_le_bytes()`. An LE/BE asymmetry compiles cleanly and
 /// silently corrupts every persisted row.
 ///
-/// A caller that must know whether the row holds a graph (to stamp the schema version) clears
-/// `graph_codec::take_graph_written` before encoding and reads it after, on the same thread.
+/// Graphs must fit `graphs`. A caller that must know the schema version the row needs (to
+/// stamp it) clears `graph_codec::take_graph_schema` before encoding and reads it after, on the
+/// same thread.
 pub fn serialize_row(
     row: &RegisterReader<'_>,
     row_shape: &RowShape,
+    graphs: &GraphWrite,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializeError> {
     buf.clear();
     match row_shape {
-        RowShape::Struct(fields) => write_tuple(row, fields, 0, buf),
-        RowShape::Register(slot, _) => write_value_at_root(row, *slot, buf),
+        RowShape::Struct(fields) => write_tuple(row, fields, 0, graphs, buf),
+        RowShape::Register(slot, _) => write_value_at_root(row, *slot, graphs, buf),
     }
 }
 
@@ -144,11 +266,12 @@ pub fn serialize_name_row(elements: &[&str], buf: &mut Vec<u8>) -> Result<(), Se
 fn write_value_at_root(
     row: &RegisterReader<'_>,
     slot: usize,
+    graphs: &GraphWrite,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializeError> {
     // Top-level scalar rows land as a bare tag + payload with no tuple frame.
     // `field_name = None` selects the "top-level value" error prefix.
-    write_value(row, slot, None, 0, buf)
+    write_value(row, slot, None, 0, graphs, buf)
 }
 
 /// Reject once container nesting would exceed the stack-bounding cap. Called at
@@ -169,6 +292,7 @@ fn write_tuple(
     row: &RegisterReader<'_>,
     fields: &[partiql_vm::value::FieldShape],
     depth: u32,
+    graphs: &GraphWrite,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializeError> {
     check_encode_depth(depth)?;
@@ -212,8 +336,12 @@ fn write_tuple(
             // depth + 1: the field value is one frame below this tuple. This keeps
             // the encoder at or ahead of the decoder's per-frame count (encoder is
             // the stricter side), so any row the encoder accepts is decodable.
-            RowShape::Register(idx, _) => write_value(row, *idx, Some(name), depth + 1, buf)?,
-            RowShape::Struct(nested_fields) => write_tuple(row, nested_fields, depth + 1, buf)?,
+            RowShape::Register(idx, _) => {
+                write_value(row, *idx, Some(name), depth + 1, graphs, buf)?
+            }
+            RowShape::Struct(nested_fields) => {
+                write_tuple(row, nested_fields, depth + 1, graphs, buf)?
+            }
         }
     }
     Ok(())
@@ -229,10 +357,11 @@ fn write_value(
     slot: usize,
     field_name: Option<&str>,
     depth: u32,
+    graphs: &GraphWrite,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializeError> {
     let mut view = row.get_value_view(slot).expect("register slot from shape");
-    write_value_from_view(&mut view, field_name, depth, buf)
+    write_value_from_view(&mut view, field_name, depth, graphs, buf)
 }
 
 /// Encode the value the cursor currently points at, recursing into containers.
@@ -243,9 +372,11 @@ pub(crate) fn write_value_from_view(
     view: &mut ValueView<'_>,
     field_name: Option<&str>,
     depth: u32,
+    graphs: &GraphWrite,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializeError> {
     check_encode_depth(depth)?;
+    crate::graph_codec::value_written();
     match view.get_type() {
         // The row format has no tag for an interval; storing one is refused, not approximated.
         ValueType::Interval => {
@@ -264,7 +395,7 @@ pub(crate) fn write_value_from_view(
                     location(field_name)
                 ))
             })?;
-            crate::graph_codec::write_graph(graph, field_name, depth, buf)?;
+            crate::graph_codec::write_graph(graph, field_name, depth, graphs, buf)?;
         }
         ValueType::Null => {
             buf.push(TAG_NULL);
@@ -341,9 +472,11 @@ pub(crate) fn write_value_from_view(
             let t = view.get_timestamp().expect("timestamp view");
             write_micros_offset_precision(t.micros(), t.offset(), t.precision(), buf);
         }
-        ValueType::Tuple => write_tuple_via_view(view, depth + 1, buf)?,
-        ValueType::List => write_list_or_bag_via_view(view, TAG_LIST, "list", depth + 1, buf)?,
-        ValueType::Bag => write_list_or_bag_via_view(view, TAG_BAG, "bag", depth + 1, buf)?,
+        ValueType::Tuple => write_tuple_via_view(view, depth + 1, graphs, buf)?,
+        ValueType::List => {
+            write_list_or_bag_via_view(view, TAG_LIST, "list", depth + 1, graphs, buf)?
+        }
+        ValueType::Bag => write_list_or_bag_via_view(view, TAG_BAG, "bag", depth + 1, graphs, buf)?,
         ValueType::Variant => {
             let prefix = location(field_name);
             return Err(SerializeError::Unsupported(format!(
@@ -392,6 +525,7 @@ fn write_micros_offset_precision(
 fn write_tuple_via_view(
     view: &mut ValueView<'_>,
     depth: u32,
+    graphs: &GraphWrite,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializeError> {
     check_encode_depth(depth)?;
@@ -422,7 +556,7 @@ fn write_tuple_via_view(
             // Safe: cap above bounds name length to u32.
             buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
             buf.extend_from_slice(name.as_bytes());
-            write_value_from_view(view, Some(name), depth, buf)?;
+            write_value_from_view(view, Some(name), depth, graphs, buf)?;
             count += 1;
             let has_next = view
                 .advance()
@@ -448,6 +582,7 @@ fn write_list_or_bag_via_view(
     tag: u8,
     kind: &'static str,
     depth: u32,
+    graphs: &GraphWrite,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializeError> {
     check_encode_depth(depth)?;
@@ -466,7 +601,7 @@ fn write_list_or_bag_via_view(
                     "{kind} has more than MAX_CONTAINER_ELEMENTS ({MAX_CONTAINER_ELEMENTS}) elements"
                 )));
             }
-            write_value_from_view(view, None, depth, buf)?;
+            write_value_from_view(view, None, depth, graphs, buf)?;
             count += 1;
             let has_next = view
                 .advance()
@@ -498,6 +633,8 @@ pub enum DeserializeError {
     Unsupported(String),
     /// A stored graph that does not decode: why, naming positions and limits only.
     CorruptGraph(String),
+    /// Decoding one stored graph passed the budget: its limit.
+    GraphWorkExceeded(usize),
 }
 
 impl std::fmt::Display for DeserializeError {
@@ -545,6 +682,12 @@ impl std::fmt::Display for DeserializeError {
             }
             DeserializeError::Unsupported(m) => write!(f, "unsupported: {m}"),
             DeserializeError::CorruptGraph(m) => write!(f, "stored graph is corrupt: {m}"),
+            // The text of the budget error of graph matching, `max_graph_bindings`
+            DeserializeError::GraphWorkExceeded(limit) => write!(
+                f,
+                "reading a stored graph passed the limit of {limit} units of graph work \
+                 (--max-graph-bindings)"
+            ),
         }
     }
 }
@@ -604,10 +747,13 @@ unsafe fn decode_top_scalar_into(
 ///
 /// String UTF-8 validity is checked inline by `take_str` as each
 /// string is read; no pre-pass is required.
+///
+/// Decoding a stored graph charges `graphs`' budget.
 pub unsafe fn deserialize_row_into(
     bytes: &[u8],
     writer: &mut partiql_vm::source::RegisterWriter<'_, '_>,
     target_slot: u16,
+    graphs: &GraphRead,
 ) -> Result<(), DeserializeError> {
     if bytes.is_empty() {
         return Err(DeserializeError::Truncated);
@@ -617,7 +763,7 @@ pub unsafe fn deserialize_row_into(
     // ValueWriter::put_*).
     if bytes[0] == TAG_GRAPH {
         let mut cursor = 1usize;
-        let graph = crate::graph_codec::read_graph(bytes, &mut cursor, 0)?;
+        let graph = crate::graph_codec::read_graph(bytes, &mut cursor, 0, graphs)?;
         if cursor != bytes.len() {
             return Err(DeserializeError::Unsupported(format!(
                 "trailing bytes after row decode: {} of {} consumed",
@@ -633,7 +779,7 @@ pub unsafe fn deserialize_row_into(
         let mut vw = writer.value_writer(target_slot).map_err(|e| {
             DeserializeError::Unsupported(format!("value_writer({target_slot}): {e}"))
         })?;
-        decode_tagged_into(&mut vw, bytes, &mut cursor, 0)?;
+        decode_tagged_into(&mut vw, bytes, &mut cursor, 0, graphs)?;
         if cursor != bytes.len() {
             return Err(DeserializeError::Unsupported(format!(
                 "trailing bytes after row decode: {} of {} consumed",
@@ -772,6 +918,7 @@ fn decode_tagged_into(
     bytes: &[u8],
     cursor: &mut usize,
     depth: u32,
+    graphs: &GraphRead,
 ) -> Result<(), DeserializeError> {
     if depth > MAX_RECURSION_DEPTH {
         return Err(DeserializeError::DepthExceeded(depth));
@@ -793,7 +940,7 @@ fn decode_tagged_into(
                 // Safety: see `deserialize_row_into`'s # Safety block.
                 let name_ext: &str = unsafe { extend_to_arena_lifetime(name) };
                 vw.put_field_name(name_ext).map_err(io_err)?;
-                decode_tagged_into(vw, bytes, cursor, depth + 1)?;
+                decode_tagged_into(vw, bytes, cursor, depth + 1, graphs)?;
             }
             vw.step_out().map_err(io_err)?;
         }
@@ -811,12 +958,12 @@ fn decode_tagged_into(
                 vw.step_in_bag().map_err(io_err)?;
             }
             for _ in 0..count {
-                decode_tagged_into(vw, bytes, cursor, depth + 1)?;
+                decode_tagged_into(vw, bytes, cursor, depth + 1, graphs)?;
             }
             vw.step_out().map_err(io_err)?;
         }
         TAG_GRAPH => {
-            let graph = crate::graph_codec::read_graph(bytes, cursor, depth)?;
+            let graph = crate::graph_codec::read_graph(bytes, cursor, depth, graphs)?;
             vw.put_graph(graph).map_err(io_err)?;
         }
         _ => {
