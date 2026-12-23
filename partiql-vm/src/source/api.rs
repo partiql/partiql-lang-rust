@@ -49,7 +49,12 @@ pub enum PhysicalType {
 pub enum ScanSourceType {
     /// Access by column index (zero-based)
     ColumnIndex(usize),
-    /// Access by field path (string key)
+    /// Access by field path (string key). The VM pushes a key step on a scanned row, such as `t.a` in
+    /// `SELECT t.a FROM tbl AS t`, into the reader, so the reader takes the step. On a row that is not a tuple it
+    /// gives MISSING, as the VM's own key step does. On a row of type JSON it must refuse the step, with
+    /// `EngineError::Json(JsonError::not_supported(partiql_json::feature::PATH_STEP))`, fatal in both modes, as
+    /// the VM's key step and partiql-lang-kotlin 1.9.0 do (EXPERIMENTAL). The VM doesn't check the row itself,
+    /// so that a pushed-down field read costs nothing extra.
     FieldPath(String),
     /// Return the entire row/value as-is
     WholeValue,
@@ -190,7 +195,9 @@ pub trait DataSource {
     ///
     /// Returns `Ok(true)` if a row was read, `Ok(false)` if no more rows.
     /// The writer is used to populate the target slots specified in the
-    /// `ScanLayout` that was passed when creating this data source.
+    /// `ScanLayout` that was passed when creating this data source. The VM sets each of them to
+    /// MISSING before every call, also after the source is opened again, so a source may leave out a
+    /// field its row doesn't have. The writer refuses any other slot.
     fn next_row(&mut self, writer: &mut super::RegisterWriter<'_, '_>) -> Result<bool>;
 
     /// Close the data source and release any resources.

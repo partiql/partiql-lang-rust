@@ -88,10 +88,10 @@ These forms are errors. Most of them fail when the query is planned.
 |---|---|
 | `j.a`, `j[0]`, `j.*` on a value of type JSON | `JSON_VALUE(j, 'lax $.a')` or `JSON_QUERY(j, 'lax $[0]')` |
 | `UNPIVOT j` | `FROM` over `JSON_QUERY(j, 'lax $.keyvalue()' WITH WRAPPER)` |
-| `CAST(text AS JSON)` | `JSON(text)` |
+| `CAST(text AS JSON)`, for text or a number | `JSON(text)` |
 | `CAST(j AS INT)` | `JSON_VALUE(j, 'lax $' RETURNING INT)` |
 | `CAST(j AS STRING)` | `JSON_QUERY(j, 'lax $' RETURNING STRING)` |
-| `j = 1` | `JSON_VALUE(j, 'lax $' RETURNING INT) = 1` |
+| `j = 1`, `ORDER BY j`, `GROUP BY j`, `DISTINCT` and other comparisons of JSON | the same on `JSON_VALUE(j, 'lax $' RETURNING INT)` |
 | `RETURNING JSON` in `JSON_QUERY` | `JSON_QUERY(JSON(text), ...)`, which gives a value of type JSON |
 | `ERROR ON EMPTY`, `ERROR ON ERROR` | a `DEFAULT` value the data can't hold, or `JSON_EXISTS(... UNKNOWN ON ERROR)` |
 | `like_regex` and `.datetime()` in a path | `LIKE` on a `JSON_VALUE`, and `.date()`, `.time()` or `.timestamp()` |

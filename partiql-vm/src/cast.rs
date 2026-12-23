@@ -4,7 +4,7 @@
 //! (`partiql/tests/cast_cases`). The value-model-free helpers are copies of those in
 //! `partiql-eval`: the Ion number text reader `parse_number` with `radix_float`, `float`,
 //! `decimal` and `digit_run`; `is_white_space`, the white space the boolean and number readers
-//! trim; and `float_text`, `clip`, `length`, `type_name` and `MAX_PADDED_LENGTH`. Keep the two
+//! trim; and `float_text`, `clip`, `length` and `MAX_PADDED_LENGTH`. Keep the two
 //! in step until they move to a shared crate.
 //!
 //! One difference comes from the value model: a VM datetime holds microseconds, so a datetime
@@ -27,33 +27,6 @@ use partiql_logical::Type;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::str::FromStr;
-
-/// The name of a cast target, for messages.
-pub(crate) fn type_name(t: &Type) -> String {
-    match t {
-        Type::BooleanType => "BOOL".into(),
-        Type::Integer2Type => "SMALLINT".into(),
-        Type::Integer4Type => "INT".into(),
-        Type::Integer8Type => "BIGINT".into(),
-        Type::DecimalType => "DECIMAL".into(),
-        Type::NumericType => "NUMERIC".into(),
-        Type::RealType => "REAL".into(),
-        Type::DoublePrecisionType => "DOUBLE PRECISION".into(),
-        Type::StringType => "STRING".into(),
-        Type::CharacterType(n) => format!("CHAR({})", n.unwrap_or(1)),
-        Type::CharacterVaryingType(n) => format!("VARCHAR({})", n.unwrap_or(1)),
-        Type::DateType => "DATE".into(),
-        Type::TimeType => "TIME".into(),
-        Type::TimestampType => "TIMESTAMP".into(),
-        Type::ZonedTimestampType => "TIMESTAMP WITH TIME ZONE".into(),
-        Type::ListType => "LIST".into(),
-        Type::BagType => "BAG".into(),
-        Type::StructType => "STRUCT".into(),
-        Type::TupleType => "TUPLE".into(),
-        Type::AnyType => "ANY".into(),
-        other => format!("{other:?}"),
-    }
-}
 
 /// The value of `value` (decoded, no Ion variant) as a value of `t`; `Err` says why there is
 /// none.

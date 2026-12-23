@@ -85,11 +85,17 @@ fn ion_format_bag_envelope() {
 /// Run `pqlite exec --format ion <query>` in `cwd` and assert stdout is
 /// Ion-equivalent to `expected`.
 fn assert_exec_ion(cwd: &std::path::Path, query: &str, expected: &str) {
+    assert_exec_ion_with(cwd, &[], query, expected);
+}
+
+/// As [`assert_exec_ion`], with more `exec` options.
+fn assert_exec_ion_with(cwd: &std::path::Path, options: &[&str], query: &str, expected: &str) {
     use ion_rs::element::Element;
     use ion_rs::IonData;
     let out = Command::new(PQLITE)
         .current_dir(cwd)
         .arg("exec")
+        .args(options)
         .arg("--format")
         .arg("ion")
         .arg(query)
@@ -97,7 +103,7 @@ fn assert_exec_ion(cwd: &std::path::Path, query: &str, expected: &str) {
         .expect("failed to spawn pqlite");
     assert!(
         out.status.success(),
-        "query should succeed; stderr: {}",
+        "{query} should succeed; stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let actual = Element::read_one(&out.stdout).expect("stdout must be one Ion value");
@@ -105,7 +111,7 @@ fn assert_exec_ion(cwd: &std::path::Path, query: &str, expected: &str) {
     assert_eq!(
         IonData::from(actual.clone()),
         IonData::from(expected.clone()),
-        "actual: {actual} expected: {expected}"
+        "{query} {options:?} actual: {actual} expected: {expected}"
     );
 }
 
@@ -135,6 +141,78 @@ fn read_preserves_null_fields() {
         "SELECT t.a, t.b FROM read('nulls.ion') t",
         expected,
     );
+}
+
+/// A field a row doesn't have is MISSING, not what the row before it had, whatever its type. The
+/// same rows read from a file, field by field, and from a stored table give the same results.
+#[test]
+fn a_field_absent_from_a_row_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sparse.ion"),
+        r#"{a: 1, s: "first", n: 10, d: 1.5, l: ["x", [7]], t: {k: "v"}, j: $json::{"m": ["y"]}}
+           {a: 2}
+           {a: 3, s: "third"}
+           {a: 4}"#,
+    )
+    .unwrap();
+    let store = Command::new(PQLITE)
+        .args(["exec", "--db", "sparse.pqlite"])
+        .arg("CREATE TABLE sparse AS (SELECT * FROM read('sparse.ion') t)")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        store.status.success(),
+        "{}",
+        String::from_utf8_lossy(&store.stderr)
+    );
+    let first =
+        r#"{a: 1, s: "first", n: 10, d: 1.5, l: ["x", [7]], t: {k: "v"}, j: $json::{"m": ["y"]}}"#;
+    let cases = [
+        (
+            "SELECT x.a, x.s, x.n, x.d, x.l, x.t, x.j FROM {} x",
+            format!(r#"$bag::[{first}, {{a: 2}}, {{a: 3, s: "third"}}, {{a: 4}}]"#),
+        ),
+        (
+            "SELECT x.a FROM {} x WHERE x.s IS MISSING AND x.l IS MISSING AND x.j IS MISSING",
+            "$bag::[{a: 2}, {a: 4}]".to_string(),
+        ),
+        (
+            "SELECT COUNT(x.s) AS s, COUNT(x.n) AS n, COUNT(x.j) AS j, SUM(x.n) AS total FROM {} x",
+            "$bag::[{s: 2, n: 1, j: 1, total: 10}]".to_string(),
+        ),
+        (
+            "SELECT x.s, COUNT(*) AS c FROM {} x GROUP BY x.s ORDER BY c, x.s",
+            r#"[{s: "first", c: 1}, {s: "third", c: 1}, {s: null, c: 2}]"#.to_string(),
+        ),
+        (
+            "SELECT x.a, x.s FROM {} x ORDER BY x.a DESC",
+            r#"[{a: 4}, {a: 3, s: "third"}, {a: 2}, {a: 1, s: "first"}]"#.to_string(),
+        ),
+        (
+            "SELECT x.a, y.s FROM {} x, {} y WHERE x.a = y.a",
+            r#"$bag::[{a: 1, s: "first"}, {a: 2}, {a: 3, s: "third"}, {a: 4}]"#.to_string(),
+        ),
+        (
+            "SELECT x.a, y.s, y.l FROM {} x LEFT JOIN {} y ON y.a = x.a + 1",
+            r#"$bag::[{a: 1}, {a: 2, s: "third"}, {a: 3}, {a: 4}]"#.to_string(),
+        ),
+    ];
+    for (query, rows) in &cases {
+        let expected = format!("{{rows: {rows}}}");
+        assert_exec_ion(
+            dir.path(),
+            &query.replace("{}", "read('sparse.ion')"),
+            &expected,
+        );
+        assert_exec_ion_with(
+            dir.path(),
+            &["--db", "sparse.pqlite"],
+            &query.replace("{}", "sparse"),
+            &expected,
+        );
+    }
 }
 
 #[test]

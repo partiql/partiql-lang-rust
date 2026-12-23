@@ -4,9 +4,10 @@
 //!   operators (spec section 7.1.1), as a total order and with a matching hash.
 
 use crate::arena::Arena;
-use crate::error::Result;
+use crate::error::{EngineError, Result};
 use crate::plan::SortOrder;
 use crate::value::{variant, TupleField, TupleRef, ValueRef};
+use partiql_json::{feature, JsonError};
 use partiql_json_item::JsonView;
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
@@ -88,6 +89,8 @@ pub(crate) fn eqg_key<'a>(value: ValueRef<'a>, arena: &'a Arena) -> Result<Value
         ValueRef::Variant(bytes, type_name) => {
             ValueRef::Variant(variant::canonical(bytes, arena)?, type_name)
         }
+        // Every key is compared with others, so a value of type JSON at any depth is refused
+        ValueRef::Json(_) => return Err(comparison_refused()),
         ValueRef::List(items) if items.iter().all(is_key_scalar) => ValueRef::List(items),
         ValueRef::List(items) => ValueRef::List(arena.alloc_slice(&keys(items)?)),
         ValueRef::Bag(items) => {
@@ -114,12 +117,48 @@ pub(crate) fn eqg_key<'a>(value: ValueRef<'a>, arena: &'a Arena) -> Result<Value
     })
 }
 
-/// A value that is its own key: neither a collection nor a variant.
+/// A value that is its own key: neither a collection, a variant, nor a value of type JSON, which `eqg_key` refuses.
 fn is_key_scalar(value: &ValueRef<'_>) -> bool {
     !matches!(
         value,
-        ValueRef::List(_) | ValueRef::Bag(_) | ValueRef::Tuple(_) | ValueRef::Variant(..)
+        ValueRef::List(_)
+            | ValueRef::Bag(_)
+            | ValueRef::Tuple(_)
+            | ValueRef::Variant(..)
+            | ValueRef::Json(_)
     )
+}
+
+/// The refusal of a comparison that reaches a value of type JSON: RFC 0107 doesn't specify how JSON compares, with
+/// JSON or with any other type. FEATURE_NOT_SUPPORTED, fatal in both modes.
+pub(crate) fn comparison_refused() -> EngineError {
+    EngineError::Json(JsonError::not_supported(feature::COMPARISON))
+}
+
+/// Whether `value` is of type JSON, or a list, bag or tuple that holds one at any depth. A scalar costs one tag
+/// check. The walk keeps its own stack, so no nesting depth overflows it.
+#[inline]
+pub(crate) fn contains_json(value: &ValueRef<'_>) -> bool {
+    match value {
+        ValueRef::Json(_) => true,
+        ValueRef::List(_) | ValueRef::Bag(_) | ValueRef::Tuple(_) => holds_json(value),
+        _ => false,
+    }
+}
+
+/// The walk of [`contains_json`], kept out of its callers so that the tag check is inlined.
+#[inline(never)]
+fn holds_json(value: &ValueRef<'_>) -> bool {
+    let mut stack = vec![*value];
+    while let Some(value) = stack.pop() {
+        match value {
+            ValueRef::Json(_) => return true,
+            ValueRef::List(items) | ValueRef::Bag(items) => stack.extend_from_slice(items),
+            ValueRef::Tuple(tuple) => stack.extend(tuple.fields.iter().map(|f| f.value)),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// PartiQL's `=` (spec section 7.1): MISSING if either side is MISSING, else NULL if either is
@@ -138,16 +177,20 @@ pub(crate) struct EqOperand<'a> {
     value: ValueRef<'a>,
     /// The `eqg` key of a list, bag, tuple or undecoded variant.
     key: Option<ValueRef<'a>>,
+    /// Whether the value holds a value of type JSON, which no `=` compares.
+    json: bool,
 }
 
 impl<'a> EqOperand<'a> {
     pub(crate) fn new(value: ValueRef<'a>, scratch: &'a Arena) -> Result<Self> {
         let value = variant::lower(value, scratch)?;
-        let key = match has_key(&value) {
+        // A value that holds JSON is refused only when it is compared, after the NULL and MISSING rules
+        let json = contains_json(&value);
+        let key = match has_key(&value) && !json {
             true => Some(eqg_key(value, scratch)?),
             false => None,
         };
-        Ok(EqOperand { value, key })
+        Ok(EqOperand { value, key, json })
     }
 
     /// `self = other`.
@@ -173,11 +216,8 @@ impl<'a> EqOperand<'a> {
             }
             // Graphs are equal when they are structurally equal, as in `partiql_value`
             (ValueRef::Graph(a), ValueRef::Graph(b)) => ValueRef::Bool(a.cmp(b).is_eq()),
-            // Items are equal by kind and value, as in `partiql_value` (EXPERIMENTAL)
-            // `==` on the views, which checks the lengths and fingerprints before it compares the nodes.
-            (ValueRef::Json(a), ValueRef::Json(b)) => {
-                ValueRef::Bool(JsonView::from_trusted(a) == JsonView::from_trusted(b))
-            }
+            // RFC 0107 doesn't specify how a value of type JSON compares, at any depth. The pairs above hold none
+            _ if self.json || contains_json(&other) => return Err(comparison_refused()),
             // A list's or bag's key has its elements, so lengths that differ settle it
             (ValueRef::List(a), ValueRef::List(b)) | (ValueRef::Bag(a), ValueRef::Bag(b))
                 if a.len() != b.len() =>
@@ -200,7 +240,7 @@ impl<'a> EqOperand<'a> {
 }
 
 /// The name of a value's type, for errors that must not show the value itself. Every error
-/// that names a value's type uses it, with the names [`crate::cast::type_name`] gives the cast
+/// that names a value's type uses it, with the names [`partiql_logical::Type::name`] gives the cast
 /// targets, as the legacy evaluator's `value_type_name` does.
 pub(crate) fn type_name(value: &ValueRef<'_>) -> &'static str {
     match value {
@@ -283,6 +323,8 @@ pub(crate) fn order<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) ->
         (ValueRef::Interval(a), ValueRef::Interval(b)) => {
             a.compare(&b).map_or(Order::Incomparable, Order::Ordered)
         }
+        // RFC 0107 doesn't specify how a value of type JSON compares, at any depth. The pairs above hold none
+        _ if contains_json(&a) || contains_json(&b) => return Err(comparison_refused()),
         (ValueRef::List(_), ValueRef::List(_))
         | (ValueRef::Bag(_), ValueRef::Bag(_))
         | (ValueRef::Tuple(_), ValueRef::Tuple(_)) => {
@@ -766,11 +808,36 @@ fn shl_wide(m: u128, k: u32) -> (u128, u128) {
 mod tests {
     use super::*;
     use crate::arena::Arena;
-    use crate::cast;
     use crate::value::{Date, Offset, Time, Timestamp};
     use partiql_logical::Type;
     use partiql_value::Interval;
     use std::str::FromStr;
+
+    // `contains_json` finds a value of type JSON at any depth, with its own stack, so a value nested 100,000 levels
+    // deep doesn't overflow it. `eqg_key` refuses such a value, and `=` refuses it only after the NULL rules.
+    #[test]
+    fn contains_json_at_any_depth() {
+        let arena = Arena::default();
+        let json = ValueRef::Json(&[1]);
+        let mut deep = json;
+        for _ in 0..100_000 {
+            deep = ValueRef::List(arena.alloc_slice(&[deep]));
+        }
+        assert!(contains_json(&deep));
+        assert!(!contains_json(&ValueRef::List(
+            arena.alloc_slice(&[ValueRef::I64(1)])
+        )));
+        let nested = ValueRef::List(arena.alloc_slice(&[ValueRef::I64(1), json]));
+        assert!(matches!(
+            eqg_key(nested, &arena),
+            Err(EngineError::Json(e)) if e.is_fatal()
+        ));
+        assert!(matches!(
+            eq(nested, ValueRef::Null, &arena),
+            Ok(ValueRef::Null)
+        ));
+        assert!(eq(nested, ValueRef::I64(1), &arena).is_err());
+    }
 
     /// A value's type has the name of its cast target, so that errors name a type one way.
     #[test]
@@ -807,7 +874,7 @@ mod tests {
             (ValueRef::Bag(&[]), Type::BagType),
             (tuple, Type::StructType),
         ] {
-            assert_eq!(type_name(&value), cast::type_name(&target), "{value:?}");
+            assert_eq!(type_name(&value), target.name(), "{value:?}");
         }
         for (value, name) in [
             (ValueRef::Missing, "MISSING"),

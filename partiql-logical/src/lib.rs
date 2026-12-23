@@ -1013,32 +1013,12 @@ pub struct IsTypeExpr {
 pub struct CastExpr {
     pub expr: Box<ValueExpr>,
     pub as_type: Type,
-    /// Whether lowering knows that `expr` has type JSON (EXPERIMENTAL). PLK 1.9.0 has no cast from JSON, and when the
-    /// type is known at compile time it replaces the whole cast (`CastTable`). So an engine doesn't evaluate `expr`,
-    /// and the cast is UNDEFINED_CAST on every row, an SQL NULL of type JSON included: MISSING in permissive mode and
-    /// an error in strict mode. Build such a cast with [`CastExpr::of_json`].
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub json_input: bool,
 }
 
 impl CastExpr {
     /// The cast of `expr` to `as_type`.
     pub fn new(expr: Box<ValueExpr>, as_type: Type) -> Self {
-        CastExpr {
-            expr,
-            as_type,
-            json_input: false,
-        }
-    }
-
-    /// The cast of `expr`, which has type JSON at compile time, to `as_type` (EXPERIMENTAL): see
-    /// [`CastExpr::json_input`].
-    pub fn of_json(expr: Box<ValueExpr>, as_type: Type) -> Self {
-        CastExpr {
-            expr,
-            as_type,
-            json_input: true,
-        }
+        CastExpr { expr, as_type }
     }
 }
 
@@ -1075,7 +1055,46 @@ pub enum Type {
     SexpType,
     BagType,
     AnyType,
+    /// `JSON` (EXPERIMENTAL), only as the target of a `CAST` whose operand has a type lowering doesn't know. RFC 0107
+    /// lets only a value of type JSON, or NULL, cast to JSON: an engine gives the value unchanged, refuses an Ion
+    /// value with FEATURE_NOT_SUPPORTED, and gives UNDEFINED_CAST for any other value.
+    JsonType,
     // TODO CustomType
+}
+
+impl Type {
+    /// The name of the type as a cast target, for messages: lowering and both engines name it the same way.
+    pub fn name(&self) -> String {
+        match self {
+            Type::BooleanType => "BOOL".into(),
+            Type::Integer2Type => "SMALLINT".into(),
+            Type::Integer4Type => "INT".into(),
+            Type::Integer8Type => "BIGINT".into(),
+            Type::DecimalType => "DECIMAL".into(),
+            Type::NumericType => "NUMERIC".into(),
+            Type::RealType => "REAL".into(),
+            Type::DoublePrecisionType => "DOUBLE PRECISION".into(),
+            Type::StringType => "STRING".into(),
+            Type::CharacterType(n) => format!("CHAR({})", n.unwrap_or(1)),
+            Type::CharacterVaryingType(n) => format!("VARCHAR({})", n.unwrap_or(1)),
+            Type::DateType => "DATE".into(),
+            Type::TimeType => "TIME".into(),
+            Type::TimestampType => "TIMESTAMP".into(),
+            Type::ZonedTimestampType => "TIMESTAMP WITH TIME ZONE".into(),
+            Type::ListType => "LIST".into(),
+            Type::BagType => "BAG".into(),
+            Type::StructType => "STRUCT".into(),
+            Type::TupleType => "TUPLE".into(),
+            Type::AnyType => "ANY".into(),
+            Type::JsonType => "JSON".into(),
+            Type::NullType => "NULL".into(),
+            Type::MissingType => "MISSING".into(),
+            Type::SymbolType => "SYMBOL".into(),
+            Type::BlobType => "BLOB".into(),
+            Type::ClobType => "CLOB".into(),
+            Type::SexpType => "SEXP".into(),
+        }
+    }
 }
 
 /// Represents a `NULLIF` expression, e.g. `NULLIF(v1, v2)` in `SELECT NULLIF(v1, v2) FROM data`.

@@ -6,9 +6,8 @@ use std::fmt;
 
 use partiql_json_item::BuildError;
 
-/// EXPERIMENTAL: an error of the `JSON` type: from reading or writing JSON text, from `JSON(...)`, `JSON_VALUE`,
-/// `JSON_QUERY` or `JSON_EXISTS` at runtime, or from another operator on a value of type JSON that PLK 1.9.0
-/// refuses, such as a path step or a `CAST`.
+/// EXPERIMENTAL: an error from JSON text, from `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` at runtime, or
+/// from another operator on a value of type JSON that is refused, such as a path step or a `CAST`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JsonError {
@@ -58,30 +57,41 @@ pub enum JsonError {
         actual: String,
         expected: &'static [&'static str],
     },
-    /// At runtime, a `CAST` of a value of type JSON, which has no cast to any type in PLK 1.9.0. SQLSTATE 2203G.
-    /// `target` names the type of the cast. It gives MISSING in permissive mode, as PLK's UNDEFINED_CAST does.
-    /// Build it with [`JsonError::undefined_cast`].
+    /// At runtime, a `CAST` into or out of JSON that RFC 0107 doesn't allow: only a value of type JSON casts to
+    /// JSON, and a value of type JSON casts to nothing else (SQL:2023 §6.13). SQLSTATE 2203G. `input` and `target`
+    /// name the two types. It gives MISSING in permissive mode, as UNDEFINED_CAST does. Build it with
+    /// [`JsonError::undefined_cast`].
     #[non_exhaustive]
-    UndefinedCast { target: String },
-    /// At runtime, an operator with an operand of type JSON that it has no overload for, such as `||`, or `IN` with
-    /// a value of type JSON on the right. `function` is PLK's name for the operator, such as `concat`. It has PLK's
-    /// code, FUNCTION_TYPE_MISMATCH, and gives MISSING in permissive mode. Build it with
-    /// [`JsonError::undefined_function`].
+    UndefinedCast { input: String, target: String },
+    /// At runtime, an operator that doesn't take an operand of type JSON: `||` with one on either side, or `IN`
+    /// with one on the right. `operator` is the operator as written, such as `||`. It has partiql-lang-kotlin
+    /// 1.9.0's code, FUNCTION_TYPE_MISMATCH, and gives MISSING in permissive mode. Build it with
+    /// [`JsonError::operator_type_mismatch`].
     #[non_exhaustive]
-    UndefinedFunction { function: &'static str },
+    OperatorTypeMismatch { operator: &'static str },
 }
 
-/// EXPERIMENTAL: the feature names of PLK 1.9.0's refusals of a value of type JSON, which
-/// [`JsonError::FeatureNotSupported`] carries (`JsonValues.kt:48-49`, `PlanTyper.kt:136-142`). Lowering reports the
-/// same names at compile time.
+/// EXPERIMENTAL: the feature names of the refusals of a value of type JSON, which [`JsonError::FeatureNotSupported`]
+/// carries. Most are partiql-lang-kotlin 1.9.0's names (`JsonValues.kt:48-49`, `PlanTyper.kt:136-142`). Lowering
+/// reports the same names at compile time.
 pub mod feature {
     /// A path step, such as `j.a`, `j['a']`, `j[0]`, `j[*]` or `j.*`, on a value of type JSON. SQL:2023 calls it the
-    /// simplified accessor (§6.36). PLK 1.9.0 doesn't implement it, so PLR refuses it in both modes.
+    /// simplified accessor (§6.36). partiql-lang-kotlin 1.9.0 doesn't implement it, so this crate's engines refuse
+    /// it in both modes.
     pub const PATH_STEP: &str = "a path step on a value of type JSON (the simplified accessor)";
     /// `UNPIVOT` of a value of type JSON, an SQL NULL of type JSON included. The RFC doesn't specify it.
     pub const UNPIVOT: &str = "UNPIVOT of a value of type JSON";
     /// `x.*` in a SELECT list, where `x` has type JSON. The RFC doesn't specify it.
     pub const SELECT_STAR: &str = "x.* in a SELECT list on a value of type JSON";
+    /// A comparison that reaches a value of type JSON: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `NULLIF`,
+    /// simple `CASE`, a join on a JSON key, `DISTINCT`, in an aggregate or a `COLL_*` function too, `GROUP BY`,
+    /// `ORDER BY`, `MIN`, `MAX` and the set operations that match rows, with JSON at any depth. RFC 0107 leaves
+    /// comparison for later (SQL:2023 T879 to T882). partiql-lang-kotlin 1.9.0's name
+    /// (`DatumComparator.java:761-777`).
+    pub const COMPARISON: &str = "comparing a value of type JSON";
+    /// `CAST(v AS JSON)` of an Ion value. RFC 0107 allows it, but leaves how each Ion value maps to an SQL/JSON
+    /// item for later, so it is refused. partiql-lang-kotlin 1.9.0 has no name for it.
+    pub const CAST_ION_TO_JSON: &str = "CAST of an Ion value to JSON";
 }
 
 /// EXPERIMENTAL: the code of a [`JsonError`], with PLK's name.
@@ -288,7 +298,7 @@ impl JsonError {
             JsonError::FunctionTypeMismatch { .. } => JsonErrorCode::FunctionTypeMismatch,
             JsonError::TypeUnexpected { .. } => JsonErrorCode::TypeUnexpected,
             JsonError::UndefinedCast { .. } => JsonErrorCode::UndefinedCast,
-            JsonError::UndefinedFunction { .. } => JsonErrorCode::FunctionTypeMismatch,
+            JsonError::OperatorTypeMismatch { .. } => JsonErrorCode::FunctionTypeMismatch,
         }
     }
 
@@ -304,7 +314,7 @@ impl JsonError {
             | JsonError::Internal { .. }
             | JsonError::FunctionTypeMismatch { .. }
             | JsonError::TypeUnexpected { .. }
-            | JsonError::UndefinedFunction { .. } => None,
+            | JsonError::OperatorTypeMismatch { .. } => None,
         }
     }
 
@@ -339,16 +349,17 @@ impl JsonError {
         JsonError::FeatureNotSupported { feature }
     }
 
-    /// [`JsonError::UndefinedCast`]: a `CAST` of a value of type JSON to the type named `target`.
-    pub fn undefined_cast(target: impl Into<String>) -> Self {
+    /// [`JsonError::UndefinedCast`]: a `CAST` of a value of type `input` to the type `target`.
+    pub fn undefined_cast(input: impl Into<String>, target: impl Into<String>) -> Self {
         JsonError::UndefinedCast {
+            input: input.into(),
             target: target.into(),
         }
     }
 
-    /// [`JsonError::UndefinedFunction`]: the operator PLK names `function`, on an operand of type JSON.
-    pub fn undefined_function(function: &'static str) -> Self {
-        JsonError::UndefinedFunction { function }
+    /// [`JsonError::OperatorTypeMismatch`]: `operator`, as written, on an operand of type JSON.
+    pub fn operator_type_mismatch(operator: &'static str) -> Self {
+        JsonError::OperatorTypeMismatch { operator }
     }
 
     /// [`JsonError::Internal`]: a broken invariant in a caller of this crate, such as an engine's conversion.
@@ -426,11 +437,11 @@ impl fmt::Display for JsonError {
                 "Unexpected type {actual}. Expected types: [{}].",
                 expected.join(", ")
             ),
-            JsonError::UndefinedCast { target } => {
-                write!(f, "Cannot cast input (JSON) to type: {target}")
+            JsonError::UndefinedCast { input, target } => {
+                write!(f, "Cannot cast input ({input}) to type: {target}")
             }
-            JsonError::UndefinedFunction { function } => {
-                write!(f, "Undefined function {function} on a value of type JSON.")
+            JsonError::OperatorTypeMismatch { operator } => {
+                write!(f, "{operator} does not take a value of type JSON.")
             }
         }
     }

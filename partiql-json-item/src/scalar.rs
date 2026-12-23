@@ -19,6 +19,20 @@ pub enum JsonKind {
     Object,
 }
 
+/// What a query clock gives for today's date in UTC, for a TIME that `JSON_VALUE ... RETURNING TIMESTAMP` casts.
+/// `partiql-value` converts its datetimes into one, so both engines read their clock the same way, and
+/// `partiql_json::ops::today_utc` turns it into a [`JsonDate`]. EXPERIMENTAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClockDate {
+    /// The clock's date in UTC.
+    Date { year: i32, month: u8, day: u8 },
+    /// The clock holds no date, such as a TIME.
+    NoDate,
+    /// The clock's date in UTC is outside the range the clock's datetime type holds.
+    OutOfRange,
+}
+
 /// A date in the proleptic Gregorian calendar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct JsonDate {
