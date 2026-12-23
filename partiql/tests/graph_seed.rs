@@ -3,7 +3,7 @@
 
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::eval::EvalPlan;
-use partiql_eval::graph_test_support::seed_index_builds;
+use partiql_eval::graph_test_support::{kernel_proof_passes, seed_index_builds};
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Value};
 
@@ -276,4 +276,26 @@ fn a_conjunct_that_can_fail_keeps_the_scan() {
             assert!(!seeded, "{query}");
         }
     }
+}
+
+#[test]
+fn a_new_plan_reuses_the_kernel_proofs_of_the_graph_value() {
+    // `m.w < 50` has a kernel, and every A node of `clean_graph` has an integer `w`.
+    let g = clean_graph();
+    let query = count("(a) -[:E]-> (m:A WHERE m.w < 50) -[:E]-> (b)", "1 AS k");
+    let before = kernel_proof_passes();
+    let (first, _) = plan(&query, false);
+    let (expected, used) = run(&first, &g, usize::MAX);
+    assert!(expected.is_ok(), "{expected:?}");
+    assert_eq!(kernel_proof_passes() - before, 1);
+    for strict in [false, true] {
+        let (fresh, _) = plan(&query, strict);
+        assert_eq!(run(&fresh, &g, usize::MAX), (expected.clone(), used));
+    }
+    // The facts do not depend on the mode, so no new plan made a pass.
+    assert_eq!(kernel_proof_passes() - before, 1);
+    // An equal graph value of its own proves its kernels again.
+    let (fresh, _) = plan(&query, false);
+    assert_eq!(run(&fresh, &clean_graph(), usize::MAX), (expected, used));
+    assert_eq!(kernel_proof_passes() - before, 2);
 }

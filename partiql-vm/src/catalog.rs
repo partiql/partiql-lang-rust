@@ -347,6 +347,7 @@ impl Default for CompilationContext {
 pub struct ExecutionContext {
     catalogs: FxHashMap<CatalogId, Box<dyn ExecutionCatalog>>,
     table_functions: HashMap<String, Arc<dyn TableFunction>>,
+    max_graph_bindings: usize,
     /// The query clock, or `None` for the system clock when the query starts.
     now: Option<partiql_value::DateTime>,
     /// [`ExecutionContext::max_json_steps`].
@@ -359,13 +360,17 @@ impl ExecutionContext {
         ExecutionContext {
             catalogs: FxHashMap::default(),
             table_functions: HashMap::new(),
+            max_graph_bindings: partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS,
             now: None,
             max_json_steps: partiql_json::path::DEFAULT_MAX_JSON_STEPS,
         }
     }
 
-    /// This context with its query clock set to `now` (EXPERIMENTAL). `JSON_VALUE ... RETURNING TIMESTAMP` of a
-    /// TIME takes today's date in UTC from it. Without it, the VM reads the system clock when a query starts.
+    /// This context with its query clock set to `now` (EXPERIMENTAL). The clock must be a DATE, a TIMESTAMP or a
+    /// TIMESTAMP WITH TIME ZONE: `PartiQLVM::new` and `PartiQLVM::set_context` refuse a TIME with
+    /// [`EngineError::TypeError`](crate::EngineError::TypeError). For now the only reader is
+    /// `JSON_VALUE ... RETURNING TIMESTAMP` of a TIME, which takes today's date in UTC from it. Without a clock, the
+    /// VM reads the system clock once per execution, the first time a call needs it.
     #[must_use]
     pub fn with_now(mut self, now: partiql_value::DateTime) -> Self {
         self.now = Some(now);
@@ -390,6 +395,19 @@ impl ExecutionContext {
     /// [`DEFAULT_MAX_JSON_STEPS`](partiql_json::path::DEFAULT_MAX_JSON_STEPS).
     pub fn max_json_steps(&self) -> u64 {
         self.max_json_steps
+    }
+
+    /// The same context, with `limit` as the most work the graph matches of one run may do
+    /// together, as `max_graph_bindings` is in `partiql-eval`. The default is
+    /// [`partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS`].
+    pub fn with_max_graph_bindings(mut self, limit: usize) -> Self {
+        self.max_graph_bindings = limit;
+        self
+    }
+
+    /// The most work the graph matches of one run may do together.
+    pub fn max_graph_bindings(&self) -> usize {
+        self.max_graph_bindings
     }
 
     /// Register a table function by name.

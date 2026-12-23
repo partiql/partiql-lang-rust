@@ -181,6 +181,19 @@ fn run(query: &str, graph: Value) -> Value {
 `run` uses `Strict` mode. A few examples below read a property that some element does not
 have. They say so, and give their rows in `Permissive` mode only.
 
+The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, so it gives
+the same rows and spends the same graph work. Register the graph as a catalog object that is
+a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
+runs graph queries this way. Three gaps of the VM that are not about graphs remain:
+
+- Its general path step reads an absent field as MISSING in `Strict` mode, so a query that
+  reads a missing field of a `FROM` row can differ there.
+- The static name resolution it needs cannot place a name of a `(g MATCH ...)` row next to
+  another `FROM` item, as in `FROM t, (g MATCH (x) WHERE x.owner = t.o)`. The VM reports an
+  ambiguous reference.
+- A name that neither the pattern nor the catalog declares is an error in the VM, and MISSING
+  in partiql-eval.
+
 A first query lists the people:
 
 ```sql
@@ -1107,8 +1120,9 @@ comparison when the graph value allows it. That holds when every node the patter
 has a struct payload whose property is an integer, for an integer literal, or a string, for a
 string literal. A node pattern with no label admits every node, and a label the graph does not
 have admits none. Then the comparison cannot raise an error or give `NULL` or `MISSING`, in either
-mode. The check is made once per graph value and query plan. Otherwise the `WHERE` is evaluated
-as written. Either way the results, errors and work are the same.
+mode. The graph value keeps the result of the check for each label, property and type, up to 64
+of them, so a new plan over the same graph value does not check again. Otherwise the `WHERE` is
+evaluated as written. Either way the results, errors and work are the same.
 
 A counted `COUNT(*)` over a path pattern with one quantified edge, such as
 `TRAIL (a WHERE a.id = 3) -[:E]->{1,3} (b)`, counts its paths level by level instead of

@@ -2093,3 +2093,45 @@ fn graph_value_comparison_edge_cases() {
     };
     assert_eq!(distinct.len(), 3);
 }
+
+// =============================================================================
+// Graph matching
+// =============================================================================
+
+/// Three people: `a` knows `b` and `c`, `b` knows `c`. Edge `e3` has no payload.
+const PEOPLE: &str = r#"$graph::{
+    nodes: [ { id: a, labels: ["Person"], payload: { name: "Ann", age: 30 } },
+             { id: b, labels: ["Person"], payload: { name: "Bob", age: 40 } },
+             { id: c, labels: ["Robot"], payload: { name: "C3" } } ],
+    edges: [ { id: e1, labels: ["Knows"], payload: { w: 1 }, ends: (a -> b) },
+             { id: e2, labels: ["Knows"], payload: { w: 2 }, ends: (a -> c) },
+             { id: e3, labels: ["Knows"], ends: (b -> c) } ] }"#;
+
+#[test]
+fn graph_table_columns() {
+    assert_vm_eval(
+        "SELECT r.x, r.y FROM GRAPH_TABLE (g MATCH (a)-[e]->(b) COLUMNS (a.name AS x, b.name AS y)) AS r",
+        &[("g", PEOPLE)],
+        "$bag::[{x: \"Ann\", y: \"Bob\"}, {x: \"Ann\", y: \"C3\"}, {x: \"Bob\", y: \"C3\"}]",
+    );
+}
+
+#[test]
+fn graph_table_where_and_functions() {
+    assert_vm_eval(
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a:Person WHERE a.age > 35)-[e]->(b) \
+         COLUMNS (ELEMENT_ID(e) AS id, b IS LABELED Robot AS robot, e.w AS w)) AS r",
+        &[("g", PEOPLE)],
+        "$bag::[{id: \"e3\", robot: true}]",
+    );
+}
+
+#[test]
+fn graph_table_group_aggregates() {
+    assert_vm_eval(
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a WHERE a.name = 'Ann')-[e]->{1,2}(b) \
+         COLUMNS (b.name AS b, COUNT(e.w) AS n, SUM(e.w) AS s)) AS r",
+        &[("g", PEOPLE)],
+        "$bag::[{b: \"Bob\", n: 1, s: 1}, {b: \"C3\", n: 1, s: 2}, {b: \"C3\", n: 1, s: 1}]",
+    );
+}

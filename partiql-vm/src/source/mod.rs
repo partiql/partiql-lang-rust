@@ -15,9 +15,10 @@ pub use crate::plan::ScanId;
 mod value_writer;
 pub use value_writer::{RegisterWriter, ValueWriter};
 
-use crate::error::Result;
+use crate::error::{EngineError, Result};
 use crate::value::{ValueOwned, ValueRef};
 use partiql_common::catalog::EntryId;
+use partiql_json_item::JsonView;
 use std::sync::Arc;
 
 /// Internal wrapper for data source implementations.
@@ -26,6 +27,7 @@ use std::sync::Arc;
 pub(crate) enum DataSourceImpl {
     Catalog(Box<dyn DataSource>),
     Inline(InlineDataSource),
+    Borrowed(BorrowedSource),
 }
 
 impl DataSourceImpl {
@@ -33,6 +35,7 @@ impl DataSourceImpl {
         match self {
             DataSourceImpl::Catalog(ds) => ds.open(),
             DataSourceImpl::Inline(ds) => ds.open(),
+            DataSourceImpl::Borrowed(ds) => ds.open(),
         }
     }
 
@@ -40,6 +43,7 @@ impl DataSourceImpl {
         match self {
             DataSourceImpl::Catalog(ds) => ds.next_row(writer),
             DataSourceImpl::Inline(ds) => ds.next_row(writer),
+            DataSourceImpl::Borrowed(ds) => ds.next_row(writer),
         }
     }
 
@@ -47,19 +51,21 @@ impl DataSourceImpl {
         match self {
             DataSourceImpl::Catalog(ds) => ds.close(),
             DataSourceImpl::Inline(ds) => ds.close(),
+            DataSourceImpl::Borrowed(_) => Ok(()),
         }
     }
 }
 
-/// Data source backed by an inline collection of owned values.
-pub(crate) struct InlineDataSource {
-    pub(crate) values: Vec<ValueOwned>,
+/// Data source over values a bank of the VM holds for as long as the cursor reads them, such
+/// as a graph match's rows: each row is its value, with no copy.
+pub(crate) struct BorrowedSource {
+    values: &'static [ValueRef<'static>],
     position: usize,
 }
 
-impl InlineDataSource {
-    pub fn new(values: Vec<ValueOwned>) -> Self {
-        InlineDataSource {
+impl BorrowedSource {
+    pub(crate) fn new(values: &'static [ValueRef<'static>]) -> Self {
+        BorrowedSource {
             values,
             position: 0,
         }
@@ -71,6 +77,53 @@ impl InlineDataSource {
     }
 
     fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> Result<bool> {
+        let Some(value) = self.values.get(self.position) else {
+            return Ok(false);
+        };
+        self.position += 1;
+        writer.regs[0] = *value;
+        Ok(true)
+    }
+}
+
+/// Data source backed by an inline collection of owned values.
+pub(crate) struct InlineDataSource {
+    pub(crate) values: Vec<ValueOwned>,
+    position: usize,
+    /// `values` is one SQL/JSON array, and each row is one of its elements (EXPERIMENTAL). The array's bytes are
+    /// copied once, and each row is a sub-slice of that copy, read in O(1) from the array's offsets.
+    json_elements: bool,
+}
+
+impl InlineDataSource {
+    pub fn new(values: Vec<ValueOwned>) -> Self {
+        InlineDataSource {
+            values,
+            position: 0,
+            json_elements: false,
+        }
+    }
+
+    /// One row per element of the SQL/JSON array whose node is `array`, each a value of type JSON.
+    pub fn json_array(array: Box<[u8]>) -> Self {
+        InlineDataSource {
+            values: vec![ValueOwned::Json(array)],
+            position: 0,
+            json_elements: true,
+        }
+    }
+
+    fn open(&mut self) -> Result<()> {
+        self.position = 0;
+        Ok(())
+    }
+
+    fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> Result<bool> {
+        if self.json_elements {
+            let position = self.position;
+            self.position += 1;
+            return Self::write_json_element(&self.values[0], position, writer);
+        }
         if self.position >= self.values.len() {
             return Ok(false);
         }
@@ -173,5 +226,29 @@ impl InlineDataSource {
         let value_ref = ValueRef::from_owned(value_static, writer.arena);
         writer.regs[0] = value_ref;
         Ok(true)
+    }
+
+    /// Write element `i` of the SQL/JSON array `array` to the register, or `false` past the last one. The element is
+    /// a sub-slice of `array`, with the lifetime extension of [`InlineDataSource::write_value_to_register`].
+    fn write_json_element<'w, 'a>(
+        array: &ValueOwned,
+        i: usize,
+        writer: &mut RegisterWriter<'w, 'a>,
+    ) -> Result<bool> {
+        if !Self::write_value_to_register(array, writer)? {
+            return Ok(false);
+        }
+        let ValueRef::Json(node) = writer.regs[0] else {
+            return Err(EngineError::IllegalState(
+                "a JSON array source that holds no value of type JSON".to_string(),
+            ));
+        };
+        match JsonView::from_trusted(node).get(i) {
+            Some(element) => {
+                writer.regs[0] = ValueRef::Json(element.as_bytes());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 }

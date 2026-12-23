@@ -39,15 +39,16 @@ pub enum Commands {
     },
 }
 
+use crate::graph_cache::{GraphCache, DEFAULT_GRAPH_CACHE_BYTES};
 use crate::row_codec::{GraphLimits, DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS};
 use crate::storage::HeedDB;
 
-/// A session's stored-graph settings: the caps a graph must fit when it is stored, and the graph
-/// work budget.
+/// A session's stored-graph settings: the caps a graph must fit when it is stored, the graph
+/// work budget, and the cache of decoded graphs that the session's statements share.
 ///
 /// The budget follows the rule for graph stores: pqlite declares a default budget and a hard
 /// cap, and a statement's budget may be lowered, or raised up to the cap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct GraphSettings {
     /// The caps a graph must fit when it is stored.
     pub limits: GraphLimits,
@@ -56,6 +57,8 @@ pub struct GraphSettings {
     max_graph_bindings: usize,
     /// The most the budget may be raised to (`--max-query-budget`).
     max_query_budget: usize,
+    /// Decoded stored graphs, kept between statements (`--graph-cache-bytes`).
+    cache: Arc<GraphCache>,
 }
 
 impl GraphSettings {
@@ -70,6 +73,7 @@ impl GraphSettings {
             limits,
             max_graph_bindings: 0,
             max_query_budget,
+            cache: Arc::new(GraphCache::new(DEFAULT_GRAPH_CACHE_BYTES)),
         };
         settings.set_max_graph_bindings(max_graph_bindings)?;
         Ok(settings)
@@ -83,6 +87,17 @@ impl GraphSettings {
     /// The most the budget may be raised to.
     pub fn max_query_budget(&self) -> usize {
         self.max_query_budget
+    }
+
+    /// The settings with a cache of decoded graphs that keeps at most `bytes` (0 keeps none).
+    pub fn with_graph_cache_bytes(mut self, bytes: usize) -> Self {
+        self.cache = Arc::new(GraphCache::new(bytes));
+        self
+    }
+
+    /// The cache of decoded graphs.
+    pub fn graph_cache(&self) -> &Arc<GraphCache> {
+        &self.cache
     }
 
     /// Lowers the budget, or raises it up to the cap. A budget above the cap is refused and
@@ -106,6 +121,7 @@ impl Default for GraphSettings {
             limits: GraphLimits::default(),
             max_graph_bindings: DEFAULT_STORED_GRAPH_BINDINGS,
             max_query_budget: DEFAULT_MAX_QUERY_BUDGET,
+            cache: Arc::new(GraphCache::new(DEFAULT_GRAPH_CACHE_BYTES)),
         }
     }
 }
@@ -212,6 +228,73 @@ mod tests {
         assert_eq!(s.max_graph_bindings(), 4 * 134_217_728, "unchanged");
         assert!(GraphSettings::new(GraphLimits::default(), 11, 10).is_err());
         assert!(GraphSettings::new(GraphLimits::default(), 10, 10).is_ok());
+    }
+
+    /// Runs `query` in `session` and reads every row.
+    fn run_all(session: &PqliteSession, query: &str) {
+        let cmd = Commands::Exec {
+            query: query.to_string(),
+        };
+        match session.run(&cmd).0.expect(query) {
+            RunOutcome::Query(handle) => {
+                handle
+                    .drain(|rows, _shape| {
+                        for row in rows {
+                            row.map_err(|e| format!("{e:?}"))?;
+                        }
+                        Ok(())
+                    })
+                    .expect(query);
+            }
+            RunOutcome::Statement(_) => {}
+        }
+    }
+
+    /// Decoded stored graphs are kept between statements, and a commit drops them.
+    #[test]
+    fn stored_graphs_are_cached_between_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("g.ion");
+        std::fs::write(
+            &input,
+            "{g: $graph::{nodes: [{id: a, payload: {w: 1}}, {id: b}], \
+             edges: [{id: e, ends: (a -> b)}]}}",
+        )
+        .unwrap();
+        let session =
+            PqliteSession::open(&dir.path().join("t.pqlite"), DebugFlags::default()).unwrap();
+        let cache = Arc::clone(session.graph_settings().graph_cache());
+        run_all(&session, "CREATE TABLE t");
+        let insert = format!(
+            "INSERT INTO t SELECT x.g FROM read('{}') x",
+            input.display()
+        );
+        run_all(&session, &insert);
+        assert!(cache.is_empty());
+
+        run_all(&session, "SELECT t.g FROM t");
+        assert_eq!((cache.len(), cache.hits_and_misses()), (1, (0, 1)));
+        run_all(&session, "SELECT t.g FROM t");
+        assert_eq!(cache.hits_and_misses(), (1, 1), "the next statement hits");
+        // A join's inner side reads the row again for each outer row, and hits
+        run_all(&session, &insert);
+        assert!(cache.is_empty(), "the commit dropped it");
+        run_all(&session, "SELECT a.g FROM t a, t b");
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.hits_and_misses(),
+            (1 + 4, 1 + 2),
+            "2 decodes, then hits"
+        );
+
+        // A cache of 0 bytes keeps nothing
+        let session = PqliteSession::open(&dir.path().join("u.pqlite"), DebugFlags::default())
+            .unwrap()
+            .with_graph_settings(GraphSettings::default().with_graph_cache_bytes(0));
+        run_all(&session, "CREATE TABLE t");
+        run_all(&session, &insert);
+        run_all(&session, "SELECT t.g FROM t");
+        assert!(session.graph_settings().graph_cache().is_empty());
     }
 
     /// End-to-end: a lower error must still flush its captured AST.

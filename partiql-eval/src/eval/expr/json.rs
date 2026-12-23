@@ -6,8 +6,9 @@ use crate::eval::expr::{value_type_name, EvalExpr};
 use crate::eval::EvalContext;
 use partiql_json::cast::{CastValue, SqlJsonType};
 use partiql_json::ops::{
-    json_exists, json_query, json_value, ExistsOutcome, JsonExistsOn, JsonOpSite, JsonOut,
-    JsonQueryOptions, JsonValueOptions, OpCx, OpScratch, QueryOutcome, SqlIn, ValueOutcome,
+    json_exists, json_query, json_value, today_utc, ClockDate, ExistsOutcome, JsonExistsOn,
+    JsonOpSite, JsonOut, JsonQueryOptions, JsonValueOptions, OpCx, OpScratch, QueryOutcome, SqlIn,
+    ValueOutcome, UNUSED_DATE,
 };
 use partiql_json::path::PathLimits;
 use partiql_json::{JsonError, JsonTextParser};
@@ -389,23 +390,24 @@ fn json_out(
         .map_err(|e| JsonError::internal(format!("copying a JSON_QUERY result: {e}")))
 }
 
-/// The date a call passes when no cast reads it: only `JSON_VALUE ... RETURNING TIMESTAMP` of a TIME does.
-const UNUSED_DATE: JsonDate = JsonDate {
-    year: 1970,
-    month: 1,
-    day: 1,
-};
-
 /// Today's date in UTC, from the query's clock, for a TIME that `RETURNING TIMESTAMP` casts. A clock that holds
-/// no date, or a year an SQL/JSON item can't hold, is an internal error.
+/// no date, or whose date in UTC is out of range, is an internal error ([`today_utc`]). A TIMESTAMP WITH TIME ZONE
+/// is converted with `checked_to_offset`, so a clock at the edge of the supported range is an error, not a panic.
 fn today(ctx: &dyn EvalContext) -> Result<JsonDate, JsonError> {
     let date = match &ctx.system_context().now {
-        DateTime::TimestampWithTz(ts) => ts.to_offset(time::UtcOffset::UTC).date(),
+        DateTime::TimestampWithTz(ts) => match ts.checked_to_offset(time::UtcOffset::UTC) {
+            Some(utc) => utc.date(),
+            None => return today_utc(ClockDate::OutOfRange),
+        },
         DateTime::Timestamp(ts) => ts.date(),
         DateTime::Date(d) => *d,
-        _ => return Err(JsonError::internal("the query clock holds no date")),
+        _ => return today_utc(ClockDate::NoDate),
     };
-    json_date(&date).ok_or_else(|| JsonError::internal("the query clock's year is out of range"))
+    today_utc(ClockDate::Date {
+        year: date.year(),
+        month: u8::from(date.month()),
+        day: date.day(),
+    })
 }
 
 impl Debug for EvalJsonOp {
@@ -468,6 +470,43 @@ impl EvalExpr for EvalJsonOp {
             }
         }
     }
+}
+
+/// Records PLK 1.9.0's refusal of `feature` on a value of type JSON, one of [`partiql_json::feature`]: a fatal
+/// FEATURE_NOT_SUPPORTED, in both modes. After a fatal error the query stops at the end of the operator, so a
+/// refusal on every row of a large input records only the first.
+pub(crate) fn refuse_json(ctx: &dyn EvalContext, feature: &'static str) {
+    if !ctx.has_fatal_error() {
+        ctx.add_error(EvaluationError::Json(JsonError::not_supported(feature)));
+    }
+}
+
+/// The elements of `value` if it is an SQL/JSON array, each a value of type JSON that shares the array's tape, or
+/// `None` for any other value. `FROM` and a set operation's operand iterate an SQL/JSON array, one row per element
+/// (the RFC's "`FROM`: iterating an SQL/JSON array", PLK's `JsonValues.isArray`).
+pub(crate) fn json_array_elements(value: &Value) -> Option<Vec<Value>> {
+    let Value::Json(item) = value else {
+        return None;
+    };
+    if !item.view().is_array() {
+        return None;
+    }
+    Some(
+        item.view()
+            .elements()
+            .map(|element| match item.sub_item(element) {
+                Some(sub) => Value::from(sub),
+                // Not reached: an element is a node of the array's own tape. Copy it rather than fail.
+                None => {
+                    let mut b = JsonBuilder::new();
+                    match b.item(element).and_then(|()| b.finish()) {
+                        Ok(copy) => Value::from(copy),
+                        Err(_) => Value::Missing,
+                    }
+                }
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

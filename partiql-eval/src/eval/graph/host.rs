@@ -5,7 +5,7 @@ use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::graph::binding::MatchBindings;
 use crate::eval::graph::kernel::ProvenKernels;
-use crate::eval::graph::seed::{QuietContext, SeedHint, SeedIndexes};
+use crate::eval::graph::seed::{QuietContext, SeedHint, SeedIndexes, SeedMemo};
 use crate::eval::{EvalContext, GraphWork};
 use partiql_graph::{FilterId, GraphHost};
 use partiql_value::datum::RefTupleView;
@@ -157,6 +157,8 @@ pub(crate) struct EvalHost<'a, 'o> {
     /// The WHERE clauses that can seed a path's head. The graph value keeps the indexes that
     /// answer them.
     pub(crate) seeds: &'a [SeedHint],
+    /// The plan's handle on each seed's index, in the order of `seeds`.
+    pub(crate) seed_memos: &'a [SeedMemo],
     /// Whether the match runs in strict mode, where a MISSING read makes a seed index not exact.
     pub(crate) strict: bool,
     /// The node WHERE clauses whose results can be kept.
@@ -314,16 +316,31 @@ impl GraphHost for EvalHost<'_, '_> {
     }
 
     fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
-        let hint = self.seeds.iter().find(|hint| hint.filter == filter)?;
+        let at = self.seeds.iter().position(|hint| hint.filter == filter)?;
+        let hint = &self.seeds[at];
         if !hint.reads(variable) {
             return None;
         }
-        // The read is evaluated as the scan evaluates the WHERE: with only the head bound.
-        let index = SeedIndexes::index(self.graph, hint, self.strict, self.ctx, |node, quiet| {
-            let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
-            bindings.bind(variable, GElemRef::Node(node));
-            hint.expr.evaluate(&bindings, quiet).into_owned()
-        })?;
+        let memo = self.seed_memos.get(at);
+        // The plan's handle reads an index it already got over this graph with no lock.
+        let index = match memo.and_then(|m| m.get(self.graph)) {
+            Some(index) => index,
+            None => {
+                // The read is evaluated as the scan evaluates the WHERE: with only the head
+                // bound.
+                let index =
+                    SeedIndexes::index(self.graph, hint, self.strict, self.ctx, |node, quiet| {
+                        let mut bindings =
+                            MatchBindings::new(self.graph, self.declared, self.outer);
+                        bindings.bind(variable, GElemRef::Node(node));
+                        hint.expr.evaluate(&bindings, quiet).into_owned()
+                    })?;
+                if let Some(memo) = memo {
+                    memo.set(self.graph, &index);
+                }
+                index
+            }
+        };
         index.lookup(&hint.key).map(<[GNodeId]>::to_vec)
     }
 }
@@ -361,6 +378,7 @@ mod tests {
             outer: &outer,
             ctx: &ctx,
             seeds: &[],
+            seed_memos: &[],
             strict: false,
             node_wheres: &NodeWheres::default(),
             kept: KeptTests::default(),
@@ -434,6 +452,7 @@ mod tests {
             outer: &outer,
             ctx: &ctx,
             seeds: &[],
+            seed_memos: &[],
             strict: false,
             node_wheres: &node_wheres,
             kept: KeptTests::default(),

@@ -8,9 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-eval: a graph value keeps its node `WHERE` kernel proofs, and a plan reads its seed index with no lock after its first ask, so a new plan over the same graph skips the pass over its nodes ([#945](https://github.com/partiql/partiql-lang-rust/pull/945)).
 - The minimum supported Rust version is raised from 1.86.0 to 1.88.0, and every crate now declares it ([#943](https://github.com/partiql/partiql-lang-rust/pull/943)).
+- partiql-vm (EXPERIMENTAL): a graph payload may hold a value of type JSON, and `PartiQLVM::new` refuses a query clock that is a TIME.
+- partiql-json (EXPERIMENTAL): `ops::today_utc` and `cast::padded_default` give both engines the same clock date and the same bounded `CHAR(n)` padding.
 - pqlite: a stored graph may have more than 65,536 nodes and edges. The first such graph stamps the file with schema version 3, which an older pqlite refuses to open ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
-- pqlite: reading a stored graph counts against `--max-graph-bindings`, one unit per node, edge and payload value, so the graph work counted (`used()`) now includes the decode, and writing refuses a graph that needs more ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
+- pqlite: reading stored graphs counts against `--max-graph-bindings`, one unit per node, edge and payload value. A statement's reads fit it together, each stored graph charged once, and writing refuses a graph that needs more ([#930](https://github.com/partiql/partiql-lang-rust/pull/930), [#946](https://github.com/partiql/partiql-lang-rust/pull/946)).
 - partiql-eval: seed indexes are kept with the graph value, so a new plan over the same graph reuses them ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
 - partiql-json (EXPERIMENTAL): `parse` reads valid JSON text in one fast pass, and reads it again in PLK's exact order only to report an error. Rows of about 300 bytes parse about 2.7 times faster ([#910](https://github.com/partiql/partiql-lang-rust/pull/910)).
 - partiql-eval: a node `WHERE` that reads only its own variable is evaluated once per node. A two-step `COUNT(*)` from every node now also counts per middle node when that node has such a `WHERE`, and charges the work it does, so its `used()` drops ([#929](https://github.com/partiql/partiql-lang-rust/pull/929)).
@@ -105,12 +108,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- pqlite: decoded stored graphs are kept between statements, within `--graph-cache-bytes` (default 1 GiB), and a commit drops them ([#946](https://github.com/partiql/partiql-lang-rust/pull/946)).
+- partiql-vm: `EngineError::Graph` for a graph match that stops ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
+- partiql-vm, pqlite: run `GRAPH_TABLE` and `(g MATCH ...)` with partiql-eval's matcher, so results, errors and graph work match. `ExecutionContext::with_max_graph_bindings` sets the budget and `PartiQLVM::graph_work_used` reads the work ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
+- partiql-graph (EXPERIMENTAL): `reach`, `GraphEvaluator::visit_rows`, and `lower::counted_graph_match`, `node_only_reads` and their helpers, so the VM plans graph matches as partiql-eval does ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
+- partiql-eval, partiql-vm (EXPERIMENTAL): `FROM` and set-operation operands iterate an SQL/JSON array, one row of type JSON per element, with `AT` from 0.
+- partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a path step, `UNPIVOT` and `SELECT x.*` on a value of type JSON are FEATURE_NOT_SUPPORTED, as in partiql-lang-kotlin 1.9.0. `CAST` from JSON is UNDEFINED_CAST, and `||` and `IN` on JSON are FUNCTION_TYPE_MISMATCH.
+- partiql-json, partiql-logical (EXPERIMENTAL): `feature` names those refusals, `JsonError` has `UndefinedCast` and `UndefinedFunction`, and `CastExpr::json_input` marks a cast of known type JSON.
 - pqlite: `--max-graph-nodes`, `--max-graph-edges` and `--max-graph-bytes` cap a graph when it is stored. `--max-graph-bindings` and `--max-query-budget` set the graph work budget and its cap, and `.budget` changes it in the REPL ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - partiql-value (EXPERIMENTAL): `SimpleGraph::derived` keeps one value per type that a caller derives from a graph value ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
 - partiql-logical-planner, partiql-logical: plan path search prefixes such as `ANY SHORTEST` as `PathPatternMatch::Selective`. `KEEP` and explicit `ALL` with a path mode run too ([#917](https://github.com/partiql/partiql-lang-rust/pull/917)).
 - pqlite: tables store graph values, as fields and as whole rows ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
 - partiql-extension-ion: PartiQL-encoded Ion writes graphs as `$graph::` values that read back equal. `decode::decode_graph` and `decode::is_graph` read one from any Ion reader, and under its depth limit a value too deep is `IonDecodeError::TooDeep` and an `$ion::` payload `IonDecodeError::BoxedUnderDepthLimit` ([#919](https://github.com/partiql/partiql-lang-rust/pull/919)).
-- partiql-vm (EXPERIMENTAL): runs `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` on values of type JSON (`ValueType::Json`). `ExecutionContext::with_max_json_steps` sets the budget, and `with_now` the clock ([#941](https://github.com/partiql/partiql-lang-rust/pull/941)).
+- partiql-vm (EXPERIMENTAL): values of type JSON (`ValueType::Json`), and `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` run on the VM. `ExecutionContext::with_max_json_steps` sets the budget, and `with_now` the clock ([#941](https://github.com/partiql/partiql-lang-rust/pull/941)).
 - partiql-vm: graph values (`ValueType::Graph`, now `#[non_exhaustive]`). `VmGraph::try_from_simple` and `to_simple` convert from and to `SimpleGraph`, sharing its topology, and `visit_payloads` visits each element's payload as a value view ([#913](https://github.com/partiql/partiql-lang-rust/pull/913), [#924](https://github.com/partiql/partiql-lang-rust/pull/924)).
 - partiql-vm: graph values compare as in `partiql-eval`, structurally, for `=`, `DISTINCT`, `GROUP BY` and `ORDER BY`, where a graph sorts after a bag ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
 - partiql-value: `SimpleGraph::try_from_parts` builds a graph from a shared topology and its payloads, or fails with `GraphBuildError::PayloadCountMismatch` ([#913](https://github.com/partiql/partiql-lang-rust/pull/913)).
@@ -207,6 +217,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-vm: a clone of a compiled plan reads its own string constants, not those of the plan it was cloned from, which could be freed first ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-json (EXPERIMENTAL): an SQL/JSON path at the nesting limit compiles and runs in about 40% less stack, so a debug build no longer overflows a 512 KB thread stack ([#942](https://github.com/partiql/partiql-lang-rust/pull/942)).
 - partiql-graph: a selective path pattern with a group WHERE or a restrictive path mode now charges the work of building its search keys ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
 - partiql-tools: pqlite ingest reads a decimal out of range, such as `1d9223372036854775807`, as an error, and a zero with any positive exponent as 0. It used to panic ([#904](https://github.com/partiql/partiql-lang-rust/pull/904)).

@@ -1,5 +1,6 @@
 mod catalog;
 mod common;
+pub mod graph_cache;
 mod graph_codec;
 // The parser's lexer sources, compiled here for REPL highlighting; see `lexer`.
 #[allow(dead_code, unexpected_cfgs)]
@@ -49,7 +50,7 @@ pub mod test_support {
             return Err(DeserializeError::Unsupported("not a graph".to_string()));
         };
         let mut cursor = 0;
-        let graph = crate::graph_codec::read_graph(rest, &mut cursor, 0, graphs)?;
+        let graph = crate::graph_codec::read_graph(rest, &mut cursor, 0, graphs, None)?;
         match cursor == rest.len() {
             true => Ok(graph),
             false => Err(DeserializeError::Unsupported("trailing bytes".to_string())),

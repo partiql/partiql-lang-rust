@@ -1,7 +1,7 @@
 use crate::eval::eval_expr_wrapper::{
     ArgCheckControlFlow, ArgChecker, ArgShortCircuit, ArgValidateError, BinaryValueExpr,
-    DefaultArgChecker, EvalExprWrapper, ExecuteEvalExpr, NullArgChecker, PropagateMissing,
-    PropagateNull, TernaryValueExpr, UnaryValueExpr,
+    DefaultArgChecker, EvalExprWrapper, ExecuteEvalExpr, JsonOperands, JsonRefusingArgChecker,
+    NullArgChecker, PropagateMissing, PropagateNull, TernaryValueExpr, UnaryValueExpr,
 };
 
 use crate::error::EvaluationError;
@@ -196,8 +196,10 @@ impl BindEvalExpr for EvalOpBinary {
     ) -> Result<Box<dyn EvalExpr>, BindError> {
         type AndCheck = BoolShortCircuitArgChecker<false, PropagateNull<false>>;
         type OrCheck = BoolShortCircuitArgChecker<true, PropagateNull<false>>;
-        type InCheck<const STRICT: bool> = DefaultArgChecker<STRICT, PropagateNull<false>>;
-        type Check<const STRICT: bool> = DefaultArgChecker<STRICT, PropagateMissing<true>>;
+        type InCheck<const STRICT: bool> =
+            JsonRefusingArgChecker<DefaultArgChecker<STRICT, PropagateNull<false>>, InJson>;
+        type ConcatCheck<const STRICT: bool> =
+            JsonRefusingArgChecker<DefaultArgChecker<STRICT, PropagateMissing<true>>, ConcatJson>;
         type EqCheck<const STRICT: bool> = DefaultArgChecker<STRICT, PropagateMissing<false>>;
         type CompCheck<const STRICT: bool> = ComparisonArgChecker<STRICT, PropagateMissing<true>>;
         type MathCheck<const STRICT: bool> = DefaultArgChecker<STRICT, PropagateMissing<true>>;
@@ -330,7 +332,7 @@ impl BindEvalExpr for EvalOpBinary {
             }
             EvalOpBinary::Concat => {
                 create!(
-                    Check<STRICT>,
+                    ConcatCheck<STRICT>,
                     [PartiqlShape::Dynamic, PartiqlShape::Dynamic],
                     |lhs, rhs| {
                         // TODO non-naive concat (i.e., don't just use debug print for non-strings).
@@ -349,6 +351,30 @@ impl BindEvalExpr for EvalOpBinary {
                 )
             }
         }
+    }
+}
+
+/// `x IN c` with a value of type JSON as `c`: PLK 1.9.0 has no `in_collection` overload for it, so it doesn't
+/// iterate an SQL/JSON array.
+#[derive(Debug)]
+pub(crate) struct InJson;
+
+impl JsonOperands for InJson {
+    const FUNCTION: &'static str = "in_collection";
+    fn refuses(typ: &PartiqlShape) -> bool {
+        // The collection operand is the one with an expected type.
+        !matches!(typ, PartiqlShape::Dynamic)
+    }
+}
+
+/// `a || b` with a value of type JSON as either operand: PLK 1.9.0 has no `concat` overload for it.
+#[derive(Debug)]
+pub(crate) struct ConcatJson;
+
+impl JsonOperands for ConcatJson {
+    const FUNCTION: &'static str = "concat";
+    fn refuses(_: &PartiqlShape) -> bool {
+        true
     }
 }
 
