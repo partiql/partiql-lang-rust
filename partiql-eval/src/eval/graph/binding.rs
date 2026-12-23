@@ -1,8 +1,8 @@
 //! The bindings of one graph match, as the expressions of a pattern's WHERE clauses and of a
 //! `GRAPH_TABLE`'s `COLUMNS` see them.
 
+use crate::eval::EvalContext;
 use partiql_graph::store_read::StoreReader;
-use partiql_graph::GraphError;
 use partiql_graph_store::Elem;
 use partiql_value::datum::{RefFieldView, RefTupleView, TupleDatum};
 use partiql_value::{
@@ -11,42 +11,41 @@ use partiql_value::{
 };
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::fmt::{Debug, Formatter};
 
-/// A store for the time of one match, and the first error of reading an element's properties.
-/// An expression cannot fail, so the error waits here: it stops the match, and the query.
+/// A store for the time of one match. An expression cannot fail, so a store that fails to read
+/// an element's properties is noted here, and stops the match and the query.
 #[derive(Debug)]
-pub(crate) struct StoreMatch {
+pub(crate) struct StoreMatch<'c> {
     pub(crate) reader: StoreReader,
-    fault: RefCell<Option<GraphError>>,
+    ctx: &'c dyn EvalContext,
+    failed: Cell<bool>,
 }
 
-impl StoreMatch {
-    pub(crate) fn new(reader: StoreReader) -> Self {
+impl<'c> StoreMatch<'c> {
+    pub(crate) fn new(reader: StoreReader, ctx: &'c dyn EvalContext) -> Self {
         StoreMatch {
             reader,
-            fault: RefCell::new(None),
+            ctx,
+            failed: Cell::new(false),
         }
     }
 
     /// Whether a read has failed.
     pub(crate) fn failed(&self) -> bool {
-        self.fault.borrow().is_some()
+        self.failed.get()
     }
 
-    /// The error of the first read that failed.
-    pub(crate) fn take_fault(&self) -> Option<GraphError> {
-        self.fault.take()
-    }
-
-    /// The payload `var` reads at `elem`, and none once a read has failed.
+    /// The payload `var` reads at `elem`, and none once a read has failed. The failure is
+    /// recorded here, so that it comes before the errors of an expression that finds nothing.
     fn payload(&self, var: &str, elem: ElemKey) -> Option<Value> {
         if self.failed() {
             return None;
         }
         self.reader.payload(var, elem).unwrap_or_else(|e| {
-            *self.fault.borrow_mut() = Some(e);
+            self.failed.set(true);
+            self.ctx.add_error(e.into());
             None
         })
     }
@@ -56,7 +55,7 @@ impl StoreMatch {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum MatchGraph<'g> {
     Value(&'g SimpleGraph),
-    Store(&'g StoreMatch),
+    Store(&'g StoreMatch<'g>),
 }
 
 impl<'g> MatchGraph<'g> {

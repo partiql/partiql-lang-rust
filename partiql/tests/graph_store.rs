@@ -337,7 +337,6 @@ fn an_index_of_the_store_seeds_the_head() {
     for columns in [
         "MATCH (x WHERE x.age = 25) COLUMNS (x.name AS n)",
         "MATCH (x:Person WHERE x.name = 'Ann') -[e]-> (y) COLUMNS (ELEMENT_ID(y) AS i)",
-        "MATCH (x WHERE x.nothing = 1) COLUMNS (x.name AS n)",
     ] {
         let text = rows(columns);
         let (expected, scan) = both(&scanned, false, usize::MAX, &text);
@@ -356,6 +355,9 @@ fn an_index_of_the_store_seeds_the_head() {
         let strict = both(&seeded, true, usize::MAX, &text);
         assert_eq!(strict, both(&scanned, true, usize::MAX, &text), "{text}");
     }
+    // No node has a property that the store does not know, so nothing is scanned.
+    let unknown = rows("MATCH (x WHERE x.nothing = 1) COLUMNS (x.name AS n)");
+    assert_eq!(both(&scanned, false, 0, &unknown).1, 0);
 }
 
 /// A store with several nodes of one name, which its index gives in the wrong order.

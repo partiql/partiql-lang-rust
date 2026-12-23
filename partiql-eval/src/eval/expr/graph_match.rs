@@ -284,13 +284,13 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
                 .map_err(stopped),
             Graph::Store(store) => {
                 let store = StoreReader::new(store.clone(), &self.reads).map_err(stopped)?;
-                let store = StoreMatch::new(store);
+                let store = StoreMatch::new(store, ctx);
                 let graph = HostGraph::Store(&store);
                 let result = self.match_over(store.reader.store(), graph, bindings, ctx, run);
-                // A read that failed stopped the match, or it was of the last row.
-                match store.take_fault() {
-                    Some(error) => Err(stopped(error)),
-                    None => result.map_err(stopped),
+                // A read that failed stopped the match, or was of the last row, and is recorded.
+                match store.failed() {
+                    true => Err(Value::Missing),
+                    false => result.map_err(stopped),
                 }
             }
             _ => {

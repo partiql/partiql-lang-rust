@@ -148,7 +148,7 @@ pub(crate) struct KeptTests(RefCell<Vec<Option<KeptTable>>>);
 #[derive(Clone, Copy)]
 pub(crate) enum HostGraph<'a> {
     Value(&'a Rc<SimpleGraph>),
-    Store(&'a StoreMatch),
+    Store(&'a StoreMatch<'a>),
 }
 
 impl<'a> HostGraph<'a> {
