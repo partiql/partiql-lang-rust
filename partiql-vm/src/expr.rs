@@ -480,10 +480,6 @@ pub enum Inst {
         base: u16,
         key_idx: u16,
     },
-    /// `base[index]`: element `index` (from 0) of the list `base`. A NULL or MISSING base is
-    /// MISSING; otherwise a NULL index is NULL and a MISSING one MISSING. A position outside
-    /// the list, an index that is no integer, or a base that is no list (a bag has no
-    /// positions) is MISSING, or in strict mode an error.
     /// `dst = base.key`, with `key_idx` matched exactly when `exact`, else ignoring case. In
     /// strict mode a step that finds no value is an error unless `base` is NULL.
     PropertyStep {
@@ -493,6 +489,10 @@ pub enum Inst {
         exact: bool,
         strict: bool,
     },
+    /// `base[index]`: element `index` (from 0) of the list `base`. A NULL or MISSING base is
+    /// MISSING; otherwise a NULL index is NULL and a MISSING one MISSING. A position outside
+    /// the list, an index that is no integer, or a base that is no list (a bag has no
+    /// positions) is MISSING, or in strict mode an error.
     GetIndex {
         dst: u16,
         base: u16,
@@ -750,7 +750,6 @@ pub enum Inst {
     },
 
     // === Register Operations ===
-    /// Copy the value in `src` to `dst`.
     /// Match the graph in `src` with graph match `site` of the program, into `dst`: the bag
     /// of its rows, or MISSING or NULL for a value that is no graph.
     GraphMatch {
@@ -770,6 +769,7 @@ pub enum Inst {
     },
     /// End a routine that a graph instruction runs.
     GraphYield,
+    /// Copy the value in `src` to `dst`.
     Copy {
         dst: u16,
         src: u16,
@@ -1767,7 +1767,8 @@ impl Program {
                         .iter()
                         .find(|f| match exact {
                             true => f.name == key,
-                            false => f.name.eq_ignore_ascii_case(key),
+                            // As `partiql-eval`'s `BindingsMatcher`, which folds Unicode case
+                            false => unicase::UniCase::new(f.name) == unicase::UniCase::new(key),
                         })
                         .map(|f| f.value),
                     _ => None,

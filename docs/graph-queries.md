@@ -184,9 +184,15 @@ have. They say so, and give their rows in `Permissive` mode only.
 The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, so it gives
 the same rows and spends the same graph work. Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
-runs graph queries this way. The VM's general path step still reads an absent field as
-MISSING in `Strict` mode, so a query that reads a missing field of a `FROM` row can differ
-there.
+runs graph queries this way. Three gaps of the VM that are not about graphs remain:
+
+- Its general path step reads an absent field as MISSING in `Strict` mode, so a query that
+  reads a missing field of a `FROM` row can differ there.
+- The static name resolution it needs cannot place a name of a `(g MATCH ...)` row next to
+  another `FROM` item, as in `FROM t, (g MATCH (x) WHERE x.owner = t.o)`. The VM reports an
+  ambiguous reference.
+- A name that neither the pattern nor the catalog declares is an error in the VM, and MISSING
+  in partiql-eval.
 
 A first query lists the people:
 

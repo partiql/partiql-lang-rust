@@ -219,7 +219,9 @@ impl GraphPayload for ValueOwned {
         match self {
             ValueOwned::Tuple(t) => t.fields.iter().any(|f| match name {
                 BindingsName::CaseSensitive(n) => f.name == n.as_ref(),
-                BindingsName::CaseInsensitive(n) => f.name.eq_ignore_ascii_case(n),
+                BindingsName::CaseInsensitive(n) => {
+                    unicase::UniCase::new(f.name.as_str()) == unicase::UniCase::new(n.as_ref())
+                }
                 // A kind of name this code does not know: match as `partiql_value` does
                 _ => to_value(self).is_ok_and(|v| v.has_field(name)),
             }),

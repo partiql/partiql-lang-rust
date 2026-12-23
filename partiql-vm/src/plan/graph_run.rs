@@ -155,6 +155,10 @@ impl QueryIterator<'_> {
                 "a graph match run outside the matches around it".to_string(),
             ));
         }
+        // A FROM cursor may read the last run's rows in place from this bank
+        // (`MaterializeCursor { borrow }`). That cursor is done before this site runs again:
+        // the site is one subquery, which only its own scan evaluates, before its loop. Where
+        // code is emitted twice (a FULL JOIN's sides), the two copies run one after the other.
         let bank = self.site_bank(site);
         self.vm.banks[bank].reset();
         self.vm.graph_frames.push(GraphFrame {
@@ -264,6 +268,9 @@ impl QueryIterator<'_> {
         }
         let mut values = Vec::with_capacity(elements.len());
         let mut result = Ok(());
+        // The variable's register holds the group's list for the rest of the row; each element
+        // is written over it, and the list is put back after
+        let saved = code.var_reg.map(|reg| regs[reg as usize]);
         for element in &elements {
             let mark = self.vm.banks[1].mark();
             let frame = &mut self.vm.graph_frames[depth];
@@ -276,12 +283,15 @@ impl QueryIterator<'_> {
                     value,
                     &self.vm.banks[bank],
                 ))),
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
+                Err(e) => result = Err(e),
             }
             self.vm.banks[1].rewind(mark);
+            if result.is_err() {
+                break;
+            }
+        }
+        if let (Some(reg), Some(list)) = (code.var_reg, saved) {
+            regs[reg as usize] = list;
         }
         if let Some(frame) = self.vm.graph_frames.get_mut(depth) {
             frame.vars[code.var] = FrameVar::Group(elements);
@@ -457,7 +467,13 @@ impl Cx<'_, '_> {
         self.bind(code, singles.iter().copied(), &groups, &[]);
         let mark = self.it.vm.banks[1].mark();
         self.write_vars(code);
-        let mut pass = true;
+        let pass = self.filters_pass(code, filters);
+        self.it.vm.banks[1].rewind(mark);
+        pass
+    }
+
+    /// Whether each WHERE of `filters` is true, in order, with the variables bound.
+    fn filters_pass(&mut self, code: &GraphSiteCode, filters: &[FilterId]) -> Result<bool> {
         for id in filters {
             let Some(routine) = code.filters.get(id.0 as usize) else {
                 return Err(EngineError::IllegalState(format!(
@@ -469,12 +485,10 @@ impl Cx<'_, '_> {
             let value = variant::lower(value, &self.it.vm.banks[1])?;
             // A WHERE that is not TRUE is false
             if !matches!(value, ValueRef::Bool(true)) {
-                pass = false;
-                break;
+                return Ok(false);
             }
         }
-        self.it.vm.banks[1].rewind(mark);
-        Ok(pass)
+        Ok(true)
     }
 
     /// What WHERE `id` gives with only `variable` bound to `node`, or `None` when it raises an
@@ -545,7 +559,10 @@ impl Cx<'_, '_> {
             SiteOutput::Count => {}
             SiteOutput::Columns { routine, columns } => {
                 self.write_vars(code);
-                self.it.call_routine(self.regs, *routine)?;
+                if let Err(e) = self.it.call_routine(self.regs, *routine) {
+                    self.it.vm.banks[1].rewind(mark);
+                    return Err(e);
+                }
                 for (name, reg) in columns {
                     let value = self.regs[*reg as usize];
                     // A MISSING value leaves its attribute out, as in SELECT
@@ -872,5 +889,16 @@ mod tests {
         let query = "SELECT r.c FROM GRAPH_TABLE (g MATCH (x WHERE ELEMENT_ID(x) = 'a') -> (y) \
                      COLUMNS (ELEMENT_ID(y) AS c)) AS r";
         assert_eq!(run_on(query, true), ["b"]);
+    }
+
+    /// Two borrowed cursors over graph sites, one re-opened for each row of the other, and a
+    /// FULL JOIN that reads the right side again for its unmatched rows.
+    #[test]
+    fn a_full_join_of_two_matches_reads_both_sites() {
+        let query = "SELECT COALESCE(r.c, s.d) AS c \
+                     FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (ELEMENT_ID(x) AS c)) AS r \
+                     FULL JOIN GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (ELEMENT_ID(y) AS d)) AS s \
+                     ON r.c = s.d";
+        assert_eq!(run(query), ["a", "b", "c"]);
     }
 }

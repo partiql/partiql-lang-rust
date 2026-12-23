@@ -1,0 +1,35 @@
+// Graphs stored in a table match per row, laterally, on the bytecode engine.
+'''
+CREATE TABLE graphs;
+INSERT INTO graphs SELECT * FROM exec('echo \'\'{name: "one", g: $graph::{nodes: [{id: a, payload: {w: 1}}, {id: b, payload: {w: 2}}], edges: [{id: e, labels: ["K"], ends: (a -> b)}]}} {name: "two", g: $graph::{nodes: [{id: x}], edges: []}}\'\'') AS t
+'''
+
+{
+  sql: '''
+    SELECT t.name, r.s, r.d, r.w
+    FROM graphs AS t, GRAPH_TABLE (t.g MATCH (s) -[:K]-> (d) COLUMNS (ELEMENT_ID(s) AS s, ELEMENT_ID(d) AS d, d.w AS w)) AS r
+  ''',
+  expect: $bag::[{name: "one", s: "a", d: "b", w: 2}]
+}
+
+{
+  sql: '''
+    SELECT t.name, COUNT(*) AS n FROM graphs AS t, (t.g MATCH (v)) AS m GROUP BY t.name
+  ''',
+  expect: $bag::[{name: "one", n: 2}, {name: "two", n: 1}]
+}
+
+// A match past the default budget of 1,000,000 units stops the query: seven path patterns
+// over ten nodes have 10^7 matches.
+'''
+CREATE TABLE ten;
+INSERT INTO ten SELECT * FROM exec('echo \'\'{g: $graph::{nodes: [{id: n0}, {id: n1}, {id: n2}, {id: n3}, {id: n4}, {id: n5}, {id: n6}, {id: n7}, {id: n8}, {id: n9}], edges: []}}\'\'') AS t
+'''
+
+{
+  sql: '''
+    SELECT COUNT(*) AS n FROM ten AS t,
+      GRAPH_TABLE (t.g MATCH (a), (b), (c), (d), (e), (f), (h) COLUMNS (1 AS k)) AS r
+  ''',
+  expect: { error: "LimitExceeded { limit: 1000000" }
+}

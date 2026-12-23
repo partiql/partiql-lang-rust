@@ -181,8 +181,10 @@ literal (see `docs/graph-queries.md`). Its payloads are always PartiQL-encoded I
 lists and structs included, nests at most 128 levels deep, so a payload has 3 fewer levels
 than a plain field. A payload cannot hold an `$ion::` or `$json::` value, or a time or
 timestamp with more than 6 fractional digits (`node 0's payload has a time with 9 fractional
-digits; the VM keeps 6`). A graph cannot be a top-level value of `read()` and friends. Graph queries (`GRAPH_TABLE`) do not
-run in pqlite yet.
+digits; the VM keeps 6`). A graph cannot be a top-level value of `read()` and friends.
+
+Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. Each query has the
+default budget of 1,000,000 units of graph work; a match past it stops the query with an error.
 
 Tables store graphs, as fields and as whole rows (`INSERT INTO t SELECT VALUE s.g FROM ...`).
 A stored graph holds at most 65,536 nodes, 65,536 edges and 65,536 distinct labels, 1,024

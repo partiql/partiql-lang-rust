@@ -229,21 +229,12 @@ fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Val
                 "the VM's work differs for `{query}` (strict: {strict})"
             );
         }
-        // A graph error has the same text in both engines; the VM words others its own way
-        (Err(e), Err(v)) if is_graph_error(&e[0]) => assert_eq!(
+        (Err(e), Err(v)) if !VM_GAPS.contains(&query) => assert_eq!(
             without_prefix(&e[0]),
             without_prefix(v),
             "the VM's first error differs for `{query}` (strict: {strict})"
         ),
-        (Err(_), Err(_)) => {}
-        // Two gaps of the VM that are not about graphs, so each engine keeps its own answer:
-        // the planner the VM needs (static name resolution) cannot place a name of a
-        // `(g MATCH ...)` row next to another FROM item, and the VM's path step on a FROM
-        // binding finds MISSING with no error in strict mode.
-        (Ok(_), Err(v)) if v.starts_with("Ambiguous reference") => {}
-        // A name the catalog does not have is an error in the VM, and MISSING in partiql-eval
-        (Ok(_), Err(v)) if v.starts_with("unsupported expression: unresolved var") => {}
-        (Err(e), Ok(_)) if strict && e[0].contains("found no value in a value of type") => {}
+        (Err(_), Err(_)) | (Ok(_), Err(_)) | (Err(_), Ok(_)) if VM_GAPS.contains(&query) => {}
         _ => panic!(
             "the engines disagree on `{query}` (strict: {strict}): eval {eval:?}, VM {vm_result:?}"
         ),
@@ -251,12 +242,25 @@ fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Val
     eval
 }
 
-/// Whether `error` is one the graph matcher raises, or the graph planning both engines share.
-fn is_graph_error(error: &str) -> bool {
-    ["max_graph_bindings", "graph pattern join", "invalid graph"]
-        .iter()
-        .any(|text| error.contains(text))
-}
+/// Queries where each engine keeps its own answer, because of VM gaps that are not about
+/// graphs. The planner the VM needs (static name resolution) cannot place a name of a
+/// `(g MATCH ...)` row next to another FROM item, so the VM reports an ambiguous reference. A
+/// name the catalog does not have is an error in the VM and MISSING in partiql-eval. In strict
+/// mode the VM's path step on a FROM binding finds MISSING with no error, and the VM words the
+/// type error of an aggregate its own way.
+const VM_GAPS: &[&str] = &[
+    "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') \
+     -[e:Transfer]->{1,1} (b) COLUMNS (SUM(e.\"date\") AS s)) AS r",
+    "SELECT e.amount AS amount FROM << {'min': 10000000} >> AS t, \
+     (g MATCH (x) -[e:Transfer WHERE e.amount >= t.\"min\"]-> (y))",
+    "SELECT x.owner AS o FROM << {'o': 'Scott'} >> AS t, (g MATCH (x:Account) WHERE x.owner = t.o)",
+    "SELECT x.owner AS owner FROM << {'o': 'Scott'} >> AS t, \
+     (g MATCH (x:Account WHERE x.owner = t.o))",
+    "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') COLUMNS (y.name AS n)) AS r",
+    "SELECT e.since AS s FROM (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c))",
+    "SELECT r.a FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') COLUMNS (a.owner AS o)) AS r",
+    "SELECT x.owner AS o, x.nope AS n FROM (g MATCH (x:Account WHERE x.owner = 'Jay'))",
+];
 
 /// An error's text after the prefix of its kind, which the engines write differently.
 fn without_prefix(error: &str) -> String {

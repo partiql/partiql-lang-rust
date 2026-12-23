@@ -32,6 +32,7 @@ thiserror = "1"
 regex = "1"
 regex-syntax = "0.8"
 rustc-hash = "2"
+unicase = "2"
 delegate = "0.13"
 # Decodes Ion literals (variants); the same pin as partiql-extension-ion
 ion-rs = "=1.0.0-rc.11"
