@@ -50,6 +50,10 @@ pub(crate) fn step<'a>(
         },
         AggFunc::Min | AggFunc::Max => Some(match accum {
             ValueRef::Missing => input,
+            // Comparing the input with the result so far would reach a value of type JSON
+            accum if compare::contains_json(&input) || compare::contains_json(&accum) => {
+                return Err(compare::comparison_refused())
+            }
             accum => {
                 let keep = match func {
                     AggFunc::Min => Ordering::Less,

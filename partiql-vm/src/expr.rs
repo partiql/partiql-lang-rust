@@ -6,8 +6,7 @@ use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::overlaps;
 use crate::value::{variant, ValueOwned, ValueRef};
 use partiql_json::{feature, JsonError};
-use partiql_json_item::JsonBuilder;
-use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, ValueExpr, VarRefType};
+use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, Type, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
@@ -1567,7 +1566,7 @@ impl Program {
                 let av = regs[*a as usize];
                 let bv = regs[*b as usize];
                 if matches!(av, ValueRef::Json(_)) || matches!(bv, ValueRef::Json(_)) {
-                    regs[*dst as usize] = undefined_on_json("concat", *strict)?;
+                    regs[*dst as usize] = undefined_on_json("||", *strict)?;
                 // Null/Missing propagation
                 } else if matches!(av, ValueRef::Null | ValueRef::Missing)
                     || matches!(bv, ValueRef::Null | ValueRef::Missing)
@@ -1597,7 +1596,7 @@ impl Program {
                 let coll = regs[*collection as usize];
                 // A value of type JSON on the right is not iterated, as PLK has no overload for it
                 if matches!(coll, ValueRef::Json(_)) {
-                    regs[*dst as usize] = undefined_on_json("in_collection", *strict)?;
+                    regs[*dst as usize] = undefined_on_json("IN", *strict)?;
                 // Null/Missing propagation for value
                 } else if matches!(val, ValueRef::Null | ValueRef::Missing) {
                     regs[*dst as usize] = ValueRef::Null;
@@ -1753,22 +1752,39 @@ impl Program {
                 to,
                 strict,
             } => {
-                // PLK 1.9.0 has no cast from JSON to any type: UNDEFINED_CAST, MISSING in permissive mode
-                if matches!(regs[*src as usize], ValueRef::Json(_)) {
-                    if *strict {
-                        return Err(EngineError::Json(JsonError::undefined_cast(
-                            cast::type_name(to),
-                        )));
+                // RFC 0107's CAST table: only a value of type JSON casts to JSON, unchanged, and a value of type
+                // JSON casts to nothing else. Any other cast into or out of JSON is UNDEFINED_CAST, MISSING in
+                // permissive mode. An Ion value to JSON has no mapping yet: FEATURE_NOT_SUPPORTED, fatal.
+                let value = regs[*src as usize];
+                let json_target = **to == Type::JsonType;
+                match (value, json_target) {
+                    (ValueRef::Null | ValueRef::Missing | ValueRef::Json(_), true) => {
+                        regs[*dst as usize] = value;
+                        return Ok(());
                     }
-                    regs[*dst as usize] = ValueRef::Missing;
-                    return Ok(());
+                    (ValueRef::Variant(..), true) => {
+                        return Err(EngineError::Json(JsonError::not_supported(
+                            feature::CAST_ION_TO_JSON,
+                        )))
+                    }
+                    (_, true) | (ValueRef::Json(_), false) => {
+                        if *strict {
+                            return Err(EngineError::Json(JsonError::undefined_cast(
+                                compare::type_name(&value),
+                                to.name(),
+                            )));
+                        }
+                        regs[*dst as usize] = ValueRef::Missing;
+                        return Ok(());
+                    }
+                    _ => {}
                 }
                 regs[*dst as usize] = match cast::cast(regs[*src as usize], to, arena) {
                     Ok(v) => v,
                     Err(why) if *strict => {
                         return Err(EngineError::TypeError(format!(
                             "CAST to {}: {why}",
-                            cast::type_name(to)
+                            to.name()
                         )))
                     }
                     Err(_) => ValueRef::Missing,
@@ -3318,12 +3334,6 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                             "MISSING"
                         }
                     ))),
-                    // Lowering knew the operand has type JSON, so the cast is UNDEFINED_CAST on every row, an SQL
-                    // NULL included, and the operand isn't evaluated: cast an SQL/JSON null instead.
-                    _ if cast.json_input => Ok(Expr::Cast(
-                        Expr::Literal(ValueOwned::Json(json_null_node())).into(),
-                        cast.as_type.clone(),
-                    )),
                     _ => Ok(Expr::Cast(
                         self.lower_expr(&cast.expr)?.into(),
                         cast.as_type.clone(),
@@ -3477,34 +3487,27 @@ fn datetime_value(value: &partiql_value::DateTime) -> Option<ValueOwned> {
     })
 }
 
-/// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
-/// the result even next to an unknown; otherwise an unknown makes NULL, a mismatch MISSING.
-/// The node of an SQL/JSON null.
-fn json_null_node() -> Box<[u8]> {
-    let mut b = JsonBuilder::new();
-    match b.null().and_then(|()| b.finish()) {
-        Ok(item) => item.view().as_bytes().into(),
-        // Not reached: one null is a whole item.
-        Err(_) => Box::default(),
-    }
-}
-
-/// A path step on a value of type JSON: SQL:2023's simplified accessor (§6.36), which PLK 1.9.0 doesn't implement.
-/// It is a fatal FEATURE_NOT_SUPPORTED in both modes, as in PLK (`JsonValues.rejectPathStep`) and partiql-eval.
+/// A path step on a value of type JSON: SQL:2023's simplified accessor (§6.36), which partiql-lang-kotlin 1.9.0
+/// doesn't implement. It is a fatal FEATURE_NOT_SUPPORTED in both modes, as in partiql-lang-kotlin
+/// (`JsonValues.rejectPathStep`) and partiql-eval.
 fn path_step_on_json() -> EngineError {
     EngineError::Json(JsonError::not_supported(feature::PATH_STEP))
 }
 
-/// PLK 1.9.0's `function` has no overload for an operand of type JSON: FUNCTION_TYPE_MISMATCH, an error in strict
-/// mode and MISSING in permissive mode, before any NULL or MISSING rule.
-fn undefined_on_json<'a>(function: &'static str, strict: bool) -> Result<ValueRef<'a>> {
+/// `operator`, as written, doesn't take an operand of type JSON: FUNCTION_TYPE_MISMATCH, an error in strict mode and
+/// MISSING in permissive mode, before any NULL or MISSING rule, as partiql-lang-kotlin 1.9.0's dispatch gives.
+fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRef<'a>> {
     if strict {
-        Err(EngineError::Json(JsonError::undefined_function(function)))
+        Err(EngineError::Json(JsonError::operator_type_mismatch(
+            operator,
+        )))
     } else {
         Ok(ValueRef::Missing)
     }
 }
 
+/// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
+/// the result even next to an unknown; otherwise an unknown makes NULL, a mismatch MISSING.
 fn logic<'a>(a: ValueRef<'a>, b: ValueRef<'a>, dominant: bool) -> ValueRef<'a> {
     let logical =
         |v: &ValueRef<'_>| matches!(v, ValueRef::Null | ValueRef::Missing | ValueRef::Bool(_));
@@ -3584,6 +3587,8 @@ impl ValueOperands {
             Some(ops)
         };
         match *inst {
+            // A CAST to JSON reads an Ion value as it is, since RFC 0107 has no mapping for it yet
+            Inst::CastValue { ref to, .. } if **to == Type::JsonType => None,
             Inst::AddDynamic { dst, a, b, .. }
             | Inst::SubDynamic { dst, a, b, .. }
             | Inst::ModDynamic { dst, a, b, .. }

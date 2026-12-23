@@ -453,11 +453,9 @@ pub struct PartiQLVM {
 /// reader, `JSON_VALUE ... RETURNING TIMESTAMP` of a TIME, needs today's date.
 fn query_clock(exec_context: &ExecutionContext) -> Result<Option<partiql_value::DateTime>> {
     match exec_context.now() {
-        Some(now) if crate::json::clock_date(now) == ClockDate::NoDate => {
-            Err(EngineError::TypeError(
-                "the query clock must be a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE".to_string(),
-            ))
-        }
+        Some(now) if ClockDate::from(now) == ClockDate::NoDate => Err(EngineError::TypeError(
+            "the query clock must be a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE".to_string(),
+        )),
         now => Ok(now.cloned()),
     }
 }
@@ -731,7 +729,12 @@ impl<'vm> QueryIterator<'vm> {
             Ok(Exit::Yield) => Some(Err(EngineError::IllegalState(
                 "GraphYield outside a graph routine".to_string(),
             ))),
-            Err(e) => Some(Err(e)),
+            // An error stops the query: the instruction that failed wrote no result, so reading on would use the
+            // previous row's, and could give a row that a refused comparison should have blocked
+            Err(e) => {
+                self.vm.halted = true;
+                Some(Err(e))
+            }
         }
     }
 
@@ -1162,8 +1165,10 @@ impl<'vm> QueryIterator<'vm> {
                             ))))
                         }
                     };
-                    if !sorter.sort() {
-                        self.vm.ip = *eof_target as usize;
+                    match sorter.sort() {
+                        Ok(true) => {}
+                        Ok(false) => self.vm.ip = *eof_target as usize,
+                        Err(e) => return Some(Err(e)),
                     }
                 }
 

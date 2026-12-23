@@ -111,7 +111,7 @@ mod walk;
 pub use builder::JsonBuilder;
 pub use error::{BuildError, TapeError};
 pub use item::{ItemElements, ItemMembers, JsonItem};
-pub use scalar::{JsonDate, JsonDecimal, JsonKind, JsonScalar, JsonTime};
+pub use scalar::{ClockDate, JsonDate, JsonDecimal, JsonKind, JsonScalar, JsonTime};
 pub use view::{Elements, JsonView, Members};
 
 /// The version byte at the start of a stored tape.

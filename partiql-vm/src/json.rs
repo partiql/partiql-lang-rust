@@ -426,25 +426,5 @@ fn cast_value<'a>(
 /// Today's date in UTC from a clock, for a TIME that `RETURNING TIMESTAMP` casts. A clock that holds no date, or
 /// whose date in UTC is out of range, is an internal error ([`today_utc`]).
 pub(crate) fn today(now: &partiql_value::DateTime) -> std::result::Result<JsonDate, JsonError> {
-    today_utc(clock_date(now))
-}
-
-/// The UTC date of a clock. A TIMESTAMP WITH TIME ZONE is converted with `checked_to_offset`, so a clock at the
-/// edge of the supported range is an error, not a panic.
-pub(crate) fn clock_date(now: &partiql_value::DateTime) -> ClockDate {
-    use partiql_value::DateTime as D;
-    let date = match now {
-        D::TimestampWithTz(ts) => match ts.checked_to_offset(time::UtcOffset::UTC) {
-            Some(utc) => utc.date(),
-            None => return ClockDate::OutOfRange,
-        },
-        D::Timestamp(ts) => ts.date(),
-        D::Date(d) => *d,
-        _ => return ClockDate::NoDate,
-    };
-    ClockDate::Date {
-        year: date.year(),
-        month: u8::from(date.month()),
-        day: date.day(),
-    }
+    today_utc(ClockDate::from(now))
 }

@@ -1,3 +1,4 @@
+use partiql_json_item::ClockDate;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -26,6 +27,28 @@ pub enum DateTime {
     TimeWithTz(time::Time, time::UtcOffset),
     Timestamp(time::PrimitiveDateTime),
     TimestampWithTz(time::OffsetDateTime),
+}
+
+/// Today's date in UTC by this clock, for a TIME that `JSON_VALUE ... RETURNING TIMESTAMP` casts (EXPERIMENTAL).
+/// A TIMESTAMP WITH TIME ZONE is converted with `checked_to_offset`, so a clock at the edge of the supported range
+/// is [`ClockDate::OutOfRange`], not a panic. A TIME has no date.
+impl From<&DateTime> for ClockDate {
+    fn from(now: &DateTime) -> Self {
+        let date = match now {
+            DateTime::TimestampWithTz(ts) => match ts.checked_to_offset(UtcOffset::UTC) {
+                Some(utc) => utc.date(),
+                None => return ClockDate::OutOfRange,
+            },
+            DateTime::Timestamp(ts) => ts.date(),
+            DateTime::Date(d) => *d,
+            _ => return ClockDate::NoDate,
+        };
+        ClockDate::Date {
+            year: date.year(),
+            month: u8::from(date.month()),
+            day: date.day(),
+        }
+    }
 }
 
 impl DateTime {
@@ -215,6 +238,39 @@ impl Ord for DateTime {
 mod tests {
     use super::*;
     use std::collections::hash_map::DefaultHasher;
+
+    // A clock's date in UTC: converted with `checked_to_offset`, so the edge of the range is not a panic.
+    #[test]
+    fn clock_dates() {
+        let month = |m| NonZeroU8::new(m).expect("a month");
+        let zoned = |y, m, d, h, offset| {
+            DateTime::from_ymdhms_nano_offset_minutes(y, month(m), d, h, 30, 0, 0, Some(offset))
+        };
+        assert_eq!(
+            ClockDate::from(&zoned(2024, 3, 15, 23, -120)),
+            ClockDate::Date {
+                year: 2024,
+                month: 3,
+                day: 16
+            }
+        );
+        assert_eq!(
+            ClockDate::from(&zoned(9999, 12, 31, 23, -60)),
+            ClockDate::OutOfRange
+        );
+        assert_eq!(
+            ClockDate::from(&DateTime::from_hms(1, 2, 3)),
+            ClockDate::NoDate
+        );
+        assert_eq!(
+            ClockDate::from(&DateTime::from_ymd(2000, month(1), 2)),
+            ClockDate::Date {
+                year: 2000,
+                month: 1,
+                day: 2
+            }
+        );
+    }
 
     fn hash_of(d: &DateTime) -> u64 {
         let mut h = DefaultHasher::new();

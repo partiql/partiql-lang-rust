@@ -273,12 +273,12 @@ eval/primitives/json/parse.ion	json scalar MISSING	permissive	success	fail	-	-	f
 eval/primitives/json/parse.ion	json scalar MISSING	strict	success	fail	-	-	fail	fail	-
 eval/primitives/json/parse.ion	json scalar Infinity is not accepted	permissive	success	fail	-	-	fail	fail	-
 eval/primitives/json/parse.ion	json scalar Infinity is not accepted	strict	fail	pass	FUNCTION_NOT_FOUND	compile	fail	fail	plk-lacks-feature
-eval/primitives/json/parse.ion	json cast JSON to JSON	permissive	success	fail	-	-	fail	fail	-
-eval/primitives/json/parse.ion	json cast JSON to JSON	strict	success	fail	-	-	fail	fail	-
-eval/primitives/json/parse.ion	json cast NULL to JSON	permissive	success	fail	-	-	fail	fail	-
-eval/primitives/json/parse.ion	json cast NULL to JSON	strict	success	fail	-	-	fail	fail	-
-eval/primitives/json/parse.ion	json cast an input whose type is not known to JSON	permissive	success	fail	-	-	fail	fail	-
-eval/primitives/json/parse.ion	json cast an input whose type is not known to JSON	strict	fail	pass	INTERNAL_ERROR	compile	fail	fail	plk-cast-bug
+eval/primitives/json/parse.ion	json cast JSON to JSON	permissive	success	fail	-	-	pass	pass	plr-rfc
+eval/primitives/json/parse.ion	json cast JSON to JSON	strict	success	fail	-	-	pass	pass	plr-rfc
+eval/primitives/json/parse.ion	json cast NULL to JSON	permissive	success	fail	-	-	pass	pass	plr-rfc
+eval/primitives/json/parse.ion	json cast NULL to JSON	strict	success	fail	-	-	pass	pass	plr-rfc
+eval/primitives/json/parse.ion	json cast an input whose type is not known to JSON	permissive	success	fail	-	-	pass	pass	plr-rfc
+eval/primitives/json/parse.ion	json cast an input whose type is not known to JSON	strict	fail	pass	INTERNAL_ERROR	compile	pass	pass	plk-cast-bug,plr-rfc
 eval/primitives/json/query-operators.ion	json value from a string input	permissive	success	pass	-	-	pass	pass	target
 eval/primitives/json/query-operators.ion	json value from a string input	strict	success	pass	-	-	pass	pass	target
 eval/primitives/json/query-operators.ion	json value returns a STRING by default	permissive	success	pass	-	-	pass	pass	target
@@ -470,7 +470,7 @@ fail/static-analysis/primitives/json.ion	json static analysis JSON_SCALAR reject
 fail/static-analysis/primitives/json.ion	json static analysis JSON_VALUE rejects an INT	-	static-fail	not-run	-	-	pass	pass	plr-accidental
 fail/static-analysis/primitives/json.ion	json static analysis is_valid_json rejects an INT	-	static-fail	not-run	-	-	pass	pass	plr-accidental
 fail/static-analysis/primitives/json.ion	json static analysis CAST rejects a STRING to JSON	-	static-fail	not-run	-	-	pass	pass	plr-accidental
-fail/static-analysis/primitives/json.ion	json static analysis CAST rejects JSON to STRING	-	static-fail	not-run	-	-	fail	fail	plk-parity-drop
+fail/static-analysis/primitives/json.ion	json static analysis CAST rejects JSON to STRING	-	static-fail	not-run	-	-	pass	pass	plr-rfc
 fail/static-analysis/primitives/json.ion	json static analysis COALESCE rejects JSON with a STRING	-	static-fail	not-run	-	-	fail	fail	plk-parity-drop
 fail/static-analysis/primitives/json.ion	json static analysis CASE rejects JSON with a STRING	-	static-fail	not-run	-	-	fail	fail	plk-parity-drop
 fail/static-analysis/primitives/json.ion	json static analysis NULLIF rejects JSON with a STRING	-	static-fail	not-run	-	-	fail	fail	plk-parity-drop

@@ -5,7 +5,8 @@
 use std::borrow::Cow;
 
 use partiql_json_item::{
-    BuildError, JsonBuilder, JsonDate, JsonItem, JsonKind, JsonScalar, JsonTime, JsonView,
+    BuildError, ClockDate, JsonBuilder, JsonDate, JsonItem, JsonKind, JsonScalar, JsonTime,
+    JsonView,
 };
 
 use super::{IntWidth, JsonExistsOn, JsonQueryOn, JsonQuotes, JsonWrapper};
@@ -184,19 +185,6 @@ pub const UNUSED_DATE: JsonDate = JsonDate {
     day: 1,
 };
 
-/// What an engine's query clock gives for today's date in UTC. Each engine reads its own clock type, and
-/// [`today_utc`] turns this into the date both engines pass, with the same errors. EXPERIMENTAL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ClockDate {
-    /// The clock's date in UTC.
-    Date { year: i32, month: u8, day: u8 },
-    /// The clock holds no date, such as a TIME.
-    NoDate,
-    /// The clock's date in UTC is outside the range the engine's datetime type holds.
-    OutOfRange,
-}
-
 /// Today's date in UTC for a TIME that `RETURNING TIMESTAMP` casts, from the query clock. A clock with no date,
 /// and a date out of range, including a year an SQL/JSON item can't hold, are INTERNAL_ERROR: the clock is the
 /// host's, never the query's. EXPERIMENTAL.
@@ -209,6 +197,7 @@ pub fn today_utc(clock: ClockDate) -> Result<JsonDate, JsonError> {
         }),
         ClockDate::NoDate => Err(JsonError::internal("the query clock holds no date")),
         ClockDate::OutOfRange => Err(clock_out_of_range()),
+        _ => Err(JsonError::internal("a query clock of an unknown kind")),
     }
 }
 

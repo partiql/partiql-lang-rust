@@ -78,8 +78,13 @@ pub enum ScanSourceType {
     /// Access by column index (zero-based)
     ColumnIndex(usize),
     /// Access by field name, matched as [`field_matches`] does. The first field of a row that matches is the one
-    /// read. A row without the field, or that is no tuple, gives MISSING. For a row that
-    /// is NULL, the source also calls `RegisterWriter::mark_null_row`.
+    /// read. The VM pushes a key step on a scanned row, such as `t.a` in `SELECT t.a FROM tbl AS t`, into the
+    /// reader, so the reader takes the step. A row without the field, or that is no tuple, gives MISSING, as the
+    /// VM's own key step does. For a row that is NULL, the source also calls `RegisterWriter::mark_null_row`. On a
+    /// row of type JSON it must refuse the step, with
+    /// `EngineError::Json(JsonError::not_supported(partiql_json::feature::PATH_STEP))`, fatal in both modes, as
+    /// the VM's key step and partiql-lang-kotlin 1.9.0 do (EXPERIMENTAL). The VM doesn't check the row itself,
+    /// so that a pushed-down field read costs nothing extra.
     FieldPath(BindingsName<'static>),
     /// Return the entire row/value as-is
     WholeValue,
