@@ -343,8 +343,9 @@ fn not_supported(feature: &'static str) -> Fail {
     Fail::Raise(JsonError::FeatureNotSupported { feature })
 }
 
-/// A builder error for an item this module builds. The tape cap and the depth cap are limits, and a DECIMAL past
-/// the tape's 1,000 digits, which PLK holds, is not supported.
+/// A builder error for an item this module builds. The tape cap and the depth cap are limits. A DECIMAL past the
+/// tape's 1,000 digits, or a datetime outside the tape's range, such as a time zone offset past 18 hours, is not
+/// supported.
 fn build_error(e: BuildError) -> Fail {
     Fail::Raise(match e {
         BuildError::TapeSize { max } => JsonError::JsonLimitExceeded {
@@ -357,6 +358,9 @@ fn build_error(e: BuildError) -> Fail {
         },
         BuildError::DecimalSize { .. } => JsonError::FeatureNotSupported {
             feature: "a DECIMAL of more than 1,000 digits or scale in an SQL/JSON item",
+        },
+        BuildError::Datetime(_) => JsonError::FeatureNotSupported {
+            feature: "a datetime or a time zone offset that an SQL/JSON item can't hold",
         },
         other => JsonError::internal(format!(
             "an SQL/JSON query operator made an invalid builder call: {other}"

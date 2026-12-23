@@ -3,7 +3,8 @@
 //!
 //! serde_json accepts exactly when this parser does, with unique keys off. The known differences are skipped:
 //! a lone surrogate, nesting deeper than 128 (serde_json's limit), a number out of range for a double, and a
-//! limit such as a number of more than 1,000 characters.
+//! limit such as a number of more than 1,000 characters. So is an object with serde_json's own key for a number,
+//! which it reads as a number, not as an object ([`NUMBER_KEY`]).
 //!
 //! When the text has no repeated key, the two values must also match: the same structure and order (serde_json's
 //! `preserve_order`), the same strings, and the same numbers, compared on the number's text
@@ -16,6 +17,10 @@ use serde_json::Value;
 
 const MAX_INPUT: usize = 4096;
 
+/// With `arbitrary_precision`, serde_json carries a number through serde as an object with this one key, so it reads
+/// such an object in the text as a number, or refuses it.
+const NUMBER_KEY: &str = "$serde_json::private::Number";
+
 fuzz_target!(|data: &[u8]| {
     if data.len() > MAX_INPUT {
         return;
@@ -25,6 +30,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let ours = parse(text, false);
     let theirs: Result<Value, _> = serde_json::from_str(text);
+    if ours.as_ref().is_ok_and(|item| has_number_key(item.view())) {
+        return;
+    }
     match (&ours, &theirs) {
         (Ok(item), Ok(value)) => {
             if parse(text, true).is_ok() {
@@ -39,6 +47,15 @@ fuzz_target!(|data: &[u8]| {
         (Err(e), Ok(_)) => panic!("only PartiQL refuses {text:?}: {e}"),
     }
 });
+
+/// Whether an object at any depth has [`NUMBER_KEY`], however the text spells it.
+fn has_number_key(v: JsonView<'_>) -> bool {
+    match v.kind() {
+        JsonKind::Array => v.elements().any(has_number_key),
+        JsonKind::Object => v.members().any(|(k, e)| k == NUMBER_KEY || has_number_key(e)),
+        _ => false,
+    }
+}
 
 /// The cases where this parser refuses valid JSON text on purpose.
 fn known_difference(e: &JsonError) -> bool {

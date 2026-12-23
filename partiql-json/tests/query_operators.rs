@@ -13,7 +13,7 @@ use partiql_json::ops::{
 };
 use partiql_json::path::{compile, PathLimits};
 use partiql_json::{JsonError, JsonErrorCode};
-use partiql_json_item::{JsonDate, JsonItem};
+use partiql_json_item::{JsonDate, JsonItem, JsonTime};
 
 const DOC: &str = r#"{"id": 7, "customer": {"name": "Bob", "Tier": "gold"},
     "items": [{"sku": "A1", "price": 10.5}, {"sku": "B2", "price": 4}], "note": null}"#;
@@ -805,6 +805,43 @@ fn passing_scalars_keep_their_sql_type() {
         )),
         "2147483648"
     );
+    // A time zone offset past 18 hours is FEATURE_NOT_SUPPORTED, as an item can't hold it.
+    let (date, time) = (
+        JsonDate {
+            year: 2024,
+            month: 1,
+            day: 27,
+        },
+        JsonTime {
+            hour: 1,
+            minute: 2,
+            second: 3,
+            nanosecond: 0,
+        },
+    );
+    for (minutes, time_type, timestamp_type) in [
+        (1_080, "time with time zone", "timestamp with time zone"),
+        (-1_080, "time with time zone", "timestamp with time zone"),
+        (
+            1_081,
+            "error FEATURE_NOT_SUPPORTED",
+            "error FEATURE_NOT_SUPPORTED",
+        ),
+        (
+            -1_081,
+            "error FEATURE_NOT_SUPPORTED",
+            "error FEATURE_NOT_SUPPORTED",
+        ),
+    ] {
+        let t = SqlIn::Time(time, Some(minutes));
+        assert_eq!(typed(t, PassingSpec::default()), time_type, "{minutes}");
+        let ts = SqlIn::Timestamp(date, time, Some(minutes));
+        assert_eq!(
+            typed(ts, PassingSpec::default()),
+            timestamp_type,
+            "{minutes}"
+        );
+    }
     // Infinity and NaN are FEATURE_NOT_SUPPORTED.
     for d in [f64::INFINITY, f64::NAN] {
         assert_eq!(

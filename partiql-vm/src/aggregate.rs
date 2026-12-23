@@ -10,7 +10,7 @@
 //! - With no input, COUNT is 0 and the others are NULL.
 
 use crate::arena::Arena;
-use crate::compare;
+use crate::compare::{self, type_name};
 use crate::error::{EngineError, Result};
 use crate::expr::AggFunc;
 use crate::value::{variant, ValueRef};
@@ -74,8 +74,9 @@ pub(crate) fn step<'a>(
     match taken {
         Some(value) => Ok(value),
         None if strict => Err(EngineError::TypeError(format!(
-            "{} cannot aggregate {input:?}",
-            name(func)
+            "{} cannot aggregate a value of type {}",
+            name(func),
+            type_name(&input)
         ))),
         None => Ok(INVALID),
     }
@@ -130,7 +131,8 @@ pub(crate) fn over_collection<'a>(
         ValueRef::Missing => return Ok(ValueRef::Missing),
         other if strict => {
             return Err(EngineError::TypeError(format!(
-                "{func:?} of a value that is no collection: {other:?}"
+                "{func:?} of a value that is no collection: {}",
+                type_name(&other)
             )))
         }
         _ => return Ok(ValueRef::Missing),

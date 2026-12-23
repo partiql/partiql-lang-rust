@@ -106,6 +106,16 @@ java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.path.PlkEvalOracl
 python3 build_eval_golden.py /tmp/cases.hex /tmp/answers.hex > ../data/methods_golden.tsv
 ```
 
+`../data/computed_golden.tsv` is the same for strings the path computes: 3,000 pairs from `gen_computed.py`. A
+`.keyvalue()` key, a `.type()` name or a `.string()` result goes to `starts with`, a comparison or another item
+method. The other two files have such paths too, but `starts with` was never true there on a computed string:
+
+```sh
+python3 gen_computed.py > /tmp/cases.hex
+java -cp "/tmp/oracle:$CP" org.partiql.spi.internal.value.json.path.PlkEvalOracle < /tmp/cases.hex > /tmp/answers.hex
+python3 build_eval_golden.py /tmp/cases.hex /tmp/answers.hex > ../data/computed_golden.tsv
+```
+
 # The cast oracle
 
 `../data/cast_golden.tsv` holds 13,442 casts and the answer of PLK 1.9.0's `JsonValueCast.cast`, the cast of
