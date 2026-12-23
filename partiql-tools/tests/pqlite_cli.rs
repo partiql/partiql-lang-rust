@@ -137,6 +137,32 @@ fn read_preserves_null_fields() {
     );
 }
 
+/// An unquoted name reads a field of any case, and a quoted one only its own. The first of two fields
+/// that match is read, as from a whole row.
+#[test]
+fn a_field_name_keeps_its_case_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("case.json"),
+        r#"{"Id": 1} {"id": 2, "ID": 3} {"x": 0, "id": 4, "id": 5}"#,
+    )
+    .unwrap();
+    for (query, expected) in [
+        ("SELECT VALUE t.id FROM read('case.json') t", "[1, 2, 4]"),
+        ("SELECT VALUE t.ID FROM read('case.json') t", "[1, 2, 4]"),
+        (
+            "SELECT t.\"id\" AS i FROM read('case.json') t",
+            "[{}, {i: 2}, {i: 4}]",
+        ),
+        (
+            "SELECT t.\"ID\" AS i, t.id AS j FROM read('case.json') t",
+            "[{j: 1}, {i: 3, j: 2}, {j: 4}]",
+        ),
+    ] {
+        assert_exec_ion(dir.path(), query, &format!("{{rows: $bag::{expected}}}"));
+    }
+}
+
 #[test]
 fn plain_select_via_exec_needs_no_db_and_creates_no_file() {
     // Run from inside a temp dir so we can assert nothing was written there.

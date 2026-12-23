@@ -15,8 +15,8 @@ use partiql_parser::Parser;
 use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
 use partiql_value::{Bag, BindingsName, List, Tuple, Value};
 use partiql_vm::source::{
-    BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
-    RegisterWriter, ScanLayout, ScanSource, ScanSourceType, ValueWriter,
+    field_matches, BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata,
+    PhysicalType, RegisterWriter, ScanLayout, ScanSource, ScanSourceType, ValueWriter,
 };
 use partiql_vm::value::{RegisterReader, RowShape, Shape, ValueType, ValueView, VmGraph};
 use partiql_vm::EvaluationMode;
@@ -63,7 +63,10 @@ fn ion_to_rows(ion_text: &str) -> Vec<Value> {
 
 enum SlotMapping {
     WholeValue(u16),
-    Field { name: String, slot: u16 },
+    Field {
+        name: BindingsName<'static>,
+        slot: u16,
+    },
 }
 
 struct InMemorySource {
@@ -119,7 +122,7 @@ impl DataSource for InMemorySource {
                     let field_value = match row {
                         Value::Tuple(t) => t
                             .pairs()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                            .find(|(k, _)| field_matches(name, k))
                             .map(|(_, v)| v.clone())
                             .unwrap_or(Value::Missing),
                         _ => Value::Missing,
@@ -267,8 +270,8 @@ impl DataSourceMetadata for SchemalessMetadata {
         BufferStability::UntilNext
     }
 
-    fn resolve(&self, field_name: &str) -> Option<ScanSource> {
-        Some(ScanSource::field(field_name, PhysicalType::Dynamic))
+    fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
+        Some(ScanSource::field(field, PhysicalType::Dynamic))
     }
 
     fn is_collection(&self) -> bool {

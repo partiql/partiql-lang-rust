@@ -3555,7 +3555,7 @@ fn like_to_re_pattern(like_expr: &str, escape: &str) -> String {
     pattern
 }
 
-fn bindings_name_to_string(name: &BindingsName<'_>) -> String {
+pub(crate) fn bindings_name_to_string(name: &BindingsName<'_>) -> String {
     match name {
         BindingsName::CaseSensitive(s) => s.to_string(),
         BindingsName::CaseInsensitive(s) => s.to_string(),

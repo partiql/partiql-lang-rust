@@ -218,7 +218,12 @@ impl fmt::Display for CompiledPlan {
                             write!(f, "slot {} ← WholeValue", proj.target_slot)?;
                         }
                         crate::source::ScanSourceType::FieldPath(name) => {
-                            write!(f, "slot {} ← Field(\"{}\")", proj.target_slot, name)?;
+                            write!(
+                                f,
+                                "slot {} ← Field({})",
+                                proj.target_slot,
+                                crate::expr::bindings_name_to_string(name)
+                            )?;
                         }
                         crate::source::ScanSourceType::ColumnIndex(idx) => {
                             write!(f, "slot {} ← Column({})", proj.target_slot, idx)?;
@@ -237,7 +242,12 @@ impl fmt::Display for CompiledPlan {
                             write!(f, "slot {} ← WholeValue", proj.target_slot)?;
                         }
                         crate::source::ScanSourceType::FieldPath(name) => {
-                            write!(f, "slot {} ← Field(\"{}\")", proj.target_slot, name)?;
+                            write!(
+                                f,
+                                "slot {} ← Field({})",
+                                proj.target_slot,
+                                crate::expr::bindings_name_to_string(name)
+                            )?;
                         }
                         crate::source::ScanSourceType::ColumnIndex(idx) => {
                             write!(f, "slot {} ← Column({})", proj.target_slot, idx)?;

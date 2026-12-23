@@ -12,8 +12,8 @@ use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
 use crate::expr::GraphCallScope;
 use crate::expr::{
-    global_ref, lit_to_value, AggFunc, Coercion, Expr, LogicalExprCompiler, LoweredGlobals,
-    LoweredSubqueries, SlotResolver,
+    bindings_name_to_string, global_ref, lit_to_value, AggFunc, Coercion, Expr,
+    LogicalExprCompiler, LoweredGlobals, LoweredSubqueries, SlotResolver,
 };
 use crate::field_resolver::{CompileContext, ExprFieldExtractor};
 use crate::graph_match::SeedHint;
@@ -22,7 +22,8 @@ use crate::plan::{
     SorterMetadata, TableFnScanMetadata,
 };
 use crate::source::{
-    DataSourceHandle, ScanLayout, ScanProjection, ScanSource, ScanSourceType, TableFunctionHandle,
+    field_matches, DataSourceHandle, ScanLayout, ScanProjection, ScanSource, ScanSourceType,
+    TableFunctionHandle,
 };
 use crate::value::{variant, FieldName, FieldShape, PhysicalType, RowShape, Shape, ValueOwned};
 use partiql_graph::kernel::KernelHint;
@@ -1376,6 +1377,7 @@ impl<'a> Lowerer<'a> {
             at_slot: None,
             table_name: None,
             column_slots,
+            field_slots: vec![],
             row_present: None,
             group_output: true,
         });
@@ -1750,6 +1752,7 @@ impl<'a> Lowerer<'a> {
             at_slot: None,
             table_name: None,
             column_slots,
+            field_slots: vec![],
             row_present: None,
             group_output: true,
         });
@@ -1997,11 +2000,21 @@ fn pushdown(
     table_name: Option<String>,
     ctx: &CompileContext,
     strict: bool,
-    resolve: impl Fn(&str) -> Option<ScanSource>,
+    resolve: impl Fn(&BindingsName<'_>) -> Option<ScanSource>,
 ) -> (PipelineSlotResolver, ScanLayout) {
     let requests = ctx.requests_for_alias(&scan.as_key, table_name.as_deref());
-    let whole_value =
-        requests.is_empty() || ctx.needs_whole_value(&scan.as_key, table_name.as_deref());
+    // Two names that differ only in case, such as `t.a` and `t."A"`, may read the same field of a row,
+    // which a source loads into one register
+    let clash = |i: usize, name: &BindingsName<'_>| {
+        let name = bindings_name_to_string(name);
+        let any_case = BindingsName::CaseInsensitive(name.into());
+        requests[..i]
+            .iter()
+            .any(|r| field_matches(&any_case, &bindings_name_to_string(&r.field)))
+    };
+    let whole_value = requests.is_empty()
+        || ctx.needs_whole_value(&scan.as_key, table_name.as_deref())
+        || requests.iter().enumerate().any(|(i, r)| clash(i, &r.field));
     let mut binding = PipelineSlotResolver {
         base_row_slot: None,
         scan_alias: scan.as_key.clone(),
@@ -2009,13 +2022,14 @@ fn pushdown(
         at_slot: None,
         table_name,
         column_slots: FxHashMap::default(),
+        field_slots: vec![],
         row_present: None,
         group_output: false,
     };
     if !whole_value {
         let mut projections = Vec::with_capacity(requests.len());
         for req in &requests {
-            let Some(source) = resolve(&req.field_name) else {
+            let Some(source) = resolve(&req.field) else {
                 break;
             };
             let slot = projections.len() as SlotId;
@@ -2023,7 +2037,7 @@ fn pushdown(
                 source,
                 target_slot: slot,
             });
-            binding.column_slots.insert(req.field_name.clone(), slot);
+            binding.field_slots.push((req.field.clone(), slot));
         }
         if projections.len() == requests.len() {
             // A column read by its position is in every row
@@ -2033,7 +2047,7 @@ fn pushdown(
                 (strict && projections.iter().any(by_name)).then_some(projections.len() as SlotId);
             return (binding, ScanLayout { projections });
         }
-        binding.column_slots.clear();
+        binding.field_slots.clear();
     }
     binding.base_row_slot = Some(0);
     (binding, whole_value_layout())
@@ -2047,6 +2061,7 @@ fn whole_row_binding(scan: &Scan) -> PipelineSlotResolver {
         at_slot: None,
         table_name: None,
         column_slots: FxHashMap::default(),
+        field_slots: vec![],
         row_present: None,
         group_output: false,
     }
@@ -2305,10 +2320,7 @@ impl GraphNames {
     /// The register of the variable `name`, matched as `partiql-eval` matches it: the first
     /// declared variable the name matches.
     fn resolve(&self, name: &BindingsName<'_>) -> Option<SlotId> {
-        let i = self
-            .names
-            .iter()
-            .position(|n| bindings_name_matches(name, n))?;
+        let i = self.names.iter().position(|n| field_matches(name, n))?;
         self.read[i].set(true);
         Some(self.regs[i])
     }
@@ -2348,7 +2360,7 @@ impl SlotResolver for ResolverKind {
             ResolverKind::Pipeline(r) => r.is_alias(name),
             ResolverKind::Multi(rs) => binding_for(rs, name).is_some(),
             ResolverKind::Empty => false,
-            ResolverKind::Graph(g) => g.names.iter().any(|n| bindings_name_matches(name, n)),
+            ResolverKind::Graph(g) => g.names.iter().any(|n| field_matches(name, n)),
         }
     }
     fn resolve_qualified(
@@ -2371,7 +2383,7 @@ impl SlotResolver for ResolverKind {
     }
     fn is_graph_var(&self, name: &BindingsName<'_>) -> bool {
         match self {
-            ResolverKind::Graph(g) => g.names.iter().any(|n| bindings_name_matches(name, n)),
+            ResolverKind::Graph(g) => g.names.iter().any(|n| field_matches(name, n)),
             _ => false,
         }
     }
@@ -2421,7 +2433,7 @@ fn binding_for<'r>(
         let mut matches = bindings.iter().filter(move |r| pred(r));
         (matches.next(), matches.next())
     };
-    match first_two(&|r| bindings_name_matches(name, &r.scan_alias)) {
+    match first_two(&|r| field_matches(name, &r.scan_alias)) {
         (Some(r), None) => Some(r),
         (Some(_), Some(_)) => None,
         (None, _) => match first_two(&|r| r.matches_at(name) || r.matches_alias_or_table(name)) {
@@ -2527,7 +2539,10 @@ struct PipelineSlotResolver {
     at_alias: Option<String>,
     at_slot: Option<SlotId>,
     table_name: Option<String>,
+    /// GROUP BY's keys and aggregates, by the names they are given.
     column_slots: FxHashMap<String, SlotId>,
+    /// The fields the scan loads, each by the name the query reads it by.
+    field_slots: Vec<(BindingsName<'static>, SlotId)>,
     /// In strict mode, the register that is true while the scan's row is not NULL, if it loads
     /// fields by name. A field that is MISSING then is absent from the row, which is an error to
     /// read. A row that is NULL, or pads an outer join, has no such error.
@@ -2546,15 +2561,15 @@ impl PipelineSlotResolver {
     fn matches_at(&self, name: &BindingsName<'_>) -> bool {
         self.at_alias
             .as_ref()
-            .is_some_and(|at| bindings_name_matches(name, at))
+            .is_some_and(|at| field_matches(name, at))
     }
 
     fn matches_alias_or_table(&self, name: &BindingsName<'_>) -> bool {
-        if bindings_name_matches(name, &self.scan_alias) {
+        if field_matches(name, &self.scan_alias) {
             return true;
         }
         if let Some(ref table) = self.table_name {
-            if bindings_name_matches(name, table) {
+            if field_matches(name, table) {
                 return true;
             }
         }
@@ -2572,9 +2587,7 @@ impl PipelineSlotResolver {
         let mut whole_row = reads.needs_whole_value(&self.scan_alias, table);
         let mut regs = vec![];
         for request in reads.requests_for_alias(&self.scan_alias, table) {
-            match self.resolve_field(&BindingsName::CaseInsensitive(
-                request.field_name.as_str().into(),
-            )) {
+            match self.resolve_field(&request.field) {
                 Some(slot) => {
                     regs.push(slot);
                     regs.extend(self.row_present);
@@ -2596,6 +2609,9 @@ impl PipelineSlotResolver {
         for slot in self.column_slots.values_mut() {
             *slot += offset;
         }
+        for (_, slot) in &mut self.field_slots {
+            *slot += offset;
+        }
         self
     }
 }
@@ -2603,7 +2619,7 @@ impl PipelineSlotResolver {
 impl SlotResolver for PipelineSlotResolver {
     fn row_present(&self, field: SlotId) -> Option<SlotId> {
         self.row_present
-            .filter(|_| self.column_slots.values().any(|s| *s == field))
+            .filter(|_| self.field_slots.iter().any(|(_, slot)| *slot == field))
     }
 
     fn resolve_qualified(
@@ -2637,15 +2653,19 @@ impl SlotResolver for PipelineSlotResolver {
     }
 
     fn resolve_field(&self, name: &BindingsName<'_>) -> Option<SlotId> {
-        let key = match name {
-            BindingsName::CaseSensitive(s) => s.as_ref(),
-            BindingsName::CaseInsensitive(s) => s.as_ref(),
-            _ => return None,
+        // The query's own spelling of a field: no two of a scan's differ only in case
+        let field = |(field, _): &&(BindingsName<'static>, SlotId)| match (field, name) {
+            (BindingsName::CaseInsensitive(a), BindingsName::CaseInsensitive(b)) => {
+                field_matches(name, a) || a == b
+            }
+            (a, b) => *a == *b,
         };
-        self.column_slots
+        let group = |(key, _): &(&String, &SlotId)| field_matches(name, key);
+        self.field_slots
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| *v)
+            .find(field)
+            .map(|(_, slot)| *slot)
+            .or_else(|| self.column_slots.iter().find(group).map(|(_, slot)| *slot))
     }
 
     fn is_alias(&self, name: &BindingsName<'_>) -> bool {
@@ -2889,14 +2909,6 @@ fn binding_name_string(name: &BindingsName<'_>) -> Option<String> {
     }
 }
 
-fn bindings_name_matches(name: &BindingsName<'_>, target: &str) -> bool {
-    match name {
-        BindingsName::CaseSensitive(s) => s.as_ref() == target,
-        BindingsName::CaseInsensitive(s) => s.as_ref().eq_ignore_ascii_case(target),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2913,6 +2925,7 @@ mod tests {
             at_slot: None,
             table_name: None,
             column_slots: fields.iter().map(|&(f, s)| (f.to_string(), s)).collect(),
+            field_slots: vec![],
             row_present: None,
             group_output: false,
         })

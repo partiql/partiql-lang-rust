@@ -13,7 +13,7 @@ use partiql_parser::{Parsed, Parser, ParserError};
 use partiql_value::{BindingsName, Value};
 use partiql_vm::source::DataSourceHandle;
 use partiql_vm::source::{
-    TableFunction as VmTableFunction, TableFunctionHandle as VmTableFunctionHandle,
+    field_matches, TableFunction as VmTableFunction, TableFunctionHandle as VmTableFunctionHandle,
 };
 use partiql_vm::CompilationCatalog;
 use std::borrow::Cow;
@@ -251,10 +251,10 @@ impl DataSourceMetadata for ColumnarIntMetadata {
         BufferStability::UntilNext
     }
 
-    fn resolve(&self, field_name: &str) -> Option<ScanSource> {
+    fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
         self.column_names
             .iter()
-            .position(|name| name.eq_ignore_ascii_case(field_name))
+            .position(|name| field_matches(field, name))
             .map(|index| ScanSource::column(index, PhysicalType::I64))
     }
 }
@@ -267,8 +267,8 @@ impl DataSourceMetadata for DynamicSchemaMetadata {
         BufferStability::UntilNext
     }
 
-    fn resolve(&self, field_name: &str) -> Option<ScanSource> {
-        Some(ScanSource::field(field_name, PhysicalType::Dynamic))
+    fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
+        Some(ScanSource::field(field, PhysicalType::Dynamic))
     }
 }
 

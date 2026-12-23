@@ -8,8 +8,8 @@ use partiql_logical_planner::{LogicalPlanner, VarRefResolution};
 use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
 use partiql_value::BindingsName;
 use partiql_vm::source::{
-    BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
-    RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType,
+    field_matches, BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata,
+    PhysicalType, RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType,
 };
 use partiql_vm::{
     CompilationCatalog, CompilationContext, EvaluationMode, ExecutionCatalog, ExecutionContext,
@@ -57,7 +57,7 @@ impl DataSourceMetadata for ByName {
         BufferStability::UntilNext
     }
 
-    fn resolve(&self, field: &str) -> Option<ScanSource> {
+    fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
         Some(ScanSource::field(field, PhysicalType::Dynamic))
     }
 
@@ -87,7 +87,12 @@ impl ExecutionCatalog for Tables {
     }
 
     fn create(&self, id: ScanId) -> Result<Box<dyn DataSource>> {
-        let field = |name: &str| FIELDS.iter().position(|f| *f == name).expect("a field") as i64;
+        let field = |name: &BindingsName<'_>| {
+            FIELDS
+                .iter()
+                .position(|f| field_matches(name, f))
+                .expect("a field") as i64
+        };
         let fields = self.layouts[&id]
             .projections
             .iter()

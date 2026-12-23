@@ -316,7 +316,7 @@ impl Lowerer<'_> {
                             logical::Lit::Int32(idx) => PathComponent::Index(idx.into()),
                             logical::Lit::Int64(idx) => PathComponent::Index(idx),
                             logical::Lit::String(key) => {
-                                PathComponent::Key(BindingsName::CaseInsensitive(Cow::Owned(key)))
+                                PathComponent::Key(BindingsName::CaseSensitive(Cow::Owned(key)))
                             }
                             lit => {
                                 PathComponent::IndexExpr(Box::new(ValueExpr::Lit(Box::new(lit))))

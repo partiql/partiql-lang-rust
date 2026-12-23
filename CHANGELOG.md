@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-logical-planner: a string in brackets, as in `t['Id']`, matches only an attribute of that case, as `t."Id"` does. It matched any case.
 - partiql-vm: a graph head seeds from an index of its WHERE equality, and a node WHERE runs as a proven kernel, as in partiql-eval, with the same rows and work.
 - partiql-eval: a graph value keeps the facts behind node `WHERE` kernel proofs, so a new plan over the same graph does not prove them again ([#945](https://github.com/partiql/partiql-lang-rust/pull/945)).
 - The minimum supported Rust version is raised from 1.86.0 to 1.88.0, and every crate now declares it ([#943](https://github.com/partiql/partiql-lang-rust/pull/943)).
@@ -222,6 +223,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-vm: a quoted name of a scanned row's field, as in `t."Id"`, matches only its own case. pqlite: an unquoted name reads a field of any case from a JSON or Ion file, where it read only the exact name.
 - partiql-vm: in strict mode, a path step that finds no value is an error, as in partiql-eval, a field of a scanned row included. A quoted name in a nested step matches only its own case.
 - partiql-vm: a clone of a compiled plan reads its own string constants, not those of the plan it was cloned from, which could be freed first ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-json (EXPERIMENTAL): an SQL/JSON path at the nesting limit compiles and runs in about 40% less stack, so a debug build no longer overflows a 512 KB thread stack ([#942](https://github.com/partiql/partiql-lang-rust/pull/942)).
