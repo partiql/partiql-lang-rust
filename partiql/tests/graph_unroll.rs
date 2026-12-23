@@ -575,6 +575,30 @@ fn a_dense_graph_counts_four_levels() {
     assert!(trail.1 * 10 < searched, "{} {searched}", trail.1);
 }
 
+#[test]
+fn a_group_in_trail_mode_checks_nothing_more() {
+    // A repetition of `(TRAIL () -[:E]-> ())` has one edge, so its own `TRAIL` checks nothing:
+    // only the root's mode decides whether an edge may repeat. As in the test at every budget,
+    // strict mode runs on the graph whose WHEREs raise no error: the count and the search stop
+    // at different budgets, so below its work one can reach a node's error the other does not.
+    let (mixed, clean, dense) = (graph(false), graph(true), dense());
+    for mode in ["WALK", "TRAIL"] {
+        let shape = Shape {
+            mode,
+            head: "(a WHERE a.w < 30)",
+            edge: "(TRAIL () -[:E]-> ())",
+            lower: 1,
+            upper: 3,
+        };
+        check(&shape, &EDGES[0], &mixed, false, None);
+        for g in [&clean, &dense] {
+            for strict in [false, true] {
+                check(&shape, &EDGES[0], g, strict, None);
+            }
+        }
+    }
+}
+
 /// Patterns that are searched, with the work of the search.
 const SEARCHED: &[&str] = &[
     "WALK (a) -[:E]->{1,5} (b)",
