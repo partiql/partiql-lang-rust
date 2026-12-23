@@ -1087,7 +1087,12 @@ impl Type {
             Type::TupleType => "TUPLE".into(),
             Type::AnyType => "ANY".into(),
             Type::JsonType => "JSON".into(),
-            other => format!("{other:?}"),
+            Type::NullType => "NULL".into(),
+            Type::MissingType => "MISSING".into(),
+            Type::SymbolType => "SYMBOL".into(),
+            Type::BlobType => "BLOB".into(),
+            Type::ClobType => "CLOB".into(),
+            Type::SexpType => "SEXP".into(),
         }
     }
 }

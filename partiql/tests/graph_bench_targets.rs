@@ -4,8 +4,10 @@
 #[path = "../benches/graph/mod.rs"]
 mod graph;
 
-use graph::vm::{vm, vm_graph, vm_logical, vm_plan, vm_run};
+use graph::vm::{vm, vm_graph, vm_logical, vm_plan, vm_run, Names};
 use graph::{bindings, logical, plan, run, target, GenGraph, Query, SCALES, TARGETS};
+use partiql_vm::CompilationContext;
+use std::sync::Arc;
 
 #[test]
 fn every_query_has_one_target_per_scale_and_start() {
@@ -56,23 +58,20 @@ fn the_10k_targets_match_the_oracle_and_partiql() {
     }
 }
 
-/// A plan compiled on one thread runs while others compile and run theirs: `vm_plan` and `vm` share one catalog id,
-/// which the VM reuses for another context once the context that holds it is dropped.
+/// A plan names its catalog by an id, which the VM gives to another context once the context that holds it is dropped.
+/// `vm_plan` and `vm` share one context that is never dropped, so a context made between them can't take the id.
 #[test]
-fn vm_plans_run_beside_others() {
-    let generated = GenGraph::generate(SCALES[0]);
-    let graph = vm_graph(&generated.to_value());
+fn a_plan_keeps_its_catalog_when_other_contexts_exist() {
+    let edges = SCALES[0];
+    let generated = GenGraph::generate(edges);
     let query = Query::ALL[0];
-    let text = query.partiql(query.starts()[0].node(generated.starts()));
-    std::thread::scope(|threads| {
-        for _ in 0..8 {
-            threads.spawn(|| {
-                for _ in 0..50 {
-                    vm(&vm_plan(&text), &graph, 1);
-                }
-            });
-        }
-    });
+    let start = query.starts()[0];
+    let plan = vm_plan(&query.partiql(start.node(generated.starts())));
+    let mut other = CompilationContext::new();
+    other.add_catalog("other", Arc::new(Names));
+    let t = target(edges, query, start);
+    let mut machine = vm(&plan, &vm_graph(&generated.to_value()), t.budget);
+    assert_eq!(vm_run(&mut machine).0, t.expected);
 }
 
 /// The generator is pinned: the sizes, start nodes and their degrees do not move.

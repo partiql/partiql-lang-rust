@@ -81,9 +81,9 @@ pub mod feature {
     pub const UNPIVOT: &str = "UNPIVOT of a value of type JSON";
     /// `x.*` in a SELECT list, where `x` has type JSON. The RFC doesn't specify it.
     pub const SELECT_STAR: &str = "x.* in a SELECT list on a value of type JSON";
-    /// A comparison that reaches a value of type JSON: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, a join on
-    /// a JSON key, `DISTINCT`, `GROUP BY`, `ORDER BY`, `MIN`, `MAX` and the set operations that remove duplicates,
-    /// with JSON at any depth. RFC 0107 leaves comparison for later (SQL:2023 T879 to T882). partiql-lang-kotlin
+    /// A comparison that reaches a value of type JSON: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `NULLIF`,
+    /// simple `CASE`, a join on a JSON key, `DISTINCT`, in an aggregate or a `COLL_*` function too, `GROUP BY`,
+    /// `ORDER BY`, `MIN`, `MAX` and the set operations that match rows, with JSON at any depth. RFC 0107 leaves comparison for later (SQL:2023 T879 to T882). partiql-lang-kotlin
     /// 1.9.0's name (`DatumComparator.java:761-777`).
     pub const COMPARISON: &str = "comparing a value of type JSON";
     /// `CAST(v AS JSON)` of an Ion value. RFC 0107 allows it, but leaves how each Ion value maps to an SQL/JSON

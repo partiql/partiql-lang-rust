@@ -1284,23 +1284,49 @@ mod comparisons {
             ),
             ("<<1, JSON('1')>> OUTER EXCEPT <<2>>", 1),
         ] {
-            let logical = lower(query, VarRefResolution::Static).expect("a plan");
-            let compiled =
-                PlanCompiler::new(&CompilationContext::new(), EvaluationMode::Permissive)
-                    .compile(&logical)
-                    .expect("a program");
-            let context = ExecutionContext::new();
-            let mut vm = PartiQLVM::new(compiled, &context).expect("a VM");
-            let ExecutionResult::Query(mut rows) = vm.execute().expect("an execution");
-            for _ in 0..rows_before {
-                assert!(matches!(rows.next(), Some(Ok(_))), "{query}");
-            }
+            let error =
+                reads_nothing_after_the_error(query, EvaluationMode::Permissive, rows_before);
             assert!(
-                matches!(rows.next(), Some(Err(EngineError::Json(e))) if e.is_fatal()),
+                matches!(error, EngineError::Json(e) if e.is_fatal()),
                 "{query}"
             );
-            assert!(rows.next().is_none(), "{query}");
         }
+    }
+
+    // An error that isn't about JSON stops the VM in the same way.
+    #[test]
+    fn any_error_halts_the_vm() {
+        let query = "SELECT VALUE 1 / x FROM <<1, 0, 2>> AS x";
+        let error = reads_nothing_after_the_error(query, EvaluationMode::Strict, 1);
+        assert!(matches!(error, EngineError::Arithmetic(_)), "{error:?}");
+        let query = "SELECT VALUE CAST(x AS INT) FROM <<'1', 'a', '2'>> AS x";
+        let error = reads_nothing_after_the_error(query, EvaluationMode::Strict, 1);
+        assert!(matches!(error, EngineError::TypeError(_)), "{error:?}");
+    }
+
+    // The error `query` gives after `rows_before` rows. Reading on after it must give no rows.
+    fn reads_nothing_after_the_error(
+        query: &str,
+        mode: EvaluationMode,
+        rows_before: usize,
+    ) -> EngineError {
+        let logical = lower(query, VarRefResolution::Static).expect("a plan");
+        let compiled = PlanCompiler::new(&CompilationContext::new(), mode)
+            .compile(&logical)
+            .expect("a program");
+        let context = ExecutionContext::new();
+        let mut vm = PartiQLVM::new(compiled, &context).expect("a VM");
+        let ExecutionResult::Query(mut rows) = vm.execute().expect("an execution");
+        for _ in 0..rows_before {
+            assert!(matches!(rows.next(), Some(Ok(_))), "{query}");
+        }
+        let error = match rows.next() {
+            Some(Err(e)) => e,
+            Some(Ok(_)) => panic!("a row, not an error: {query}"),
+            None => panic!("no error: {query}"),
+        };
+        assert!(rows.next().is_none(), "{query}");
+        error
     }
 
     // A refusal on every row of a large input records one error on the legacy engine, which then stops.

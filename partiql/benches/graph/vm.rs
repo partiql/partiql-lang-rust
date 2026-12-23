@@ -129,7 +129,8 @@ impl DataSourceMetadata for One {
     }
 }
 
-struct Names;
+/// The catalog the plans compile against, which holds `g` alone.
+pub struct Names;
 
 impl CompilationCatalog for Names {
     fn get_table(&self, path: &[BindingsName<'_>]) -> Option<DataSourceHandle> {
