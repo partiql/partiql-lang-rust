@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-eval: a graph value keeps its node `WHERE` kernel proofs, and a plan reads its seed index with no lock after its first ask, so a new plan over the same graph skips the pass over its nodes ([#945](https://github.com/partiql/partiql-lang-rust/pull/945)).
+- partiql-eval: a graph value keeps the facts behind node `WHERE` kernel proofs, so a new plan over the same graph does not prove them again ([#945](https://github.com/partiql/partiql-lang-rust/pull/945)).
 - The minimum supported Rust version is raised from 1.86.0 to 1.88.0, and every crate now declares it ([#943](https://github.com/partiql/partiql-lang-rust/pull/943)).
 - partiql-vm (EXPERIMENTAL): a graph payload may hold a value of type JSON, and `PartiQLVM::new` refuses a query clock that is a TIME.
 - partiql-json (EXPERIMENTAL): `ops::today_utc` and `cast::padded_default` give both engines the same clock date and the same bounded `CHAR(n)` padding.
