@@ -238,15 +238,15 @@ cannot raise its budget past it:
 | `--max-graph-bindings` | 134,217,728 | the budget of each statement |
 | `--max-query-budget` | 536,870,912 (4 times the default) | the most the budget may be raised to |
 
-The default budget equals the byte cap: every unit reads at least one byte, so a graph within
-the default caps always fits when a statement reads it alone. A 1M-edge graph with 100,000 nodes and small tuple payloads
-charges 3,400,000 units. A graph a pqlite before these settings wrote has at most 65,536 nodes
-and 65,536 edges, but no byte cap, so one over 128 MiB of small values needs a raised budget.
-A budget may be lowered, or raised up to the cap. pqlite refuses to start with
+The default budget equals the byte cap: every unit reads at least one byte, so a graph within the
+default caps always fits when a statement reads it alone. A 1M-edge graph with 100,000 nodes and
+small tuple payloads charges 3,400,000 units. A graph a pqlite before these settings wrote has at
+most 65,536 nodes and 65,536 edges, but no byte cap, so one over 128 MiB of small values needs a
+raised budget. A budget may be lowered, or raised up to the cap. pqlite refuses to start with
 `--max-graph-bindings` above `--max-query-budget`. In the REPL, `.budget` shows the budget and
 `.budget N` sets it for the statements that follow, up to the cap. `--max-graph-bindings` and
-`.budget` bound the decode of stored graphs and the building of property graphs, not graph matching, which keeps the default of
-1,000,000.
+`.budget` bound the decode of stored graphs and the building of property graphs, not graph matching,
+which keeps the default of 1,000,000.
 
 The first graph written stamps the file with schema version 2, and the first with more than
 65,536 nodes or edges stamps version 3, so an older pqlite refuses to open it rather than failing
@@ -309,11 +309,11 @@ The rows must make a graph, and an error names the graph, the table and the row,
 | `22G0L` | is an edge whose source or destination key matches no vertex, or is NULL or MISSING |
 | `22000` | has the `KEY` of an earlier row of its table, a key of a type other than a number, string, boolean, blob or datetime, or a key that makes an id over 4,096 bytes |
 
-Numbers in keys compare as `=` does: `1`, `1.0` and `1e0` are one key. Datetimes in keys compare
-by their instant, with UTC for a value without a time zone, so a `DATE` key matches the
-`TIMESTAMP` at its midnight. `=` is false for such a pair today, as it is for a value with a time
-zone and one without. A property is MISSING when its column is
-MISSING or its expression fails, and NULL when it is NULL. `ELEMENT_ID` gives an element table's
+Numbers in keys compare as `=` does: `1`, `1.0` and `1e0` are one key. Datetimes in keys compare by
+their instant, with UTC for a value without a time zone, so a `DATE` key matches the `TIMESTAMP` at
+its midnight. `=` is false for such a pair today, as it is for a value with a time zone and one
+without. A definition's expressions run in permissive mode, so a property is MISSING when its column
+is MISSING or its expression fails, and NULL when it is NULL. `ELEMENT_ID` gives an element table's
 alias and the key as Ion text, such as `["person",1]`.
 
 Labels are case-sensitive in a match, quoted or not: `LABEL Person` matches
@@ -334,18 +334,18 @@ DROP PROPERTY GRAPH social RESTRICT;
 CREATE PROPERTY GRAPH social ...
 ```
 
-Building charges the statement's `--max-graph-bindings`, together with its stored graphs: two
-units per vertex and edge, one per property value, nested values included, one per started 4 KiB
-of each table read, one per row each time an element table's query reads it, one per attribute
-that `EXCEPT` leaves out, and one per full 64 bytes of an element's text. Nothing is kept between statements,
-so each statement pays for its own build. The largest
-row a definition's expressions could build, by a rough estimate from its text and its tables'
-largest row, must fit 64 bytes for each unit left. The estimate leaves out some
-functions, such as a `JSON_QUERY` whose path repeats a subscript many times. The budget does not
-bound the time or memory that property expressions and element table queries use beyond that and the
-rows they read from tables. For example, a query can join a row's nested lists with each other and
-sort the result. Read `_property_graphs` before you
-use a graph in a file from someone you do not trust.
+Building charges the statement's `--max-graph-bindings`, together with its stored graphs: two units
+per vertex and edge, one per property value, nested values included, one per started 4 KiB of each
+table read, one per row each time an element table's query reads it, one per attribute that `EXCEPT`
+leaves out, and one per full 64 bytes of an element's text. Nothing is kept between statements, so
+each statement pays for its own build. A build holds a copy of each table it reads in memory, which
+the budget barely limits. The largest row a definition's expressions could build, by a rough
+estimate from its text and its tables' largest row, must fit 64 bytes for each unit left. The
+estimate leaves out some functions, such as a `JSON_QUERY` whose path repeats a subscript many
+times. The budget does not bound the time or memory that property expressions and element table
+queries use beyond that and the rows they read from tables. For example, a query can join a row's
+nested lists with each other and sort the result. Read `_property_graphs` before you use a graph in
+a file from someone you do not trust.
 
 A definition has at most 1,024 element tables, and each of those at most 1,024 labels, key columns,
 and properties and `EXCEPT` columns of all its labels together. It may nest at most 128 levels.

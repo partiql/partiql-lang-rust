@@ -371,6 +371,7 @@ impl RowBlock {
 
     /// Every row of the user table `table`, as `rtxn`, whose snapshot commit `txn` made, sees it.
     /// `admit` gets the bytes of each row before it is copied, and stops the copy with an error.
+    /// The whole table stays in memory as long as the block does.
     pub(crate) fn copy_table<E: From<StorageError>>(
         db: &HeedDB,
         rtxn: &heed::RoTxn<'_>,

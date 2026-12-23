@@ -9,7 +9,7 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
   sql: '''
     CREATE PROPERTY GRAPH g VERTEX TABLES (person)
   ''',
-  expect: { error: "vertex table `person` needs a KEY clause" }
+  expect: { error: "vertex table \\\"person\\\" needs a KEY clause" }
 }
 
 // The tables have no foreign keys, so each edge end needs KEY (...) REFERENCES.
@@ -19,7 +19,7 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
       VERTEX TABLES (person KEY (id))
       EDGE TABLES (knows KEY (id) SOURCE person DESTINATION person)
   ''',
-  expect: { error: "SOURCE of edge table `knows` needs KEY (...) REFERENCES `person` (...)" }
+  expect: { error: "SOURCE of edge table \\\"knows\\\" needs KEY (...) REFERENCES \\\"person\\\" (...)" }
 }
 
 {
@@ -117,13 +117,13 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
   sql: '''
     CREATE PROPERTY GRAPH bad VERTEX TABLES ((SELECT * FROM exec('echo {id:1}') AS t) AS v KEY (id))
   ''',
-  expect: { error: "exec" }
+  expect: { error: "cannot have a call of \\\"exec\\\"" }
 }
 {
   sql: '''
     CREATE PROPERTY GRAPH bad VERTEX TABLES ((SELECT * FROM read('x.ion') AS t) AS v KEY (id))
   ''',
-  expect: { error: "read" }
+  expect: { error: "cannot have a call of \\\"read\\\"" }
 }
 {
   sql: '''
@@ -153,13 +153,13 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
 }
 {
   sql: '''CREATE TABLE g''',
-  expect: { error: "property graph already exists: `g`" }
+  expect: { error: "property graph already exists: \"g\"" }
 }
 
 // A graph is not a table, and the definitions are read-only.
 {
   sql: '''SELECT * FROM g''',
-  expect: { error: "g" }
+  expect: { error: "\\\"g\\\" is a property graph: query it with GRAPH_TABLE" }
 }
 {
   sql: '''SELECT t.name, t.format, t.tables FROM _property_graphs AS t WHERE t.name = 'g' ''',
@@ -175,7 +175,7 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
 "INSERT INTO knows SELECT * FROM << {'id': 13, 'src': 1, 'dst': 99} >>"
 {
   sql: '''SELECT * FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.name AS a))''',
-  expect: { error: "22G0L: property graph `g`: row 4 of edge table `knows` has a destination key that matches no row of vertex table `person`" }
+  expect: { error: "22G0L: property graph \"g\": row 4 of edge table \"knows\" has a destination key that matches no row of vertex table \"person\"" }
 }
 {
   sql: '''
@@ -190,7 +190,7 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
 
 {
   sql: '''DROP PROPERTY GRAPH g''',
-  expect: { error: "DROP PROPERTY GRAPH `g` needs RESTRICT" }
+  expect: { error: "DROP PROPERTY GRAPH \\\"g\\\" needs RESTRICT" }
 }
 // G980
 {
@@ -203,7 +203,7 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
 }
 {
   sql: '''DROP PROPERTY GRAPH g RESTRICT''',
-  expect: { error: "property graph `g` does not exist" }
+  expect: { error: "property graph \"g\" does not exist" }
 }
 // The way out of 22G0L in PQLITE.md: a table of the edges that have both vertices.
 '''
@@ -225,11 +225,11 @@ CREATE PROPERTY GRAPH g
 
 {
   sql: '''DROP PROPERTY GRAPH person RESTRICT''',
-  expect: { error: "`person` is a table, not a property graph" }
+  expect: { error: "\"person\" is a table, not a property graph" }
 }
 {
   sql: '''SELECT * FROM GRAPH_TABLE (g MATCH (a) COLUMNS (1 AS x1))''',
-  expect: { error: "g" }
+  expect: { error: "unresolved var CaseInsensitive(\\\"g\\\")" }
 }
 
 // The DDL words are not reserved: they still name tables and aliases.

@@ -673,7 +673,7 @@ mod tests {
         let errors = lower(&format!("CREATE PROPERTY GRAPH g {tables}")).expect_err(tables);
         let errors: Vec<_> = errors
             .iter()
-            .map(|e| e.strip_prefix("property graph `g`: ").unwrap_or(e))
+            .map(|e| e.strip_prefix("property graph \"g\": ").unwrap_or(e))
             .collect();
         assert_eq!(errors, expected, "{tables}");
     }
@@ -729,8 +729,8 @@ mod tests {
         assert_errors(
             "VERTEX TABLES (nope KEY (id), other KEY (id))",
             &[
-                "vertex table `nope` reads `nope`, which is not a table",
-                "vertex table `other` reads `other`, which is a property graph, not a table",
+                "vertex table \"nope\" reads \"nope\", which is not a table",
+                "vertex table \"other\" reads \"other\", which is a property graph, not a table",
             ],
         );
     }
@@ -740,7 +740,7 @@ mod tests {
     fn aliases_are_unique() {
         assert_errors(
             "VERTEX TABLES (person KEY (id), Person KEY (id) LABEL b)",
-            &["two element tables are named `Person`: give one an alias with AS"],
+            &["two element tables are named \"Person\": give one an alias with AS"],
         );
         let quoted = "VERTEX TABLES (person AS \"p\" KEY (id), person AS \"P\" KEY (id))";
         assert_eq!(def(quoted).vertex_tables.len(), 2);
@@ -751,7 +751,7 @@ mod tests {
     fn key_columns_are_distinct() {
         assert_errors(
             "VERTEX TABLES (person KEY (id, ID))",
-            &["the KEY of vertex table `person` names the column `ID` twice"],
+            &["the KEY of vertex table \"person\" names the column \"ID\" twice"],
         );
     }
 
@@ -773,23 +773,23 @@ mod tests {
         for (source, error) in [
             (
                 "KEY (a) REFERENCES city (id)",
-                "SOURCE of edge table `knows` references `city`, which is not a vertex table of \
+                "SOURCE of edge table \"knows\" references \"city\", which is not a vertex table of \
                  the graph",
             ),
             (
                 "KEY (a) REFERENCES person (id, org)",
-                "SOURCE of edge table `knows` has 1 KEY columns but references 2 columns of \
-                 `person`",
+                "SOURCE of edge table \"knows\" has 1 KEY columns but references 2 columns of \
+                 \"person\"",
             ),
             (
                 "KEY (a) REFERENCES person (id)",
-                "SOURCE of edge table `knows` must reference the KEY columns of vertex table \
-                 `person`, each once",
+                "SOURCE of edge table \"knows\" must reference the KEY columns of vertex table \
+                 \"person\", each once",
             ),
             (
                 "KEY (a, b) REFERENCES person (id, id)",
-                "SOURCE of edge table `knows` must reference the KEY columns of vertex table \
-                 `person`, each once",
+                "SOURCE of edge table \"knows\" must reference the KEY columns of vertex table \
+                 \"person\", each once",
             ),
         ] {
             assert_errors(&edge(source), &[error]);
@@ -801,7 +801,7 @@ mod tests {
     fn labels_and_properties_are_unique_and_named() {
         assert_errors(
             "VERTEX TABLES (person KEY (id) LABEL a LABEL a)",
-            &["vertex table `person` has the label `a` twice"],
+            &["vertex table \"person\" has the label \"a\" twice"],
         );
         // label names compare exactly
         let cased = "VERTEX TABLES (person KEY (id) LABEL a LABEL A)";
@@ -809,8 +809,8 @@ mod tests {
         assert_errors(
             "VERTEX TABLES (person KEY (id) PROPERTIES (name, age AS Name, age + 1))",
             &[
-                "a label of vertex table `person` has the property `Name` twice",
-                "a property of vertex table `person` is not a column, so it needs a name: \
+                "a label of vertex table \"person\" has the property \"Name\" twice",
+                "a property of vertex table \"person\" is not a column, so it needs a name: \
                  AS <name>",
             ],
         );
@@ -826,12 +826,12 @@ mod tests {
             |a: &str, b: &str| format!("VERTEX TABLES (person KEY (id) LABEL a {a} LABEL b {b})");
         assert_errors(
             &labels("PROPERTIES (x AS p)", "PROPERTIES (y AS p)"),
-            &["two labels of vertex table `person` give the property `p` different expressions"],
+            &["two labels of vertex table \"person\" give the property \"p\" different expressions"],
         );
         assert_errors(
             &labels("PROPERTIES (x AS p)", "PROPERTIES ALL COLUMNS"),
             &[
-                "two labels of vertex table `person` give the property `p` different \
+                "two labels of vertex table \"person\" give the property \"p\" different \
                  expressions: one has it from ALL COLUMNS, so exclude it there with EXCEPT",
             ],
         );
@@ -853,7 +853,8 @@ mod tests {
             ("COUNT(id)", "an aggregate"),
             ("(other MATCH (n))", "a graph match"),
         ] {
-            let error = format!("vertex table `person`: a property expression cannot have {what}");
+            let error =
+                format!("vertex table \"person\": a property expression cannot have {what}");
             assert_errors(
                 &format!("VERTEX TABLES (person KEY (id) PROPERTIES ({expr} AS p))"),
                 &[&error],
@@ -869,15 +870,15 @@ mod tests {
     fn element_subqueries_read_tables_only() {
         let q = |query: &str| format!("VERTEX TABLES (({query}) AS v KEY (id))");
         let errors = |query: &str, why: &str| {
-            assert_errors(&q(query), &[&format!("vertex table `v`: {why}")]);
+            assert_errors(&q(query), &[&format!("vertex table \"v\": {why}")]);
         };
         errors(
             "SELECT * FROM nope",
-            "it reads `nope`, which is not a table",
+            "it reads \"nope\", which is not a table",
         );
         errors(
             "SELECT * FROM other",
-            "`other` is a property graph: query it with GRAPH_TABLE (`other` MATCH ...)",
+            "\"other\" is a property graph: query it with GRAPH_TABLE (\"other\" MATCH ...)",
         );
         errors(
             "SELECT * FROM GRAPH_TABLE (other MATCH (n) COLUMNS (1 AS x1)) AS r",
@@ -907,14 +908,14 @@ mod tests {
         assert_errors(
             &tables("PROPERTIES (x)", "PROPERTIES (y)"),
             &[
-                "the label `l` has different property names in vertex table `person` and vertex \
-               table `city`",
+                "the label \"l\" has different property names in vertex table \"person\" and vertex \
+               table \"city\"",
             ],
         );
         assert_errors(
             &tables("PROPERTIES (x)", ""),
             &[
-                "the label `l` is in both vertex table `person` and vertex table `city`, so each \
+                "the label \"l\" is in both vertex table \"person\" and vertex table \"city\", so each \
                must list its properties, with PROPERTIES (...) or NO PROPERTIES, not ALL COLUMNS",
             ],
         );
@@ -929,20 +930,20 @@ mod tests {
         );
         assert_errors(
             &format!("VERTEX TABLES (person KEY ({}))", many("a", ", ")),
-            &["vertex table `person` has a key of more than 1024 columns"],
+            &["vertex table \"person\" has a key of more than 1024 columns"],
         );
         for (labels, error) in [
             (
                 many("LABEL a", " "),
-                "vertex table `person` has more than 1024 labels",
+                "vertex table \"person\" has more than 1024 labels",
             ),
             (
                 format!("PROPERTIES ({})", many("a", ", ")),
-                "a label of vertex table `person` has more than 1024 properties",
+                "a label of vertex table \"person\" has more than 1024 properties",
             ),
             (
                 format!("PROPERTIES ALL COLUMNS EXCEPT ({})", many("a", ", ")),
-                "an EXCEPT clause of vertex table `person` names more than 1024 columns",
+                "an EXCEPT clause of vertex table \"person\" names more than 1024 columns",
             ),
         ] {
             assert_errors(
@@ -965,7 +966,7 @@ mod tests {
                 list(600)
             ),
             &[
-                "the labels of vertex table `person` name more than 1024 properties and EXCEPT \
+                "the labels of vertex table \"person\" name more than 1024 properties and EXCEPT \
                columns",
             ],
         );
@@ -991,7 +992,7 @@ mod tests {
         for q in ["SELECT * FROM other", "other"] {
             assert_eq!(
                 lower(q).expect_err(q),
-                ["`other` is a property graph: query it with GRAPH_TABLE (`other` MATCH ...)"]
+                ["\"other\" is a property graph: query it with GRAPH_TABLE (\"other\" MATCH ...)"]
             );
         }
         // a variable or an attribute of the same name is still one

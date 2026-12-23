@@ -157,9 +157,9 @@ mod tests {
         assert_eq!(
             errors("CREATE PROPERTY GRAPH g VERTEX TABLES (person, (SELECT * FROM t) AS v)"),
             [
-                "property graph `g`: vertex table `person` needs a KEY clause, such as KEY (id); \
+                "property graph \"g\": vertex table \"person\" needs a KEY clause, such as KEY (id); \
                  PartiQL tables have no primary key to infer it from (SQL/PGQ feature G924)",
-                "property graph `g`: vertex table `v` needs a KEY clause, such as KEY (id); \
+                "property graph \"g\": vertex table \"v\" needs a KEY clause, such as KEY (id); \
                  PartiQL tables have no primary key to infer it from (SQL/PGQ feature G924)",
             ]
         );
@@ -168,7 +168,7 @@ mod tests {
                 "CREATE PROPERTY GRAPH g VERTEX TABLES (person AS p KEY (id)) EDGE TABLES \
                  (knows AS k SOURCE KEY (a) REFERENCES p (id) DESTINATION KEY (b) REFERENCES p (id))"
             ),
-            ["property graph `g`: edge table `k` needs a KEY clause, such as KEY (id); \
+            ["property graph \"g\": edge table \"k\" needs a KEY clause, such as KEY (id); \
               PartiQL tables have no primary key to infer it from (SQL/PGQ feature G924)"]
         );
     }
@@ -182,10 +182,10 @@ mod tests {
                  (knows KEY (id) SOURCE person DESTINATION KEY (dst) REFERENCES person)"
             ),
             [
-                "property graph `g`: SOURCE of edge table `knows` needs KEY (...) REFERENCES \
-                 `person` (...); PartiQL tables have no foreign key to infer it from",
-                "property graph `g`: DESTINATION of edge table `knows` needs KEY (...) \
-                 REFERENCES `person` (...); PartiQL tables have no foreign key to infer it from",
+                "property graph \"g\": SOURCE of edge table \"knows\" needs KEY (...) REFERENCES \
+                 \"person\" (...); PartiQL tables have no foreign key to infer it from",
+                "property graph \"g\": DESTINATION of edge table \"knows\" needs KEY (...) \
+                 REFERENCES \"person\" (...); PartiQL tables have no foreign key to infer it from",
             ]
         );
         assert_eq!(
@@ -194,8 +194,8 @@ mod tests {
                  (knows KEY (id) SOURCE person (id) DESTINATION KEY (dst) REFERENCES person (id))"
             ),
             [
-                "property graph `g`: SOURCE of edge table `knows` needs KEY (...) REFERENCES \
-              `person` (...); PartiQL tables have no foreign key to infer it from"
+                "property graph \"g\": SOURCE of edge table \"knows\" needs KEY (...) REFERENCES \
+              \"person\" (...); PartiQL tables have no foreign key to infer it from"
             ]
         );
     }
@@ -244,8 +244,8 @@ mod tests {
         assert_eq!(
             messages,
             [
-                "property graph `g`: vertex table `p` cannot have SOURCE or DESTINATION",
-                "property graph `g`: edge table `k` needs SOURCE ... DESTINATION ...",
+                "property graph \"g\": vertex table \"p\" cannot have SOURCE or DESTINATION",
+                "property graph \"g\": edge table \"k\" needs SOURCE ... DESTINATION ...",
             ]
         );
     }
@@ -254,7 +254,7 @@ mod tests {
     fn drop_needs_restrict_and_cascade_is_g980() {
         assert_eq!(
             errors("DROP PROPERTY GRAPH g"),
-            ["DROP PROPERTY GRAPH `g` needs RESTRICT"]
+            ["DROP PROPERTY GRAPH \"g\" needs RESTRICT"]
         );
         assert!(is_not_yet_implemented("DROP PROPERTY GRAPH g CASCADE"));
         assert_eq!(
@@ -268,11 +268,12 @@ mod tests {
     fn names_are_escaped() {
         assert_eq!(
             errors("DROP PROPERTY GRAPH \"a\u{1b}[31mb\""),
-            ["DROP PROPERTY GRAPH `a\\u{1b}[31mb` needs RESTRICT"]
-        ); // a backtick is doubled, so it cannot end the quote
+            ["DROP PROPERTY GRAPH \"a\\u{1b}[31mb\" needs RESTRICT"]
+        );
+        // a double quote is doubled, so it cannot end the quote
         assert_eq!(
-            errors("DROP PROPERTY GRAPH \"a` needs RESTRICT; `b\""),
-            ["DROP PROPERTY GRAPH `a`` needs RESTRICT; ``b` needs RESTRICT"]
+            errors("DROP PROPERTY GRAPH \"a\"\" needs RESTRICT; \"\"b's\""),
+            ["DROP PROPERTY GRAPH \"a\"\" needs RESTRICT; \"\"b's\" needs RESTRICT"]
         );
     }
 
@@ -286,7 +287,7 @@ mod tests {
         ));
         assert_eq!(messages.len(), 50);
         let expected = format!(
-            "property graph `{}`...: vertex table `t` needs a KEY clause, such as KEY (id); \
+            "property graph \"{}\"...: vertex table \"t\" needs a KEY clause, such as KEY (id); \
              PartiQL tables have no primary key to infer it from (SQL/PGQ feature G924)",
             "n".repeat(MAX_QUOTED_NAME_CHARS)
         );
@@ -295,7 +296,7 @@ mod tests {
         let at_limit = "n".repeat(MAX_QUOTED_NAME_CHARS);
         assert_eq!(
             errors(&format!("DROP PROPERTY GRAPH \"{at_limit}\"")),
-            [format!("DROP PROPERTY GRAPH `{at_limit}` needs RESTRICT")]
+            [format!("DROP PROPERTY GRAPH \"{at_limit}\" needs RESTRICT")]
         );
     }
 }

@@ -361,7 +361,11 @@ fn built_bytes(text: &str, row: usize) -> usize {
 /// Plans the `CREATE PROPERTY GRAPH` that `text` is.
 fn plan_definition(text: &str, names: &Names) -> Result<PropertyGraphDef> {
     if nested_tokens(text) > MAX_NESTED_TOKENS {
-        return Err(format!("its text nests more than {MAX_NESTED_TOKENS} levels").into());
+        return Err(format!(
+            "its text nests more than {MAX_NESTED_TOKENS} levels; move a long query into a table \
+             with CREATE TABLE ... AS"
+        )
+        .into());
     }
     let parsed = common::parse(text).map_err(|_| "its text does not parse")?;
     let [statement] = parsed.statements.as_slice() else {
@@ -501,7 +505,15 @@ pub(super) fn build(
         let largest = largest.iter().filter_map(|t| blocks.get(t)?.largest_row());
         let room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
         if built_bytes(&text, largest.max().unwrap_or(0)) > room {
-            return Err(over_budget(&name, graphs));
+            let limit = graphs.budget();
+            return Err(in_graph(
+                &name,
+                &format!(
+                    "its expressions could build a row larger than what is left of the statement's \
+                     limit of {limit} units of graph work (--max-graph-bindings), by an estimate \
+                     from its text and its tables' largest row"
+                ),
+            ));
         }
         defs.push((id, name, def));
     }

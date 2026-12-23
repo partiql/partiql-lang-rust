@@ -46,15 +46,15 @@ CREATE PROPERTY GRAPH dups VERTEX TABLES (twice KEY (id))
 '''
 {
   sql: '''SELECT * FROM (null_key MATCH (a)) AS m''',
-  expect: { error: "22004: property graph `null_key`: row 2 of vertex table `nokey` has a NULL or MISSING KEY column `id`" }
+  expect: { error: "22004: property graph \"null_key\": row 2 of vertex table \"nokey\" has a NULL or MISSING KEY column \"id\"" }
 }
 {
   sql: '''SELECT * FROM (missing_key MATCH (a)) AS m''',
-  expect: { error: "22004: property graph `missing_key`: row 1" }
+  expect: { error: "22004: property graph \"missing_key\": row 1" }
 }
 {
   sql: '''SELECT * FROM (dups MATCH (a)) AS m''',
-  expect: { error: "22000: property graph `dups`: rows 1 and 2 of vertex table `twice` have the same KEY" }
+  expect: { error: "22000: property graph \"dups\": rows 1 and 2 of vertex table \"twice\" have the same KEY" }
 }
 
 // A graph's name hides no attribute and no variable, but it comes first in a match, where `@`

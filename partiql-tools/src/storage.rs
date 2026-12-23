@@ -16,7 +16,9 @@ pub(crate) const TABLES_DB: &str = "_tables";
 /// `CREATE PROPERTY GRAPH` makes it, together with the schema version stamp.
 pub(crate) const PROPERTY_GRAPHS_DB: &str = "_property_graphs";
 
-/// The schema version that first has property graphs.
+/// The schema version that first has property graphs. From it on, `_property_graphs` is the
+/// system table. A later version must keep that true: when it stamps a file older than this one,
+/// it makes the table too, and refuses a file with a user table of that name.
 pub(crate) const PROPERTY_GRAPH_SCHEMA_VERSION: u32 = 5;
 
 /// NUL-prefixed so a user table (names can't contain NUL) can't collide.
@@ -584,7 +586,8 @@ impl HeedDB {
         wtxn.commit().unwrap();
     }
 
-    /// Test-only: make the empty table `name`, whatever its name.
+    /// Make the empty table `name`, whatever its name.
+    #[cfg(test)]
     pub fn inject_table_for_tests(&self, name: &str) {
         let mut row = Vec::new();
         crate::row_codec::serialize_name_row(&[name], &mut row).unwrap();
@@ -597,7 +600,8 @@ impl HeedDB {
         wtxn.commit().unwrap();
     }
 
-    /// Test-only: write the row of a property graph, whatever it holds.
+    /// Write the row of a property graph, whatever it holds.
+    #[cfg(test)]
     pub fn inject_property_graph_for_tests(&self, key: &str, row: &[u8]) {
         let mut wtxn = self.env.write_txn().unwrap();
         let graphs = self

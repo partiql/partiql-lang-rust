@@ -1242,6 +1242,7 @@ mod tests {
             assert_round_trip("SELECT DISTINCT a, b FROM t");
             assert_round_trip("SELECT DISTINCT * FROM t");
             assert_round_trip("SELECT DISTINCT VALUE a FROM t");
+            assert_round_trip("SELECT ALL a FROM t");
         }
 
         #[test]

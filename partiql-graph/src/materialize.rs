@@ -233,7 +233,10 @@ impl<'a> Materializer<'a> {
             }
             _ => {
                 self.builder = builder.node(&*id, &table.labels, payload);
-                match self.vertices[self.table].entry(key) {
+                let Some(vertices) = self.vertices.get_mut(self.table) else {
+                    return Err(MaterializeError::InvalidRows("an edge table without ends"));
+                };
+                match vertices.entry(key) {
                     Entry::Occupied(first) => Some(first.get().0),
                     Entry::Vacant(new) => {
                         new.insert((row, id));
@@ -421,7 +424,8 @@ fn key_part(value: Value) -> KeyPart {
 }
 
 /// `d` as a value with a time zone: a time as one, anything else as a timestamp. Those compare
-/// in UTC.
+/// in UTC, so a datetime key is an instant, whatever its type. `=` is narrower today: it is
+/// false for a DATE and a TIMESTAMP.
 fn canonical_datetime(d: DateTime) -> DateTime {
     match d {
         DateTime::Date(d) => DateTime::TimestampWithTz(d.midnight().assume_utc()),
@@ -757,6 +761,14 @@ mod tests {
     }
 
     #[test]
+    fn an_edge_table_without_ends_is_an_error() {
+        let mut def = graph_of(&["id"], &[0]);
+        def.edge_tables[0].ends = None;
+        let built = build_with(&def, vec![vec![], vec![row([1.into()])]], 1000);
+        assert!(matches!(built, Err(MaterializeError::InvalidRows(_))));
+    }
+
+    #[test]
     fn equals_the_graph_built_by_hand() {
         // the edges name the second KEY column first
         let mut def = graph_of(&["a", "b"], &[1, 0]);
@@ -807,21 +819,21 @@ mod tests {
         for absent in [Value::Null, Value::Missing] {
             is(
                 error_of(vec![v(SECRET.into()), v(absent.clone())], vec![]),
-                "22004: property graph `g`: row 2 of vertex table `v` has a NULL or MISSING KEY \
-                 column `id`",
+                "22004: property graph \"g\": row 2 of vertex table \"v\" has a NULL or MISSING KEY \
+                 column \"id\"",
             );
             is(
                 error_of(
                     vec![v(1.into())],
                     vec![e(absent.clone(), 1.into(), 1.into())],
                 ),
-                "22004: property graph `g`: row 1 of edge table `e` has a NULL or MISSING KEY \
-                 column `k`",
+                "22004: property graph \"g\": row 1 of edge table \"e\" has a NULL or MISSING KEY \
+                 column \"k\"",
             );
             is(
                 error_of(vec![v(1.into())], vec![e(1.into(), 1.into(), absent)]),
-                "22G0L: property graph `g`: row 1 of edge table `e` has a NULL or MISSING \
-                 destination key, so it matches no row of vertex table `v`",
+                "22G0L: property graph \"g\": row 1 of edge table \"e\" has a NULL or MISSING \
+                 destination key, so it matches no row of vertex table \"v\"",
             );
         }
         is(
@@ -834,27 +846,27 @@ mod tests {
                     e(3.into(), 8.into(), 9.into()),
                 ],
             ),
-            "22G0L: property graph `g`: row 2 of edge table `e` has a source key that matches no \
-             row of vertex table `v`; 2 rows of the table match no vertex",
+            "22G0L: property graph \"g\": row 2 of edge table \"e\" has a source key that matches no \
+             row of vertex table \"v\"; 2 rows of the table match no vertex",
         );
         is(
             error_of(vec![v(1.into()), v(2.into()), v(1e0.into())], vec![]),
-            "22000: property graph `g`: rows 1 and 3 of vertex table `v` have the same KEY: \
+            "22000: property graph \"g\": rows 1 and 3 of vertex table \"v\" have the same KEY: \
              element ids come from keys, so keys must be unique",
         );
         is(
             error_of(vec![v(Value::from(list![SECRET]))], vec![]),
-            "22000: property graph `g`: row 1 of vertex table `v` has a KEY column `id` of type \
+            "22000: property graph \"g\": row 1 of vertex table \"v\" has a KEY column \"id\" of type \
              LIST; a key column holds a scalar",
         );
         is(
             error_of(vec![v(f64::NAN.into())], vec![]),
-            "22000: property graph `g`: row 1 of vertex table `v` has a KEY column `id` of type \
+            "22000: property graph \"g\": row 1 of vertex table \"v\" has a KEY column \"id\" of type \
              FLOAT that is not finite; a key column holds a scalar",
         );
         is(
             error_of(vec![v(SECRET.repeat(MAX_ID_BYTES).into())], vec![]),
-            "22000: property graph `g`: row 1 of vertex table `v` has a KEY that makes an \
+            "22000: property graph \"g\": row 1 of vertex table \"v\" has a KEY that makes an \
              element id of more than 4096 bytes",
         );
     }
@@ -866,7 +878,7 @@ mod tests {
         let error = build_with(&def, vec![vec![vertex], vec![]], 100).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "22000: property graph `g`: row 1 of vertex table `v` is not a tuple, so it has no \
+            "22000: property graph \"g\": row 1 of vertex table \"v\" is not a tuple, so it has no \
              columns"
         );
     }
