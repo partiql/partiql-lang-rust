@@ -17,6 +17,8 @@ use graph_run::{as_static, GraphFrame};
 use partiql_graph::GraphWork;
 use std::rc::Rc;
 
+#[cfg(test)]
+mod absent_fields;
 mod graph_run;
 
 /// Where a run of the dispatch loop stopped.
@@ -97,6 +99,9 @@ pub struct CursorInfo {
     /// The source's rows are in an order known when the query compiles (a list), so each
     /// has a position (`AT`). A cursor bound to a value when it opens learns it then.
     pub ordered: bool,
+    /// The registers in this cursor's window: one per projection of the scan's layout, or one for
+    /// a scan that reads whole values. The source can write no others.
+    pub(crate) width: u16,
 }
 
 /// Compiled query execution plan — pure bytecode.
@@ -788,7 +793,16 @@ impl<'vm> QueryIterator<'vm> {
                     let floor = self.vm.scratch_floors.last().copied().unwrap_or_default();
                     banks[1].rewind(floor);
                     banks[bank_id].reset();
-                    let slot_base = self.vm.compiled.cursors[c].slot_base as usize;
+                    let info = &self.vm.compiled.cursors[c];
+                    let base = info.slot_base as usize;
+                    let Some(window) = regs.get_mut(base..base + info.width as usize) else {
+                        return Some(Err(EngineError::IllegalState(format!(
+                            "the registers of cursor {cursor_id} are out of range"
+                        ))));
+                    };
+                    // A source may write only the fields the row has. The rest must not keep the
+                    // last row's values, whose memory was just reset
+                    window.fill(ValueRef::Missing);
 
                     let cursor = match self.vm.cursors.get_mut(c) {
                         Some(Some(c)) => c,
@@ -802,8 +816,7 @@ impl<'vm> QueryIterator<'vm> {
 
                     // Write next row into registers via RegisterWriter (row bank)
                     let has_row = {
-                        let mut writer =
-                            RegisterWriter::new(&mut regs[slot_base..], &banks[bank_id]);
+                        let mut writer = RegisterWriter::new(window, &banks[bank_id]);
                         match cursor.next_row(&mut writer) {
                             Ok(has) => has,
                             Err(e) => return Some(Err(e)),
