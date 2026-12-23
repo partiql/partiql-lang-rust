@@ -789,13 +789,13 @@ impl<'vm> QueryIterator<'vm> {
                     let floor = self.vm.scratch_floors.last().copied().unwrap_or_default();
                     banks[1].rewind(floor);
                     banks[bank_id].reset();
-                    let CursorInfo {
-                        slot_base, slots, ..
-                    } = self.vm.compiled.cursors[c];
-                    let (slot_base, slots) = (slot_base as usize, slots as usize);
+                    let info = &self.vm.compiled.cursors[c];
+                    let window = &mut regs[info.slot_base as usize..];
                     // A source may write only the fields the row has. The rest must not keep the
                     // last row's values, whose memory was just reset
-                    regs[slot_base..slot_base + slots].fill(ValueRef::Missing);
+                    for reg in window.iter_mut().take(info.slots as usize) {
+                        *reg = ValueRef::Missing;
+                    }
 
                     let cursor = match self.vm.cursors.get_mut(c) {
                         Some(Some(c)) => c,
@@ -809,8 +809,7 @@ impl<'vm> QueryIterator<'vm> {
 
                     // Write next row into registers via RegisterWriter (row bank)
                     let has_row = {
-                        let mut writer =
-                            RegisterWriter::new(&mut regs[slot_base..], &banks[bank_id]);
+                        let mut writer = RegisterWriter::new(window, &banks[bank_id]);
                         match cursor.next_row(&mut writer) {
                             Ok(has) => has,
                             Err(e) => return Some(Err(e)),
