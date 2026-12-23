@@ -87,13 +87,13 @@ These forms are errors. Most of them fail when the query is planned.
 | Instead of | Write |
 |---|---|
 | `j.a`, `j[0]`, `j.*` on a value of type JSON | `JSON_VALUE(j, 'lax $.a')` or `JSON_QUERY(j, 'lax $[0]')` |
-| `UNPIVOT j` | `FROM` over `JSON_QUERY(j, 'lax $.keyvalue()' WITH WRAPPER)` |
+| `UNPIVOT j` | `FROM` over `JSON_QUERY(j, 'lax $.keyvalue()' WITH WRAPPER)`, with `JSON(text)` for `j` when it is JSON text |
 | `CAST(text AS JSON)`, for text or a number | `JSON(text)` |
 | `CAST(j AS INT)` | `JSON_VALUE(j, 'lax $' RETURNING INT)` |
 | `CAST(j AS STRING)` | `JSON_QUERY(j, 'lax $' RETURNING STRING)` |
-| `j = 1`, `ORDER BY j`, `GROUP BY j`, `DISTINCT` and other comparisons of JSON | the same on `JSON_VALUE(j, 'lax $' RETURNING INT)` |
+| `j = 1`, `ORDER BY j`, `GROUP BY j`, `DISTINCT` and other comparisons of JSON | the same on the member to compare, as in `JSON_VALUE(j, 'lax $.price' RETURNING DECIMAL(10, 2)) = 1` |
 | `RETURNING JSON` in `JSON_QUERY` | `JSON_QUERY(JSON(text), ...)`, which gives a value of type JSON |
-| `ERROR ON EMPTY`, `ERROR ON ERROR` | a `DEFAULT` value the data can't hold, or `JSON_EXISTS(... UNKNOWN ON ERROR)` |
+| `ERROR ON EMPTY`, `ERROR ON ERROR` | `DEFAULT` with a value the data never has, as in `RETURNING INT DEFAULT -1 ON ERROR`, and a `WHERE` that looks for it; or `JSON_EXISTS(... UNKNOWN ON ERROR)` |
 | `like_regex` and `.datetime()` in a path | `LIKE` on a `JSON_VALUE`, and `.date()`, `.time()` or `.timestamp()` |
 | a path that is not a string literal | `PASSING` for the parts that change |
 
@@ -105,3 +105,8 @@ A path call may use 100,000,000 steps, roughly one per item it visits. Change it
 in `partiql-eval` and `ExecutionContext::with_max_json_steps` in `partiql-vm`. JSON text has a limit on its length, its
 nesting depth, and the length of a string, a key and a number: see the [`partiql-json`](../partiql-json/src/lib.rs)
 constants `MAX_TEXT_LENGTH`, `MAX_DEPTH`, `MAX_STRING_LENGTH`, `MAX_KEY_LENGTH` and `MAX_NUMBER_LENGTH`.
+
+The two engines keep a different number of fraction digits for a `RETURNING TIME` or `TIMESTAMP` value: `partiql-eval`
+keeps nanoseconds, and `partiql-vm` rounds to microseconds.
+
+A string with a control character, in a value of type JSON written as text Ion, does not read back. Binary Ion keeps it.

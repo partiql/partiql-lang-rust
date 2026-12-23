@@ -873,10 +873,7 @@ mod parity {
             for outcome in [&permissive, &strict] {
                 let known = !outcome.starts_with("parse") && !outcome.starts_with("bind");
                 assert!(known, "{query}: {outcome}");
-                assert!(
-                    outcome.starts_with("compile") || !outcome.contains("INTERNAL_ERROR"),
-                    "{query}: {outcome}"
-                );
+                assert!(!outcome.contains("INTERNAL_ERROR"), "{query}: {outcome}");
             }
             match permissive.as_str() {
                 "NULL" | "MISSING" => {}

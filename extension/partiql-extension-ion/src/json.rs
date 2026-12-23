@@ -619,6 +619,7 @@ fn read_second(d: Decimal) -> Option<(u8, u32)> {
 /// that fits INTEGER is an INTEGER, and a DECIMAL's precision is at least its scale. ion-rs' text writer doesn't
 /// escape control characters, and its text reader refuses them, so a string that holds one reads back only from
 /// binary Ion.
+// TODO: write a control character as an escape in text Ion once ion-rs' text writer does.
 pub(crate) fn encode_json<I>(writer: &mut I, item: &JsonItem) -> IonEncodeResult
 where
     I: IonWriter,
