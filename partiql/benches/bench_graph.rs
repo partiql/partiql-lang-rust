@@ -1,5 +1,5 @@
 //! Graph query benchmarks over the pinned power-law graphs of `graph/mod.rs`, at 10k, 100k
-//! and 1M edges, on `partiql-eval`.
+//! and 1M edges, on `partiql-eval` and on `partiql-vm` (the `vm_` series).
 //!
 //! Each target checks its count against the pinned one before it is timed, and runs with its
 //! pinned budget. The `Benchmark` workflow runs this suite in its own job, so the main job
@@ -13,6 +13,7 @@ use criterion::{
     black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, SamplingMode,
 };
 
+use graph::vm::{vm, vm_graph, vm_plan, vm_run};
 use graph::{bindings, plan, run, target, GenGraph, Query, Start, SCALES};
 
 /// The name of a scale, as in `1m`.
@@ -31,6 +32,7 @@ fn bench_graph(c: &mut Criterion) {
         let generated = GenGraph::generate(edges);
         let starts = generated.starts();
         let value = generated.to_value();
+        let vm_value = vm_graph(&value);
 
         let mut group = c.benchmark_group(format!("graph_{}", scale_name(edges)));
         group
@@ -66,6 +68,13 @@ fn bench_graph(c: &mut Criterion) {
                 &compiled,
                 |b, compiled| b.iter(|| run(black_box(compiled), bindings(&value), budget)),
             );
+            // The same query on the VM, which must count the same and spend the same work
+            let mut machine = vm(&vm_plan(&text), &vm_value, budget);
+            assert_eq!(vm_run(&mut machine), (count, used), "vm {}", query.name());
+            group.bench_function(
+                BenchmarkId::new(format!("vm_{}", query.name()), "auto"),
+                |b| b.iter(|| vm_run(black_box(&mut machine))),
+            );
         }
         drop(generated);
 
@@ -81,6 +90,12 @@ fn bench_graph(c: &mut Criterion) {
                     BenchmarkId::new(query.name(), start.name()),
                     &compiled,
                     |b, compiled| b.iter(|| run(black_box(compiled), bindings(&value), t.budget)),
+                );
+                let mut machine = vm(&vm_plan(&text), &vm_value, t.budget);
+                assert_eq!(vm_run(&mut machine), (count, used), "vm {text}");
+                group.bench_function(
+                    BenchmarkId::new(format!("vm_{}", query.name()), start.name()),
+                    |b| b.iter(|| vm_run(black_box(&mut machine))),
                 );
             }
         }
