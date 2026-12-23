@@ -324,10 +324,21 @@ fn count_pass() {
     PASSES.with(|p| p.set(p.get() + 1));
 }
 
-/// The most shape facts one graph value keeps. A fact past it is computed for the plan that
-/// needs it and not kept. A fact is one boolean, so this bounds what a long-lived graph value
-/// holds, not only its size: each fact not kept costs a pass over the nodes per new plan.
+/// The most shape facts one graph value keeps. Each kept fact holds its key, a copy of the
+/// label expression and property name, so this and [`MAX_FACT_KEY_SIZE`] bound the keys a
+/// long-lived graph value holds to 64 KiB.
+///
+/// Facts are kept first come, first kept, and never evicted. Once a graph value holds 64,
+/// every other fact is computed for the plan that needs it and not kept, so it costs a pass
+/// over the nodes for each new plan. Results do not change either way.
 pub(crate) const MAX_SHAPE_FACTS: usize = 64;
+
+/// The largest key a kept fact may have, in bytes: `size_of::<LabelKey>()` for each node of
+/// its label expression, `size_of::<SeedRead>()` for its property, and the bytes of every
+/// name. A fact with a larger key is computed and not kept, so a query with a large label
+/// expression, even one of empty names, or a long property name cannot make a graph value
+/// hold a copy of it.
+pub(crate) const MAX_FACT_KEY_SIZE: usize = 1024;
 
 /// The shape facts of one graph value: whether every node a label admits has a given kind of
 /// value for a given property. They are kept with the graph value
@@ -348,8 +359,25 @@ struct FactKey {
     kind: PropertyKind,
 }
 
+impl FactKey {
+    /// The bytes it holds, as [`MAX_FACT_KEY_SIZE`] counts them.
+    fn size(&self) -> usize {
+        let name = match &self.read {
+            SeedRead::Property(BindingsName::CaseSensitive(name))
+            | SeedRead::Property(BindingsName::CaseInsensitive(name)) => name.len(),
+            SeedRead::Property(_) => usize::MAX / 2,
+            SeedRead::ElementId => 0,
+        };
+        self.label
+            .size()
+            .saturating_add(std::mem::size_of::<SeedRead>())
+            .saturating_add(name)
+    }
+}
+
 /// A node pattern's label expression as written, as a key: two equal keys admit the same
-/// nodes of every graph, as [`same_label`] says.
+/// nodes of every graph. It is also what groups a plan's hints into one pass, so one
+/// definition decides both which hints share a pass and which facts they read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LabelKey {
     Always,
@@ -362,8 +390,22 @@ enum LabelKey {
 }
 
 impl LabelKey {
-    /// The key of `label`, or `None` for a label expression this does not know, whose facts
-    /// are then not kept.
+    /// The bytes it holds, as [`MAX_FACT_KEY_SIZE`] counts them: `size_of::<LabelKey>()` per
+    /// node, plus the bytes of every name.
+    fn size(&self) -> usize {
+        let node = std::mem::size_of::<LabelKey>();
+        match self {
+            LabelKey::Always | LabelKey::Never | LabelKey::AnyLabel => node,
+            LabelKey::Named(name) => node.saturating_add(name.len()),
+            LabelKey::Negated(inner) => node.saturating_add(inner.size()),
+            LabelKey::Conjunction(inner) | LabelKey::Disjunction(inner) => inner
+                .iter()
+                .fold(node, |size, k| size.saturating_add(k.size())),
+        }
+    }
+
+    /// The key of `label`, or `None` for a label expression this does not know. Its facts
+    /// are then not kept, and its hints share a pass with no other.
     fn of(label: &LabelFilter<StringGraphTypes>) -> Option<LabelKey> {
         let each = |inner: &[LabelFilter<StringGraphTypes>]| {
             inner.iter().map(LabelKey::of).collect::<Option<Vec<_>>>()
@@ -382,16 +424,17 @@ impl LabelKey {
 }
 
 impl ShapeFacts {
-    /// Whether each of `needed` holds at every node `label` admits in `graph`: the kept facts,
+    /// Whether each of `needed` holds at every node `label` admits in `graph`, where `written`
+    /// is the label's key, if it has one: the kept facts,
     /// and one pass over the nodes for the others, which are then kept while there is room.
     fn holds(
         graph: &SimpleGraph,
-        written: &LabelFilter<StringGraphTypes>,
+        written: Option<&LabelKey>,
         label: &LabelFilter<SimpleGraphTypes>,
         needed: &[(&BindingsName<'static>, PropertyKind)],
     ) -> Vec<bool> {
         let facts = graph.derived::<ShapeFacts>();
-        let keys: Option<Vec<FactKey>> = LabelKey::of(written).map(|label| {
+        let keys: Option<Vec<FactKey>> = written.map(|label| {
             needed
                 .iter()
                 .map(|(key, kind)| FactKey {
@@ -430,7 +473,7 @@ impl ShapeFacts {
                 if fact.is_none() {
                     *fact = Some(pass[i]);
                     if let Some(keys) = &keys {
-                        if kept.len() < MAX_SHAPE_FACTS {
+                        if kept.len() < MAX_SHAPE_FACTS && keys[i].size() <= MAX_FACT_KEY_SIZE {
                             kept.insert(keys[i].clone(), pass[i]);
                         }
                     }
@@ -446,17 +489,16 @@ impl ShapeFacts {
 /// for the facts not yet kept, reading each such property once per admitted node.
 fn prove(graph: &SimpleGraph, hints: &[KernelHint], filters: usize) -> ProvenKernels {
     let mut table: Vec<Option<ProvenWhere>> = (0..filters).map(|_| None).collect();
-    let mut grouped: Vec<Vec<&KernelHint>> = vec![];
+    // Hints with equal label keys share a pass. A label with no key shares with no other.
+    let mut grouped: Vec<(Option<LabelKey>, Vec<&KernelHint>)> = vec![];
     for hint in hints {
-        match grouped
-            .iter_mut()
-            .find(|g| same_label(&g[0].label, &hint.label))
-        {
-            Some(group) => group.push(hint),
-            None => grouped.push(vec![hint]),
+        let key = LabelKey::of(&hint.label);
+        match grouped.iter_mut().find(|(k, _)| key.is_some() && *k == key) {
+            Some((_, group)) => group.push(hint),
+            None => grouped.push((key, vec![hint])),
         }
     }
-    for group in grouped {
+    for (key, group) in grouped {
         let Some(label) = resolve(&group[0].label, graph) else {
             continue;
         };
@@ -470,7 +512,7 @@ fn prove(graph: &SimpleGraph, hints: &[KernelHint], filters: usize) -> ProvenKer
                 }
             }
         }
-        let holds = ShapeFacts::holds(graph, &group[0].label, &label, &needed);
+        let holds = ShapeFacts::holds(graph, key.as_ref(), &label, &needed);
         for hint in group {
             let mut reads = vec![];
             hint.kernel.reads(&mut reads);
@@ -492,23 +534,6 @@ fn prove(graph: &SimpleGraph, hints: &[KernelHint], filters: usize) -> ProvenKer
         }
     }
     table.into_boxed_slice()
-}
-
-/// Whether two label expressions are the same as written, so that they admit the same nodes.
-fn same_label(a: &LabelFilter<StringGraphTypes>, b: &LabelFilter<StringGraphTypes>) -> bool {
-    let all = |a: &[LabelFilter<StringGraphTypes>], b: &[LabelFilter<StringGraphTypes>]| {
-        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_label(a, b))
-    };
-    match (a, b) {
-        (LabelFilter::Always, LabelFilter::Always)
-        | (LabelFilter::Never, LabelFilter::Never)
-        | (LabelFilter::AnyLabel, LabelFilter::AnyLabel) => true,
-        (LabelFilter::Named(a), LabelFilter::Named(b)) => a == b,
-        (LabelFilter::Negated(a), LabelFilter::Negated(b)) => same_label(a, b),
-        (LabelFilter::Conjunction(a), LabelFilter::Conjunction(b))
-        | (LabelFilter::Disjunction(a), LabelFilter::Disjunction(b)) => all(a, b),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -611,6 +636,71 @@ mod tests {
         };
         assert_eq!(proven(&g, hint(sensitive, "A")), Some(true));
         assert_eq!(passes() - before, 4);
+    }
+
+    /// The facts `g` keeps.
+    fn kept(g: &SimpleGraph) -> usize {
+        g.derived::<ShapeFacts>().facts.lock().expect("lock").len()
+    }
+
+    #[test]
+    fn a_fact_with_a_key_past_max_fact_key_size_is_not_kept() {
+        // A key of label `A` and a property named `name` is the two nodes' sizes and 1 + len.
+        let fixed = std::mem::size_of::<LabelKey>() + 1 + std::mem::size_of::<SeedRead>();
+        let at = |len: usize| hint(cmp(&"w".repeat(len), CmpOp::Lt, Scalar::Int(1)), "A");
+        let g = graph(vec![ints(10), ints(60)]);
+        assert_eq!(proven(&g, at(MAX_FACT_KEY_SIZE - fixed)), None);
+        assert_eq!(kept(&g), 1, "a key of exactly the limit is kept");
+        let before = passes();
+        assert_eq!(proven(&g, at(MAX_FACT_KEY_SIZE - fixed + 1)), None);
+        assert_eq!(proven(&g, at(MAX_FACT_KEY_SIZE - fixed + 1)), None);
+        assert_eq!(kept(&g), 1, "one byte more is not kept");
+        // Not kept, so each new plan makes its pass again.
+        assert_eq!(passes() - before, 2);
+    }
+
+    #[test]
+    fn a_wide_label_of_empty_names_is_not_kept() {
+        // Every node of a label expression counts, so empty names cannot hide its size.
+        let names = MAX_FACT_KEY_SIZE / std::mem::size_of::<LabelKey>() + 1;
+        let label = LabelFilter::Disjunction(
+            (0..names)
+                .map(|_| LabelFilter::Named(String::new()))
+                .collect(),
+        );
+        let g = graph(vec![ints(10), ints(60)]);
+        let wide = KernelHint {
+            filter: FilterId(0),
+            kernel: cmp("w", CmpOp::Lt, Scalar::Int(50)),
+            label,
+        };
+        let table = KernelCache::default().proven(&g, &[wide], 1, false);
+        // No node has an empty label, so the label admits none and the kernel is proven.
+        assert!(table[0].is_some());
+        assert_eq!(kept(&g), 0);
+    }
+
+    #[test]
+    fn hints_are_grouped_by_label_key_into_one_pass_each() {
+        let g = graph(vec![ints(10), ints(60), ints(40)]);
+        let with = |filter: u32, kernel: Kernel, label: LabelFilter<StringGraphTypes>| KernelHint {
+            filter: FilterId(filter),
+            kernel,
+            label,
+        };
+        let a = || LabelFilter::Named("A".into());
+        let run = |hints: Vec<KernelHint>| {
+            let before = passes();
+            KernelCache::default().proven(&g, &hints, hints.len(), false);
+            passes() - before
+        };
+        // Two hints on `A`, reading facts not yet kept, share one pass.
+        let lt = |name: &str| cmp(name, CmpOp::Lt, Scalar::Int(50));
+        assert_eq!(run(vec![with(0, lt("p"), a()), with(1, lt("q"), a())]), 1);
+        // `A` and `B` are two groups, so two passes.
+        let b = LabelFilter::Named("B".into());
+        assert_eq!(run(vec![with(0, lt("r"), a()), with(1, lt("s"), b)]), 2);
+        // Every label form has a key today; one without would share a pass with no other.
     }
 
     #[test]
@@ -735,22 +825,13 @@ mod tests {
 
     #[test]
     fn hints_with_one_label_share_one_pass() {
-        assert!(same_label(
-            &LabelFilter::Named("A".into()),
-            &LabelFilter::Named("A".into())
-        ));
-        assert!(!same_label(
-            &LabelFilter::Named("A".into()),
-            &LabelFilter::Named("B".into())
-        ));
-        let ab = || {
-            LabelFilter::Disjunction(vec![
-                LabelFilter::Named("A".into()),
-                LabelFilter::Named("B".into()),
-            ])
-        };
-        assert!(same_label(&ab(), &ab()));
-        assert!(!same_label(&ab(), &LabelFilter::Always));
+        let key = |l: &LabelFilter<StringGraphTypes>| LabelKey::of(l).expect("a key");
+        let a = || LabelFilter::Named("A".into());
+        assert_eq!(key(&a()), key(&a()));
+        assert_ne!(key(&a()), key(&LabelFilter::Named("B".into())));
+        let ab = || LabelFilter::Disjunction(vec![a(), LabelFilter::Named("B".into())]);
+        assert_eq!(key(&ab()), key(&ab()));
+        assert_ne!(key(&ab()), key(&LabelFilter::Always));
         // Two kernels on one label, one of which fails, are proven one by one.
         let g = graph(vec![ints(10), None, ints(40)]);
         let mut second = hint(cmp("s", CmpOp::Eq, Scalar::Int(1)), "A");

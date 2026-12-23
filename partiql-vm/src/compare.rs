@@ -174,7 +174,10 @@ impl<'a> EqOperand<'a> {
             // Graphs are equal when they are structurally equal, as in `partiql_value`
             (ValueRef::Graph(a), ValueRef::Graph(b)) => ValueRef::Bool(a.cmp(b).is_eq()),
             // Items are equal by kind and value, as in `partiql_value` (EXPERIMENTAL)
-            (ValueRef::Json(a), ValueRef::Json(b)) => ValueRef::Bool(json_cmp(a, b).is_eq()),
+            // `==` on the views, which checks the lengths and fingerprints before it compares the nodes.
+            (ValueRef::Json(a), ValueRef::Json(b)) => {
+                ValueRef::Bool(JsonView::from_trusted(a) == JsonView::from_trusted(b))
+            }
             // A list's or bag's key has its elements, so lengths that differ settle it
             (ValueRef::List(a), ValueRef::List(b)) | (ValueRef::Bag(a), ValueRef::Bag(b))
                 if a.len() != b.len() =>

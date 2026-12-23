@@ -180,9 +180,10 @@ A struct annotated `$graph` in a field is a graph value, in the shape of the Ion
 literal (see `docs/graph-queries.md`). Its payloads are always PartiQL-encoded Ion, so
 `$bag::`, `$missing::null` and datetimes keep their meaning. Every value in a graph, its own
 lists and structs included, nests at most 128 levels deep, so a payload has 3 fewer levels
-than a plain field. A payload cannot hold an `$ion::` or `$json::` value, or a time or
-timestamp with more than 6 fractional digits (`node 0's payload has a time with 9 fractional
-digits; the VM keeps 6`). A graph cannot be a top-level value of `read()` and friends.
+than a plain field. A payload may hold a `$json::` value, kept exactly, nanoseconds included.
+It cannot hold an `$ion::` value, or a time or timestamp outside `$json` with more than 6
+fractional digits (`node 0's payload has a time with 9 fractional digits; the VM keeps 6`). A
+graph cannot be a top-level value of `read()` and friends.
 
 Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. Their matching
 has the engine's default budget of 1,000,000 units of graph work per query, apart from
@@ -269,6 +270,35 @@ the budget and the point a query fails at are the same with or without it.
 `--format ion` writes a graph back in the `$graph::` shape, which reads back equal. Text output
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to
 read one.
+
+A value annotated `$json`, in a field or a list, is a value of type JSON (EXPERIMENTAL), in the
+shape of PartiQL-encoded Ion: a struct is an object, with its members in order and repeated
+keys kept, a list is an array, `null` is SQL/JSON null, and `$date::`, `$time::` and
+`$timestamp::` structs are datetimes. `$json` must be the first annotation, and a value that
+breaks a rule, such as `$json::nan`, is an error that starts `Invalid $json value`. An item's
+own arrays and objects nest at most 255 levels, wherever it is in the row. A value of type
+JSON cannot be a top-level value of `read()` and friends.
+
+Text output prints a value of type JSON in a form that reads back as it: as a query, or for an
+item that holds a datetime, through `read()` and friends:
+
+| The item | Prints as |
+|---|---|
+| Holds no datetime | `JSON('{"a": [1, 2.50, 1.5e0]}')`: a DOUBLE always has an exponent, a DECIMAL keeps its scale, and a `'` is doubled |
+| A datetime | `JSON_QUERY(JSON('{}'), 'lax $d' PASSING DATE '2024-01-01' AS d)` |
+| An array or object that holds a datetime | its `$json` Ion form between backticks, `` `$json::{d: $date::{year: 2024, month: 1, day: 1}}` ``, with each backtick in it written `\x60`. `read()` and friends read it back. Run as a query, it is an Ion literal, which a table can't store yet |
+
+A datetime with digits past microseconds prints in its Ion form too, since the VM keeps a
+`PASSING` datetime to the microsecond and an item keeps nanoseconds.
+`--format ion` writes `$json::` values.
+
+Tables store values of type JSON, as fields, in containers and as whole rows. A stored item
+nests at most 128 levels, counted from its own root, and takes at most 1 MiB (1,048,576 bytes,
+its version byte included) in its row; an item past either is refused when it is written. These
+are the caps pqlite's other stored values have. Only writing checks them, and reading takes
+items up to their own caps (255 levels and 256 MiB), so a later pqlite can raise them and an
+older one still reads every file. The first value of type JSON written stamps the file with
+schema version 4, so an older pqlite refuses to open it.
 
 `stdin()` reads piped input only (`cat rows.json | pqlite exec "SELECT * FROM stdin()"`); it
 is an error when stdin is a terminal, as in the REPL.

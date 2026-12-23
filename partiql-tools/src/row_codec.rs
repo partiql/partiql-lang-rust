@@ -5,13 +5,19 @@
 //!   tagged_value = tag(u8) payload
 //!   payload(TAG_TUPLE) = field_count(u32 LE) (name_len(u32 LE) name_utf8 tagged_value){N}
 //!   payload(TAG_LIST | TAG_BAG) = count(u32 LE) tagged_value{N}
+//!   payload(TAG_JSON) = tape_len(u32 LE) stored_tape
+//!
+//! A stored tape is `partiql-json-item`'s: its version byte, then one node. The decoder
+//! validates it, so a corrupt one is an error, never an item.
 //!
 //! All multi-byte VALUE bytes are little-endian. Row-id KEYS in LMDB stay
 //! big-endian (encoded as `row_id.to_be_bytes()` under `heed::types::Bytes`)
 //! so the B+tree's lexicographic order matches numeric order.
 
 use partiql_graph::GraphWork;
+use partiql_json_item::{JsonItem, JsonKind, JsonView, MAX_TAPE_BYTES, TAPE_VERSION};
 use partiql_vm::value::{FieldName, RegisterReader, RowShape, ValueType, ValueView};
+use std::cell::Cell;
 
 /// Cap on `field_count` to bound `Vec::with_capacity` against a flipped byte.
 pub const MAX_FIELDS_PER_ROW: u32 = 1024;
@@ -35,6 +41,22 @@ pub const MAX_STRING_LEN: u32 = 1024 * 1024;
 /// is always decodable.
 pub const MAX_RECURSION_DEPTH: u32 = 128;
 
+/// Cap on a stored value of type JSON: its stored tape, version byte included, in bytes. It is
+/// [`MAX_BYTES_LEN`], the cap on any other byte payload. A string inside the item is shorter
+/// than the tape, so this also keeps it within [`MAX_STRING_LEN`].
+///
+/// A stored item also nests at most [`MAX_RECURSION_DEPTH`] arrays and objects, counted from
+/// the item's own root. Both caps are smaller than the item's own (`partiql_json_item::MAX_TAPE_BYTES`
+/// and `MAX_DEPTH`, 255), so a query can make an item that pqlite refuses to store, with an
+/// error that names the cap. The decoder takes items up to those caps of their own, so the
+/// encoder stays the stricter side.
+///
+/// Why these caps: they are the ones pqlite's other stored values have (1 MiB for strings and
+/// bytes, 128 levels for containers). Only the encoder enforces them, and the decoder takes any
+/// item up to the item's own caps, so they can be raised later without breaking stored files or
+/// needing a new schema version.
+pub const MAX_JSON_LEN: u32 = MAX_BYTES_LEN;
+
 /// Cap on List/Bag element count to bound work when decoding a
 /// (possibly adversarial) on-disk container payload. Graphs have their own limits, in
 /// [`GraphLimits`].
@@ -43,6 +65,28 @@ pub const MAX_CONTAINER_ELEMENTS: u32 = 65_536;
 /// The most nodes and the most edges a stored graph could have in schema version 2. A file
 /// that stores a larger graph is stamped version 3, which an older pqlite refuses at open.
 pub const V2_MAX_GRAPH_ELEMENTS: u32 = 65_536;
+
+/// The schema version that first has values of type JSON (`TAG_JSON`).
+pub(crate) const JSON_SCHEMA_VERSION: u32 = 4;
+
+thread_local! {
+    /// The schema version the rows this thread encoded since [`take_schema`] last read it need,
+    /// or 0 if they need none past version 1. The encoder is a set of free functions over a
+    /// byte buffer, so this records what one statement wrote without threading it through
+    /// every one of them.
+    static SCHEMA: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The schema version the rows this thread encoded since the last call need (0 for none),
+/// and resets it.
+pub(crate) fn take_schema() -> u32 {
+    SCHEMA.with(|w| w.replace(0))
+}
+
+/// Records that a value written needs schema `version`.
+pub(crate) fn needs_schema(version: u32) {
+    SCHEMA.with(|w| w.set(w.get().max(version)));
+}
 
 /// The default of `--max-graph-nodes`. PQLITE.md has the memory math behind the defaults.
 pub const DEFAULT_MAX_GRAPH_NODES: u32 = 1 << 22;
@@ -286,7 +330,8 @@ impl Default for GraphRead {
     }
 }
 
-// Tag taxonomy: scalars 0x00-0x07 and 0x0B-0x0D, containers 0x08-0x0A, graphs 0x0E.
+// Tag taxonomy: scalars 0x00-0x07 and 0x0B-0x0D, containers 0x08-0x0A, graphs 0x0E, values
+// of type JSON 0x0F.
 // deserialize_row_into tells a container-rooted row from a scalar-rooted one
 // by `is_container_tag`. Tags are never renumbered: rows stay readable.
 pub const TAG_NULL: u8 = 0x00;
@@ -308,6 +353,8 @@ pub const TAG_TIME: u8 = 0x0C;
 pub const TAG_TIMESTAMP: u8 = 0x0D;
 /// payload = a graph: see `graph_codec`
 pub const TAG_GRAPH: u8 = 0x0E;
+/// payload = a value of type JSON (EXPERIMENTAL): tape length (u32 LE), then the stored tape
+pub const TAG_JSON: u8 = 0x0F;
 
 /// Whether a value's tag is a container's.
 fn is_container_tag(tag: u8) -> bool {
@@ -341,8 +388,7 @@ impl std::error::Error for SerializeError {}
 /// silently corrupts every persisted row.
 ///
 /// Graphs must fit `graphs`. A caller that must know the schema version the row needs (to
-/// stamp it) clears `graph_codec::take_graph_schema` before encoding and reads it after, on the
-/// same thread.
+/// stamp it) clears [`take_schema`] before encoding and reads it after, on the same thread.
 pub fn serialize_row(
     row: &RegisterReader<'_>,
     row_shape: &RowShape,
@@ -611,6 +657,12 @@ pub(crate) fn write_value_from_view(
                 "{prefix}: an Ion literal (variant) value cannot be stored yet"
             )));
         }
+        ValueType::Json => {
+            let item = view
+                .get_json()
+                .map_err(|e| SerializeError::Unsupported(format!("JSON view: {e}")))?;
+            write_json(&item, field_name, buf)?;
+        }
         // A type a newer VM adds, which the row format has no tag for
         _ => {
             let prefix = location(field_name);
@@ -620,6 +672,58 @@ pub(crate) fn write_value_from_view(
         }
     }
     Ok(())
+}
+
+/// Write a value of type JSON within the stored caps, [`MAX_JSON_LEN`] and
+/// [`MAX_RECURSION_DEPTH`]. The item's depth is its own: it does not add to the depth of the row
+/// around it, since the decoder reads the tape without recursing. The caps are checked on the
+/// item in place, and its node is copied into the row once.
+fn write_json(
+    item: &JsonItem,
+    field_name: Option<&str>,
+    buf: &mut Vec<u8>,
+) -> Result<(), SerializeError> {
+    let refuse = |why: String| {
+        SerializeError::Unsupported(format!(
+            "{}: a value of type JSON cannot be stored: {why}",
+            location(field_name)
+        ))
+    };
+    let view = item.view();
+    let node = view.as_bytes();
+    // The stored tape is the version byte and the node
+    if node.len() + 1 > MAX_JSON_LEN as usize {
+        return Err(refuse(format!("it takes more than {MAX_JSON_LEN} bytes")));
+    }
+    if json_depth(view) > MAX_RECURSION_DEPTH as usize {
+        return Err(refuse(format!(
+            "its arrays and objects nest more than {MAX_RECURSION_DEPTH} levels deep"
+        )));
+    }
+    needs_schema(JSON_SCHEMA_VERSION);
+    buf.push(TAG_JSON);
+    // Safe: the check above bounds the tape to MAX_JSON_LEN (u32).
+    buf.extend_from_slice(&((node.len() + 1) as u32).to_le_bytes());
+    buf.push(TAPE_VERSION);
+    buf.extend_from_slice(node);
+    Ok(())
+}
+
+/// How many arrays and objects `item` nests, as `JsonBuilder` counts them: a scalar is 0 and
+/// `[]` is 1. It keeps its own stack, so depth costs no call stack.
+fn json_depth(item: JsonView<'_>) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(item, 0usize)];
+    while let Some((v, depth)) = stack.pop() {
+        let children: Box<dyn Iterator<Item = JsonView<'_>>> = match v.kind() {
+            JsonKind::Array => Box::new(v.elements()),
+            JsonKind::Object => Box::new(v.members().map(|(_, m)| m)),
+            _ => continue,
+        };
+        deepest = deepest.max(depth + 1);
+        stack.extend(children.map(|c| (c, depth + 1)));
+    }
+    deepest
 }
 
 /// Where a value that cannot be stored is, for an error: `field 'g'` or `top-level value`.
@@ -763,6 +867,12 @@ pub enum DeserializeError {
     CorruptGraph(String),
     /// Decoding one stored graph passed the budget: its limit.
     GraphWorkExceeded(usize),
+    /// A stored value of type JSON whose tape is longer than an item's own cap,
+    /// `partiql_json_item::MAX_TAPE_BYTES`.
+    JsonTooLong(u32),
+    /// A stored value of type JSON whose tape does not validate: why, naming a byte position
+    /// only.
+    CorruptJson(String),
 }
 
 impl std::fmt::Display for DeserializeError {
@@ -810,6 +920,13 @@ impl std::fmt::Display for DeserializeError {
             }
             DeserializeError::Unsupported(m) => write!(f, "unsupported: {m}"),
             DeserializeError::CorruptGraph(m) => write!(f, "stored graph is corrupt: {m}"),
+            DeserializeError::JsonTooLong(len) => write!(
+                f,
+                "a value of type JSON of {len} bytes exceeds MAX_TAPE_BYTES ({MAX_TAPE_BYTES})"
+            ),
+            DeserializeError::CorruptJson(m) => {
+                write!(f, "stored value of type JSON is corrupt: {m}")
+            }
             // The text of the budget error of graph matching, `max_graph_bindings`
             DeserializeError::GraphWorkExceeded(limit) => write!(
                 f,
@@ -851,6 +968,7 @@ unsafe fn decode_top_scalar_into(
         Scalar::Date(d) => writer.write_date(target_slot, d).map_err(io_err)?,
         Scalar::Time(t) => writer.write_time(target_slot, t).map_err(io_err)?,
         Scalar::Timestamp(t) => writer.write_timestamp(target_slot, t).map_err(io_err)?,
+        Scalar::Json(item) => writer.write_json(target_slot, &item).map_err(io_err)?,
     }
     if cursor != bytes.len() {
         return Err(DeserializeError::Unsupported(format!(
@@ -940,6 +1058,8 @@ pub(crate) enum Scalar<'a> {
     Date(partiql_vm::value::Date),
     Time(partiql_vm::value::Time),
     Timestamp(partiql_vm::value::Timestamp),
+    /// A value of type JSON, validated and copied out of the row.
+    Json(JsonItem),
 }
 
 /// Decode the payload for a single scalar `tag`, advancing `cursor`. The
@@ -1024,6 +1144,20 @@ pub(crate) unsafe fn decode_scalar_payload<'a>(
                     || DeserializeError::Unsupported(format!("invalid timestamp {micros}")),
                 )?,
             )
+        }
+        TAG_JSON => {
+            let len = u32::from_le_bytes(take_array::<4>(bytes, cursor)?);
+            // The item's own cap, not the encoder's smaller MAX_JSON_LEN, so a later pqlite may
+            // store larger items in the same schema version
+            if len as usize > MAX_TAPE_BYTES {
+                return Err(DeserializeError::JsonTooLong(len));
+            }
+            let stored = take_bytes(bytes, cursor, len)?;
+            // Validated in one pass; the depth may be up to the item's own cap, past the
+            // encoder's, so the decoder stays the more lenient side
+            let item = JsonItem::from_stored(stored)
+                .map_err(|e| DeserializeError::CorruptJson(e.to_string()))?;
+            Scalar::Json(item)
         }
         t => return Err(DeserializeError::UnknownTag(t)),
     };
@@ -1113,6 +1247,7 @@ fn decode_tagged_into(
                 Scalar::Date(d) => vw.put_date(d).map_err(io_err)?,
                 Scalar::Time(t) => vw.put_time(t).map_err(io_err)?,
                 Scalar::Timestamp(t) => vw.put_timestamp(t).map_err(io_err)?,
+                Scalar::Json(item) => vw.put_json(&item).map_err(io_err)?,
             }
         }
     }
@@ -1316,6 +1451,107 @@ mod deserialize_tests {
             format!("{}", DeserializeError::Unsupported("x".to_string())),
             "unsupported: x"
         );
+    }
+}
+
+#[cfg(test)]
+mod json_tag_tests {
+    use super::*;
+    use partiql_json_item::{JsonBuilder, MAX_DEPTH};
+
+    /// A `TAG_JSON` payload of `stored`, with its length.
+    fn payload(stored: &[u8]) -> Vec<u8> {
+        let mut bytes = (stored.len() as u32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(stored);
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<JsonItem, DeserializeError> {
+        let mut cursor = 0usize;
+        // Safety: the item is copied out, and nothing borrows `bytes`
+        match unsafe { decode_scalar_payload(TAG_JSON, bytes, &mut cursor)? } {
+            Scalar::Json(item) => {
+                assert_eq!(cursor, bytes.len());
+                Ok(item)
+            }
+            _ => panic!("not an item"),
+        }
+    }
+
+    #[test]
+    fn a_stored_tape_round_trips() {
+        let mut b = JsonBuilder::new();
+        b.begin_array().unwrap();
+        b.int(1).unwrap();
+        b.null().unwrap();
+        b.end().unwrap();
+        let item = b.finish().unwrap();
+        let mut buf = Vec::new();
+        take_schema();
+        write_json(&item, Some("j"), &mut buf).unwrap();
+        assert_eq!(take_schema(), JSON_SCHEMA_VERSION);
+        assert_eq!(buf[0], TAG_JSON);
+        assert_eq!(decode(&buf[1..]).unwrap(), item);
+    }
+
+    /// A corrupt payload is an error that names a byte position, never an item or a panic.
+    #[test]
+    fn corrupt_payloads_are_errors() {
+        // SQL/JSON null, then a stray byte
+        let err = decode(&payload(&[TAPE_VERSION, 0x01, 0x01])).unwrap_err();
+        assert!(matches!(err, DeserializeError::CorruptJson(_)), "{err}");
+        assert!(
+            err.to_string()
+                .starts_with("stored value of type JSON is corrupt: invalid tape at byte"),
+            "{err}"
+        );
+        let err = decode(&payload(&[TAPE_VERSION + 1, 0x01])).unwrap_err();
+        assert!(matches!(err, DeserializeError::CorruptJson(_)), "{err}");
+        let err = decode(&payload(&[])).unwrap_err();
+        assert!(matches!(err, DeserializeError::CorruptJson(_)), "{err}");
+        // The length says more than the row holds
+        let mut short = payload(&[TAPE_VERSION, 0x01]);
+        short.pop();
+        assert!(matches!(decode(&short), Err(DeserializeError::Truncated)));
+        // Past the item's own cap; the encoder's smaller cap is not checked here
+        let err = decode(&(MAX_TAPE_BYTES as u32 + 1).to_le_bytes()).unwrap_err();
+        assert!(matches!(err, DeserializeError::JsonTooLong(_)));
+        assert_eq!(
+            err.to_string(),
+            "a value of type JSON of 268435457 bytes exceeds MAX_TAPE_BYTES (268435456)"
+        );
+        // Past the encoder's cap but within the item's, a valid tape reads
+        let big = "x".repeat(MAX_JSON_LEN as usize);
+        let mut b = JsonBuilder::new();
+        b.string(&big).unwrap();
+        let item = b.finish().unwrap();
+        assert_eq!(decode(&payload(&item.to_stored())).unwrap(), item);
+    }
+
+    /// The decoder is the more lenient side: it reads an item deeper than the encoder stores.
+    #[test]
+    fn the_encoder_is_stricter_than_the_decoder() {
+        let nested = |n: usize| {
+            let mut b = JsonBuilder::new();
+            for _ in 0..n {
+                b.begin_array().unwrap();
+            }
+            for _ in 0..n {
+                b.end().unwrap();
+            }
+            b.finish().unwrap()
+        };
+        let mut buf = Vec::new();
+        write_json(&nested(MAX_RECURSION_DEPTH as usize), None, &mut buf).unwrap();
+        let err = write_json(&nested(MAX_RECURSION_DEPTH as usize + 1), None, &mut buf)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("top-level value: a value of type JSON cannot be stored: its arrays"),
+            "{err}"
+        );
+        let deep = nested(MAX_DEPTH);
+        assert_eq!(decode(&payload(&deep.to_stored())).unwrap(), deep);
     }
 }
 

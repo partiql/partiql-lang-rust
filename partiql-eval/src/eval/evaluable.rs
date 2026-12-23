@@ -1,7 +1,8 @@
 use crate::error::EvaluationError;
-use crate::eval::expr::{CountRows, EvalExpr, RowCount};
+use crate::eval::expr::{json_array_elements, refuse_json, CountRows, EvalExpr, RowCount};
 use crate::eval::{EvalContext, EvalPlan, NestedContext};
 use itertools::Itertools;
+use partiql_json::{feature, JsonError};
 use partiql_value::Value::{Boolean, Missing, Null};
 use partiql_value::{
     bag, list, tuple, Bag, List, NullSortedValue, Tuple, Value, ValueIntoIterator,
@@ -130,21 +131,21 @@ impl Evaluable for EvalScan {
         bindings.iter().for_each(|binding| {
             let binding_tuple = binding.as_datum_tuple_ref();
             let v = self.expr.evaluate(&binding_tuple, ctx).into_owned();
-            // `FROM` over a value of type JSON that is not an array is TYPE_UNEXPECTED in strict mode, as in PLK
-            // (`RelOpScan.kt:23`), and one row in permissive mode. PLK's strict scan rejects every value that is not
-            // a collection; this checks only values of type JSON, and other values keep this engine's rule.
-            // TODO: PLK iterates an SQL/JSON array in both modes (`RelOpScan.kt:23`, `RelOpScanPermissive.kt:22`).
-            // Until the JSON `FROM` work lands, an array is one row, like any value that doesn't iterate.
-            if self.strict {
-                if let Value::Json(item) = &v {
-                    if item.kind() != partiql_value::json::JsonKind::Array {
-                        ctx.add_error(crate::error::EvaluationError::Json(
-                            partiql_json::JsonError::type_unexpected("JSON", COLLECTION_TYPES),
-                        ));
-                        return;
-                    }
+            // An SQL/JSON array is iterated in both modes, one row per element, with `AT` from 0, as PLK does
+            // (`RelOpScan.kt:23`, `RelOpScanPermissive.kt:22`). Any other value of type JSON is TYPE_UNEXPECTED in
+            // strict mode, as in PLK, and one row in permissive mode. PLK's strict scan rejects every value that
+            // is not a collection; this checks only values of type JSON, and other values keep this engine's rule.
+            let v = match json_array_elements(&v) {
+                Some(elements) => Value::from(List::from(elements)),
+                None if self.strict && matches!(v, Value::Json(_)) => {
+                    ctx.add_error(EvaluationError::Json(JsonError::type_unexpected(
+                        "JSON",
+                        COLLECTION_TYPES,
+                    )));
+                    return;
                 }
-            }
+                None => v,
+            };
             let mut at_index_counter: i64 = 0;
             if let Some(at_key) = &self.at_key {
                 let ordered = v.is_ordered();
@@ -924,6 +925,12 @@ impl EvalUnpivot {
 impl Evaluable for EvalUnpivot {
     fn evaluate(&self, _inputs: [Option<Value>; 2], ctx: &dyn EvalContext) -> Value {
         let tuple = match self.expr.evaluate(&DatumTupleRef::Empty, ctx).into_owned() {
+            // `UNPIVOT` of a value of type JSON is refused in both modes, as in PLK 1.9.0
+            // (`JsonValues.rejectUnpivot`): the RFC doesn't specify it.
+            Value::Json(_) => {
+                refuse_json(ctx, feature::UNPIVOT);
+                return Value::from(Bag::default());
+            }
             Value::Tuple(tuple) => *tuple,
             other => other.coerce_into_tuple(),
         };
@@ -1410,9 +1417,21 @@ impl EvalExpr for EvalSubQueryExpr {
 /// - `F(bag_value`)    -> `bag_value`          # identity
 ///
 #[inline]
-fn bagop_iter(v: Value) -> ValueIntoIterator {
+fn bagop_iter(v: Value, strict: bool, ctx: &dyn EvalContext) -> ValueIntoIterator {
+    // An SQL/JSON array is iterated, as `FROM` iterates it, and any other value of type JSON is TYPE_UNEXPECTED
+    // in strict mode, as in PLK.
+    if let Some(elements) = json_array_elements(&v) {
+        return Value::from(List::from(elements)).into_iter();
+    }
     match v {
         Value::Null | Value::Missing => ValueIntoIterator::Single(None),
+        Value::Json(_) if strict => {
+            ctx.add_error(EvaluationError::Json(JsonError::type_unexpected(
+                "JSON",
+                COLLECTION_TYPES,
+            )));
+            ValueIntoIterator::Single(None)
+        }
         other => other.into_iter(),
     }
 }
@@ -1421,18 +1440,28 @@ fn bagop_iter(v: Value) -> ValueIntoIterator {
 #[derive(Debug, PartialEq)]
 pub(crate) struct EvalOuterUnion {
     pub(crate) setq: SetQuantifier,
+    pub(crate) strict: bool,
 }
 
 impl EvalOuterUnion {
     pub(crate) fn new(setq: SetQuantifier) -> Self {
-        EvalOuterUnion { setq }
+        EvalOuterUnion {
+            setq,
+            strict: false,
+        }
+    }
+
+    /// This operator, in strict mode when `strict` is set.
+    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
     }
 }
 
 impl Evaluable for EvalOuterUnion {
-    fn evaluate(&self, mut inputs: [Option<Value>; 2], _ctx: &dyn EvalContext) -> Value {
-        let lhs = bagop_iter(inputs[0].take().unwrap_or(Missing));
-        let rhs = bagop_iter(inputs[1].take().unwrap_or(Missing));
+    fn evaluate(&self, mut inputs: [Option<Value>; 2], ctx: &dyn EvalContext) -> Value {
+        let lhs = bagop_iter(inputs[0].take().unwrap_or(Missing), self.strict, ctx);
+        let rhs = bagop_iter(inputs[1].take().unwrap_or(Missing), self.strict, ctx);
         let chained = lhs.chain(rhs);
         let vals = match self.setq {
             SetQuantifier::All => chained.collect_vec(),
@@ -1446,18 +1475,28 @@ impl Evaluable for EvalOuterUnion {
 #[derive(Debug, PartialEq)]
 pub(crate) struct EvalOuterIntersect {
     pub(crate) setq: SetQuantifier,
+    pub(crate) strict: bool,
 }
 
 impl EvalOuterIntersect {
     pub(crate) fn new(setq: SetQuantifier) -> Self {
-        EvalOuterIntersect { setq }
+        EvalOuterIntersect {
+            setq,
+            strict: false,
+        }
+    }
+
+    /// This operator, in strict mode when `strict` is set.
+    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
     }
 }
 
 impl Evaluable for EvalOuterIntersect {
-    fn evaluate(&self, mut inputs: [Option<Value>; 2], _ctx: &dyn EvalContext) -> Value {
-        let lhs = bagop_iter(inputs[0].take().unwrap_or(Missing));
-        let rhs = bagop_iter(inputs[1].take().unwrap_or(Missing));
+    fn evaluate(&self, mut inputs: [Option<Value>; 2], ctx: &dyn EvalContext) -> Value {
+        let lhs = bagop_iter(inputs[0].take().unwrap_or(Missing), self.strict, ctx);
+        let rhs = bagop_iter(inputs[1].take().unwrap_or(Missing), self.strict, ctx);
 
         let bag: Bag = match self.setq {
             SetQuantifier::All => {
@@ -1486,18 +1525,28 @@ impl Evaluable for EvalOuterIntersect {
 #[derive(Debug, PartialEq)]
 pub(crate) struct EvalOuterExcept {
     pub(crate) setq: SetQuantifier,
+    pub(crate) strict: bool,
 }
 
 impl EvalOuterExcept {
     pub(crate) fn new(setq: SetQuantifier) -> Self {
-        EvalOuterExcept { setq }
+        EvalOuterExcept {
+            setq,
+            strict: false,
+        }
+    }
+
+    /// This operator, in strict mode when `strict` is set.
+    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
     }
 }
 
 impl Evaluable for EvalOuterExcept {
-    fn evaluate(&self, mut inputs: [Option<Value>; 2], _ctx: &dyn EvalContext) -> Value {
-        let lhs = bagop_iter(inputs[0].take().unwrap_or(Missing));
-        let rhs = bagop_iter(inputs[1].take().unwrap_or(Missing));
+    fn evaluate(&self, mut inputs: [Option<Value>; 2], ctx: &dyn EvalContext) -> Value {
+        let lhs = bagop_iter(inputs[0].take().unwrap_or(Missing), self.strict, ctx);
+        let rhs = bagop_iter(inputs[1].take().unwrap_or(Missing), self.strict, ctx);
 
         let mut exclude = rhs.counts();
         let excepted = lhs.filter(|elem| match exclude.get_mut(elem) {

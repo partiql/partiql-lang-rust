@@ -26,10 +26,10 @@ pub(super) enum Exit {
     /// At the `GraphYield` that ends a graph routine.
     Yield,
 }
-use partiql_json::ops::OpCx;
+use partiql_json::ops::{ClockDate, OpCx, UNUSED_DATE};
 use partiql_json::path::PathLimits;
 use partiql_json::JsonError;
-use partiql_json_item::JsonDate;
+use partiql_json_item::{JsonDate, JsonView};
 
 /// Unique identifier for a scan operation within a compiled plan.
 ///
@@ -433,8 +433,21 @@ pub struct PartiQLVM {
     json_clock: Option<partiql_value::DateTime>,
     /// Today's date in UTC for this execution, read once, if a JSON operator call needs it.
     json_today: Option<std::result::Result<JsonDate, JsonError>>,
-    /// The work budget of one SQL/JSON path call.
-    max_json_steps: u64,
+    /// The path limits of one SQL/JSON path call, with its work budget, fixed for an execution context.
+    json_limits: PathLimits,
+}
+
+/// The context's query clock, checked: a clock with no date, such as a TIME, is refused here, since the only
+/// reader, `JSON_VALUE ... RETURNING TIMESTAMP` of a TIME, needs today's date.
+fn query_clock(exec_context: &ExecutionContext) -> Result<Option<partiql_value::DateTime>> {
+    match exec_context.now() {
+        Some(now) if crate::json::clock_date(now) == ClockDate::NoDate => {
+            Err(EngineError::TypeError(
+                "the query clock must be a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE".to_string(),
+            ))
+        }
+        now => Ok(now.cloned()),
+    }
 }
 
 impl PartiQLVM {
@@ -501,9 +514,9 @@ impl PartiQLVM {
             max_graph_bindings,
             graph_banks,
             json_scratch: Vec::new(),
-            json_clock: exec_context.now().cloned(),
+            json_clock: query_clock(exec_context)?,
             json_today: None,
-            max_json_steps: exec_context.max_json_steps(),
+            json_limits: PathLimits::default().with_max_steps(exec_context.max_json_steps()),
         };
         vm.json_scratch = vm
             .compiled
@@ -648,8 +661,8 @@ impl PartiQLVM {
         }
         self.table_functions = exec_context.table_functions().clone();
         self.max_graph_bindings = exec_context.max_graph_bindings();
-        self.json_clock = exec_context.now().cloned();
-        self.max_json_steps = exec_context.max_json_steps();
+        self.json_clock = query_clock(exec_context)?;
+        self.json_limits = PathLimits::default().with_max_steps(exec_context.max_json_steps());
         self.bind_cursors(exec_context)?;
         self.reset_cursor_state();
         self.ip = 0;
@@ -937,7 +950,16 @@ impl<'vm> QueryIterator<'vm> {
                         Ok(value) => value,
                         Err(e) => return Some(Err(e)),
                     };
-                    if !matches!(value, ValueRef::Bag(_) | ValueRef::List(_)) {
+                    // An SQL/JSON array is a collection here, since `FROM` and a set operation iterate it. Any
+                    // other value of type JSON is TYPE_UNEXPECTED, PLK's code, not a strict mode violation.
+                    if let ValueRef::Json(node) = value {
+                        if !JsonView::from_trusted(node).is_array() {
+                            return Some(Err(EngineError::Json(JsonError::type_unexpected(
+                                "JSON",
+                                &["BAG", "ARRAY"],
+                            ))));
+                        }
+                    } else if !matches!(value, ValueRef::Bag(_) | ValueRef::List(_)) {
                         let message = match coercion {
                             Coercion::From => "FROM clause requires collection value",
                             Coercion::SetOp => {
@@ -959,6 +981,17 @@ impl<'vm> QueryIterator<'vm> {
                         Ok(collection) => collection,
                         Err(e) => return Some(Err(e)),
                     };
+                    // An SQL/JSON array gives one row per element, with `AT` from 0, as in PLK. The VM copies the
+                    // array once, and each row is a sub-slice of that copy.
+                    if let ValueRef::Json(node) = collection {
+                        if JsonView::from_trusted(node).is_array() {
+                            self.vm.positions[*cursor_id as usize].ordered = true;
+                            self.vm.cursors[*cursor_id as usize] = Some(DataSourceImpl::Inline(
+                                InlineDataSource::json_array(node.into()),
+                            ));
+                            continue;
+                        }
+                    }
                     self.vm.positions[*cursor_id as usize].ordered =
                         matches!(collection, ValueRef::List(_));
                     if let (true, ValueRef::Bag(items) | ValueRef::List(items)) =
@@ -1346,11 +1379,15 @@ impl<'vm> QueryIterator<'vm> {
                                 Err(e) => Err(e.clone()),
                             }
                         }
-                        false => Ok(crate::json::UNUSED_DATE),
+                        false => Ok(UNUSED_DATE),
                     };
                     let first = *passing as usize;
-                    let args = &regs[first..first + *n as usize];
-                    let cx = PathLimits::default().with_max_steps(self.vm.max_json_steps);
+                    let Some(args) = regs.get(first..first + *n as usize) else {
+                        return Some(Err(EngineError::IllegalState(format!(
+                            "JSON operator site {site} reads registers past the frame"
+                        ))));
+                    };
+                    let cx = self.vm.json_limits;
                     let result = today.and_then(|today| {
                         crate::json::run(
                             op,

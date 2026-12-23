@@ -493,17 +493,17 @@ fn from_over_a_json_value_that_is_not_an_array() {
     assert_eq!(show(eval(query, true)), "error TYPE_UNEXPECTED");
 }
 
-// An SQL/JSON array is still one row: iterating it is not built yet. This pins today's result, so the change is
-// visible when it lands.
+// `FROM` iterates an SQL/JSON array in both modes, one row per element of type JSON.
 #[test]
-fn from_over_a_json_array_is_one_row_for_now() {
+fn from_over_a_json_array_is_one_row_per_element() {
     let query = "SELECT VALUE x FROM JSON('[1, 2]') AS x";
     for strict in [false, true] {
         let Ok(Value::Bag(rows)) = eval(query, strict) else {
             panic!("{query} (strict: {strict})");
         };
-        let rows: Vec<String> = rows.iter().map(|v| show(Ok(v.clone()))).collect();
-        assert_eq!(rows, ["JSON:[1,2]"], "strict: {strict}");
+        let mut rows: Vec<String> = rows.iter().map(|v| show(Ok(v.clone()))).collect();
+        rows.sort();
+        assert_eq!(rows, ["JSON:1", "JSON:2"], "strict: {strict}");
     }
 }
 

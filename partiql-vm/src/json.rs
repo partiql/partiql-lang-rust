@@ -9,17 +9,20 @@
 //!
 //! An error that [`JsonError::is_fatal`] stops the query in both modes. The others, such as TYPE_UNEXPECTED for an
 //! input that is neither a string nor JSON, stop it in strict mode and give MISSING in permissive mode.
+//!
+//! One result differs from the legacy engine on purpose: a `RETURNING TIME` or `TIMESTAMP` result is rounded to
+//! microseconds, as the VM rounds every datetime it takes in, where the legacy engine keeps nanoseconds.
 
 use crate::arena::Arena;
 use crate::compare::type_name;
 use crate::error::{EngineError, Result};
 use crate::expr::Expr;
 use crate::value::{variant, Date, Offset, Time, Timestamp, ValueOwned, ValueRef, MAX_PRECISION};
-use partiql_json::cast::{CastValue, SqlJsonType};
+use partiql_json::cast::{padded_default, CastValue, SqlJsonType};
 use partiql_json::ops::{
-    json_exists, json_query, json_value, ExistsOutcome, JsonExistsOn, JsonOpSite, JsonOut,
-    JsonQueryOptions, JsonValueOptions, OpCx, OpScratch, PassingSpec, QueryOutcome, SqlIn,
-    ValueOutcome,
+    json_exists, json_query, json_value, today_utc, ClockDate, ExistsOutcome, JsonExistsOn,
+    JsonOpSite, JsonOut, JsonQueryOptions, JsonValueOptions, OpCx, OpScratch, PassingSpec,
+    QueryOutcome, SqlIn, ValueOutcome,
 };
 use partiql_json::{JsonError, JsonTextParser};
 use partiql_json_item::{JsonDate, JsonItem, JsonTime, JsonView, TAPE_VERSION};
@@ -90,6 +93,27 @@ impl SiteScratch {
             _ => SiteScratch::Op(OpScratch::new()),
         }
     }
+
+    /// The buffers of a query operator's site. A site whose buffers are a parser's breaks the compiler's
+    /// invariant, so it is an internal error, not a fresh set of buffers.
+    fn op(&mut self) -> std::result::Result<&mut OpScratch, JsonError> {
+        match self {
+            SiteScratch::Op(s) => Ok(s),
+            SiteScratch::Parse(_) => Err(scratch_mismatch()),
+        }
+    }
+
+    /// The parser of a `JSON(...)` site, with the same check as [`SiteScratch::op`].
+    fn parser(&mut self) -> std::result::Result<&mut JsonTextParser, JsonError> {
+        match self {
+            SiteScratch::Parse(p) => Ok(p),
+            SiteScratch::Op(_) => Err(scratch_mismatch()),
+        }
+    }
+}
+
+fn scratch_mismatch() -> JsonError {
+    JsonError::internal("a JSON operator site whose buffers are for another operator")
 }
 
 /// The expressions a JSON operator reads: its input, then its `PASSING` values.
@@ -176,20 +200,17 @@ pub(crate) fn lower_call(
 }
 
 /// A `DEFAULT` of `JSON_VALUE` as a VM value. Lowering has cast it to the `RETURNING` type, and keeps a CHAR(n)
-/// one unpadded, so it is padded here, once.
+/// one unpadded, so it is padded here, once, with the bound [`padded_default`] checks.
 fn default_value(on: &JsonValueOn, returning: &SqlJsonType) -> Result<ValueOwned> {
     let lit = match on {
         JsonValueOn::Default(lit) => lit,
         _ => return Ok(ValueOwned::Null),
     };
-    Ok(match (crate::expr::lit_to_value(lit)?, returning) {
-        (ValueOwned::String(mut s), SqlJsonType::Char(n)) => {
-            let n = usize::try_from(*n).unwrap_or(usize::MAX);
-            let count = s.chars().count();
-            s.extend(std::iter::repeat_n(' ', n.saturating_sub(count)));
-            ValueOwned::String(s)
-        }
-        (value, _) => value,
+    Ok(match crate::expr::lit_to_value(lit)? {
+        ValueOwned::String(s) => ValueOwned::String(
+            padded_default(s, returning).map_err(|e| EngineError::InvalidPlan(e.to_string()))?,
+        ),
+        value => value,
     })
 }
 
@@ -203,23 +224,18 @@ pub(crate) fn run<'a>(
     cx: &OpCx,
 ) -> std::result::Result<ValueRef<'a>, JsonError> {
     let input = lowered(input, arena);
-    let passing: Vec<ValueRef<'a>> = passing.iter().map(|v| lowered(*v, arena)).collect();
-    let args: Vec<SqlIn<'a>> = passing.iter().map(|v| sql_in(*v)).collect();
-    let fresh = &mut OpScratch::new();
-    let op_scratch = match scratch {
-        SiteScratch::Op(s) => s,
-        // Not reached: a site's scratch is made for its operator.
-        SiteScratch::Parse(_) => fresh,
-    };
+    // One vector per row, and none without `PASSING`: an empty `Vec` doesn't allocate. It can't be kept on the
+    // site, since it borrows this row's values.
+    let args: Vec<SqlIn<'a>> = passing.iter().map(|v| sql_in(lowered(*v, arena))).collect();
     match op {
-        JsonOp::Parse { unique_keys } => parse(input, *unique_keys, scratch, arena),
+        JsonOp::Parse { unique_keys } => parse(input, *unique_keys, scratch.parser()?, arena),
         JsonOp::Value {
             site,
             options,
             on_empty,
             on_error,
         } => Ok(
-            match json_value(site, options, sql_in(input), &args, op_scratch, cx)? {
+            match json_value(site, options, sql_in(input), &args, scratch.op()?, cx)? {
                 ValueOutcome::Missing => ValueRef::Missing,
                 ValueOutcome::Null => ValueRef::Null,
                 ValueOutcome::EmptyDefault => owned_in(on_empty, arena),
@@ -233,7 +249,7 @@ pub(crate) fn run<'a>(
             },
         ),
         JsonOp::Query { site, options } => Ok(
-            match json_query(site, options, sql_in(input), &args, op_scratch, cx)? {
+            match json_query(site, options, sql_in(input), &args, scratch.op()?, cx)? {
                 QueryOutcome::Missing => ValueRef::Missing,
                 QueryOutcome::Null => ValueRef::Null,
                 QueryOutcome::Text(s) => ValueRef::Str(variant::alloc_str(arena, &s)),
@@ -246,7 +262,7 @@ pub(crate) fn run<'a>(
             },
         ),
         JsonOp::Exists { site, on_error } => Ok(
-            match json_exists(site, *on_error, sql_in(input), &args, op_scratch, cx)? {
+            match json_exists(site, *on_error, sql_in(input), &args, scratch.op()?, cx)? {
                 ExistsOutcome::Missing => ValueRef::Missing,
                 ExistsOutcome::Null => ValueRef::Null,
                 ExistsOutcome::Bool(b) => ValueRef::Bool(b),
@@ -265,7 +281,7 @@ pub(crate) fn run<'a>(
 fn parse<'a>(
     input: ValueRef<'a>,
     unique_keys: bool,
-    scratch: &mut SiteScratch,
+    parser: &mut JsonTextParser,
     arena: &'a Arena,
 ) -> std::result::Result<ValueRef<'a>, JsonError> {
     let text = match input {
@@ -274,11 +290,7 @@ fn parse<'a>(
         ValueRef::Str(text) => text,
         other => return Err(JsonError::function_type_mismatch(type_name(&other))),
     };
-    let item = match scratch {
-        SiteScratch::Parse(parser) => parser.parse(text, unique_keys),
-        // Not reached: a site's scratch is made for its operator.
-        SiteScratch::Op(_) => partiql_json::parse(text, unique_keys),
-    }?;
+    let item = parser.parse(text, unique_keys)?;
     Ok(ValueRef::Json(arena.alloc_slice(item.view().as_bytes())))
 }
 
@@ -411,27 +423,28 @@ fn cast_value<'a>(
     })
 }
 
-/// Today's date in UTC from a clock, for a TIME that `RETURNING TIMESTAMP` casts. A clock that holds no date, or a
-/// year an SQL/JSON item can't hold, is an internal error.
+/// Today's date in UTC from a clock, for a TIME that `RETURNING TIMESTAMP` casts. A clock that holds no date, or
+/// whose date in UTC is out of range, is an internal error ([`today_utc`]).
 pub(crate) fn today(now: &partiql_value::DateTime) -> std::result::Result<JsonDate, JsonError> {
-    use partiql_value::DateTime as D;
-    let date = match now {
-        D::TimestampWithTz(ts) => ts.to_offset(time::UtcOffset::UTC).date(),
-        D::Timestamp(ts) => ts.date(),
-        D::Date(d) => *d,
-        _ => return Err(JsonError::internal("the query clock holds no date")),
-    };
-    Ok(JsonDate {
-        year: i16::try_from(date.year())
-            .map_err(|_| JsonError::internal("the query clock's year is out of range"))?,
-        month: u8::from(date.month()),
-        day: date.day(),
-    })
+    today_utc(clock_date(now))
 }
 
-/// The date a call passes when no cast reads it.
-pub(crate) const UNUSED_DATE: JsonDate = JsonDate {
-    year: 1970,
-    month: 1,
-    day: 1,
-};
+/// The UTC date of a clock. A TIMESTAMP WITH TIME ZONE is converted with `checked_to_offset`, so a clock at the
+/// edge of the supported range is an error, not a panic.
+pub(crate) fn clock_date(now: &partiql_value::DateTime) -> ClockDate {
+    use partiql_value::DateTime as D;
+    let date = match now {
+        D::TimestampWithTz(ts) => match ts.checked_to_offset(time::UtcOffset::UTC) {
+            Some(utc) => utc.date(),
+            None => return ClockDate::OutOfRange,
+        },
+        D::Timestamp(ts) => ts.date(),
+        D::Date(d) => *d,
+        _ => return ClockDate::NoDate,
+    };
+    ClockDate::Date {
+        year: date.year(),
+        month: u8::from(date.month()),
+        day: date.day(),
+    }
+}

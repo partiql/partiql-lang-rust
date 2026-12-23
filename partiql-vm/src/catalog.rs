@@ -366,8 +366,11 @@ impl ExecutionContext {
         }
     }
 
-    /// This context with its query clock set to `now` (EXPERIMENTAL). `JSON_VALUE ... RETURNING TIMESTAMP` of a
-    /// TIME takes today's date in UTC from it. Without it, the VM reads the system clock when a query starts.
+    /// This context with its query clock set to `now` (EXPERIMENTAL). The clock must be a DATE, a TIMESTAMP or a
+    /// TIMESTAMP WITH TIME ZONE: `PartiQLVM::new` and `PartiQLVM::set_context` refuse a TIME with
+    /// [`EngineError::TypeError`](crate::EngineError::TypeError). For now the only reader is
+    /// `JSON_VALUE ... RETURNING TIMESTAMP` of a TIME, which takes today's date in UTC from it. Without a clock, the
+    /// VM reads the system clock once per execution, the first time a call needs it.
     #[must_use]
     pub fn with_now(mut self, now: partiql_value::DateTime) -> Self {
         self.now = Some(now);

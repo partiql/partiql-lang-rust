@@ -92,6 +92,20 @@ pub(crate) enum SeedRead {
     ElementId,
 }
 
+impl SeedRead {
+    /// Whether a slot may keep this read: its name is at most [`MAX_SEED_NAME_SIZE`] bytes.
+    fn fits(&self) -> bool {
+        match self {
+            SeedRead::ElementId => true,
+            SeedRead::Property(BindingsName::CaseSensitive(name))
+            | SeedRead::Property(BindingsName::CaseInsensitive(name)) => {
+                name.len() <= MAX_SEED_NAME_SIZE
+            }
+            SeedRead::Property(_) => false,
+        }
+    }
+}
+
 impl PartialEq for SeedRead {
     fn eq(&self, other: &Self) -> bool {
         use BindingsName::{CaseInsensitive, CaseSensitive};
@@ -219,6 +233,10 @@ impl SeedIndex {
 /// this many node-sized indexes per mode, freed with the value.
 pub(crate) const MAX_SEED_READS: usize = 16;
 
+/// The longest property name, in bytes, whose index a graph value keeps. A read of a longer
+/// name scans and takes no slot, so a slot never holds a copy of a very long name.
+pub(crate) const MAX_SEED_NAME_SIZE: usize = 1024;
+
 /// The seed indexes of one graph value, by mode and read. They are kept with the graph value
 /// ([`SimpleGraph::derived`]), so each index is built at most once per graph value, read and
 /// mode, and every plan over the value shares it. A graph never changes, and a read is
@@ -261,25 +279,30 @@ enum SeedSlot {
 
 impl SeedIndexes {
     /// The index of `hint`'s read over `graph`, built the second time it is asked for, or
-    /// `None` to scan. `read_node` evaluates the read for one node.
-    pub(crate) fn index(
+    /// `None` to scan, and whether that answer is final for this graph value: a built index,
+    /// exact or not, or a read past [`MAX_SEED_READS`] or with a name longer than
+    /// [`MAX_SEED_NAME_SIZE`]. A first ask is not final, since the
+    /// next one builds the index. `read_node` evaluates the read for one node.
+    pub(crate) fn answer(
         graph: &SimpleGraph,
         hint: &SeedHint,
         strict: bool,
         ctx: &dyn EvalContext,
         read_node: impl Fn(GNodeId, &dyn EvalContext) -> Value,
-    ) -> Option<Arc<SeedIndex>> {
+    ) -> SeedAnswer {
         let indexes = graph.derived::<SeedIndexes>();
         {
             let mut slots = indexes.slots.lock().unwrap_or_else(PoisonError::into_inner);
             let slots = slots.of(strict);
             match slots.get(&hint.read) {
-                None if slots.len() >= MAX_SEED_READS => return None,
+                None if slots.len() >= MAX_SEED_READS || !hint.read.fits() => {
+                    return SeedAnswer::Final(None)
+                }
                 None => {
                     slots.insert(hint.read.clone(), SeedSlot::Asked);
-                    return None;
+                    return SeedAnswer::Scan;
                 }
-                Some(SeedSlot::Built(index)) => return index.clone(),
+                Some(SeedSlot::Built(index)) => return SeedAnswer::Final(index.clone()),
                 Some(SeedSlot::Asked) => {}
             }
         }
@@ -290,33 +313,73 @@ impl SeedIndexes {
         slots
             .of(strict)
             .insert(hint.read.clone(), SeedSlot::Built(index.clone()));
-        index
+        SeedAnswer::Final(index)
     }
 }
 
-/// A plan's handle on the seed index of one of its hints: the graph value and the exact index
-/// it last got there, both weak. A seed ask over the same graph value then reads the index with
-/// no lock. It is plan-local, as the plan itself is, and keeps nothing alive: when the graph or
-/// its index goes, the next ask goes back to [`SeedIndexes::index`].
+/// What [`SeedIndexes::answer`] gives.
+#[derive(Debug)]
+pub(crate) enum SeedAnswer {
+    /// Scan this time; a later ask may get an index.
+    Scan,
+    /// The index for good, or `None` to scan for good: an index that is not exact, or a read
+    /// past [`MAX_SEED_READS`] or [`MAX_SEED_NAME_SIZE`].
+    Final(Option<Arc<SeedIndex>>),
+}
+
+impl SeedAnswer {
+    /// The index to use, or `None` to scan.
+    pub(crate) fn index(self) -> Option<Arc<SeedIndex>> {
+        match self {
+            SeedAnswer::Scan => None,
+            SeedAnswer::Final(index) => index,
+        }
+    }
+}
+
+/// A plan's handle on the final seed answer of one of its hints over the graph value it last
+/// saw: the exact index, held weakly, or "scan", for an index that is not exact or a read past
+/// [`MAX_SEED_READS`]. A seed ask over the same graph value then takes no lock. It is
+/// plan-local, as the plan itself is, and keeps neither the graph value nor the index alive.
+///
+/// The `Weak<SimpleGraph>` keeps the `Rc` allocation, though not the graph value, so no other
+/// graph value can take its address while the memo holds it. That is what makes the pointer
+/// comparison in [`Self::get`] sound; do not replace the handle with a raw pointer or an
+/// address.
 #[derive(Debug, Default)]
 pub(crate) struct SeedMemo {
-    last: RefCell<Option<(Weak<SimpleGraph>, ArcWeak<SeedIndex>)>>,
+    last: RefCell<Option<(Weak<SimpleGraph>, Memo)>>,
+}
+
+#[derive(Debug)]
+enum Memo {
+    Index(ArcWeak<SeedIndex>),
+    Scan,
 }
 
 impl SeedMemo {
-    /// The exact index this memo holds for `graph`, if any.
-    pub(crate) fn get(&self, graph: &Rc<SimpleGraph>) -> Option<Arc<SeedIndex>> {
+    /// The final answer this memo holds for `graph`: `Some(Some(index))`, `Some(None)` to scan,
+    /// or `None` when it holds nothing for `graph` and the caller must ask.
+    pub(crate) fn get(&self, graph: &Rc<SimpleGraph>) -> Option<Option<Arc<SeedIndex>>> {
         let last = self.last.borrow();
-        let (weak_graph, weak_index) = last.as_ref()?;
+        let (weak_graph, memo) = last.as_ref()?;
         if !std::ptr::eq(weak_graph.as_ptr(), Rc::as_ptr(graph)) {
             return None;
         }
-        weak_index.upgrade()
+        match memo {
+            Memo::Index(index) => index.upgrade().map(Some),
+            Memo::Scan => Some(None),
+        }
     }
 
-    /// Notes `index`, the exact index of this memo's hint over `graph`.
-    pub(crate) fn set(&self, graph: &Rc<SimpleGraph>, index: &Arc<SeedIndex>) {
-        *self.last.borrow_mut() = Some((Rc::downgrade(graph), Arc::downgrade(index)));
+    /// Notes `answer` for `graph`, when it is final.
+    pub(crate) fn set(&self, graph: &Rc<SimpleGraph>, answer: &SeedAnswer) {
+        let memo = match answer {
+            SeedAnswer::Scan => return,
+            SeedAnswer::Final(Some(index)) => Memo::Index(Arc::downgrade(index)),
+            SeedAnswer::Final(None) => Memo::Scan,
+        };
+        *self.last.borrow_mut() = Some((Rc::downgrade(graph), memo));
     }
 }
 
@@ -436,6 +499,18 @@ mod tests {
         assert_eq!(none.lookup(&SeedKey::Int(1)), Some(&[][..]));
     }
 
+    /// The index [`SeedIndexes::answer`] gives, for tests that do not need to know whether
+    /// it is final.
+    fn ask_index(
+        graph: &SimpleGraph,
+        hint: &SeedHint,
+        strict: bool,
+        ctx: &dyn EvalContext,
+        read_node: impl Fn(GNodeId, &dyn EvalContext) -> Value,
+    ) -> Option<Arc<SeedIndex>> {
+        SeedIndexes::answer(graph, hint, strict, ctx, read_node).index()
+    }
+
     fn element_id_hint(key: i64) -> SeedHint {
         SeedHint {
             filter: FilterId(0),
@@ -462,7 +537,7 @@ mod tests {
         let hint = element_id_hint(1);
         let reads = Cell::new(0);
         let ask = |strict| {
-            SeedIndexes::index(&graph, &hint, strict, &ctx(), |node, _| {
+            ask_index(&graph, &hint, strict, &ctx(), |node, _| {
                 reads.set(reads.get() + 1);
                 Value::from(node.index() as i64)
             })
@@ -486,7 +561,7 @@ mod tests {
         let (a, b) = (graph_of(2), graph_of(3));
         let hint = element_id_hint(2);
         let ask = |g: &SimpleGraph| {
-            SeedIndexes::index(g, &hint, false, &ctx(), |node, _| {
+            ask_index(g, &hint, false, &ctx(), |node, _| {
                 Value::from(node.index() as i64)
             })
         };
@@ -516,7 +591,7 @@ mod tests {
         let graph = graph_of(2);
         let builds = Cell::new(0);
         let ask = |name: BindingsName<'static>| {
-            SeedIndexes::index(&graph, &property_hint(name), false, &ctx(), |node, _| {
+            ask_index(&graph, &property_hint(name), false, &ctx(), |node, _| {
                 if node.index() == 0 {
                     builds.set(builds.get() + 1);
                 }
@@ -538,17 +613,24 @@ mod tests {
     fn a_graph_keeps_at_most_max_seed_reads_per_mode() {
         let graph = graph_of(2);
         let reads = Cell::new(0);
-        let ask = |i: usize, strict: bool| {
+        let answer = |i: usize, strict: bool| {
             let name = BindingsName::CaseSensitive(format!("p{i}").into());
-            SeedIndexes::index(&graph, &property_hint(name), strict, &ctx(), |_, _| {
+            SeedIndexes::answer(&graph, &property_hint(name), strict, &ctx(), |_, _| {
                 reads.set(reads.get() + 1);
                 Value::from(1)
             })
         };
+        let ask = |i: usize, strict: bool| answer(i, strict).index();
         for i in 0..MAX_SEED_READS + 4 {
-            assert!(ask(i, false).is_none());
-            let built = ask(i, false);
-            assert_eq!(built.is_some(), i < MAX_SEED_READS, "read {i}");
+            let (first, second) = (answer(i, false), answer(i, false));
+            if i < MAX_SEED_READS {
+                assert!(matches!(first, SeedAnswer::Scan), "read {i}");
+                assert!(matches!(second, SeedAnswer::Final(Some(_))), "read {i}");
+            } else {
+                // Past the bound, the first ask is already final: scan for good.
+                assert!(matches!(first, SeedAnswer::Final(None)), "read {i}");
+                assert!(matches!(second, SeedAnswer::Final(None)), "read {i}");
+            }
         }
         // Only the first MAX_SEED_READS reads built an index, over 2 nodes each.
         assert_eq!(reads.get(), 2 * MAX_SEED_READS);
@@ -568,7 +650,7 @@ mod tests {
         let b = Rc::new(graph_of(2));
         let hint = element_id_hint(1);
         let ask = |g: &SimpleGraph| {
-            SeedIndexes::index(g, &hint, false, &ctx(), |node, _| {
+            ask_index(g, &hint, false, &ctx(), |node, _| {
                 Value::from(node.index() as i64)
             })
         };
@@ -576,14 +658,57 @@ mod tests {
         let index = ask(&a).expect("built");
         let memo = SeedMemo::default();
         assert!(memo.get(&a).is_none());
-        memo.set(&a, &index);
-        assert!(Arc::ptr_eq(&memo.get(&a).expect("held"), &index));
+        memo.set(&a, &SeedAnswer::Scan);
+        assert!(memo.get(&a).is_none(), "a first ask is not final");
+        memo.set(&a, &SeedAnswer::Final(Some(index.clone())));
+        let held = memo.get(&a).expect("held").expect("an index");
+        assert!(Arc::ptr_eq(&held, &index));
+        drop(held);
         assert!(memo.get(&b).is_none(), "another graph value");
+        memo.set(&b, &SeedAnswer::Final(None));
+        assert!(matches!(memo.get(&b), Some(None)), "scan for good over b");
+        assert!(memo.get(&a).is_none(), "the memo now holds b");
         // The memo holds the index weakly: with the graph and its index gone, it gives nothing.
         let weak = Arc::downgrade(&index);
         drop(index);
         drop(a);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn an_answer_says_whether_it_is_final() {
+        let graph = graph_of(2);
+        let ask = |hint: &SeedHint, values: [Value; 2]| {
+            SeedIndexes::answer(&graph, hint, false, &ctx(), |node, _| {
+                values[node.index()].clone()
+            })
+        };
+        let ints = || [Value::from(0), Value::from(1)];
+        // A first ask scans, and only then: the second builds an exact index.
+        let exact = property_hint(BindingsName::CaseSensitive("exact".into()));
+        assert!(matches!(ask(&exact, ints()), SeedAnswer::Scan));
+        assert!(matches!(ask(&exact, ints()), SeedAnswer::Final(Some(_))));
+        assert!(matches!(ask(&exact, ints()), SeedAnswer::Final(Some(_))));
+        // An index that is not exact scans for good.
+        let mixed = property_hint(BindingsName::CaseSensitive("mixed".into()));
+        let both = || [Value::from(0), Value::from("1")];
+        assert!(matches!(ask(&mixed, both()), SeedAnswer::Scan));
+        assert!(matches!(ask(&mixed, both()), SeedAnswer::Final(None)));
+        assert!(matches!(ask(&mixed, both()), SeedAnswer::Final(None)));
+        // A name past MAX_SEED_NAME_SIZE scans for good and takes no slot.
+        let long = property_hint(BindingsName::CaseSensitive(
+            "n".repeat(MAX_SEED_NAME_SIZE + 1).into(),
+        ));
+        assert!(matches!(ask(&long, ints()), SeedAnswer::Final(None)));
+        let at = property_hint(BindingsName::CaseSensitive(
+            "n".repeat(MAX_SEED_NAME_SIZE).into(),
+        ));
+        assert!(
+            matches!(ask(&at, ints()), SeedAnswer::Scan),
+            "a name at the limit fits"
+        );
+        let slots = graph.derived::<SeedIndexes>();
+        assert_eq!(slots.slots.lock().expect("lock").of(false).len(), 3);
     }
 
     #[test]
@@ -598,7 +723,7 @@ mod tests {
         .expect("graph");
         let hint = element_id_hint(1);
         let ask = |g: &SimpleGraph| {
-            SeedIndexes::index(g, &hint, false, &ctx(), |node, _| {
+            ask_index(g, &hint, false, &ctx(), |node, _| {
                 Value::from(node.index() as i64)
             })
         };

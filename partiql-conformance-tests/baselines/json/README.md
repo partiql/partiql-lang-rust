@@ -42,34 +42,32 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
 | `plk-lacks-feature` | 13 | PLK 1.9.0 lacks the feature, so it fails to parse (UNEXPECTED_TOKEN) or to find a function (FUNCTION_NOT_FOUND) |
 | `plk-cast-bug` | 1 | `CAST(x AS JSON)` fails with INTERNAL_ERROR at compile time for every `x`, a PLK bug |
 
-`plr-accidental` marks the 24 rows PLR passes without supporting what they test:
+`plr-accidental` marks the 10 rows PLR passes without supporting what they test:
 - 9 static-analysis cases. PLK's runner does not run `fail/`, so they can't be `target` rows. "JSON(...) rejects an
   INT" passes for the reason it tests: lowering reports TYPE_UNEXPECTED, as PLK does. The other 8 pass because
   lowering fails on a function, a `CAST` or a clause PLR does not know.
-- 7 permissive accessor rows, on the legacy engine, pass because a path step on a value of type JSON gives MISSING,
-  and the matcher counts MISSING as equal to an expected `null` that holds no JSON. They are "unquoted key matches
-  exact case", "no member gives NULL in both modes", "bracket key matches exact case", "index out of range gives
-  NULL", "index that is not a number gives NULL", "a step on a value whose type is not known follows each row" and
-  "no member on a value whose type is not known gives NULL". The VM passes all 7, and the last two in strict mode
-  too.
-- "no member on a value whose type is not known follows each row" in strict mode, on the legacy engine. In strict
-  mode a path step on a value of type JSON is an error, and the case expects an error for another reason.
-- 5 strict accessor rows, on the VM: "unquoted key matches exact case", "no member gives NULL in both modes",
-  "bracket key matches exact case", "index out of range gives NULL" and "index that is not a number gives NULL". The
-  VM's path step on a value of type JSON gives MISSING in strict mode too, which the matcher counts as the expected
-  `null`. They fail on the legacy engine, as on PLK.
+- "no member on a value whose type is not known follows each row" in strict mode, on both engines. A path step on a
+  value of type JSON is FEATURE_NOT_SUPPORTED, as on PLK, and the case expects an error for another reason.
 
-`plk-parity-drop` marks 6 rows that PLR passed only by accident and now fails, because PLR follows PLK 1.9.0:
+`plk-parity-drop` marks 20 rows that PLR passed only by accident and now fails, because PLR follows PLK 1.9.0:
 - 6 static-analysis rows, which PLK compiles: `CAST` from JSON to STRING (a warning on PLK), and the `COALESCE`,
   `CASE`, `NULLIF`, `UNION ALL` and `SUM` cases. They pass again once PLK rejects them and PLR follows.
+- 14 accessor rows, which passed because a path step on a value of type JSON gave MISSING, and the matcher counts
+  MISSING as equal to an expected `null` that holds no JSON. A path step on a value of type JSON is now
+  FEATURE_NOT_SUPPORTED in both modes on both engines, as on PLK. The cases are "unquoted key matches exact case",
+  "no member gives NULL in both modes", "bracket key matches exact case", "index out of range gives NULL", "index
+  that is not a number gives NULL", "a step on a value whose type is not known follows each row" and "no member on a
+  value whose type is not known gives NULL", each in both modes. The legacy engine passed the 7 permissive rows,
+  and the VM passed all 14. They pass again once PLK implements the simplified accessor (SQL:2023 §6.36) and PLR
+  follows.
 
-The owner allows these drops as an exception to the rule that a change never drops an accidental pass. The two strict
-rows the VM passes, "a step on a value whose type is not known follows each row" and "no member on a value whose
-type is not known gives NULL", also fail on the legacy engine for the same reason, and keep `plr-accidental`.
+The owner allows these drops as an exception to the rule that a change never drops an accidental pass: first the 6
+static-analysis rows when `JSON(...)` landed (#900), then, on 2026-12-22, the 14 accessor rows when the path-step
+refusal landed. Any other row that a change makes fail still blocks it.
 
 The other PLR passes are real. On the legacy engine, they are "json accessor a string is not parsed" in both modes,
 a path step on a string, which gives MISSING in permissive mode and an error in strict mode, 78 `target` rows that
-use `JSON(...)`, and 110 `target` rows that use `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS`. Of the operator
+use `JSON(...)`, 110 `target` rows that use `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS`, and the clause rows. Of the operator
 `target` rows, the legacy engine fails 4, which use `IS STRING`, a predicate lowering doesn't take yet.
 
 The VM runs `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` with the same `partiql-json` functions, and
@@ -77,6 +75,15 @@ passes every `target` row the legacy engine passes but 4. They need VM features 
 is not parsed" in strict mode needs a strict path step that is an error, "a value of type JSON is never converted" in
 permissive mode needs `+` on a value that is not a number to give MISSING, and "CASE with a MISSING literal" in both
 modes needs `CASE`.
+
+In strict mode, the VM's key step on a value that is not a tuple, such as a string, gives MISSING where it should be
+an error, as it is on the legacy engine and PLK. A TODO at the VM's key step records it. On a value of type JSON, the
+step is FEATURE_NOT_SUPPORTED on the VM too. The VM pushes a key step on a scanned row into the catalog's reader, and
+the conformance harness's reader refuses one on a value of type JSON in the same way.
+
+"FROM iterates an SQL/JSON array" fails on both engines and on PLK, because it reads the array with a path step.
+`FROM` and a set operation iterate an SQL/JSON array on both engines, with `AT` from 0, as `partiql-vm/tests/json.rs`
+checks against PLK's `JsonFromTest`.
 
 When neither the result nor the expected value holds a value of type JSON, the matcher counts MISSING as equal to
 an expected `null`, at the top and nested (`tests/test_value.rs`). So a row that expects `null` with no `$json`
@@ -89,8 +96,8 @@ passes whether PLR returns NULL or MISSING. When either side holds JSON, `result
 |---|---|
 | All rows | 479 |
 | PLK passes | 225 |
-| PLR passes, legacy | 211 |
-| PLR passes, VM | 213 |
+| PLR passes, legacy | 204 |
+| PLR passes, VM | 200 |
 
 The EvaluationFail cases PLK passes, by error code:
 

@@ -5,6 +5,8 @@ use crate::error::{count_u16, EngineError, Result};
 use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::overlaps;
 use crate::value::{value_get_field_ref, variant, ValueOwned, ValueRef};
+use partiql_json::{feature, JsonError};
+use partiql_json_item::JsonBuilder;
 use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
@@ -361,16 +363,21 @@ pub enum Inst {
         a: u16,
         b: u16,
     },
+    /// `a || b`. A value of type JSON as either operand is FUNCTION_TYPE_MISMATCH, an error in `strict` mode.
     ConcatDynamic {
         dst: u16,
         a: u16,
         b: u16,
+        strict: bool,
     },
     // --- In ---
+    /// `value IN collection`. A value of type JSON as `collection` is FUNCTION_TYPE_MISMATCH, an error in `strict`
+    /// mode.
     InDynamic {
         dst: u16,
         value: u16,
         collection: u16,
+        strict: bool,
     },
     AndBool {
         dst: u16,
@@ -775,7 +782,6 @@ pub enum Inst {
     },
     /// End a routine that a graph instruction runs.
     GraphYield,
-    /// Copy the value in `src` to `dst`.
     /// A JSON operator call: site `site` of `Program::json_sites` on the input in `input` and the `n` `PASSING`
     /// arguments in the registers from `passing` on, into `dst`. Handled in the VM loop, which holds each site's
     /// buffers.
@@ -786,6 +792,7 @@ pub enum Inst {
         n: u16,
         dst: u16,
     },
+    /// Copy the value in `src` to `dst`.
     Copy {
         dst: u16,
         src: u16,
@@ -1504,11 +1511,13 @@ impl Program {
                 };
                 regs[*dst as usize] = result;
             }
-            Inst::ConcatDynamic { dst, a, b } => {
+            Inst::ConcatDynamic { dst, a, b, strict } => {
                 let av = regs[*a as usize];
                 let bv = regs[*b as usize];
+                if matches!(av, ValueRef::Json(_)) || matches!(bv, ValueRef::Json(_)) {
+                    regs[*dst as usize] = undefined_on_json("concat", *strict)?;
                 // Null/Missing propagation
-                if matches!(av, ValueRef::Null | ValueRef::Missing)
+                } else if matches!(av, ValueRef::Null | ValueRef::Missing)
                     || matches!(bv, ValueRef::Null | ValueRef::Missing)
                 {
                     regs[*dst as usize] = ValueRef::Null;
@@ -1530,11 +1539,15 @@ impl Program {
                 dst,
                 value,
                 collection,
+                strict,
             } => {
                 let val = regs[*value as usize];
                 let coll = regs[*collection as usize];
+                // A value of type JSON on the right is not iterated, as PLK has no overload for it
+                if matches!(coll, ValueRef::Json(_)) {
+                    regs[*dst as usize] = undefined_on_json("in_collection", *strict)?;
                 // Null/Missing propagation for value
-                if matches!(val, ValueRef::Null | ValueRef::Missing) {
+                } else if matches!(val, ValueRef::Null | ValueRef::Missing) {
                     regs[*dst as usize] = ValueRef::Null;
                 } else {
                     regs[*dst as usize] = match coll {
@@ -1684,6 +1697,16 @@ impl Program {
                 to,
                 strict,
             } => {
+                // PLK 1.9.0 has no cast from JSON to any type: UNDEFINED_CAST, MISSING in permissive mode
+                if matches!(regs[*src as usize], ValueRef::Json(_)) {
+                    if *strict {
+                        return Err(EngineError::Json(JsonError::undefined_cast(
+                            cast::type_name(to),
+                        )));
+                    }
+                    regs[*dst as usize] = ValueRef::Missing;
+                    return Ok(());
+                }
                 regs[*dst as usize] = match cast::cast(regs[*src as usize], to, arena) {
                     Ok(v) => v,
                     Err(why) if *strict => {
@@ -1767,7 +1790,14 @@ impl Program {
                     .keys
                     .get(*key_idx as usize)
                     .ok_or_else(|| EngineError::IllegalState("invalid key index".to_string()))?;
-                regs[*dst as usize] = value_get_field_ref(regs[*base as usize], key);
+                let base = regs[*base as usize];
+                if matches!(base, ValueRef::Json(_)) {
+                    return Err(path_step_on_json());
+                }
+                // TODO: in strict mode, a key step on a value that is not a tuple, such as a string, should be an
+                // error, as it is in partiql-eval and partiql-lang-kotlin. The VM gives MISSING in both modes,
+                // which the JSON conformance baseline's README records.
+                regs[*dst as usize] = value_get_field_ref(base, key);
             }
             Inst::PropertyStep {
                 dst,
@@ -1815,6 +1845,9 @@ impl Program {
                 strict,
             } => {
                 let (base, index) = (regs[*base as usize], regs[*index as usize]);
+                if matches!(base, ValueRef::Json(_)) {
+                    return Err(path_step_on_json());
+                }
                 regs[*dst as usize] = match (base, index) {
                     // TODO(#844): in strict mode the suite has indexing an untyped NULL or
                     // MISSING fail, but a NULL list (`CAST(NULL AS LIST)[0]`) be NULL; without
@@ -2540,9 +2573,12 @@ impl ExprCompiler<'_> {
                 let l = self.compile_expr(left)?;
                 let r = self.compile_expr(right)?;
                 let dst = self.builder.alloc_reg()?;
-                self.builder
-                    .insts
-                    .push(Inst::ConcatDynamic { dst, a: l, b: r });
+                self.builder.insts.push(Inst::ConcatDynamic {
+                    dst,
+                    a: l,
+                    b: r,
+                    strict: self.builder.strict,
+                });
                 Ok(dst)
             }
             Expr::In(left, right) => {
@@ -2553,6 +2589,7 @@ impl ExprCompiler<'_> {
                     dst,
                     value,
                     collection,
+                    strict: self.builder.strict,
                 });
                 Ok(dst)
             }
@@ -3108,6 +3145,12 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                             "MISSING"
                         }
                     ))),
+                    // Lowering knew the operand has type JSON, so the cast is UNDEFINED_CAST on every row, an SQL
+                    // NULL included, and the operand isn't evaluated: cast an SQL/JSON null instead.
+                    _ if cast.json_input => Ok(Expr::Cast(
+                        Expr::Literal(ValueOwned::Json(json_null_node())).into(),
+                        cast.as_type.clone(),
+                    )),
                     _ => Ok(Expr::Cast(
                         self.lower_expr(&cast.expr)?.into(),
                         cast.as_type.clone(),
@@ -3263,6 +3306,32 @@ fn datetime_value(value: &partiql_value::DateTime) -> Option<ValueOwned> {
 
 /// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
 /// the result even next to an unknown; otherwise an unknown makes NULL, a mismatch MISSING.
+/// The node of an SQL/JSON null.
+fn json_null_node() -> Box<[u8]> {
+    let mut b = JsonBuilder::new();
+    match b.null().and_then(|()| b.finish()) {
+        Ok(item) => item.view().as_bytes().into(),
+        // Not reached: one null is a whole item.
+        Err(_) => Box::default(),
+    }
+}
+
+/// A path step on a value of type JSON: SQL:2023's simplified accessor (§6.36), which PLK 1.9.0 doesn't implement.
+/// It is a fatal FEATURE_NOT_SUPPORTED in both modes, as in PLK (`JsonValues.rejectPathStep`) and partiql-eval.
+fn path_step_on_json() -> EngineError {
+    EngineError::Json(JsonError::not_supported(feature::PATH_STEP))
+}
+
+/// PLK 1.9.0's `function` has no overload for an operand of type JSON: FUNCTION_TYPE_MISMATCH, an error in strict
+/// mode and MISSING in permissive mode, before any NULL or MISSING rule.
+fn undefined_on_json<'a>(function: &'static str, strict: bool) -> Result<ValueRef<'a>> {
+    if strict {
+        Err(EngineError::Json(JsonError::undefined_function(function)))
+    } else {
+        Ok(ValueRef::Missing)
+    }
+}
+
 fn logic<'a>(a: ValueRef<'a>, b: ValueRef<'a>, dominant: bool) -> ValueRef<'a> {
     let logical =
         |v: &ValueRef<'_>| matches!(v, ValueRef::Null | ValueRef::Missing | ValueRef::Bool(_));
@@ -3330,7 +3399,7 @@ impl ValueOperands {
             | Inst::ExpDynamic { dst, a, b, .. }
             | Inst::EqDynamic { dst, a, b, .. }
             | Inst::CompareDynamic { dst, a, b, .. }
-            | Inst::ConcatDynamic { dst, a, b }
+            | Inst::ConcatDynamic { dst, a, b, .. }
             | Inst::BitwiseAnd { dst, a, b, .. }
             | Inst::AndBool { dst, a, b }
             | Inst::OrBool { dst, a, b } => ops(Some(dst), &[a, b]),
@@ -3338,6 +3407,7 @@ impl ValueOperands {
                 dst,
                 value,
                 collection,
+                ..
             } => ops(Some(dst), &[value, collection]),
             Inst::RowCount { reg, .. } => ops(Some(reg), &[reg]),
             Inst::NotBool { dst, src }

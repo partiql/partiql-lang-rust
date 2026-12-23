@@ -11,12 +11,12 @@ use crate::storage::{HeedDB, StorageError};
 
 /// The schema version this binary bootstraps to and requires.
 ///
-/// Version 2 adds graph columns (`TAG_GRAPH`), and version 3 graphs with more than
-/// `V2_MAX_GRAPH_ELEMENTS` nodes or edges, in the same layout. Each is a valid file of the next
-/// version, so opening one migrates nothing; the first graph written that needs a version stamps
-/// the file with it (see [`require_schema`]), so that an older binary refuses it at open rather
-/// than failing per row.
-pub(super) const CURRENT_SCHEMA_VERSION: u32 = crate::graph_codec::LARGE_GRAPHS_SCHEMA_VERSION;
+/// Version 2 adds graph columns (`TAG_GRAPH`), version 3 graphs with more than
+/// `V2_MAX_GRAPH_ELEMENTS` nodes or edges, in the same layout, and version 4 values of type JSON
+/// (`TAG_JSON`). Each is a valid file of the next version, so opening one migrates nothing; the
+/// first value written that needs a version stamps the file with it (see [`require_schema`]), so
+/// that an older binary refuses it at open rather than failing per row.
+pub(super) const CURRENT_SCHEMA_VERSION: u32 = crate::row_codec::JSON_SCHEMA_VERSION;
 
 /// Stamp `db` with at least `version`, before rows that need it are written to it.
 ///
@@ -46,7 +46,7 @@ fn newer_than_this_binary(version: u32) -> Box<dyn std::error::Error> {
 }
 
 #[cfg(test)]
-mod graph_stamp_tests {
+mod schema_stamp_tests {
     use super::*;
 
     fn db_at(version: u32) -> (tempfile::TempDir, Arc<HeedDB>) {
@@ -58,10 +58,10 @@ mod graph_stamp_tests {
         (dir, db)
     }
 
-    /// A file below the version is stamped with it; one at or past it stays; one past this
+    /// A file below the version a graph or a value of type JSON needs is stamped with it; one at or past it stays; one past this
     /// binary is refused, also when a newer pqlite stamped it after this one opened it.
     #[test]
-    fn graphs_stamp_their_version_and_refuse_newer_files() {
+    fn values_stamp_their_version_and_refuse_newer_files() {
         for (before, need, after) in [
             (0, 2, 2),
             (1, 2, 2),
@@ -70,17 +70,19 @@ mod graph_stamp_tests {
             (1, 3, 3),
             (2, 3, 3),
             (3, 3, 3),
+            (3, 4, 4),
+            (4, 2, 4),
         ] {
             let (_dir, db) = db_at(before);
             require_schema(&db, need).expect("stamps or keeps the version");
             assert_eq!(db.read_schema_version().unwrap(), after, "{before} {need}");
         }
-        for need in [2, 3] {
+        for need in [2, 3, 4] {
             let (_dir, db) = db_at(CURRENT_SCHEMA_VERSION + 1);
             let err = require_schema(&db, need).expect_err("a newer file");
             assert!(
                 err.to_string()
-                    .contains("newer than this binary supports (3)"),
+                    .contains("newer than this binary supports (4)"),
                 "{err}"
             );
             assert_eq!(
@@ -113,8 +115,8 @@ pub(super) fn open_and_bootstrap(path: &Path) -> Result<Arc<HeedDB>, Box<dyn std
     }
     // Migration ladder: each future migration is its own `version < N` block
     // that stamps N, so an older DB runs every step in order. Bumping
-    // CURRENT_SCHEMA_VERSION alone is not enough — add a block. Versions 2 and 3 are the
-    // exception: they have no migration, and `require_schema` stamps one when the first graph
+    // CURRENT_SCHEMA_VERSION alone is not enough — add a block. Versions 2 to 4 are the
+    // exception: they have no migration, and `require_schema` stamps one when the first value
     // that needs it is written.
     if version < 1 {
         bootstrap_v1(&db)?;
