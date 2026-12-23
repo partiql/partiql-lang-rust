@@ -6,11 +6,12 @@
 //!
 //! # Keys
 //!
-//! Two keys are the same when their components are equal as the comparison predicate compares
-//! them, which for numbers is `PartiQL`'s `eqg`: `1`, `1.0` and `1e0` are one key. Datetimes
-//! compare by their instant, so a date equals the timestamp at its midnight, and a value without
-//! a time zone is taken as UTC, since a session has no time zone. A time never equals a date or
-//! a timestamp.
+//! Two keys are the same when their components are equal. Numbers compare by `PartiQL`'s `eqg`:
+//! `1`, `1.0` and `1e0` are one key. Datetimes compare by their instant, so a date equals the
+//! timestamp at its midnight, and a value without a time zone is taken as UTC, since a session
+//! has no time zone. The engines' `=` does not do that yet: there a date never equals a
+//! timestamp, nor a value with a time zone one without. A time never equals a date or a
+//! timestamp.
 //!
 //! The standard only needs a key to identify a row. Here a key also makes the element's id, so
 //! two rows of one element table with the same key are an error. An edge then matches at most one
@@ -104,8 +105,8 @@ impl std::fmt::Debug for Materializer<'_> {
 
 impl<'a> Materializer<'a> {
     /// `charge` spends the statement's graph work and returns whether it had the units. Each
-    /// vertex, edge and property value costs one unit, nested values included, and so does each
-    /// full 64 bytes of text of an element: its strings, attribute names and ids.
+    /// vertex and edge costs two units, one for its properties' tuple. Each property value costs
+    /// one, nested values included, and so does each full 64 bytes of text of an element: its strings, attribute names and ids.
     pub fn new(def: &'a PropertyGraphDef, charge: &'a dyn Fn(usize) -> bool) -> Self {
         Materializer {
             def,

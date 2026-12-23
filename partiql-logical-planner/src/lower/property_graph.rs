@@ -959,18 +959,15 @@ mod tests {
                 "{q}"
             );
         }
-        for q in [
-            "SELECT * FROM other",
-            "other",
-            "SELECT other FROM person AS p",
-        ] {
+        for q in ["SELECT * FROM other", "other"] {
             assert_eq!(
                 lower(q).expect_err(q),
                 ["`other` is a property graph: query it with GRAPH_TABLE (`other` MATCH ...)"]
             );
         }
-        // a variable of the same name is still a variable
+        // a variable or an attribute of the same name is still one
         for q in [
+            "SELECT other FROM person AS p",
             "SELECT other.x FROM person AS other",
             "SELECT i FROM person AS other, other.items AS i",
         ] {

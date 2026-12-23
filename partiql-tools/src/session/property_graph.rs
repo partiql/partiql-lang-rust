@@ -172,7 +172,7 @@ impl StoredGraph {
 /// The names of a database's tables and property graphs, as one read transaction saw them. A
 /// stored definition is planned against it. It has no functions, so a definition that calls a
 /// table function has no plan.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Names {
     tables: HashSet<String>,
     graphs: HashSet<String>,
@@ -184,6 +184,18 @@ impl Names {
             tables: db.list_table_names(rtxn)?.into_iter().collect(),
             graphs: db.list_property_graph_names(rtxn)?.into_iter().collect(),
         })
+    }
+}
+
+impl Names {
+    /// Those of `tables` that there are, and nothing else. A stored definition is planned with
+    /// only the tables it reads, so a name made after it cannot change what it means.
+    fn only(&self, tables: &[String]) -> Names {
+        let tables = tables.iter().filter(|t| self.tables.contains(*t));
+        Names {
+            tables: tables.cloned().collect(),
+            ..Names::default()
+        }
     }
 }
 
@@ -266,7 +278,7 @@ pub(super) fn create(
 
     // The stored text must mean what the statement did
     let names = Names::read(db, &db.read_txn()?)?;
-    let reads_back = plan_definition(&row.definition, &names).map_err(graph)?;
+    let reads_back = plan_definition(&row.definition, &names.only(&tables)).map_err(graph)?;
     if reads_back != *def {
         return Err(graph(
             "its text does not read back as the same graph".into(),
@@ -314,6 +326,9 @@ pub(super) fn build(
     entries: &HashSet<EntryId>,
     graphs: &Arc<GraphRead>,
 ) -> Result<PropertyGraphs> {
+    if entries.is_empty() {
+        return Ok(PropertyGraphs::new());
+    }
     let (rtxn, txn) = db.read_txn_at()?;
     let mut stored: Vec<(EntryId, String)> = db
         .list_property_graph_names(&rtxn)?
@@ -389,7 +404,7 @@ fn over_budget(name: &str, graphs: &GraphRead) -> Box<dyn std::error::Error> {
 /// The definition in `row`, stored under `name`.
 fn load(row: &[u8], name: &str, names: &Names) -> Result<PropertyGraphDef> {
     let stored = StoredGraph::decode(row)?;
-    let def = plan_definition(&stored.definition, names)?;
+    let def = plan_definition(&stored.definition, &names.only(&stored.tables))?;
     if stored.name != name || canonical_name(&def.name).as_deref() != Some(name) {
         return Err("it is stored under another name".into());
     }
@@ -603,8 +618,9 @@ mod tests {
                 encoded("g", &vertices("t KEY (id)"), &["t"]),
                 "another name",
             ),
+            (encoded("bad", &vertices("t KEY (id)"), &[]), "not a table"),
             (
-                encoded("bad", &vertices("t KEY (id)"), &[]),
+                encoded("bad", &vertices("t KEY (id)"), &["_tables", "t"]),
                 "list of tables",
             ),
             (
@@ -620,6 +636,29 @@ mod tests {
         }
         assert!(!touched.exists());
         run(&session, "DROP PROPERTY GRAPH bad RESTRICT").unwrap();
+    }
+
+    /// A table or graph made later, the graph itself included, does not change what a bare name
+    /// in a stored definition means.
+    #[test]
+    fn later_names_do_not_change_a_definition() {
+        let (_dir, session) = open();
+        run(
+            &session,
+            "CREATE TABLE t AS (SELECT * FROM << {'id': 1, 'g': true, 'age': 30} >>)",
+        )
+        .unwrap();
+        run(
+            &session,
+            "CREATE PROPERTY GRAPH g VERTEX TABLES \
+             ((SELECT id FROM t WHERE g AND age > 18) AS v KEY (id))",
+        )
+        .unwrap();
+        let ids = "SELECT v.id FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)) AS v";
+        assert_eq!(run(&session, ids), Ok(1));
+        run(&session, "CREATE TABLE age").unwrap();
+        run(&session, "CREATE PROPERTY GRAPH id").unwrap();
+        assert_eq!(run(&session, ids), Ok(1));
     }
 
     #[test]

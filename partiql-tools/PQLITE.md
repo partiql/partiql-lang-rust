@@ -309,13 +309,23 @@ The rows must make a graph, and an error names the graph, the table and the row,
 | `22G0L` | is an edge whose source or destination key matches no vertex, or is NULL or MISSING |
 | `22000` | has the `KEY` of an earlier row of its table, a key of a type other than a number, string, boolean, blob or datetime, or a key that makes an id over 4,096 bytes |
 
-Keys compare as `=` does: `1`, `1.0` and `1e0` are one key, and datetimes compare by their
-instant, with UTC for a value without a time zone. A property is MISSING when its column is
+Numbers in keys compare as `=` does: `1`, `1.0` and `1e0` are one key. Datetimes in keys compare
+by their instant, with UTC for a value without a time zone, so a `DATE` key matches the
+`TIMESTAMP` at its midnight. `=` is false for such a pair today, as it is for a value with a time
+zone and one without. A property is MISSING when its column is
 MISSING or its expression fails, and NULL when it is NULL. `ELEMENT_ID` gives an element table's
 alias and the key as Ion text, such as `["person",1]`.
 
+Labels are case-sensitive in a match, quoted or not: `LABEL Person` matches
+`(a:Person)` and not `(a:person)`. Two element tables can share a label only if both list its
+properties, with the same names. `PROPERTIES ALL COLUMNS`, which is the default, is not a list.
+
+In `GRAPH_TABLE (g MATCH ...)` and `(g MATCH ...)`, `g` is the property graph of that name before it
+is a variable. Write `@g` for the variable. Anywhere else, a graph's name hides nothing.
+
 After a `22G0L`, copy the edges that have both vertices to a new table, and create the graph over
-that one:
+that one. If the keys are datetimes of different types, `CAST` both sides to one type first, since
+`=` compares them as described above:
 
 ```
 CREATE TABLE knows_ok AS (
@@ -324,9 +334,9 @@ DROP PROPERTY GRAPH social RESTRICT;
 CREATE PROPERTY GRAPH social ...
 ```
 
-Building charges the statement's `--max-graph-bindings`, together with its stored graphs: one
-unit per vertex, edge and property value, nested values included, one per started 4 KiB of each
-table read, and one per full 64 bytes of an element's text. Nothing is kept between statements,
+Building charges the statement's `--max-graph-bindings`, together with its stored graphs: two
+units per vertex and edge, one per property value, nested values included, one per started 4 KiB
+of each table read, and one per full 64 bytes of an element's text. Nothing is kept between statements,
 so each statement pays for its own build.
 
 The definitions are in the read-only system table `_property_graphs`. The first property graph

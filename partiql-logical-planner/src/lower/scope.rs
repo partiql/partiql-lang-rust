@@ -250,19 +250,12 @@ impl Lowerer<'_> {
         }
     }
 
-    /// A catalog table named `name`. A property graph's name is an error here, since a graph has
-    /// a meaning only inside a graph match ([`Self::property_graph`]).
+    /// A catalog table named `name`.
     fn resolve_global(&self, name: &SymbolPrimitive) -> Result<Option<ValueExpr>> {
         if self.position == Position::ElementProperty {
             return Ok(None);
         }
         let binding = symprim_to_binding(name)?;
-        if self.catalog.is_property_graph(&binding) {
-            let name = quoted(name);
-            return Err(AstTransformError::InvalidPropertyGraph(format!(
-                "{name} is a property graph: query it with GRAPH_TABLE ({name} MATCH ...)"
-            )));
-        }
         if self.catalog.resolve_binding_type(&binding).is_none() {
             return Ok(None);
         }
@@ -327,14 +320,7 @@ impl Lowerer<'_> {
             }
         };
         let resolved = if globals_first {
-            // A property graph is no FROM item, so it does not hide a variable of its name
-            let hidden =
-                cx.scope.binds(name) && self.catalog.is_property_graph(&symprim_to_binding(name)?);
-            let object = match hidden {
-                true => None,
-                false => self.resolve_global(name)?,
-            };
-            match object {
+            match self.resolve_global(name)? {
                 Some(expr) => Some(expr),
                 None if cx.scope.binds(name) => Some(local(name)?),
                 None => None,
@@ -352,6 +338,14 @@ impl Lowerer<'_> {
             if let Some(expr) = cx.scope.implicit_attr(name)? {
                 return Ok(expr);
             }
+        }
+        // Last, since a graph has a meaning only inside a graph match ([`Self::property_graph`]),
+        // so its name hides no variable and no attribute
+        if self.catalog.is_property_graph(&symprim_to_binding(name)?) {
+            let name = quoted(name);
+            return Err(AstTransformError::InvalidPropertyGraph(format!(
+                "{name} is a property graph: query it with GRAPH_TABLE ({name} MATCH ...)"
+            )));
         }
         match self.position {
             Position::Query => global(name),
