@@ -270,8 +270,10 @@ The VM keeps times to the microsecond, so a datetime item with nanoseconds reads
 `--format ion` writes `$json::` values.
 
 Tables store values of type JSON, as fields, in containers and as whole rows. A stored item
-nests at most 128 levels and takes at most 1 MiB (1,048,576 bytes) in its row; an item past
-either is refused when it is written. The first value of type JSON written stamps the file
+nests at most 128 levels, counted from its own root, and takes at most 1 MiB (1,048,576 bytes,
+its version byte included) in its row; an item past either is refused when it is written. These
+are the caps pqlite's other stored values have. Only writing checks them, and reading takes
+items up to 255 levels, so a later pqlite can raise them and still read every file. The first value of type JSON written stamps the file
 with schema version 4, so an older pqlite refuses to open it.
 
 `stdin()` reads piped input only (`cat rows.json | pqlite exec "SELECT * FROM stdin()"`); it

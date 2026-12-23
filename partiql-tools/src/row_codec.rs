@@ -45,9 +45,15 @@ pub const MAX_RECURSION_DEPTH: u32 = 128;
 /// [`MAX_BYTES_LEN`], the cap on any other byte payload. A string inside the item is shorter
 /// than the tape, so this also keeps it within [`MAX_STRING_LEN`].
 ///
-/// A stored item also nests at most [`MAX_RECURSION_DEPTH`] arrays and objects. Both caps are
-/// smaller than the item's own (`partiql_json_item::MAX_TAPE_BYTES` and `MAX_DEPTH`, 255), so
-/// a query can make an item that pqlite refuses to store, with an error that names the cap.
+/// A stored item also nests at most [`MAX_RECURSION_DEPTH`] arrays and objects, counted from
+/// the item's own root. Both caps are smaller than the item's own (`partiql_json_item::MAX_TAPE_BYTES`
+/// and `MAX_DEPTH`, 255), so a query can make an item that pqlite refuses to store, with an
+/// error that names the cap. The decoder takes items up to depth 255, so the encoder stays the
+/// stricter side.
+///
+/// Why these caps: they are the ones pqlite's other stored values have (1 MiB for strings and
+/// bytes, 128 levels for containers). Only the encoder enforces them, so they can be raised
+/// later without breaking stored files.
 pub const MAX_JSON_LEN: u32 = MAX_BYTES_LEN;
 
 /// Cap on List/Bag element count to bound work when decoding a
