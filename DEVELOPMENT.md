@@ -12,7 +12,9 @@ to manage its crates. Each stage of the PartiQL implementation (parser, planner,
 is its own crate, so an application can depend on only the parts it needs. For example, an
 application that only parses PartiQL can depend on `partiql-parser` alone.
 
-The minimum supported Rust version (MSRV) is 1.88.0.
+The minimum supported Rust version (MSRV) is 1.88.0. The "MSRV build check" CI job builds the workspace with it. If it fails,
+the change needs a newer Rust: use an older dependency release or an older API, or raise `rust-version` in the root
+`Cargo.toml` in a separate PR.
 
 ## Getting the source
 

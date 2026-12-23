@@ -7,7 +7,9 @@ edition = "2021"
 rust-version = "1.88.0"
 
 [workspace]
-resolver = "2"
+# Resolver 3 picks dependency versions that support `rust-version`, so any build, `cargo install --git` included,
+# works on the MSRV.
+resolver = "3"
 
 members = [
     "partiql",

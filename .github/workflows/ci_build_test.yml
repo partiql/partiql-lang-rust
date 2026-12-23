@@ -106,7 +106,8 @@ jobs:
         run: cargo test --verbose -p partiql-catalog --features experimental
 
   # The workspace builds with its minimum supported Rust version, `rust-version` in the root Cargo.toml. Cargo.lock is
-  # not committed, so the job resolves dependency versions that support that Rust before it builds.
+  # not committed. The workspace's resolver 3 picks dependency versions that support that Rust, and cargo-deny checks
+  # them, since they can differ from the latest versions that the build job checks.
   msrv:
     name: MSRV build check
     runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
@@ -120,15 +121,31 @@ jobs:
           persist-credentials: false
       - name: Read the MSRV
         id: msrv
-        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+        run: |
+          v=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$v" || { echo '::error::rust-version = "x.y.z" not found in Cargo.toml'; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
       - name: Rust Toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - name: Resolve dependencies for the MSRV
-        env:
-          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
         run: cargo generate-lockfile
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: cargo-deny (bans licenses sources)
+        run: cargo deny check bans licenses sources
+      - name: cargo-deny (advisories)
+        # As in the build job, a new advisory must not fail CI on its own.
+        continue-on-error: true
+        run: cargo deny check advisories
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Only long-lived branches write the cache; PRs restore from it.
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Cargo Check
         run: cargo check --workspace --all-features --all-targets
 
