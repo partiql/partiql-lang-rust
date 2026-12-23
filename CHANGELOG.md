@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-eval: a graph value keeps its node `WHERE` kernel proofs, and a plan reads its seed index with no lock after its first ask, so a new plan over the same graph skips the pass over its nodes ([#945](https://github.com/partiql/partiql-lang-rust/pull/945)).
+- The minimum supported Rust version is raised from 1.86.0 to 1.88.0, and every crate now declares it ([#943](https://github.com/partiql/partiql-lang-rust/pull/943)).
 - pqlite: a stored graph may have more than 65,536 nodes and edges. The first such graph stamps the file with schema version 3, which an older pqlite refuses to open ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - pqlite: reading a stored graph counts against `--max-graph-bindings`, one unit per node, edge and payload value, so the graph work counted (`used()`) now includes the decode, and writing refuses a graph that needs more ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - pqlite: the graph work budget bounds a statement's stored-graph reads together, not each graph on its own, and a statement charges each stored graph once, however often a join reads it.
@@ -106,6 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - pqlite: decoded stored graphs are kept between statements, within `--graph-cache-bytes` (default 1 GiB), and a commit drops them.
+- partiql-vm: `EngineError::Graph` for a graph match that stops ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
+- partiql-vm, pqlite: run `GRAPH_TABLE` and `(g MATCH ...)` with partiql-eval's matcher, so results, errors and graph work match. `ExecutionContext::with_max_graph_bindings` sets the budget and `PartiQLVM::graph_work_used` reads the work ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
+- partiql-graph (EXPERIMENTAL): `reach`, `GraphEvaluator::visit_rows`, and `lower::counted_graph_match`, `node_only_reads` and their helpers, so the VM plans graph matches as partiql-eval does ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - pqlite: `--max-graph-nodes`, `--max-graph-edges` and `--max-graph-bytes` cap a graph when it is stored. `--max-graph-bindings` and `--max-query-budget` set the graph work budget and its cap, and `.budget` changes it in the REPL ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - partiql-value (EXPERIMENTAL): `SimpleGraph::derived` keeps one value per type that a caller derives from a graph value ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
 - partiql-logical-planner, partiql-logical: plan path search prefixes such as `ANY SHORTEST` as `PathPatternMatch::Selective`. `KEEP` and explicit `ALL` with a path mode run too ([#917](https://github.com/partiql/partiql-lang-rust/pull/917)).
@@ -208,6 +213,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-vm: a clone of a compiled plan reads its own string constants, not those of the plan it was cloned from, which could be freed first ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-json (EXPERIMENTAL): an SQL/JSON path at the nesting limit compiles and runs in about 40% less stack, so a debug build no longer overflows a 512 KB thread stack ([#942](https://github.com/partiql/partiql-lang-rust/pull/942)).
 - partiql-graph: a selective path pattern with a group WHERE or a restrictive path mode now charges the work of building its search keys ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
 - partiql-tools: pqlite ingest reads a decimal out of range, such as `1d9223372036854775807`, as an error, and a zero with any positive exponent as 0. It used to panic ([#904](https://github.com/partiql/partiql-lang-rust/pull/904)).

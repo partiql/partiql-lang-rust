@@ -12,15 +12,20 @@
 //! the kernel reads, the kind of its value at every node the pattern's label admits. The kernel
 //! runs only where the proof holds, and only while the query has recorded no error, since an
 //! operator in strict mode gives MISSING once its context holds one. Everywhere else the WHERE
-//! is evaluated as before. The proof is per graph value and plan, not per node.
+//! is evaluated as before. The proof is per plan and graph value, not per node. The shape
+//! facts it reads are kept with the graph value ([`ShapeFacts`]), so a new plan over the same
+//! graph proves its kernels without a pass over the nodes.
 
 use crate::eval::graph::plan::{label_filter_matches, LabelFilter};
+use crate::eval::graph::seed::SeedRead;
 use crate::eval::graph::simple_graph::types::SimpleGraphTypes;
 use crate::eval::graph::string_graph::StringGraphTypes;
 use partiql_graph::FilterId;
 use partiql_value::{BindingsName, GElemRef, GNodeId, SimpleGraph, Value};
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
+use std::sync::{Mutex, PoisonError};
 
 /// A literal a kernel compares with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,11 +271,11 @@ pub(crate) type ProvenKernels = Box<[Option<ProvenWhere>]>;
 
 /// The proven kernels of the last graph value a match ran over. A match keeps one, so each
 /// proof is checked once per graph value and plan. It keeps the graph by a weak reference and
-/// compares it by pointer, as the seed cache does.
+/// compares it by pointer.
 ///
-/// The shape statistics behind the proofs are computed for them and not kept: one pass over
-/// the nodes per distinct node pattern label, reading each distinct property once per
-/// admitted node. Like building a seed index, this is not charged to the budget.
+/// The shape facts behind the proofs are kept with the graph value ([`ShapeFacts`]), so only
+/// the first plan that needs a fact over a graph value pays its pass over the nodes. Like
+/// building a seed index, the pass is not charged to the budget.
 #[derive(Debug, Default)]
 pub(crate) struct KernelCache {
     last: RefCell<Option<(Weak<SimpleGraph>, Rc<ProvenKernels>)>>,
@@ -302,9 +307,143 @@ impl KernelCache {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// How many passes over a graph's nodes this thread made to compute shape facts.
+    static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many passes over a graph's nodes this thread made to compute shape facts.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn passes() -> usize {
+    PASSES.with(std::cell::Cell::get)
+}
+
+fn count_pass() {
+    #[cfg(any(test, feature = "test-support"))]
+    PASSES.with(|p| p.set(p.get() + 1));
+}
+
+/// The most shape facts one graph value keeps. A fact past it is computed for the plan that
+/// needs it and not kept. A fact is one boolean, so this bounds what a long-lived graph value
+/// holds, not only its size: each fact not kept costs a pass over the nodes per new plan.
+pub(crate) const MAX_SHAPE_FACTS: usize = 64;
+
+/// The shape facts of one graph value: whether every node a label admits has a given kind of
+/// value for a given property. They are kept with the graph value
+/// ([`SimpleGraph::derived`]), so every plan over the value shares them. A fact depends on the
+/// payloads, which graph values that share a topology need not share, so it is kept with the
+/// value, not the topology. It does not depend on the mode or the plan.
+#[derive(Default)]
+pub(crate) struct ShapeFacts {
+    facts: Mutex<FxHashMap<FactKey, bool>>,
+}
+
+/// One shape fact: at every node `label` admits, property `read` has a value of `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FactKey {
+    label: LabelKey,
+    /// The property, compared as name lookup compares it ([`SeedRead`]).
+    read: SeedRead,
+    kind: PropertyKind,
+}
+
+/// A node pattern's label expression as written, as a key: two equal keys admit the same
+/// nodes of every graph, as [`same_label`] says.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum LabelKey {
+    Always,
+    Never,
+    AnyLabel,
+    Named(String),
+    Negated(Box<LabelKey>),
+    Conjunction(Vec<LabelKey>),
+    Disjunction(Vec<LabelKey>),
+}
+
+impl LabelKey {
+    /// The key of `label`, or `None` for a label expression this does not know, whose facts
+    /// are then not kept.
+    fn of(label: &LabelFilter<StringGraphTypes>) -> Option<LabelKey> {
+        let each = |inner: &[LabelFilter<StringGraphTypes>]| {
+            inner.iter().map(LabelKey::of).collect::<Option<Vec<_>>>()
+        };
+        Some(match label {
+            LabelFilter::Always => LabelKey::Always,
+            LabelFilter::Never => LabelKey::Never,
+            LabelFilter::AnyLabel => LabelKey::AnyLabel,
+            LabelFilter::Named(name) => LabelKey::Named(name.clone()),
+            LabelFilter::Negated(inner) => LabelKey::Negated(Box::new(LabelKey::of(inner)?)),
+            LabelFilter::Conjunction(inner) => LabelKey::Conjunction(each(inner)?),
+            LabelFilter::Disjunction(inner) => LabelKey::Disjunction(each(inner)?),
+            _ => return None,
+        })
+    }
+}
+
+impl ShapeFacts {
+    /// Whether each of `needed` holds at every node `label` admits in `graph`: the kept facts,
+    /// and one pass over the nodes for the others, which are then kept while there is room.
+    fn holds(
+        graph: &SimpleGraph,
+        written: &LabelFilter<StringGraphTypes>,
+        label: &LabelFilter<SimpleGraphTypes>,
+        needed: &[(&BindingsName<'static>, PropertyKind)],
+    ) -> Vec<bool> {
+        let facts = graph.derived::<ShapeFacts>();
+        let keys: Option<Vec<FactKey>> = LabelKey::of(written).map(|label| {
+            needed
+                .iter()
+                .map(|(key, kind)| FactKey {
+                    label: label.clone(),
+                    read: SeedRead::Property((*key).clone()),
+                    kind: *kind,
+                })
+                .collect()
+        });
+        let mut holds: Vec<Option<bool>> = match &keys {
+            Some(keys) => {
+                let kept = facts.facts.lock().unwrap_or_else(PoisonError::into_inner);
+                keys.iter().map(|k| kept.get(k).copied()).collect()
+            }
+            None => vec![None; needed.len()],
+        };
+        if holds.iter().any(Option::is_none) {
+            // One pass for the facts not kept, with the lock released.
+            count_pass();
+            let mut pass: Vec<bool> = holds.iter().map(Option::is_none).collect();
+            for node in graph.topology().nodes() {
+                if !pass.contains(&true) {
+                    break;
+                }
+                if !node_has(label, graph, node) {
+                    continue;
+                }
+                for (((key, want), ok), unknown) in needed.iter().zip(pass.iter_mut()).zip(&holds) {
+                    if unknown.is_none() && *ok && kind_at(graph, node, key) != *want {
+                        *ok = false;
+                    }
+                }
+            }
+            let mut kept = facts.facts.lock().unwrap_or_else(PoisonError::into_inner);
+            for (i, fact) in holds.iter_mut().enumerate() {
+                if fact.is_none() {
+                    *fact = Some(pass[i]);
+                    if let Some(keys) = &keys {
+                        if kept.len() < MAX_SHAPE_FACTS {
+                            kept.insert(keys[i].clone(), pass[i]);
+                        }
+                    }
+                }
+            }
+        }
+        holds.into_iter().map(|h| h.unwrap_or(false)).collect()
+    }
+}
+
 /// Checks each kernel's proof over `graph`. The hints are grouped by their node pattern's
-/// label, and each group makes one pass over the nodes, reading each distinct property it needs
-/// once per admitted node, until every property has failed.
+/// label. Each group reads its facts from [`ShapeFacts`], which makes one pass over the nodes
+/// for the facts not yet kept, reading each such property once per admitted node.
 fn prove(graph: &SimpleGraph, hints: &[KernelHint], filters: usize) -> ProvenKernels {
     let mut table: Vec<Option<ProvenWhere>> = (0..filters).map(|_| None).collect();
     let mut grouped: Vec<Vec<&KernelHint>> = vec![];
@@ -331,20 +470,7 @@ fn prove(graph: &SimpleGraph, hints: &[KernelHint], filters: usize) -> ProvenKer
                 }
             }
         }
-        let mut holds = vec![true; needed.len()];
-        for node in graph.topology().nodes() {
-            if !holds.contains(&true) {
-                break;
-            }
-            if !node_has(&label, graph, node) {
-                continue;
-            }
-            for ((key, want), ok) in needed.iter().zip(holds.iter_mut()) {
-                if *ok && kind_at(graph, node, key) != *want {
-                    *ok = false;
-                }
-            }
-        }
+        let holds = ShapeFacts::holds(graph, &group[0].label, &label, &needed);
         for hint in group {
             let mut reads = vec![];
             hint.kernel.reads(&mut reads);
@@ -457,6 +583,72 @@ mod tests {
                 assert_eq!(op.holds(order), op.flip().holds(order.reverse()), "{op:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_new_plan_reuses_the_facts_of_the_graph_value() {
+        let g = graph(vec![ints(10), ints(60), ints(40), ints(1)]);
+        let lt = || cmp("w", CmpOp::Lt, Scalar::Int(50));
+        let before = passes();
+        // Each `proven` call is a new plan's cache.
+        assert_eq!(proven(&g, hint(lt(), "A")), Some(true));
+        assert_eq!(passes() - before, 1);
+        assert_eq!(proven(&g, hint(lt(), "A")), Some(true));
+        // Another comparison of the same property and kind reads the same fact.
+        let eq = cmp("W", CmpOp::Eq, Scalar::Int(7));
+        assert_eq!(proven(&g, hint(eq, "A")), Some(true));
+        assert_eq!(passes() - before, 1);
+        // Another label or kind is another fact.
+        assert_eq!(proven(&g, hint(lt(), "B")), Some(true));
+        let s = cmp("w", CmpOp::Eq, Scalar::Str("x".into()));
+        assert_eq!(proven(&g, hint(s, "A")), None);
+        assert_eq!(passes() - before, 3);
+        // A case-sensitive read is its own fact: it reads only that name.
+        let sensitive = Kernel::Cmp {
+            key: BindingsName::CaseSensitive("w".into()),
+            op: CmpOp::Lt,
+            lit: Scalar::Int(50),
+        };
+        assert_eq!(proven(&g, hint(sensitive, "A")), Some(true));
+        assert_eq!(passes() - before, 4);
+    }
+
+    #[test]
+    fn graphs_that_share_a_topology_do_not_share_facts() {
+        let a = graph(vec![ints(10), ints(60), ints(40)]);
+        let b = Rc::new(
+            SimpleGraph::try_from_parts(
+                a.topology().clone(),
+                vec![ints(10), ints(60), Some(Value::from(tuple![("w", "x")]))].into_boxed_slice(),
+            )
+            .expect("graph"),
+        );
+        let lt = || cmp("w", CmpOp::Lt, Scalar::Int(50));
+        assert_eq!(proven(&a, hint(lt(), "A")), Some(true));
+        // Node 2 of `b` has a string `w`, so the proof fails there.
+        assert_eq!(proven(&b, hint(lt(), "A")), None);
+        assert_eq!(proven(&a, hint(lt(), "A")), Some(true));
+    }
+
+    #[test]
+    fn a_graph_keeps_at_most_max_shape_facts() {
+        let g = graph(vec![ints(10), ints(60)]);
+        let fact = |i: usize| hint(cmp(&format!("p{i}"), CmpOp::Lt, Scalar::Int(1)), "A");
+        for i in 0..MAX_SHAPE_FACTS + 4 {
+            assert_eq!(proven(&g, fact(i)), None);
+        }
+        let before = passes();
+        // The kept facts need no pass; the ones past the bound need one each time.
+        for i in 0..MAX_SHAPE_FACTS {
+            assert_eq!(proven(&g, fact(i)), None);
+        }
+        assert_eq!(passes(), before);
+        for i in MAX_SHAPE_FACTS..MAX_SHAPE_FACTS + 4 {
+            assert_eq!(proven(&g, fact(i)), None);
+        }
+        assert_eq!(passes() - before, 4);
+        let facts = g.derived::<ShapeFacts>();
+        assert_eq!(facts.facts.lock().expect("lock").len(), MAX_SHAPE_FACTS);
     }
 
     #[test]

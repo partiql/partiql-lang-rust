@@ -724,13 +724,9 @@ where
         let mut coefficient =
             u64::from(t.second) * NANOS_PER_SECOND as u64 + u64::from(t.nanosecond);
         let mut exponent = -MAX_SECOND_SCALE;
-        // Trims trailing zeros. `is_multiple_of` is newer than the crate's MSRV.
-        while exponent < 0 {
-            let (quotient, remainder) = (coefficient / 10, coefficient % 10);
-            if remainder != 0 {
-                break;
-            }
-            coefficient = quotient;
+        // Trims trailing zeros.
+        while exponent < 0 && coefficient.is_multiple_of(10) {
+            coefficient /= 10;
             exponent += 1;
         }
         writer.set_field_name(Field::Second.name());

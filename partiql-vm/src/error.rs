@@ -31,6 +31,10 @@ pub enum EngineError {
     /// the bytecode can address.
     #[error("query too large: too many {0}")]
     TooLarge(&'static str),
+    /// A graph match stopped: past its budget of work, too large to join, or with a plan
+    /// the planner never builds. The text is the one `partiql-eval` reports.
+    #[error("{0}")]
+    Graph(partiql_graph::GraphError),
     /// An error of `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` (EXPERIMENTAL), with its code. One that
     /// [`JsonError::is_fatal`](partiql_json::JsonError::is_fatal) is an error in both modes. The others are
     /// errors in strict mode only.

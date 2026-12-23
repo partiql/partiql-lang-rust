@@ -14,6 +14,7 @@ use crate::common::{compile, lower, parse, CountingContext};
 use partiql_graph::testing::{set_search_path, SearchPath};
 
 mod common;
+mod vm_runner;
 
 /// A random graph of up to 6 nodes. Even nodes have a property `w`, odd ones do not, so that a
 /// read of `w` is MISSING in permissive mode and an error in strict mode.
@@ -110,6 +111,24 @@ fn run(
             Err(errors)
         }
     };
+    // The VM runs the same rewrite and search, with the same rows and work
+    let vm = vm_runner::run_vm(graph, strict, budget, query);
+    match (&outcome, vm.result) {
+        (Ok(rows), Ok(value)) => {
+            let mut vm_rows: Vec<String> = match value {
+                Value::Bag(bag) => bag.into_iter().map(|v| v.to_string()).collect(),
+                other => vec![other.to_string()],
+            };
+            vm_rows.sort();
+            assert_eq!(rows, &vm_rows, "the VM's rows for `{query}`");
+            assert_eq!(ctx.used(), vm.used, "the VM's work for `{query}`");
+        }
+        (Err(_), Err(_)) => {}
+        // The VM's path step on a FROM binding gives MISSING with no error in strict mode, a
+        // gap of the VM that is not about graphs (see `graph.rs`)
+        (Err(e), Ok(_)) if strict && e.iter().any(|e| e.contains("found no value")) => {}
+        (eval, vm) => panic!("`{query}`: eval {eval:?}, VM {vm:?}"),
+    }
     (outcome, ctx.used())
 }
 

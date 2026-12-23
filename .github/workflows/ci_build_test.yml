@@ -105,6 +105,50 @@ jobs:
       - name: Cargo Test of experimental features (partiql-catalog typed module)
         run: cargo test --verbose -p partiql-catalog --features experimental
 
+  # The workspace builds with its minimum supported Rust version, `rust-version` in the root Cargo.toml. Cargo.lock is
+  # not committed. The workspace's resolver 3 picks dependency versions that support that Rust, and cargo-deny checks
+  # them, since they can differ from the latest versions that the build job checks.
+  msrv:
+    name: MSRV build check
+    runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      contents: read
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Read the MSRV
+        id: msrv
+        run: |
+          v=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$v" || { echo '::error::rust-version = "x.y.z" not found in Cargo.toml'; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Rust Toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - name: Resolve dependencies for the MSRV
+        run: cargo generate-lockfile
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: cargo-deny (bans licenses sources)
+        run: cargo deny check bans licenses sources
+      - name: cargo-deny (advisories)
+        # As in the build job, a new advisory must not fail CI on its own.
+        continue-on-error: true
+        run: cargo deny check advisories
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Only long-lived branches write the cache; PRs restore from it.
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Cargo Check
+        run: cargo check --workspace --all-features --all-targets
+
   # On wasm32 `usize` has 32 bits, so this checks the graph code's checked arithmetic and the
   # playground target. wasm32-unknown-unknown builds the graph crates; wasm32-wasip1 runs the
   # graph tests under a pinned wasmtime, with the workspace mapped in for insta snapshots.
@@ -167,7 +211,7 @@ jobs:
           toolchain: nightly-2026-12-17
           components: miri
       - name: Cargo Miri Test
-        run: "cargo miri test -p partiql-vm --lib -- value::graph arena::"
+        run: "cargo miri test -p partiql-vm --lib -- value::graph arena:: plan::graph_run"
 
   coverage:
     name: Code Coverage

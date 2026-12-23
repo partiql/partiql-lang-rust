@@ -16,6 +16,7 @@ exclude = [
 ]
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 bench = false
@@ -33,3 +34,4 @@ indexmap = "2"
 rustc-hash = "2"
 smallvec = "1.13"
 thiserror = "1"
+unicase = "2"
