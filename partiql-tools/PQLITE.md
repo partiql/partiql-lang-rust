@@ -336,8 +336,16 @@ CREATE PROPERTY GRAPH social ...
 
 Building charges the statement's `--max-graph-bindings`, together with its stored graphs: two
 units per vertex and edge, one per property value, nested values included, one per started 4 KiB
-of each table read, and one per full 64 bytes of an element's text. Nothing is kept between statements,
-so each statement pays for its own build.
+of each table read, one per row each time an element table's query reads it, one per attribute
+that `EXCEPT` leaves out, and one per full 64 bytes of an element's text. Nothing is kept between statements,
+so each statement pays for its own build. An element table's query can still take long within the
+budget, since only the rows it reads from tables count. Read `_property_graphs` before you use a
+graph in a file from someone you do not trust.
+
+A definition has at most 1,024 element tables, and each of those at most 1,024 labels, key columns,
+and properties and `EXCEPT` columns of all its labels together. It may nest at most 400 levels. Each
+token counts as a level until its bracket closes or a comma ends its list item, and the part of a
+query from its FROM on counts as one item, so a query with a very long WHERE can reach the limit.
 
 The definitions are in the read-only system table `_property_graphs`. The first property graph
 stamps the file with schema version 5, so an older pqlite refuses to open it, and the stamp is

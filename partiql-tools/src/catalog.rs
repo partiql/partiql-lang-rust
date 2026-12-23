@@ -387,6 +387,12 @@ impl RowBlock {
     }
 }
 
+/// The table bytes that cost one unit of graph work to read into a property graph.
+pub(crate) const TABLE_BYTES_PER_UNIT: usize = 4096;
+
+/// The text of the error for a snapshot row past the statement's graph work budget.
+pub(crate) const OVER_BUDGET: &str = "the graph work limit was reached";
+
 /// The rows a [`HeedTableSource`] has at hand.
 enum Rows {
     /// Its own buffer, refilled a chunk at a time from the live table.
@@ -451,6 +457,13 @@ impl DataSource for HeedTableSource {
         let block = self.rows.block();
         let r = block.offsets[self.pos].clone();
         let row = &block.bytes[r.start as usize..r.end as usize];
+        // Each read of a snapshot's row charges the statement, a join's repeated reads included,
+        // so a stored definition's queries cannot run for long on a small budget
+        if matches!(self.rows, Rows::Snapshot(_))
+            && !self.graphs.charge_hit(1 + row.len() / TABLE_BYTES_PER_UNIT)
+        {
+            return Err(EngineError::ReaderError(OVER_BUDGET.to_string()));
+        }
         // Safety: `row`'s string/bytes leaves are laundered into the arena, so
         // they must outlive the engine's use of this row. `BufferStability::
         // UntilNext` guarantees the engine won't hold a row past the next

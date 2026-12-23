@@ -259,7 +259,7 @@ impl GraphRead {
     }
 
     /// What is left of the budget.
-    fn left(&self) -> usize {
+    pub(crate) fn left(&self) -> usize {
         self.budget.saturating_sub(self.used())
     }
 

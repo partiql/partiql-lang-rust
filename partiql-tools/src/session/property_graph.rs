@@ -19,6 +19,7 @@ use partiql_catalog::catalog::{FunctionEntry, ReadOnlyCatalog, SharedCatalog, Ty
 use partiql_common::catalog::{CatalogId, EntryId, ObjectId};
 use partiql_common::pretty::ToPretty;
 use partiql_common::quote::quoted_name;
+use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
 use partiql_graph::materialize::{MaterializeError, Materializer};
 use partiql_logical::{ElementTableDef, LogicalStatement, PropertyGraphDef};
 use partiql_value::BindingsName;
@@ -30,13 +31,15 @@ use partiql_vm::{
 
 use crate::catalog::{
     canonical_name, hash_to_entry_id, table_type, PropertyGraphs, RowBlock, SnapshotCatalog,
+    OVER_BUDGET, TABLE_BYTES_PER_UNIT,
 };
 use crate::common;
+use crate::lexer::{PartiqlLexer, Token};
 use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
-use crate::session::value::row_to_columns;
+use crate::session::value::{row_to_columns, TOO_LARGE};
 use crate::storage::{is_system_table, HeedDB, StorageError, PROPERTY_GRAPHS_DB};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -44,8 +47,13 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// The width that stored definitions are printed at.
 const DEFINITION_WIDTH: usize = 80;
 
-/// The table bytes that cost one unit of graph work to read.
-const TABLE_BYTES_PER_UNIT: usize = 4096;
+/// A stored definition may nest at most this many levels, counted as [`nested_tokens`] does.
+/// A debug build plans and runs about 530 levels of `NOT` on a stack of 8 MiB.
+const MAX_NESTED_TOKENS: usize = 400;
+
+/// The bytes a row may take for each unit the statement has left, before it is copied out of the
+/// engine. A unit covers one value and up to this much text.
+const ROW_BYTES_PER_UNIT: usize = 64;
 
 /// The name both the planner's and the VM's catalog have.
 const CATALOG_NAME: &str = "default";
@@ -240,8 +248,64 @@ fn tables_of(def: &PropertyGraphDef) -> Result<Vec<String>> {
     }
 }
 
+/// The most tokens of `text` that can be on one path from the root of its syntax tree to a leaf:
+/// for each open bracket, the tokens since the last comma that separates siblings. In a query's
+/// FROM and set operations a comma does not, since `FROM a, b, c` nests one join in the next.
+/// Each token counts as one level, so this is an upper bound that needs no tree.
+fn nested_tokens(text: &str) -> usize {
+    /// The tokens of one open bracket.
+    #[derive(Default)]
+    struct Level {
+        tokens: usize,
+        selects: bool,
+        chains: bool,
+    }
+    let mut tracker = LineOffsetTracker::default();
+    let mut levels = vec![Level::default()];
+    let (mut nested, mut most) = (0, 0);
+    // A text that does not lex does not parse
+    for (_, token, _) in PartiqlLexer::new(text, &mut tracker).map_while(std::result::Result::ok) {
+        match token {
+            Token::OpenParen | Token::OpenSquare | Token::OpenCurly | Token::OpenDblAngle => {
+                levels.push(Level::default());
+            }
+            Token::CloseParen | Token::CloseSquare | Token::CloseCurly | Token::CloseDblAngle => {
+                // The last level stays: a text with more closing brackets does not parse
+                if levels.len() > 1 {
+                    nested -= levels.pop().map_or(0, |level| level.tokens);
+                }
+            }
+            _ => {}
+        }
+        let open = usize::from(levels.len() > 1);
+        let Some(level) = levels.last_mut() else {
+            break;
+        };
+        match token {
+            Token::Select => level.selects = true,
+            Token::From => level.chains = true,
+            Token::Union | Token::Intersect | Token::Except => level.chains |= level.selects,
+            Token::Comma if !level.chains => {
+                // The open bracket stays, as the parent of every sibling
+                let siblings = level.tokens.saturating_sub(open);
+                level.tokens -= siblings;
+                nested -= siblings;
+                continue;
+            }
+            _ => {}
+        }
+        level.tokens += 1;
+        nested += 1;
+        most = most.max(nested);
+    }
+    most
+}
+
 /// Plans the `CREATE PROPERTY GRAPH` that `text` is.
 fn plan_definition(text: &str, names: &Names) -> Result<PropertyGraphDef> {
+    if nested_tokens(text) > MAX_NESTED_TOKENS {
+        return Err(format!("its text nests more than {MAX_NESTED_TOKENS} levels").into());
+    }
     let parsed = common::parse(text).map_err(|_| "its text does not parse")?;
     let [statement] = parsed.statements.as_slice() else {
         return Err("it is not one statement".into());
@@ -320,7 +384,7 @@ fn compile(
 /// other entry is a table, and is left to the statement's own scans.
 ///
 /// Reading and building charge `graphs`, the statement's budget for stored graphs: one unit for
-/// each started 4 KiB of table rows, besides what [`Materializer`] charges.
+/// each started 4 KiB of table rows and for each read of a row, besides what [`Materializer`] charges.
 pub(super) fn build(
     db: &Arc<HeedDB>,
     entries: &HashSet<EntryId>,
@@ -436,6 +500,9 @@ fn build_one(
         // positions and limits, are kept
         let unreadable = |e: EngineError| {
             let why = match e {
+                EngineError::ReaderError(why) if why == OVER_BUDGET => {
+                    return over_budget(name, graphs);
+                }
                 EngineError::ReaderError(why) => why,
                 _ => "its query failed".to_string(),
             };
@@ -451,8 +518,12 @@ fn build_one(
         let columns = Materializer::columns(table);
         let ExecutionResult::Query(rows) = vm.execute().map_err(unreadable)?;
         for row in rows {
-            let row = row_to_columns(&row.map_err(unreadable)?, &shape, columns)
-                .map_err(|_| unreadable(EngineError::NotImplemented))?;
+            let room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
+            let row = row_to_columns(&row.map_err(unreadable)?, &shape, columns, room);
+            let row = row.map_err(|why| match why.0 == TOO_LARGE {
+                true => over_budget(name, graphs),
+                false => unreadable(EngineError::NotImplemented),
+            })?;
             materializer.row(row).map_err(failed)?;
         }
         materializer.end_table().map_err(failed)?;
@@ -500,6 +571,17 @@ mod tests {
             Err(e) => return Err(e.to_string()),
         }
         Ok(count)
+    }
+
+    /// A session on the same database with a budget of its own.
+    fn with_budget(session: &PqliteSession, budget: usize) -> PqliteSession {
+        let mut graphs = GraphSettings::default();
+        graphs.set_max_graph_bindings(budget).unwrap();
+        PqliteSession {
+            db: session.db.clone(),
+            debug: DebugFlags::default(),
+            graphs,
+        }
     }
 
     fn db(session: &PqliteSession) -> &Arc<HeedDB> {
@@ -588,6 +670,12 @@ mod tests {
             touched.display()
         );
         let long = format!("CREATE PROPERTY GRAPH bad {}", " ".repeat(2 << 20));
+        let nested = |open: &str, levels: usize, close: &str| {
+            let value = format!("{}1{}", open.repeat(levels), close.repeat(levels));
+            format!(
+                "CREATE PROPERTY GRAPH bad VERTEX TABLES (t KEY (id) PROPERTIES ({value} AS p))"
+            )
+        };
         let vertices = |table: &str| format!("CREATE PROPERTY GRAPH bad VERTEX TABLES ({table})");
         let encoded = |name: &str, text: &str, tables: &[&str]| {
             let mut row = Vec::new();
@@ -627,6 +715,22 @@ mod tests {
                 encoded("bad", &vertices("_tables KEY (name)"), &["_tables"]),
                 "system table",
             ),
+            (
+                encoded("bad", &nested("[", 5_000, "]"), &["t"]),
+                "nests more than",
+            ),
+            (
+                encoded("bad", &nested("NOT ", 5_000, ""), &["t"]),
+                "nests more than",
+            ),
+            (
+                encoded("bad", &nested("1 + ", 5_000, ""), &["t"]),
+                "nests more than",
+            ),
+            (
+                encoded("bad", &nested("[", 500_000, "]"), &["t"]),
+                "nests more than",
+            ),
             (vec![TAG_TUPLE], "not valid"),
         ] {
             db(&session).inject_property_graph_for_tests("bad", &row);
@@ -636,6 +740,55 @@ mod tests {
         }
         assert!(!touched.exists());
         run(&session, "DROP PROPERTY GRAPH bad RESTRICT").unwrap();
+    }
+
+    #[test]
+    fn nesting_is_bounded_by_tokens() {
+        assert_eq!(nested_tokens("a, b, c"), 1);
+        assert_eq!(nested_tokens("f(a, [b, c], d)"), 4);
+        assert_eq!(nested_tokens("(((a)))"), 4);
+        assert_eq!(nested_tokens("[1, [1, [1, [1]]]]"), 5);
+        // a join nests in the next one, and so does a set operation
+        assert_eq!(nested_tokens("SELECT a, b FROM t, t, t"), 7);
+        assert_eq!(
+            nested_tokens("SELECT 1, 2 UNION SELECT 1, 2 UNION SELECT 1, 2"),
+            11
+        );
+        // siblings do not add up
+        let tables = vec!["t KEY (id) PROPERTIES (x, y)"; 1024].join(", ");
+        assert!(nested_tokens(&format!("VERTEX TABLES ({tables})")) < 20);
+    }
+
+    /// The work of a definition's queries, and the size of the rows they give, fit the budget.
+    #[test]
+    fn a_small_budget_stops_large_queries_and_rows() {
+        let (_dir, session) = open();
+        let rows: Vec<String> = (0..100).map(|i| format!("{{'id': {i}}}")).collect();
+        let text = "x".repeat(100_000);
+        for create in [
+            format!(
+                "CREATE TABLE t AS (SELECT * FROM << {} >>)",
+                rows.join(", ")
+            ),
+            format!("CREATE TABLE big AS (SELECT * FROM << {{'id': 1, 'x': '{text}'}} >>)"),
+            "CREATE PROPERTY GRAPH joins VERTEX TABLES \
+             ((SELECT a.id FROM t AS a, t AS b, t AS c WHERE a.id < 0) AS v KEY (id))"
+                .to_string(),
+            "CREATE PROPERTY GRAPH wide VERTEX TABLES \
+             (big KEY (id) PROPERTIES (x AS a, x AS b, x AS c))"
+                .to_string(),
+        ] {
+            run(&session, &create).unwrap();
+        }
+        let with = |graph: &str, budget| {
+            let query = format!("SELECT * FROM ({graph} MATCH (a)) AS m");
+            run(&with_budget(&session, budget), &query)
+        };
+        for (graph, budget, rows) in [("joins", 5_000, 0), ("wide", 4_000, 1)] {
+            let error = with(graph, budget).unwrap_err();
+            assert!(error.contains("units of graph work"), "{graph}: {error}");
+            assert_eq!(with(graph, 2_000_000), Ok(rows), "{graph}");
+        }
     }
 
     /// A table or graph made later, the graph itself included, does not change what a bare name
@@ -673,17 +826,8 @@ mod tests {
         .unwrap();
         run(&session, CREATE_G).unwrap();
         assert_eq!(run(&session, MATCH_G), Ok(1));
-        // one unit to read the table, then a vertex, its payload and one value for each row
-        let with = |budget| {
-            let mut settings = GraphSettings::default();
-            settings.set_max_graph_bindings(budget).unwrap();
-            let session = PqliteSession {
-                db: session.db.clone(),
-                debug: DebugFlags::default(),
-                graphs: settings,
-            };
-            run(&session, MATCH_G)
-        };
+        // one unit to copy the table, then to read a row, a vertex, its payload and one value
+        let with = |budget| run(&with_budget(&session, budget), MATCH_G);
         let error = with(30).unwrap_err();
         assert!(error.contains("limit of 30 units of graph work"), "{error}");
         assert!(with(5).is_err());

@@ -40,12 +40,39 @@ pub(super) fn value_to_element(value: &Value) -> Result<ion_rs::element::Element
         .ok_or_else(|| RowConvertError("encoder produced no element".to_string()))
 }
 
+/// The bytes that copying one value counts, besides its text and binary data.
+const VALUE_BYTES: usize = 64;
+
+/// How many bytes a conversion may still copy. `None` sets no limit.
+type Room = Option<usize>;
+
+/// Takes `bytes` of `room` before they are copied.
+fn take(room: &mut Room, bytes: usize) -> Result<(), RowConvertError> {
+    if let Some(left) = room {
+        *left = left
+            .checked_sub(bytes)
+            .ok_or_else(|| RowConvertError(TOO_LARGE.to_string()))?;
+    }
+    Ok(())
+}
+
+/// The text of the error for a row that does not fit its limit.
+pub(super) const TOO_LARGE: &str = "the row is larger than its limit";
+
 /// Convert one VM register row into an owned `Value`. Errors are propagated
 /// rather than fabricated (no `"?"` field names, no silent `continue`, no
 /// `unwrap`s over reader state).
 pub(super) fn row_to_value(
     row: &partiql_vm::value::RegisterReader<'_>,
     shape: &partiql_vm::value::Shape,
+) -> Result<Value, RowConvertError> {
+    row_to_value_within(row, shape, &mut None)
+}
+
+fn row_to_value_within(
+    row: &partiql_vm::value::RegisterReader<'_>,
+    shape: &partiql_vm::value::Shape,
+    room: &mut Room,
 ) -> Result<Value, RowConvertError> {
     use partiql_vm::value::RowShape;
 
@@ -64,7 +91,7 @@ pub(super) fn row_to_value(
                 let mut view = row
                     .get_value_view(reg_idx)
                     .ok_or_else(|| RowConvertError(format!("register {reg_idx} unreadable")))?;
-                tuple.insert(name, value_view_to_value(&mut view)?);
+                tuple.insert(name, value_view_to_value(&mut view, room)?);
             }
             Ok(Value::Tuple(Box::new(tuple)))
         }
@@ -72,19 +99,21 @@ pub(super) fn row_to_value(
             let mut view = row
                 .get_value_view(*idx)
                 .ok_or_else(|| RowConvertError(format!("register {idx} unreadable")))?;
-            value_view_to_value(&mut view)
+            value_view_to_value(&mut view, room)
         }
     }
 }
 
 /// The `columns` columns named `c0`, `c1`, ... of one VM row. The VM gives no register for a
-/// MISSING column, so a column the row does not have is MISSING.
+/// MISSING column, so a column the row does not have is MISSING. A row that would copy more than
+/// `room` bytes is an error with the text [`TOO_LARGE`], before the copy.
 pub(super) fn row_to_columns(
     row: &partiql_vm::value::RegisterReader<'_>,
     shape: &partiql_vm::value::Shape,
     columns: usize,
+    room: usize,
 ) -> Result<Vec<Value>, RowConvertError> {
-    let Value::Tuple(tuple) = row_to_value(row, shape)? else {
+    let Value::Tuple(tuple) = row_to_value_within(row, shape, &mut Some(room))? else {
         return Err(RowConvertError("the row has no columns".to_string()));
     };
     let mut values = vec![Value::Missing; columns];
@@ -99,8 +128,11 @@ pub(super) fn row_to_columns(
 
 fn value_view_to_value(
     view: &mut partiql_vm::value::ValueView<'_>,
+    room: &mut Room,
 ) -> Result<Value, RowConvertError> {
     use partiql_vm::value::ValueType;
+
+    take(room, VALUE_BYTES)?;
 
     Ok(match view.get_type() {
         ValueType::Missing => Value::Missing,
@@ -110,12 +142,18 @@ fn value_view_to_value(
         ValueType::Decimal => Value::Decimal(Box::new(view.get_decimal().map_err(scalar_err)?)),
         ValueType::Float => Value::Real(view.get_f64().map_err(scalar_err)?.into()),
         ValueType::String => {
-            Value::String(Box::new(view.get_str().map_err(scalar_err)?.to_string()))
+            let text = view.get_str().map_err(scalar_err)?;
+            take(room, text.len())?;
+            Value::String(Box::new(text.to_string()))
         }
-        ValueType::Bytes => Value::Blob(Box::new(view.get_bytes().map_err(scalar_err)?.to_vec())),
-        ValueType::Tuple => Value::Tuple(Box::new(walk_struct(view)?)),
-        ValueType::List => Value::List(Box::new(walk_sequence(view)?.into())),
-        ValueType::Bag => Value::Bag(Box::new(walk_sequence(view)?.into())),
+        ValueType::Bytes => {
+            let bytes = view.get_bytes().map_err(scalar_err)?;
+            take(room, bytes.len())?;
+            Value::Blob(Box::new(bytes.to_vec()))
+        }
+        ValueType::Tuple => Value::Tuple(Box::new(walk_struct(view, room)?)),
+        ValueType::List => Value::List(Box::new(walk_sequence(view, room)?.into())),
+        ValueType::Bag => Value::Bag(Box::new(walk_sequence(view, room)?.into())),
         ValueType::Date => {
             let date = view.get_date().map_err(scalar_err)?;
             Value::DateTime(Box::new(
@@ -137,20 +175,29 @@ fn value_view_to_value(
             use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
             let (bytes, _type_name) = view.get_variant().map_err(scalar_err)?;
             let type_tag = BoxedIonType::default().to_dyn_type_tag();
+            take(room, bytes.len())?;
             let variant = partiql_value::Variant::new(bytes.to_vec(), type_tag)
                 .map_err(|e| RowConvertError(format!("Ion literal: {e}")))?;
             Value::from(variant)
         }
-        ValueType::Json => Value::from(view.get_json().map_err(scalar_err)?),
+        ValueType::Json => {
+            let json = view.get_json().map_err(scalar_err)?;
+            take(room, json.view().as_bytes().len())?;
+            Value::from(json)
+        }
         ValueType::Graph => {
             let graph = view.get_graph().map_err(scalar_err)?;
-            let graph = graph
-                .as_value()
-                .ok_or_else(|| {
-                    RowConvertError("a graph from an external store cannot be shown yet".into())
-                })?
-                .to_simple()
-                .map_err(scalar_err)?;
+            let graph = graph.as_value().ok_or_else(|| {
+                RowConvertError("a graph from an external store cannot be shown yet".into())
+            })?;
+            if room.is_some() {
+                // `to_simple` copies every payload at once, so count them one at a time first
+                graph.visit_payloads(|_, payload| match payload {
+                    None => take(room, VALUE_BYTES),
+                    Some(view) => value_view_to_value(view, room).map(drop),
+                })?;
+            }
+            let graph = graph.to_simple().map_err(scalar_err)?;
             Value::from(partiql_value::Graph::Simple(std::rc::Rc::new(graph)))
         }
         _ => {
@@ -237,6 +284,7 @@ fn is_empty_container_error(e: &partiql_vm::EngineError) -> bool {
 /// their own helper.
 fn walk_sequence(
     view: &mut partiql_vm::value::ValueView<'_>,
+    room: &mut Room,
 ) -> Result<Vec<Value>, RowConvertError> {
     if let Err(e) = view.step_in() {
         if is_empty_container_error(&e) {
@@ -246,7 +294,7 @@ fn walk_sequence(
     }
     let mut items = Vec::new();
     loop {
-        items.push(value_view_to_value(view)?);
+        items.push(value_view_to_value(view, room)?);
         if !view.advance().map_err(walk_err("advance"))? {
             break;
         }
@@ -255,7 +303,10 @@ fn walk_sequence(
     Ok(items)
 }
 
-fn walk_struct(view: &mut partiql_vm::value::ValueView<'_>) -> Result<Tuple, RowConvertError> {
+fn walk_struct(
+    view: &mut partiql_vm::value::ValueView<'_>,
+    room: &mut Room,
+) -> Result<Tuple, RowConvertError> {
     if let Err(e) = view.step_in() {
         if is_empty_container_error(&e) {
             return Ok(Tuple::new());
@@ -264,11 +315,10 @@ fn walk_struct(view: &mut partiql_vm::value::ValueView<'_>) -> Result<Tuple, Row
     }
     let mut tuple = Tuple::new();
     loop {
-        let name = view
-            .get_field_name()
-            .map_err(walk_err("get_field_name"))?
-            .to_string();
-        let value = value_view_to_value(view)?;
+        let name = view.get_field_name().map_err(walk_err("get_field_name"))?;
+        take(room, name.len())?;
+        let name = name.to_string();
+        let value = value_view_to_value(view, room)?;
         tuple.insert(&name, value);
         if !view.advance().map_err(walk_err("advance"))? {
             break;

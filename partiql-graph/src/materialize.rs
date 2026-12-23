@@ -106,7 +106,8 @@ impl std::fmt::Debug for Materializer<'_> {
 impl<'a> Materializer<'a> {
     /// `charge` spends the statement's graph work and returns whether it had the units. Each
     /// vertex and edge costs two units, one for its properties' tuple. Each property value costs
-    /// one, nested values included, and so does each full 64 bytes of text of an element: its strings, attribute names and ids.
+    /// one, nested values included, and so do each attribute that `EXCEPT` leaves out and each
+    /// full 64 bytes of text of an element: its strings, attribute names and ids.
     pub fn new(def: &'a PropertyGraphDef, charge: &'a dyn Fn(usize) -> bool) -> Self {
         Materializer {
             def,
@@ -192,10 +193,10 @@ impl<'a> Materializer<'a> {
             return Err(self.data_error(DATA_EXCEPTION, message));
         };
         let (key, id) = self.element_key(table, key)?;
-        let payload = payload(table, *whole_row, columns);
+        let (payload, left_out) = payload(table, *whole_row, columns);
         let ends_text: usize = ends.iter().flatten().map(|id| id.len()).sum();
         let mut cost = Cost {
-            units: 1,
+            units: 1 + left_out,
             text: id.len() + ends_text,
         };
         if !cost.add_tuple(&payload) {
@@ -435,8 +436,13 @@ fn canonical_datetime(d: DateTime) -> DateTime {
 
 /// The properties of the element of a row of `table`: `declared` are the values of its declared
 /// properties. A property whose value is MISSING is left out, so it reads as MISSING; one whose
-/// value is NULL stays.
-fn payload(table: &ElementTableDef, row: Tuple, declared: impl Iterator<Item = Value>) -> Tuple {
+/// value is NULL stays. Also the number of attributes that `EXCEPT` leaves out.
+fn payload(
+    table: &ElementTableDef,
+    row: Tuple,
+    declared: impl Iterator<Item = Value>,
+) -> (Tuple, usize) {
+    let mut left_out = 0;
     let mut payload = Tuple::new();
     let is_named = |name: &BindingsName<'_>, attr: &str| match name {
         BindingsName::CaseSensitive(n) => n == attr,
@@ -446,7 +452,9 @@ fn payload(table: &ElementTableDef, row: Tuple, declared: impl Iterator<Item = V
     if !table.all_columns.is_empty() {
         for (attr, value) in row.into_pairs() {
             let excepted = |except: &Vec<_>| except.iter().any(|name| is_named(name, &attr));
-            if value != Value::Missing && !table.all_columns.iter().all(excepted) {
+            if table.all_columns.iter().all(excepted) {
+                left_out += 1;
+            } else if value != Value::Missing {
                 payload.insert(&attr, value);
             }
         }
@@ -456,7 +464,7 @@ fn payload(table: &ElementTableDef, row: Tuple, declared: impl Iterator<Item = V
             payload.insert(name, value);
         }
     }
-    payload
+    (payload, left_out)
 }
 
 /// The graph work an element costs.

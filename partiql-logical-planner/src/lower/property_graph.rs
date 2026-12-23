@@ -507,6 +507,16 @@ impl GraphLowerer<'_> {
         what: &str,
         labels: &[Label],
     ) -> LowerResult<(Vec<Vec<BindingsName<'static>>>, Vec<Property>)> {
+        // In all the labels together, since the checks below compare every pair of names
+        let names = labels.iter().map(|label| match &label.properties {
+            LabelProperties::AllColumns { except } => except.len(),
+            LabelProperties::List(list) => list.len(),
+        });
+        if names.sum::<usize>() > MAX_PARTS {
+            return Err(self.invalid(format!(
+                "the labels of {what} name more than {MAX_PARTS} properties and EXCEPT columns"
+            )));
+        }
         let mut all_columns: Vec<&[SymbolPrimitive]> = vec![];
         let mut union: Vec<Property> = vec![];
         for label in labels {
@@ -940,6 +950,25 @@ mod tests {
                 &[error],
             );
         }
+    }
+
+    #[test]
+    fn the_names_of_all_labels_are_limited() {
+        let list = |from: usize| {
+            let names: Vec<_> = (from..from + 600).map(|i| format!("a{i}")).collect();
+            names.join(", ")
+        };
+        assert_errors(
+            &format!(
+                "VERTEX TABLES (person KEY (id) LABEL l PROPERTIES ({}) LABEL m PROPERTIES ({}))",
+                list(0),
+                list(600)
+            ),
+            &[
+                "the labels of vertex table `person` name more than 1024 properties and EXCEPT \
+               columns",
+            ],
+        );
     }
 
     // A match reads a property graph; every other place refuses its name.
