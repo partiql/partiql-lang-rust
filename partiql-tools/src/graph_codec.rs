@@ -21,13 +21,13 @@
 //! the statement's budget, and a statement charges each stored graph once ([`GraphRead`]). Every
 //! unit reads at least one byte, so a graph's units are fewer than its bytes. The writer counts
 //! the same units and refuses a graph that needs more than its budget, so a graph it stores
-//! reads back with the same settings.
+//! reads back with the same settings when a statement reads it alone.
 
-use crate::graph_cache::{CachedGraph, GraphKey};
+use crate::graph_cache::{CachedGraph, GraphKey, GraphPlace};
 use crate::row_codec::{
     check_encode_depth, decode_scalar_payload, location, needs_schema, take_array, take_byte,
-    take_str, write_value_from_view, DeserializeError, GraphRead, GraphWrite, RowOrigin, Scalar,
-    SerializeError, MAX_CONTAINER_ELEMENTS, MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES,
+    take_str, write_value_from_view, Claim, DeserializeError, GraphRead, GraphWrite, RowOrigin,
+    Scalar, SerializeError, MAX_CONTAINER_ELEMENTS, MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES,
     MAX_RECURSION_DEPTH, MAX_STRING_LEN, TAG_BAG, TAG_GRAPH, TAG_LIST, TAG_TUPLE,
     V2_MAX_GRAPH_ELEMENTS,
 };
@@ -279,7 +279,8 @@ fn charge(work: &GraphWork) -> Result<(), DeserializeError> {
 
 /// Read the graph whose tag was just read, at `depth`, as a VM graph, charging its decode to the
 /// statement's budget (see [`GraphRead`]). With `origin`, the row's place, a graph the statement
-/// has charged is not charged again, and the decoded graph is found in and kept in the cache.
+/// has charged is not charged again and is decoded within the units it charged, and with the
+/// snapshot's commit id the decoded graph is found in and kept in the cache.
 pub(crate) fn read_graph(
     bytes: &[u8],
     cursor: &mut usize,
@@ -289,35 +290,56 @@ pub(crate) fn read_graph(
 ) -> Result<Arc<VmGraph>, DeserializeError> {
     let start = *cursor;
     let place = origin.map(|o| o.place(start));
-    // Whether the statement already charged this place; claiming it here makes the check and
-    // the claim one step
-    let charged = place.as_ref().is_some_and(|p| graphs.claim(p));
+    // What the statement charged for this place before; claiming it here makes the check and
+    // the claim one step. A graph with no place is a first read every time.
+    let claim = place.as_ref().map_or(Claim::New, |p| graphs.claim(p));
+    let read = read_claimed(bytes, cursor, depth, graphs, origin, place.clone(), claim);
+    if let (Some(place), Claim::New) = (&place, claim) {
+        graphs.settle(place, read.as_ref().ok().map(|(_, units)| *units));
+    }
+    read.map(|(graph, _)| graph)
+}
+
+/// [`read_graph`] once the place is claimed: the graph and the units its first read charged.
+fn read_claimed(
+    bytes: &[u8],
+    cursor: &mut usize,
+    depth: u32,
+    graphs: &GraphRead,
+    origin: Option<RowOrigin<'_>>,
+    place: Option<GraphPlace>,
+    claim: Claim,
+) -> Result<(Arc<VmGraph>, usize), DeserializeError> {
+    let start = *cursor;
     // Only a known snapshot can be cached
     let key = place
         .zip(origin.and_then(|o| o.txn))
         .map(|(p, t)| GraphKey::new(p, t));
     if let (Some(key), Some(cache)) = (&key, graphs.cache()) {
         let stored = bytes.get(start..).unwrap_or_default();
-        if let Some(hit) = cache.get(key, stored) {
-            // A hit that does not fit the budget left is a miss, so the decode stops where it
-            // would without the cache
-            if charged || graphs.charge_hit(hit.units) {
-                *cursor = start + hit.stored_bytes;
-                return Ok(hit.graph);
-            }
+        // A hit that does not fit is a miss, counted as one, so the decode stops where it would
+        // without the cache
+        if let Some(hit) = cache.get(key, stored, |units| graphs.admit_hit(claim, units)) {
+            *cursor = start + hit.stored_bytes;
+            return Ok((hit.graph, hit.units));
         }
     }
-    let work = graphs.work(charged);
+    let work = graphs.work(claim);
     let graph = read_simple_graph(bytes, cursor, depth, &work);
-    if !charged {
+    if claim == Claim::New {
         graphs.spent(&work);
     }
-    let graph = graph.map_err(|e| match e {
+    let graph = graph.map_err(|e| match (e, claim) {
+        // Past what an earlier read of the same place charged: the bytes changed, which no
+        // budget can fix
+        (DeserializeError::GraphWorkExceeded(_), Claim::Charged(_)) => {
+            DeserializeError::StoredGraphChanged
+        }
         // The statement's budget, not what was left of it
-        DeserializeError::GraphWorkExceeded(_) => {
+        (DeserializeError::GraphWorkExceeded(_), _) => {
             DeserializeError::GraphWorkExceeded(graphs.budget())
         }
-        e => e,
+        (e, _) => e,
     })?;
     // One conversion per stored graph, nested graphs included: they stay `partiql_value`
     // graphs until here. Decoding payloads straight into VM values would skip it, if the
@@ -331,7 +353,7 @@ pub(crate) fn read_graph(
         };
         cache.insert(key, &bytes[start..*cursor], cached);
     }
-    Ok(graph)
+    Ok((graph, work.used()))
 }
 
 /// How many ids and node ids to reserve room for: no more elements than the budget can still
@@ -1012,12 +1034,16 @@ mod tests {
             "stops at the second graph"
         );
         // A hit whose units are more than what is left is a miss, with the decode's stop point
-        let (hits, _) = cache.hits_and_misses();
+        let (hits, misses) = cache.hits_and_misses();
         assert_eq!(
             statement(&buf, SAMPLE_UNITS - 1, Some(&cache), &[(0, Some(7))]),
             (SAMPLE_UNITS, Some(0))
         );
-        assert_eq!(cache.hits_and_misses().0, hits + 1, "found, but too large");
+        assert_eq!(
+            cache.hits_and_misses(),
+            (hits, misses + 1),
+            "found, but too large: counted as the miss it is"
+        );
         // A newer snapshot of the same place is charged once, as a commit from another process
         // between a join's rescans must not charge again, and is cached apart
         assert_eq!(
@@ -1048,6 +1074,102 @@ mod tests {
             "an older snapshot is not found"
         );
         assert_eq!(cache.len(), 1, "and not kept: only snapshot 8's graph");
+    }
+
+    /// A row rewritten between a statement's reads, here a bigger graph under the same place in a
+    /// newer snapshot, decodes within the units its first read charged, so it fails rather than
+    /// decoding without a bound. The same bytes again still read, charging nothing.
+    #[test]
+    fn a_rewritten_place_decodes_within_its_first_charge() {
+        let small = encode(&vm(&sample()));
+        let big = encode(&vm(&ring(50)));
+        for cache in [None, Some(Arc::new(GraphCache::new(1 << 20)))] {
+            let mut graphs = GraphRead::new(usize::MAX);
+            if let Some(cache) = &cache {
+                graphs = graphs.with_cache(Arc::clone(cache));
+            }
+            read_at(&small, &graphs, 0, Some(7)).expect("first read");
+            read_at(&small, &graphs, 0, Some(7)).expect("a rescan of the same bytes");
+            assert_eq!(graphs.used(), SAMPLE_UNITS);
+            let err = read_at(&big, &graphs, 0, Some(8)).expect_err("the row was rewritten");
+            assert!(matches!(err, DeserializeError::StoredGraphChanged), "{err}");
+            assert_eq!(
+                err.to_string(),
+                "a stored graph changed while the statement was reading it; run the statement again"
+            );
+            assert_eq!(
+                graphs.used(),
+                SAMPLE_UNITS,
+                "a claimed place charges nothing new"
+            );
+            // Also with no known snapshot, where nothing is cached
+            let graphs = GraphRead::new(usize::MAX);
+            read_at(&small, &graphs, 1, None).expect("first read");
+            let err = read_at(&big, &graphs, 1, None).expect_err("rewritten");
+            assert!(matches!(err, DeserializeError::StoredGraphChanged), "{err}");
+        }
+
+        // The rewritten graph is already cached, so the read finds it: the hit must fit the first
+        // charge too, and is refused rather than returned
+        let cache = Arc::new(GraphCache::new(1 << 20));
+        let other = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
+        read_at(&big, &other, 0, Some(8)).expect("another statement caches the big graph");
+        let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
+        read_at(&small, &graphs, 0, Some(7)).expect("first read, at the older snapshot");
+        let (hits, misses) = cache.hits_and_misses();
+        let err = read_at(&big, &graphs, 0, Some(8)).expect_err("the cached big graph is refused");
+        assert!(matches!(err, DeserializeError::StoredGraphChanged), "{err}");
+        assert_eq!(
+            cache.hits_and_misses(),
+            (hits, misses + 1),
+            "a refused hit is a miss"
+        );
+        assert_eq!(graphs.used(), SAMPLE_UNITS);
+    }
+
+    /// A place whose first read is still decoding, as a concurrent scan could see it, is read
+    /// within what the statement has left and charges nothing; its hits fit the same bound.
+    #[test]
+    fn a_pending_place_reads_within_what_is_left() {
+        let buf = encode(&vm(&sample()));
+        let place = GraphPlace::new(1, Arc::from("t"), 0, 1);
+        let graphs = GraphRead::new(SAMPLE_UNITS);
+        assert_eq!(graphs.claim(&place), Claim::New);
+        assert_eq!(
+            graphs.claim(&place),
+            Claim::Pending,
+            "the first read has not settled"
+        );
+        assert_eq!(graphs.work(Claim::Pending).limit(), SAMPLE_UNITS);
+        assert!(graphs.admit_hit(Claim::Pending, SAMPLE_UNITS));
+        assert!(!graphs.admit_hit(Claim::Pending, SAMPLE_UNITS + 1));
+        assert_eq!(graphs.used(), 0, "a pending hit charges nothing");
+        // A read that finds the place pending decodes and charges nothing
+        read_at(&buf, &graphs, 0, None).expect("pending read");
+        assert_eq!(graphs.used(), 0);
+        graphs.settle(&place, Some(SAMPLE_UNITS));
+        assert_eq!(graphs.claim(&place), Claim::Charged(SAMPLE_UNITS));
+        assert!(graphs.admit_hit(Claim::Charged(SAMPLE_UNITS), SAMPLE_UNITS));
+        assert!(!graphs.admit_hit(Claim::Charged(SAMPLE_UNITS), SAMPLE_UNITS + 1));
+    }
+
+    /// A graph that charges nothing (no nodes or edges) is not recorded, so a table of many empty
+    /// graphs cannot grow what a statement keeps; reading it again still charges nothing.
+    #[test]
+    fn empty_graphs_are_not_recorded() {
+        let empty = encode(&vm(&ring(0)));
+        let graphs = GraphRead::new(0);
+        for row in 0..1000 {
+            read_at(&empty, &graphs, row, None).expect("an empty graph needs no units");
+        }
+        assert_eq!((graphs.used(), graphs.claimed()), (0, 0));
+        let buf = encode(&vm(&sample()));
+        let graphs = GraphRead::new(usize::MAX);
+        read_at(&buf, &graphs, 0, None).expect("decodes");
+        read_at(&buf, &graphs, 1, None).expect("decodes");
+        assert_eq!(graphs.claimed(), 2, "graphs that charge are recorded");
+        read_at(&buf, &graphs, 0, None).expect("again");
+        assert_eq!(graphs.claimed(), 2);
     }
 
     /// A hit returns the cached graph and skips its bytes, and a cache of 0 bytes keeps none.
