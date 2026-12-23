@@ -32,6 +32,15 @@ pub trait GraphHost {
         groups: &[(&str, &[GElemRef])],
     ) -> bool;
 
+    /// Whether the host has failed, such as on a STRICT error in a WHERE that it must report
+    /// rather than read as false. The match then stops at its next charge, as at the budget,
+    /// and [`SimpleGraphEngine::stop_error`](crate::simple_graph::engine::SimpleGraphEngine::stop_error)
+    /// gives no error: the host has its own. The default never fails, so a host that records
+    /// its errors and answers false lets the match go on.
+    fn failed(&self) -> bool {
+        false
+    }
+
     /// The nodes a path's head can match, from an index, when its only WHERE is `filter` and
     /// the host has an index that answers it exactly: `filter` is true for `variable` bound to
     /// a node only if the node is in the list, and false for the others with no error recorded.
@@ -44,6 +53,18 @@ pub trait GraphHost {
     /// scan. The default has no index.
     fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
         let _ = (variable, filter);
+        None
+    }
+
+    /// What [`Self::filter`] gives for `filters`, the WHERE of a node pattern, with only
+    /// `variable` bound to `node`, when the host knows that this records no error, does no
+    /// work, and gives the same answer every time it is asked. `None` when it does not know
+    /// that, as when the WHERE would record an error at `node`, and nothing is recorded.
+    ///
+    /// An engine may then test the node once, where matching would test it once per path that
+    /// reaches it, as long as it charges the work it does. The default knows nothing.
+    fn node_where(&self, variable: &str, filters: &[FilterId], node: GNodeId) -> Option<bool> {
+        let _ = (variable, filters, node);
         None
     }
 }

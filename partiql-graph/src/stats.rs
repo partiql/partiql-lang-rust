@@ -44,6 +44,9 @@ pub(crate) enum StopReason {
     TooLarge { pattern: usize, patterns: usize },
     /// The plan is one the planner never builds, such as a graph pattern inside a path pattern.
     InvalidPlan(&'static str),
+    /// The host failed ([`GraphHost::failed`](crate::GraphHost::failed)), and holds its own
+    /// error.
+    HostFailed,
 }
 
 /// A count that can be added and multiplied without wrapping.

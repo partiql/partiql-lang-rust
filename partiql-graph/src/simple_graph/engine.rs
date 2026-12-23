@@ -14,20 +14,22 @@ use crate::plan::{
 use crate::simple_graph::types::SimpleGraphTypes;
 use crate::string_graph::StringGraphTypes;
 use crate::work::GraphWork;
-use delegate::delegate;
 use indexmap::IndexSet;
 use lasso::Rodeo;
-use partiql_value::{Adjacent, GEdgeId, GElemRef, GNodeId, GraphIndex, SimpleGraph, Value};
+use partiql_value::{
+    Adjacent, GEdgeId, GElemRef, GNodeId, GraphIndex, GraphTopology, SimpleGraph, Value,
+};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// [`GraphEngine`] for [`SimpleGraph`], run by the engine `H`.
 pub struct SimpleGraphEngine<'o, H: GraphHost> {
     /// The graph.
-    pub(crate) graph: Rc<SimpleGraph>,
+    pub(crate) graph: EngineGraph,
     /// The work done so far.
     pub(crate) stats: MatchStats,
     /// The most work allowed.
@@ -47,6 +49,31 @@ pub struct SimpleGraphEngine<'o, H: GraphHost> {
     host: &'o H,
 }
 
+/// The graph an engine matches: a graph value, or only the topology of one, for an engine whose
+/// host keeps the payloads in its own values.
+#[derive(Debug)]
+pub(crate) enum EngineGraph {
+    Value(Rc<SimpleGraph>),
+    Topology(Arc<GraphTopology>),
+}
+
+impl EngineGraph {
+    pub(crate) fn topology(&self) -> &GraphTopology {
+        match self {
+            EngineGraph::Value(g) => g.topology(),
+            EngineGraph::Topology(t) => t,
+        }
+    }
+
+    /// The payload of `elem`; none when the engine has only the topology.
+    fn payload(&self, elem: GElemRef) -> Option<&Value> {
+        match self {
+            EngineGraph::Value(g) => g.payload(elem),
+            EngineGraph::Topology(_) => None,
+        }
+    }
+}
+
 impl<H: GraphHost> Debug for SimpleGraphEngine<'_, H> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SimpleGraphEngine")
@@ -64,9 +91,21 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
     /// [`GraphHost::max_graph_bindings`]. It reads the adjacency index the graph was built
     /// with, so it builds nothing.
     pub fn new(g: Rc<SimpleGraph>, host: &'o H) -> Self {
+        Self::over(EngineGraph::Value(g), host)
+    }
+
+    /// An engine over the graph with `topology`, as [`Self::new`] makes one, for a host that
+    /// keeps the payloads: the engine reads no payload, so [`GraphAccess`] gives none, and
+    /// [`GraphEvaluator::eval`](crate::evaluator::GraphEvaluator::eval) gives rows with no
+    /// variable. Use [`GraphEvaluator::eval_rows`](crate::evaluator::GraphEvaluator::eval_rows).
+    pub fn over_topology(topology: Arc<GraphTopology>, host: &'o H) -> Self {
+        Self::over(EngineGraph::Topology(topology), host)
+    }
+
+    fn over(graph: EngineGraph, host: &'o H) -> Self {
         let shared = host.graph_work();
         Self {
-            graph: g,
+            graph,
             stats: MatchStats::default(),
             limit: shared.map_or_else(|| host.max_graph_bindings(), GraphWork::limit),
             shared,
@@ -95,7 +134,15 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
             .is_some_and(|total| total <= self.limit)
     }
 
-    /// The error that stopped matching, if any.
+    /// Whether the host stopped the match ([`GraphHost::failed`]). [`Self::stop_error`] is
+    /// then `None`, as for a match that finished, so a host that can fail checks its own error
+    /// before it reads the rows.
+    pub fn stopped_by_host(&self) -> bool {
+        matches!(self.stopped.get(), Some(StopReason::HostFailed))
+    }
+
+    /// The error that stopped matching, if any. A match the host stopped has none
+    /// ([`Self::stopped_by_host`]): the host has its own.
     pub fn stop_error(&self) -> Option<GraphError> {
         Some(match self.stopped.get()? {
             StopReason::Limit { pattern, patterns } => GraphError::LimitExceeded {
@@ -108,6 +155,7 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
                 patterns,
             },
             StopReason::InvalidPlan(what) => GraphError::InvalidPlan(what),
+            StopReason::HostFailed => return None,
         })
     }
 
@@ -146,11 +194,12 @@ impl<'o, H: GraphHost> SimpleGraphEngine<'o, H> {
 impl<H: GraphHost> GraphEngine<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {}
 
 impl<H: GraphHost> GraphAccess<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
-    delegate! {
-        to self.graph {
-            fn node(&self, id: &GNodeId) -> Option<&Value>;
-            fn edge(&self, id: &GEdgeId) -> Option<&Value>;
-        }
+    fn node(&self, id: &GNodeId) -> Option<&Value> {
+        self.graph.payload(GElemRef::Node(*id))
+    }
+
+    fn edge(&self, id: &GEdgeId) -> Option<&Value> {
+        self.graph.payload(GElemRef::Edge(*id))
     }
 }
 
@@ -236,6 +285,19 @@ impl GraphAccess<SimpleGraphTypes> for SimpleGraph {
     fn edge(&self, id: &GEdgeId) -> Option<&Value> {
         self.payload(GElemRef::Edge(*id))
     }
+}
+
+/// Whether [`GraphExpand::expand`] evaluates no WHERE for `step` but its right-hand node's:
+/// none on its edge or the triple.
+fn no_where_but_node(step: &TripleStepMatch<SimpleGraphTypes>) -> bool {
+    let TripleStepMatch {
+        spec: TripleStepFilter { triple, .. },
+        filter,
+        ..
+    } = step;
+    [filter, &triple.e.filter]
+        .into_iter()
+        .all(|f| matches!(f, ValueFilter::Always))
 }
 
 /// Whether [`GraphExpand::expand`] evaluates no WHERE for `step`: none on its edge, its
@@ -337,6 +399,9 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
         if self.stopped.get().is_some() {
             return Err(Stop);
         }
+        if self.host.failed() {
+            return Err(self.stop(StopReason::HostFailed));
+        }
         MatchStats::add(&self.stats.work, units);
         let over = match self.shared {
             Some(work) => !work.charge(units),
@@ -434,7 +499,7 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
         // node's tests are all on `first.spec.triple.rhs`.
         if !matches!(head.spec.label, LabelFilter::Always)
             || !matches!(head.spec.filter, ValueFilter::Always)
-            || !no_where(first)
+            || !no_where_but_node(first)
             || !no_where(second)
             || !matches!(second.spec.triple.rhs.label, LabelFilter::Always)
         {
@@ -469,35 +534,54 @@ impl<H: GraphHost> GraphExpand<SimpleGraphTypes> for SimpleGraphEngine<'_, H> {
                 _ => self.index().steps(node, adjacent).len(),
             }
         };
-        // One unit per node, and one per step count read: the work done, not the work of the
-        // paths counted. It is made at once, before any node is read, and a budget it does not
-        // fit stops the count with the budget error.
-        let nodes = self.graph.topology().node_count();
-        let units = nodes.checked_mul(TWO_STEP_COUNT_COST)?;
-        MatchStats::add(&self.stats.nodes_tested, nodes);
-        if let Err(stop) = self.charge(units) {
-            return Some(Err(stop));
-        }
         let middle = &first.spec.triple.rhs;
-        let mut total: usize = 0;
+        let resolver = self.binder.borrow();
+        let variable = resolver.resolve(&first.binders.2 .0);
+        let mut total: Option<usize> = Some(0);
+        // The middle nodes whose WHERE is evaluated: those matching would test, the ones its
+        // label admits that some step reaches.
+        let mut tested: usize = 0;
         for m in self.graph.topology().nodes() {
             // A label test evaluates nothing and charges nothing.
-            if !self.node_matches(&first.binders.2, middle, &m) {
+            if !self.node_label_matches(&first.binders.2, &middle.label, &m) {
                 continue;
             }
             let reached = steps(m, into, &first.spec.triple.e.label);
             if reached == 0 {
                 continue;
             }
-            let from = steps(m, onward, &second.spec.triple.e.label);
-            match reached
-                .checked_mul(from)
-                .and_then(|paths| total.checked_add(paths))
-            {
-                Some(sum) => total = sum,
-                None => return Some(Err(self.too_large())),
+            if let ValueFilter::Filter(exprs) = &middle.filter {
+                tested += 1;
+                // A WHERE the host cannot answer once per node is matched path by path, so that
+                // it records its errors where matching records them. Nothing is charged yet. The
+                // answers so far stay in the host's table, and the matching that follows reads
+                // and charges them as it tests each node. The WHERE is answered before any
+                // charge on purpose: a budget error first would drop the errors matching records
+                // before it reaches that point.
+                if !self.host.node_where(variable, exprs, m)? {
+                    continue;
+                }
             }
+            let from = steps(m, onward, &second.spec.triple.e.label);
+            total = total.and_then(|sum| sum.checked_add(reached.checked_mul(from)?));
         }
+        drop(resolver);
+        // One unit per node, one per step count read, and one WHERE per middle node tested:
+        // the work done, not the work of the paths counted. This charge is not matching's, so
+        // there is no unit of matching to stop at. It is made in one go, after the WHERE has
+        // been answered for every node without recording anything, and a budget it does not
+        // fit stops the count with the budget error.
+        let nodes = self.graph.topology().node_count();
+        let units = nodes
+            .checked_mul(TWO_STEP_COUNT_COST)?
+            .checked_add(tested.checked_mul(self.where_units())?)?;
+        MatchStats::add(&self.stats.nodes_tested, nodes);
+        if let Err(stop) = self.charge(units) {
+            return Some(Err(stop));
+        }
+        let Some(total) = total else {
+            return Some(Err(self.too_large()));
+        };
         Some(Ok(total))
     }
 }
@@ -855,6 +939,109 @@ mod tests {
             let (heads, _) = heads_of(&host, LabelFilter::Always);
             assert_eq!(heads, Some(vec![GNodeId::new(3), GNodeId::new(7)]));
         }
+    }
+
+    #[test]
+    fn a_failed_host_stops_the_match_with_no_error_of_its_own() {
+        // The WHERE fails the host on node 3, as a STRICT error in a host would.
+        let mut host = TestHost::new(usize::MAX);
+        host.declared = 1;
+        let failed = Rc::clone(&host.failed);
+        host.add(Box::new(move |singles, _| {
+            if matches!(singles, [(_, GElemRef::Node(n))] if n.index() == 3) {
+                failed.set(true);
+            }
+            true
+        }));
+        let mut g = GraphBuilder::new();
+        for i in 0..10 {
+            g = g.node(format!("n{i}"), ["A"], None);
+        }
+        let engine = SimpleGraphEngine::new(Rc::new(g.build().expect("graph")), &host);
+        let spec = NodeMatch {
+            binder: engine.convert_binder(&BindSpec("a".to_string())),
+            spec: NodeFilter {
+                label: LabelFilter::Always,
+                filter: ValueFilter::Filter(Box::new([FilterId(0)])),
+            },
+        };
+        assert!(engine.heads(&spec).is_err());
+        assert!(engine.stopped_by_host());
+        assert_eq!(engine.stop_error(), None);
+        // Nodes 0 to 3 were tested, with their WHERE; node 3's head was not kept.
+        assert_eq!(engine.stats.nodes_tested.get(), 4);
+        assert_eq!(engine.stats.work.get(), 4 + 4 + 3);
+    }
+
+    /// An engine over a topology matches as one over the graph value, with the same work, and
+    /// reads no payload.
+    #[test]
+    fn an_engine_over_a_topology_matches_as_one_over_the_graph() {
+        use crate::evaluator::GraphEvaluator;
+        use crate::plan::{PathMode, PathPatternMatch, TripleFilter, TripleStepMatch};
+        use partiql_value::EdgeDirection;
+        let g = Rc::new(
+            GraphBuilder::new()
+                .node("a", ["A"], Some(Value::from(1)))
+                .node("b", ["A"], None)
+                .edge(
+                    "e",
+                    "a",
+                    "b",
+                    ["E"],
+                    Some(Value::from(2)),
+                    EdgeDirection::Directed,
+                )
+                .build()
+                .expect("graph"),
+        );
+        let host = TestHost::new(usize::MAX);
+        let node = || NodeFilter {
+            label: LabelFilter::Always,
+            filter: ValueFilter::Always,
+        };
+        let step = PathPatternMatch::Match(TripleStepMatch {
+            binders: (
+                BindSpec("x".to_string()),
+                BindSpec("e".to_string()),
+                BindSpec("y".to_string()),
+            ),
+            spec: TripleStepFilter {
+                dir: DirectionFilter::R,
+                triple: TripleFilter {
+                    lhs: node(),
+                    e: EdgeFilter {
+                        label: LabelFilter::Named("E".to_string()),
+                        filter: ValueFilter::Always,
+                    },
+                    rhs: node(),
+                },
+            },
+            filter: ValueFilter::Always,
+            path_mode: PathMode::Walk,
+        });
+        let rows = |engine: SimpleGraphEngine<'_, TestHost>| {
+            let evaluator = GraphEvaluator::new(engine);
+            let mut rows = vec![];
+            evaluator.eval_rows(&step, |named, _, _| {
+                let row: Vec<(String, GElemRef)> = named
+                    .iter()
+                    .map(|(n, e)| (n.to_string(), GElemRef::from(e)))
+                    .collect();
+                rows.push(row);
+                Value::Null
+            });
+            (rows, evaluator.engine().stats.work.get())
+        };
+        let topology = SimpleGraphEngine::over_topology(Arc::clone(g.topology()), &host);
+        assert_eq!(topology.node(&GNodeId::new(0)), None);
+        assert_eq!(topology.edge(&GEdgeId::new(0)), None);
+        let (over_topology, work) = rows(topology);
+        assert_eq!(over_topology.len(), 1);
+        assert_eq!(
+            (over_topology, work),
+            rows(SimpleGraphEngine::new(g, &host))
+        );
     }
 
     #[test]

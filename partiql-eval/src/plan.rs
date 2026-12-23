@@ -6,7 +6,7 @@ use crate::eval::evaluable::{
     EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, GraphCountSource, Max, Min, Sum,
 };
 use crate::eval::expr::{
-    is_cast_target, BindError, BindEvalExpr, ElementFn, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
+    is_cast_target, BindError, BindEvalExpr, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
     EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
     EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
     EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch, EvalIsTypeExpr,
@@ -14,15 +14,20 @@ use crate::eval::expr::{
     EvalLitExpr, EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalPathLength,
     EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef, JsonOpKind,
 };
-use crate::eval::graph::plan::{FilterId, ValueFilter};
+use crate::eval::graph::kernel::{CmpOp, Kernel, KernelHint, Scalar};
+use crate::eval::graph::plan::FilterId;
 use crate::eval::graph::seed::{SeedHint, SeedKey, SeedRead};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalPlan;
 use eval::graph::plan as physical;
 use itertools::Itertools;
 use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
-use partiql_common::{MAX_GRAPH_GROUP_DEPTH, MAX_GRAPH_QUANTIFIER_BOUND};
 use partiql_extension_ion::boxed_ion::BoxedIonType;
+use partiql_graph::element::ElementFn;
+use partiql_graph::lower::{
+    check_element_args, check_paths, label_filter, lower_pattern, path_patterns, LowerError,
+    WhereLowering, WhereSite,
+};
 use partiql_logical as logical;
 use partiql_logical::{
     AggFunc, BagOperator, BinaryOp, BindingsOp, CallName, GraphMatchExpr, GraphMatchOutput,
@@ -34,6 +39,8 @@ use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
 use partiql_value::{Bag, BindingsName, GraphVarIndex, List, Tuple, Value, Variant};
 use petgraph::prelude::StableGraph;
 use rustc_hash::FxHashMap;
+
+mod reach;
 
 #[macro_export]
 macro_rules! correct_num_args_or_err {
@@ -76,6 +83,18 @@ pub struct EvaluatorPlanner<'c> {
     /// For each graph match being planned, innermost last, its node WHERE clauses that can
     /// seed a path's head from an index.
     graph_seeds: Vec<Vec<SeedHint>>,
+    /// For each graph match being planned, innermost last, its node WHERE clauses whose result
+    /// at a node can be kept ([`node_only_reads`]), with the variables each one reads.
+    graph_node_wheres: Vec<Vec<(FilterId, Vec<BindingsName<'static>>)>>,
+    /// For each graph match being planned, innermost last, its node WHERE expressions that have
+    /// a proven kernel ([`kernel`](crate::eval::graph::kernel)).
+    graph_kernels: Vec<Vec<KernelHint>>,
+    /// Set while the subquery of an `EXISTS` is planned, which reads only whether it has a
+    /// row; [`Self::plan_eval`] takes it.
+    exists_subquery: bool,
+    /// Set while a scan that [`reach::reach_scans`] chose is planned; its graph match takes
+    /// it, and runs its path pattern as [`physical::PathPatternMatch::Reach`].
+    reach_next: bool,
 }
 
 impl From<(&str, BindError)> for PlanningError {
@@ -157,6 +176,10 @@ impl<'c> EvaluatorPlanner<'c> {
             graph_scopes: vec![],
             graph_filters: vec![],
             graph_seeds: vec![],
+            graph_node_wheres: vec![],
+            graph_kernels: vec![],
+            exists_subquery: false,
+            reach_next: false,
         }
     }
 
@@ -177,6 +200,9 @@ impl<'c> EvaluatorPlanner<'c> {
     #[inline]
     fn plan_eval<const STRICT: bool>(&mut self, lg: &LogicalPlan<BindingsOp>) -> EvalPlan {
         let flows = lg.flows();
+        // The graph scans read only through their endpoints, under an operator that removes
+        // duplicates, which may run as reachability.
+        let reach = reach::reach_scans(lg, std::mem::take(&mut self.exists_subquery));
 
         let mut plan_graph: StableGraph<_, _> = Default::default();
         let mut seen = FxHashMap::default();
@@ -211,7 +237,10 @@ impl<'c> EvaluatorPlanner<'c> {
             let mut add_node = |op_id: &OpId| {
                 let logical_op = lg.operator(*op_id).unwrap();
                 *seen.entry(*op_id).or_insert_with(|| {
-                    plan_graph.add_node(self.get_eval_node::<{ STRICT }>(logical_op))
+                    self.reach_next = reach.contains(op_id);
+                    let node = self.get_eval_node::<{ STRICT }>(logical_op);
+                    self.reach_next = false;
+                    plan_graph.add_node(node)
                 })
             };
 
@@ -521,6 +550,7 @@ impl<'c> EvaluatorPlanner<'c> {
         &mut self,
         graph_match: &GraphMatchExpr,
     ) -> Result<(EvalGraphMatch, Vec<Box<dyn EvalExpr>>), Box<dyn EvalExpr>> {
+        let reach = std::mem::take(&mut self.reach_next);
         let GraphMatchExpr {
             value,
             pattern,
@@ -529,11 +559,8 @@ impl<'c> EvaluatorPlanner<'c> {
             paths,
             ..
         } = graph_match;
-        let patterns = match pattern {
-            logical::graph::PathPatternMatch::Graph(g) => g.patterns.len(),
-            _ => 1,
-        };
-        if let Err(e) = check_graph_paths(variables, paths, patterns) {
+        let patterns = path_patterns(pattern);
+        if let Err(e) = check_paths(variables, paths, patterns).map_err(planning_error) {
             return Err(self.err(e));
         }
         let paths: Vec<(usize, usize)> = paths.iter().map(|p| (p.variable, p.pattern)).collect();
@@ -542,7 +569,16 @@ impl<'c> EvaluatorPlanner<'c> {
             .push((variables.len() - paths.len(), variables.len()));
         self.graph_filters.push(vec![]);
         self.graph_seeds.push(vec![]);
-        let planned = self.plan_graph_plan::<{ STRICT }>(pattern);
+        self.graph_node_wheres.push(vec![]);
+        self.graph_kernels.push(vec![]);
+        let planned = self
+            .plan_graph_plan::<{ STRICT }>(pattern)
+            .map(|planned| match planned {
+                physical::PathPatternMatch::Group(group) if reach => {
+                    physical::PathPatternMatch::Reach(group)
+                }
+                other => other,
+            });
         let filters = self
             .graph_filters
             .pop()
@@ -551,6 +587,14 @@ impl<'c> EvaluatorPlanner<'c> {
             .graph_seeds
             .pop()
             .expect("graph seed table pushed for this match");
+        let node_wheres = self
+            .graph_node_wheres
+            .pop()
+            .expect("graph node WHERE table pushed for this match");
+        let kernels = self
+            .graph_kernels
+            .pop()
+            .expect("graph kernel table pushed for this match");
         let planned = match (output, planned) {
             (_, Err(e)) => Err(self.err(e) as Box<dyn EvalExpr>),
             (GraphMatchOutput::Payloads, Ok(pattern)) => Ok(EvalGraphMatch::new(pattern, filters)),
@@ -570,7 +614,14 @@ impl<'c> EvaluatorPlanner<'c> {
             _ => Err(self.err_nyi("graph match output") as Box<dyn EvalExpr>),
         };
         self.graph_scopes.pop();
-        planned.map(|m| (m.with_seeds(seeds), args))
+        planned.map(|m| {
+            (
+                m.with_seeds(seeds)
+                    .with_node_wheres(node_wheres)
+                    .with_kernels(kernels),
+                args,
+            )
+        })
     }
 
     /// `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS`. The node is checked again first, as lowering checks it,
@@ -814,7 +865,9 @@ impl<'c> EvaluatorPlanner<'c> {
                 ("graphmatch expr", expr)
             }
             ValueExpr::GraphElementCall(call) => {
-                if let Err(e) = check_graph_args(call, self.graph_scopes.last().copied()) {
+                if let Err(e) = check_element_args(call, self.graph_scopes.last().copied())
+                    .map_err(planning_error)
+                {
                     return self.err(e);
                 }
                 if call.func == logical::GraphElementFn::PathLength {
@@ -833,15 +886,17 @@ impl<'c> EvaluatorPlanner<'c> {
                     .iter()
                     .map(|a| (a.name.clone(), GraphVarIndex(a.index)))
                     .collect();
+                let mut property = None;
                 let func = match &call.func {
                     logical::GraphElementFn::ElementId => ElementFn::ElementId,
                     logical::GraphElementFn::Same => ElementFn::Same,
                     logical::GraphElementFn::AllDifferent => ElementFn::AllDifferent,
                     logical::GraphElementFn::PropertyExists(name) => {
-                        ElementFn::PropertyExists(name.clone())
+                        property = Some(name.clone());
+                        ElementFn::PropertyExists
                     }
                     logical::GraphElementFn::IsLabeled(label) => {
-                        match self.plan_label_filter::<{ STRICT }>(label) {
+                        match label_filter(label).map_err(planning_error) {
                             Ok(label) => ElementFn::IsLabeled(label),
                             Err(e) => return self.err(e),
                         }
@@ -853,7 +908,8 @@ impl<'c> EvaluatorPlanner<'c> {
                 };
                 (
                     "graph element function",
-                    Ok(Box::new(EvalGraphElementCall::new(func, args)) as Box<dyn EvalExpr>),
+                    Ok(Box::new(EvalGraphElementCall::new(func, property, args))
+                        as Box<dyn EvalExpr>),
                 )
             }
             ValueExpr::GraphGroup(group) => {
@@ -1036,7 +1092,20 @@ impl<'c> EvaluatorPlanner<'c> {
                 )
             }
             ValueExpr::Call(logical::CallExpr { name, arguments }) => {
-                let args = self.plan_values::<{ STRICT }, _>(arguments.iter());
+                let args = if *name == CallName::Exists {
+                    // The subquery of an `EXISTS` is read only for whether it has a row.
+                    arguments
+                        .iter()
+                        .map(|arg| {
+                            self.exists_subquery = matches!(arg, ValueExpr::SubQueryExpr(_));
+                            let arg = self.plan_value::<{ STRICT }>(arg);
+                            self.exists_subquery = false;
+                            arg
+                        })
+                        .collect()
+                } else {
+                    self.plan_values::<{ STRICT }, _>(arguments.iter())
+                };
                 match name {
                     CallName::Lower => ("lower", EvalStringFn::Lower.bind::<{ STRICT }>(args)),
                     CallName::Upper => ("upper", EvalStringFn::Upper.bind::<{ STRICT }>(args)),
@@ -1219,210 +1288,63 @@ impl<'c> EvaluatorPlanner<'c> {
         &mut self,
         pattern: &logical::graph::PathPatternMatch,
     ) -> Result<eval::graph::plan::PathPatternMatch<StringGraphTypes>, PlanningError> {
-        // A group runs a search that relies on the planner's checks; a plan built or edited
-        // another way is checked again here, and refused rather than searched.
-        let check = |group: &logical::graph::PathGroup, different_edges: bool| {
-            group
-                .check(
-                    MAX_GRAPH_QUANTIFIER_BOUND,
-                    MAX_GRAPH_GROUP_DEPTH,
-                    different_edges,
-                )
-                .map_err(|what| {
-                    PlanningError::IllegalState(format!("invalid graph path plan: {what}"))
-                })
-        };
-        let invalid =
-            |what: &str| PlanningError::IllegalState(format!("invalid graph path plan: {what}"));
-        match pattern {
-            logical::graph::PathPatternMatch::Group(group) => check(group, false)?,
-            logical::graph::PathPatternMatch::Graph(g) => {
-                let different_edges = g.match_mode == logical::graph::MatchMode::DifferentEdges;
-                for (i, p) in g.patterns.iter().enumerate() {
-                    match p {
-                        logical::graph::PathPatternMatch::Group(group) => {
-                            check(group, different_edges)?
-                        }
-                        logical::graph::PathPatternMatch::Selective(_, group) => {
-                            // §10.4 SR 12: under DIFFERENT EDGES, a selective path pattern is
-                            // the only one.
-                            if different_edges && g.patterns.len() > 1 {
-                                return Err(invalid(&format!(
-                                    "path pattern {} has a search prefix under DIFFERENT EDGES with other path patterns",
-                                    i + 1
-                                )));
-                            }
-                            group
-                                .check_selective(MAX_GRAPH_QUANTIFIER_BOUND, MAX_GRAPH_GROUP_DEPTH)
-                                .map_err(|what| {
-                                    invalid(&format!(
-                                        "path pattern {} has a search prefix and {what}",
-                                        i + 1
-                                    ))
-                                })?
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // A selective path pattern is one of a graph pattern's, so that the graph pattern's
-            // WHERE runs after selection (§4.7.6).
-            logical::graph::PathPatternMatch::Selective(..) => {
-                return Err(invalid(
-                    "a path pattern with a search prefix outside a graph pattern",
-                ))
-            }
-            _ => {}
-        }
-        self.plan_path_pattern_match::<{ STRICT }>(pattern)
+        let mut wheres = EvalWheres::<'_, '_, STRICT> { planner: self };
+        lower_pattern(pattern, &mut wheres).map_err(planning_error)
     }
 
-    fn plan_path_group<const STRICT: bool>(
+    /// Plans the expressions of one WHERE of the innermost graph match into its table, and
+    /// returns their ids. A node WHERE can also seed a head, be kept per node, or run as a
+    /// kernel.
+    fn plan_graph_where<const STRICT: bool>(
         &mut self,
-        group: &logical::graph::PathGroup,
-    ) -> Result<physical::PathGroup<StringGraphTypes>, PlanningError> {
-        let mut elements = Vec::with_capacity(group.elements.len());
-        for element in &group.elements {
-            elements.push(match element {
-                logical::graph::PathElement::Node(n) => {
-                    physical::PathElement::Node(self.plan_node_match::<{ STRICT }>(n)?)
-                }
-                logical::graph::PathElement::Edge(dir, e) => {
-                    let step =
-                        self.plan_step_filter::<{ STRICT }>(&logical::graph::StepFilter {
-                            dir: dir.clone(),
-                            triple: logical::graph::TripleFilter {
-                                lhs: logical::graph::NodeFilter {
-                                    label: logical::graph::LabelFilter::Always,
-                                    filter: logical::graph::ValueFilter::Always,
-                                },
-                                e: e.spec.clone(),
-                                rhs: logical::graph::NodeFilter {
-                                    label: logical::graph::LabelFilter::Always,
-                                    filter: logical::graph::ValueFilter::Always,
-                                },
-                            },
-                        })?;
-                    physical::PathElement::Edge(physical::EdgeStep {
-                        binder: self.plan_bind_spec::<{ STRICT }>(&e.binder)?,
-                        dir: step.dir,
-                        edge: step.triple.e,
-                    })
-                }
-                logical::graph::PathElement::Group(g) => {
-                    physical::PathElement::Group(Box::new(self.plan_path_group::<{ STRICT }>(g)?))
-                }
-                _ => {
-                    return Err(PlanningError::NotYetImplemented(
-                        "graph path element".into(),
-                    ))
-                }
-            });
-        }
-        Ok(physical::PathGroup {
-            elements,
-            mode: plan_path_mode(&group.mode)?,
-            filter: self.plan_value_filter::<{ STRICT }>(&group.filter)?,
-            quantifier: group.quantifier.map(|q| (q.lower, q.upper)),
-        })
-    }
-
-    fn plan_bind_spec<const STRICT: bool>(
-        &mut self,
-        pattern: &logical::graph::BindSpec,
-    ) -> Result<physical::BindSpec<StringGraphTypes>, PlanningError> {
-        Ok(physical::BindSpec(pattern.0.clone()))
-    }
-
-    #[allow(clippy::only_used_in_recursion)]
-    fn plan_label_filter<const STRICT: bool>(
-        &mut self,
-        pattern: &logical::graph::LabelFilter,
-    ) -> Result<physical::LabelFilter<StringGraphTypes>, PlanningError> {
-        Ok(match pattern {
-            logical::graph::LabelFilter::Always => physical::LabelFilter::Always,
-            logical::graph::LabelFilter::Never => physical::LabelFilter::Never,
-            logical::graph::LabelFilter::AnyLabel => physical::LabelFilter::AnyLabel,
-            logical::graph::LabelFilter::Named(n) => physical::LabelFilter::Named(n.clone()),
-            logical::graph::LabelFilter::Negated(inner) => physical::LabelFilter::Negated(
-                Box::new(self.plan_label_filter::<{ STRICT }>(inner)?),
-            ),
-            logical::graph::LabelFilter::Conjunction(inner) => {
-                let inner: Result<Vec<_>, _> = inner
-                    .iter()
-                    .map(|p| self.plan_label_filter::<{ STRICT }>(p))
-                    .collect();
-                physical::LabelFilter::Conjunction(inner?)
-            }
-            logical::graph::LabelFilter::Disjunction(inner) => {
-                let inner: Result<Vec<_>, _> = inner
-                    .iter()
-                    .map(|p| self.plan_label_filter::<{ STRICT }>(p))
-                    .collect();
-                physical::LabelFilter::Disjunction(inner?)
-            }
-            _ => {
-                return Err(PlanningError::NotYetImplemented(
-                    "graph label filter".into(),
-                ))
-            }
-        })
-    }
-
-    fn plan_value_filter<const STRICT: bool>(
-        &mut self,
-        pattern: &logical::graph::ValueFilter,
-    ) -> Result<physical::ValueFilter, PlanningError> {
-        Ok(match pattern {
-            logical::graph::ValueFilter::Always => physical::ValueFilter::Always,
-            logical::graph::ValueFilter::Filter(exprs) => {
-                // A WHERE may hold a graph match of its own, which plans its filters into its
-                // own table, so this match's table is found after its expressions are planned.
-                let planned = self.plan_values::<{ STRICT }, _>(exprs.iter());
-                let Some(table) = self.graph_filters.last_mut() else {
-                    return Err(PlanningError::IllegalState(
-                        "a graph WHERE outside a graph match".into(),
-                    ));
-                };
-                let mut ids = Vec::with_capacity(planned.len());
-                for expr in planned {
-                    let id = u32::try_from(table.len()).map_err(|_| {
-                        PlanningError::IllegalState(
-                            "a graph match with too many WHERE clauses".into(),
-                        )
-                    })?;
-                    table.push(expr);
-                    ids.push(FilterId(id));
-                }
-                physical::ValueFilter::Filter(ids.into_boxed_slice())
-            }
-            _ => {
-                return Err(PlanningError::NotYetImplemented(
-                    "graph value filter".into(),
-                ))
-            }
-        })
-    }
-
-    fn plan_node_filter<const STRICT: bool>(
-        &mut self,
-        pattern: &logical::graph::NodeFilter,
-    ) -> Result<physical::NodeFilter<StringGraphTypes>, PlanningError> {
-        let label = self.plan_label_filter::<{ STRICT }>(&pattern.label)?;
+        exprs: &[ValueExpr],
+        site: WhereSite<'_>,
+    ) -> Result<Box<[FilterId]>, PlanningError> {
         let errors = self.errors.len();
-        let filter = self.plan_value_filter::<{ STRICT }>(&pattern.filter)?;
+        // A WHERE may hold a graph match of its own, which plans its filters into its own
+        // table, so this match's table is found after its expressions are planned.
+        let planned = self.plan_values::<{ STRICT }, _>(exprs.iter());
+        let Some(table) = self.graph_filters.last_mut() else {
+            return Err(PlanningError::IllegalState(
+                "a graph WHERE outside a graph match".into(),
+            ));
+        };
+        let mut ids = Vec::with_capacity(planned.len());
+        for expr in planned {
+            let id = u32::try_from(table.len()).map_err(|_| {
+                PlanningError::IllegalState("a graph match with too many WHERE clauses".into())
+            })?;
+            table.push(expr);
+            ids.push(FilterId(id));
+        }
         // A WHERE that failed to plan gets no seed, so planning its read again reports nothing
         // twice.
         let planned = self.errors.len() == errors;
-        // A WHERE that is one equality of a read of the node and a literal can seed a head.
-        if let (logical::graph::ValueFilter::Filter(exprs), physical::ValueFilter::Filter(ids)) =
-            (&pattern.filter, &filter)
-        {
+        if let WhereSite::Node(label) = site {
             let elements = self
                 .graph_scopes
                 .last()
                 .map_or(0, |&(elements, _)| elements);
-            if let ([expr], [id], true) = (exprs.as_slice(), ids.as_ref(), planned) {
+            if planned && exprs.len() == ids.len() {
+                for (expr, id) in exprs.iter().zip(ids.iter()) {
+                    let mut reads = vec![];
+                    if node_only_reads(expr, elements, &mut reads) {
+                        if let Some(kernel) = self.plan_kernel::<{ STRICT }>(expr) {
+                            if let Some(table) = self.graph_kernels.last_mut() {
+                                table.push(KernelHint {
+                                    filter: *id,
+                                    kernel,
+                                    label: label.clone(),
+                                });
+                            }
+                        }
+                        if let Some(table) = self.graph_node_wheres.last_mut() {
+                            table.push((*id, reads));
+                        }
+                    }
+                }
+            }
+            if let ([expr], [id], true) = (exprs, ids.as_slice(), planned) {
                 if let Some((var, read, read_expr, key)) = seed_conjunct(expr, elements) {
                     let expr = self.plan_value::<{ STRICT }>(read_expr);
                     if let Some(seeds) = self.graph_seeds.last_mut() {
@@ -1437,180 +1359,109 @@ impl<'c> EvaluatorPlanner<'c> {
                 }
             }
         }
-        Ok(physical::NodeFilter { label, filter })
+        Ok(ids.into_boxed_slice())
     }
 
-    fn plan_edge_filter<const STRICT: bool>(
-        &mut self,
-        pattern: &logical::graph::EdgeFilter,
-    ) -> Result<physical::EdgeFilter<StringGraphTypes>, PlanningError> {
-        Ok(physical::EdgeFilter {
-            label: self.plan_label_filter::<{ STRICT }>(&pattern.label)?,
-            filter: self.plan_value_filter::<{ STRICT }>(&pattern.filter)?,
-        })
-    }
-
-    fn plan_step_filter<const STRICT: bool>(
-        &mut self,
-        pattern: &logical::graph::StepFilter,
-    ) -> Result<physical::TripleStepFilter<StringGraphTypes>, PlanningError> {
-        let dir = match pattern.dir {
-            logical::graph::DirectionFilter::L => physical::DirectionFilter::L,
-            logical::graph::DirectionFilter::R => physical::DirectionFilter::R,
-            logical::graph::DirectionFilter::U => physical::DirectionFilter::U,
-            logical::graph::DirectionFilter::LU => physical::DirectionFilter::LU,
-            logical::graph::DirectionFilter::UR => physical::DirectionFilter::UR,
-            logical::graph::DirectionFilter::LR => physical::DirectionFilter::LR,
-            logical::graph::DirectionFilter::LUR => physical::DirectionFilter::LUR,
-            _ => {
-                return Err(PlanningError::NotYetImplemented(
-                    "graph direction filter".into(),
-                ))
-            }
+    /// The kernel of `expr`, one expression of a node WHERE that reads only its own node
+    /// ([`node_only_reads`]): comparisons of a property with an integer or string literal,
+    /// `IS LABELED`, boolean literals, and `NOT`, `AND` and `OR` of these. `None` for any other
+    /// expression, which is evaluated as written.
+    fn plan_kernel<const STRICT: bool>(&mut self, expr: &ValueExpr) -> Option<Kernel> {
+        let property = |e: &ValueExpr| match e {
+            ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
+                (ValueExpr::VarRef(_, VarRefType::GraphElement), [PathComponent::Key(key)]) => {
+                    Some(key.clone())
+                }
+                _ => None,
+            },
+            _ => None,
         };
-        Ok(physical::TripleStepFilter {
-            dir,
-            triple: self.plan_triple_filter::<{ STRICT }>(&pattern.triple)?,
-        })
-    }
-
-    fn plan_triple_filter<const STRICT: bool>(
-        &mut self,
-        pattern: &logical::graph::TripleFilter,
-    ) -> Result<physical::TripleFilter<StringGraphTypes>, PlanningError> {
-        Ok(physical::TripleFilter {
-            lhs: self.plan_node_filter::<{ STRICT }>(&pattern.lhs)?,
-            e: self.plan_edge_filter::<{ STRICT }>(&pattern.e)?,
-            rhs: self.plan_node_filter::<{ STRICT }>(&pattern.rhs)?,
-        })
-    }
-
-    fn plan_node_match<const STRICT: bool>(
-        &mut self,
-        pattern: &logical::graph::NodeMatch,
-    ) -> Result<physical::NodeMatch<StringGraphTypes>, PlanningError> {
-        Ok(physical::NodeMatch {
-            binder: self.plan_bind_spec::<{ STRICT }>(&pattern.binder)?,
-            spec: self.plan_node_filter::<{ STRICT }>(&pattern.spec)?,
-        })
-    }
-
-    fn plan_path_match<const STRICT: bool>(
-        &mut self,
-        pattern: &logical::graph::TripleMatch,
-    ) -> Result<physical::TripleStepMatch<StringGraphTypes>, PlanningError> {
-        let (l, m, r) = &pattern.binders;
-        let binders = (
-            self.plan_bind_spec::<{ STRICT }>(l)?,
-            self.plan_bind_spec::<{ STRICT }>(m)?,
-            self.plan_bind_spec::<{ STRICT }>(r)?,
-        );
-        let filter = self.plan_value_filter::<{ STRICT }>(&pattern.filter)?;
-        let path_mode = plan_path_mode(&pattern.path_mode)?;
-        Ok(physical::TripleStepMatch {
-            binders,
-            spec: self.plan_step_filter::<{ STRICT }>(&pattern.spec)?,
-            filter,
-            path_mode,
-        })
-    }
-
-    fn plan_path_pattern_match<const STRICT: bool>(
-        &mut self,
-        pattern: &logical::graph::PathPatternMatch,
-    ) -> Result<physical::PathPatternMatch<StringGraphTypes>, PlanningError> {
-        Ok(match pattern {
-            logical::graph::PathPatternMatch::Node(n) => {
-                physical::PathPatternMatch::Node(self.plan_node_match::<{ STRICT }>(n)?)
+        let literal = |e: &ValueExpr| match e {
+            ValueExpr::Lit(lit) => match lit.as_ref() {
+                Lit::Int8(i) => Some(Scalar::Int(i64::from(*i))),
+                Lit::Int16(i) => Some(Scalar::Int(i64::from(*i))),
+                Lit::Int32(i) => Some(Scalar::Int(i64::from(*i))),
+                Lit::Int64(i) => Some(Scalar::Int(*i)),
+                Lit::String(s) => Some(Scalar::Str(s.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        Some(match expr {
+            ValueExpr::Lit(lit) => match lit.as_ref() {
+                Lit::Bool(b) => Kernel::Bool(*b),
+                _ => return None,
+            },
+            ValueExpr::UnExpr(UnaryOp::Not, e) => {
+                Kernel::Not(Box::new(self.plan_kernel::<STRICT>(e)?))
             }
-            logical::graph::PathPatternMatch::Match(m) => {
-                physical::PathPatternMatch::Match(self.plan_path_match::<{ STRICT }>(m)?)
-            }
-            logical::graph::PathPatternMatch::Concat(ms, path_mode) => {
-                let path_mode = plan_path_mode(path_mode)?;
-                let matches: Result<Vec<_>, _> = ms
-                    .iter()
-                    .map(|triples_series| {
-                        let path_mode = plan_path_mode(&triples_series.path_mode)?;
-                        let triples: Result<Vec<_>, _> = triples_series
-                            .triples
-                            .iter()
-                            .map(|triple| {
-                                self.plan_path_match::<{ STRICT }>(triple)
-                                    .map(physical::PathPatternMatch::Match)
-                            })
-                            .collect();
-                        let filter = self.plan_value_filter::<{ STRICT }>(&triples_series.filter);
-                        match (triples, filter) {
-                            (Err(e), _) => Err(e),
-                            (_, Err(e)) => Err(e),
-                            (Ok(triples), Ok(filter)) => Ok(physical::PathPatternMatch::Concat(
-                                triples, filter, path_mode,
-                            )),
-                        }
-                    })
-                    .collect();
-                physical::PathPatternMatch::Concat(matches?, ValueFilter::Always, path_mode)
-            }
-            logical::graph::PathPatternMatch::Graph(g) => {
-                let patterns: Result<Vec<_>, _> = g
-                    .patterns
-                    .iter()
-                    .map(|p| match p {
-                        // The logical planner never nests graph patterns; a plan built by hand
-                        // or deserialized can, and evaluating one would match nothing.
-                        logical::graph::PathPatternMatch::Graph(_) => {
-                            Err(PlanningError::IllegalState(
-                                "a graph pattern cannot hold another graph pattern".into(),
-                            ))
-                        }
-                        p => self.plan_path_pattern_match::<{ STRICT }>(p),
-                    })
-                    .collect();
-                let match_mode = match g.match_mode {
-                    logical::graph::MatchMode::RepeatableElements => {
-                        physical::MatchMode::RepeatableElements
-                    }
-                    logical::graph::MatchMode::DifferentEdges => {
-                        physical::MatchMode::DifferentEdges
-                    }
-                    _ => return Err(PlanningError::NotYetImplemented("graph match mode".into())),
+            ValueExpr::BinaryExpr(BinaryOp::And, l, r) => Kernel::And(
+                Box::new(self.plan_kernel::<STRICT>(l)?),
+                Box::new(self.plan_kernel::<STRICT>(r)?),
+            ),
+            ValueExpr::BinaryExpr(BinaryOp::Or, l, r) => Kernel::Or(
+                Box::new(self.plan_kernel::<STRICT>(l)?),
+                Box::new(self.plan_kernel::<STRICT>(r)?),
+            ),
+            ValueExpr::BinaryExpr(op, l, r) => {
+                let op = match op {
+                    BinaryOp::Eq => CmpOp::Eq,
+                    BinaryOp::Neq => CmpOp::Neq,
+                    BinaryOp::Lt => CmpOp::Lt,
+                    BinaryOp::Lteq => CmpOp::Lteq,
+                    BinaryOp::Gt => CmpOp::Gt,
+                    BinaryOp::Gteq => CmpOp::Gteq,
+                    _ => return None,
                 };
-                physical::PathPatternMatch::Graph(physical::GraphPatternMatch {
-                    patterns: patterns?,
-                    filter: self.plan_value_filter::<{ STRICT }>(&g.filter)?,
-                    match_mode,
-                    join: g.join_plan(),
-                })
+                if let (Some(key), Some(lit)) = (property(l), literal(r)) {
+                    Kernel::Cmp { key, op, lit }
+                } else if let (Some(lit), Some(key)) = (literal(l), property(r)) {
+                    Kernel::Cmp {
+                        key,
+                        op: op.flip(),
+                        lit,
+                    }
+                } else {
+                    return None;
+                }
             }
-            logical::graph::PathPatternMatch::Group(g) => {
-                physical::PathPatternMatch::Group(self.plan_path_group::<{ STRICT }>(g)?)
-            }
-            logical::graph::PathPatternMatch::Selective(prefix, g) => {
-                physical::PathPatternMatch::Selective(
-                    *prefix,
-                    self.plan_path_group::<{ STRICT }>(g)?,
-                )
-            }
-            _ => {
-                return Err(PlanningError::NotYetImplemented(
-                    "graph path pattern".into(),
-                ))
-            }
+            ValueExpr::GraphElementCall(call) if call.args.len() == 1 => match &call.func {
+                logical::GraphElementFn::IsLabeled(label) => {
+                    Kernel::Labeled(label_filter(label).ok()?)
+                }
+                _ => return None,
+            },
+            _ => return None,
         })
     }
 }
 
-fn plan_path_mode(
-    path_mode: &logical::graph::PathMode,
-) -> Result<physical::PathMode, PlanningError> {
-    Ok(match path_mode {
-        logical::graph::PathMode::Walk => physical::PathMode::Walk,
-        logical::graph::PathMode::Trail => physical::PathMode::Trail,
-        logical::graph::PathMode::Acyclic => physical::PathMode::Acyclic,
-        logical::graph::PathMode::Simple => physical::PathMode::Simple,
-        _ => return Err(PlanningError::NotYetImplemented("graph path mode".into())),
-    })
+/// The WHERE clauses of a graph pattern, as [`EvaluatorPlanner`] plans them.
+struct EvalWheres<'p, 'c, const STRICT: bool> {
+    planner: &'p mut EvaluatorPlanner<'c>,
+}
+
+impl<const STRICT: bool> WhereLowering for EvalWheres<'_, '_, STRICT> {
+    fn lower_where(
+        &mut self,
+        exprs: &[ValueExpr],
+        site: WhereSite<'_>,
+    ) -> Result<Box<[FilterId]>, LowerError> {
+        self.planner
+            .plan_graph_where::<STRICT>(exprs, site)
+            .map_err(|e| match e {
+                PlanningError::NotYetImplemented(what) => LowerError::NotYetImplemented(what),
+                PlanningError::IllegalState(what) => LowerError::IllegalState(what),
+            })
+    }
+}
+
+/// The planning error of a graph pattern that did not lower.
+fn planning_error(e: LowerError) -> PlanningError {
+    match e {
+        LowerError::NotYetImplemented(what) => PlanningError::NotYetImplemented(what),
+        other => PlanningError::IllegalState(other.to_string()),
+    }
 }
 
 /// The seed parts ([`seed_parts`]) of one conjunct of a node WHERE, when every other conjunct
@@ -1681,6 +1532,88 @@ fn test_cannot_fail(expr: &ValueExpr, elements: usize) -> bool {
                 call.func,
                 logical::GraphElementFn::IsLabeled(_) | logical::GraphElementFn::PropertyExists(_)
             ) && element_args(call, elements)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr`, one expression of a node WHERE, reads nothing but element variables and
+/// literals, and does no work: no subquery, no graph match, no function from the catalog and
+/// no read of the enclosing query. Each element variable it reads is pushed to `reads`.
+///
+/// When every read is the node's own variable, the WHERE's result and errors at a node depend
+/// only on the node, so the host can keep its result at each node where it records no error
+/// (see "Counting matches" in `docs/graph-queries.md`). The planner does not prove that it cannot fail: the host
+/// finds that out per node, by evaluating it in a context that notes errors.
+fn node_only_reads(
+    expr: &ValueExpr,
+    elements: usize,
+    reads: &mut Vec<BindingsName<'static>>,
+) -> bool {
+    let mut each = |e: &ValueExpr| node_only_reads(e, elements, reads);
+    match expr {
+        ValueExpr::Lit(_) => true,
+        ValueExpr::VarRef(name, VarRefType::GraphElement) => {
+            reads.push(name.clone());
+            true
+        }
+        ValueExpr::Path(base, steps) => {
+            steps
+                .iter()
+                .all(|s| matches!(s, PathComponent::Key(_) | PathComponent::Index(_)))
+                && matches!(
+                    base.as_ref(),
+                    ValueExpr::VarRef(_, VarRefType::GraphElement)
+                )
+                && each(base)
+        }
+        // Each of these operators reads only its operands. One added later is not kept until it
+        // is checked and listed here.
+        ValueExpr::UnExpr(UnaryOp::Pos | UnaryOp::Neg | UnaryOp::Not, e) => each(e),
+        ValueExpr::BinaryExpr(
+            BinaryOp::And
+            | BinaryOp::Or
+            | BinaryOp::Concat
+            | BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Gt
+            | BinaryOp::Gteq
+            | BinaryOp::Lt
+            | BinaryOp::Lteq
+            | BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::Exp
+            | BinaryOp::BitwiseAnd
+            | BinaryOp::In,
+            l,
+            r,
+        ) => each(l) && each(r),
+        ValueExpr::BetweenExpr(logical::BetweenExpr { value, from, to }) => {
+            each(value) && each(from) && each(to)
+        }
+        ValueExpr::IsTypeExpr(logical::IsTypeExpr { expr, .. }) => each(expr),
+        ValueExpr::GraphElementCall(call) => {
+            // Each of these reads only its element arguments. A variant added later is not
+            // kept until it is checked and listed here.
+            matches!(
+                call.func,
+                logical::GraphElementFn::ElementId
+                    | logical::GraphElementFn::Same
+                    | logical::GraphElementFn::AllDifferent
+                    | logical::GraphElementFn::PropertyExists(_)
+                    | logical::GraphElementFn::IsLabeled(_)
+                    | logical::GraphElementFn::IsDirected
+                    | logical::GraphElementFn::IsSourceOf
+                    | logical::GraphElementFn::IsDestinationOf
+            ) && call.args.iter().all(|arg| {
+                arg.index < elements && {
+                    reads.push(BindingsName::CaseSensitive(arg.name.clone().into()));
+                    true
+                }
+            })
         }
         _ => false,
     }
@@ -1783,118 +1716,6 @@ fn seed_parts(expr: &ValueExpr) -> Option<(BindingsName<'static>, SeedRead, &Val
     None
 }
 
-/// Checks a graph match's path variables, so that no plan built without the graph pass reaches
-/// evaluation with one out of range: each names a variable after the element variables of
-/// `variables`, and one of the match's `patterns` path patterns.
-fn check_graph_paths(
-    variables: &[String],
-    paths: &[logical::GraphPathVariable],
-    patterns: usize,
-) -> Result<(), PlanningError> {
-    let invalid = |msg: String| {
-        Err(PlanningError::IllegalState(format!(
-            "invalid graph plan: {msg}"
-        )))
-    };
-    let Some(elements) = variables.len().checked_sub(paths.len()) else {
-        return invalid(format!(
-            "the match has {} path variables but {} variables",
-            paths.len(),
-            variables.len()
-        ));
-    };
-    let mut last_pattern = None;
-    for (i, path) in paths.iter().enumerate() {
-        // Path variables follow the element variables, in the order of their patterns.
-        let expected = elements.saturating_add(i);
-        let Some(name) = variables
-            .get(path.variable)
-            .filter(|_| path.variable == expected)
-        else {
-            return invalid(format!(
-                "path variable {} is not at position {expected}, after the {elements} element variables of the match",
-                path.variable
-            ));
-        };
-        if path.pattern >= patterns {
-            return invalid(format!(
-                "path variable `{name}` names path pattern {}, but the match has {patterns}",
-                path.pattern.saturating_add(1)
-            ));
-        }
-        if last_pattern.is_some_and(|last| path.pattern <= last) {
-            return invalid(format!(
-                "path variable `{name}` names path pattern {}, which an earlier path variable names or follows",
-                path.pattern.saturating_add(1)
-            ));
-        }
-        last_pattern = Some(path.pattern);
-    }
-    Ok(())
-}
-
-/// Checks that each argument of a graph function names the kind of variable it takes:
-/// `PATH_LENGTH` one path variable, at or after position `elements` and before `total`, and every
-/// other function element variables, before position `elements`. `scope` is `(elements, total)`
-/// of the innermost graph match, if any; outside one, only the number of arguments is checked.
-fn check_graph_args(
-    call: &logical::GraphElementCallExpr,
-    scope: Option<(usize, usize)>,
-) -> Result<(), PlanningError> {
-    let invalid = |msg: String| {
-        Err(PlanningError::IllegalState(format!(
-            "invalid graph plan: {msg}"
-        )))
-    };
-    let path_length = call.func == logical::GraphElementFn::PathLength;
-    let name = graph_fn_name(&call.func);
-    if path_length && call.args.len() != 1 {
-        return invalid(format!(
-            "PATH_LENGTH takes one path variable, but has {} arguments",
-            call.args.len()
-        ));
-    }
-    let Some((elements, total)) = scope else {
-        return Ok(());
-    };
-    for (i, arg) in call.args.iter().enumerate() {
-        let fits = if path_length {
-            (elements..total).contains(&arg.index)
-        } else {
-            arg.index < elements
-        };
-        if !fits {
-            let kind = if path_length {
-                "a path variable"
-            } else {
-                "an element variable"
-            };
-            return invalid(format!(
-                "argument {} of {name} names `{}`, which is not {kind}",
-                i + 1,
-                arg.name
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The name of a graph function, as an error message writes it.
-fn graph_fn_name(func: &logical::GraphElementFn) -> &'static str {
-    match func {
-        logical::GraphElementFn::ElementId => "ELEMENT_ID",
-        logical::GraphElementFn::Same => "SAME",
-        logical::GraphElementFn::AllDifferent => "ALL_DIFFERENT",
-        logical::GraphElementFn::PropertyExists(_) => "PROPERTY_EXISTS",
-        logical::GraphElementFn::IsLabeled(_) => "IS LABELED",
-        logical::GraphElementFn::IsDirected => "IS DIRECTED",
-        logical::GraphElementFn::IsSourceOf => "IS SOURCE OF",
-        logical::GraphElementFn::IsDestinationOf => "IS DESTINATION OF",
-        logical::GraphElementFn::PathLength => "PATH_LENGTH",
-        _ => "a graph function",
-    }
-}
-
 fn plan_lit(lit: &Lit) -> Result<Value, PlanningError> {
     let lit_to_val = |lit| plan_lit(lit);
     Ok(match lit {
@@ -1939,8 +1760,8 @@ fn plan_lit(lit: &Lit) -> Result<Value, PlanningError> {
 mod tests {
     use super::*;
     use partiql_catalog::catalog::PartiqlCatalog;
-    use partiql_logical::CallExpr;
     use partiql_logical::ExprQuery;
+    use partiql_logical::{CallExpr, CallName};
 
     #[test]
     fn test_logical_to_eval_plan_bad_num_arguments() {
@@ -2005,12 +1826,87 @@ mod tests {
         let catalog = PartiqlCatalog::default().to_shared_catalog();
         let mut planner = EvaluatorPlanner::new(EvaluationMode::Permissive, &catalog);
         let err = planner
-            .plan_path_pattern_match::<false>(&outer)
+            .plan_graph_plan::<false>(&outer)
             .expect_err("a nested graph pattern");
         assert_eq!(
             err.to_string(),
             PlanningError::IllegalState("a graph pattern cannot hold another graph pattern".into())
                 .to_string()
         );
+    }
+
+    #[test]
+    fn a_node_where_is_kept_only_when_it_reads_element_variables_and_literals() {
+        let var = |name: &str, kind| {
+            ValueExpr::VarRef(BindingsName::CaseSensitive(name.to_string().into()), kind)
+        };
+        let w = |base: ValueExpr| {
+            ValueExpr::Path(
+                Box::new(base),
+                vec![PathComponent::Key(BindingsName::CaseSensitive("w".into()))],
+            )
+        };
+        let lt = |l: ValueExpr, r: ValueExpr| {
+            ValueExpr::BinaryExpr(BinaryOp::Lt, Box::new(l), Box::new(r))
+        };
+        let fifty = ValueExpr::Lit(Box::new(Lit::Int64(50)));
+        let m_w = w(var("m", VarRefType::GraphElement));
+        let mut reads = vec![];
+        assert!(node_only_reads(
+            &lt(m_w.clone(), fifty.clone()),
+            3,
+            &mut reads
+        ));
+        assert_eq!(reads, [BindingsName::CaseSensitive("m".into())]);
+        // A read of the enclosing row, or a computed path step, is not kept.
+        let x_t = w(var("x", VarRefType::Local));
+        assert!(!node_only_reads(&lt(m_w.clone(), x_t), 3, &mut vec![]));
+        let computed = ValueExpr::Path(
+            Box::new(var("m", VarRefType::GraphElement)),
+            vec![PathComponent::KeyExpr(Box::new(var(
+                "x",
+                VarRefType::Local,
+            )))],
+        );
+        assert!(!node_only_reads(
+            &lt(computed, fifty.clone()),
+            3,
+            &mut vec![]
+        ));
+        // Every operator form the integration tests keep is kept: `BETWEEN`, `NOT`,
+        // `IS NOT NULL`, `||` and element functions.
+        let ten = ValueExpr::Lit(Box::new(Lit::Int64(10)));
+        let between = ValueExpr::BetweenExpr(logical::BetweenExpr {
+            value: Box::new(m_w.clone()),
+            from: Box::new(ten.clone()),
+            to: Box::new(fifty.clone()),
+        });
+        let not = ValueExpr::UnExpr(UnaryOp::Not, Box::new(lt(m_w.clone(), fifty.clone())));
+        let is_not_null = ValueExpr::IsTypeExpr(logical::IsTypeExpr {
+            not: true,
+            expr: Box::new(m_w.clone()),
+            is_type: logical::Type::NullType,
+        });
+        let element_id = ValueExpr::GraphElementCall(Box::new(logical::GraphElementCallExpr::new(
+            logical::GraphElementFn::ElementId,
+            vec![logical::GraphElementArg::new("m".to_string(), 1)],
+        )));
+        let concat = lt(
+            ValueExpr::BinaryExpr(
+                BinaryOp::Concat,
+                Box::new(element_id),
+                Box::new(ValueExpr::Lit(Box::new(Lit::String(String::new())))),
+            ),
+            ValueExpr::Lit(Box::new(Lit::String("n3".into()))),
+        );
+        for kept in [between, not, is_not_null, concat] {
+            assert!(node_only_reads(&kept, 3, &mut vec![]), "{kept:?}");
+        }
+        // Nor is a function call, which may do work.
+        let call = ValueExpr::Call(CallExpr {
+            name: CallName::Abs,
+            arguments: vec![m_w],
+        });
+        assert!(!node_only_reads(&lt(call, fifty), 3, &mut vec![]));
     }
 }

@@ -961,6 +961,44 @@ for each length it tries, so it can spend more than the default work budget on
 a large graph. A label or a `WHERE` on the last node pattern lets each source stop as soon as it
 has found its paths. Otherwise, raise `max_graph_bindings`.
 
+### Reachability: write `ANY`, or let the planner do it
+
+To ask which nodes a path reaches, and not how many paths there are, write `ANY` before the
+path pattern. It keeps one path per first and last node, and runs on the breadth-first search
+above, so each node is reached once per source:
+
+```sql
+SELECT r.b FROM GRAPH_TABLE (g MATCH ANY (a WHERE a.name = 'Alice') -[:Knows]->+ (b)
+                             COLUMNS (b.name AS b)) AS r
+```
+
+The planner does the same for a query that reads only the first and last node of a path and
+removes duplicate rows anyway. Its results, errors and MISSING values are those of matching
+every path; only the work spent drops. It applies when all of these hold:
+
+- The query removes duplicates with `SELECT DISTINCT`, with a `GROUP BY` whose aggregates are
+  `DISTINCT`, `MIN` or `MAX`, as in `COUNT(DISTINCT r.b)`, or is the subquery of `EXISTS`.
+  Between the `GRAPH_TABLE` and that point there is only a `WHERE` or a `SELECT` list. The
+  query has no `ORDER BY`, `LIMIT` or `OFFSET`, except that `ORDER BY` is fine under `EXISTS`.
+- The `COLUMNS` read only the first and last node variables: no path variable, no
+  `PATH_LENGTH`, no edge, no group variable and no node in between. In the `(g MATCH ...)`
+  form, only those two nodes are named.
+- No `WHERE` tests an element after the first node, and the graph pattern has no `WHERE`. The
+  first node's `WHERE` reads only that node.
+- It is one path pattern under the default match mode, and the breadth-first search for `ANY`
+  applies to it, as the paragraph above says. Under TRAIL, ACYCLIC or SIMPLE that is a single
+  quantified edge with a lower bound of 0 or 1, directed or under ACYCLIC, where a shortest
+  walk keeps the mode. Other patterns match every path, as written.
+
+```sql
+SELECT COUNT(DISTINCT r.b) AS reached
+FROM GRAPH_TABLE (g MATCH TRAIL (a WHERE a.name = 'Alice') -[:Knows]->+ (b)
+                  COLUMNS (b.name AS b)) AS r
+```
+
+Here the planner runs the search for `ANY`, though the query enumerates every trail as
+written. Writing `ANY` yourself says what you mean and does not depend on these rules.
+
 ## The work budget
 
 A graph pattern can have many more matches than the graph has elements. To keep a query from
@@ -1038,13 +1076,37 @@ not, or, when most paths have no step to extend them, fail a budget that matchin
 A counted `COUNT(*)` over a `GRAPH_TABLE` whose pattern is two steps from every node, such as
 `(a) -[:E]-> (m) -[:E]-> (b)`, counts the paths through each middle node `m` from the number of
 steps into and out of it, without matching them. That holds when nothing is tested but the
-middle node's label: the first node has no label and no `WHERE`, each step has one direction and
-at most one edge label of the graph, no element has a `WHERE`, the last node has no label, no variable
-repeats, and the path mode is `WALK`. Such a count charges the work it does, three units per
-node of the graph, not the work of the paths it counts. So it can pass a budget that matching
+middle node: the first node has no label and no `WHERE`, each step has one direction and at most
+one edge label of the graph, no edge has a `WHERE`, the last node has no label and no `WHERE`, no
+variable repeats, and the path mode is `WALK`. Such a count charges the work it does, three units
+per node of the graph, not the work of the paths it counts. So it can pass a budget that matching
 the paths would not, or, on a graph with few steps per node, fail a budget that matching would
 pass. A count of more paths than a graph pattern join can hold is the same error
 as for matching them.
+
+The middle node may have a label, and a `WHERE` that reads only its own variable and literals,
+such as `(m:A WHERE m.w < 50)`, as described for kept `WHERE` clauses below. The `WHERE` is then
+tested once at each middle node that a step reaches and the label admits, and each test is
+charged as one `WHERE`. If it raises an error at any of those nodes, as `m.w` does in `Strict`
+mode for a node with no `w`, the paths are matched one at a time, so the error is raised as often
+as building the rows raises it.
+
+In any match, a node `WHERE` that reads only its own variable and literals is evaluated once
+per node. It may use comparison, arithmetic, logical and string operators, `BETWEEN`,
+`IS [NOT] NULL` and the other `IS` tests, property reads with constant steps, and the graph
+element functions. A `WHERE` with any other function call, `LIKE` or a subquery is evaluated
+at every test. The kept result serves the node's later tests in the same evaluation. Each test
+is still charged as a `WHERE`, so this changes no result, error or work. The result is not kept
+at a node where the `WHERE` raises an error, nor once the query has recorded any error.
+
+Such a `WHERE` that only compares properties of its node with integer or string literals, tests
+its labels with `IS LABELED`, and combines these with `NOT`, `AND` and `OR`, runs as a direct
+comparison when the graph value allows it. That holds when every node the pattern's label admits
+has a struct payload whose property is an integer, for an integer literal, or a string, for a
+string literal. A node pattern with no label admits every node, and a label the graph does not
+have admits none. Then the comparison cannot raise an error or give `NULL` or `MISSING`, in either
+mode. The check is made once per graph value and query plan. Otherwise the `WHERE` is evaluated
+as written. Either way the results, errors and work are the same.
 
 Because a count's charge differs from matching's, whether a query fits a budget can depend on
 its columns and its mode. `(a) -[:E]-> (b) COLUMNS (a.id AS k)` is counted at one unit per path
