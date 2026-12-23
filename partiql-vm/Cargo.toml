@@ -48,3 +48,8 @@ partiql-extension-ion = { path = "../extension/partiql-extension-ion" }
 partiql-logical-planner = { path = "../partiql-logical-planner" }
 partiql-parser = { path = "../partiql-parser" }
 partiql-types = { path = "../partiql-types" }
+criterion = "0.5"
+
+[[bench]]
+name = "bench_json"
+harness = false
