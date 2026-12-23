@@ -690,14 +690,15 @@ impl<'a> Lowerer<'a> {
         id
     }
 
-    /// Register a cursor reading `scan_id` into the registers from `slot_base`.
-    fn add_cursor(&mut self, scan_id: ScanId, slot_base: SlotId) -> Result<u16> {
+    /// Register a cursor reading `scan_id` into the registers of `window`.
+    fn add_cursor(&mut self, scan_id: ScanId, window: Range<SlotId>) -> Result<u16> {
         let cursor_id = count_u16(self.cursors.len(), "cursors")?;
         let ordered = self.ordered_scans.contains(&scan_id);
         self.cursors.push(CursorInfo {
             scan_id,
-            slot_base,
+            slot_base: window.start,
             ordered,
+            width: count_u16(window.len(), "fields of a scan")?,
         });
         Ok(cursor_id)
     }
@@ -920,7 +921,7 @@ impl<'a> Lowerer<'a> {
                 unbound: false,
             });
             return Ok(Op::Scan(ScanLoop {
-                cursor: self.add_cursor(scan_id, row)?,
+                cursor: self.add_cursor(scan_id, row..row + 1)?,
                 open: Open::Expr {
                     src,
                     expr,
@@ -970,7 +971,7 @@ impl<'a> Lowerer<'a> {
         );
         self.scans.insert(scan_id, ScanKind::Bound);
         Ok(Some(Op::Scan(ScanLoop {
-            cursor: self.add_cursor(scan_id, row)?,
+            cursor: self.add_cursor(scan_id, row..row + 1)?,
             open: Open::Bound,
             window: row..row + 1,
             whole_row: true,
@@ -1016,7 +1017,7 @@ impl<'a> Lowerer<'a> {
                     scan_id,
                     expr: &scan.expr,
                     binding: binding.clone(),
-                    cursor: self.add_cursor(scan_id, window.start)?,
+                    cursor: self.add_cursor(scan_id, window.clone())?,
                     window,
                     whole_row: binding.base_row_slot.is_some(),
                     position,
@@ -1342,7 +1343,7 @@ impl<'a> Lowerer<'a> {
         self.inline_scans.insert(scan_id, vec![ValueOwned::Missing]);
         let window = self.alloc(1)?;
         let input = Op::Scan(ScanLoop {
-            cursor: self.add_cursor(scan_id, window.start)?,
+            cursor: self.add_cursor(scan_id, window.clone())?,
             open: Open::Bound,
             window,
             whole_row: true,
@@ -1442,7 +1443,7 @@ impl<'a> Lowerer<'a> {
         self.scan_metadata
             .insert(scan_id, ScanMetadata { layout, object_id });
         self.scans.insert(scan_id, ScanKind::Bound);
-        let cursor = self.add_cursor(scan_id, row)?;
+        let cursor = self.add_cursor(scan_id, row..row + 1)?;
         let sorter = count_u16(self.sorters.len(), "subqueries")?;
         self.sorters.push(SorterMetadata {
             keys: SortKeys::Group(0),
@@ -1678,17 +1679,15 @@ impl<'a> Lowerer<'a> {
         let mut aggs = Vec::with_capacity(group_by.aggregate_exprs.len());
         for (i, agg) in group_by.aggregate_exprs.iter().enumerate() {
             let input = record + key_count + i as u16;
-            // DISTINCT changes nothing for MIN, MAX, ANY and EVERY, which a duplicate can't move
-            use partiql_logical::AggFunc as F;
-            let duplicates_count = matches!(agg.func, F::AggCount | F::AggSum | F::AggAvg);
-            let distinct =
-                match agg.setq == partiql_logical::SetQuantifier::Distinct && duplicates_count {
-                    true => Some(GroupDistinct {
-                        table: self.add_hash_table()?,
-                        new: self.alloc_reg()?,
-                    }),
-                    false => None,
-                };
+            // DISTINCT changes no result of MIN, MAX, ANY and EVERY, which a duplicate can't move, but it
+            // still tells the inputs apart, so a value of type JSON is refused there too, as in partiql-eval
+            let distinct = match agg.setq == partiql_logical::SetQuantifier::Distinct {
+                true => Some(GroupDistinct {
+                    table: self.add_hash_table()?,
+                    new: self.alloc_reg()?,
+                }),
+                false => None,
+            };
             let accum = self.alloc_reg()?;
             let (steps, finalize) = match &agg.func {
                 // AVG keeps a sum and a count

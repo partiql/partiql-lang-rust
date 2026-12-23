@@ -54,6 +54,9 @@ const PLR_ACCIDENTAL: &str = "plr-accidental";
 /// allows these drops as an exception to the rule that a change never drops an accidental pass.
 const PLK_PARITY_DROP: &str = "plk-parity-drop";
 
+/// A case PLR passes because it follows RFC 0107 where PLK 1.9.0 does not.
+const PLR_RFC: &str = "plr-rfc";
+
 /// The totals in the README. A PR that changes a row updates both.
 const COUNTS: &[(&str, usize)] = &[
     ("rows", 479),
@@ -63,9 +66,10 @@ const COUNTS: &[(&str, usize)] = &[
     ("note plk-lacks-feature", 13),
     ("note plk-cast-bug", 1),
     ("note plr-accidental", 10),
-    ("note plk-parity-drop", 20),
-    ("legacy pass", 204),
-    ("vm pass", 200),
+    ("note plk-parity-drop", 19),
+    ("note plr-rfc", 7),
+    ("legacy pass", 211),
+    ("vm pass", 207),
     ("code FEATURE_NOT_SUPPORTED compile", 10),
     ("code FEATURE_NOT_SUPPORTED runtime", 1),
     ("code UNEXPECTED_TOKEN compile", 10),
@@ -207,7 +211,11 @@ fn check_row(cols: &[&str]) -> Result<Vec<String>, String> {
     };
     let not_target = |n: &str| PLK_NOT_TARGET.iter().find(|(name, _)| *name == n);
     for n in &notes {
-        if *n != TARGET && *n != PLR_ACCIDENTAL && *n != PLK_PARITY_DROP && not_target(n).is_none()
+        if *n != TARGET
+            && *n != PLR_ACCIDENTAL
+            && *n != PLK_PARITY_DROP
+            && *n != PLR_RFC
+            && not_target(n).is_none()
         {
             return Err(format!("unknown note `{n}`"));
         }
@@ -242,9 +250,13 @@ fn check_row(cols: &[&str]) -> Result<Vec<String>, String> {
             "`{PLK_PARITY_DROP}` is only for a case that neither PLR nor PLK passes"
         ));
     }
-    if plr_pass && !accidental && !notes.contains(&TARGET) {
+    let rfc = notes.contains(&PLR_RFC);
+    if rfc && !(*legacy == "pass" && *vm == "pass") {
+        return Err(format!("`{PLR_RFC}` is only for a case both engines pass"));
+    }
+    if plr_pass && !accidental && !rfc && !notes.contains(&TARGET) {
         return Err(format!(
-            "a case PLR passes needs `{TARGET}` or `{PLR_ACCIDENTAL}`"
+            "a case PLR passes needs `{TARGET}`, `{PLR_ACCIDENTAL}` or `{PLR_RFC}`"
         ));
     }
 

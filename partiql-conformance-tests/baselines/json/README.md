@@ -49,9 +49,14 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
 - "no member on a value whose type is not known follows each row" in strict mode, on both engines. A path step on a
   value of type JSON is FEATURE_NOT_SUPPORTED, as on PLK, and the case expects an error for another reason.
 
-`plk-parity-drop` marks 20 rows that PLR passed only by accident and now fails, because PLR follows PLK 1.9.0:
-- 6 static-analysis rows, which PLK compiles: `CAST` from JSON to STRING (a warning on PLK), and the `COALESCE`,
-  `CASE`, `NULLIF`, `UNION ALL` and `SUM` cases. They pass again once PLK rejects them and PLR follows.
+`plr-rfc` marks 7 rows PLR passes because it follows RFC 0107's CAST table, where PLK 1.9.0 fails them with its
+INTERNAL_ERROR for every `CAST(x AS JSON)`: "json cast JSON to JSON", "json cast NULL to JSON" and "json cast an
+input whose type is not known to JSON", each in both modes, and the static-analysis case "CAST rejects JSON to
+STRING". On the strict row of the third, PLK passes on its bug, so the row also keeps `plk-cast-bug`.
+
+`plk-parity-drop` marks 19 rows that PLR passed only by accident and now fails, because PLR follows PLK 1.9.0:
+- 5 static-analysis rows, which PLK compiles: the `COALESCE`, `CASE`, `NULLIF`, `UNION ALL` and `SUM` cases. They
+  pass again once PLK rejects them and PLR follows.
 - 14 accessor rows, which passed because a path step on a value of type JSON gave MISSING, and the matcher counts
   MISSING as equal to an expected `null` that holds no JSON. A path step on a value of type JSON is now
   FEATURE_NOT_SUPPORTED in both modes on both engines, as on PLK. The cases are "unquoted key matches exact case",
@@ -62,7 +67,7 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
   follows.
 
 The owner allows these drops as an exception to the rule that a change never drops an accidental pass: first the 6
-static-analysis rows when `JSON(...)` landed (#900), then, on 2026-12-22, the 14 accessor rows when the path-step
+static-analysis rows when `JSON(...)` landed (#900), of which the `CAST` row passes again, then, on 2026-12-22, the 14 accessor rows when the path-step
 refusal landed. Any other row that a change makes fail still blocks it.
 
 The other PLR passes are real. On the legacy engine, they are "json accessor a string is not parsed" in both modes,
@@ -96,8 +101,8 @@ passes whether PLR returns NULL or MISSING. When either side holds JSON, `result
 |---|---|
 | All rows | 479 |
 | PLK passes | 225 |
-| PLR passes, legacy | 204 |
-| PLR passes, VM | 200 |
+| PLR passes, legacy | 211 |
+| PLR passes, VM | 207 |
 
 The EvaluationFail cases PLK passes, by error code:
 
