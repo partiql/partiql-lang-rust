@@ -535,7 +535,8 @@ pub enum Inst {
     AssertOrdered {
         cursor_id: u16,
     },
-    /// Fail if the field of a scan's row in `slot` is absent: MISSING while `row_present` is true.
+    /// Fail if the field of a scan's row in `slot` is absent: MISSING while `row_present` is true. Handled in the
+    /// VM loop, and by `NextRow` and `JumpIfNotTrue` for the checks right after them.
     RowField {
         slot: SlotId,
         row_present: SlotId,
@@ -1266,6 +1267,40 @@ impl Program {
         Ok(())
     }
 
+    /// Run the [`Inst::RowField`] checks from instruction `ip` on, and return the first instruction after them. A
+    /// strict query has one for each field it reads, so they run here together and not one per turn of the VM
+    /// loop. For an absent field, the error is its key index, for [`Self::absent_field`]: that fits in registers.
+    #[inline(always)]
+    pub(crate) fn check_row_fields(
+        &self,
+        mut ip: usize,
+        regs: &[ValueRef<'_>],
+    ) -> std::result::Result<usize, u16> {
+        while let Some(Inst::RowField {
+            slot,
+            row_present,
+            key_idx,
+        }) = self.insts.get(ip)
+        {
+            if is_missing(regs[*slot as usize])
+                && matches!(regs[*row_present as usize], ValueRef::Bool(true))
+            {
+                return Err(*key_idx);
+            }
+            ip += 1;
+        }
+        Ok(ip)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn absent_field(&self, key_idx: u16) -> EngineError {
+        EngineError::IllegalState(match self.keys.get(key_idx as usize) {
+            Some(key) => format!("path step `.{key}` found no value in a row of its table"),
+            None => "invalid key index".to_string(),
+        })
+    }
+
     #[inline]
     /// Run a scalar instruction. An Ion variant it reads as a value is first decoded (into
     /// `arena`) in its register, so each operator sees VM values only, then put back: a
@@ -1876,22 +1911,6 @@ impl Program {
                     _ => ValueRef::Missing,
                 };
             }
-            Inst::RowField {
-                slot,
-                row_present,
-                key_idx,
-            } => {
-                if is_missing(regs[*slot as usize])
-                    && matches!(regs[*row_present as usize], ValueRef::Bool(true))
-                {
-                    let key = self.keys.get(*key_idx as usize).ok_or_else(|| {
-                        EngineError::IllegalState("invalid key index".to_string())
-                    })?;
-                    return Err(EngineError::IllegalState(format!(
-                        "path step `.{key}` found no value in a row of its table"
-                    )));
-                }
-            }
             Inst::PropertyStep {
                 dst,
                 base,
@@ -2109,6 +2128,7 @@ impl Program {
             | Inst::Halt
             | Inst::DecrOrJump { .. }
             | Inst::SkipRow { .. }
+            | Inst::RowField { .. }
             | Inst::Coalesce { .. }
             | Inst::Skip { .. }
             | Inst::SkipIfNotTrue { .. }

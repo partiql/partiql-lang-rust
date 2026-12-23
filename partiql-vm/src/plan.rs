@@ -834,15 +834,28 @@ impl<'vm> QueryIterator<'vm> {
                             Err(e) => return Some(Err(e)),
                         }
                     };
-                    if let Some(present) = self.vm.compiled.cursors[c].row_present {
+                    let present = self.vm.compiled.cursors[c].row_present;
+                    if let Some(present) = present {
                         regs[present as usize] = ValueRef::Bool(!null_row);
                     }
 
-                    match has_row {
-                        true => self.vm.positions[c].row += 1,
-                        false => self.vm.ip = *eof_target as usize,
+                    if !has_row {
+                        self.vm.ip = *eof_target as usize;
+                        continue;
+                    }
+                    self.vm.positions[c].row += 1;
+                    if present.is_some() {
+                        match program.check_row_fields(self.vm.ip, regs) {
+                            Ok(next) => self.vm.ip = next,
+                            Err(key) => return Some(Err(program.absent_field(key))),
+                        }
                     }
                 }
+
+                Inst::RowField { .. } => match program.check_row_fields(self.vm.ip - 1, regs) {
+                    Ok(next) => self.vm.ip = next,
+                    Err(key) => return Some(Err(program.absent_field(key))),
+                },
 
                 Inst::Position { cursor_id, dst } => {
                     let position = self.vm.positions[*cursor_id as usize];
@@ -893,6 +906,12 @@ impl<'vm> QueryIterator<'vm> {
                     };
                     if !matches!(val, ValueRef::Bool(true)) {
                         self.vm.ip = *target as usize;
+                        continue;
+                    }
+                    // What a filter lets through often reads more fields first
+                    match program.check_row_fields(self.vm.ip, regs) {
+                        Ok(next) => self.vm.ip = next,
+                        Err(key) => return Some(Err(program.absent_field(key))),
                     }
                 }
 
