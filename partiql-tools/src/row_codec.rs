@@ -107,9 +107,11 @@ impl Default for GraphWrite {
 /// Decoding a stored graph charges one unit per node, edge and payload value, before it reads each
 /// one, and the statement's sum must fit the budget. A statement charges each stored graph once:
 /// a scan that reads a table again, such as a join's inner side for each outer row, charges
-/// nothing new for a graph it has already read. A stored graph is known by its table, row, place
-/// in the row and snapshot, so a graph whose place is not known (see [`RowOrigin`]) is charged
-/// each time it is read.
+/// nothing new for a graph it has already read. A stored graph is known by its database, table,
+/// row and place in the row ([`RowOrigin`]), so a graph whose place is not known is charged each
+/// time it is read. A graph read again is decoded within the units its first read charged, so
+/// bytes that changed under the same place can never decode without a bound. A graph that
+/// charged nothing (no nodes or edges) is not recorded, since charging it again costs nothing.
 ///
 /// A cache hit charges the units the graph's decode charged, as a decode would, so `used()` is
 /// the same with and without the cache. A hit whose units are more than the budget left is
@@ -125,8 +127,21 @@ pub struct GraphRead {
 #[derive(Debug, Default)]
 struct ReadState {
     used: usize,
-    /// The stored graphs this statement has claimed, by place.
-    charged: std::collections::HashSet<crate::graph_cache::GraphPlace>,
+    /// The stored graphs this statement has claimed, by place: the units the first read charged,
+    /// or `None` while that read is still decoding.
+    charged: std::collections::HashMap<crate::graph_cache::GraphPlace, Option<usize>>,
+}
+
+/// What a statement has charged for one stored graph's place, as [`GraphRead::claim`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Claim {
+    /// The first read: it charges, and records its units with [`GraphRead::settle`].
+    New,
+    /// An earlier read charged these units; this one charges nothing and must fit them.
+    Charged(usize),
+    /// An earlier read of the place is still decoding, as a concurrent scan could be. This one
+    /// charges nothing and must fit what the statement has left.
+    Pending,
 }
 
 impl GraphRead {
@@ -163,19 +178,63 @@ impl GraphRead {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Claims the graph at `place` for the statement, and returns whether it had already
-    /// claimed it. A claimed graph is charged once: the check and the claim are one step, so two
-    /// scans that read the same graph at once cannot both charge it.
-    pub(crate) fn claim(&self, place: &crate::graph_cache::GraphPlace) -> bool {
-        !self.lock().charged.insert(place.clone())
+    /// Claims the graph at `place` for the statement, and returns what was charged for it
+    /// before. The check and the claim are one step, so two scans that read the same graph at
+    /// once cannot both charge it.
+    pub(crate) fn claim(&self, place: &crate::graph_cache::GraphPlace) -> Claim {
+        let mut state = self.lock();
+        match state.charged.get(place) {
+            Some(Some(units)) => Claim::Charged(*units),
+            Some(None) => Claim::Pending,
+            None => {
+                state.charged.insert(place.clone(), None);
+                Claim::New
+            }
+        }
     }
 
-    /// A budget for one decode: what the statement has left, or no limit for a graph it has
-    /// already charged.
-    pub(crate) fn work(&self, charged: bool) -> GraphWork {
-        match charged {
-            true => GraphWork::new(usize::MAX),
-            false => GraphWork::new(self.budget.saturating_sub(self.used())),
+    /// Records the units the first read of `place` charged, or forgets the place if the read
+    /// failed or charged nothing.
+    pub(crate) fn settle(&self, place: &crate::graph_cache::GraphPlace, units: Option<usize>) {
+        let mut state = self.lock();
+        match units {
+            Some(units) if units > 0 => {
+                state.charged.insert(place.clone(), Some(units));
+            }
+            _ => {
+                state.charged.remove(place);
+            }
+        }
+    }
+
+    /// How many places the statement has recorded.
+    #[cfg(test)]
+    pub(crate) fn claimed(&self) -> usize {
+        self.lock().charged.len()
+    }
+
+    /// What is left of the budget.
+    fn left(&self) -> usize {
+        self.budget.saturating_sub(self.used())
+    }
+
+    /// A budget for one decode: what the statement has left, or for a place an earlier read
+    /// charged, the units that read charged.
+    pub(crate) fn work(&self, claim: Claim) -> GraphWork {
+        match claim {
+            Claim::Charged(units) => GraphWork::new(units),
+            Claim::New | Claim::Pending => GraphWork::new(self.left()),
+        }
+    }
+
+    /// Whether a cache hit of `units` may be used, charging it for a first read. A hit for a
+    /// place an earlier read charged must fit those units, and charges nothing. If it does not
+    /// fit, nothing is charged and the read decodes instead.
+    pub(crate) fn admit_hit(&self, claim: Claim, units: usize) -> bool {
+        match claim {
+            Claim::Charged(charged) => units <= charged,
+            Claim::Pending => units <= self.left(),
+            Claim::New => self.charge_hit(units),
         }
     }
 

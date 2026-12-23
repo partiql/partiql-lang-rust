@@ -3,12 +3,13 @@
 //! Decoding a stored graph parses its whole row and builds its index again, which takes most of a
 //! second at a million edges. The cache keeps each decoded graph by where it is stored: its open
 //! database, table and row, where it starts in the row, and the LMDB transaction whose snapshot
-//! the row was read from. Any commit gives a new transaction id, so a commit drops every entry, in this process or
-//! another one. A session also drops them itself when it commits a write.
+//! the row was read from. Any commit to a database gives it a new transaction id, so a commit
+//! drops every entry of that database, made in this process or another one. A session also drops
+//! them itself when it commits a write.
 //!
 //! Entries count against a memory cap (`--graph-cache-bytes`), and the least recently used go
-//! first. A hit charges the graph's decode units again, so the graph work counted (`used()`) is
-//! the same with and without the cache; see [`crate::row_codec::GraphRead`].
+//! first. A hit charges the units its decode did, once per statement, so the graph work counted
+//! (`used()`) is the same with and without the cache; see [`crate::row_codec::GraphRead`].
 
 use partiql_vm::value::VmGraph;
 use std::collections::{BTreeMap, HashMap};
@@ -93,8 +94,9 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
-    /// The transaction every entry was read in; entries of older ones are gone.
-    txn: u64,
+    /// Per database, the transaction every entry of it was read in; entries of older ones are
+    /// gone. Each database counts its transactions on its own.
+    txns: HashMap<u64, u64>,
     entries: HashMap<GraphKey, Entry>,
     /// Entries by last use, oldest first.
     by_use: BTreeMap<u64, GraphKey>,
@@ -105,14 +107,35 @@ struct Inner {
 }
 
 impl Inner {
-    /// Drops every entry if `txn` is newer than theirs. Returns whether entries of `txn` may be
-    /// kept: not for a transaction older than the entries'.
-    fn at_txn(&mut self, txn: u64) -> bool {
-        if txn > self.txn {
-            self.clear();
-            self.txn = txn;
+    /// Drops every entry of `key`'s database if `key`'s transaction is newer than theirs.
+    /// Returns whether entries of that transaction may be kept: not for one older than the
+    /// database's entries.
+    fn at_txn(&mut self, key: &GraphKey) -> bool {
+        let (db, txn) = (key.place.db, key.txn);
+        let seen = self.txns.get(&db).copied().unwrap_or(0);
+        if txn > seen {
+            if seen > 0 {
+                self.drop_db(db);
+            }
+            self.txns.insert(db, txn);
         }
-        txn == self.txn
+        txn >= seen
+    }
+
+    /// Drops every entry of database `db`.
+    fn drop_db(&mut self, db: u64) {
+        let gone: Vec<GraphKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.place.db == db)
+            .cloned()
+            .collect();
+        for key in gone {
+            if let Some(e) = self.entries.remove(&key) {
+                self.by_use.remove(&e.tick);
+                self.bytes -= e.size;
+            }
+        }
     }
 
     fn clear(&mut self) {
@@ -164,15 +187,21 @@ impl GraphCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The graph at `key`, whose stored bytes start with `stored`, and marks it used. `None` if
-    /// it is not cached, or if `stored` does not start with the bytes it was decoded from.
-    pub fn get(&self, key: &GraphKey, stored: &[u8]) -> Option<CachedGraph> {
+    /// The graph at `key`, whose stored bytes start with `stored`, if `fits` takes its units, and
+    /// marks it used. `None`, counted as a miss, if it is not cached, if `stored` does not start
+    /// with the bytes it was decoded from, or if `fits` refuses it.
+    pub fn get(
+        &self,
+        key: &GraphKey,
+        stored: &[u8],
+        fits: impl FnOnce(usize) -> bool,
+    ) -> Option<CachedGraph> {
         let mut inner = self.lock();
-        let found = match inner.at_txn(key.txn) {
+        let found = match inner.at_txn(key) {
             true => inner.entries.get(key).and_then(|e| {
                 let same = stored.len() >= e.cached.stored_bytes
                     && stored.starts_with(&e.head[..HEAD_BYTES.min(e.cached.stored_bytes)]);
-                same.then_some(e.tick)
+                (same && fits(e.cached.units)).then_some(e.tick)
             }),
             false => None,
         };
@@ -198,7 +227,7 @@ impl GraphCache {
             return;
         }
         let mut inner = self.lock();
-        if !inner.at_txn(key.txn) {
+        if !inner.at_txn(&key) {
             return;
         }
         if let Some(old) = inner.entries.remove(&key) {
@@ -287,21 +316,27 @@ mod tests {
     #[test]
     fn hits_and_misses() {
         let cache = GraphCache::new(1 << 20);
-        assert!(cache.get(&key(0, 5), STORED).is_none());
+        assert!(cache.get(&key(0, 5), STORED, |_| true).is_none());
         cache.insert(key(0, 5), STORED, cached(3, STORED.len()));
-        let hit = cache.get(&key(0, 5), STORED).expect("hit");
+        let hit = cache.get(&key(0, 5), STORED, |_| true).expect("hit");
         assert_eq!((hit.units, hit.stored_bytes), (3, STORED.len()));
-        assert!(cache.get(&key(1, 5), STORED).is_none(), "another row");
+        assert!(
+            cache.get(&key(1, 5), STORED, |_| true).is_none(),
+            "another row"
+        );
         let at = |db: u64, table: &str, offset: usize| {
             GraphKey::new(GraphPlace::new(db, Arc::from(table), 0, offset), 5)
         };
-        assert!(cache.get(&at(1, "u", 1), STORED).is_none(), "another table");
         assert!(
-            cache.get(&at(1, "t", 2), STORED).is_none(),
+            cache.get(&at(1, "u", 1), STORED, |_| true).is_none(),
+            "another table"
+        );
+        assert!(
+            cache.get(&at(1, "t", 2), STORED, |_| true).is_none(),
             "another offset"
         );
         assert!(
-            cache.get(&at(2, "t", 1), STORED).is_none(),
+            cache.get(&at(2, "t", 1), STORED, |_| true).is_none(),
             "another database, with the same table, row and commit id"
         );
         assert_eq!(cache.hits_and_misses(), (1, 5));
@@ -315,11 +350,11 @@ mod tests {
         cache.insert(key(0, 5), STORED, cached(3, STORED.len()));
         cache.insert(key(1, 5), STORED, cached(3, STORED.len()));
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(&key(0, 6), STORED).is_none());
+        assert!(cache.get(&key(0, 6), STORED, |_| true).is_none());
         assert!(cache.is_empty());
         cache.insert(key(0, 5), STORED, cached(3, STORED.len()));
         assert!(cache.is_empty(), "an older snapshot is not kept");
-        assert!(cache.get(&key(0, 5), STORED).is_none());
+        assert!(cache.get(&key(0, 5), STORED, |_| true).is_none());
         cache.insert(key(0, 6), STORED, cached(3, STORED.len()));
         cache.clear();
         assert!(cache.is_empty());
@@ -333,9 +368,12 @@ mod tests {
         cache.insert(key(0, 5), STORED, cached(3, STORED.len()));
         let mut other = STORED.to_vec();
         other[0] = 2;
-        assert!(cache.get(&key(0, 5), &other).is_none());
-        assert!(cache.get(&key(0, 5), &STORED[..4]).is_none(), "too short");
-        assert!(cache.get(&key(0, 5), STORED).is_some());
+        assert!(cache.get(&key(0, 5), &other, |_| true).is_none());
+        assert!(
+            cache.get(&key(0, 5), &STORED[..4], |_| true).is_none(),
+            "too short"
+        );
+        assert!(cache.get(&key(0, 5), STORED, |_| true).is_some());
     }
 
     /// The least recently used entries go first, and a graph larger than the cap is not kept.
@@ -346,24 +384,62 @@ mod tests {
         cache.insert(key(0, 5), STORED, cached(3, STORED.len()));
         cache.insert(key(1, 5), STORED, cached(3, STORED.len()));
         assert!(
-            cache.get(&key(0, 5), STORED).is_some(),
+            cache.get(&key(0, 5), STORED, |_| true).is_some(),
             "0 is now newer than 1"
         );
         cache.insert(key(2, 5), STORED, cached(3, STORED.len()));
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(&key(1, 5), STORED).is_none(), "1 was evicted");
-        assert!(cache.get(&key(0, 5), STORED).is_some());
-        assert!(cache.get(&key(2, 5), STORED).is_some());
+        assert!(
+            cache.get(&key(1, 5), STORED, |_| true).is_none(),
+            "1 was evicted"
+        );
+        assert!(cache.get(&key(0, 5), STORED, |_| true).is_some());
+        assert!(cache.get(&key(2, 5), STORED, |_| true).is_some());
         assert_eq!(cache.bytes(), 2 * one);
 
         // Too large for the cap, and the entries stay
         cache.insert(key(3, 5), STORED, cached(3, 2 * one));
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(&key(3, 5), STORED).is_none());
+        assert!(cache.get(&key(3, 5), STORED, |_| true).is_none());
         // A cap of 0 keeps nothing
         let off = GraphCache::new(0);
         off.insert(key(0, 5), STORED, cached(3, STORED.len()));
         assert!(off.is_empty());
+    }
+
+    /// Each database's commit ids are its own: a newer commit in one drops only its entries, and
+    /// a database at lower ids is still kept.
+    #[test]
+    fn commit_ids_are_per_database() {
+        let cache = GraphCache::new(1 << 20);
+        let in_db =
+            |db: u64, txn: u64| GraphKey::new(GraphPlace::new(db, Arc::from("t"), 0, 1), txn);
+        cache.insert(in_db(1, 50), STORED, cached(3, STORED.len()));
+        cache.insert(in_db(2, 5), STORED, cached(3, STORED.len()));
+        assert_eq!(cache.len(), 2, "database 2's lower id is kept");
+        assert!(cache.get(&in_db(2, 6), STORED, |_| true).is_none());
+        assert!(
+            cache.get(&in_db(1, 50), STORED, |_| true).is_some(),
+            "database 1 keeps its entry"
+        );
+        assert_eq!(cache.len(), 1);
+        cache.insert(in_db(2, 4), STORED, cached(3, STORED.len()));
+        assert_eq!(
+            cache.len(),
+            1,
+            "an older snapshot of database 2 is not kept"
+        );
+    }
+
+    /// A hit that `fits` refuses is a miss, and is counted as one.
+    #[test]
+    fn a_refused_hit_is_a_miss() {
+        let cache = GraphCache::new(1 << 20);
+        cache.insert(key(0, 5), STORED, cached(3, STORED.len()));
+        assert!(cache.get(&key(0, 5), STORED, |units| units < 3).is_none());
+        assert_eq!(cache.hits_and_misses(), (0, 1));
+        assert!(cache.get(&key(0, 5), STORED, |units| units == 3).is_some());
+        assert_eq!(cache.hits_and_misses(), (1, 1));
     }
 
     /// The estimate is the larger of 9 bytes per byte stored and 48 per unit, without overflow.
