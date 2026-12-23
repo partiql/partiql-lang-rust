@@ -88,7 +88,7 @@ struct Refusal {
     code: JsonErrorCode,
     message: String,
     /// For TYPE_UNEXPECTED: the type found and the types expected.
-    types: Option<(String, Vec<&'static str>)>,
+    types: Option<(String, &'static [&'static str])>,
 }
 
 impl Refusal {
@@ -100,11 +100,11 @@ impl Refusal {
         }
     }
 
-    fn type_unexpected(actual: impl Into<String>, expected: &[&'static str]) -> Self {
+    fn type_unexpected(actual: impl Into<String>, expected: &'static [&'static str]) -> Self {
         Refusal {
             code: JsonErrorCode::TypeUnexpected,
             message: String::new(),
-            types: Some((actual.into(), expected.to_vec())),
+            types: Some((actual.into(), expected)),
         }
     }
 
@@ -378,6 +378,8 @@ pub(super) enum Num {
 }
 
 impl Known {
+    /// The type's name in an error. These are SQL's names. partiql-lang-kotlin prints its own `PType` names, such as
+    /// `INTEGER` for INT and `DOUBLE` for DOUBLE PRECISION, so only the error code and the allowed types agree.
     fn name(self) -> &'static str {
         match self {
             Known::String => "STRING",
@@ -562,7 +564,7 @@ impl Lowerer<'_> {
                     self.errors.push(AstTransformError::JsonTypeUnexpected {
                         operator: JSON_PARSE_OPERATOR,
                         actual: actual.name().to_string(),
-                        expected: JSON_PARSE_EXPECTED.to_vec(),
+                        expected: &JSON_PARSE_EXPECTED,
                     });
                     return Ok(ValueExpr::Lit(Box::new(Lit::Missing)));
                 }

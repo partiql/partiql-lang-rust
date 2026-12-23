@@ -157,18 +157,19 @@ fn containers() {
     invalid(&patch(arr.clone(), 6, &5u32.to_le_bytes()), 1); // the table doesn't fit
     invalid(&patch(arr.clone(), 12, &10u32.to_le_bytes()), 12); // the first offset is not 9
     invalid(&patch(arr.clone(), 16, &9u32.to_le_bytes()), 16); // an offset is not where the last child ended
-                                                               // A count of 1 with two elements: the last child doesn't end at the table.
+
+    // A count of 1 with two elements: the last child doesn't end at the table.
     let one = patch(
         patch(arr.clone(), 6, &1u32.to_le_bytes()),
         2,
         &19u32.to_le_bytes(),
     );
-    assert!(JsonView::validate(&one).is_err());
+    invalid(&one, 1);
     // A count of 3 with two elements and a table of 3.
     let mut three = patch(arr.clone(), 6, &3u32.to_le_bytes());
     three.extend_from_slice(&11u32.to_le_bytes());
     let three = patch(three, 2, &23u32.to_le_bytes());
-    assert!(JsonView::validate(&three).is_err());
+    invalid(&three, 1);
     // A key that runs past its object.
     let obj = stored(|b| {
         b.begin_object()?;
@@ -334,9 +335,11 @@ fn hostile_trusted_tapes() {
     assert_eq!(0, v.elements().count());
     poke(v);
 
-    // An EXACT node whose digits are UTF-8 but not ASCII digits: "aé" with scale 1.
-    let mut exact = vec![0x07, 0, 1, 0, 3, 0, 3, 0];
-    exact.extend_from_slice("aé".as_bytes());
+    // An EXACT node whose digits are UTF-8 but not ASCII digits, with scale 1.
+    // It has 39 digit bytes, so that only the ASCII rule refuses it.
+    let digits = format!("{}é", "1".repeat(37));
+    let mut exact = vec![0x07, 0, 1, 0, 39, 0, 39, 0];
+    exact.extend_from_slice(digits.as_bytes());
     let v = JsonView::from_trusted(&exact);
     assert_eq!(None, v.scalar());
     poke(v);

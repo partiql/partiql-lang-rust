@@ -26,7 +26,10 @@ fuzz_target!(|data: &[u8]| {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         match compile(path, &refs) {
             Err(PathError::InvalidJsonPath { reason, offset: None, .. }) if names.len() < 100 => {
-                names.push(reason.trim_start_matches("no PASSING argument is named ").to_string());
+                let Some(name) = reason.strip_prefix("no PASSING argument is named ") else {
+                    return;
+                };
+                names.push(name.to_string());
             }
             Ok(p) => break p,
             Err(_) => return,

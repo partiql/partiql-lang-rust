@@ -263,12 +263,11 @@ fn show(v: &Value) -> String {
         Value::String(s) => format!("STRING:{s}"),
         Value::Integer(i) => format!("INTEGER:{i}"),
         Value::Boolean(b) => format!("BOOL:{b}"),
-        Value::Json(j) => format!(
-            "JSON:{}",
-            partiql_json::write(j.view(), usize::MAX)
-                .expect("JSON text")
-                .expect("no limit")
-        ),
+        // An item that holds a datetime has no JSON text
+        Value::Json(j) => match partiql_json::write(j.view(), usize::MAX) {
+            Ok(text) => format!("JSON:{}", text.expect("no limit")),
+            Err(_) => j.to_string(),
+        },
         Value::Bag(b) => {
             let mut rows: Vec<String> = b.iter().map(show).collect();
             rows.sort();
@@ -536,14 +535,23 @@ fn a_strict_error_names_the_type_not_the_tape() {
 #[test]
 fn inputs_of_another_type_at_runtime() {
     let rows = r#"<<{'v': '{"id": 7}'}, {'v': 5}, {'v': `{id: 7}`}>>"#;
-    for op in [
-        "JSON_VALUE(x.v, 'lax $.id')",
-        "JSON_QUERY(x.v, 'lax $.id')",
-        "JSON_EXISTS(x.v, 'lax $.id')",
+    for (op, expected) in [
+        (
+            "JSON_VALUE(x.v, 'lax $.id')",
+            "<<MISSING, MISSING, STRING:7>>",
+        ),
+        (
+            "JSON_QUERY(x.v, 'lax $.id')",
+            "<<MISSING, MISSING, STRING:7>>",
+        ),
+        (
+            "JSON_EXISTS(x.v, 'lax $.id')",
+            "<<BOOL:true, MISSING, MISSING>>",
+        ),
     ] {
         let query = format!("SELECT VALUE {op} FROM {rows} AS x");
         let [permissive, strict] = agree(&query);
-        assert!(permissive.contains("MISSING"), "{query}: {permissive}");
+        assert_eq!(permissive, expected, "{query}");
         assert_eq!(strict, "error TYPE_UNEXPECTED", "{query}");
     }
     both("JSON_VALUE(`\"abc\"`, 'lax $')", "NULL");
@@ -551,6 +559,22 @@ fn inputs_of_another_type_at_runtime() {
         agree("JSON_VALUE(`{id: 7}`, 'lax $.id')")[0],
         "MISSING".to_string()
     );
+}
+
+/// A `PASSING` value is a scalar of SQL/JSON or a value of type JSON.
+#[test]
+fn passing_refuses_values_that_are_no_item() {
+    for value in [
+        "<<1>>",
+        "{'a': 1}",
+        "[1]",
+        "INTERVAL '1' DAY",
+        "`{{aGk=}}`",
+        "`(1 2)`",
+    ] {
+        let query = format!("JSON_EXISTS('{{}}', 'lax $v' PASSING {value} AS v)");
+        assert_eq!(agree(&query), ["error FEATURE_NOT_SUPPORTED"; 2], "{query}");
+    }
 }
 
 #[test]
@@ -690,6 +714,372 @@ fn equal_items_encoded_differently_are_one_key() {
             .contains(&grouped[strict].as_str()),
             "{}",
             grouped[strict]
+        );
+    }
+}
+
+/// The two engines against each other, on random operators, and against PartiQL Kotlin 1.9.0 where they differ from it
+/// on purpose.
+mod parity {
+    use super::*;
+
+    /// A splitmix64 generator, so that every run tries the same queries.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+            of[self.below(of.len())]
+        }
+    }
+
+    const SCALARS: &[&str] = &[
+        "0",
+        "1",
+        "-7",
+        "2147483647",
+        "9223372036854775807",
+        "12345678901234567890",
+        "1.50",
+        "0.1",
+        "2.5e0",
+        "1e300",
+        "true",
+        "false",
+        "null",
+        "\"\"",
+        "\"ab\"",
+        "\"12\"",
+        "\"2024-01-31\"",
+        "\"10:20:30.25\"",
+        "\"2024-01-31 10:20:30+01:00\"",
+        "\"caf\u{e9} \u{1F600}\"",
+    ];
+
+    fn document(rng: &mut Rng, depth: usize) -> String {
+        if depth == 0 || rng.below(4) == 0 {
+            return rng.pick(SCALARS).to_string();
+        }
+        let n = rng.below(4);
+        let object = rng.below(2) == 0;
+        let parts: Vec<String> = (0..n)
+            .map(|_| {
+                let value = document(rng, depth - 1);
+                match object {
+                    true => format!("\"{}\": {value}", rng.pick(&["a", "b", "c"])),
+                    false => value,
+                }
+            })
+            .collect();
+        match object {
+            true => format!("{{{}}}", parts.join(", ")),
+            false => format!("[{}]", parts.join(", ")),
+        }
+    }
+
+    fn steps(rng: &mut Rng, start: &str) -> String {
+        let mut path = start.to_string();
+        for _ in 0..rng.below(4) {
+            path.push_str(rng.pick(&[
+                ".a", ".b", ".c", ".*", "[*]", "[0]", "[last]", "[1 to 2]", "[$v]",
+            ]));
+        }
+        path
+    }
+
+    fn path(rng: &mut Rng) -> String {
+        let mut path = format!("{} {}", rng.pick(&["lax", "strict"]), steps(rng, "$"));
+        if rng.below(3) == 0 {
+            let left = steps(rng, "@");
+            let right = rng.pick(&["1", "\"ab\"", "$v", "$w", "null", "true", "1.5"]);
+            path.push_str(&match rng.below(4) {
+                0 => format!(" ? ({left} == {right})"),
+                1 => format!(" ? (!({left} < {right}))"),
+                2 => format!(" ? (exists ({left}) && @ <> {right})"),
+                _ => format!(" ? (({left} starts with $w) is unknown)"),
+            });
+        }
+        path.push_str(rng.pick(&[
+            "",
+            "",
+            "",
+            "",
+            ".type()",
+            ".size()",
+            ".double()",
+            ".string()",
+            ".number()",
+            ".boolean()",
+            ".date()",
+            ".abs()",
+            ".keyvalue()",
+            ".keyvalue().id",
+            " + 1",
+            " * $v",
+        ]));
+        path
+    }
+
+    fn operator(rng: &mut Rng) -> String {
+        let mut text = document(rng, 3);
+        if rng.below(12) == 0 {
+            text.pop();
+        }
+        let input = match rng.below(12) {
+            0 => "NULL".to_string(),
+            1 => "MISSING".to_string(),
+            2..=6 => format!("JSON('{text}')"),
+            _ => format!("'{text}'"),
+        };
+        let passing = |rng: &mut Rng| {
+            rng.pick(&[
+                "0",
+                "1",
+                "CAST(2 AS BIGINT)",
+                "1.5",
+                "2.5e0",
+                "'ab'",
+                "'[1, 2]' FORMAT JSON",
+                "JSON('{\"a\": 1}')",
+                "NULL",
+                "MISSING",
+                "true",
+                "DATE '2024-01-31'",
+                "TIME '10:20:30.25'",
+                "TIMESTAMP '2024-01-31 10:20:30.25'",
+            ])
+        };
+        let (v, w) = (passing(rng), passing(rng));
+        let head = format!("{input}, '{}' PASSING {v} AS v, {w} AS w", path(rng));
+        match rng.below(3) {
+            0 => {
+                let returning = rng.pick(&[
+                    "",
+                    " RETURNING INT",
+                    " RETURNING BIGINT",
+                    " RETURNING DECIMAL(10, 2)",
+                    " RETURNING DOUBLE PRECISION",
+                    " RETURNING BOOLEAN",
+                    " RETURNING VARCHAR(3)",
+                    " RETURNING CHAR(5)",
+                    " RETURNING DATE",
+                    " RETURNING TIMESTAMP",
+                ]);
+                let empty = rng.pick(&["", " NULL ON EMPTY", " DEFAULT NULL ON EMPTY"]);
+                let error = rng.pick(&["", " NULL ON ERROR", " DEFAULT NULL ON ERROR"]);
+                format!("JSON_VALUE({head}{returning}{empty}{error})")
+            }
+            1 => {
+                let returning = rng.pick(&["", "", " RETURNING STRING", " RETURNING VARCHAR(20)"]);
+                let wrapper = rng.pick(&[
+                    "",
+                    " WITH WRAPPER",
+                    " WITH CONDITIONAL WRAPPER",
+                    " WITHOUT WRAPPER",
+                    " OMIT QUOTES",
+                    " KEEP QUOTES",
+                ]);
+                let on = &["NULL", "EMPTY ARRAY", "EMPTY OBJECT"];
+                let (empty, error) = (rng.pick(on), rng.pick(on));
+                format!("JSON_QUERY({head}{returning}{wrapper} {empty} ON EMPTY {error} ON ERROR)")
+            }
+            _ => {
+                let error = rng.pick(&["TRUE", "FALSE", "UNKNOWN"]);
+                format!("JSON_EXISTS({head} {error} ON ERROR)")
+            }
+        }
+    }
+
+    /// One operator per query, so that the first error of both engines comes from the same call. With a budget near
+    /// what the call needs, both run out at the same step, so they count the same steps.
+    #[test]
+    fn the_engines_agree_on_random_operators() {
+        const QUERIES: usize = 4_000;
+        let mut rng = Rng(0x5eed_2020);
+        let (mut values, mut errors, mut limits) = (0, 0, 0);
+        for _ in 0..QUERIES {
+            let query = operator(&mut rng);
+            let [permissive, strict] = agree(&query);
+            for outcome in [&permissive, &strict] {
+                let known = !outcome.starts_with("parse") && !outcome.starts_with("bind");
+                assert!(known, "{query}: {outcome}");
+                assert!(
+                    outcome.starts_with("compile") || !outcome.contains("INTERNAL_ERROR"),
+                    "{query}: {outcome}"
+                );
+            }
+            match permissive.as_str() {
+                "NULL" | "MISSING" => {}
+                o if o.starts_with("error") || o.starts_with("compile") => errors += 1,
+                _ => values += 1,
+            }
+            let budget = Some(rng.below(24) as u64);
+            let (l, v) = (legacy(&query, false, budget), vm(&query, false, budget));
+            assert_eq!(l, v, "{query} with {budget:?} steps");
+            limits += usize::from(v == "error JSON_LIMIT_EXCEEDED");
+        }
+        // The queries reach results, errors and the budget often enough to mean something
+        for (what, n) in [("values", values), ("errors", errors), ("limits", limits)] {
+            assert!(n > QUERIES / 50, "{n} {what} in {QUERIES} queries");
+        }
+    }
+
+    /// `RETURNING` casts a scalar as each engine's own `CAST` casts the literal the scalar is typed as, but for two
+    /// differences. `CAST` to a DECIMAL with a precision is not implemented, so it is not here.
+    #[test]
+    fn returning_casts_as_cast_does() {
+        let literals = [
+            "0",
+            "1",
+            "-7",
+            "300",
+            "2147483648",
+            "1.5",
+            "2.50",
+            "-0.05",
+            "1.5e0",
+            "2.5e0",
+            "-3e2",
+            "1e10",
+            "true",
+            "false",
+            "'12'",
+            "' 12 '",
+            "'1.5'",
+            "'ab'",
+            "''",
+            "'true'",
+            "'FALSE'",
+            "'2024-01-31'",
+            "'2024-02-30'",
+            "'10:20:30'",
+            "'10:20:30.25'",
+            "'2024-01-31 10:20:30'",
+        ];
+        let types = [
+            "STRING",
+            "VARCHAR(3)",
+            "CHAR(3)",
+            "SMALLINT",
+            "INT",
+            "BIGINT",
+            "DOUBLE PRECISION",
+            "BOOLEAN",
+            "DATE",
+            "TIME",
+            "TIMESTAMP",
+        ];
+        let mut differences = vec![];
+        for literal in literals {
+            let json = literal.replace('\'', "\"");
+            for ty in types {
+                let returning = agree(&format!("JSON_VALUE('{json}', 'strict $' RETURNING {ty})"));
+                for (name, cast) in [
+                    (
+                        "partiql-eval",
+                        legacy(&format!("CAST({literal} AS {ty})"), false, None),
+                    ),
+                    (
+                        "partiql-vm",
+                        vm(&format!("CAST({literal} AS {ty})"), false, None),
+                    ),
+                ] {
+                    // A failed cast is NULL ON ERROR here, and MISSING there
+                    let cast = if cast == "MISSING" {
+                        "NULL".to_string()
+                    } else {
+                        cast
+                    };
+                    if cast != returning[0] {
+                        differences.push(format!(
+                            "{name} {literal} AS {ty}: RETURNING {}, CAST {cast}",
+                            returning[0]
+                        ));
+                    }
+                }
+            }
+        }
+        // PartiQL Kotlin 1.9.0's cast drops the fraction of a double, and writes a double as Java does. `CAST` rounds, and
+        // writes a double as Rust does.
+        let mut expected = vec![];
+        for (literal, ty, returning, cast) in [
+            ("1.5e0", "SMALLINT", "INTEGER:1", "INTEGER:2"),
+            ("1.5e0", "INT", "INTEGER:1", "INTEGER:2"),
+            ("1.5e0", "BIGINT", "INTEGER:1", "INTEGER:2"),
+            ("1e10", "STRING", "STRING:1.0E10", "STRING:10000000000.0"),
+            ("1e10", "VARCHAR(3)", "STRING:1.0", "STRING:100"),
+            ("1e10", "CHAR(3)", "STRING:1.0", "STRING:100"),
+        ] {
+            for engine in ["partiql-eval", "partiql-vm"] {
+                expected.push(format!(
+                    "{engine} {literal} AS {ty}: RETURNING {returning}, CAST {cast}"
+                ));
+            }
+        }
+        assert_eq!(differences, expected);
+    }
+
+    /// PartiQL's NULL has no type when a query runs, so a NULL of type JSON is one only where lowering sees it. PLK
+    /// types it at runtime, gives `false` for the first row here, and refuses the step.
+    #[test]
+    fn a_null_of_type_json_known_only_at_runtime_is_a_plain_null() {
+        both(
+            "JSON_EXISTS('{}', 'lax $v' PASSING JSON(NULL) AS v)",
+            "BOOL:false",
+        );
+        both(
+            "SELECT VALUE JSON_EXISTS('{}', 'lax $v' PASSING x AS v) FROM <<JSON(NULL), NULL>> AS x",
+            "<<BOOL:true, BOOL:true>>",
+        );
+        assert_eq!(
+            agree("SELECT VALUE x.a FROM <<JSON(NULL), {'a': 1}>> AS x")[0],
+            "<<INTEGER:1, MISSING>>"
+        );
+    }
+
+    /// The width of an integer whose type lowering doesn't know comes from its size. PLK keeps the BIGINT and gives
+    /// 2147483648.
+    #[test]
+    fn an_integer_of_unknown_type_takes_its_width_from_its_size() {
+        both(
+            "SELECT VALUE JSON_VALUE('{}', 'lax $v + 2147483647' PASSING x AS v) FROM <<CAST(1 AS BIGINT)>> AS x",
+            "<<NULL>>",
+        );
+        both(
+            "JSON_VALUE('{}', 'lax $v + 2147483647' PASSING CAST(1 AS BIGINT) AS v)",
+            "STRING:2147483648",
+        );
+    }
+
+    /// The VM keeps a datetime to the microsecond, rounded, so a `RETURNING` result differs past it.
+    #[test]
+    fn the_vm_rounds_a_returning_datetime_to_microseconds() {
+        let query = r#"JSON_VALUE('"10:20:30.123456789"', 'lax $.time(9)' RETURNING TIME)"#;
+        assert_eq!(legacy(query, false, None), "TIME '10:20:30.123456789'");
+        assert_eq!(vm(query, false, None), "TIME '10:20:30.123457'");
+    }
+
+    /// Each object keeps its own id when a wrapper copies the items into one array.
+    #[test]
+    fn keyvalue_ids_stay_after_a_wrapper() {
+        both(
+            r#"JSON_QUERY('[{"a": 1, "b": 2}, {"a": 3}]', 'lax $[*].keyvalue().id' WITH WRAPPER)"#,
+            "STRING:[0,0,1]",
+        );
+        both(
+            r#"JSON_QUERY(JSON('[{"a": 1, "b": 2}, {"a": 3}]'), 'lax $[*].keyvalue()' WITH WRAPPER)"#,
+            r#"JSON:[{"key":"a","value":1,"id":0},{"key":"b","value":2,"id":0},{"key":"a","value":3,"id":1}]"#,
         );
     }
 }

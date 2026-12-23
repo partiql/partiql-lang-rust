@@ -189,18 +189,41 @@ fn many_39_digit_numbers() {
     );
 }
 
+/// Checks that `long` fails with `code` in about the time `short` does: the error comes before the rest of the text
+/// is read. A full read would cost thousands of times as much. The bound is generous, because both times are a few
+/// microseconds.
+fn check_stops_at_once(short: &str, long: &str, code: JsonErrorCode) {
+    /// Runs of each text. One takes microseconds.
+    const STOP_RUNS: usize = 50;
+    /// The most the time may grow, and the timer noise allowed on top.
+    const STOP_RATIO: u32 = 20;
+    const STOP_NOISE: Duration = Duration::from_micros(200);
+    let _guard = TIMING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = String::new();
+    for _ in 0..ATTEMPTS {
+        let mut best = [Duration::MAX; 2];
+        for _ in 0..STOP_RUNS {
+            for (text, best) in [short, long].iter().zip(best.iter_mut()) {
+                let start = Instant::now();
+                let e = parse(text, false).unwrap_err();
+                *best = (*best).min(start.elapsed());
+                assert_eq!(e.code(), code);
+            }
+        }
+        let [s, l] = best;
+        if l <= s * STOP_RATIO + STOP_NOISE {
+            return;
+        }
+        last = format!("{s:?} for {} bytes, {l:?} for {}", short.len(), long.len());
+    }
+    panic!("{last}");
+}
+
 #[test]
 fn long_invalid_words() {
     // Jackson's error stops 256 characters into a bad word, so a long word costs no more than a short one.
-    let t = format!("[{}]", "a".repeat(size()));
-    let e = parse(&t, false).unwrap_err();
-    assert_eq!(e.code(), JsonErrorCode::InvalidJsonText);
-    check(
-        "a long word",
-        |size| format!("[{}]", "a".repeat(size)),
-        false,
-        false,
-    );
+    let word = |n| format!("[{}]", "a".repeat(n));
+    check_stops_at_once(&word(1_000), &word(size()), JsonErrorCode::InvalidJsonText);
 }
 
 #[test]
@@ -228,28 +251,11 @@ fn repeated_maximum_length_keys() {
 
 #[test]
 fn deep_nesting_past_the_limit_stops_at_once() {
-    // The depth check fires at the 256th `[`, before the rest of the text is read. So a text of `size()` `[` costs
-    // about what one of 1,000 does, where reading the whole text would cost thousands of times as much. The bound
-    // is generous, because both times are a few microseconds.
-    let short = "[".repeat(1_000);
-    let long = "[".repeat(size());
-    let _guard = TIMING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut last = String::new();
-    for _ in 0..ATTEMPTS {
-        let mut best = [Duration::MAX; 2];
-        for _ in 0..50 {
-            for (text, best) in [&short, &long].iter().zip(best.iter_mut()) {
-                let start = Instant::now();
-                let e = parse(text, false).unwrap_err();
-                *best = (*best).min(start.elapsed());
-                assert_eq!(e.code(), JsonErrorCode::JsonLimitExceeded);
-            }
-        }
-        let [s, l] = best;
-        if l <= s * 20 + Duration::from_micros(200) {
-            return;
-        }
-        last = format!("{s:?} for 1,000 `[`, {l:?} for {}", long.len());
-    }
-    panic!("{last}");
+    // The depth check fires at the 256th `[`, before the rest of the text is read
+    let open = |n| "[".repeat(n);
+    check_stops_at_once(
+        &open(1_000),
+        &open(size()),
+        JsonErrorCode::JsonLimitExceeded,
+    );
 }

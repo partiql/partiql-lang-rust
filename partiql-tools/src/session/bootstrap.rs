@@ -58,8 +58,9 @@ mod schema_stamp_tests {
         (dir, db)
     }
 
-    /// A file below the version a graph or a value of type JSON needs is stamped with it; one at or past it stays; one past this
-    /// binary is refused, also when a newer pqlite stamped it after this one opened it.
+    /// A file below the version a graph or a value of type JSON needs is stamped with it; one at or
+    /// past it stays; one past this binary is refused, also when a newer pqlite stamped it after
+    /// this one opened it.
     #[test]
     fn values_stamp_their_version_and_refuse_newer_files() {
         for (before, need, after) in [

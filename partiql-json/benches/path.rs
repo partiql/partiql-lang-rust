@@ -8,6 +8,7 @@
 //! | P2 | `strict $.a.b` | The strict checks |
 //! | P3 | `lax $.items[*].sku` over 10-element arrays | Array steps and unwrapping |
 //! | P4 | `lax $.xs ? (@ > 5)` over 1,000-element arrays, of integers, and of doubles against a decimal literal | Filters, comparison, and the cost of a step |
+//! | P4 members | `lax $.xs ? (@.a.b.c.d.e.f.g.h == 1)` over 100-element arrays | A long member chain in a filter, run per element |
 //! | P5 | `lax $.a.n * 2 + 1`, over INTEGER and over DECIMAL | Arithmetic |
 //! | P6 | `lax $.a.n.double()`, `lax $.a.b.string()`, `lax $.o.keyvalue()` over 20-member objects, and `.date()` in a filter | Item methods and the arena |
 //!
@@ -108,18 +109,26 @@ fn bench_filter(c: &mut Criterion) {
             .collect::<Vec<_>>()
             .join(",")
     );
+    let member = r#"{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":1}}}}}}}}"#;
+    let members = format!("{{\"xs\":[{}]}}", vec![member; 100].join(","));
     let mut g = c.benchmark_group("P4");
     let mut scratch = PathScratch::new();
-    for (name, text, path) in [
-        ("integers", ints, "lax $.xs ? (@ > 5)"),
-        ("doubles", doubles, "lax $.xs ? (@ > 5.25)"),
+    for (name, text, path, items) in [
+        ("integers", ints, "lax $.xs ? (@ > 5)", 1000),
+        ("doubles", doubles, "lax $.xs ? (@ > 5.25)", 1000),
+        (
+            "members",
+            members,
+            "lax $.xs ? (@.a.b.c.d.e.f.g.h == 1)",
+            100,
+        ),
     ] {
         let docs: Vec<JsonItem> = (0..100)
             .map(|_| partiql_json::parse(&text, false).unwrap())
             .collect();
         let p = compile(path, &[]).unwrap();
-        // 1,000 items each: per item, a filter visit and a pair. The throughput is in items.
-        g.throughput(Throughput::Elements(100 * 1000));
+        // Per item, a filter visit and a pair, and the member steps. The throughput is in items.
+        g.throughput(Throughput::Elements(100 * items));
         g.bench_function(name, |b| b.iter(|| run_all(&p, &docs, &mut scratch)));
     }
     g.finish();

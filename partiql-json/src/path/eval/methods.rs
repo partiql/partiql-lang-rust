@@ -20,8 +20,9 @@
 //! `.boolean()` on `'unknown'`, which SQL casts to the null value.
 
 use super::cmp::Val;
-use super::item::{Computed, Datetime, Item, KEY_VALUE_NAMES};
+use super::item::{names, Computed, Datetime, Item, Tag};
 use super::run::{Buf, Run, R};
+use super::tape::{self, Fast};
 use super::text;
 use super::{EvalError, PathStatus, SqlState};
 use crate::error::JsonLimit;
@@ -46,23 +47,6 @@ const DEFAULT_DECIMAL_PRECISION: i64 = 38;
 /// The longest trimmed string `.boolean()` lowercases: `unknown`. Lowercasing never makes a string shorter, so a
 /// longer one can't be `true`, `false` or `unknown`.
 const MAX_BOOLEAN_CHARS: usize = 7;
-
-/// The indexes in the name table of `.type()`'s names, and of `TRUE` and `FALSE`.
-mod names {
-    pub(super) const NULL: u32 = 0;
-    pub(super) const BOOLEAN: u32 = 1;
-    pub(super) const NUMBER: u32 = 2;
-    pub(super) const STRING: u32 = 3;
-    pub(super) const ARRAY: u32 = 4;
-    pub(super) const OBJECT: u32 = 5;
-    pub(super) const DATE: u32 = 6;
-    pub(super) const TIME: u32 = 7;
-    pub(super) const TIME_TZ: u32 = 8;
-    pub(super) const TIMESTAMP: u32 = 9;
-    pub(super) const TIMESTAMP_TZ: u32 = 10;
-    pub(super) const TRUE: u32 = 14;
-    pub(super) const FALSE: u32 = 15;
-}
 
 /// A numeric item's number, or a string item's bytes.
 enum NumOrStr<'b> {
@@ -226,9 +210,8 @@ impl<'a> Run<'a, '_> {
         let mut meter = Meter::new();
         let d = n.to_f64(&mut meter);
         self.charge(meter)?;
-        Num::double(d)
-            .map(|n| self.num_item(n))
-            .unwrap_or_else(|| Err(out_of_range()))
+        let n = Num::double(d).ok_or_else(out_of_range)?;
+        self.num_item(n)
     }
 
     /// `CEILING(x)` and `FLOOR(x)`: an exact number keeps its type with scale 0 and precision
@@ -349,12 +332,13 @@ impl<'a> Run<'a, '_> {
     /// `CAST(x AS BOOLEAN)`: a boolean, or `true` or `false` in any case after trimming spaces. Any other item is
     /// 2202V (`JsonPathMethods.kt:259-269`).
     fn cast_boolean(&mut self, item: Item) -> R<Item> {
-        let mut meter = Meter::new();
-        if let Val::Bool(b) = self.val(item, &mut meter)? {
+        if item.tag() == Tag::Bool {
+            return Ok(item);
+        }
+        if let Some(Fast::Bool(b)) = self.view(item).and_then(|v| tape::fast(v.as_bytes())) {
             return Ok(Item::bool(b));
         }
-        self.string_of(item, SqlState::NonBooleanItem, ".boolean()", |s| {
-            let t = s.trim_matches(' ');
+        self.string_of(item, SqlState::NonBooleanItem, ".boolean()", |t| {
             let lower = if t.chars().nth(MAX_BOOLEAN_CHARS).is_some() {
                 None
             } else {
@@ -676,10 +660,6 @@ fn invalid_datetime() -> EvalError {
     )
     .into()
 }
-
-// The name table must hold `TRUE` and `FALSE` where `names` says, and the member names where
-// `KEY_VALUE_NAMES` says.
-const _: () = assert!(KEY_VALUE_NAMES[0] == 11 && names::TRUE == 14 && names::FALSE == 15);
 
 #[cfg(test)]
 mod tests {

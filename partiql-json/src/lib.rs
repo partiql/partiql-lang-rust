@@ -49,7 +49,8 @@
 //! differ on the JVM.
 //!
 //! **Fatal errors.** A lone surrogate, escaped, is [`JsonError::FeatureNotSupported`], and a limit is
-//! [`JsonError::JsonLimitExceeded`]. Both are fatal in both modes: one row can stop a permissive query.
+//! [`JsonError::JsonLimitExceeded`]. [`JsonError::Internal`] is a bug in this crate. All three are fatal in both
+//! modes: one row can stop a permissive query.
 
 #![deny(rust_2018_idioms)]
 #![deny(clippy::all)]

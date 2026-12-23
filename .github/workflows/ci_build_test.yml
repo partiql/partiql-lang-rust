@@ -102,6 +102,17 @@ jobs:
         run: cargo test --verbose -p partiql-json-item --features serde
       - name: Cargo Test of partiql-json with serde
         run: cargo test --verbose -p partiql-json --features serde
+      # These time or size a release build, so the debug test run above skips them or gives them more stack.
+      - name: Cargo Test of the JSON time and stack limits, in release
+        run: |
+          cargo test --verbose --release -p partiql-json --test path_attacks
+          cargo test --verbose --release -p partiql-extension-ion --test json mixed_nesting
+      # The fuzz crates are workspaces of their own, so nothing above compiles them. The nightly workflow runs them.
+      - name: Check that the JSON fuzz targets compile
+        run: |
+          for dir in partiql-json-item partiql-json extension/partiql-extension-ion; do
+            cargo check --manifest-path "$dir/fuzz/Cargo.toml"
+          done
       - name: Cargo Test of experimental features (partiql-catalog typed module)
         run: cargo test --verbose -p partiql-catalog --features experimental
 
