@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The minimum supported Rust version is raised from 1.86.0 to 1.88.0, and every crate now declares it ([#943](https://github.com/partiql/partiql-lang-rust/pull/943)).
 - pqlite: a stored graph may have more than 65,536 nodes and edges. The first such graph stamps the file with schema version 3, which an older pqlite refuses to open ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - pqlite: reading a stored graph counts against `--max-graph-bindings`, one unit per node, edge and payload value, so the graph work counted (`used()`) now includes the decode, and writing refuses a graph that needs more ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
-- pqlite: the graph work budget bounds a statement's stored-graph reads together, not each graph on its own, and a statement charges each stored graph once, however often a join reads it.
+- pqlite: the graph work budget bounds a statement's stored-graph reads together, not each graph on its own, and a statement charges each stored graph once, however often a join reads it ([#946](https://github.com/partiql/partiql-lang-rust/pull/946)).
 - partiql-eval: seed indexes are kept with the graph value, so a new plan over the same graph reuses them ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
 - partiql-json (EXPERIMENTAL): `parse` reads valid JSON text in one fast pass, and reads it again in PLK's exact order only to report an error. Rows of about 300 bytes parse about 2.7 times faster ([#910](https://github.com/partiql/partiql-lang-rust/pull/910)).
 - partiql-eval: a node `WHERE` that reads only its own variable is evaluated once per node. A two-step `COUNT(*)` from every node now also counts per middle node when that node has such a `WHERE`, and charges the work it does, so its `used()` drops ([#929](https://github.com/partiql/partiql-lang-rust/pull/929)).
@@ -107,7 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- pqlite: decoded stored graphs are kept between statements, within `--graph-cache-bytes` (default 1 GiB), and a commit drops them.
+- pqlite: decoded stored graphs are kept between statements, within `--graph-cache-bytes` (default 1 GiB), and a commit drops them ([#946](https://github.com/partiql/partiql-lang-rust/pull/946)).
 - partiql-vm: `EngineError::Graph` for a graph match that stops ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-vm, pqlite: run `GRAPH_TABLE` and `(g MATCH ...)` with partiql-eval's matcher, so results, errors and graph work match. `ExecutionContext::with_max_graph_bindings` sets the budget and `PartiQLVM::graph_work_used` reads the work ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-graph (EXPERIMENTAL): `reach`, `GraphEvaluator::visit_rows`, and `lower::counted_graph_match`, `node_only_reads` and their helpers, so the VM plans graph matches as partiql-eval does ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
