@@ -201,6 +201,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-json (EXPERIMENTAL): an SQL/JSON path at the nesting limit compiles and runs in about 40% less stack, so a debug build no longer overflows a 512 KB thread stack ([#942](https://github.com/partiql/partiql-lang-rust/pull/942)).
 - partiql-graph: a selective path pattern with a group WHERE or a restrictive path mode now charges the work of building its search keys ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).
 - partiql-tools: pqlite ingest reads a decimal out of range, such as `1d9223372036854775807`, as an error, and a zero with any positive exponent as 0. It used to panic ([#904](https://github.com/partiql/partiql-lang-rust/pull/904)).
 - partiql-extension-ion, partiql-eval: an Ion decimal out of the decimal range, such as `` `1d100000` ``, is an error, or MISSING in PERMISSIVE mode. It used to panic.
