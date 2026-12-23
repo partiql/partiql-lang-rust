@@ -13,7 +13,7 @@ use crate::json::SiteScratch;
 use crate::source::RegisterWriter;
 use crate::source::{DataSourceImpl, InlineDataSource, ScanLayout};
 use crate::value::{value_ref_to_owned, variant, RegisterReader, Shape, ValueOwned, ValueRef};
-use partiql_json::ops::OpCx;
+use partiql_json::ops::{ClockDate, OpCx, UNUSED_DATE};
 use partiql_json::path::PathLimits;
 use partiql_json::JsonError;
 use partiql_json_item::JsonDate;
@@ -412,8 +412,21 @@ pub struct PartiQLVM {
     json_clock: Option<partiql_value::DateTime>,
     /// Today's date in UTC for this execution, read once, if a JSON operator call needs it.
     json_today: Option<std::result::Result<JsonDate, JsonError>>,
-    /// The work budget of one SQL/JSON path call.
-    max_json_steps: u64,
+    /// The path limits of one SQL/JSON path call, with its work budget, fixed for an execution context.
+    json_limits: PathLimits,
+}
+
+/// The context's query clock, checked: a clock with no date, such as a TIME, is refused here, since the only
+/// reader, `JSON_VALUE ... RETURNING TIMESTAMP` of a TIME, needs today's date.
+fn query_clock(exec_context: &ExecutionContext) -> Result<Option<partiql_value::DateTime>> {
+    match exec_context.now() {
+        Some(now) if crate::json::clock_date(now) == ClockDate::NoDate => {
+            Err(EngineError::TypeError(
+                "the query clock must be a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE".to_string(),
+            ))
+        }
+        now => Ok(now.cloned()),
+    }
 }
 
 impl PartiQLVM {
@@ -470,9 +483,9 @@ impl PartiQLVM {
             positions: Vec::new(),
             scratch_floors: Vec::new(),
             json_scratch: Vec::new(),
-            json_clock: exec_context.now().cloned(),
+            json_clock: query_clock(exec_context)?,
             json_today: None,
-            max_json_steps: exec_context.max_json_steps(),
+            json_limits: PathLimits::default().with_max_steps(exec_context.max_json_steps()),
         };
         vm.json_scratch = vm
             .compiled
@@ -608,8 +621,8 @@ impl PartiQLVM {
             *cursor = None;
         }
         self.table_functions = exec_context.table_functions().clone();
-        self.json_clock = exec_context.now().cloned();
-        self.max_json_steps = exec_context.max_json_steps();
+        self.json_clock = query_clock(exec_context)?;
+        self.json_limits = PathLimits::default().with_max_steps(exec_context.max_json_steps());
         self.bind_cursors(exec_context)?;
         self.reset_cursor_state();
         self.ip = 0;
@@ -1236,11 +1249,15 @@ impl<'vm> QueryIterator<'vm> {
                                 Err(e) => Err(e.clone()),
                             }
                         }
-                        false => Ok(crate::json::UNUSED_DATE),
+                        false => Ok(UNUSED_DATE),
                     };
                     let first = *passing as usize;
-                    let args = &regs[first..first + *n as usize];
-                    let cx = PathLimits::default().with_max_steps(self.vm.max_json_steps);
+                    let Some(args) = regs.get(first..first + *n as usize) else {
+                        return Some(Err(EngineError::IllegalState(format!(
+                            "JSON operator site {site} reads registers past the frame"
+                        ))));
+                    };
+                    let cx = self.vm.json_limits;
                     let result = today.and_then(|today| {
                         crate::json::run(
                             op,

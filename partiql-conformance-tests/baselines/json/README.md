@@ -57,7 +57,9 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
 - 5 strict accessor rows, on the VM: "unquoted key matches exact case", "no member gives NULL in both modes",
   "bracket key matches exact case", "index out of range gives NULL" and "index that is not a number gives NULL". The
   VM's path step on a value of type JSON gives MISSING in strict mode too, which the matcher counts as the expected
-  `null`. They fail on the legacy engine, as on PLK.
+  `null`. They fail on the legacy engine, as on PLK. This is a VM limit, not a choice: in strict mode, a key step on
+  a value that is not a tuple should be an error, as it is on the legacy engine and PLK. A TODO at the VM's key step
+  records it.
 
 `plk-parity-drop` marks 6 rows that PLR passed only by accident and now fails, because PLR follows PLK 1.9.0:
 - 6 static-analysis rows, which PLK compiles: `CAST` from JSON to STRING (a warning on PLK), and the `COALESCE`,

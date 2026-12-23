@@ -738,7 +738,6 @@ pub enum Inst {
     },
 
     // === Register Operations ===
-    /// Copy the value in `src` to `dst`.
     /// A JSON operator call: site `site` of `Program::json_sites` on the input in `input` and the `n` `PASSING`
     /// arguments in the registers from `passing` on, into `dst`. Handled in the VM loop, which holds each site's
     /// buffers.
@@ -749,6 +748,7 @@ pub enum Inst {
         n: u16,
         dst: u16,
     },
+    /// Copy the value in `src` to `dst`.
     Copy {
         dst: u16,
         src: u16,
@@ -1724,6 +1724,9 @@ impl Program {
                     .keys
                     .get(*key_idx as usize)
                     .ok_or_else(|| EngineError::IllegalState("invalid key index".to_string()))?;
+                // TODO: in strict mode, a key step on a value that is not a tuple, such as a string or a value of
+                // type JSON, should be an error, as it is in partiql-eval and partiql-lang-kotlin. The VM gives
+                // MISSING in both modes, which the JSON conformance baseline's README records.
                 regs[*dst as usize] = value_get_field_ref(regs[*base as usize], key);
             }
             Inst::GetIndex {

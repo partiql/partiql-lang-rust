@@ -3,8 +3,8 @@
 //! those of `partiql-eval/tests/json_parse.rs` and `json_query_operators.rs` that need no table.
 //!
 //! Left out on purpose:
-//! - `JSON_VALUE(NULL, 'lax $x' PASSING 'a' + 1 AS x)`. The VM's `+` on a string fails in both modes, where the
-//!   legacy engine gives MISSING in permissive mode. That is not about JSON.
+//! - `JSON_VALUE(NULL, 'lax $x' PASSING 'a' + 1 AS x)`. In permissive mode, the VM's `+` on a value that is not a
+//!   number fails, where the legacy engine gives MISSING. That is not about JSON.
 //! - A `RETURNING TIME` or `TIMESTAMP` result with more than 6 fractional digits. The VM rounds it to
 //!   microseconds, as it rounds every datetime it takes in.
 
@@ -56,6 +56,11 @@ fn lower(query: &str, resolution: VarRefResolution) -> Result<LogicalPlan<Bindin
 
 /// The legacy engine's outcome.
 fn legacy(query: &str, strict: bool, steps: Option<u64>) -> String {
+    legacy_at(query, strict, steps, clock())
+}
+
+/// The legacy engine's outcome, with the query clock `now`.
+fn legacy_at(query: &str, strict: bool, steps: Option<u64>, now: DateTime) -> String {
     use partiql_eval::plan::EvaluationMode as Mode;
     let logical = match lower(query, VarRefResolution::Dynamic) {
         Ok(logical) => logical,
@@ -71,7 +76,7 @@ fn legacy(query: &str, strict: bool, steps: Option<u64>) -> String {
         Ok(plan) => plan,
         Err(e) => return format!("plan {e:?}"),
     };
-    let sys = SystemContext { now: clock() };
+    let sys = SystemContext { now };
     let mut ctx = BasicContext::new(MapBindings::default(), sys);
     if let Some(steps) = steps {
         ctx = ctx.with_max_json_steps(steps);
@@ -106,7 +111,10 @@ fn vm_with(
         Ok(compiled) => compiled,
         Err(e) => return format!("plan {e}"),
     };
-    let mut vm = PartiQLVM::new(compiled, &context).expect("a VM");
+    let mut vm = match PartiQLVM::new(compiled, &context) {
+        Ok(vm) => vm,
+        Err(e) => return format!("bind {e}"),
+    };
     let shape = vm.shape().clone();
     let ExecutionResult::Query(rows) = vm.execute().expect("an execution");
     let mut values = vec![];
@@ -554,26 +562,89 @@ fn defaults_and_returning_types() {
 fn values_of_type_json_survive_the_row() {
     // GROUP BY, DISTINCT, ORDER BY and a nested call keep a value past its row, so the VM copies it into the
     // sorter's or the hash table's bank.
-    let rows = r#"<<{'v': '{"a": [1, 2]}'}, {'v': '{"a": [3]}'}, {'v': '{"a": [1, 2]}'}>>"#;
-    for query in [
-        format!("SELECT DISTINCT VALUE JSON_QUERY(JSON(x.v), 'lax $.a') FROM {rows} AS x"),
-        format!(
-            "SELECT VALUE j FROM {rows} AS x GROUP BY JSON_QUERY(JSON(x.v), 'lax $.a') AS j"
+    let rows = r#"<<{'v': '{"a": [1, 2]}', 'k': 2}, {'v': '{"a": [3]}', 'k': 1}, {'v': '{"a": [1, 2]}', 'k': 3}>>"#;
+    for (query, expected) in [
+        (
+            format!("SELECT DISTINCT VALUE JSON_QUERY(JSON(x.v), 'lax $.a') FROM {rows} AS x"),
+            "<<JSON:[1,2], JSON:[3]>>",
         ),
-        format!(
-            "SELECT JSON_QUERY(JSON(x.v), 'lax $.a') AS j FROM {rows} AS x ORDER BY JSON_VALUE(x.v, 'lax $.a[0]')"
+        (
+            format!(
+                "SELECT VALUE j FROM {rows} AS x GROUP BY JSON_QUERY(JSON(x.v), 'lax $.a') AS j"
+            ),
+            "<<JSON:[1,2], JSON:[3]>>",
         ),
-        format!("SELECT VALUE JSON_VALUE(JSON_QUERY(JSON(x.v), 'lax $.a'), 'lax $[0]') FROM {rows} AS x"),
-        format!("SELECT VALUE COUNT(JSON(x.v)) FROM {rows} AS x"),
-        format!(
-            "SELECT VALUE JSON_QUERY(x.v, 'lax $.a') = JSON_QUERY(JSON('{{\"a\": [1, 2]}}'), 'lax $.a') FROM {rows} AS x"
+        (
+            format!(
+                "SELECT VALUE JSON_QUERY(JSON(x.v), 'lax $.a') FROM {rows} AS x ORDER BY x.k"
+            ),
+            "[JSON:[3], JSON:[1,2], JSON:[1,2]]",
+        ),
+        (
+            format!("SELECT VALUE JSON_VALUE(JSON_QUERY(JSON(x.v), 'lax $.a'), 'lax $[0]') FROM {rows} AS x"),
+            "<<STRING:1, STRING:1, STRING:3>>",
+        ),
+        (
+            format!("SELECT VALUE COUNT(JSON(x.v)) FROM {rows} AS x"),
+            "<<INTEGER:3>>",
+        ),
+        (
+            format!(
+                "SELECT VALUE JSON_QUERY(x.v, 'lax $.a') = JSON_QUERY(JSON('{{\"a\": [1, 2]}}'), 'lax $.a') FROM {rows} AS x"
+            ),
+            "<<BOOL:false, BOOL:false, BOOL:false>>",
         ),
     ] {
-        agree(&query);
+        both(&query, expected);
     }
     both("[JSON('1'), 2]", "[JSON:1, INTEGER:2]");
     both("{'a': JSON('[1]')}", "{a: JSON:[1]}");
     both("COALESCE(NULL, JSON('1'))", "JSON:1");
+}
+
+// Two objects with the same members in another order are the same item, though their bytes differ, so DISTINCT
+// and GROUP BY keep one of them. That checks the hash against `==`.
+#[test]
+fn equal_items_encoded_differently_are_one_key() {
+    let rows = r#"<<'{"a": 1, "b": 2}', '{"b": 2, "a": 1}', '{"a": 1}'>>"#;
+    let distinct = agree(&format!("SELECT DISTINCT VALUE JSON(x) FROM {rows} AS x"));
+    let grouped = agree(&format!(
+        "SELECT j AS j, COUNT(*) AS n FROM {rows} AS x GROUP BY JSON(x) AS j"
+    ));
+    for strict in [0, 1] {
+        assert!(
+            [
+                r#"<<JSON:{"a":1,"b":2}, JSON:{"a":1}>>"#,
+                r#"<<JSON:{"a":1}, JSON:{"b":2,"a":1}>>"#,
+            ]
+            .contains(&distinct[strict].as_str()),
+            "{}",
+            distinct[strict]
+        );
+        assert!(
+            [
+                r#"<<{j: JSON:{"a":1,"b":2}, n: INTEGER:2}, {j: JSON:{"a":1}, n: INTEGER:1}>>"#,
+                r#"<<{j: JSON:{"a":1}, n: INTEGER:1}, {j: JSON:{"b":2,"a":1}, n: INTEGER:2}>>"#,
+            ]
+            .contains(&grouped[strict].as_str()),
+            "{}",
+            grouped[strict]
+        );
+    }
+}
+
+// ORDER BY on values of type JSON, alone and mixed with other types. JSON sorts after every other type but NULL,
+// which ASC puts last, and items sort in the canonical order of `partiql-json-item`.
+#[test]
+fn order_by_values_of_type_json() {
+    both(
+        "SELECT VALUE v FROM <<JSON('[2]'), JSON('[1]'), 1, 'a', NULL>> AS v ORDER BY v",
+        "[INTEGER:1, STRING:a, JSON:[1], JSON:[2], NULL]",
+    );
+    both(
+        "SELECT VALUE v FROM <<JSON('{}'), JSON('[1]'), JSON('null'), JSON('1')>> AS v ORDER BY v DESC",
+        "[JSON:{}, JSON:[1], JSON:1, JSON:null]",
+    );
 }
 
 #[test]
@@ -610,6 +681,48 @@ fn returning_timestamp_of_a_time_reads_the_query_clock() {
     );
 }
 
+// A clock whose date in UTC is past the supported range is an internal error in both engines, not a panic.
+#[test]
+fn a_clock_at_the_edge_of_the_range_is_an_internal_error() {
+    let query = "JSON_VALUE('{}', 'lax $t' PASSING TIME '01:02:03' AS t RETURNING TIMESTAMP)";
+    // 9999-12-31T23:30-01:00 is in the year 10000 in UTC.
+    let edge = DateTime::from_ymdhms_nano_offset_minutes(
+        9999,
+        std::num::NonZeroU8::new(12).expect("a month"),
+        31,
+        23,
+        30,
+        0,
+        0,
+        Some(-60),
+    );
+    for strict in [false, true] {
+        assert_eq!(
+            legacy_at(query, strict, None, edge.clone()),
+            "error INTERNAL_ERROR"
+        );
+        assert_eq!(
+            vm_with(
+                query,
+                strict,
+                ExecutionContext::new().with_now(edge.clone()),
+                |_| {}
+            ),
+            "error INTERNAL_ERROR"
+        );
+    }
+}
+
+// A query clock with no date is refused when the VM binds the context, before any query reads it.
+#[test]
+fn a_clock_with_no_date_is_refused() {
+    let time = DateTime::from_hms_nano_tz(1, 2, 3, 0, None, None);
+    assert_eq!(
+        vm_with("1", false, ExecutionContext::new().with_now(time), |_| {}),
+        "bind type error: the query clock must be a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE"
+    );
+}
+
 // A plan that doesn't come from the logical planner, such as a deserialized one, is checked again when it
 // compiles: here the PASSING name no longer matches the path's variable.
 #[test]
@@ -631,8 +744,9 @@ fn an_invalid_plan_node_is_refused_when_it_compiles() {
             }
         });
         assert!(changed, "the plan has a JSON_VALUE node");
+        // The prefix that `JsonExpr::validate`'s refusal gives, not the one `JsonOpSite::new` would.
         assert!(
-            outcome.starts_with("plan ") && outcome.contains("INVALID_JSON_PATH"),
+            outcome.starts_with("plan invalid plan: INVALID_JSON_PATH: "),
             "{outcome}"
         );
     }

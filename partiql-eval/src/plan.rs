@@ -656,17 +656,14 @@ impl<'c> EvaluatorPlanner<'c> {
             JsonExpr::Value(v) => {
                 let default = |on: &logical::JsonValueOn| match on {
                     logical::JsonValueOn::Default(lit) => match plan_lit(lit) {
-                        // A CHAR(n) default is kept unpadded in the plan: pad it once here.
-                        Ok(Value::String(s)) => match v.returning {
-                            logical::SqlJsonType::Char(n) => {
-                                let n = usize::try_from(n).unwrap_or(usize::MAX);
-                                let count = s.chars().count();
-                                let mut s = *s;
-                                s.extend(std::iter::repeat_n(' ', n.saturating_sub(count)));
-                                Ok(Value::from(s))
+                        // A CHAR(n) default is kept unpadded in the plan: pad it once here, with the bound
+                        // `padded_default` checks.
+                        Ok(Value::String(s)) => {
+                            match partiql_json::cast::padded_default(*s, &v.returning) {
+                                Ok(s) => Ok(Value::from(s)),
+                                Err(e) => Err(PlanningError::IllegalState(e.to_string())),
                             }
-                            _ => Ok(Value::String(s)),
-                        },
+                        }
                         other => other,
                     },
                     _ => Ok(Value::Null),

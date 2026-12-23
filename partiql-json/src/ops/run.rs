@@ -174,6 +174,46 @@ impl OpCx {
     }
 }
 
+/// The date an engine passes in [`OpCx::today`] when no cast of the call reads it. Only `JSON_VALUE ... RETURNING
+/// TIMESTAMP` of a TIME reads the date. EXPERIMENTAL.
+pub const UNUSED_DATE: JsonDate = JsonDate {
+    year: 1970,
+    month: 1,
+    day: 1,
+};
+
+/// What an engine's query clock gives for today's date in UTC. Each engine reads its own clock type, and
+/// [`today_utc`] turns this into the date both engines pass, with the same errors. EXPERIMENTAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClockDate {
+    /// The clock's date in UTC.
+    Date { year: i32, month: u8, day: u8 },
+    /// The clock holds no date, such as a TIME.
+    NoDate,
+    /// The clock's date in UTC is outside the range the engine's datetime type holds.
+    OutOfRange,
+}
+
+/// Today's date in UTC for a TIME that `RETURNING TIMESTAMP` casts, from the query clock. A clock with no date,
+/// and a date out of range, including a year an SQL/JSON item can't hold, are INTERNAL_ERROR: the clock is the
+/// host's, never the query's. EXPERIMENTAL.
+pub fn today_utc(clock: ClockDate) -> Result<JsonDate, JsonError> {
+    match clock {
+        ClockDate::Date { year, month, day } => Ok(JsonDate {
+            year: i16::try_from(year).map_err(|_| clock_out_of_range())?,
+            month,
+            day,
+        }),
+        ClockDate::NoDate => Err(JsonError::internal("the query clock holds no date")),
+        ClockDate::OutOfRange => Err(clock_out_of_range()),
+    }
+}
+
+fn clock_out_of_range() -> JsonError {
+    JsonError::internal("the query clock's date is out of range")
+}
+
 /// The clauses of `JSON_VALUE` the operator reads. A `DEFAULT` is the engine's: the outcome says when to use it.
 /// EXPERIMENTAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1000,6 +1040,34 @@ mod tests {
         assert_eq!(offset_in(&outer[1..], &outer[..2]), None);
         assert_eq!(offset_in(&outer[..2], &outer[1..3]), None);
         assert_eq!(offset_in(&outer, &outer[2..2]), None);
+    }
+
+    #[test]
+    fn today_utc_checks_the_clock() {
+        let date = today_utc(ClockDate::Date {
+            year: 2024,
+            month: 3,
+            day: 16,
+        })
+        .expect("a date");
+        assert_eq!((date.year, date.month, date.day), (2024, 3, 16));
+        for (clock, message) in [
+            (ClockDate::NoDate, "the query clock holds no date"),
+            (
+                ClockDate::OutOfRange,
+                "the query clock's date is out of range",
+            ),
+            (
+                ClockDate::Date {
+                    year: 40_000,
+                    month: 1,
+                    day: 1,
+                },
+                "the query clock's date is out of range",
+            ),
+        ] {
+            assert_eq!(today_utc(clock), Err(JsonError::internal(message)));
+        }
     }
 
     const TODAY: JsonDate = JsonDate {
