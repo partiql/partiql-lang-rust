@@ -762,6 +762,7 @@ impl<'q> Emitter<'q> {
                 expr,
                 coercion,
                 assert_collection,
+                borrow,
             } => {
                 self.emit_expr(expr, *src)?;
                 if *assert_collection {
@@ -774,6 +775,7 @@ impl<'q> Emitter<'q> {
                     src: *src,
                     cursor_id,
                     coercion: *coercion,
+                    borrow: *borrow,
                 });
             }
         }

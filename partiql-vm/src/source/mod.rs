@@ -26,6 +26,7 @@ use std::sync::Arc;
 pub(crate) enum DataSourceImpl {
     Catalog(Box<dyn DataSource>),
     Inline(InlineDataSource),
+    Borrowed(BorrowedSource),
 }
 
 impl DataSourceImpl {
@@ -33,6 +34,7 @@ impl DataSourceImpl {
         match self {
             DataSourceImpl::Catalog(ds) => ds.open(),
             DataSourceImpl::Inline(ds) => ds.open(),
+            DataSourceImpl::Borrowed(ds) => ds.open(),
         }
     }
 
@@ -40,6 +42,7 @@ impl DataSourceImpl {
         match self {
             DataSourceImpl::Catalog(ds) => ds.next_row(writer),
             DataSourceImpl::Inline(ds) => ds.next_row(writer),
+            DataSourceImpl::Borrowed(ds) => ds.next_row(writer),
         }
     }
 
@@ -47,7 +50,38 @@ impl DataSourceImpl {
         match self {
             DataSourceImpl::Catalog(ds) => ds.close(),
             DataSourceImpl::Inline(ds) => ds.close(),
+            DataSourceImpl::Borrowed(_) => Ok(()),
         }
+    }
+}
+
+/// Data source over values a bank of the VM holds for as long as the cursor reads them, such
+/// as a graph match's rows: each row is its value, with no copy.
+pub(crate) struct BorrowedSource {
+    values: &'static [ValueRef<'static>],
+    position: usize,
+}
+
+impl BorrowedSource {
+    pub(crate) fn new(values: &'static [ValueRef<'static>]) -> Self {
+        BorrowedSource {
+            values,
+            position: 0,
+        }
+    }
+
+    fn open(&mut self) -> Result<()> {
+        self.position = 0;
+        Ok(())
+    }
+
+    fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> Result<bool> {
+        let Some(value) = self.values.get(self.position) else {
+            return Ok(false);
+        };
+        self.position += 1;
+        writer.regs[0] = *value;
+        Ok(true)
     }
 }
 

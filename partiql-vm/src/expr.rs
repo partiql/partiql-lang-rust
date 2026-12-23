@@ -450,6 +450,9 @@ pub enum Inst {
         src: u16,
         cursor_id: u16,
         coercion: Coercion,
+        /// The collection is a graph match's rows, which stay in the match's bank until the
+        /// match runs again, so the cursor reads them in place rather than copying them.
+        borrow: bool,
     },
     /// Create a table function cursor from evaluated arguments in registers.
     ///

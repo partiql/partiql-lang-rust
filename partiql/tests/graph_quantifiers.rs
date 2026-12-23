@@ -169,10 +169,15 @@ fn rows(graph: &Value, query: &str, strict: bool) -> Vec<Value> {
     };
     let ctx = BasicContext::new(tuple![("g", graph.clone())].into(), sys)
         .with_max_graph_bindings(usize::MAX);
-    let result = plan
-        .execute(&ctx)
-        .unwrap_or_else(|e| panic!("`{query}`: {:?}", e.errors));
-    vm_runner::same_rows::<()>(graph, strict, usize::MAX, query, Ok(&result.result));
+    let result = vm_runner::checked(
+        graph,
+        strict,
+        usize::MAX,
+        query,
+        || plan.execute(&ctx),
+        |r| &r.result,
+    )
+    .unwrap_or_else(|e| panic!("`{query}`: {:?}", e.errors));
     sorted(result.result)
 }
 

@@ -31,10 +31,27 @@ pub struct VmRun {
 /// Runs `query` with `graph` bound to `g`, in strict or permissive mode, under `limit` units
 /// of graph work. A query that does not compile is an error too.
 pub fn run_vm(graph: &Value, strict: bool, limit: usize, query: &str) -> VmRun {
-    let fail = |e: String| VmRun {
-        result: Err(e),
-        used: 0,
-    };
+    let mut rows = vec![];
+    let (outcome, used) = run_vm_rows(graph, strict, limit, query, &mut |row| rows.push(row));
+    let result = outcome.map(|shape| match shape {
+        Shape::Bag(_) => Value::from(Bag::from(rows)),
+        Shape::List(_) => Value::from(List::from(rows)),
+        Shape::Single(_) => rows.into_iter().next().unwrap_or(Value::Missing),
+    });
+    VmRun { result, used }
+}
+
+/// Runs `query` as [`run_vm`] does, and passes each row to `each` as it comes, so no second
+/// copy of a large result is built. Gives the result's shape, or the first error, and the
+/// graph work.
+pub fn run_vm_rows(
+    graph: &Value,
+    strict: bool,
+    limit: usize,
+    query: &str,
+    each: &mut dyn FnMut(Value),
+) -> (Result<Shape, String>, usize) {
+    let fail = |e: String| (Err(e), 0);
 
     let mut catalog = PartiqlCatalog::default();
     let mut shapes = PartiqlShapeBuilder::default();
@@ -90,11 +107,10 @@ pub fn run_vm(graph: &Value, strict: bool, limit: usize, query: &str) -> VmRun {
     };
     let shape = vm.shape().clone();
     let ExecutionResult::Query(iter) = vm.execute().expect("execute");
-    let mut rows = vec![];
     let mut error = None;
     for row in iter {
         match row {
-            Ok(row) => rows.push(row_to_value(&row, &shape)),
+            Ok(row) => each(row_to_value(&row, &shape)),
             Err(e) => {
                 error = Some(e.to_string());
                 break;
@@ -103,39 +119,108 @@ pub fn run_vm(graph: &Value, strict: bool, limit: usize, query: &str) -> VmRun {
     }
     let result = match error {
         Some(e) => Err(e),
-        None => Ok(match &shape {
-            Shape::Bag(_) => Value::from(Bag::from(rows)),
-            Shape::List(_) => Value::from(List::from(rows)),
-            Shape::Single(_) => rows.into_iter().next().unwrap_or(Value::Missing),
-        }),
+        None => Ok(shape),
     };
-    VmRun {
-        result,
-        used: vm.graph_work_used(),
-    }
+    (result, vm.graph_work_used())
 }
 
-/// Checks that the VM gives `eval`'s rows for `query`, or fails when `eval` failed. Bags are
-/// equal whatever their order.
+/// Runs `query` on the VM, then `eval` (its run on `partiql-eval`), and checks that the VM
+/// gives the rows `rows` reads from `eval`'s result, or fails when `eval` failed. Gives
+/// `eval`'s result.
+///
+/// The VM runs first and keeps only a 64-bit hash of each row, so a test whose results are
+/// large holds one engine's rows at a time, not both. Bags are equal whatever their order, and
+/// equal values have equal hashes (`Value`'s `Hash` agrees with its `Eq`).
 #[track_caller]
-pub fn same_rows<E: std::fmt::Debug>(
+pub fn checked<R, E: std::fmt::Debug>(
     graph: &Value,
     strict: bool,
     limit: usize,
     query: &str,
-    eval: Result<&Value, E>,
-) {
-    let vm = run_vm(graph, strict, limit, query).result;
-    match (eval, &vm) {
-        (Ok(e), Ok(v)) => assert_eq!(
-            e, v,
-            "the VM's rows differ for `{query}` (strict: {strict})"
-        ),
+    eval: impl FnOnce() -> Result<R, E>,
+    rows: impl Fn(&R) -> &Value,
+) -> Result<R, E> {
+    let mut vm_rows = vec![];
+    let (vm, _) = run_vm_rows(graph, strict, limit, query, &mut |row| {
+        vm_rows.push(hash(&row))
+    });
+    let result = eval();
+    match (&result, vm) {
+        (Ok(result), Ok(shape)) => {
+            let value = rows(result);
+            let mut eval_rows: Vec<u64> = match value {
+                Value::Bag(bag) => bag.iter().map(hash).collect(),
+                Value::List(list) => list.iter().map(hash).collect(),
+                other => vec![hash(other)],
+            };
+            if !matches!(shape, Shape::List(_)) {
+                eval_rows.sort_unstable();
+                vm_rows.sort_unstable();
+            }
+            if eval_rows != vm_rows {
+                // Only when they differ: run the VM again, keeping its rows, to show them
+                let vm = run_vm(graph, strict, limit, query).result;
+                panic!(
+                    "the VM's rows differ for `{query}` (strict: {strict}): {}",
+                    row_diff(value, vm.as_ref().ok())
+                );
+            }
+        }
         (Err(_), Err(_)) => {}
-        (eval, vm) => {
-            panic!("the engines disagree on `{query}` (strict: {strict}): eval {eval:?}, VM {vm:?}")
+        (Ok(_), Err(e)) => panic!(
+            "the engines disagree on `{query}` (strict: {strict}): partiql-eval succeeds, VM {e}"
+        ),
+        (Err(e), Ok(_)) => {
+            panic!("the engines disagree on `{query}` (strict: {strict}): eval {e:?}, VM succeeds")
         }
     }
+    result
+}
+
+/// What differs between `eval`'s rows and the VM's: their counts, and the first row of each
+/// that the other does not have.
+fn row_diff(eval: &Value, vm: Option<&Value>) -> String {
+    let rows = |v: &Value| -> Vec<Value> {
+        match v {
+            Value::Bag(bag) => bag.iter().cloned().collect(),
+            Value::List(list) => list.iter().cloned().collect(),
+            other => vec![other.clone()],
+        }
+    };
+    let Some(vm) = vm else {
+        return "the VM failed when run again".to_string();
+    };
+    let (mut eval, mut vm) = (rows(eval), rows(vm));
+    let counts = (eval.len(), vm.len());
+    eval.sort();
+    vm.sort();
+    let only = |a: &[Value], b: &[Value]| {
+        let mut b = b.to_vec();
+        a.iter()
+            .find(|row| match b.iter().position(|other| other == *row) {
+                Some(i) => {
+                    b.swap_remove(i);
+                    false
+                }
+                None => true,
+            })
+            .cloned()
+    };
+    format!(
+        "partiql-eval gives {} rows and the VM {}; first row only partiql-eval gives: {:?}; first row only the VM gives: {:?}",
+        counts.0,
+        counts.1,
+        only(&eval, &vm),
+        only(&vm, &eval)
+    )
+}
+
+/// A hash of `value`, the same for equal values.
+fn hash(value: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// A catalog with one object, `g`.

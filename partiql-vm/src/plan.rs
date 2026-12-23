@@ -10,7 +10,7 @@ use crate::error::{EngineError, Result};
 use crate::expr::{AggFunc, Coercion, Inst, Program};
 use crate::hash_table::HashTable;
 use crate::source::RegisterWriter;
-use crate::source::{DataSourceImpl, InlineDataSource, ScanLayout};
+use crate::source::{BorrowedSource, DataSourceImpl, InlineDataSource, ScanLayout};
 use crate::value::{value_ref_to_owned, variant, RegisterReader, Shape, ValueOwned, ValueRef};
 use graph_run::{as_static, GraphFrame};
 use partiql_graph::GraphWork;
@@ -925,6 +925,7 @@ impl<'vm> QueryIterator<'vm> {
                     src,
                     cursor_id,
                     coercion,
+                    borrow,
                 } => {
                     // An Ion list literal is scanned element by element
                     let collection = match variant::lower(regs[*src as usize], &banks[1]) {
@@ -933,6 +934,20 @@ impl<'vm> QueryIterator<'vm> {
                     };
                     self.vm.positions[*cursor_id as usize].ordered =
                         matches!(collection, ValueRef::List(_));
+                    if let (true, ValueRef::Bag(items) | ValueRef::List(items)) =
+                        (*borrow, collection)
+                    {
+                        // SAFETY: a graph match's rows live in its own bank, which is reset
+                        // only when the match runs again, after this cursor is done with them
+                        let items = unsafe {
+                            std::mem::transmute::<&[ValueRef<'_>], &'static [ValueRef<'static>]>(
+                                items,
+                            )
+                        };
+                        self.vm.cursors[*cursor_id as usize] =
+                            Some(DataSourceImpl::Borrowed(BorrowedSource::new(items)));
+                        continue;
+                    }
                     let values = match (collection, coercion) {
                         (ValueRef::Bag(items) | ValueRef::List(items), _) => {
                             items.iter().map(|item| value_ref_to_owned(*item)).collect()

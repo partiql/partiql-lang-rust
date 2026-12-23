@@ -72,12 +72,18 @@ fn run(mode: EvaluationMode, query: &str, limit: usize) -> Result<Value, Vec<Str
     };
     let ctx =
         BasicContext::new(tuple![("g", people_graph())].into(), sys).with_max_graph_bindings(limit);
-    let result = plan
-        .execute(&ctx)
-        .map(|r| sorted(r.result))
-        .map_err(|e| messages(&e.errors));
-    vm_runner::same_rows(&people_graph(), strict, limit, query, result.as_ref());
-    result
+    vm_runner::checked(
+        &people_graph(),
+        strict,
+        limit,
+        query,
+        || {
+            plan.execute(&ctx)
+                .map(|r| sorted(r.result))
+                .map_err(|e| messages(&e.errors))
+        },
+        |v| v,
+    )
 }
 
 /// The message of each error.

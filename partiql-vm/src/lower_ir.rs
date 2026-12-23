@@ -193,6 +193,8 @@ pub(crate) enum Open {
         coercion: Coercion,
         /// Strict mode: fail unless `src` holds a collection.
         assert_collection: bool,
+        /// `expr` is a graph match, whose rows the cursor reads in place.
+        borrow: bool,
     },
 }
 
@@ -920,6 +922,7 @@ impl<'a> Lowerer<'a> {
                     expr,
                     coercion: Coercion::SetOp,
                     assert_collection: self.mode == EvaluationMode::Strict,
+                    borrow: false,
                 },
                 window: row..row + 1,
                 whole_row: true,
@@ -1142,6 +1145,7 @@ impl<'a> Lowerer<'a> {
                 },
                 coercion: Coercion::From,
                 assert_collection: self.mode == EvaluationMode::Strict,
+                borrow: !unbound && matches!(scan_expr, ValueExpr::GraphMatch(_)),
             },
         })
     }
