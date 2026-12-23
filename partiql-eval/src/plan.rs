@@ -510,9 +510,15 @@ impl<'c> EvaluatorPlanner<'c> {
                     BagOperator::Union => self.err_nyi("BagOperator::Union"),
                     BagOperator::Intersect => self.err_nyi("BagOperator::Intersect"),
                     BagOperator::Except => self.err_nyi("BagOperator::Except"),
-                    BagOperator::OuterUnion => Box::new(EvalOuterUnion::new(setq)),
-                    BagOperator::OuterIntersect => Box::new(EvalOuterIntersect::new(setq)),
-                    BagOperator::OuterExcept => Box::new(EvalOuterExcept::new(setq)),
+                    BagOperator::OuterUnion => {
+                        Box::new(EvalOuterUnion::new(setq).with_strict(STRICT))
+                    }
+                    BagOperator::OuterIntersect => {
+                        Box::new(EvalOuterIntersect::new(setq).with_strict(STRICT))
+                    }
+                    BagOperator::OuterExcept => {
+                        Box::new(EvalOuterExcept::new(setq).with_strict(STRICT))
+                    }
                     _ => self.err_nyi("bag operator"),
                 }
             }
@@ -1012,6 +1018,7 @@ impl<'c> EvaluatorPlanner<'c> {
                         expr: self.plan_value::<{ STRICT }>(c.expr.as_ref()),
                         as_type: c.as_type.clone(),
                         strict: STRICT,
+                        json_input: c.json_input,
                     }) as Box<dyn EvalExpr>),
                 )
             }

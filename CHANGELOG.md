@@ -106,6 +106,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-eval, partiql-vm (EXPERIMENTAL): `FROM` and set-operation operands iterate an SQL/JSON array, one row of type JSON per element, with `AT` from 0.
+- partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a path step, `UNPIVOT` and `SELECT x.*` on a value of type JSON are FEATURE_NOT_SUPPORTED, as in partiql-lang-kotlin 1.9.0. `CAST` from JSON is UNDEFINED_CAST, and `||` and `IN` on JSON are FUNCTION_TYPE_MISMATCH.
+- partiql-json, partiql-logical (EXPERIMENTAL): `feature` names those refusals, `JsonError` has `UndefinedCast` and `UndefinedFunction`, and `CastExpr::json_input` marks a cast of known type JSON.
 - pqlite: `--max-graph-nodes`, `--max-graph-edges` and `--max-graph-bytes` cap a graph when it is stored. `--max-graph-bindings` and `--max-query-budget` set the graph work budget and its cap, and `.budget` changes it in the REPL ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - partiql-value (EXPERIMENTAL): `SimpleGraph::derived` keeps one value per type that a caller derives from a graph value ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
 - partiql-logical-planner, partiql-logical: plan path search prefixes such as `ANY SHORTEST` as `PathPatternMatch::Selective`. `KEEP` and explicit `ALL` with a path mode run too ([#917](https://github.com/partiql/partiql-lang-rust/pull/917)).

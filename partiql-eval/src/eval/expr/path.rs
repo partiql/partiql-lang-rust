@@ -1,8 +1,9 @@
 pub use core::borrow::Borrow;
 
 use crate::error::EvaluationError;
-use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
+use crate::eval::expr::{refuse_json, value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::EvalContext;
+use partiql_json::feature;
 
 use partiql_value::Value::Missing;
 use partiql_value::{BindingsName, Value};
@@ -258,7 +259,8 @@ impl BindEvalExpr for EvalPath {
 /// specification's type checking mode requires for path navigation on wrongly typed data: a key
 /// step on a tuple without the attribute or on a value that is not a tuple, and an index step
 /// out of range or on a value that is not an array. A step on `NULL` gives `MISSING` with no
-/// error in either mode, so a `NULL`-padded outer join variable reads as before.
+/// error in either mode, so a `NULL`-padded outer join variable reads as before. A step on a value of type JSON
+/// is a fatal FEATURE_NOT_SUPPORTED in both modes, as in PLK 1.9.0.
 pub(crate) struct BoundEvalPath<const STRICT: bool> {
     expr: Box<dyn EvalExpr>,
     components: Vec<EvalPathComponent>,
@@ -286,6 +288,13 @@ impl<const STRICT: bool> EvalExpr for BoundEvalPath<STRICT> {
     {
         let mut value = self.expr.evaluate(bindings, ctx);
         for step in &self.components {
+            // A path step on a value of type JSON is SQL:2023's simplified accessor (§6.36), which PLK 1.9.0
+            // doesn't implement. It refuses the step with FEATURE_NOT_SUPPORTED in both modes, rather than give a
+            // result the RFC doesn't give (`JsonValues.rejectPathStep`), and so does this engine.
+            if matches!(value.as_ref(), Value::Json(_)) {
+                refuse_json(ctx, feature::PATH_STEP);
+                return Cow::Owned(Value::Missing);
+            }
             // Only the STRICT error reads these, so PERMISSIVE mode skips them.
             let (null_base, base_type) = if STRICT {
                 let base = value.as_ref();

@@ -472,6 +472,43 @@ impl EvalExpr for EvalJsonOp {
     }
 }
 
+/// Records PLK 1.9.0's refusal of `feature` on a value of type JSON, one of [`partiql_json::feature`]: a fatal
+/// FEATURE_NOT_SUPPORTED, in both modes. After a fatal error the query stops at the end of the operator, so a
+/// refusal on every row of a large input records only the first.
+pub(crate) fn refuse_json(ctx: &dyn EvalContext, feature: &'static str) {
+    if !ctx.has_fatal_error() {
+        ctx.add_error(EvaluationError::Json(JsonError::not_supported(feature)));
+    }
+}
+
+/// The elements of `value` if it is an SQL/JSON array, each a value of type JSON that shares the array's tape, or
+/// `None` for any other value. `FROM` and a set operation's operand iterate an SQL/JSON array, one row per element
+/// (the RFC's "`FROM`: iterating an SQL/JSON array", PLK's `JsonValues.isArray`).
+pub(crate) fn json_array_elements(value: &Value) -> Option<Vec<Value>> {
+    let Value::Json(item) = value else {
+        return None;
+    };
+    if !item.view().is_array() {
+        return None;
+    }
+    Some(
+        item.view()
+            .elements()
+            .map(|element| match item.sub_item(element) {
+                Some(sub) => Value::from(sub),
+                // Not reached: an element is a node of the array's own tape. Copy it rather than fail.
+                None => {
+                    let mut b = JsonBuilder::new();
+                    match b.item(element).and_then(|()| b.finish()) {
+                        Ok(copy) => Value::from(copy),
+                        Err(_) => Value::Missing,
+                    }
+                }
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

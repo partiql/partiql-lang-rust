@@ -17,13 +17,14 @@ mod tests;
 use partiql_ast::ast::{
     self, BagOperator, CaseSensitivity, Expr, FromLet, FromLetKind, FromSource, GroupByExpr,
     GroupingStrategy, Join, JoinKind, JoinSpec, LimitOffsetClause, NullOrderingSpec, OrderByExpr,
-    OrderingSpec, ProjectItem, Projection, ProjectionKind, Query, QuerySet, Select, SetQuantifier,
-    SymbolPrimitive,
+    OrderingSpec, PathStep, ProjectItem, Projection, ProjectionKind, Query, QuerySet, Select,
+    SetQuantifier, SymbolPrimitive,
 };
 use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_ast_passes::graph::GraphForm;
 use partiql_catalog::catalog::SharedCatalog;
 use partiql_common::node::NodeId;
+use partiql_json::feature;
 use partiql_logical as logical;
 use partiql_logical::{
     AggregateExpression, BindingsOp, LogicalPlan, OpId, PathComponent, ProjectAllMode,
@@ -395,6 +396,15 @@ impl<'a> Lowerer<'a> {
             as_key: as_key.value.clone(),
             at_key: from_let.at_alias.as_ref().map(|at| at.value.clone()),
         };
+        // `UNPIVOT` of a value lowering knows has type JSON is a compile error, as in PLK 1.9.0
+        // (`PlanTyper.kt:689-695`): the RFC doesn't specify it.
+        let expr = if from_let.kind == FromLetKind::Unpivot && json::is_known_json(&expr) {
+            self.errors
+                .push(json::refuse_known_json("UNPIVOT", feature::UNPIVOT));
+            ValueExpr::Lit(Box::new(logical::Lit::Missing))
+        } else {
+            expr
+        };
         let (op, mode) = match from_let.kind {
             FromLetKind::Scan | FromLetKind::GraphTable => {
                 (BindingsOp::Scan(scan(expr)), ProjectAllMode::Unwrap)
@@ -530,7 +540,23 @@ impl<'a> Lowerer<'a> {
                         return Err(nyi("SELECT <expr>.*"));
                     };
                     // A SELECT-list item is a single-value context (spec section 9.1).
-                    let expr = self.lower_expr(&item.expr, cx.coerce(true))?;
+                    let expr = match &*item.expr {
+                        // `SELECT x.*` parses as a path with one `.*` step. On a value lowering knows has
+                        // type JSON it is a compile error, as in PLK 1.9.0 (`PlanTyper.kt:1931`). Any other
+                        // `x.*` has no lowering yet.
+                        Expr::Path(path)
+                            if matches!(path.node.steps.as_slice(), [PathStep::PathUnpivot]) =>
+                        {
+                            let root = self.lower_expr(&path.node.root, cx.coerce(true))?;
+                            if !json::is_known_json(&root) {
+                                return Err(nyi("PathStep::PathUnpivot"));
+                            }
+                            self.errors
+                                .push(json::refuse_known_json("SELECT x.*", feature::SELECT_STAR));
+                            ValueExpr::Lit(Box::new(logical::Lit::Missing))
+                        }
+                        expr => self.lower_expr(expr, cx.coerce(true))?,
+                    };
                     let alias = item
                         .as_alias
                         .clone()

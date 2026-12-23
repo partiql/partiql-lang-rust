@@ -16,7 +16,7 @@ use crate::value::{value_ref_to_owned, variant, RegisterReader, Shape, ValueOwne
 use partiql_json::ops::{ClockDate, OpCx, UNUSED_DATE};
 use partiql_json::path::PathLimits;
 use partiql_json::JsonError;
-use partiql_json_item::JsonDate;
+use partiql_json_item::{JsonDate, JsonView};
 
 /// Unique identifier for a scan operation within a compiled plan.
 ///
@@ -855,7 +855,16 @@ impl<'vm> QueryIterator<'vm> {
                         Ok(value) => value,
                         Err(e) => return Some(Err(e)),
                     };
-                    if !matches!(value, ValueRef::Bag(_) | ValueRef::List(_)) {
+                    // An SQL/JSON array is a collection here, since `FROM` and a set operation iterate it. Any
+                    // other value of type JSON is TYPE_UNEXPECTED, PLK's code, not a strict mode violation.
+                    if let ValueRef::Json(node) = value {
+                        if !JsonView::from_trusted(node).is_array() {
+                            return Some(Err(EngineError::Json(JsonError::type_unexpected(
+                                "JSON",
+                                &["BAG", "ARRAY"],
+                            ))));
+                        }
+                    } else if !matches!(value, ValueRef::Bag(_) | ValueRef::List(_)) {
                         let message = match coercion {
                             Coercion::From => "FROM clause requires collection value",
                             Coercion::SetOp => {
@@ -876,6 +885,17 @@ impl<'vm> QueryIterator<'vm> {
                         Ok(collection) => collection,
                         Err(e) => return Some(Err(e)),
                     };
+                    // An SQL/JSON array gives one row per element, with `AT` from 0, as in PLK. The VM copies the
+                    // array once, and each row is a sub-slice of that copy.
+                    if let ValueRef::Json(node) = collection {
+                        if JsonView::from_trusted(node).is_array() {
+                            self.vm.positions[*cursor_id as usize].ordered = true;
+                            self.vm.cursors[*cursor_id as usize] = Some(DataSourceImpl::Inline(
+                                InlineDataSource::json_array(node.into()),
+                            ));
+                            continue;
+                        }
+                    }
                     self.vm.positions[*cursor_id as usize].ordered =
                         matches!(collection, ValueRef::List(_));
                     let values = match (collection, coercion) {

@@ -68,6 +68,7 @@ serde_json = { version = "1", optional = true }
 # Backs the `eval_vm` feature; lives in tests/support/eval_vm.rs. partiql-vm is unpublished,
 # so it must stay a dev-dependency to keep this crate publishable.
 partiql-vm = { path = "../partiql-vm" }
+partiql-json = { path = "../partiql-json", version = "0.15.*" }
 
 [features]
 default = ["base"]
