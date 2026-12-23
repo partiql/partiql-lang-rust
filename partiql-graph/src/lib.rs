@@ -15,6 +15,7 @@ pub mod evaluator;
 pub mod host;
 pub mod kernel;
 pub mod lower;
+pub mod materialize;
 pub mod plan;
 pub mod reach;
 pub mod result;

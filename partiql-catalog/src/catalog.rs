@@ -69,6 +69,14 @@ pub trait ReadOnlyCatalog: Debug {
         }
     }
 
+    /// Whether `name`, as a query writes it, names a property graph of the catalog, which a graph
+    /// match (`GRAPH_TABLE (g MATCH ...)`) can read. A property graph is no table, so
+    /// [`ReadOnlyCatalog::resolve_binding_type`] does not find it. The default is no; a catalog
+    /// that wraps another forwards this.
+    fn is_property_graph(&self, _name: &BindingsName<'_>) -> bool {
+        false
+    }
+
     /// The name the type entry `id` was registered under, exactly as registered, if the catalog
     /// knows it. A lookup that ignores case finds an entry by any spelling; this gives the one
     /// canonical spelling. The default is `None`, for catalogs that cannot report it. Ids are
