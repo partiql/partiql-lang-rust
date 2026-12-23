@@ -253,8 +253,8 @@ fn tables_of(def: &PropertyGraphDef) -> Result<Vec<String>> {
 
 /// The most levels that `text` can nest: for each open bracket, the tokens since the last comma
 /// that separates siblings. In a query's FROM and set operations a comma does not, since
-/// `FROM a, b, c` nests one join in the next. A name, a literal and a path step nest nothing, so
-/// they do not count, but each bracket in an Ion literal does. The result is an upper bound that
+/// `FROM a, b, c` nests one join in the next. A name and a literal nest nothing, so they do
+/// not count, but each bracket in an Ion literal does. The result is an upper bound that
 /// needs no tree.
 fn nested_tokens(text: &str) -> usize {
     /// The tokens of one open bracket.
@@ -320,8 +320,7 @@ fn nested_tokens(text: &str) -> usize {
             | Token::Int(_)
             | Token::Real(_)
             | Token::ExpReal(_)
-            | Token::String(_)
-            | Token::Period => 0,
+            | Token::String(_) => 0,
             Token::EmbeddedDoc(ion) => ion.matches(['[', '(', '{']).count(),
             _ => 1,
         };
@@ -332,8 +331,8 @@ fn nested_tokens(text: &str) -> usize {
     most
 }
 
-/// About the most bytes that the expressions of the definition `text` can build for one row, when
-/// no row of its tables has more than `row` bytes. Each bracket can be a call that copies its
+/// A rough estimate of the bytes that the expressions of the definition `text` build for one row
+/// with `||`, function calls and `CHAR(n)`, when no row of its tables has more than `row` bytes. Each bracket can be a call that copies its
 /// input. A chain of `||` copies what it has so far once for each operator, and a cast to
 /// `CHAR(n)` pads.
 fn built_bytes(text: &str, row: usize) -> usize {
@@ -817,7 +816,7 @@ mod tests {
 
     #[test]
     fn nesting_is_bounded_by_tokens() {
-        assert_eq!(nested_tokens("a.b.c, 'x', 1.5"), 0);
+        assert_eq!(nested_tokens("a.b.c, 'x', 1.5"), 2);
         assert_eq!(nested_tokens("f(a, [b, c], d)"), 2);
         assert_eq!(nested_tokens("(((a)))"), 3);
         assert_eq!(nested_tokens("[1, [1, [1, [1]]]]"), 4);
@@ -854,7 +853,7 @@ mod tests {
             let query = |query: &str| {
                 format!("CREATE PROPERTY GRAPH g VERTEX TABLES (({query}) AS v KEY (id))")
             };
-            let forms: [(&str, &str, &str, bool); 10] = [
+            let forms: [(&str, &str, &str, bool); 11] = [
                 ("[", "1", "]", false),
                 ("`", "1", "`", false),
                 ("NOT ", "true", "", false),
@@ -863,6 +862,7 @@ mod tests {
                 ("'a' || ", "'a'", "", false),
                 ("(", "1", " IS NULL)", false),
                 ("CAST(", "1", " AS INT)", false),
+                ("", "id", ".a", false),
                 ("COALESCE(", "1", ", 2)", false),
                 ("t AS a, ", "t AS b", "", true),
             ];

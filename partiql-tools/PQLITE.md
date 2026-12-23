@@ -340,15 +340,17 @@ of each table read, one per row each time an element table's query reads it, one
 that `EXCEPT` leaves out, and one per full 64 bytes of an element's text. Nothing is kept between statements,
 so each statement pays for its own build. The largest
 row a definition's expressions could build, by a rough estimate from its text and its tables'
-largest row, must fit 64 bytes for each unit left. The budget does not bound the time or memory of
-an element table that is a query, beyond the rows it reads from tables. For example, a query can
-join a row's nested lists with each other and sort the result. Read `_property_graphs` before you
+largest row, must fit 64 bytes for each unit left. The estimate leaves out some
+functions, such as a `JSON_QUERY` whose path repeats a subscript many times. The budget does not
+bound the time or memory that property expressions and element table queries use beyond that and the
+rows they read from tables. For example, a query can join a row's nested lists with each other and
+sort the result. Read `_property_graphs` before you
 use a graph in a file from someone you do not trust.
 
 A definition has at most 1,024 element tables, and each of those at most 1,024 labels, key columns,
 and properties and `EXCEPT` columns of all its labels together. It may nest at most 128 levels.
 Each operator, keyword and bracket counts as a level until its bracket closes or a comma ends its
-list item. From its FROM on, a query counts as one item, so about 60 conditions in one WHERE reach
+list item. From its FROM on, a query counts as one item, so about 40 conditions in one WHERE reach
 the limit.
 
 The definitions are in the read-only system table `_property_graphs`. The first property graph
