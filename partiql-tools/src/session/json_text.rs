@@ -12,8 +12,10 @@
 //!   the microsecond, and the item keeps nanoseconds, as PLK's does.
 //! - An array or object that holds a datetime has no query form in 1.9.0, since the
 //!   constructors PLK prints don't exist yet (PLK #2071). It prints in its `$json` Ion form
-//!   between backticks, as PartiQL marks Ion: `` `$json::{d:$date::{year:2024,month:1,day:1}}` ``.
-//!   pqlite's Ion input (`read()` and the other table functions) reads that form back.
+//!   between backticks, as PartiQL marks Ion: `` `$json::{d:$date::{year:2024,month:1,day:1}}` ``,
+//!   with each backtick in it written `\x60`, so it can't end the literal. pqlite's Ion input
+//!   (`read()` and the other table functions) reads that form back. Run as a query, it is an Ion
+//!   literal, not a value of type JSON.
 //!
 //! The writers keep their own stacks, so an item 255 levels deep costs no call stack.
 
@@ -95,11 +97,23 @@ pub(crate) fn json_text_form(item: &JsonItem) -> Result<String, RowConvertError>
             "JSON_QUERY(JSON('{{}}'), 'lax $d' PASSING {literal} AS d)"
         ));
     }
+    // TODO: print `JSON_ARRAY` and `JSON_OBJECT` once PLR has them (PLK #2071), so this form
+    // also reads back as a query, not only through `read()` and friends
     let element = value_to_element(&Value::from(item.clone()))?;
     let ion = element
         .to_text(TextKind::Compact)
         .map_err(|e| RowConvertError(format!("write a value of type JSON as Ion: {e}")))?;
-    Ok(format!("`{}`", escape_control_chars_in_strings(&ion)))
+    Ok(format!(
+        "`{}`",
+        escape_backticks(&escape_control_chars_in_strings(&ion))
+    ))
+}
+
+/// Ion text with each backtick written as `\x60`, so the text can't end the backtick literal
+/// it is printed in. In Ion text a backtick can only be in a quoted string or symbol, where Ion
+/// reads `\x60` as the backtick.
+fn escape_backticks(ion: &str) -> String {
+    ion.replace('`', "\\x60")
 }
 
 /// Whether `item` holds a datetime scalar at any depth.
@@ -110,7 +124,7 @@ fn holds_datetime(item: JsonView<'_>) -> bool {
             JsonKind::Array => stack.extend(v.elements()),
             JsonKind::Object => stack.extend(v.members().map(|(_, m)| m)),
             _ => {
-                if v.scalar().is_some_and(|s| datetime_literal(s).is_some()) {
+                if v.scalar().is_some_and(is_datetime) {
                     return true;
                 }
             }
@@ -188,7 +202,7 @@ fn write_scalar(out: &mut String, s: JsonScalar<'_>) -> Result<(), RowConvertErr
         JsonScalar::Bool(v) => out.push_str(if v { "true" } else { "false" }),
         JsonScalar::Int(v) => out.push_str(&v.to_string()),
         JsonScalar::BigInt(v) => out.push_str(&v.to_string()),
-        JsonScalar::Decimal(d) => write_decimal(out, d),
+        JsonScalar::Decimal(d) => write_decimal(out, d)?,
         JsonScalar::Double(v) => out.push_str(&double_text(v)),
         _ => {
             return Err(RowConvertError(
@@ -223,7 +237,7 @@ fn write_string(out: &mut String, v: &str) {
 
 /// A DECIMAL in plain form, with every digit of its scale, as Java's `BigDecimal.toPlainString`:
 /// `10.50`, `0.005`, `-0.0`. The declared precision isn't printed, as in PLK.
-fn write_decimal(out: &mut String, d: JsonDecimal<'_>) {
+fn write_decimal(out: &mut String, d: JsonDecimal<'_>) -> Result<(), RowConvertError> {
     let (negative, digits, scale) = match d {
         JsonDecimal::Small {
             mantissa, scale, ..
@@ -235,7 +249,11 @@ fn write_decimal(out: &mut String, d: JsonDecimal<'_>) {
             ..
         } => (negative, digits.to_string(), scale),
         // A decimal form a later release adds
-        _ => (d.is_negative(), String::from("0"), 0),
+        _ => {
+            return Err(RowConvertError(
+                "a JSON text with a decimal of an unknown form".to_string(),
+            ))
+        }
     };
     if negative {
         out.push('-');
@@ -253,6 +271,7 @@ fn write_decimal(out: &mut String, d: JsonDecimal<'_>) {
         out.extend(std::iter::repeat_n('0', scale - digits.len()));
         out.push_str(&digits);
     }
+    Ok(())
 }
 
 /// A DOUBLE PRECISION as PLK's CLI writes it: Java's `Double.toString`, with `e0` added when it
@@ -302,6 +321,18 @@ fn datetime_literal(s: JsonScalar<'_>) -> Option<String> {
         ),
         _ => return None,
     })
+}
+
+/// Whether a scalar is a datetime.
+fn is_datetime(s: JsonScalar<'_>) -> bool {
+    matches!(
+        s,
+        JsonScalar::Date(_)
+            | JsonScalar::Time(_)
+            | JsonScalar::TimeTz(..)
+            | JsonScalar::Timestamp(..)
+            | JsonScalar::TimestampTz(..)
+    )
 }
 
 /// Whether a datetime scalar has a fraction of a second finer than microseconds. An item keeps

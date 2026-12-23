@@ -548,12 +548,23 @@ fn a_json_value_reads_on_its_own_inside_plain_ion() {
     reader.step_in().expect("step in");
     reader.next().expect("a");
     assert!(!is_json(&reader).expect("plain int"));
+    let err = decode_json(&mut reader).expect_err("not $json");
+    assert_eq!(
+        err.to_string(),
+        "Invalid $json value: the value is not annotated $json"
+    );
     reader.next().expect("j");
     assert!(is_json(&reader).expect("annotated"));
     let item = decode_json(&mut reader).expect("an item");
     assert_eq!(item, read("$json::{k: [1, null]}"));
     reader.next().expect("d");
     let err = is_json(&reader).expect_err("$json is not first");
+    assert!(
+        err.to_string()
+            .contains("$json must be the outermost annotation"),
+        "{err}"
+    );
+    let err = decode_json(&mut reader).expect_err("$json is not first");
     assert!(
         err.to_string()
             .contains("$json must be the outermost annotation"),

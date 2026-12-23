@@ -579,12 +579,18 @@ where
 /// Reads the `$json` value the reader is on as an SQL/JSON item, by the rules of PartiQL-encoded Ion,
 /// whatever the encoding of the values around it. EXPERIMENTAL.
 ///
-/// The rules and limits are those of [`IonDecoderBuilder`] in PartiQL-encoded mode: the builder's depth
-/// and size caps apply, and an invalid value is [`IonDecodeError::InvalidJson`].
+/// The rules are those of [`IonDecoderBuilder`] in PartiQL-encoded mode, and the item's own caps
+/// apply (`partiql_value::json::MAX_DEPTH` and `MAX_TAPE_BYTES`). A value that is not annotated
+/// `$json`, or is not a valid value of type JSON, is [`IonDecodeError::InvalidJson`].
 pub fn decode_json<R>(reader: &mut R) -> Result<JsonItem, IonDecodeError>
 where
     R: IonReader<Item = StreamItem, Symbol = Symbol>,
 {
+    if !json::has_json_annotation(reader)? {
+        return Err(IonDecodeError::InvalidJson(
+            "the value is not annotated $json".to_string(),
+        ));
+    }
     let item = reader.current();
     json::decode_json_item(reader, item)
 }

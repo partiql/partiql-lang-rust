@@ -15,7 +15,7 @@
 //! so the B+tree's lexicographic order matches numeric order.
 
 use partiql_graph::GraphWork;
-use partiql_json_item::{BuildError, JsonBuilder, JsonItem};
+use partiql_json_item::{JsonItem, JsonKind, JsonView, MAX_TAPE_BYTES, TAPE_VERSION};
 use partiql_vm::value::{FieldName, RegisterReader, RowShape, ValueType, ValueView};
 use std::cell::Cell;
 
@@ -48,12 +48,13 @@ pub const MAX_RECURSION_DEPTH: u32 = 128;
 /// A stored item also nests at most [`MAX_RECURSION_DEPTH`] arrays and objects, counted from
 /// the item's own root. Both caps are smaller than the item's own (`partiql_json_item::MAX_TAPE_BYTES`
 /// and `MAX_DEPTH`, 255), so a query can make an item that pqlite refuses to store, with an
-/// error that names the cap. The decoder takes items up to depth 255, so the encoder stays the
-/// stricter side.
+/// error that names the cap. The decoder takes items up to those caps of their own, so the
+/// encoder stays the stricter side.
 ///
 /// Why these caps: they are the ones pqlite's other stored values have (1 MiB for strings and
-/// bytes, 128 levels for containers). Only the encoder enforces them, so they can be raised
-/// later without breaking stored files.
+/// bytes, 128 levels for containers). Only the encoder enforces them, and the decoder takes any
+/// item up to the item's own caps, so they can be raised later without breaking stored files or
+/// needing a new schema version.
 pub const MAX_JSON_LEN: u32 = MAX_BYTES_LEN;
 
 /// Cap on List/Bag element count to bound work when decoding a
@@ -616,34 +617,54 @@ pub(crate) fn write_value_from_view(
 
 /// Write a value of type JSON within the stored caps, [`MAX_JSON_LEN`] and
 /// [`MAX_RECURSION_DEPTH`]. The item's depth is its own: it does not add to the depth of the row
-/// around it, since the decoder reads the tape without recursing.
+/// around it, since the decoder reads the tape without recursing. The caps are checked on the
+/// item in place, and its node is copied into the row once.
 fn write_json(
     item: &JsonItem,
     field_name: Option<&str>,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializeError> {
-    // The builder checks both caps as it copies the item
-    let mut builder = JsonBuilder::with_limits(MAX_JSON_LEN as usize, MAX_RECURSION_DEPTH as usize);
-    builder.item(item.view()).map_err(|e| {
-        let why = match e {
-            BuildError::Depth { max } => {
-                format!("its arrays and objects nest more than {max} levels deep")
-            }
-            BuildError::TapeSize { max } => format!("it takes more than {max} bytes"),
-            e => e.to_string(),
-        };
+    let refuse = |why: String| {
         SerializeError::Unsupported(format!(
             "{}: a value of type JSON cannot be stored: {why}",
             location(field_name)
         ))
-    })?;
-    let stored = item.to_stored();
+    };
+    let view = item.view();
+    let node = view.as_bytes();
+    // The stored tape is the version byte and the node
+    if node.len() + 1 > MAX_JSON_LEN as usize {
+        return Err(refuse(format!("it takes more than {MAX_JSON_LEN} bytes")));
+    }
+    if json_depth(view) > MAX_RECURSION_DEPTH as usize {
+        return Err(refuse(format!(
+            "its arrays and objects nest more than {MAX_RECURSION_DEPTH} levels deep"
+        )));
+    }
     needs_schema(JSON_SCHEMA_VERSION);
     buf.push(TAG_JSON);
-    // Safe: the builder bounded the tape to MAX_JSON_LEN (u32).
-    buf.extend_from_slice(&(stored.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&stored);
+    // Safe: the check above bounds the tape to MAX_JSON_LEN (u32).
+    buf.extend_from_slice(&((node.len() + 1) as u32).to_le_bytes());
+    buf.push(TAPE_VERSION);
+    buf.extend_from_slice(node);
     Ok(())
+}
+
+/// How many arrays and objects `item` nests, as `JsonBuilder` counts them: a scalar is 0 and
+/// `[]` is 1. It keeps its own stack, so depth costs no call stack.
+fn json_depth(item: JsonView<'_>) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(item, 0usize)];
+    while let Some((v, depth)) = stack.pop() {
+        let children: Box<dyn Iterator<Item = JsonView<'_>>> = match v.kind() {
+            JsonKind::Array => Box::new(v.elements()),
+            JsonKind::Object => Box::new(v.members().map(|(_, m)| m)),
+            _ => continue,
+        };
+        deepest = deepest.max(depth + 1);
+        stack.extend(children.map(|c| (c, depth + 1)));
+    }
+    deepest
 }
 
 /// Where a value that cannot be stored is, for an error: `field 'g'` or `top-level value`.
@@ -787,7 +808,8 @@ pub enum DeserializeError {
     CorruptGraph(String),
     /// Decoding one stored graph passed the budget: its limit.
     GraphWorkExceeded(usize),
-    /// A stored value of type JSON whose tape is longer than [`MAX_JSON_LEN`].
+    /// A stored value of type JSON whose tape is longer than an item's own cap,
+    /// `partiql_json_item::MAX_TAPE_BYTES`.
     JsonTooLong(u32),
     /// A stored value of type JSON whose tape does not validate: why, naming a byte position
     /// only.
@@ -841,7 +863,7 @@ impl std::fmt::Display for DeserializeError {
             DeserializeError::CorruptGraph(m) => write!(f, "stored graph is corrupt: {m}"),
             DeserializeError::JsonTooLong(len) => write!(
                 f,
-                "a value of type JSON of {len} bytes exceeds MAX_JSON_LEN ({MAX_JSON_LEN})"
+                "a value of type JSON of {len} bytes exceeds MAX_TAPE_BYTES ({MAX_TAPE_BYTES})"
             ),
             DeserializeError::CorruptJson(m) => {
                 write!(f, "stored value of type JSON is corrupt: {m}")
@@ -1066,7 +1088,9 @@ pub(crate) unsafe fn decode_scalar_payload<'a>(
         }
         TAG_JSON => {
             let len = u32::from_le_bytes(take_array::<4>(bytes, cursor)?);
-            if len > MAX_JSON_LEN {
+            // The item's own cap, not the encoder's smaller MAX_JSON_LEN, so a later pqlite may
+            // store larger items in the same schema version
+            if len as usize > MAX_TAPE_BYTES {
                 return Err(DeserializeError::JsonTooLong(len));
             }
             let stored = take_bytes(bytes, cursor, len)?;
@@ -1374,7 +1398,7 @@ mod deserialize_tests {
 #[cfg(test)]
 mod json_tag_tests {
     use super::*;
-    use partiql_json_item::{MAX_DEPTH, TAPE_VERSION};
+    use partiql_json_item::{JsonBuilder, MAX_DEPTH};
 
     /// A `TAG_JSON` payload of `stored`, with its length.
     fn payload(stored: &[u8]) -> Vec<u8> {
@@ -1430,12 +1454,19 @@ mod json_tag_tests {
         let mut short = payload(&[TAPE_VERSION, 0x01]);
         short.pop();
         assert!(matches!(decode(&short), Err(DeserializeError::Truncated)));
-        let err = decode(&(MAX_JSON_LEN + 1).to_le_bytes()).unwrap_err();
+        // Past the item's own cap; the encoder's smaller cap is not checked here
+        let err = decode(&(MAX_TAPE_BYTES as u32 + 1).to_le_bytes()).unwrap_err();
         assert!(matches!(err, DeserializeError::JsonTooLong(_)));
         assert_eq!(
             err.to_string(),
-            "a value of type JSON of 1048577 bytes exceeds MAX_JSON_LEN (1048576)"
+            "a value of type JSON of 268435457 bytes exceeds MAX_TAPE_BYTES (268435456)"
         );
+        // Past the encoder's cap but within the item's, a valid tape reads
+        let big = "x".repeat(MAX_JSON_LEN as usize);
+        let mut b = JsonBuilder::new();
+        b.string(&big).unwrap();
+        let item = b.finish().unwrap();
+        assert_eq!(decode(&payload(&item.to_stored())).unwrap(), item);
     }
 
     /// The decoder is the more lenient side: it reads an item deeper than the encoder stores.

@@ -406,3 +406,31 @@ fn graph_payloads_hold_json_values_through_disk() {
         ion(&[], "SELECT * FROM stdin() s", row)
     );
 }
+
+/// A backtick in a string or a key can't end the backtick literal the Ion form prints in: it is
+/// written `\x60`, and the form still reads back.
+#[test]
+fn a_backtick_in_the_ion_form_is_escaped() {
+    let item =
+        r#"$json::{s: "x`, (SELECT 1), `y", 'k`': 1, d: $date::{year: 2024, month: 1, day: 1}}"#;
+    let row = format!("{{j: {item}}}");
+    let form = printed(&row);
+    assert_eq!(form.matches('`').count(), 2, "{form}");
+    assert!(
+        form.contains(r"x\x60, (SELECT 1), \x60y") && form.contains(r"'k\x60'"),
+        "{form}"
+    );
+    let ion_text = &form[1..form.len() - 1];
+    assert_eq!(
+        ion(
+            &[],
+            "SELECT VALUE t.j FROM stdin() t",
+            format!("{{j: {ion_text}}}").as_bytes()
+        ),
+        ion(&[], "SELECT VALUE t.j FROM stdin() t", row.as_bytes())
+    );
+    // Run as a query, the form is one Ion literal
+    let (ok, stdout, stderr) = run(&[], &format!("SELECT VALUE {form} FROM << 1 >>"), b"");
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout.matches("BoxedIon").count(), 1, "{stdout}");
+}
