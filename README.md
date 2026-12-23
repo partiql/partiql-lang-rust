@@ -65,7 +65,7 @@ between builds.
 database. It isn't published to crates.io; both options below build the latest development
 version from the `main` branch. To build it you need:
 
-- a Rust toolchain ([rustup](https://rustup.rs/)), version 1.86.0 or newer
+- a Rust toolchain ([rustup](https://rustup.rs/)), version 1.88.0 or newer
 - a C compiler, because the LMDB storage library is compiled from source (on Windows, the MSVC
   build tools)
 
