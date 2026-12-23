@@ -70,21 +70,11 @@ The owner allows these drops as an exception to the rule that a change never dro
 static-analysis rows when `JSON(...)` landed (#900), of which the `CAST` row passes again, then, on 2026-12-22, the 14 accessor rows when the path-step
 refusal landed. Any other row that a change makes fail still blocks it.
 
-The other PLR passes are real. On the legacy engine, they are "json accessor a string is not parsed" in both modes,
-a path step on a string, which gives MISSING in permissive mode and an error in strict mode, 78 `target` rows that
-use `JSON(...)`, 110 `target` rows that use `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS`, and the clause rows. Of the operator
-`target` rows, the legacy engine fails 4, which use `IS STRING`, a predicate lowering doesn't take yet.
+The other PLR passes are real. Both engines pass all 200 `target` rows. They run the same `partiql-json` functions.
 
-The VM runs `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` with the same `partiql-json` functions, and
-passes every `target` row the legacy engine passes but 4. They need VM features that are not about JSON: "a string
-is not parsed" in strict mode needs a strict path step that is an error, "a value of type JSON is never converted" in
-permissive mode needs `+` on a value that is not a number to give MISSING, and "CASE with a MISSING literal" in both
-modes needs `CASE`.
-
-In strict mode, the VM's key step on a value that is not a tuple, such as a string, gives MISSING where it should be
-an error, as it is on the legacy engine and PLK. A TODO at the VM's key step records it. On a value of type JSON, the
-step is FEATURE_NOT_SUPPORTED on the VM too. The VM pushes a key step on a scanned row into the catalog's reader, and
-the conformance harness's reader refuses one on a value of type JSON in the same way.
+A path step on a value of type JSON is FEATURE_NOT_SUPPORTED on both engines. The VM pushes a key step on a scanned
+row into the catalog's reader, and the conformance harness's reader refuses one on a value of type JSON in the same
+way.
 
 "FROM iterates an SQL/JSON array" fails on both engines and on PLK, because it reads the array with a path step.
 `FROM` and a set operation iterate an SQL/JSON array on both engines, with `AT` from 0, as `partiql-vm/tests/json.rs`
@@ -101,8 +91,8 @@ passes whether PLR returns NULL or MISSING. When either side holds JSON, `result
 |---|---|
 | All rows | 479 |
 | PLK passes | 225 |
-| PLR passes, legacy | 211 |
-| PLR passes, VM | 207 |
+| PLR passes, legacy | 217 |
+| PLR passes, VM | 217 |
 
 The EvaluationFail cases PLK passes, by error code:
 
