@@ -8,7 +8,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-vm: `EngineError` is `#[non_exhaustive]`, with a new `Graph` variant for a graph match that stops ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - pqlite: a stored graph may have more than 65,536 nodes and edges. The first such graph stamps the file with schema version 3, which an older pqlite refuses to open ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - pqlite: reading a stored graph counts against `--max-graph-bindings`, one unit per node, edge and payload value, so the graph work counted (`used()`) now includes the decode, and writing refuses a graph that needs more ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - partiql-eval: seed indexes are kept with the graph value, so a new plan over the same graph reuses them ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
@@ -105,6 +104,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-vm: `EngineError::Graph` for a graph match that stops ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-vm, pqlite: run `GRAPH_TABLE` and `(g MATCH ...)` with partiql-eval's matcher, so results, errors and graph work match. `ExecutionContext::with_max_graph_bindings` sets the budget and `PartiQLVM::graph_work_used` reads the work ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-graph (EXPERIMENTAL): `reach`, `GraphEvaluator::visit_rows`, and `lower::counted_graph_match`, `node_only_reads` and their helpers, so the VM plans graph matches as partiql-eval does ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - pqlite: `--max-graph-nodes`, `--max-graph-edges` and `--max-graph-bytes` cap a graph when it is stored. `--max-graph-bindings` and `--max-query-budget` set the graph work budget and its cap, and `.budget` changes it in the REPL ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).

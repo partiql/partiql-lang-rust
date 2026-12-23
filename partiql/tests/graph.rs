@@ -229,6 +229,8 @@ fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Val
                 "the VM's work differs for `{query}` (strict: {strict})"
             );
         }
+        // Both fail; the VM words the error its own way
+        (Err(_), Err(_)) if VM_ERROR_TEXT.contains(&query) => {}
         (Err(e), Err(v)) if !VM_GAPS.contains(&query) => assert_eq!(
             without_prefix(&e[0]),
             without_prefix(v),
@@ -246,11 +248,15 @@ fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Val
 /// graphs. The planner the VM needs (static name resolution) cannot place a name of a
 /// `(g MATCH ...)` row next to another FROM item, so the VM reports an ambiguous reference. A
 /// name the catalog does not have is an error in the VM and MISSING in partiql-eval. In strict
-/// mode the VM's path step on a FROM binding finds MISSING with no error, and the VM words the
-/// type error of an aggregate its own way.
-const VM_GAPS: &[&str] = &[
+/// mode the VM's path step on a FROM binding finds MISSING with no error.
+/// Queries where both engines fail, but the VM words the error its own way: the type error of
+/// an aggregate.
+const VM_ERROR_TEXT: &[&str] = &[
     "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') \
      -[e:Transfer]->{1,1} (b) COLUMNS (SUM(e.\"date\") AS s)) AS r",
+];
+
+const VM_GAPS: &[&str] = &[
     "SELECT e.amount AS amount FROM << {'min': 10000000} >> AS t, \
      (g MATCH (x) -[e:Transfer WHERE e.amount >= t.\"min\"]-> (y))",
     "SELECT x.owner AS o FROM << {'o': 'Scott'} >> AS t, (g MATCH (x:Account) WHERE x.owner = t.o)",

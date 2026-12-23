@@ -540,7 +540,7 @@ pub fn counted_graph_match<'p>(
 /// The columns are literals, and `ELEMENT_ID`, `IS LABELED` and
 /// `PROPERTY_EXISTS` of one element variable when every variable is a singleton. In
 /// permissive mode a property read `v.key`, with keys and indexes only, is one too: a path step
-/// that finds no value gives MISSING with no error. In strict mode it is an error .
+/// that finds no value gives MISSING with no error. In strict mode it is an error.
 pub fn column_cannot_fail(
     expr: &ValueExpr,
     strict: bool,
@@ -595,8 +595,8 @@ pub fn no_groups(pattern: &logical::graph::PathPatternMatch) -> bool {
 /// no read of the enclosing query. Each element variable it reads is pushed to `reads`.
 ///
 /// When every read is the node's own variable, the WHERE's result and errors at a node depend
-/// only on the node, so the host can keep its result at each node where it records no error
-/// . The planner does not prove that it cannot fail: the host
+/// only on the node, so the host can keep its result at each node where it records no error.
+/// The planner does not prove that it cannot fail: the host
 /// finds that out per node, by evaluating it in a context that notes errors.
 pub fn node_only_reads(
     expr: &ValueExpr,

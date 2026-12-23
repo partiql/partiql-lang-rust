@@ -79,16 +79,19 @@ impl QueryIterator<'_> {
         routine: Routine,
     ) -> Result<ValueRef<'static>> {
         let ip = self.vm.ip;
+        let floors = self.vm.scratch_floors.len();
         self.vm.ip = routine.entry as usize;
         let exit = self.dispatch(regs, true);
         self.vm.ip = ip;
-        match exit {
-            Some(Ok(Exit::Yield)) => Ok(regs[routine.result as usize]),
-            Some(Err(e)) => Err(e),
-            _ => Err(EngineError::IllegalState(
-                "a graph routine ended without GraphYield".to_string(),
-            )),
-        }
+        let error = match exit {
+            Some(Ok(Exit::Yield)) => return Ok(regs[routine.result as usize]),
+            Some(Err(e)) => e,
+            _ => EngineError::IllegalState("a graph routine ended without GraphYield".to_string()),
+        };
+        // A subquery that stopped between its ScratchEnter and ScratchLeave leaves its floor
+        // pushed; drop it, as a caller may go on matching
+        self.vm.scratch_floors.truncate(floors);
+        Err(error)
     }
 
     /// The bank graph match `site` keeps its rows in, and group aggregate `site` its lists.
@@ -537,6 +540,7 @@ impl Cx<'_, '_> {
             SiteOutput::Payloads => {
                 let vm = &*self.it.vm;
                 let (Some(frame), scratch) = (vm.graph_frames.last(), &vm.banks[1]) else {
+                    vm.banks[1].rewind(mark);
                     return Err(EngineError::IllegalState("no graph frame".to_string()));
                 };
                 for (name, element) in named {

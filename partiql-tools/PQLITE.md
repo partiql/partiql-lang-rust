@@ -184,8 +184,9 @@ than a plain field. A payload cannot hold an `$ion::` or `$json::` value, or a t
 timestamp with more than 6 fractional digits (`node 0's payload has a time with 9 fractional
 digits; the VM keeps 6`). A graph cannot be a top-level value of `read()` and friends.
 
-Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. Each query has the
-default budget of 1,000,000 units of graph work; a match past it stops the query with an error.
+Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. Their matching
+has the engine's default budget of 1,000,000 units of graph work per query, apart from
+`--max-graph-bindings` below; a match past it stops the query with an error.
 
 Tables store graphs, as fields and as whole rows (`INSERT INTO t SELECT VALUE s.g FROM ...`).
 Three settings cap a graph when pqlite stores it, each at most 4,294,967,295:
@@ -236,9 +237,9 @@ charges 3,400,000 units. A graph a pqlite before these settings wrote has at mos
 and 65,536 edges, but no byte cap, so one over 128 MiB of small values needs a raised budget.
 A budget may be lowered, or raised up to the cap. pqlite refuses to start with
 `--max-graph-bindings` above `--max-query-budget`. In the REPL, `.budget` shows the budget and
-`.budget N` sets it for the statements that follow, up to the cap. The budget will also bound
-`GRAPH_TABLE` matching once that runs in pqlite. The default for literal graphs in queries
-outside pqlite stays 1,000,000.
+`.budget N` sets it for the statements that follow, up to the cap. `--max-graph-bindings` and
+`.budget` bound only the decode of stored graphs, not graph matching, which keeps the default of
+1,000,000.
 
 The first graph written stamps the file with schema version 2, and the first with more than
 65,536 nodes or edges stamps version 3, so an older pqlite refuses to open it rather than failing
