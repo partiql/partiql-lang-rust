@@ -193,6 +193,12 @@ const QUERIES: &[&str] = &[
     "MATCH ACYCLIC (x) (-[e:Knows]-> (m WHERE m.name <> 'Bob')){1,3} (y) COLUMNS (ELEMENT_ID(y) AS i, COUNT(m.age) AS s)",
     "MATCH p = ANY SHORTEST (x) -[e]->* (y) COLUMNS (ELEMENT_ID(x) AS i, ELEMENT_ID(y) AS j, PATH_LENGTH(p) AS n)",
     "MATCH ALL SHORTEST (x WHERE x.name = 'Ann') -[e]->* (y) COLUMNS (ELEMENT_ID(y) AS j)",
+    // A property that only one WHERE reads, wherever a pattern has one
+    "MATCH ((x) -[e]-> (y) WHERE x.age > 26) COLUMNS (y.name AS n)",
+    "MATCH ((x) -[e]-> (y) WHERE y.age > 26){1,2} (z) COLUMNS (z.name AS n)",
+    "MATCH (x) -> (y) -> (z WHERE z.age > 26) COLUMNS (x.name AS n)",
+    "MATCH (x) -> (y), (y) -> (z) WHERE z.age > x.age COLUMNS (y.name AS n)",
+    "MATCH ANY SHORTEST (x WHERE x.age > 26) -[e]->+ (y WHERE y.age < 28) COLUMNS (y.name AS n)",
     // An expression the reads are not known for reads whole elements
     "MATCH (x:Person WHERE x.name IN (SELECT VALUE n FROM <<'Ann', 'Di'>> AS n)) COLUMNS (x.name AS n, x.age AS a)",
     "MATCH (x:Person) COLUMNS (x['name'] AS n)",

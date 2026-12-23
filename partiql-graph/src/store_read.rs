@@ -3,13 +3,12 @@
 //! through here, so they give the same values and errors.
 
 use crate::error::GraphError;
-use crate::lower::{lower_pattern, LowerError, WhereLowering, WhereSite};
-use crate::plan::FilterId;
 use crate::reach::{children, names};
 use crate::seed::SeedKey;
 use partiql_graph_store::{
     ElemKey, GraphStore, GraphStoreHandle, SeedKey as StoreSeedKey, StoreError, StoreKey,
 };
+use partiql_logical::graph::{PathElement, PathGroup, PathPatternMatch, TripleMatch, ValueFilter};
 use partiql_logical::{GraphElementFn, GraphMatchExpr, GraphMatchOutput, PathComponent, ValueExpr};
 use partiql_value::{property_value, BindingsName, Tuple, Value};
 use std::ops::ControlFlow;
@@ -36,10 +35,63 @@ impl StoreReads {
             for column in columns {
                 reads.add(&column.expr);
             }
-            // Lowering visits every WHERE. An engine reports a pattern that does not lower.
-            let _ = lower_pattern(&graph_match.pattern, &mut reads);
+            reads.pattern(&graph_match.pattern);
         }
         reads
+    }
+
+    /// What the WHERE clauses of `pattern` read. Every engine plans a match with this, in
+    /// memory too, so it walks the pattern and lowers nothing.
+    fn pattern(&mut self, pattern: &PathPatternMatch) {
+        match pattern {
+            PathPatternMatch::Node(node) => self.filter(&node.spec.filter),
+            PathPatternMatch::Match(triple) => self.triple(triple),
+            PathPatternMatch::Concat(series, _) => {
+                for part in series {
+                    part.triples.iter().for_each(|t| self.triple(t));
+                    self.filter(&part.filter);
+                }
+            }
+            PathPatternMatch::Graph(graph) => {
+                graph.patterns.iter().for_each(|p| self.pattern(p));
+                self.filter(&graph.filter);
+            }
+            PathPatternMatch::Group(group) | PathPatternMatch::Selective(_, group) => {
+                self.group(group);
+            }
+            // A pattern this pass does not know may read anything.
+            _ => self.vars.clear(),
+        }
+    }
+
+    fn triple(&mut self, triple: &TripleMatch) {
+        let step = &triple.spec.triple;
+        for filter in [
+            &step.lhs.filter,
+            &step.e.filter,
+            &step.rhs.filter,
+            &triple.filter,
+        ] {
+            self.filter(filter);
+        }
+    }
+
+    fn group(&mut self, group: &PathGroup) {
+        for element in &group.elements {
+            match element {
+                PathElement::Node(node) => self.filter(&node.spec.filter),
+                PathElement::Edge(_, edge) => self.filter(&edge.spec.filter),
+                PathElement::Group(inner) => self.group(inner),
+                _ => self.vars.clear(),
+            }
+        }
+        self.filter(&group.filter);
+    }
+
+    fn filter(&mut self, filter: &ValueFilter) {
+        if let ValueFilter::Filter(exprs) = filter {
+            exprs.iter().for_each(|e| self.add(e));
+        }
     }
 
     fn add(&mut self, expr: &ValueExpr) {
@@ -86,17 +138,6 @@ impl StoreReads {
                 _ => {}
             }
         }
-    }
-}
-
-impl WhereLowering for StoreReads {
-    fn lower_where(
-        &mut self,
-        exprs: &[ValueExpr],
-        _: WhereSite<'_>,
-    ) -> Result<Box<[FilterId]>, LowerError> {
-        exprs.iter().for_each(|e| self.add(e));
-        Ok(Box::default())
     }
 }
 
