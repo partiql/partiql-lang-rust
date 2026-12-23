@@ -329,12 +329,17 @@ fn read_claimed(
     if claim == Claim::New {
         graphs.spent(&work);
     }
-    let graph = graph.map_err(|e| match e {
-        // The statement's budget, not what was left of it or what an earlier read charged
-        DeserializeError::GraphWorkExceeded(_) => {
+    let graph = graph.map_err(|e| match (e, claim) {
+        // Past what an earlier read of the same place charged: the bytes changed, which no
+        // budget can fix
+        (DeserializeError::GraphWorkExceeded(_), Claim::Charged(_)) => {
+            DeserializeError::StoredGraphChanged
+        }
+        // The statement's budget, not what was left of it
+        (DeserializeError::GraphWorkExceeded(_), _) => {
             DeserializeError::GraphWorkExceeded(graphs.budget())
         }
-        e => e,
+        (e, _) => e,
     })?;
     // One conversion per stored graph, nested graphs included: they stay `partiql_value`
     // graphs until here. Decoding payloads straight into VM values would skip it, if the
@@ -1087,9 +1092,10 @@ mod tests {
             read_at(&small, &graphs, 0, Some(7)).expect("a rescan of the same bytes");
             assert_eq!(graphs.used(), SAMPLE_UNITS);
             let err = read_at(&big, &graphs, 0, Some(8)).expect_err("the row was rewritten");
-            assert!(
-                matches!(err, DeserializeError::GraphWorkExceeded(l) if l == usize::MAX),
-                "the statement's budget in the error: {err}"
+            assert!(matches!(err, DeserializeError::StoredGraphChanged), "{err}");
+            assert_eq!(
+                err.to_string(),
+                "a stored graph changed while the statement was reading it; run the statement again"
             );
             assert_eq!(
                 graphs.used(),
@@ -1099,8 +1105,52 @@ mod tests {
             // Also with no known snapshot, where nothing is cached
             let graphs = GraphRead::new(usize::MAX);
             read_at(&small, &graphs, 1, None).expect("first read");
-            read_at(&big, &graphs, 1, None).expect_err("rewritten");
+            let err = read_at(&big, &graphs, 1, None).expect_err("rewritten");
+            assert!(matches!(err, DeserializeError::StoredGraphChanged), "{err}");
         }
+
+        // The rewritten graph is already cached, so the read finds it: the hit must fit the first
+        // charge too, and is refused rather than returned
+        let cache = Arc::new(GraphCache::new(1 << 20));
+        let other = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
+        read_at(&big, &other, 0, Some(8)).expect("another statement caches the big graph");
+        let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
+        read_at(&small, &graphs, 0, Some(7)).expect("first read, at the older snapshot");
+        let (hits, misses) = cache.hits_and_misses();
+        let err = read_at(&big, &graphs, 0, Some(8)).expect_err("the cached big graph is refused");
+        assert!(matches!(err, DeserializeError::StoredGraphChanged), "{err}");
+        assert_eq!(
+            cache.hits_and_misses(),
+            (hits, misses + 1),
+            "a refused hit is a miss"
+        );
+        assert_eq!(graphs.used(), SAMPLE_UNITS);
+    }
+
+    /// A place whose first read is still decoding, as a concurrent scan could see it, is read
+    /// within what the statement has left and charges nothing; its hits fit the same bound.
+    #[test]
+    fn a_pending_place_reads_within_what_is_left() {
+        let buf = encode(&vm(&sample()));
+        let place = GraphPlace::new(1, Arc::from("t"), 0, 1);
+        let graphs = GraphRead::new(SAMPLE_UNITS);
+        assert_eq!(graphs.claim(&place), Claim::New);
+        assert_eq!(
+            graphs.claim(&place),
+            Claim::Pending,
+            "the first read has not settled"
+        );
+        assert_eq!(graphs.work(Claim::Pending).limit(), SAMPLE_UNITS);
+        assert!(graphs.admit_hit(Claim::Pending, SAMPLE_UNITS));
+        assert!(!graphs.admit_hit(Claim::Pending, SAMPLE_UNITS + 1));
+        assert_eq!(graphs.used(), 0, "a pending hit charges nothing");
+        // A read that finds the place pending decodes and charges nothing
+        read_at(&buf, &graphs, 0, None).expect("pending read");
+        assert_eq!(graphs.used(), 0);
+        graphs.settle(&place, Some(SAMPLE_UNITS));
+        assert_eq!(graphs.claim(&place), Claim::Charged(SAMPLE_UNITS));
+        assert!(graphs.admit_hit(Claim::Charged(SAMPLE_UNITS), SAMPLE_UNITS));
+        assert!(!graphs.admit_hit(Claim::Charged(SAMPLE_UNITS), SAMPLE_UNITS + 1));
     }
 
     /// A graph that charges nothing (no nodes or edges) is not recorded, so a table of many empty

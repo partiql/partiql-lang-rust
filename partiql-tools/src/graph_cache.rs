@@ -95,7 +95,8 @@ struct Entry {
 #[derive(Default)]
 struct Inner {
     /// Per database, the transaction every entry of it was read in; entries of older ones are
-    /// gone. Each database counts its transactions on its own.
+    /// gone. Each database counts its transactions on its own. One 16-byte entry stays per
+    /// database the cache has seen: a pqlite session opens one, so this does not grow with use.
     txns: HashMap<u64, u64>,
     entries: HashMap<GraphKey, Entry>,
     /// Entries by last use, oldest first.
@@ -190,32 +191,45 @@ impl GraphCache {
     /// The graph at `key`, whose stored bytes start with `stored`, if `fits` takes its units, and
     /// marks it used. `None`, counted as a miss, if it is not cached, if `stored` does not start
     /// with the bytes it was decoded from, or if `fits` refuses it.
+    ///
+    /// `fits` runs with the cache's lock released, so it may take other locks (a statement's
+    /// budget) without setting a lock order between them and the cache.
     pub fn get(
         &self,
         key: &GraphKey,
         stored: &[u8],
         fits: impl FnOnce(usize) -> bool,
     ) -> Option<CachedGraph> {
+        let found = {
+            let mut inner = self.lock();
+            match inner.at_txn(key) {
+                true => inner.entries.get(key).and_then(|e| {
+                    let same = stored.len() >= e.cached.stored_bytes
+                        && stored.starts_with(&e.head[..HEAD_BYTES.min(e.cached.stored_bytes)]);
+                    same.then(|| e.cached.clone())
+                }),
+                false => None,
+            }
+        };
+        let hit = found.filter(|cached| fits(cached.units));
         let mut inner = self.lock();
-        let found = match inner.at_txn(key) {
-            true => inner.entries.get(key).and_then(|e| {
-                let same = stored.len() >= e.cached.stored_bytes
-                    && stored.starts_with(&e.head[..HEAD_BYTES.min(e.cached.stored_bytes)]);
-                (same && fits(e.cached.units)).then_some(e.tick)
-            }),
-            false => None,
-        };
-        let Some(old) = found else {
-            inner.misses += 1;
-            return None;
-        };
-        let tick = inner.next_tick();
-        inner.by_use.remove(&old);
-        inner.by_use.insert(tick, key.clone());
-        inner.hits += 1;
-        let entry = inner.entries.get_mut(key)?;
-        entry.tick = tick;
-        Some(entry.cached.clone())
+        match &hit {
+            Some(_) => {
+                inner.hits += 1;
+                // The entry may have gone while the lock was released; the hit stands
+                let tick = inner.next_tick();
+                if let Some(old) = inner
+                    .entries
+                    .get_mut(key)
+                    .map(|e| std::mem::replace(&mut e.tick, tick))
+                {
+                    inner.by_use.remove(&old);
+                    inner.by_use.insert(tick, key.clone());
+                }
+            }
+            None => inner.misses += 1,
+        }
+        hit
     }
 
     /// Keeps `cached`, decoded from `stored` (its bytes in the row), at `key`, dropping the least

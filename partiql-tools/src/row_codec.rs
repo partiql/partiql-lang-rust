@@ -238,7 +238,8 @@ impl GraphRead {
     }
 
     /// Records the units the first read of `place` charged, or forgets the place if the read
-    /// failed or charged nothing.
+    /// failed or charged nothing. A failed read ends the statement with its error, so a place it
+    /// forgets is never read again in that statement; its partial decode stays charged.
     pub(crate) fn settle(&self, place: &crate::graph_cache::GraphPlace, units: Option<usize>) {
         let mut state = self.lock();
         match units {
@@ -271,7 +272,8 @@ impl GraphRead {
         }
     }
 
-    /// Whether a cache hit of `units` may be used, charging it for a first read. A hit for a
+    /// Whether a cache hit of `units` may be used, charging it for a first read. It takes the
+    /// statement's lock; the cache calls it with its own lock released. A hit for a
     /// place an earlier read charged must fit those units, and charges nothing. If it does not
     /// fit, nothing is charged and the read decodes instead.
     pub(crate) fn admit_hit(&self, claim: Claim, units: usize) -> bool {
@@ -867,6 +869,9 @@ pub enum DeserializeError {
     CorruptGraph(String),
     /// Decoding one stored graph passed the budget: its limit.
     GraphWorkExceeded(usize),
+    /// A stored graph the statement had already read needs more units than its first read
+    /// charged: its bytes changed while the statement was reading it.
+    StoredGraphChanged,
     /// A stored value of type JSON whose tape is longer than an item's own cap,
     /// `partiql_json_item::MAX_TAPE_BYTES`.
     JsonTooLong(u32),
@@ -932,6 +937,10 @@ impl std::fmt::Display for DeserializeError {
                 f,
                 "the statement's stored-graph reads passed the limit of {limit} units of graph work \
                  (--max-graph-bindings)"
+            ),
+            DeserializeError::StoredGraphChanged => write!(
+                f,
+                "a stored graph changed while the statement was reading it; run the statement again"
             ),
         }
     }
