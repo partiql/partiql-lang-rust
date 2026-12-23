@@ -17,7 +17,7 @@
 //! where that search gives the same pairs as matching every path, so under the mode and
 //! quantifier rules of the search for `ANY`, and matches every path elsewhere.
 //!
-//! [`physical::PathPatternMatch::Reach`]: crate::eval::graph::plan::PathPatternMatch::Reach
+//! [`physical::PathPatternMatch::Reach`]: crate::plan::PathPatternMatch::Reach
 
 use partiql_logical as logical;
 use partiql_logical::graph::{PathElement, PathGroup, PathPatternMatch, ValueFilter};
@@ -33,7 +33,7 @@ use unicase::UniCase;
 /// `(g MATCH ...)` read only through its endpoints ([`endpoints_only`]), whose rows reach an
 /// operator that removes duplicates ([`removes_duplicates`]). `exists` says that `plan` is the
 /// subquery of an `EXISTS`, which reads only whether it has a row.
-pub(super) fn reach_scans(plan: &LogicalPlan<BindingsOp>, exists: bool) -> FxHashSet<OpId> {
+pub fn reach_scans(plan: &LogicalPlan<BindingsOp>, exists: bool) -> FxHashSet<OpId> {
     plan.operators_by_id()
         .filter(|(id, op)| {
             matches!(op, BindingsOp::Scan(logical::Scan {
@@ -113,7 +113,7 @@ fn ignores_duplicates(aggregate: &logical::AggregateExpression) -> bool {
 /// endpoint variable bound once. The columns read only the endpoint variables, through no
 /// path function, group or subquery. A `(g MATCH ...)` row holds every named variable, so
 /// there every named variable is an endpoint.
-pub(super) fn endpoints_only(graph_match: &GraphMatchExpr) -> bool {
+pub fn endpoints_only(graph_match: &GraphMatchExpr) -> bool {
     let PathPatternMatch::Group(root) = &graph_match.pattern else {
         return false;
     };

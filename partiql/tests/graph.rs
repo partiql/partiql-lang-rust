@@ -3,13 +3,15 @@ use partiql_catalog::catalog::{PartiqlCatalog, SharedCatalog};
 use partiql_eval::plan::EvaluationMode;
 use partiql_extension_ion::decode::{IonDecodeResult, IonDecoderBuilder, IonDecoderConfig};
 
-use crate::common::{compile, evaluate, lower, parse};
+use crate::common::{compile, lower, parse, CountingContext};
+use partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS;
 use partiql_extension_ion::Encoding;
 use partiql_logical::graph::PathPatternMatch;
 use partiql_logical::{BindingsOp, LogicalPlan, ValueExpr};
 use partiql_value::{tuple, Bag, Graph, GraphBuilder, Value};
 
 mod common;
+mod vm_runner;
 
 #[track_caller]
 fn decode_ion_text(contents: &str, encoding: Encoding) -> IonDecodeResult {
@@ -209,20 +211,101 @@ fn run_graph_query(
     run_query_over(graph, mode, query)
 }
 
-/// Runs `query` with `graph` bound to `g`, in `mode`.
+/// Runs `query` with `graph` bound to `g`, in `mode`, on both engines, and checks that they
+/// agree: on the result and the graph work, or on the first error.
 fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Value, Vec<String>> {
-    let bindings = tuple![("g", graph)];
+    let strict = mode == EvaluationMode::Strict;
+    let (eval, used) = run_eval(graph.clone(), mode, query);
+    let vm = vm_runner::run_vm(&graph, strict, DEFAULT_MAX_GRAPH_BINDINGS, query);
+    let vm_result = vm.result.map(sorted);
+    match (&eval, &vm_result) {
+        (Ok(e), Ok(v)) => {
+            assert_eq!(
+                e, v,
+                "the VM's rows differ for `{query}` (strict: {strict})"
+            );
+            assert_eq!(
+                used, vm.used,
+                "the VM's work differs for `{query}` (strict: {strict})"
+            );
+        }
+        // Both fail; the VM words the error its own way
+        (Err(_), Err(_)) if VM_ERROR_TEXT.contains(&query) => {}
+        (Err(e), Err(v)) if !VM_GAPS.contains(&query) => assert_eq!(
+            without_prefix(&e[0]),
+            without_prefix(v),
+            "the VM's first error differs for `{query}` (strict: {strict})"
+        ),
+        (Err(_), Err(_)) | (Ok(_), Err(_)) | (Err(_), Ok(_)) if VM_GAPS.contains(&query) => {}
+        _ => panic!(
+            "the engines disagree on `{query}` (strict: {strict}): eval {eval:?}, VM {vm_result:?}"
+        ),
+    }
+    eval
+}
 
-    let parsed =
-        parse(query).map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+/// Queries where each engine keeps its own answer, because of VM gaps that are not about
+/// graphs. The planner the VM needs (static name resolution) cannot place a name of a
+/// `(g MATCH ...)` row next to another FROM item, so the VM reports an ambiguous reference. A
+/// name the catalog does not have is an error in the VM and MISSING in partiql-eval. In strict
+/// mode the VM's path step on a FROM binding finds MISSING with no error.
+/// Queries where both engines fail, but the VM words the error its own way: the type error of
+/// an aggregate.
+const VM_ERROR_TEXT: &[&str] = &[
+    "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') \
+     -[e:Transfer]->{1,1} (b) COLUMNS (SUM(e.\"date\") AS s)) AS r",
+];
+
+const VM_GAPS: &[&str] = &[
+    "SELECT e.amount AS amount FROM << {'min': 10000000} >> AS t, \
+     (g MATCH (x) -[e:Transfer WHERE e.amount >= t.\"min\"]-> (y))",
+    "SELECT x.owner AS o FROM << {'o': 'Scott'} >> AS t, (g MATCH (x:Account) WHERE x.owner = t.o)",
+    "SELECT x.owner AS owner FROM << {'o': 'Scott'} >> AS t, \
+     (g MATCH (x:Account WHERE x.owner = t.o))",
+    "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') COLUMNS (y.name AS n)) AS r",
+    "SELECT e.since AS s FROM (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c))",
+    "SELECT r.a FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') COLUMNS (a.owner AS o)) AS r",
+    "SELECT x.owner AS o, x.nope AS n FROM (g MATCH (x:Account WHERE x.owner = 'Jay'))",
+];
+
+/// An error's text after the prefix of its kind, which the engines write differently.
+fn without_prefix(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    for prefix in ["illegal state: ", "invalid plan: ", "type error: "] {
+        if lower.starts_with(prefix) {
+            return error[prefix.len()..].to_string();
+        }
+    }
+    error.to_string()
+}
+
+/// Runs `query` on `partiql-eval` with `graph` bound to `g`, in `mode`, and gives its graph
+/// work too.
+fn run_eval(
+    graph: Value,
+    mode: EvaluationMode,
+    query: &str,
+) -> (Result<Value, Vec<String>>, usize) {
+    let messages = |errors: Vec<String>| (Err(errors), 0);
+    let parsed = match parse(query) {
+        Ok(parsed) => parsed,
+        Err(e) => return messages(e.errors.iter().map(|e| e.to_string()).collect()),
+    };
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let lowered = lower(&catalog, &parsed)
-        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
-    let plan = compile(mode, &catalog, lowered)
-        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
-    let res = evaluate(plan, bindings.into())
-        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
-    Ok(sorted(res.result))
+    let lowered = match lower(&catalog, &parsed) {
+        Ok(lowered) => lowered,
+        Err(e) => return messages(e.errors.iter().map(|e| e.to_string()).collect()),
+    };
+    let plan = match compile(mode, &catalog, lowered) {
+        Ok(plan) => plan,
+        Err(e) => return messages(e.errors.iter().map(|e| e.to_string()).collect()),
+    };
+    let ctx = CountingContext::new(tuple![("g", graph)].into(), DEFAULT_MAX_GRAPH_BINDINGS);
+    let result = plan
+        .execute(&ctx)
+        .map(|r| sorted(r.result))
+        .map_err(|e| e.errors.iter().map(|e| e.to_string()).collect());
+    (result, ctx.used())
 }
 
 /// `value` with the elements of a bag in `Value`'s total order. Graph matches have no order

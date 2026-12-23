@@ -10,6 +10,7 @@
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
+use crate::expr::GraphCallScope;
 use crate::expr::{
     global_ref, lit_to_value, AggFunc, Coercion, Expr, LogicalExprCompiler, LoweredGlobals,
     LoweredSubqueries, SlotResolver,
@@ -23,16 +24,22 @@ use crate::source::{
     DataSourceHandle, ScanLayout, ScanProjection, ScanSource, TableFunctionHandle,
 };
 use crate::value::{variant, FieldName, FieldShape, PhysicalType, RowShape, Shape, ValueOwned};
+use partiql_graph::lower::{self as graph_lower, LowerError, WhereLowering, WhereSite};
+use partiql_graph::plan::{FilterId, PathPatternMatch};
+use partiql_graph::reach as graph_reach;
+use partiql_graph::string_graph::StringGraphTypes;
 use partiql_logical::{
     BagOp, BagOperator, BindingsOp, CallName, DBRef, GroupBy, JoinKind, LogicalPlan, OpId, OrderBy,
     PathComponent, Pattern, Project as LogicalProject, Scan, SortSpecNullOrder, SortSpecOrder,
     SubQueryExpr, ValueExpr, VarRefType,
 };
+use partiql_logical::{GraphGroupExpr, GraphMatchExpr, GraphMatchOutput};
 use partiql_value::BindingsName;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
 // The IR
@@ -186,6 +193,8 @@ pub(crate) enum Open {
         coercion: Coercion,
         /// Strict mode: fail unless `src` holds a collection.
         assert_collection: bool,
+        /// `expr` is a graph match, whose rows the cursor reads in place.
+        borrow: bool,
     },
 }
 
@@ -275,6 +284,10 @@ pub(crate) struct Subquery {
 pub(crate) enum SubqueryBody {
     /// The collection of a query's rows (a catalog table's are `SELECT VALUE r FROM t r`).
     Rows(Collect),
+    /// The bag of a graph match's rows, or MISSING or NULL for a value that is no graph.
+    Graph(Box<GraphSite>),
+    /// The list of an aggregate's argument over each element of a group variable.
+    Group(Box<GroupSite>),
     /// A catalog object that is a single value: the one row `cursor` reads into `row`
     /// (MISSING if it has none), copied into `sorter`, whose bank holds it for the rest of the
     /// run (a source need not keep a row once its cursor closes).
@@ -283,6 +296,39 @@ pub(crate) enum SubqueryBody {
         sorter: u16,
         row: SlotId,
     },
+}
+
+/// A graph match: `graph` is evaluated into `src`, then matched.
+pub(crate) struct GraphSite {
+    pub(crate) graph: Expr,
+    pub(crate) src: SlotId,
+    pub(crate) plan: PathPatternMatch<StringGraphTypes>,
+    /// One expression per `FilterId`, each with the register it is evaluated into.
+    pub(crate) filters: Vec<(Expr, SlotId)>,
+    /// For each `FilterId` of a node WHERE that reads only element variables and literals,
+    /// the variables it reads.
+    pub(crate) node_only: Vec<Option<Vec<BindingsName<'static>>>>,
+    /// `GRAPH_TABLE`'s columns, each with its register; none for the `(g MATCH ...)` form.
+    pub(crate) columns: Option<Vec<(String, Expr, SlotId)>>,
+    /// The match's value is the number of its rows, which are not built.
+    pub(crate) count: bool,
+    pub(crate) declared: Vec<String>,
+    /// One register per declared variable, and whether an expression of the match reads it.
+    pub(crate) var_regs: Vec<SlotId>,
+    pub(crate) read: Rc<[Cell<bool>]>,
+    pub(crate) paths: Vec<(usize, usize)>,
+    pub(crate) depth: u16,
+}
+
+/// An aggregate's argument over the group variable `var` of the match at `depth`.
+pub(crate) struct GroupSite {
+    pub(crate) depth: u16,
+    pub(crate) var: usize,
+    pub(crate) name: String,
+    pub(crate) var_reg: SlotId,
+    pub(crate) read: Rc<[Cell<bool>]>,
+    pub(crate) element: Expr,
+    pub(crate) value: SlotId,
 }
 
 /// The collection of `input`'s rows: each row (its registers `row`, copied into consecutive
@@ -350,6 +396,9 @@ pub(crate) fn lower(
         hash_tables: 0,
         scopes: Vec::new(),
         globals: FxHashMap::default(),
+        graph_scopes: Vec::new(),
+        reach_scans: vec![graph_reach::reach_scans(plan, false)],
+        reach_next: false,
     };
     let graph = PlanGraph::new(plan);
     let top = graph.single_input(graph.find_sink()?)?;
@@ -503,6 +552,24 @@ struct Lowerer<'a> {
     /// The catalog objects the query names in its expressions, read at most once per run
     /// however many places name them: each one's subquery.
     globals: FxHashMap<ObjectId, Expr>,
+    /// The graph matches whose WHERE clauses and columns are being lowered, innermost last.
+    graph_scopes: Vec<GraphScope>,
+    /// For the plan being lowered, and each plan around it, the scans whose graph match may
+    /// run as reachability ([`graph_reach::reach_scans`]), as `partiql-eval` runs them.
+    reach_scans: Vec<FxHashSet<OpId>>,
+    /// Set while such a scan's expression is lowered; its graph match takes it.
+    reach_next: bool,
+}
+
+/// A graph match whose expressions are being lowered.
+struct GraphScope {
+    /// How many of its variables are element variables, and how many it has with its path
+    /// variables.
+    elements: usize,
+    total: usize,
+    /// One register per declared variable, and whether an expression reads it by name.
+    regs: Vec<SlotId>,
+    read: Rc<[Cell<bool>]>,
 }
 
 /// The names of a query around the subquery being lowered.
@@ -580,6 +647,8 @@ struct ScanSlots<'p> {
     window: Range<SlotId>,
     whole_row: bool,
     position: Option<SlotId>,
+    /// The scan's graph match may run as reachability.
+    reach: bool,
 }
 
 struct JoinLayout<'p> {
@@ -658,6 +727,12 @@ impl<'a> Lowerer<'a> {
         }
         if let BindingsOp::BagOp(bag_op) = op {
             return self.lower_set_op(graph, id, bag_op);
+        }
+
+        if let BindingsOp::GroupBy(_) = op {
+            if let Some(counted) = self.lower_graph_count(graph, id, op)? {
+                return Ok(counted);
+            }
         }
 
         // What the operators above read, before this operator adds its own reads
@@ -847,6 +922,7 @@ impl<'a> Lowerer<'a> {
                     expr,
                     coercion: Coercion::SetOp,
                     assert_collection: self.mode == EvaluationMode::Strict,
+                    borrow: false,
                 },
                 window: row..row + 1,
                 whole_row: true,
@@ -940,6 +1016,10 @@ impl<'a> Lowerer<'a> {
                     window,
                     whole_row: binding.base_row_slot.is_some(),
                     position,
+                    reach: self
+                        .reach_scans
+                        .last()
+                        .is_some_and(|scans| scans.contains(&id)),
                 };
                 Ok((ResolverKind::Pipeline(binding), Layout::Scan(slots)))
             }
@@ -996,7 +1076,10 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Op> {
         match layout {
             Layout::Scan(scan) => {
-                let open = self.lower_open(scan.scan_id, scan.expr, &scope_of(left.clone()))?;
+                self.reach_next = scan.reach;
+                let open = self.lower_open(scan.scan_id, scan.expr, &scope_of(left.clone()));
+                self.reach_next = false;
+                let open = open?;
                 left.push(scan.binding.clone());
                 Ok(Op::Scan(ScanLoop {
                     cursor: scan.cursor,
@@ -1062,6 +1145,7 @@ impl<'a> Lowerer<'a> {
                 },
                 coercion: Coercion::From,
                 assert_collection: self.mode == EvaluationMode::Strict,
+                borrow: !unbound && matches!(scan_expr, ValueExpr::GraphMatch(_)),
             },
         })
     }
@@ -1081,8 +1165,9 @@ impl<'a> Lowerer<'a> {
         expr_refs(expr, &mut refs);
         let mut subqueries = LoweredSubqueries::default();
         for subquery in refs.subqueries {
-            let lowered = self.lower_subquery(subquery, resolver)?;
-            subqueries.insert(std::ptr::from_ref(subquery), lowered);
+            let exists = refs.exists.contains(&std::ptr::from_ref(subquery));
+            let lowered = self.lower_subquery(subquery, resolver, exists)?;
+            subqueries.insert(std::ptr::from_ref(subquery).cast(), lowered);
         }
         let mut globals = LoweredGlobals::default();
         for db_ref in refs.globals {
@@ -1093,14 +1178,244 @@ impl<'a> Lowerer<'a> {
                 globals.insert(db_ref, global);
             }
         }
+        for graph in refs.graphs {
+            let lowered = self.lower_graph_match(graph, resolver, false)?;
+            subqueries.insert(std::ptr::from_ref(graph).cast(), lowered);
+        }
+        for group in refs.groups {
+            let lowered = self.lower_graph_group(group, resolver)?;
+            subqueries.insert(std::ptr::from_ref(group).cast(), lowered);
+        }
         let scoped = ScopedResolver {
             inner: resolver,
             outer: &self.scopes,
         };
+        let graph = self.graph_scopes.last().map(|scope| GraphCallScope {
+            depth: (self.graph_scopes.len() - 1) as u16,
+            elements: scope.elements,
+            total: scope.total,
+        });
         LogicalExprCompiler::new(&scoped)
             .with_subqueries(&subqueries)
             .with_globals(&globals)
+            .with_graph(graph)
             .lower_expr(expr)
+    }
+
+    /// Lower a graph match, read with `resolver`'s names, as a subquery whose value is the bag
+    /// of its rows. Its WHERE clauses and columns see the pattern's variables, then
+    /// `resolver`'s names, then those around it, as `partiql-eval` binds them: a pattern
+    /// variable hides an outer name.
+    ///
+    /// With `count`, its value is the number of its rows instead, which it counts without
+    /// building them, and its columns are not lowered: [`graph_lower::counted_graph_match`]
+    /// has checked they cannot fail.
+    fn lower_graph_match(
+        &mut self,
+        gm: &GraphMatchExpr,
+        resolver: &ResolverKind,
+        count: bool,
+    ) -> Result<Expr> {
+        let patterns = graph_lower::path_patterns(&gm.pattern);
+        graph_lower::check_paths(&gm.variables, &gm.paths, patterns).map_err(lower_error)?;
+        let reach = std::mem::take(&mut self.reach_next);
+        if self.scopes.len() >= MAX_SUBQUERY_DEPTH {
+            return Err(EngineError::TooLarge("subquery nesting"));
+        }
+        // A match does graph work each time it runs, so a subquery around it runs each time
+        // too, as in `partiql-eval`, and charges the same work
+        for scope in &self.scopes {
+            scope.correlated.set(true);
+        }
+        let graph = self.lower_expr(&gm.value, resolver)?;
+        let src = self.alloc_reg()?;
+        // The WHERE clauses are lowered once the pattern's variables are known
+        let mut wheres = CollectWheres {
+            elements: gm.variables.len().saturating_sub(gm.paths.len()),
+            ..CollectWheres::default()
+        };
+        let plan = graph_lower::lower_pattern(&gm.pattern, &mut wheres).map_err(lower_error)?;
+        // A path pattern read only through its endpoints, under an operator that removes
+        // duplicates, keeps one path per pair of endpoints, as in `partiql-eval`
+        let plan = match plan {
+            PathPatternMatch::Group(group) if reach => PathPatternMatch::Reach(group),
+            other => other,
+        };
+        let mut declared = gm.variables.clone();
+        plan.declare_variables(&mut declared);
+        let var_regs: Vec<SlotId> = self.alloc(declared.len())?.collect();
+        let read: Rc<[Cell<bool>]> = declared.iter().map(|_| Cell::new(false)).collect();
+        let names = ResolverKind::Graph(GraphNames {
+            names: declared.iter().cloned().collect(),
+            regs: var_regs.iter().copied().collect(),
+            read: Rc::clone(&read),
+        });
+        let elements = gm.variables.len() - gm.paths.len();
+        self.scopes.push(OuterScope {
+            resolver: resolver.clone(),
+            correlated: Cell::new(false),
+        });
+        self.graph_scopes.push(GraphScope {
+            elements,
+            total: gm.variables.len(),
+            regs: var_regs.clone(),
+            read: Rc::clone(&read),
+        });
+        let lowered = self.lower_graph_exprs(gm, &wheres.exprs, &names, count);
+        self.graph_scopes.pop();
+        self.scopes.pop();
+        let (filters, columns) = lowered?;
+        let site = GraphSite {
+            graph,
+            src,
+            plan,
+            filters,
+            node_only: wheres.node_only,
+            columns,
+            count,
+            declared,
+            var_regs,
+            read,
+            paths: gm.paths.iter().map(|p| (p.variable, p.pattern)).collect(),
+            depth: self.graph_scopes.len() as u16,
+        };
+        self.push_graph_subquery(SubqueryBody::Graph(Box::new(site)))
+    }
+
+    /// The WHERE expressions and the columns of a graph match, with `names` its variables.
+    #[allow(clippy::type_complexity)]
+    fn lower_graph_exprs(
+        &mut self,
+        gm: &GraphMatchExpr,
+        wheres: &[ValueExpr],
+        names: &ResolverKind,
+        count: bool,
+    ) -> Result<(Vec<(Expr, SlotId)>, Option<Vec<(String, Expr, SlotId)>>)> {
+        let mut filters = Vec::with_capacity(wheres.len());
+        for expr in wheres {
+            filters.push((self.lower_expr(expr, names)?, self.alloc_reg()?));
+        }
+        let columns = match &gm.output {
+            _ if count => None,
+            GraphMatchOutput::Payloads => None,
+            GraphMatchOutput::Columns(columns) => {
+                let mut lowered = Vec::with_capacity(columns.len());
+                for column in columns {
+                    let expr = self.lower_expr(&column.expr, names)?;
+                    lowered.push((column.name.clone(), expr, self.alloc_reg()?));
+                }
+                Some(lowered)
+            }
+            _ => {
+                return Err(EngineError::UnsupportedExpr(
+                    "this output of a graph match".to_string(),
+                ))
+            }
+        };
+        Ok((filters, columns))
+    }
+
+    /// GROUP BY `group` (operator `id`) over a scan of a `GRAPH_TABLE` whose rows it only
+    /// counts, when [`graph_lower::counted_graph_match`] says so: one row holding each
+    /// `COUNT`, the number of matches, counted without building them, as `partiql-eval`
+    /// counts them. A value that is no graph is one row, as a FROM clause reads it.
+    fn lower_graph_count(
+        &mut self,
+        graph: &PlanGraph<'_>,
+        id: OpId,
+        group: &BindingsOp,
+    ) -> Result<Option<Lowered>> {
+        let scan = graph.operator(graph.single_input(id)?)?;
+        let strict = self.mode == EvaluationMode::Strict;
+        let Some((gm, names)) = graph_lower::counted_graph_match(scan, group, strict) else {
+            return Ok(None);
+        };
+        let count = self.lower_graph_match(gm, &ResolverKind::Empty, true)?;
+        // One row, read from a literal of one value, for the projection to run on
+        let scan_id = self.whole_value_scan(ScanKind::Bound);
+        self.inline_scans.insert(scan_id, vec![ValueOwned::Missing]);
+        let window = self.alloc(1)?;
+        let input = Op::Scan(ScanLoop {
+            cursor: self.add_cursor(scan_id, window.start)?,
+            open: Open::Bound,
+            window,
+            whole_row: true,
+            position: None,
+        });
+        let rows = self.alloc_reg()?;
+        let mut outputs = vec![Output::Eval {
+            dst: rows,
+            expr: count,
+        }];
+        let mut column_slots = FxHashMap::default();
+        for name in names {
+            let dst = self.alloc_reg()?;
+            outputs.push(Output::Eval {
+                dst,
+                expr: Expr::SlotRef(rows),
+            });
+            column_slots.insert(name, dst);
+        }
+        let grouped = ResolverKind::Pipeline(PipelineSlotResolver {
+            base_row_slot: None,
+            scan_alias: String::new(),
+            at_alias: None,
+            at_slot: None,
+            table_name: None,
+            column_slots,
+            group_output: true,
+        });
+        let op = Op::Project(Box::new(Project { input, outputs }));
+        Ok(Some(Lowered::new(op, grouped, None)))
+    }
+
+    /// Lower an aggregate's argument over a group variable of the innermost graph match, as
+    /// a subquery whose value is the list of the argument for each element of the group.
+    fn lower_graph_group(
+        &mut self,
+        group: &GraphGroupExpr,
+        resolver: &ResolverKind,
+    ) -> Result<Expr> {
+        let Some(scope) = self.graph_scopes.last() else {
+            return Err(EngineError::InvalidPlan(format!(
+                "the aggregate over `{}` is outside a graph match",
+                group.variable.name
+            )));
+        };
+        let var = group.variable.index;
+        if var >= scope.elements {
+            return Err(EngineError::InvalidPlan(format!(
+                "invalid graph plan: the aggregate over `{}` names a variable that is not an element variable",
+                group.variable.name
+            )));
+        }
+        let (var_reg, read) = (scope.regs[var], Rc::clone(&scope.read));
+        let depth = (self.graph_scopes.len() - 1) as u16;
+        let element = self.lower_expr(&group.element, resolver)?;
+        let site = GroupSite {
+            depth,
+            var,
+            name: group.variable.name.clone(),
+            var_reg,
+            read,
+            element,
+            value: self.alloc_reg()?,
+        };
+        self.push_graph_subquery(SubqueryBody::Group(Box::new(site)))
+    }
+
+    /// A subquery of `body`, run each time it is read.
+    fn push_graph_subquery(&mut self, body: SubqueryBody) -> Result<Expr> {
+        let (dst, ret) = (self.alloc_reg()?, self.alloc_reg()?);
+        let id = u32::try_from(self.subqueries.len())
+            .map_err(|_| EngineError::TooLarge("subqueries"))?;
+        self.subqueries.push(Subquery {
+            body,
+            dst,
+            once: None,
+            ret,
+        });
+        Ok(Expr::Subquery { id, dst })
     }
 
     /// The catalog object `db_ref` names, as an expression reading its value (a table's is
@@ -1162,7 +1477,14 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower a subquery of an expression that names things with `resolver`.
-    fn lower_subquery(&mut self, subquery: &SubQueryExpr, resolver: &ResolverKind) -> Result<Expr> {
+    /// `exists` says the subquery is the argument of an `EXISTS`, which reads only whether it
+    /// has a row.
+    fn lower_subquery(
+        &mut self,
+        subquery: &SubQueryExpr,
+        resolver: &ResolverKind,
+        exists: bool,
+    ) -> Result<Expr> {
         let graph = PlanGraph::new(&subquery.plan);
         let top = match graph.find_sink() {
             Ok(sink) => graph.single_input(sink)?,
@@ -1181,7 +1503,10 @@ impl<'a> Lowerer<'a> {
             resolver: resolver.clone(),
             correlated: Cell::new(false),
         });
+        self.reach_scans
+            .push(graph_reach::reach_scans(&subquery.plan, exists));
         let lowered = self.lower_op(&graph, top, &mut CompileContext::new());
+        self.reach_scans.pop();
         let scope = self.scopes.pop().expect("pushed above");
         let lowered = lowered?;
 
@@ -1285,7 +1610,7 @@ impl<'a> Lowerer<'a> {
                 outputs.push(Self::concat_variables(std::slice::from_ref(binding), dst)?)
             }
             ResolverKind::Multi(bindings) => outputs.push(Self::concat_variables(bindings, dst)?),
-            ResolverKind::Empty => {
+            ResolverKind::Empty | ResolverKind::Graph(_) => {
                 return Err(EngineError::InvalidPlan(
                     "SELECT * on expression query".to_string(),
                 ))
@@ -1722,7 +2047,7 @@ fn group_as_row(resolver: &ResolverKind) -> Result<Expr> {
     let bindings = match resolver {
         ResolverKind::Pipeline(binding) => std::slice::from_ref(binding),
         ResolverKind::Multi(bindings) => bindings.as_slice(),
-        ResolverKind::Empty => &[],
+        ResolverKind::Empty | ResolverKind::Graph(_) => &[],
     };
     let (mut attrs, mut values) = (vec![], vec![]);
     for binding in bindings {
@@ -1833,6 +2158,11 @@ fn extract_fields(op: &BindingsOp, ctx: &mut CompileContext) {
 struct ExprRefs<'e> {
     subqueries: Vec<&'e SubQueryExpr>,
     globals: Vec<DBRef>,
+    /// Graph matches, and aggregates over group variables, lowered like subqueries.
+    graphs: Vec<&'e GraphMatchExpr>,
+    groups: Vec<&'e GraphGroupExpr>,
+    /// The subqueries that are the argument of an `EXISTS`.
+    exists: Vec<*const SubQueryExpr>,
 }
 
 /// Add what `expr` reads that is lowered before it to `out`.
@@ -1842,6 +2172,8 @@ fn expr_refs<'e>(expr: &'e ValueExpr, out: &mut ExprRefs<'e>) {
     };
     match expr {
         ValueExpr::SubQueryExpr(subquery) => out.subqueries.push(subquery),
+        ValueExpr::GraphMatch(graph) => out.graphs.push(graph),
+        ValueExpr::GraphGroup(group) => out.groups.push(group),
         ValueExpr::VarRef(..) | ValueExpr::DBRef(_) => out.globals.extend(global_ref(expr)),
         ValueExpr::Lit(_) => {}
         ValueExpr::Path(base, steps) => {
@@ -1881,7 +2213,16 @@ fn expr_refs<'e>(expr: &'e ValueExpr, out: &mut ExprRefs<'e>) {
         ValueExpr::CastExpr(c) => walk_all(&mut std::iter::once(&*c.expr)),
         ValueExpr::NullIfExpr(n) => walk_all(&mut [&*n.lhs, &*n.rhs].into_iter()),
         ValueExpr::CoalesceExpr(c) => walk_all(&mut c.elements.iter()),
-        ValueExpr::Call(c) => walk_all(&mut c.arguments.iter()),
+        ValueExpr::Call(c) => {
+            walk_all(&mut c.arguments.iter());
+            if c.name == CallName::Exists {
+                for arg in &c.arguments {
+                    if let ValueExpr::SubQueryExpr(subquery) = arg {
+                        out.exists.push(std::ptr::from_ref(subquery));
+                    }
+                }
+            }
+        }
         ValueExpr::Json(json) => walk_all(&mut crate::json::operands(json).into_iter()),
         // Expression lowering rejects the rest
         _ => {}
@@ -1919,6 +2260,30 @@ enum ResolverKind {
     /// No names: a query without FROM, an operand of a set operator, LIMIT and OFFSET (catalog
     /// objects are resolved apart from the resolvers)
     Empty,
+    /// The variables of a graph match, each to the register its payload is written to.
+    Graph(GraphNames),
+}
+
+/// The variables a graph pattern declares, as its WHERE clauses and columns read them.
+#[derive(Clone)]
+struct GraphNames {
+    names: Rc<[String]>,
+    regs: Rc<[SlotId]>,
+    /// Set for each variable an expression reads by name.
+    read: Rc<[Cell<bool>]>,
+}
+
+impl GraphNames {
+    /// The register of the variable `name`, matched as `partiql-eval` matches it: the first
+    /// declared variable the name matches.
+    fn resolve(&self, name: &BindingsName<'_>) -> Option<SlotId> {
+        let i = self
+            .names
+            .iter()
+            .position(|n| bindings_name_matches(name, n))?;
+        self.read[i].set(true);
+        Some(self.regs[i])
+    }
 }
 
 impl SlotResolver for ResolverKind {
@@ -1929,6 +2294,9 @@ impl SlotResolver for ResolverKind {
             ResolverKind::Multi(_) if scope == VarRefType::Global => None,
             ResolverKind::Multi(rs) => binding_for(rs, name).and_then(|r| r.resolve_alias(name)),
             ResolverKind::Empty => None,
+            // A global name reads the catalog, never a pattern variable
+            ResolverKind::Graph(_) if scope == VarRefType::Global => None,
+            ResolverKind::Graph(g) => g.resolve(name),
         }
     }
     fn resolve_alias(&self, name: &BindingsName<'_>) -> Option<SlotId> {
@@ -1936,6 +2304,7 @@ impl SlotResolver for ResolverKind {
             ResolverKind::Pipeline(r) => r.resolve_alias(name),
             ResolverKind::Multi(rs) => binding_for(rs, name).and_then(|r| r.resolve_alias(name)),
             ResolverKind::Empty => None,
+            ResolverKind::Graph(g) => g.resolve(name),
         }
     }
     fn resolve_field(&self, name: &BindingsName<'_>) -> Option<SlotId> {
@@ -1943,7 +2312,7 @@ impl SlotResolver for ResolverKind {
             ResolverKind::Pipeline(r) => r.resolve_field(name),
             // An unqualified field is ambiguous across join bindings; the planner qualifies it.
             ResolverKind::Multi(_) => None,
-            ResolverKind::Empty => None,
+            ResolverKind::Empty | ResolverKind::Graph(_) => None,
         }
     }
     fn is_alias(&self, name: &BindingsName<'_>) -> bool {
@@ -1951,6 +2320,7 @@ impl SlotResolver for ResolverKind {
             ResolverKind::Pipeline(r) => r.is_alias(name),
             ResolverKind::Multi(rs) => binding_for(rs, name).is_some(),
             ResolverKind::Empty => false,
+            ResolverKind::Graph(g) => g.names.iter().any(|n| bindings_name_matches(name, n)),
         }
     }
     fn resolve_qualified(
@@ -1961,7 +2331,13 @@ impl SlotResolver for ResolverKind {
         match self {
             ResolverKind::Pipeline(r) => r.resolve_qualified(alias, field),
             ResolverKind::Multi(rs) => binding_for(rs, alias)?.resolve_qualified(alias, field),
-            ResolverKind::Empty => None,
+            ResolverKind::Empty | ResolverKind::Graph(_) => None,
+        }
+    }
+    fn is_graph_var(&self, name: &BindingsName<'_>) -> bool {
+        match self {
+            ResolverKind::Graph(g) => g.names.iter().any(|n| bindings_name_matches(name, n)),
+            _ => false,
         }
     }
 }
@@ -1972,7 +2348,7 @@ impl ResolverKind {
         let mut regs: Vec<SlotId> = match self {
             ResolverKind::Pipeline(r) => r.registers_read(reads),
             ResolverKind::Multi(rs) => rs.iter().flat_map(|r| r.registers_read(reads)).collect(),
-            ResolverKind::Empty => vec![],
+            ResolverKind::Empty | ResolverKind::Graph(_) => vec![],
         };
         regs.sort_unstable();
         regs.dedup();
@@ -1984,7 +2360,7 @@ impl ResolverKind {
         match self {
             ResolverKind::Pipeline(r) => Ok(vec![r]),
             ResolverKind::Multi(rs) => Ok(rs),
-            ResolverKind::Empty => Err(EngineError::InvalidPlan(
+            ResolverKind::Empty | ResolverKind::Graph(_) => Err(EngineError::InvalidPlan(
                 "join input is not a FROM source".to_string(),
             )),
         }
@@ -2084,6 +2460,18 @@ impl SlotResolver for ScopedResolver<'_> {
         let slot = self.outer[depth].resolver.resolve_qualified(alias, field)?;
         self.read_outer(depth);
         Some(slot)
+    }
+    fn is_graph_var(&self, name: &BindingsName<'_>) -> bool {
+        // The scope that answers the name, innermost first
+        let answers = |r: &ResolverKind| r.resolve_var(name, VarRefType::Local).is_some();
+        if answers(self.inner) {
+            return self.inner.is_graph_var(name);
+        }
+        self.outer
+            .iter()
+            .rev()
+            .find(|scope| answers(&scope.resolver))
+            .is_some_and(|scope| scope.resolver.is_graph_var(name))
     }
 }
 
@@ -2208,6 +2596,48 @@ impl SlotResolver for PipelineSlotResolver {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The WHERE expressions of a graph pattern, kept to be lowered once its variables are known,
+/// in the order of the ids the plan names them by.
+#[derive(Default)]
+struct CollectWheres {
+    exprs: Vec<ValueExpr>,
+    /// The number of element variables of the match.
+    elements: usize,
+    /// For each expression of a node WHERE that reads only element variables and literals
+    /// ([`graph_lower::node_only_reads`]), the variables it reads.
+    node_only: Vec<Option<Vec<BindingsName<'static>>>>,
+}
+
+impl WhereLowering for CollectWheres {
+    fn lower_where(
+        &mut self,
+        exprs: &[ValueExpr],
+        site: WhereSite<'_>,
+    ) -> std::result::Result<Box<[FilterId]>, LowerError> {
+        let mut ids = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            let mut reads = vec![];
+            let node_only = matches!(site, WhereSite::Node(_))
+                && graph_lower::node_only_reads(expr, self.elements, &mut reads);
+            self.node_only.push(node_only.then_some(reads));
+            let id = u32::try_from(self.exprs.len()).map_err(|_| {
+                LowerError::IllegalState("a graph match with too many WHERE clauses".into())
+            })?;
+            self.exprs.push(expr.clone());
+            ids.push(FilterId(id));
+        }
+        Ok(ids.into_boxed_slice())
+    }
+}
+
+/// The engine error of a graph pattern that did not lower.
+pub(crate) fn lower_error(e: LowerError) -> EngineError {
+    match e {
+        LowerError::NotYetImplemented(what) => EngineError::UnsupportedExpr(what),
+        other => EngineError::InvalidPlan(other.to_string()),
+    }
+}
 
 /// The expressions a FROM subtree evaluates per row of what is to its left: scan sources and
 /// table function arguments.
