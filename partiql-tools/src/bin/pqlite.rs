@@ -50,7 +50,8 @@ struct Cli {
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_GRAPH_EDGES)]
     max_graph_edges: u32,
 
-    /// The most bytes a graph may take in its row when it is stored (at most 4294967295).
+    /// The most bytes a graph may take in its row when it is stored (at most 4294967295). Reading
+    /// takes any stored graph.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_GRAPH_BYTES)]
     max_graph_bytes: u32,
 
@@ -62,7 +63,8 @@ struct Cli {
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_STORED_GRAPH_BINDINGS)]
     max_graph_bindings: usize,
 
-    /// The most the graph work budget, per statement, may be raised to.
+    /// The most the graph work budget may be raised to, by `--max-graph-bindings` or by `.budget N`
+    /// in the REPL.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_QUERY_BUDGET)]
     max_query_budget: usize,
 
@@ -388,9 +390,12 @@ fn handle_meta_command(
     stderr: &mut dyn Write,
 ) -> MetaOutcome {
     let mut words = input.split_whitespace();
-    match words.next().unwrap_or_default() {
-        ".quit" | ".exit" => MetaOutcome::Quit,
-        ".help" => {
+    let first = words.next().unwrap_or_default();
+    // Only `.budget` takes an argument; the others with one are unrecognized, as before
+    let bare = words.clone().next().is_none();
+    match first {
+        ".quit" | ".exit" if bare => MetaOutcome::Quit,
+        ".help" if bare => {
             print_help();
             MetaOutcome::Handled
         }
@@ -545,6 +550,20 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    /// `.quit`, `.exit` and `.help` take no argument: with one, they are unrecognized.
+    #[test]
+    fn meta_commands_with_an_argument_are_unrecognized() {
+        let mut session = PqliteSession::open_without_db(DebugFlags::default());
+        for entry in [".quit now", ".exit 1", ".help foo"] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let outcome = handle_entry(&mut session, entry, &mut out, &mut err);
+            assert!(matches!(outcome, EntryOutcome::Continue), "{entry}");
+        }
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let outcome = handle_entry(&mut session, ".quit", &mut out, &mut err);
+        assert!(matches!(outcome, EntryOutcome::Quit));
     }
 
     /// `.budget` shows the budget; `.budget N` lowers it, or raises it up to the cap, and

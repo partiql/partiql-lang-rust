@@ -74,7 +74,8 @@ impl DataSourceMetadata for HeedTableMetadata {
 
 pub struct HeedExecutionCatalog {
     db: Arc<HeedDB>,
-    /// The statement's stored-graph budget and work, which every scan shares.
+    /// The statement's stored-graph budget, the graphs it has charged and the session's cache of
+    /// decoded graphs, which every scan shares.
     graphs: Arc<GraphRead>,
     scans: HashMap<ScanId, EntryId>,
     entry_to_name: HashMap<EntryId, String>,

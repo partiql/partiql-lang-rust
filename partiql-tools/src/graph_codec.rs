@@ -11,14 +11,17 @@
 //! Label counts and the fixed caps (labels per element, id and name lengths) are checked when
 //! writing and when reading, and every position against its count. The node, edge and byte caps
 //! are the writer's settings ([`GraphLimits`]). A reader takes any node and edge count the bytes
-//! can hold, so a file never depends on the reader's caps. Labels and endpoints are positions,
-//! so nothing derived (index, order) is read from disk: decoding builds the graph with
-//! `GraphBuilder`, which rejects duplicate ids and builds the index again. Errors name positions and limits, never ids or payloads.
+//! can hold, so a file never depends on the reader's caps, and reserves room for no more
+//! elements than the budget can still admit. Labels and endpoints are positions, so nothing
+//! derived (index, order) is read from disk: decoding builds the graph with `GraphBuilder`,
+//! which rejects duplicate ids and builds the index again. Errors name positions and limits,
+//! never ids or payloads.
 //!
 //! Reading charges one unit per node, edge and payload value, before it reads each one, against
-//! the statement's budget, and a statement charges each stored graph once ([`GraphRead`]). Every unit reads at least one byte, so a graph's
-//! units are fewer than its bytes. The writer counts the same units and refuses a graph that
-//! needs more than its budget, so a graph it stores reads back with the same settings.
+//! the statement's budget, and a statement charges each stored graph once ([`GraphRead`]). Every
+//! unit reads at least one byte, so a graph's units are fewer than its bytes. The writer counts
+//! the same units and refuses a graph that needs more than its budget, so a graph it stores
+//! reads back with the same settings.
 
 use crate::graph_cache::CachedGraph;
 use crate::row_codec::{
@@ -351,6 +354,13 @@ fn reservation(nodes: usize, edges: usize, work: &GraphWork) -> (usize, usize) {
     (ids, ids.min(nodes))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The capacity the last decode on this thread reserved for its id map and node ids, so a
+    /// test can check what a header made it allocate.
+    static RESERVED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
 /// Read the graph whose tag was just read, at `depth`.
 fn read_simple_graph(
     bytes: &[u8],
@@ -408,6 +418,8 @@ fn read_simple_graph(
         false => format!("node {i}"),
     };
     let mut node_ids: Vec<&str> = Vec::with_capacity(reserve_nodes);
+    #[cfg(test)]
+    RESERVED.with(|r| r.set((ids.capacity(), node_ids.capacity())));
     for i in 0..nodes + edges {
         let at = if i < nodes {
             (false, i)
@@ -895,11 +907,26 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes());
         // Filler, so the header passes the bytes-left check
         buf.resize(1 + 12 + nodes as usize * MIN_NODE_BYTES as usize, 0);
+        // What the decode itself reserved: nothing at budget 0, and at most what a budget of 10
+        // admits, never room for the header's 2^20 nodes
+        RESERVED.with(|r| r.set((usize::MAX, usize::MAX)));
         let mut cursor = 1;
         let err = read_graph(&buf, &mut cursor, 0, &GraphRead::new(0), None).unwrap_err();
         assert!(
             matches!(err, DeserializeError::GraphWorkExceeded(0)),
             "{err}"
+        );
+        assert_eq!(
+            RESERVED.with(Cell::get),
+            (0, 0),
+            "budget 0 reserves nothing"
+        );
+        let mut cursor = 1;
+        read_graph(&buf, &mut cursor, 0, &GraphRead::new(10), None).unwrap_err();
+        let (ids, node_ids) = RESERVED.with(Cell::get);
+        assert!(
+            ids < 64 && node_ids == 10,
+            "reserved {ids} ids and {node_ids} node ids"
         );
         // The reservation itself, at the largest count a header can pass
         let most = (u32::MAX as u64 / MIN_NODE_BYTES) as usize;

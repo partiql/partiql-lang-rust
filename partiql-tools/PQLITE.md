@@ -198,7 +198,9 @@ A graph also holds at most 65,536 distinct labels and 1,024 labels per element, 
 label names of at most 1 MiB each. A graph past a cap is refused when it is written, with an
 error that names the setting. Only the writer checks the caps: a reader takes any stored graph,
 whatever caps wrote it, so a file never needs its writer's settings to be read. The reader
-checks each count against the bytes left before it allocates anything for it.
+checks each count against the bytes left before it allocates anything for it, and reserves room
+for no more elements than the budget can still admit, so a large count in a small file cannot
+make a low budget allocate much.
 
 The defaults come from memory. Decoding a graph builds it twice for a moment, which peaks at
 about 675 bytes per element for small tuple payloads, such as `{id: 1, w: 2}`, and keeps about
@@ -220,7 +222,9 @@ refuses a graph that needs more than the
 budget: raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with
 some settings reads back with the same ones.
 
-pqlite declares a default budget and a hard cap, as a graph store does:
+pqlite declares a default budget and a cap, as a graph store does. The cap bounds what
+`--max-graph-bindings` and the REPL's `.budget N` may set, so a REPL session started with a cap
+cannot raise its budget past it:
 
 | Option | Default | Sets |
 |---|---|---|
